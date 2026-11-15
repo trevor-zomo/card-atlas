@@ -26,6 +26,19 @@ def on_scanner_background(card, margin=80, angle=3):
     return scan
 
 
+BACKING = (198, 207, 215)
+
+
+def as_fed(card, angle=1.5):
+    """The card as a sheet-fed scanner shows it: sideways and slightly crooked in front of the
+    scanner's light backing, with white padding where the scan area is longer than the card."""
+    sideways = card.rotate(-90, expand=True).rotate(angle, expand=True, fillcolor=BACKING, resample=Image.BICUBIC)
+    scan = Image.new("RGB", (1296, 1181), "white")
+    scan.paste(BACKING, (0, 0, 1296, sideways.height + 30))
+    scan.paste(sideways, ((1296 - sideways.width) // 2, 8))
+    return scan
+
+
 def save(image, path, dpi=300):
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path, dpi=(dpi, dpi))
@@ -113,18 +126,63 @@ def test_folder_from_scanner_software_is_imported_and_a_batch_can_be_added_to(tm
     assert [row["card_id"] for row in read_catalogue(library)][3:] == ["box01-0004", "box01-0005", "box01-0006"]
 
 
-def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of documents"):
-    """Stands in for scanimage: writes the given pages to the --batch pattern and records the command."""
+def test_card_in_front_of_the_feeder_backing_is_cropped():
+    # a white border differs little from the light backing, and the padding is as white as the border
+    for color in ((200, 40, 40), (150, 135, 130)):
+        scan = as_fed(make_card(color))
+        scan.info["dpi"] = (300, 300)
+        card, note = capture.isolate_card(scan)
+        assert note == ""
+        assert abs(card.width - 750) <= 12 and abs(card.height - 1050) <= 12
+
+    empty = Image.new("RGB", (1296, 1181), "white")
+    empty.info["dpi"] = (300, 300)
+    assert capture.isolate_card(empty)[1] == "no card could be told apart from the background"
+
+
+def test_fronts_of_fed_cards_are_turned_the_right_way_up(tmp_path, monkeypatch):
+    def one_sided(top, bottom):
+        card = make_card(top)
+        card.paste(bottom, (40, 525, 710, 1010))
+        return card
+
+    # the top of the card (red) is at the right of the scan of its front and at the left of that of its back
+    front = as_fed(one_sided((200, 40, 40), (40, 40, 200)), angle=0)
+    back = as_fed(one_sided((200, 40, 40), (40, 40, 200)).rotate(180), angle=0)
+    for arguments, expected_tops in (([], ("red", "red")), (["--flip"], ("blue", "blue"))):
+        library = tmp_path / ("flipped" if arguments else "plain")
+        run, _ = fake_scanimage([front, back])
+        monkeypatch.setattr(capture.subprocess, "run", run)
+        capture.main(["--library", str(library), "--batch", "box06", *arguments])
+        (row,) = read_catalogue(library)
+        assert row["status"] == "ok"
+        tops = []
+        for side in ("front", "back"):
+            with Image.open(library / row[f"{side}_file"]) as image:
+                red, _, blue = image.getpixel((375, 260))
+            tops.append("red" if red > blue else "blue")
+        assert tuple(tops) == expected_tops
+
+
+def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of documents", devices=(),
+                   page_dpi=300):
+    """Stands in for scanimage: writes the given pages to the --batch pattern and records the scan command.
+
+    ``devices`` are the scanners it lists; ``page_dpi`` is the resolution the pages state (None: none).
+    """
     calls = []
 
     def run(command, **kwargs):
+        class Result:
+            returncode = 7
+            stdout = ""
+        if "-f" in command:   # the list of scanners
+            Result.returncode, Result.stdout, Result.stderr = 0, "".join(f"{name}\n" for name in devices), ""
+            return Result()
         calls.append(command)
         pattern = next(option for option in command if option.startswith("--batch=")).split("=", 1)[1]
         for number, page in enumerate(pages, start=1):
-            page.save(pattern % number, dpi=(600, 600))
-
-        class Result:
-            returncode = 7
+            page.save(pattern % number, **({"dpi": (page_dpi, page_dpi)} if page_dpi else {}))
         Result.stderr = stderr
         return Result()
 
@@ -132,7 +190,7 @@ def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of 
 
 
 def test_scanning_the_feeder_fills_the_library(tmp_path, monkeypatch):
-    front, back = make_card((200, 40, 40), size=(1500, 2100), border=80), make_card((60, 60, 60), size=(1500, 2100))
+    front, back = make_card((200, 40, 40), size=(750, 1050), border=40), make_card((60, 60, 60), size=(750, 1050))
     run, calls = fake_scanimage([front, back, front, back])
     monkeypatch.setattr(capture.subprocess, "run", run)
 
@@ -142,22 +200,52 @@ def test_scanning_the_feeder_fills_the_library(tmp_path, monkeypatch):
     (command,) = calls
     assert command[:3] == ["scanimage", "--device-name", "epsonds:libusb:001:004"]
     assert command[command.index("--source") + 1] == "ADF Duplex"
-    assert command[command.index("--resolution") + 1] == "600"
-    assert {"--adf-crp=yes", "--adf-skew=yes", "--format=png", "--depth=8"} <= set(command)
+    # the fast settings: 300 dpi, a card-sized scan area, uncompressed pages, no driver cropping
+    assert command[command.index("--resolution") + 1] == "300"
+    assert command[command.index("-x") + 1] == "110" and command[command.index("-y") + 1] == "100"
+    assert {"--format=tiff", "--depth=8"} <= set(command)
+    assert "--adf-crp=yes" not in command
     rows = read_catalogue(tmp_path)
     assert [(row["card_id"], row["status"], row["dpi"]) for row in rows] == [
-        ("box02-0001", "ok", "600"), ("box02-0002", "ok", "600")]
+        ("box02-0001", "ok", "300"), ("box02-0002", "ok", "300")]
     assert sorted(path.name for path in (tmp_path / "images" / "box02").iterdir()) == [
         "box02-0001_back.jpg", "box02-0001_front.jpg", "box02-0002_back.jpg", "box02-0002_front.jpg"]
 
 
-def test_fronts_only_and_no_driver_crop(tmp_path, monkeypatch):
-    run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3)
+def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
+    run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)
-    rows = capture.scan_into_library(tmp_path, "box03", single_sided=True, driver_crop=False)
+    capture.main(["--library", str(tmp_path), "--batch", "box03", "--single_sided", "--resolution", "600",
+                  "--full_area", "--driver_crop"])
+    rows = read_catalogue(tmp_path)
     assert len(rows) == 3 and all(row["note"] == "no back image" for row in rows)
-    assert calls[0][calls[0].index("--source") + 1] == "ADF Front"
-    assert "--adf-crp=yes" not in calls[0]
+    (command,) = calls
+    assert command[command.index("--source") + 1] == "ADF Front"
+    assert command[command.index("--resolution") + 1] == "600"
+    assert "-x" not in command and "-y" not in command
+    assert {"--adf-crp=yes", "--adf-skew=yes"} <= set(command)
+
+
+def test_the_card_scanner_is_preferred_over_other_scanners(tmp_path, monkeypatch):
+    card = make_card((200, 40, 40), size=(750, 1050))
+    run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32", "epsonds:libusb:000:014"])
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    capture.main(["--library", str(tmp_path), "--batch", "box04"])
+    assert calls[0][:3] == ["scanimage", "--device-name", "epsonds:libusb:000:014"]
+
+    # without an Epson document scanner the choice is left to scanimage
+    run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32"])
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    capture.main(["--library", str(tmp_path), "--batch", "box04"])
+    assert "--device-name" not in calls[0]
+
+
+def test_pages_that_state_no_resolution_get_the_scan_resolution(tmp_path, monkeypatch):
+    card = make_card((200, 40, 40), size=(750, 1050))
+    run, _ = fake_scanimage([card, card], page_dpi=None)
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    capture.main(["--library", str(tmp_path), "--batch", "box05"])
+    assert [(row["status"], row["dpi"]) for row in read_catalogue(tmp_path)] == [("ok", "300")]
 
 
 def test_problems_are_reported_plainly(tmp_path, monkeypatch):

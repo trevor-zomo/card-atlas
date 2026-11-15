@@ -72,14 +72,44 @@ card-grading-scan --library ./my_cards --batch box01
 card-grading-scan --library ./my_cards --batch box01 --from_folder ./fastfoto_output
 ```
 - Scanning directly needs SANE's `scanimage` (the `sane-backends` package on Linux and macOS), whose `epsonds`
-  driver lists the FF-680W as supported over USB. It scans both sides at 600 dpi and asks the driver to straighten
-  and crop each card. On Windows, scan with Epson's software and use `--from_folder`.
+  driver lists the FF-680W as supported over USB. On Windows, scan with Epson's software and use `--from_folder`.
+- Feed the cards sideways (long edge first). Both sides are scanned at 300 dpi and only a card-sized area in the
+  middle of the feeder (110 x 100 mm) is read, which takes about half a second per card. 300 dpi is the highest
+  resolution at which the FF-680W feeds at its fast speed: `--resolution 600` shows more detail and takes about
+  2 seconds per card. `--scan_area WIDTH HEIGHT` changes the area and `--full_area` scans the scanner's whole
+  area, which is several times slower. The driver returns blank pages at 240 and 300 dpi when the area is as
+  short as 72 mm.
 - `--from_folder` understands Epson FastFoto's file names (`name.jpg` for the front, `name_b.jpg` for the back; the
   enhanced `name_a.jpg` copies are ignored) and plain page sequences in which fronts and backs alternate. Turn on
   scanning of the backs in the scanner software.
 - Use the same `--batch` name again for the next feeder load of the same box: the numbering continues.
+- Load the cards so that the fronts come out the right way up; if they come out upside down, load them the other
+  way round or add `--flip`. The back is stored as it looks when the card is turned over sideways.
 - Every image is cropped to the card and turned upright when the card can be told apart from what is around it.
   Cards where that failed, or whose back is missing, are marked `needs_review` in the catalogue with a note.
+
+Then give every card a code that says what it is:
+```
+card-grading-identify --library ./my_cards
+```
+- A vision-language model reads the player, team, position, card number, year and maker off the front and back
+  of every card that has not been identified yet. They are added to `cards.csv` together with a code such as
+  `1981-FLEER-371-NICOSIA` (year, maker, card number, surname). The card keeps its scan ID (`box01-0001`); two
+  copies of the same card get the same code.
+- The model runs on a machine of your own behind an OpenAI-compatible server, which `--url` points at (default
+  `http://localhost:8001`). With [vLLM](https://docs.vllm.ai) on a machine with a GPU:
+  ```
+  vllm serve Qwen/Qwen2.5-VL-7B-Instruct --served-model-name card-reader --port 8001 \
+      --max-model-len 8192 --limit-mm-per-prompt '{"image": 2}'
+  ```
+  Qwen2.5-VL-7B read all 24 cards of a test box of 1981 Fleer correctly, at about 1.2 seconds per card on an
+  NVIDIA DGX Spark. Qwen3-VL-8B reads as well, but vLLM 0.20 stops with an error when it is sent several cards
+  at once.
+- Backs are often printed sideways, and the model misreads sideways text (it takes the batting average for the
+  card number). So it is first shown each back turned different ways and asked which is the right way up.
+  `--back_rotation 270` (or 0, 90, 180) skips that when you know how the backs of a box have to be turned.
+- The name is read on both sides. A card whose surname differs between front and back, or on which something
+  could not be read, gets no code; the `identify_note` column says what needs a look.
 
 Then assess the fronts:
 ```

@@ -58,15 +58,17 @@ def card_mask(scan: np.ndarray) -> np.ndarray:
     return cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (size, size)))
 
 
-def find_cards(scan: np.ndarray, dpi: float | None = None,
-               size_tolerance: float = SIZE_TOLERANCE) -> tuple[list[tuple], int]:
+def find_cards(scan: np.ndarray, dpi: float | None = None, size_tolerance: float = SIZE_TOLERANCE,
+               mask: np.ndarray | None = None) -> tuple[list[tuple], int]:
     """Find the cards on an RGB scan.
 
     Returns the rotated rectangles around the cards (as OpenCV gives them: centre, size, angle),
     row by row from the top left, and the number of card-sized regions that were left out
-    because they are not shaped or sized like one card.
+    because they are not shaped or sized like one card. ``mask`` (0/255) says which pixels belong
+    to cards; by default ``card_mask`` works it out.
     """
-    contours = cv2.findContours(card_mask(scan), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+    mask = card_mask(scan) if mask is None else mask
+    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
     min_area = MIN_CARD_AREA_FRACTION * scan.shape[0] * scan.shape[1]
 
     candidates = []

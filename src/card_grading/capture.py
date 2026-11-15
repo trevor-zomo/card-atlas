@@ -9,7 +9,7 @@ and a catalogue with one row per card:
 
 USAGE:
     # scan the cards in the feeder (Linux and macOS, needs SANE's scanimage; the Epson
-    # FastFoto FF-680W is supported over USB)
+    # FastFoto FF-680W is supported over USB). Feed the cards sideways, long edge first.
     card-grading-scan --library ./my_cards --batch box01
 
     # or import what the scanner's own software saved to a folder
@@ -31,6 +31,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -40,9 +41,18 @@ CATALOGUE_FILE = "cards.csv"
 CATALOGUE_COLUMNS = ["card_id", "batch", "position", "front_file", "back_file", "dpi", "status", "note", "scanned_at"]
 STATUS_OK, STATUS_REVIEW = "ok", "needs_review"
 
-DEFAULT_RESOLUTION = 600
+# 300 dpi is the highest resolution at which the FF-680W feeds at its fast speed (about half a
+# second per card, both sides); from 360 dpi on it feeds about four times slower
+DEFAULT_RESOLUTION = 300
 # the scanner's document feeder does not go above this resolution
 MAX_FEEDER_RESOLUTION = 600
+# The part of the feeder that is scanned, in mm, centred on the feeder: enough for a card fed
+# sideways. Scanning the scanner's whole area instead takes several times as long. The height is
+# more than a card needs because the epsonds driver returns blank pages at 240 and 300 dpi when it
+# is as short as 72 mm.
+DEFAULT_SCAN_AREA_MM = (110.0, 100.0)
+# scanners that `scanimage -L` may list before the card scanner; the first of these is preferred
+PREFERRED_BACKENDS = ("epsonds:",)
 
 # Epson FastFoto saves the back of a photo with this suffix, and an enhanced copy of the front with the other
 BACK_SUFFIX, ENHANCED_SUFFIX = "_b", "_a"
@@ -51,6 +61,15 @@ BACK_SUFFIX, ENHANCED_SUFFIX = "_b", "_a"
 # proportions of a card (when it does not) and still count as showing exactly one card
 CARD_SIZE_TOLERANCE = 0.05
 CARD_ASPECT_TOLERANCE = 0.04
+
+# A sheet-fed scanner shows the card in front of its light backing, and fills the part of the scan
+# area that the card did not reach with pure white
+PADDING_MIN_VALUE = 250        # every colour channel of a padding pixel is at least this
+PADDING_ROW_FRACTION = 0.98    # a row is padding when this share of its pixels is
+BACKING_STRIP_FRACTION = 0.02  # the backing colour is taken from strips this wide at the left and right
+# How different from the backing (0-255) a pixel must be to count as card. Well below the difference
+# of a white card border (about 50) and above that of the shadow along the card's edges (about 25).
+BACKING_MIN_CONTRAST = 35
 
 
 class CaptureError(Exception):
@@ -101,6 +120,32 @@ def _is_one_card(width: int, height: int, dpi: float | None) -> bool:
     return abs(short / long - scans.CARD_ASPECT) <= CARD_ASPECT_TOLERANCE
 
 
+def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
+    """A mask (0/255) of the card on an RGB scan from a sheet-fed scanner.
+
+    ``scans.card_mask`` expects a background that contrasts with the cards. Here the background is
+    two things, the scanner's light backing and white padding, and a white-bordered card differs
+    only a little from the backing: so the backing colour is measured at the sides of the scan,
+    where no card is, and a fixed, low contrast to it counts as card.
+    """
+    height, width = scan.shape[:2]
+    padding_rows = (scan.min(axis=2) >= PADDING_MIN_VALUE).mean(axis=1) >= PADDING_ROW_FRACTION
+    if padding_rows.all():
+        return np.zeros((height, width), np.uint8)
+    strip = max(2, int(width * BACKING_STRIP_FRACTION))
+    scanned = scan[~padding_rows]
+    backing = np.median(np.concatenate([scanned[:, :strip].reshape(-1, 3), scanned[:, -strip:].reshape(-1, 3)]),
+                        axis=0)
+    distance = np.abs(scan.astype(np.int16) - backing).max(axis=2).astype(np.uint8)
+    mask = (cv2.GaussianBlur(distance, (5, 5), 0) > BACKING_MIN_CONTRAST).astype(np.uint8) * 255
+    mask[padding_rows] = 0
+
+    # fill the parts of the card that happen to have the backing's colour, and drop specks
+    size = max(3, int(min(height, width) * 0.01)) | 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
+    return cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel), cv2.MORPH_OPEN, kernel)
+
+
 def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
     """Crop an image to the card it shows and turn it upright.
 
@@ -114,6 +159,9 @@ def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
 
     scan = np.asarray(image)
     rectangles, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE)
+    if not rectangles:
+        # the way a sheet-fed scanner shows a card
+        rectangles, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE, mask=feeder_card_mask(scan))
     if len(rectangles) == 1:
         return Image.fromarray(scans.extract_card(scan, rectangles[0])), ""
     if not rectangles:
@@ -121,18 +169,37 @@ def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
     return image, f"{len(rectangles)} cards in one image"
 
 
+def find_scanner() -> str | None:
+    """The SANE name of the card scanner, or None to leave the choice to ``scanimage``.
+
+    ``scanimage`` uses the first scanner it finds, which may be a network printer.
+    """
+    try:
+        result = subprocess.run(["scanimage", "-f", "%d%n"], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return None   # scan_pages reports this
+    devices = (result.stdout or "").split()
+    return next((name for name in devices if name.startswith(PREFERRED_BACKENDS)), None)
+
+
 def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
-               duplex: bool = True, driver_crop: bool = True, extra_options: tuple[str, ...] = ()) -> list[Path]:
+               duplex: bool = True, driver_crop: bool = False, extra_options: tuple[str, ...] = (),
+               scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
-    With ``duplex`` the pages alternate between fronts and backs.
+    With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
+    height that is scanned; None scans the scanner's whole area.
     """
     if resolution > MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at {MAX_FEEDER_RESOLUTION} dpi at most")
+    device = device or find_scanner()
+    # uncompressed TIFF: compressing PNGs takes scanimage longer than the scanner needs for a card
     command = ["scanimage", "--source", "ADF Duplex" if duplex else "ADF Front", "--mode", "Color",
-               "--resolution", str(resolution), "--format=png", f"--batch={folder / 'page_%04d.png'}"]
+               "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
     if device:
         command[1:1] = ["--device-name", device]
+    if scan_area_mm:
+        command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
     if driver_crop:
         # let the scanner driver straighten each card and crop to it
         command += ["--adf-skew=yes", "--adf-crp=yes"]
@@ -143,7 +210,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         raise CaptureError(
             "scanimage was not found. Direct scanning needs SANE (the sane-backends package on Linux and macOS). "
             "Otherwise scan with the scanner's own software and import its folder with --from_folder.") from error
-    pages = sorted(folder.glob("page_*.png"), key=_natural_key)
+    pages = sorted(folder.glob("page_*.tif"), key=_natural_key)
     if not pages:
         # scanimage also ends with an error when the feeder runs empty, so only this case is a failure
         raise CaptureError(f"The scanner returned no pages. scanimage said: {result.stderr.strip() or 'nothing'}")
@@ -163,8 +230,14 @@ def check_batch_name(batch: str) -> None:
         raise CaptureError("A batch name may only hold letters, digits, dots, dashes and underscores")
 
 
-def import_cards(card_scans: list[CardScan], library: Path, batch: str) -> list[dict]:
-    """Add scanned cards to a library. Returns the catalogue rows that were added."""
+def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: float | None = None,
+                 turned_sides: tuple[str, ...] = ()) -> list[dict]:
+    """Add scanned cards to a library. Returns the catalogue rows that were added.
+
+    ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
+    ("front", "back") are turned by 180 degrees once they are cropped to the card.
+    """
+    fallback_dpi = dpi
     check_batch_name(batch)
     catalogue_path = library / CATALOGUE_FILE
     existing = _read_catalogue(catalogue_path)
@@ -185,7 +258,12 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str) -> list[
                 continue
             with Image.open(source) as image:
                 dpi = scans.stated_dpi(image)
+                if not dpi and fallback_dpi:
+                    dpi = fallback_dpi
+                    image.info["dpi"] = (dpi, dpi)
                 card, note = isolate_card(image)
+            if side in turned_sides and not note:
+                card = card.rotate(180)
             file_name = f"{card_id}_{side}.jpg"
             card.save(image_dir / file_name, quality=95, **({"dpi": (dpi, dpi)} if dpi else {}))
             row[f"{side}_file"] = f"images/{batch}/{file_name}"
@@ -196,8 +274,10 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str) -> list[
         row["note"] = "; ".join(notes)
         rows.append(row)
 
+    # a catalogue that other commands have added columns to keeps its own columns
+    columns = list(existing[0]) if existing else CATALOGUE_COLUMNS
     with open(catalogue_path, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=CATALOGUE_COLUMNS, restval="")
+        writer = csv.DictWriter(f, fieldnames=columns, restval="")
         if not existing:
             writer.writeheader()
         writer.writerows(rows)
@@ -214,14 +294,22 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
-                      single_sided: bool = False, driver_crop: bool = True,
-                      extra_options: tuple[str, ...] = ()) -> list[dict]:
-    """Scan the cards in the feeder and add them to a library."""
+                      single_sided: bool = False, driver_crop: bool = False,
+                      extra_options: tuple[str, ...] = (),
+                      scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM,
+                      flip: bool = False) -> list[dict]:
+    """Scan the cards in the feeder and add them to a library.
+
+    A card that is fed sideways has its top at one side of the scan of its front and at the other
+    side of the scan of its back, so turning both the same way leaves one of them upside down:
+    the front, unless ``flip`` says that the cards were loaded the other way round.
+    """
     check_batch_name(batch)   # before the scan, so that a typo does not cost a feeder load
     with tempfile.TemporaryDirectory() as temporary:
         pages = scan_pages(Path(temporary), resolution, device, duplex=not single_sided,
-                           driver_crop=driver_crop, extra_options=extra_options)
-        return import_cards(pair_scans(pages, single_sided), library, batch)
+                           driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm)
+        return import_cards(pair_scans(pages, single_sided), library, batch, dpi=resolution,
+                            turned_sides=("back",) if flip else ("front",))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -233,11 +321,22 @@ def main(argv: list[str] | None = None) -> None:
                         help="Import the scans in this folder instead of driving the scanner")
     parser.add_argument("--single_sided", action="store_true", help="The scans show fronts only")
     parser.add_argument("--resolution", type=int, default=DEFAULT_RESOLUTION,
-                        help="Scan resolution in dpi when driving the scanner")
+                        help=f"Scan resolution in dpi when driving the scanner (default: {DEFAULT_RESOLUTION}, the "
+                             "highest at which the FF-680W feeds at its fast speed)")
     parser.add_argument("--device", default=None,
-                        help="SANE device name of the scanner (see: scanimage -L); default: the first one found")
-    parser.add_argument("--no_driver_crop", action="store_true",
-                        help="Do not ask the scanner driver to straighten and crop the cards")
+                        help="SANE device name of the scanner (see: scanimage -L); default: the first Epson "
+                             "document scanner, else the first scanner found")
+    parser.add_argument("--scan_area", type=float, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                        default=DEFAULT_SCAN_AREA_MM,
+                        help="Width and height in mm of the area that is scanned, centred on the feeder "
+                             "(default: %(default)s, a card fed sideways)")
+    parser.add_argument("--full_area", action="store_true",
+                        help="Scan the scanner's whole area instead of --scan_area (much slower)")
+    parser.add_argument("--flip", action="store_true",
+                        help="The cards were loaded the other way round: use this when the fronts come out "
+                             "upside down")
+    parser.add_argument("--driver_crop", action="store_true",
+                        help="Ask the scanner driver to straighten and crop the cards")
     parser.add_argument("--scanimage_option", action="append", default=[],
                         help="Extra option passed on to scanimage, e.g. --scanimage_option=--depth=8 (repeatable)")
     args = parser.parse_args(argv)
@@ -247,7 +346,8 @@ def main(argv: list[str] | None = None) -> None:
             rows = import_folder(args.from_folder, args.library, args.batch, args.single_sided)
         else:
             rows = scan_into_library(args.library, args.batch, args.resolution, args.device, args.single_sided,
-                                     not args.no_driver_crop, tuple(args.scanimage_option))
+                                     args.driver_crop, tuple(args.scanimage_option),
+                                     None if args.full_area else tuple(args.scan_area), args.flip)
     except CaptureError as error:
         raise SystemExit(str(error)) from error
 

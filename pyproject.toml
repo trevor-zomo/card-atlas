@@ -32,6 +32,7 @@ card-grading-crop = "card_grading.cropping:main"
 card-grading-flip = "card_grading.augmentation:main"
 card-grading-train = "card_grading.training:main"
 card-grading-scan = "card_grading.capture:main"
+card-grading-identify = "card_grading.identify:main"
 card-grading-split-scan = "card_grading.scans:main"
 card-grading-assess = "card_grading.assess:main"
 
