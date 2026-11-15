@@ -105,9 +105,19 @@ card-grading-identify --library ./my_cards
   Qwen2.5-VL-7B read all 24 cards of a test box of 1981 Fleer correctly, at about 1.2 seconds per card on an
   NVIDIA DGX Spark. Qwen3-VL-8B reads as well, but vLLM 0.20 stops with an error when it is sent several cards
   at once.
+- Reading a card takes several questions to the model, about 4 seconds per card on one DGX Spark. Name several
+  servers to share the work: `--url http://localhost:8001,http://localhost:8002`.
 - Backs are often printed sideways, and the model misreads sideways text (it takes the batting average for the
   card number). So it is first shown each back turned different ways and asked which is the right way up.
   `--back_rotation 270` (or 0, 90, 180) skips that when you know how the backs of a box have to be turned.
+- A card that was fed the other way round is upside down in the library. The model is asked about the front in
+  the same way, and both images of such a card are turned the right way up (`--keep_images` leaves them).
+- Cards that are worth a closer look raise an alert: every card that matches the library's `watchlist.csv` is
+  listed at the end (`ALERT: box01-0007  1981-FLEER-57-RYAN  -  ...`) and marked in the `alert` column. Each line
+  of the watchlist is a rule with a `reason`; fill in `year`, `brand` and `card_number` for one particular card,
+  or only `player` (a surname is enough) for every card of a player. A library without a watchlist gets a
+  starter list of well-known players. It is not a price guide: being on it says nothing about what a card is
+  worth. Edit it and run the command again: the cards are not read again, only the alerts are brought up to date.
 - The name is read on both sides. A card whose surname differs between front and back, or on which something
   could not be read, gets no code; the `identify_note` column says what needs a look.
 

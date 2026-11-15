@@ -46,6 +46,11 @@ def test_what_cannot_be_read_leaves_the_card_without_a_code():
     assert row["card_code"] == "" and row["card_number"] == ""
     assert row["identify_note"] == "no year could be read; no card number could be read"
 
+    # the code holds neither team nor position: a special card without them still gets one
+    row = identify.identity(FRONT | {"position": "", "team": ""}, BACK | {"team": ""})
+    assert row["card_code"] == "1981-FLEER-371-NICOSIA"
+    assert row["identify_note"] == "no team could be read; no player position could be read"
+
 
 def make_library(tmp_path, cards=2):
     library = tmp_path / "library"
@@ -54,6 +59,7 @@ def make_library(tmp_path, cards=2):
     for number in range(1, cards + 1):
         for suffix in ("", "_b"):
             image = Image.new("RGB", (750, 1050), (200, 40, 40))
+            image.paste((255, 255, 255), (0, 0, 60, 60))   # the top left corner of the card
             image.save(folder / f"box_{number:04d}{suffix}.jpg", dpi=(300, 300))
     capture.import_folder(folder, library, "box01")
     return library, folder
@@ -65,11 +71,16 @@ def read_catalogue(library):
 
 
 def fake_model(monkeypatch, upright_rotation=270):
-    """Stands in for the model server: knows which way up a back is by its size, and reads every card the same."""
+    """Stands in for the model server: knows which way up a back is by its size, and reads every card the same.
+
+    A front is the right way up when its top left corner is white.
+    """
     questions = []
 
     def ask(images, prompt, schema, url, model):
         questions.append(prompt)
+        if prompt == identify.FRONT_UPRIGHT_PROMPT:
+            return {"upright": "first" if images[0].getpixel((5, 5))[0] > 200 else "second"}
         if prompt == identify.UPRIGHT_PROMPT:
             # the backs are stored in portrait; turned by 90 or 270 degrees they are landscape, and
             # the pretend text is the right way up in the one that the test names
@@ -80,6 +91,7 @@ def fake_model(monkeypatch, upright_rotation=270):
             return {"upright": "first"}
         if prompt == identify.BACK_PROMPT:
             assert images[0].width > images[0].height   # the back is read turned to landscape
+            assert images[0].width == round(1050 * identify.READ_SCALE)   # and enlarged
             return BACK
         return FRONT
 
@@ -97,8 +109,8 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     # the scan columns are kept, among them the card's position in its batch
     assert (rows[1]["card_id"], rows[1]["status"], rows[1]["position"]) == ("box01-0002", "ok", "2")
     assert rows[1]["player_position"] == "Catcher"
-    # per card: three comparisons to find the way up of the back, and one question per side
-    assert questions.count(identify.UPRIGHT_PROMPT) == 6
+    # per card: is the front upside down, three comparisons to find the way up of the back, one question per side
+    assert questions.count(identify.FRONT_UPRIGHT_PROMPT) == 2 and questions.count(identify.UPRIGHT_PROMPT) == 6
     assert questions.count(identify.FRONT_PROMPT) == questions.count(identify.BACK_PROMPT) == 2
 
     # cards that were identified are not read again, unless asked for
@@ -106,7 +118,7 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     identify.main(["--library", str(library)])
     assert questions == []
     identify.main(["--library", str(library), "--redo", "--back_rotation", "270", "--workers", "1"])
-    assert questions.count(identify.UPRIGHT_PROMPT) == 0 and len(questions) == 4
+    assert questions.count(identify.UPRIGHT_PROMPT) == 0 and len(questions) == 6
 
     # cards that are scanned later line up with the wider catalogue, and only they are read
     capture.import_folder(folder, library, "box01")
@@ -114,8 +126,30 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     assert [row["card_id"] for row in rows][2:] == ["box01-0003", "box01-0004"]
     assert rows[2]["card_code"] == "" and rows[2]["front_file"].endswith("box01-0003_front.jpg")
     questions.clear()
-    identify.main(["--library", str(library), "--back_rotation", "270"])
+    identify.main(["--library", str(library), "--back_rotation", "270", "--keep_images"])
     assert len(questions) == 4
+    assert all(row["card_code"] for row in read_catalogue(library))
+
+
+def test_cards_that_were_fed_the_other_way_round_are_turned(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path)
+    rows = read_catalogue(library)
+    for name in (rows[0]["front_file"], rows[0]["back_file"]):   # the first card is upside down
+        with Image.open(library / name) as image:
+            image.rotate(180).save(library / name, dpi=(300, 300))
+    fake_model(monkeypatch)
+
+    def corners(row):
+        found = []
+        for side in ("front_file", "back_file"):
+            with Image.open(library / row[side]) as image:
+                found.append((image.getpixel((5, 5))[0] > 200, round(image.info["dpi"][0])))
+        return found
+
+    identify.main(["--library", str(library), "--keep_images"])
+    assert corners(rows[0]) == [(False, 300)] * 2
+    identify.main(["--library", str(library), "--redo"])
+    assert corners(rows[0]) == corners(rows[1]) == [(True, 300)] * 2
     assert all(row["card_code"] for row in read_catalogue(library))
 
 
@@ -139,3 +173,77 @@ def test_problems_are_reported_plainly(tmp_path, monkeypatch):
     identify.main(["--library", str(library)])
     (row,) = read_catalogue(library)
     assert row["card_code"] == "" and row["identify_note"]
+
+
+def test_cards_on_the_watchlist_raise_an_alert(tmp_path, monkeypatch, capsys):
+    library, _ = make_library(tmp_path)
+    fake_model(monkeypatch)
+    identify.main(["--library", str(library), "--back_rotation", "270"])
+
+    # a library without a watchlist gets the starter list, which Steve Nicosia is not on
+    watchlist = library / identify.WATCHLIST_FILE
+    assert "NOLAN RYAN" in watchlist.read_text()
+    assert [row["alert"] for row in read_catalogue(library)] == ["", ""]
+    assert "0 card(s) on the watchlist" in capsys.readouterr().out
+
+    # rules: one card of one set, any card of a player (by surname), and rules that do not match
+    watchlist.write_text("year,brand,card_number,player,reason\n"
+                         "1981,Fleer,371,,first card of the box\n"
+                         ",,,nicosia,a favourite\n"
+                         "1981,Fleer,372,,the next card\n"
+                         "1982,,,NICOSIA,another year\n"
+                         ",,,STEVE CARLTON,another Steve\n"
+                         ",,,,a rule that says nothing\n")
+    identify.main(["--library", str(library)])   # nothing is read again, the watchlist is applied
+    assert [row["alert"] for row in read_catalogue(library)] == ["first card of the box; a favourite"] * 2
+    output = capsys.readouterr().out
+    assert "ALERT (seen before): box01-0001  1981-FLEER-371-NICOSIA  -  first card of the box; a favourite" in output
+    assert "2 card(s) on the watchlist" in output
+
+    # taking a card off the watchlist takes the alert away
+    watchlist.write_text("year,brand,card_number,player,reason\n")
+    identify.main(["--library", str(library)])
+    assert [row["alert"] for row in read_catalogue(library)] == ["", ""]
+
+
+def test_alert_matching():
+    card = {"year": "1989", "brand": "UPPER DECK", "card_number": "1", "player": "KEN GRIFFEY JR."}
+
+    def rule(**fields):
+        return [dict.fromkeys(identify.WATCHLIST_COLUMNS, "") | fields]
+
+    assert identify.alert_for(card, rule(player="Ken Griffey", reason="star")) == "star"
+    assert identify.alert_for(card, rule(brand="Upper Deck", card_number="1")) == "on the watchlist"
+    assert identify.alert_for(card, rule(player="Ken Griffey Sr")) == ""
+    assert identify.alert_for(card, rule(card_number="11")) == ""
+    assert identify.alert_for(card | {"player": ""}, rule(player="Griffey")) == ""
+    # a name that was misread by one letter still raises the alert; short names have to be exact
+    assert identify.alert_for(card | {"player": "TOM SEAVR"}, rule(player="Tom Seaver", reason="star")) == "star"
+    assert identify.alert_for(card | {"player": "TOM SEAVEER"}, rule(player="Seaver", reason="star")) == "star"
+    assert identify.alert_for(card | {"player": "TOM WEAVER"}, rule(player="Seaver", reason="star")) == "star"
+    assert identify.alert_for(card | {"player": "TOM BEAVERS"}, rule(player="Seaver")) == ""
+    assert identify.alert_for(card | {"player": "PETE ROSS"}, rule(player="Pete Rose")) == ""
+
+
+def test_questions_are_spread_over_several_servers(monkeypatch):
+    asked = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *args):
+            return b'{"choices": [{"message": {"content": "{\\"upright\\": \\"first\\"}"}}]}'
+
+    def urlopen(request, timeout):
+        asked.append(request.full_url)
+        return Response()
+
+    monkeypatch.setattr(identify.urllib.request, "urlopen", urlopen)
+    image = Image.new("RGB", (40, 40))
+    for _ in range(4):
+        identify._ask([image], "question", identify.UPRIGHT_SCHEMA, "http://one:8001/, http://two:8001", "card-reader")
+    assert asked == ["http://one:8001/v1/chat/completions", "http://two:8001/v1/chat/completions"] * 2
