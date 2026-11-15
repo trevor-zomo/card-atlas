@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Card Library</title>
+<style>
+:root {
+  --bg: #f4f2ee; --panel: #ffffff; --ink: #1d1f23; --muted: #6a6f78; --line: #dedad2;
+  --accent: #1f6f54; --accent-ink: #ffffff; --warn: #b4540a; --alert: #a3262e; --chip: #ece8e0;
+  --shadow: 0 1px 2px rgba(0,0,0,.06), 0 6px 20px rgba(0,0,0,.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #15171a; --panel: #1e2125; --ink: #e9e7e2; --muted: #9a9fa8; --line: #32363c;
+    --accent: #4fb892; --accent-ink: #0c1512; --warn: #e79a4d; --alert: #ef7b82; --chip: #2a2e34;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.3); }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+h1 { font-size: 18px; margin: 0; letter-spacing: -.01em; }
+#library { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#stats { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.stat { background: var(--chip); border-radius: 999px; padding: 3px 10px; font-size: 12px; }
+.stat b { font-variant-numeric: tabular-nums; }
+.layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 18px; padding: 18px 20px; align-items: start; }
+@media (max-width: 860px) { .layout { grid-template-columns: 1fr; padding: 14px 16px; } }
+aside { display: grid; gap: 12px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.panel h2 { font-size: 13px; margin: 0 0 2px; text-transform: uppercase; letter-spacing: .06em; }
+.panel p { margin: 2px 0 10px; color: var(--muted); font-size: 12px; }
+label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; }
+label.check { display: flex; gap: 7px; align-items: center; color: var(--ink); margin: 6px 0; }
+input[type=text], input[type=number], select, textarea {
+  width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--ink); font: inherit; }
+textarea { resize: vertical; min-height: 54px; }
+input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button { font: inherit; padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+button.big { width: 100%; padding: 12px; font-size: 15px; margin-top: 10px; }
+button.wide { width: 100%; margin-top: 10px; }
+details.more { margin-top: 10px; font-size: 12px; }
+details.more summary { cursor: pointer; color: var(--muted); }
+#job { display: none; margin-bottom: 14px; border-left: 4px solid var(--accent); }
+#job.failed { border-left-color: var(--alert); }
+#job .row { display: flex; gap: 10px; align-items: center; }
+#job .text { flex: 1; min-width: 0; }
+#job pre { margin: 8px 0 0; max-height: 180px; overflow: auto; font-size: 11.5px; color: var(--muted); white-space: pre-wrap; }
+.spinner { width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+.toolbar input { flex: 1 1 180px; }
+.toolbar select { width: auto; flex: 0 1 auto; }
+#count { color: var(--muted); font-size: 12px; margin-left: auto; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 0; text-align: left; overflow: hidden; display: flex; flex-direction: column; }
+.card:hover { box-shadow: var(--shadow); }
+.card .thumb { aspect-ratio: 5 / 7; background: var(--chip); display: block; width: 100%; object-fit: contain; }
+.card .info { padding: 7px 9px 9px; min-width: 0; }
+.card .name { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .sub { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; min-height: 18px; }
+.badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--chip); white-space: nowrap; }
+.badge.alert { background: var(--alert); color: #fff; }
+.badge.warn { background: var(--warn); color: #fff; }
+.badge.grade { background: var(--accent); color: var(--accent-ink); }
+#empty { color: var(--muted); padding: 40px 10px; text-align: center; }
+#more { display: none; margin: 14px auto; }
+.hist { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; align-items: end; height: 54px; margin-top: 6px; }
+.hist div { background: var(--accent); border-radius: 2px 2px 0 0; min-height: 2px; opacity: .85; }
+.histlabels { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; font-size: 10px; color: var(--muted); text-align: center; }
+#shade { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; }
+#detail { position: fixed; top: 0; right: 0; bottom: 0; width: min(780px, 100%); background: var(--panel); border-left: 1px solid var(--line);
+  box-shadow: var(--shadow); display: none; flex-direction: column; }
+#detail .top { display: flex; gap: 8px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+#detail .top .title { flex: 1; min-width: 0; }
+#detail .top .code { font-weight: 700; overflow-wrap: anywhere; }
+#detail .top .id { color: var(--muted); font-size: 12px; }
+#detail .body { overflow: auto; padding: 14px; }
+.sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.side { text-align: center; }
+.side img { max-width: 100%; max-height: 46vh; border-radius: 6px; background: var(--chip); }
+.side .none { aspect-ratio: 5 / 7; display: grid; place-items: center; color: var(--muted); background: var(--chip); border-radius: 6px; }
+.side .tools { display: flex; gap: 6px; justify-content: center; margin-top: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+.side .tools button { padding: 3px 8px; font-size: 12px; }
+.facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 2px; }
+.notice { margin: 8px 0 0; padding: 7px 10px; border-radius: 7px; font-size: 12.5px; background: var(--chip); }
+.notice.alert { border-left: 3px solid var(--alert); }
+.notice.warn { border-left: 3px solid var(--warn); }
+.form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 10px; margin-top: 6px; }
+.form .w2 { grid-column: span 2; } .form .w4 { grid-column: span 4; }
+@media (max-width: 560px) { .form { grid-template-columns: 1fr 1fr; } .form .w4 { grid-column: span 2; } .sides { gap: 8px; } }
+h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; margin: 18px 0 0; color: var(--muted); }
+.grades { display: grid; grid-template-columns: repeat(11, 1fr); gap: 4px; margin-top: 6px; }
+.grades button { padding: 7px 0; }
+.grades button.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 700; }
+#saved { font-size: 12px; color: var(--muted); min-width: 60px; text-align: right; }
+a { color: var(--accent); }
+#toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 9px 14px;
+  border-radius: 8px; display: none; max-width: 90vw; font-size: 13px; z-index: 5; }
+kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Card Library</h1>
+  <span id="library"></span>
+  <div id="stats"></div>
+</header>
+
+<div class="layout">
+  <aside>
+    <section class="panel">
+      <h2>Scan</h2>
+      <p>Load the feeder (cards sideways, long edge first), then scan. The same batch name continues its numbering.</p>
+      <label for="batch">Batch (the box the cards are in)</label>
+      <input type="text" id="batch" list="batches" placeholder="box01" autocomplete="off">
+      <datalist id="batches"></datalist>
+      <button class="primary big" id="scan">Scan feeder</button>
+      <div id="noscanner" class="notice warn" hidden>scanimage (SANE) was not found, so the scanner cannot be driven from here. Import a folder of scans instead.</div>
+      <details class="more">
+        <summary>Options and importing a folder</summary>
+        <label for="resolution">Resolution</label>
+        <select id="resolution"><option value="300">300 dpi (fast)</option><option value="600">600 dpi (more detail, 4x slower)</option></select>
+        <label class="check"><input type="checkbox" id="flip"> Fronts come out upside down (flip)</label>
+        <label class="check"><input type="checkbox" id="single"> Fronts only</label>
+        <label for="folder">Folder of scans to import instead</label>
+        <input type="text" id="folder" placeholder="~/Pictures/FastFoto">
+        <button class="wide" id="import">Import folder</button>
+      </details>
+    </section>
+
+    <section class="panel">
+      <h2>Identify</h2>
+      <p id="identifyinfo">The vision model reads player, year, maker and number off each card.</p>
+      <button class="primary wide" id="identify">Identify cards</button>
+      <details class="more">
+        <summary>Model server</summary>
+        <label for="url">Server address</label>
+        <input type="text" id="url">
+        <label for="vmodel">Model name</label>
+        <input type="text" id="vmodel">
+        <label class="check"><input type="checkbox" id="redo"> Read cards again that were read before</label>
+      </details>
+    </section>
+
+    <section class="panel">
+      <h2>Assess</h2>
+      <p>Measures the centring of every front; with a trained model it also estimates the grade.</p>
+      <label for="gmodel">Grade model</label>
+      <select id="gmodel"></select>
+      <button class="wide" id="assess">Assess cards</button>
+    </section>
+
+    <section class="panel">
+      <h2>Train</h2>
+      <p id="traininfo"></p>
+      <div class="hist" id="hist"></div>
+      <div class="histlabels" id="histlabels"></div>
+      <label for="epochs">Fine-tuning epochs</label>
+      <input type="number" id="epochs" value="15" min="1" max="200">
+      <button class="wide" id="train">Train grade model</button>
+    </section>
+  </aside>
+
+  <main>
+    <section class="panel" id="job">
+      <div class="row">
+        <div class="spinner" id="jobspin"></div>
+        <div class="text"><b id="jobname"></b> <span id="jobmsg"></span></div>
+        <button id="jobcancel">Stop</button>
+        <button id="jobclose">Dismiss</button>
+      </div>
+      <pre id="joblog"></pre>
+    </section>
+
+    <div class="toolbar">
+      <input type="text" id="search" placeholder="Search player, team, code, category ..." autocomplete="off">
+      <select id="fbatch" aria-label="Batch"></select>
+      <select id="filter" aria-label="Filter">
+        <option value="">All cards</option>
+        <option value="review">Needs a look</option>
+        <option value="unidentified">Not identified</option>
+        <option value="alert">On the watchlist</option>
+        <option value="ungraded">No grade of my own</option>
+        <option value="graded">Has a grade of my own</option>
+        <option value="novalue">No value yet</option>
+      </select>
+      <select id="sort" aria-label="Sort">
+        <option value="scan">Scan order</option>
+        <option value="newest">Newest first</option>
+        <option value="value">Value, highest first</option>
+        <option value="player">Player</option>
+        <option value="year">Year</option>
+        <option value="grade">Grade, highest first</option>
+        <option value="centering">Centring, worst first</option>
+      </select>
+      <span id="count"></span>
+    </div>
+    <div id="grid"></div>
+    <div id="empty" hidden></div>
+    <button id="more">Show more</button>
+  </main>
+</div>
+
+<div id="shade"></div>
+<section id="detail" role="dialog" aria-label="Card">
+  <div class="top">
+    <button id="prev" title="Previous card (left arrow)">&larr;</button>
+    <button id="next" title="Next card (right arrow)">&rarr;</button>
+    <div class="title"><div class="code" id="dcode"></div><div class="id" id="did"></div></div>
+    <span id="saved"></span>
+    <button id="close" title="Close (Esc)">Close</button>
+  </div>
+  <div class="body">
+    <div class="sides" id="sides"></div>
+    <div class="facts" id="facts"></div>
+    <div id="notices"></div>
+
+    <h3>My grade <span style="text-transform:none;letter-spacing:0">&mdash; used to train the model; keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span></h3>
+    <div class="grades" id="grades"></div>
+
+    <h3>Value and rarity</h3>
+    <div class="form">
+      <div><label for="f_value">Value ($)</label><input type="text" id="f_value" inputmode="decimal" data-field="value"></div>
+      <div><label for="f_rarity">Rarity</label><input type="text" id="f_rarity" list="rarities" data-field="rarity"></div>
+      <div class="w2"><label for="f_category">Category</label><input type="text" id="f_category" list="categories" data-field="category"></div>
+      <div class="w4" id="lookup" style="margin-top:8px;font-size:12.5px"></div>
+    </div>
+    <datalist id="rarities"></datalist>
+    <datalist id="categories"></datalist>
+
+    <h3>What the card is</h3>
+    <div class="form">
+      <div class="w2"><label for="f_player">Player</label><input type="text" id="f_player" data-field="player"></div>
+      <div><label for="f_year">Year</label><input type="text" id="f_year" inputmode="numeric" data-field="year"></div>
+      <div><label for="f_card_number">Card number</label><input type="text" id="f_card_number" data-field="card_number"></div>
+      <div><label for="f_brand">Maker</label><input type="text" id="f_brand" data-field="brand"></div>
+      <div><label for="f_team">Team</label><input type="text" id="f_team" data-field="team"></div>
+      <div><label for="f_player_position">Position</label><input type="text" id="f_player_position" data-field="player_position"></div>
+      <div><label for="f_status">Scan</label><select id="f_status" data-field="status"><option value="ok">ok</option><option value="needs_review">needs a look</option></select></div>
+      <div class="w4"><label for="f_note">Note</label><textarea id="f_note" data-field="note"></textarea></div>
+    </div>
+  </div>
+</section>
+<div id="toast" role="status"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function h(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props || {});
+  for (const child of children.flat()) if (child != null && child !== false) node.append(child);
+  return node;
+}
+const RARITIES = ["Common", "Uncommon", "Rare", "Very rare", "One of a kind"];
+const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error card", "Duplicate"];
+const PAGE = 300;
+
+let state = { cards: [], models: [], defaults: {} };
+let view = [];          // the cards that the grid shows, in order
+let shown = PAGE;
+let selected = null;    // card_id of the open card
+let turns = {};         // card_id -> number of times an image was turned (makes the browser load it again)
+let pollTimer = null, lastJob = null, dismissed = 0, toastTimer = null;
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} :
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await response.json().catch(() => ({ error: response.statusText }));
+  if (!response.ok) throw new Error(data && data.error || response.statusText);
+  return data;
+}
+function toast(text) {
+  $("toast").textContent = text; $("toast").style.display = "block";
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").style.display = "none", 4500);
+}
+const remember = (key, fallback) => { try { return localStorage.getItem("cards." + key) ?? fallback; } catch { return fallback; } };
+const store = (key, value) => { try { localStorage.setItem("cards." + key, value); } catch {} };
+const money = amount => "$" + amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("/").map(encodeURIComponent).join("/") +
+  "?" + (width ? "w=" + width + "&" : "") + "t=" + (turns[card.card_id] || 0);
+
+async function refresh() {
+  state = await api("/api/state");
+  render();
+  watchJob(state.job);
+}
+
+function render() {
+  const cards = state.cards;
+  $("library").textContent = state.library;
+  const value = cards.reduce((sum, card) => sum + (parseFloat(card.value) || 0), 0);
+  const stats = [["cards", cards.length], ["identified", cards.filter(card => card.card_code).length],
+    ["need a look", cards.filter(needsLook).length], ["on watchlist", cards.filter(card => card.alert).length],
+    ["graded by me", cards.filter(card => card.own_grade).length], ["value", money(value)]];
+  $("stats").replaceChildren(...stats.map(([name, number]) => h("span", { className: "stat" }, h("b", {}, String(number)), " " + name)));
+
+  const batches = [...new Set(cards.map(card => card.batch))];
+  $("batches").replaceChildren(...batches.map(batch => h("option", { value: batch })));
+  if (!$("batch").value) $("batch").value = remember("batch", "") || batches[batches.length - 1] || "";
+  const chosen = $("fbatch").value;
+  $("fbatch").replaceChildren(h("option", { value: "" }, "All batches"),
+    ...batches.map(batch => h("option", { value: batch }, `${batch} (${cards.filter(card => card.batch === batch).length})`)));
+  $("fbatch").value = batches.includes(chosen) ? chosen : "";
+  const options = (field, starters) => [...new Set([...starters, ...cards.map(card => card[field]).filter(Boolean)])]
+    .map(value => h("option", { value }));
+  $("rarities").replaceChildren(...options("rarity", RARITIES));
+  $("categories").replaceChildren(...options("category", CATEGORIES));
+
+  $("noscanner").hidden = state.scanner;
+  const unread = cards.filter(card => !card.card_code && !card.identify_note).length;
+  $("identifyinfo").textContent = unread ? `${unread} card(s) have not been read yet.` : "Every card has been read.";
+
+  const model = $("gmodel").value;
+  $("gmodel").replaceChildren(h("option", { value: "" }, "Centring only"), ...state.models.map(found =>
+    h("option", { value: found.path }, found.name + (found.exact != null ? ` (${Math.round(found.within_1 * 100)}% within 1 grade)` : ""))));
+  $("gmodel").value = state.models.some(found => found.path === model) ? model : "";
+
+  const counts = Array.from({ length: 10 }, (_, i) => cards.filter(card => card.own_grade === String(i + 1)).length);
+  const graded = counts.reduce((a, b) => a + b, 0), top = Math.max(1, ...counts);
+  $("hist").replaceChildren(...counts.map((count, i) => h("div", { title: `Grade ${i + 1}: ${count}`, style: `height:${Math.max(4, 100 * count / top)}%;${count ? "" : "opacity:.2"}` })));
+  $("histlabels").replaceChildren(...counts.map((_, i) => h("span", {}, String(i + 1))));
+  const needed = state.defaults.min_graded || 20;
+  $("traininfo").textContent = !state.tensorflow
+    ? `Training needs TensorFlow (pip install -e ".[train]"). You can already grade cards: ${graded} graded so far.`
+    : graded < needed ? `Open cards and give them your own grade: ${graded} of at least ${needed} graded. A model that is any good needs hundreds, spread over the grades.`
+    : `${graded} cards graded by you. A model that is any good needs hundreds, spread over the grades.`;
+  $("train").disabled = !state.tensorflow || graded < needed;
+  renderGrid();
+  if (selected) cards.some(card => card.card_id === selected) ? fillDetail(false) : closeDetail();
+}
+
+const needsLook = card => card.status === "needs_review" || (!card.card_code && !!card.identify_note);
+
+function renderGrid() {
+  const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const batch = $("fbatch").value, filter = $("filter").value;
+  const tests = { review: needsLook, unidentified: card => !card.card_code, alert: card => card.alert,
+    ungraded: card => !card.own_grade, graded: card => card.own_grade, novalue: card => !card.value };
+  view = state.cards.filter(card => (!batch || card.batch === batch) && (!filter || tests[filter](card)) &&
+    words.every(word => [card.card_id, card.card_code, card.player, card.team, card.brand, card.year, card.category, card.rarity, card.note]
+      .some(text => (text || "").toLowerCase().includes(word))));
+  const grade = card => Number(card.own_grade || card.grade_estimate || 0);
+  const sorts = { newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || b.position - a.position,
+    value: (a, b) => (parseFloat(b.value) || 0) - (parseFloat(a.value) || 0),
+    player: (a, b) => (a.player || "￿").localeCompare(b.player || "￿"),
+    year: (a, b) => (a.year || "9999").localeCompare(b.year || "9999"),
+    grade: (a, b) => grade(b) - grade(a),
+    centering: (a, b) => Number(b.centering_worst || 0) - Number(a.centering_worst || 0) };
+  if (sorts[$("sort").value]) view.sort(sorts[$("sort").value]);
+
+  $("count").textContent = `${view.length} of ${state.cards.length}`;
+  $("grid").replaceChildren(...view.slice(0, shown).map(tile));
+  $("more").style.display = view.length > shown ? "block" : "none";
+  $("empty").hidden = view.length > 0;
+  $("empty").textContent = state.cards.length ? "No card matches." : "The library is empty. Load the feeder and press Scan feeder.";
+}
+
+function tile(card) {
+  const badges = [];
+  if (card.alert) badges.push(h("span", { className: "badge alert", title: card.alert }, "watchlist"));
+  if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "needs a look"));
+  if (card.own_grade) badges.push(h("span", { className: "badge grade", title: "My grade" }, "grade " + card.own_grade));
+  else if (card.grade_estimate) badges.push(h("span", { className: "badge", title: "Estimated by the model" }, "est. " + card.grade_estimate));
+  if (card.value) badges.push(h("span", { className: "badge" }, money(parseFloat(card.value))));
+  if (card.rarity) badges.push(h("span", { className: "badge" }, card.rarity));
+  return h("button", { className: "card", onclick: () => openDetail(card.card_id) },
+    card.front_file ? h("img", { className: "thumb", loading: "lazy", alt: "", src: imageUrl(card, "front", 360) }) : h("div", { className: "thumb" }),
+    h("div", { className: "info" },
+      h("div", { className: "name" }, card.player || card.card_id),
+      h("div", { className: "sub" }, [card.year, card.brand, card.card_number && "#" + card.card_number].filter(Boolean).join(" ") || card.card_id),
+      h("div", { className: "badges" }, badges)));
+}
+
+const current = () => state.cards.find(card => card.card_id === selected);
+
+function openDetail(cardId) {
+  selected = cardId;
+  $("detail").style.display = "flex"; $("shade").style.display = "block";
+  $("saved").textContent = "";
+  fillDetail(true);
+}
+function closeDetail() {
+  selected = null;
+  $("detail").style.display = "none"; $("shade").style.display = "none";
+}
+function step(by) {
+  const index = view.findIndex(card => card.card_id === selected);
+  const next = view[index + by];
+  if (index >= 0 && next) openDetail(next.card_id);
+}
+
+// fields: also fill the form in (when another card is opened); otherwise only what cannot be typed into
+function fillDetail(fields) {
+  const card = current();
+  if (!card) return;
+  $("dcode").textContent = card.card_code || card.player || "Not identified";
+  $("did").textContent = `${card.card_id} · scanned ${(card.scanned_at || "").replace("T", " ")}` + (card.dpi ? ` · ${card.dpi} dpi` : "");
+  const index = view.findIndex(other => other.card_id === selected);
+  $("prev").disabled = index <= 0; $("next").disabled = index < 0 || index >= view.length - 1;
+
+  $("sides").replaceChildren(...["front", "back"].map(side => h("div", { className: "side" },
+    card[side + "_file"] ? h("img", { alt: side, src: imageUrl(card, side, 900) }) : h("div", { className: "none" }, `no ${side}`),
+    h("div", { className: "tools" }, side, card[side + "_file"] && [
+      h("button", { title: "Turn a quarter turn clockwise", onclick: () => rotate(side, 90) }, "↻ 90°"),
+      h("button", { title: "Turn upside down", onclick: () => rotate(side, 180) }, "180°")]))));
+
+  const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code).length : 0;
+  const facts = [
+    card.centering_worst ? `centring ${card.centering_left_right} left/right, ${card.centering_top_bottom} top/bottom` : "centring not measured",
+    card.grade_estimate && `model estimates grade ${card.grade_estimate} (${Math.round(card.grade_confidence * 100)}% sure)`,
+    copies > 1 && `${copies} copies in the library`];
+  $("facts").replaceChildren(...facts.filter(Boolean).map(text => h("span", { className: "badge" }, text)));
+  $("notices").replaceChildren(
+    card.alert ? h("div", { className: "notice alert" }, "On the watchlist: " + card.alert) : "",
+    card.identify_note ? h("div", { className: "notice warn" }, "Reading: " + card.identify_note) : "",
+    card.status === "needs_review" && card.note ? h("div", { className: "notice warn" }, "Scan: " + card.note) : "");
+
+  $("grades").replaceChildren(...Array.from({ length: 10 }, (_, i) => String(i + 1)).map(grade =>
+    h("button", { className: card.own_grade === grade ? "on" : "", onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
+    h("button", { title: "Remove my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "–"));
+
+  const query = [card.year, card.brand, card.card_number && "#" + card.card_number, card.player].filter(Boolean).join(" ");
+  $("lookup").replaceChildren(...(query ? [
+    "Look up what it sells for: ",
+    h("a", { target: "_blank", rel: "noopener", href: "https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=" + encodeURIComponent(query) }, "sold listings on eBay"),
+    " · ",
+    h("a", { target: "_blank", rel: "noopener", href: "https://www.psacard.com/auctionprices/search?q=" + encodeURIComponent(query) }, "PSA auction prices")]
+    : ["Identify the card to look its prices up."]));
+
+  for (const input of document.querySelectorAll("#detail [data-field]"))
+    if (fields || document.activeElement !== input) input.value = card[input.dataset.field] || (input.dataset.field === "status" ? "ok" : "");
+}
+
+async function save(changes) {
+  const cardId = selected;
+  $("saved").textContent = "Saving ...";
+  try {
+    replaceCard(await api("/api/card/" + encodeURIComponent(cardId), changes));
+    $("saved").textContent = "Saved";
+  } catch (error) {
+    $("saved").textContent = "Not saved";
+    toast(error.message);
+    if (selected === cardId) fillDetail(true);
+  }
+}
+function replaceCard(card) {
+  const index = state.cards.findIndex(other => other.card_id === card.card_id);
+  if (index >= 0) state.cards[index] = card;
+  render();
+}
+async function rotate(side, degrees) {
+  const cardId = selected;
+  try {
+    const card = await api(`/api/card/${encodeURIComponent(cardId)}/rotate`, { side, degrees });
+    turns[cardId] = (turns[cardId] || 0) + 1;
+    replaceCard(card);
+  } catch (error) { toast(error.message); }
+}
+
+// ---- jobs
+function watchJob(job) {
+  lastJob = job;
+  const visible = job && (job.state === "running" || job.number !== dismissed);
+  $("job").style.display = visible ? "block" : "none";
+  if (visible) {
+    $("job").className = "panel" + (job.state === "failed" ? " failed" : "");
+    $("jobspin").style.display = job.state === "running" ? "block" : "none";
+    $("jobname").textContent = job.name + (job.state === "running" ? " is running" : job.state === "failed" ? " failed:" : ":");
+    $("jobmsg").textContent = job.message;
+    $("joblog").textContent = job.log.slice(-40).join("\n");
+    $("joblog").style.display = job.log.length ? "block" : "none";
+    $("joblog").scrollTop = $("joblog").scrollHeight;
+    $("jobcancel").style.display = job.cancellable ? "inline-block" : "none";
+    $("jobclose").style.display = job.state === "running" ? "none" : "inline-block";
+  }
+  const running = !!job && job.state === "running";
+  for (const id of ["scan", "import", "identify", "assess"]) $(id).disabled = running;
+  $("scan").disabled = running || !state.scanner;
+  if (running) $("train").disabled = true;
+  clearTimeout(pollTimer);
+  if (running) pollTimer = setTimeout(async () => {
+    try {
+      const next = await api("/api/job");
+      next && next.state !== "running" ? await refresh() : watchJob(next);
+    } catch { watchJob(job); }
+  }, 1000);
+}
+async function run(path, options) {
+  try { watchJob(await api(path, options)); } catch (error) { toast(error.message); }
+}
+
+$("scan").onclick = () => { store("batch", $("batch").value.trim());
+  run("/api/scan", { batch: $("batch").value, resolution: Number($("resolution").value), flip: $("flip").checked, single_sided: $("single").checked }); };
+$("import").onclick = () => { store("batch", $("batch").value.trim());
+  run("/api/import", { batch: $("batch").value, folder: $("folder").value, single_sided: $("single").checked }); };
+$("identify").onclick = () => { store("url", $("url").value); store("vmodel", $("vmodel").value);
+  run("/api/identify", { url: $("url").value, model: $("vmodel").value, redo: $("redo").checked, batch: $("fbatch").value }); };
+$("assess").onclick = () => run("/api/assess", { model: $("gmodel").value, redo: true });
+$("train").onclick = () => run("/api/train", { epochs: Number($("epochs").value) });
+$("jobcancel").onclick = () => run("/api/cancel", {});
+$("jobclose").onclick = () => { dismissed = lastJob ? lastJob.number : 0; $("job").style.display = "none"; };
+
+for (const id of ["search", "fbatch", "filter", "sort"]) $(id).addEventListener("input", () => { shown = PAGE; renderGrid(); });
+$("more").onclick = () => { shown += PAGE; renderGrid(); };
+$("close").onclick = $("shade").onclick = closeDetail;
+$("prev").onclick = () => step(-1);
+$("next").onclick = () => step(1);
+for (const input of document.querySelectorAll("#detail [data-field]"))
+  input.addEventListener("change", () => { if ((current()[input.dataset.field] || "") !== input.value.trim()) save({ [input.dataset.field]: input.value }); });
+document.addEventListener("keydown", event => {
+  if (!selected || event.metaKey || event.ctrlKey || event.altKey) return;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  if (event.key === "Escape") typing ? document.activeElement.blur() : closeDetail();
+  else if (typing) return;
+  else if (event.key === "ArrowLeft") step(-1);
+  else if (event.key === "ArrowRight") step(1);
+  else if (/^[0-9]$/.test(event.key)) save({ own_grade: event.key === "0" ? "10" : event.key });
+});
+
+refresh().then(() => {
+  $("url").value = remember("url", state.defaults.url);
+  $("vmodel").value = remember("vmodel", state.defaults.model);
+}).catch(error => toast(error.message));
+</script>
+</body>
+</html>

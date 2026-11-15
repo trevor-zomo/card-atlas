@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "card-app",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["-m", "card_grading.app", "--library", "my_cards", "--no_browser"],
+      "port": 8765
+    }
+  ]
+}

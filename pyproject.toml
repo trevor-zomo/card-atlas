@@ -33,11 +33,15 @@ card-grading-flip = "card_grading.augmentation:main"
 card-grading-train = "card_grading.training:main"
 card-grading-scan = "card_grading.capture:main"
 card-grading-identify = "card_grading.identify:main"
+card-grading-app = "card_grading.app:main"
 card-grading-split-scan = "card_grading.scans:main"
 card-grading-assess = "card_grading.assess:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+card_grading = ["app_static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

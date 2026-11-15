@@ -126,6 +126,28 @@ Then assess the fronts:
 card-grading-assess --images ./my_cards/images --pattern "*_front.jpg" --output ./my_cards/assessment.csv
 ```
 
+### The app:
+```
+card-grading-app --library ./my_cards
+```
+opens the card library in the browser (http://localhost:8765), with a button for every step:
+- **Scan feeder** scans the cards in the feeder into the batch you name (or imports a folder of scans), and
+  measures the centring of the new cards.
+- **Identify cards** lets the vision model read the cards, as `card-grading-identify` does.
+- **Assess cards** measures the centring of every front and, with a trained model, estimates the grades.
+- **Train grade model** trains a model on the cards that you have given a grade of your own (at least 20; a model
+  that is any good needs hundreds, spread over the grades). The runs are kept in `<library>/models`, and their
+  models can then be chosen under Assess. Training needs the `.[train]` install.
+
+The cards can be searched, filtered (needs a look, not identified, on the watchlist, ...) and sorted. Opening a
+card shows both sides, and lets you correct what was read (the code and the watchlist alert follow), turn an image,
+and fill in your own grade (keys `1`-`9`, `0` for 10; the arrow keys go to the next card), what the card is worth,
+how rare it is and a category of your own. Value and rarity are yours to fill in: the app links to the sold
+listings on eBay and PSA's auction prices for the card, but looks no prices up itself. Everything is saved in
+`cards.csv`.
+
+The app has no login and only listens on this computer; `--host 0.0.0.0` opens it to your network.
+
 ### Assessing card images:
 Two commands turn flatbed scans or photos of loose cards into a spreadsheet:
 ```
@@ -205,6 +227,7 @@ src/card_grading/
     scans.py              cuts a scan of several cards into one image per card
     centering.py          measures how well a card's picture is centred between its borders
     assess.py             centring and estimated grade for a folder of card images
+    app.py                the app: scan, identify, assess, label and train from the browser
     augmentation.py       flipped copies of the training images
     training.py           ResNet-50 model, training and evaluation
 scripts/                  shell scripts that run the commands in bulk (dropout sweep, grid search, all grades)
