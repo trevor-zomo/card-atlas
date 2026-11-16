@@ -49,3 +49,15 @@ def test_card_without_a_plain_border_cannot_be_measured():
     assert measure_centering(Image.fromarray(noise)) is None
     assert measure_centering(Image.new("RGB", (500, 700), BORDER_COLOR)) is None   # no picture found
     assert measure_centering(Image.new("RGB", (20, 30), BORDER_COLOR)) is None     # too small
+
+
+def test_the_shadow_and_backing_around_a_scanned_card_are_not_its_border():
+    card = make_card(left=30, right=50, top=40, bottom=40)
+    # as the feeder scans show a card: a grey shadow along two sides, and outside that a strip of white backing
+    scan = Image.new("RGB", (card.width + 14, card.height + 14), (255, 255, 255))
+    scan.paste((150, 150, 155), (4, 4, scan.width, scan.height))
+    scan.paste(card, (0, 0))
+    scan = scan.transpose(Image.Transpose.FLIP_LEFT_RIGHT)   # the shadow and the backing are now at the left
+    centering = measure_centering(scan)
+    assert (centering.left, centering.right) == (50, 30)
+    assert (centering.top, centering.bottom) == (40, 40)

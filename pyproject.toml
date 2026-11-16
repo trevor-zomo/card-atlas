@@ -34,6 +34,8 @@ card-grading-train = "card_grading.training:main"
 card-grading-scan = "card_grading.capture:main"
 card-grading-identify = "card_grading.identify:main"
 card-grading-app = "card_grading.app:main"
+card-grading-prices = "card_grading.prices:main"
+card-grading-backup = "card_grading.backup:main"
 card-grading-split-scan = "card_grading.scans:main"
 card-grading-assess = "card_grading.assess:main"
 

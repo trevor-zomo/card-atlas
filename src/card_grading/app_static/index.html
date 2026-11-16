@@ -149,6 +149,17 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
     </section>
 
     <section class="panel">
+      <h2>Prices</h2>
+      <p id="priceinfo"></p>
+      <button class="wide" id="prices">Look up prices</button>
+      <label for="fee">Grading fee per card ($)</label>
+      <input type="number" id="fee" value="25" min="0" step="1">
+      <label for="mingain">Worth grading when a PSA 10 earns at least ($)</label>
+      <input type="number" id="mingain" value="50" min="0" step="5">
+      <label class="check"><input type="checkbox" id="priceredo"> Look up again the cards that have recent prices</label>
+    </section>
+
+    <section class="panel">
       <h2>Assess</h2>
       <p>Measures the centring of every front and finds cards that are in the library twice; with a trained model it also estimates the grade.</p>
       <label for="gmodel">Grade model</label>
@@ -164,6 +175,14 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
       <label for="epochs">Fine-tuning epochs</label>
       <input type="number" id="epochs" value="15" min="1" max="200">
       <button class="wide" id="train">Train grade model</button>
+    </section>
+
+    <section class="panel">
+      <h2>Backup</h2>
+      <p>Copies the library to another folder, such as an external disk. Only new and changed files are copied, and nothing is removed from the backup.</p>
+      <label for="backupto">Folder for the backup</label>
+      <input type="text" id="backupto" placeholder="/Volumes/Backup">
+      <button class="wide" id="backup">Back up library</button>
     </section>
   </aside>
 
@@ -189,6 +208,8 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
         <option value="ungraded">No grade of my own</option>
         <option value="graded">Has a grade of my own</option>
         <option value="novalue">No value yet</option>
+        <option value="worth">Worth grading</option>
+        <option value="priced">Has prices</option>
         <option value="undecided">Possible duplicates</option>
         <option value="rescans">Rescans (hidden elsewhere)</option>
       </select>
@@ -196,6 +217,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
         <option value="scan">Scan order</option>
         <option value="newest">Newest first</option>
         <option value="value">Value, highest first</option>
+        <option value="psa10">PSA 10 price, highest first</option>
         <option value="player">Player</option>
         <option value="year">Year</option>
         <option value="grade">Grade, highest first</option>
@@ -203,6 +225,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
       </select>
       <span id="count"></span>
     </div>
+    <div id="bulk" class="notice warn" hidden></div>
     <div id="grid"></div>
     <div id="empty" hidden></div>
     <button id="more">Show more</button>
@@ -295,12 +318,13 @@ async function refresh() {
 function render() {
   const cards = state.cards;
   $("library").textContent = state.library;
-  const value = cards.filter(card => !isRescan(card)).reduce((sum, card) => sum + (parseFloat(card.value) || 0), 0);
+  const value = cards.filter(card => !isRescan(card)).reduce((sum, card) => sum + worth(card), 0);
   const kept = cards.filter(card => !isRescan(card));
   const stats = [["cards", kept.length], ["possible duplicates", cards.filter(undecided).length], ["identified", cards.filter(card => card.card_code).length],
     ["need a look", cards.filter(needsLook).length], ["on watchlist", cards.filter(card => card.alert).length],
+    ["worth grading", kept.filter(worthGrading).length],
     ["graded by me", cards.filter(card => card.own_grade).length], ["value", money(value)]];
-  $("stats").replaceChildren(...stats.filter(([name, number]) => name !== "possible duplicates" || number).map(([name, number]) => h("span", { className: "stat" }, h("b", {}, String(number)), " " + name)));
+  $("stats").replaceChildren(...stats.filter(([name, number]) => !["possible duplicates", "worth grading"].includes(name) || number).map(([name, number]) => h("span", { className: "stat" }, h("b", {}, String(number)), " " + name)));
 
   const batches = [...new Set(cards.map(card => card.batch))];
   $("batches").replaceChildren(...batches.map(batch => h("option", { value: batch })));
@@ -317,6 +341,12 @@ function render() {
   $("noscanner").hidden = state.scanner;
   const unread = cards.filter(card => !card.card_code && !card.identify_note).length;
   $("identifyinfo").textContent = unread ? `${unread} card(s) have not been read yet.` : "Every card has been read.";
+
+  const coded = kept.filter(card => card.card_code).length, priced = kept.filter(card => card.priced_at).length;
+  $("priceinfo").textContent = !state.price_token
+    ? "Looks up what each identified card sells for ungraded, as a PSA 9 and as a PSA 10. It needs the API token of a PriceCharting subscription: set PRICECHARTING_TOKEN and start the app again."
+    : `Looks up what each identified card sells for ungraded, as a PSA 9 and as a PSA 10. ${priced} of ${coded} identified card(s) have been looked up.`;
+  $("prices").disabled = !state.price_token;
 
   const model = $("gmodel").value;
   $("gmodel").replaceChildren(h("option", { value: "" }, "Centring only"), ...state.models.map(found =>
@@ -340,6 +370,11 @@ function render() {
 // a card that looks like an earlier one, until you say whether it is a rescan or another copy
 const isRescan = card => card.duplicate === "rescan";
 const undecided = card => !!card.same_as && !card.duplicate;
+// what a card is worth: what you filled in, or else what it sells for ungraded
+const worth = card => parseFloat(card.value) || parseFloat(card.price_ungraded) || 0;
+// what grading earns if the card comes back a PSA 10: its price then, less the ungraded price and the fee
+const gain = card => card.price_psa10 ? parseFloat(card.price_psa10) - (parseFloat(card.price_ungraded) || 0) - (Number($("fee").value) || 0) : null;
+const worthGrading = card => gain(card) !== null && gain(card) >= (Number($("mingain").value) || 0);
 const needsLook = card => card.status === "needs_review" || (!card.card_code && !!card.identify_note);
 
 function renderGrid() {
@@ -347,14 +382,15 @@ function renderGrid() {
   const batch = $("fbatch").value, filter = $("filter").value;
   const tests = { review: needsLook, unidentified: card => !card.card_code, alert: card => card.alert,
     ungraded: card => !card.own_grade, graded: card => card.own_grade, novalue: card => !card.value,
-    undecided, rescans: isRescan };
+    undecided, rescans: isRescan, worth: worthGrading, priced: card => card.price_psa10 || card.price_ungraded };
   // a rescan is the same card once more: it only shows when it is asked for
   view = state.cards.filter(card => (filter === "rescans" || !isRescan(card)) && (!batch || card.batch === batch) && (!filter || tests[filter](card)) &&
     words.every(word => [card.card_id, card.card_code, card.player, card.team, card.brand, card.year, card.category, card.rarity, card.note]
       .some(text => (text || "").toLowerCase().includes(word))));
   const grade = card => Number(card.own_grade || card.grade_estimate || 0);
   const sorts = { newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || b.position - a.position,
-    value: (a, b) => (parseFloat(b.value) || 0) - (parseFloat(a.value) || 0),
+    value: (a, b) => worth(b) - worth(a),
+    psa10: (a, b) => (parseFloat(b.price_psa10) || 0) - (parseFloat(a.price_psa10) || 0),
     player: (a, b) => (a.player || "￿").localeCompare(b.player || "￿"),
     year: (a, b) => (a.year || "9999").localeCompare(b.year || "9999"),
     grade: (a, b) => grade(b) - grade(a),
@@ -362,6 +398,11 @@ function renderGrid() {
   if (sorts[$("sort").value]) view.sort(sorts[$("sort").value]);
 
   $("count").textContent = `${view.length} of ${state.cards.filter(card => !isRescan(card)).length}`;
+  $("bulk").hidden = filter !== "undecided" || !view.length;
+  if (!$("bulk").hidden) $("bulk").replaceChildren(
+    `${view.length} card(s) look like an earlier card. If this was one stack that went through twice, decide them all at once: `,
+    h("button", { onclick: () => decideAll("rescan") }, "All are rescans"), " ",
+    h("button", { onclick: () => decideAll("copy") }, "All are other copies"));
   $("grid").replaceChildren(...view.slice(0, shown).map(tile));
   $("more").style.display = view.length > shown ? "block" : "none";
   $("empty").hidden = view.length > 0;
@@ -375,7 +416,8 @@ function tile(card) {
   if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "needs a look"));
   if (card.own_grade) badges.push(h("span", { className: "badge grade", title: "My grade" }, "grade " + card.own_grade));
   else if (card.grade_estimate) badges.push(h("span", { className: "badge", title: "Estimated by the model" }, "est. " + card.grade_estimate));
-  if (card.value) badges.push(h("span", { className: "badge" }, money(parseFloat(card.value))));
+  if (worthGrading(card)) badges.push(h("span", { className: "badge alert", title: `A PSA 10 sells for ${money(parseFloat(card.price_psa10))}` }, "worth grading?"));
+  if (worth(card)) badges.push(h("span", { className: "badge", title: card.value ? "My value" : "Sells for, ungraded" }, money(worth(card))));
   if (card.rarity) badges.push(h("span", { className: "badge" }, card.rarity));
   return h("button", { className: "card", onclick: () => openDetail(card.card_id) },
     card.front_file ? h("img", { className: "thumb", loading: "lazy", alt: "", src: imageUrl(card, "front", 360) }) : h("div", { className: "thumb" }),
@@ -422,12 +464,18 @@ function fillDetail(fields) {
   const facts = [
     card.centering_worst ? `centring ${card.centering_left_right} left/right, ${card.centering_top_bottom} top/bottom` : "centring not measured",
     card.grade_estimate && `model estimates grade ${card.grade_estimate} (${Math.round(card.grade_confidence * 100)}% sure)`,
-    copies > 1 && `${copies} copies in the library`];
+    copies > 1 && `${copies} copies in the library`,
+    (card.price_ungraded || card.price_psa10) && ["ungraded", "psa9", "psa10"].filter(grade => card["price_" + grade])
+      .map(grade => `${grade === "ungraded" ? "ungraded" : "PSA " + grade.slice(3)} ${money(parseFloat(card["price_" + grade]))}`).join(" · ")
+      + ` (looked up ${card.priced_at})`];
   $("facts").replaceChildren(...facts.filter(Boolean).map(text => h("span", { className: "badge" }, text)));
   $("notices").replaceChildren(
     card.alert ? h("div", { className: "notice alert" }, "On the watchlist: " + card.alert) : "",
     card.identify_note ? h("div", { className: "notice warn" }, "Reading: " + card.identify_note) : "",
     card.status === "needs_review" && card.note ? h("div", { className: "notice warn" }, "Scan: " + card.note) : "",
+    worthGrading(card) ? h("div", { className: "notice alert" }, `Worth grading if it is a PSA 10: it would earn about ${money(gain(card))} after the fee. Check centring, corners and surface first.`) : "",
+    card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
+    card.price_product ? h("div", { className: "notice" }, "Prices are of: " + card.price_product) : "",
     card.same_as ? sameNotice(card) : "");
 
   $("grades").replaceChildren(...Array.from({ length: 10 }, (_, i) => String(i + 1)).map(grade =>
@@ -456,6 +504,17 @@ function sameNotice(card) {
   return h("div", { className: "notice warn" }, "Looks like the same card as ", other, ". ",
     decide("It is a rescan", "rescan", "The same piece of cardboard, scanned again: hide it"),
     " ", decide("It is another copy", "copy", "A second copy of the same card: keep both"));
+}
+
+async function decideAll(duplicate) {
+  const ids = view.map(card => card.card_id);
+  const what = duplicate === "rescan" ? "rescans: they are hidden from the library" : "other copies: they stay cards of their own";
+  if (!confirm(`Mark ${ids.length} card(s) as ${what}?`)) return;
+  try {
+    const answer = await api("/api/duplicates", { card_ids: ids, duplicate });
+    toast(`${answer.changed} card(s) decided`);
+    await refresh();
+  } catch (error) { toast(error.message); }
 }
 
 async function save(changes) {
@@ -503,7 +562,8 @@ function watchJob(job) {
     $("jobclose").style.display = job.state === "running" ? "none" : "inline-block";
   }
   const running = !!job && job.state === "running";
-  for (const id of ["scan", "import", "identify", "assess"]) $(id).disabled = running;
+  for (const id of ["scan", "import", "identify", "assess", "backup"]) $(id).disabled = running;
+  $("prices").disabled = running || !state.price_token;
   $("scan").disabled = running || !state.scanner;
   if (running) $("train").disabled = true;
   clearTimeout(pollTimer);
@@ -525,6 +585,9 @@ $("import").onclick = () => { store("batch", $("batch").value.trim());
 $("identify").onclick = () => { store("url", $("url").value); store("vmodel", $("vmodel").value);
   run("/api/identify", { url: $("url").value, model: $("vmodel").value, redo: $("redo").checked, batch: $("fbatch").value }); };
 $("assess").onclick = () => run("/api/assess", { model: $("gmodel").value, redo: true });
+$("prices").onclick = () => run("/api/prices", { redo: $("priceredo").checked });
+$("backup").onclick = () => { store("backupto", $("backupto").value.trim()); run("/api/backup", { folder: $("backupto").value }); };
+for (const id of ["fee", "mingain"]) $(id).addEventListener("change", () => { store(id, $(id).value); render(); });
 $("train").onclick = () => run("/api/train", { epochs: Number($("epochs").value) });
 $("jobcancel").onclick = () => run("/api/cancel", {});
 $("jobclose").onclick = () => { dismissed = lastJob ? lastJob.number : 0; $("job").style.display = "none"; };
@@ -549,6 +612,10 @@ document.addEventListener("keydown", event => {
 refresh().then(() => {
   $("url").value = remember("url", state.defaults.url);
   $("vmodel").value = remember("vmodel", state.defaults.model);
+  $("backupto").value = remember("backupto", "");
+  $("fee").value = remember("fee", "25");
+  $("mingain").value = remember("mingain", "50");
+  render();
 }).catch(error => toast(error.message));
 </script>
 </body>

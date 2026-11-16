@@ -27,6 +27,7 @@ import importlib.util
 import io
 import itertools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -41,7 +42,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import assess, capture, duplicates, identify
+from card_grading import assess, backup, capture, duplicates, identify, prices
 from card_grading.capture import CATALOGUE_FILE
 from card_grading.data import GRADES
 
@@ -52,7 +53,7 @@ INDEX_FILE = Path(__file__).parent / "app_static" / "index.html"
 # the columns that the app adds to the catalogue
 GRADE_ESTIMATE_COLUMNS = ["grade_estimate", "grade_confidence"]
 APP_COLUMNS = ["own_grade", "value", "rarity", "category", *assess.CENTERING_COLUMNS, *GRADE_ESTIMATE_COLUMNS,
-               *duplicates.DUPLICATE_COLUMNS]
+               *duplicates.DUPLICATE_COLUMNS, *prices.PRICE_COLUMNS]
 # what can be changed by hand; a change to one of the code's parts gives the card a new code
 CODE_FIELDS = ("year", "brand", "card_number", "player")
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
@@ -221,7 +222,10 @@ class CardApp:
         _, rows = read_catalogue(self.library)
         return {
             "library": str(self.library.resolve()),
-            "cards": rows,
+            # the fingerprints are only of use to the duplicate check
+            "cards": [{column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
+                      for row in rows],
+            "price_token": bool(os.environ.get(prices.TOKEN_VARIABLE)),
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None,
             "tensorflow": importlib.util.find_spec("tensorflow") is not None,
@@ -319,7 +323,8 @@ class CardApp:
             try:
                 job.message = work(job) or "Done"
                 job.state = "done"
-            except (capture.CaptureError, identify.IdentifyError, ApiError) as error:
+            except (capture.CaptureError, identify.IdentifyError, prices.PriceError, backup.BackupError,
+                    ApiError) as error:
                 job.message, job.state = str(error), "failed"
             except Exception as error:   # shown in the app instead of ending the thread silently
                 job.say(traceback.format_exc())
@@ -427,6 +432,48 @@ class CardApp:
             return message
         return self.start("Assess", work)
 
+    def prices(self, options: dict) -> dict:
+        if not os.environ.get(prices.TOKEN_VARIABLE):
+            raise ApiError(f"Looking prices up needs the API token of a PriceCharting subscription: set "
+                           f"{prices.TOKEN_VARIABLE} and start the app again")
+
+        def work(job: Job) -> str:
+            job.say("Looking up what the identified cards sell for (one card a second) ...")
+            looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), say=job.say)
+            if not looked_up:
+                return "Every identified card has recent prices"
+            return f"{looked_up} card(s) looked up, {found} with prices"
+        return self.start("Prices", work)
+
+    def decide_duplicates(self, options: dict) -> dict:
+        """Say of several look-alikes at once that they are rescans, other copies, or undecided."""
+        decision = clean_field(duplicates.DUPLICATE_COLUMN, options.get("duplicate"))
+        wanted = options.get("card_ids")
+        if not isinstance(wanted, list) or not wanted:
+            raise ApiError("card_ids: the cards to decide")
+        with self.lock:
+            if self.job and self.job.state == "running" and self.job.writes_catalogue:
+                raise ApiError(f"Wait until '{self.job.name}' has finished: it is working on the catalogue",
+                               HTTPStatus.CONFLICT)
+            columns, rows = read_catalogue(self.library)
+            changed = [row for row in rows if row["card_id"] in set(map(str, wanted))
+                       and row.get(duplicates.SAME_AS_COLUMN)]
+            for row in changed:
+                row[duplicates.DUPLICATE_COLUMN] = decision
+            write_catalogue(self.library, columns, rows)
+        return {"changed": len(changed)}
+
+    def back_up(self, options: dict) -> dict:
+        folder = str(options.get("folder") or "").strip()
+        if not folder:
+            raise ApiError("Give the folder that the backup goes into")
+
+        def work(job: Job) -> str:
+            job.say(f"Copying the library to {folder} ...")
+            copied, total = backup.back_up(self.library, Path(folder))
+            return f"Backup is up to date: {copied} of {total} file(s) copied to {folder}"
+        return self.start("Backup", work, writes_catalogue=False)
+
     def train(self, options: dict) -> dict:
         if importlib.util.find_spec("tensorflow") is None:
             raise ApiError("Training needs TensorFlow: pip install -e '.[train]'")
@@ -465,7 +512,8 @@ def _check_batch(batch: str) -> None:
 def make_handler(app: CardApp, check_host: bool = True) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/identify": app.identify,
-             "/api/assess": app.assess, "/api/train": app.train, "/api/cancel": lambda options: app.cancel()}
+             "/api/assess": app.assess, "/api/train": app.train, "/api/cancel": lambda options: app.cancel(),
+             "/api/prices": app.prices, "/api/duplicates": app.decide_duplicates, "/api/backup": app.back_up}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):   # noqa: A002 - the name is BaseHTTPRequestHandler's

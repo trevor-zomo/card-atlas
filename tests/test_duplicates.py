@@ -120,3 +120,16 @@ def test_a_rescan_is_decided_in_the_app_and_left_out_of_training(tmp_path):
     rows[0]["own_grade"] = "9"
     assert app.export_training_data(library, rows)[9] == 1
     assert [path.name for path in (library / "training_data").rglob("*.jpg")] == ["PSA9_box01-0001.jpg"]
+
+
+def test_look_alikes_are_decided_together(tmp_path):
+    library = tmp_path / "library"
+    cards = [picture_card(1), picture_card(2), picture_card(1, shift=4), picture_card(2, shift=3)]
+    add_cards(tmp_path, library, "one", cards)
+    card_app = app.CardApp(library)
+    answer = card_app.decide_duplicates({"card_ids": ["box01-0001", "box01-0003", "box01-0004"], "duplicate": "rescan"})
+    assert answer == {"changed": 2}   # the first card is no look-alike
+    assert [row["duplicate"] for row in catalogue(library).values()] == ["", "", "rescan", "rescan"]
+    assert all("fingerprint" not in card for card in card_app.state()["cards"])
+    with pytest.raises(app.ApiError):
+        card_app.decide_duplicates({"card_ids": [], "duplicate": "rescan"})

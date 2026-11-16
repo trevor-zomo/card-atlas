@@ -146,6 +146,9 @@ opens the card library in the browser (http://localhost:8765), with a button for
 - **Scan feeder** scans the cards in the feeder into the batch you name (or imports a folder of scans), and
   measures the centring of the new cards.
 - **Identify cards** lets the vision model read the cards, as `card-grading-identify` does.
+- **Look up prices** fetches what every identified card sells for ungraded, as a PSA 9 and as a PSA 10, as
+  `card-grading-prices` does (below). With a grading fee and the least you want to earn filled in, the cards whose
+  PSA 10 price clears both are marked "worth grading?" and can be filtered on.
 - **Assess cards** measures the centring of every front, finds the cards that are in the library twice (also among
   cards that were scanned before the library kept track of that) and, with a trained model, estimates the grades.
 - **Train grade model** trains a model on the cards that you have given a grade of your own (at least 20; a model
@@ -159,11 +162,37 @@ how rare it is and a category of your own. Value and rarity are yours to fill in
 listings on eBay and PSA's auction prices for the card, but looks no prices up itself. Everything is saved in
 `cards.csv`.
 
-A card that looks like an earlier one shows as a possible duplicate until you open it and say which it is. A rescan
+A card that looks like an earlier one shows as a possible duplicate until you open it and say which it is; the
+"Possible duplicates" filter has buttons that decide all the cards it shows at once, for a stack that went through
+the feeder twice. A rescan
 is hidden from the library, left out of the counts and the value, and left out of training; another copy stays a
 card of its own.
 
 The app has no login and only listens on this computer; `--host 0.0.0.0` opens it to your network.
+
+### What the cards sell for, and which are worth grading:
+```
+export PRICECHARTING_TOKEN=...
+card-grading-prices --library ./my_cards
+```
+looks every identified card up through the [PriceCharting API](https://www.pricecharting.com/api-documentation)
+(which also holds the prices of SportsCardsPro) and adds its ungraded, PSA 9 and PSA 10 price to the catalogue.
+Two copies of a card cost one lookup, the API allows one lookup a second (10,000 different cards take about three
+hours), and prices are looked up again when they are 30 days old. The token comes with a paid subscription, and the
+API's terms only allow using the prices yourself. The search answers with its best match also when that is another
+card, so a match is only taken when year, maker, card number and the player's last name agree; the catalogue keeps
+the name of the matched product so that you can check.
+
+The command ends with the cards that are worth sending in: those whose PSA 10 price, less the ungraded price and the
+grading fee (`--fee`, default $25), is at least `--min_gain` (default $50). That is what a card earns *if* it comes
+back a 10, so look at its centring, corners and surface before paying for it.
+
+### Backing a library up:
+```
+card-grading-backup --library ./my_cards --to /Volumes/Backup
+```
+copies the library to `<to>/my_cards`. Only new and changed files are copied, nothing is ever removed from the
+backup, and every run keeps the catalogue as it was under a name with the date and time. The app has a button for it.
 
 ### Assessing card images:
 Two commands turn flatbed scans or photos of loose cards into a spreadsheet:
@@ -245,6 +274,8 @@ src/card_grading/
     centering.py          measures how well a card's picture is centred between its borders
     assess.py             centring and estimated grade for a folder of card images
     duplicates.py         finds the cards of a library that look like one that is already in it
+    prices.py             looks up what the identified cards sell for, ungraded and graded
+    backup.py             copies a library to another folder
     app.py                the app: scan, identify, assess, label and train from the browser
     augmentation.py       flipped copies of the training images
     training.py           ResNet-50 model, training and evaluation
