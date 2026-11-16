@@ -23,11 +23,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import importlib.util
 import io
 import itertools
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -57,7 +57,7 @@ APP_COLUMNS = ["own_grade", "value", "rarity", "category", *assess.CENTERING_COL
 # what can be changed by hand; a change to one of the code's parts gives the card a new code
 CODE_FIELDS = ("year", "brand", "card_number", "player")
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
-                   "category", duplicates.DUPLICATE_COLUMN)
+                   "category", duplicates.DUPLICATE_COLUMN, *prices.PRICE_FIELDS)
 MAX_FIELD_LENGTH = 200
 
 # Folders of the library: the fronts of the cards with a grade of your own, in the layout that the
@@ -109,13 +109,13 @@ def clean_field(field: str, value: object) -> str:
         if not text.isdigit() or int(text) not in GRADES:
             raise ApiError(f"own grade: a whole number from {GRADES[0]} to {GRADES[-1]}")
         return str(int(text))
-    if field == "value":
+    if field == "value" or field in prices.PRICE_FIELDS:
         try:
             amount = float(text.replace(",", "").lstrip("$"))
         except ValueError:
             amount = -1
         if not 0 <= amount < 1e9:
-            raise ApiError("value: an amount such as 12.50")
+            raise ApiError(f"{field.replace('_', ' ')}: an amount such as 12.50")
         return f"{amount:.2f}"
     if field == "year" and not re.fullmatch(r"(18|19|20)\d\d", text):
         raise ApiError("year: four digits, such as 1981")
@@ -225,7 +225,6 @@ class CardApp:
             # the fingerprints are only of use to the duplicate check
             "cards": [{column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
                       for row in rows],
-            "price_token": bool(os.environ.get(prices.TOKEN_VARIABLE)),
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None,
             "tensorflow": importlib.util.find_spec("tensorflow") is not None,
@@ -284,6 +283,11 @@ class CardApp:
 
         def change(row: dict) -> None:
             row.update(cleaned)
+            if any(field in cleaned for field in prices.PRICE_FIELDS):
+                # prices of your own are kept when the prices are looked up again
+                entered = any(row.get(field) for field in prices.PRICE_FIELDS)
+                row.update(price_product=prices.BY_HAND if entered else "", price_note="",
+                           priced_at=datetime.date.today().isoformat() if entered else "")
             if any(field in cleaned for field in CODE_FIELDS):
                 row["card_code"] = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
                 # the card has been looked at: what the model could not read no longer needs a look
@@ -433,16 +437,12 @@ class CardApp:
         return self.start("Assess", work)
 
     def prices(self, options: dict) -> dict:
-        if not os.environ.get(prices.TOKEN_VARIABLE):
-            raise ApiError(f"Looking prices up needs the API token of a PriceCharting subscription: set "
-                           f"{prices.TOKEN_VARIABLE} and start the app again")
-
         def work(job: Job) -> str:
-            job.say("Looking up what the identified cards sell for (one card a second) ...")
+            job.say(f"Looking the identified cards up in the price guide ({prices.GUIDE_FILE}) ...")
             looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), say=job.say)
             if not looked_up:
-                return "Every identified card has recent prices"
-            return f"{looked_up} card(s) looked up, {found} with prices"
+                return "No identified cards to look up: identify the cards first"
+            return f"{looked_up} card(s) looked up, {found} of them in the price guide"
         return self.start("Prices", work)
 
     def decide_duplicates(self, options: dict) -> dict:

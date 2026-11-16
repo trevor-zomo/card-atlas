@@ -146,8 +146,8 @@ opens the card library in the browser (http://localhost:8765), with a button for
 - **Scan feeder** scans the cards in the feeder into the batch you name (or imports a folder of scans), and
   measures the centring of the new cards.
 - **Identify cards** lets the vision model read the cards, as `card-grading-identify` does.
-- **Look up prices** fetches what every identified card sells for ungraded, as a PSA 9 and as a PSA 10, as
-  `card-grading-prices` does (below). With a grading fee and the least you want to earn filled in, the cards whose
+- **Look up prices** fills in what every identified card sells for ungraded, as a PSA 9 and as a PSA 10, from the
+  library's price guide, as `card-grading-prices` does (below). With a grading fee and the least you want to earn filled in, the cards whose
   PSA 10 price clears both are marked "worth grading?" and can be filtered on.
 - **Assess cards** measures the centring of every front, finds the cards that are in the library twice (also among
   cards that were scanned before the library kept track of that) and, with a trained model, estimates the grades.
@@ -172,16 +172,18 @@ The app has no login and only listens on this computer; `--host 0.0.0.0` opens i
 
 ### What the cards sell for, and which are worth grading:
 ```
-export PRICECHARTING_TOKEN=...
 card-grading-prices --library ./my_cards
 ```
-looks every identified card up through the [PriceCharting API](https://www.pricecharting.com/api-documentation)
-(which also holds the prices of SportsCardsPro) and adds its ungraded, PSA 9 and PSA 10 price to the catalogue.
-Two copies of a card cost one lookup, the API allows one lookup a second (10,000 different cards take about three
-hours), and prices are looked up again when they are 30 days old. The token comes with a paid subscription, and the
-API's terms only allow using the prices yourself. The search answers with its best match also when that is another
-card, so a match is only taken when year, maker, card number and the player's last name agree; the catalogue keeps
-the name of the matched product so that you can check.
+fills in what every identified card sells for ungraded, as a PSA 9 and as a PSA 10, from the library's price guide.
+That costs nothing: `my_cards/price_guide.csv` lists the cards of a set that are worth something, with the prices
+that you found for them (a "most valuable cards" list of the set, sold listings):
+```
+year,brand,card_number,player,price_ungraded,price_psa9,price_psa10,source,as_of
+1981,FLEER,650,REGGIE JACKSON,2,19,147,oldsportscards.com top 20,2026-11-12
+```
+A set takes one such list, however many of its cards you have. A card of a set that the guide covers but does not
+list is taken to be a common card; the sets that the guide does not cover yet are reported. In the app the three
+prices of a card can also be typed into the card itself, and those are kept when the guide is applied again.
 
 The command ends with the cards that are worth sending in: those whose PSA 10 price, less the ungraded price and the
 grading fee (`--fee`, default $25), is at least `--min_gain` (default $50). That is what a card earns *if* it comes

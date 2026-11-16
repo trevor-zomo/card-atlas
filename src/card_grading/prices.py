@@ -1,23 +1,30 @@
-"""Look up what the identified cards of a library sell for, ungraded and graded.
+"""Fill in what the identified cards of a library sell for, ungraded and graded, from its price guide.
 
 USAGE:
-    export PRICECHARTING_TOKEN=...   # from a PriceCharting / SportsCardsPro subscription with API access
     card-grading-prices --library ./my_cards
 
-Every identified card is looked up once per distinct card (two copies cost one call) through the
-PriceCharting API (https://www.pricecharting.com/api-documentation), which also holds the prices
-of SportsCardsPro. The catalogue gets, per card:
+The prices come from the library's own price guide, which costs nothing: ``price_guide.csv``, a
+list of the cards of a set that are worth something, which you fill from what is published about
+the set (a "most valuable cards" list, sold listings):
 
-- ``price_ungraded``, ``price_psa9``, ``price_psa10``: recent prices in dollars
-- ``price_product``: the product the prices are of, so that a wrong match can be seen
+    year,brand,card_number,player,price_ungraded,price_psa9,price_psa10,source,as_of
+    1981,FLEER,650,REGGIE JACKSON,2,19,147,oldsportscards.com top 20,2026-11-12
+
+A price that is not known stays empty. A card of a set that the guide covers but does not list
+is taken to be a common card; a card of a set that the guide does not cover is reported, so that
+you know which sets still need a look. The command starts a guide with only its header when the
+library has none.
+
+The catalogue gets, per card:
+
+- ``price_ungraded``, ``price_psa9``, ``price_psa10``: prices in dollars
+- ``price_product``: where the prices are from, so that a wrong match can be seen
 - ``price_note``: why a card has no prices
-- ``priced_at``: the day of the lookup; cards are looked up again after ``--max_age`` days
+- ``priced_at``: the day the guide was applied
 
-With those, a card is worth sending in for grading when a PSA 10 of it sells for clearly more
-than the ungraded card plus the grading fee (see ``grading_gain``).
-
-The API allows one call per second and is for your own use: its terms do not allow passing the
-prices on to others.
+Prices that were typed into the app are left alone. With the prices, a card is worth sending in
+for grading when a PSA 10 of it sells for clearly more than the ungraded card plus the grading
+fee (see ``grading_gain``).
 """
 
 from __future__ import annotations
@@ -25,95 +32,69 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
-import json
-import os
 import re
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from card_grading.capture import CATALOGUE_FILE, write_catalogue
 
-API_URL = "https://www.pricecharting.com/api/product"
-TOKEN_VARIABLE = "PRICECHARTING_TOKEN"
-REQUEST_TIMEOUT_SECONDS = 30
-SECONDS_BETWEEN_CALLS = 1.1
-DEFAULT_MAX_AGE_DAYS = 30
-
-# the catalogue's columns, and the field of the API that each price comes from (in cents)
-PRICE_FIELDS = {"price_ungraded": "loose-price", "price_psa9": "graded-price", "price_psa10": "manual-only-price"}
+PRICE_FIELDS = ["price_ungraded", "price_psa9", "price_psa10"]
 PRICE_COLUMNS = [*PRICE_FIELDS, "price_product", "price_note", "priced_at"]
 
-NOTE_NO_MATCH = "no such card was found"
-NOTE_NO_PRICES = "the card was found, but has no prices"
+GUIDE_FILE = "price_guide.csv"
+GUIDE_COLUMNS = ["year", "brand", "card_number", "player", *PRICE_FIELDS, "source", "as_of"]
+# what ``price_product`` says of prices that were typed into the app
+BY_HAND = "entered by hand"
+
+NOTE_NO_PRICES = "the card is listed, but without prices"
+NOTE_COMMON = "not among the cards of its set that the price guide lists: a common card"
+NOTE_NO_GUIDE = "the price guide does not cover this set yet"
 
 
 class PriceError(Exception):
-    """The prices could not be looked up; the message says why."""
+    """The prices could not be filled in; the message says why."""
 
 
-def _words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", text.lower())
+def _key(row: dict) -> tuple[str, str, str]:
+    """What a card is found in the guide by: its year, maker and card number."""
+    return ((row.get("year") or "").strip(), "".join(re.findall(r"[a-z0-9]+", (row.get("brand") or "").lower())),
+            (row.get("card_number") or "").strip().lstrip("#").lower())
 
 
-def query_for(row: dict) -> str:
-    """What a card is searched by, for example ``1981 Fleer Reggie Jackson #650``."""
-    number = f"#{row['card_number']}" if row.get("card_number") else ""
-    return " ".join(part for part in (row.get("year"), (row.get("brand") or "").title(),
-                                      (row.get("player") or "").title(), number) if part)
+def load_guide(library: Path) -> list[dict]:
+    """The rows of the library's price guide. A library without one gets a guide with only its header."""
+    path = library / GUIDE_FILE
+    if not path.is_file():
+        with open(path, "w", newline="") as f:
+            csv.DictWriter(f, fieldnames=GUIDE_COLUMNS).writeheader()
+    with open(path, newline="") as f:
+        return [{column: (row.get(column) or "").strip() for column in GUIDE_COLUMNS} for row in csv.DictReader(f)]
 
 
-def is_match(row: dict, product: dict) -> bool:
-    """Whether a product that the search came back with is the card that was searched for.
-
-    The search always answers with its best match, also when that is another card: the year and
-    the maker have to be in the name of the product's set, the card number in the product's name,
-    and the player's last name in either.
-    """
-    set_name, name = product.get("console-name") or "", product.get("product-name") or ""
-    set_words, name_words = _words(set_name), _words(name)
-    numbers = re.findall(r"#\s*([A-Za-z0-9-]+)", name)
-    player = _words(row.get("player") or "")
-    return (bool(row.get("year")) and row["year"] in set_words
-            and all(word in set_words for word in _words(row.get("brand") or "x"))
-            and (not row.get("card_number") or row["card_number"].lower() in [number.lower() for number in numbers])
-            and bool(player) and player[-1] in name_words + set_words)
-
-
-def _dollars(cents: object) -> str:
-    return f"{int(cents) / 100:.2f}" if isinstance(cents, int | float) and cents > 0 else ""
-
-
-def fetch_product(query: str, token: str) -> dict | None:
-    """The API's best match for a search, or ``None`` when it has none."""
-    url = f"{API_URL}?{urllib.parse.urlencode({'t': token, 'q': query})}"
+def _amount(text: str) -> str:
     try:
-        with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            answer = json.load(response)
-    except urllib.error.HTTPError as error:
-        try:
-            message = json.load(error).get("error-message") or ""
-        except ValueError:
-            message = ""
-        if error.code == 404 or "no product" in message.lower():
-            return None
-        raise PriceError(f"The price service answered with an error: {error.code} {message}".strip()) from error
-    except (urllib.error.URLError, OSError, ValueError) as error:
-        raise PriceError(f"The price service could not be reached ({error})") from error
-    return answer if answer.get("status") == "success" else None
+        return f"{float(text.replace(',', '').lstrip('$')):.2f}" if text else ""
+    except ValueError:
+        return ""
 
 
-def prices_for(row: dict, token: str, fetch=fetch_product) -> dict:
-    """The price columns of a card."""
-    product = fetch(query_for(row), token)
+def guide_prices(row: dict, guide: list[dict]) -> dict:
+    """The price columns of a card, from a price guide."""
     result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": datetime.date.today().isoformat()}
-    if product is None or not is_match(row, product):
-        return result | {"price_note": NOTE_NO_MATCH}
-    result |= {column: _dollars(product.get(field)) for column, field in PRICE_FIELDS.items()}
-    result["price_product"] = f"{product.get('product-name', '')} ({product.get('console-name', '')})"
-    if not any(result[column] for column in PRICE_FIELDS):
+    year, brand, _ = _key(row)
+    listed = [entry for entry in guide if _key(entry) == _key(row)]
+    if not listed:
+        covered = any(_key(entry)[:2] == (year, brand) for entry in guide)
+        return result | {"price_note": NOTE_COMMON if covered else NOTE_NO_GUIDE}
+    # a card number that is listed more than once has variations that a scan is not told apart by:
+    # the one that sells for the least is taken
+    entry = min(listed, key=lambda entry: float(_amount(entry["price_psa10"]) or 0))
+    result |= {column: _amount(entry[column]) for column in PRICE_FIELDS}
+    source = ", ".join(part for part in (entry["source"], entry["as_of"]) if part)
+    result["price_product"] = f"price guide: {entry['player'] or row.get('player', '')} #{entry['card_number']}" + (
+        f" ({source})" if source else "")
+    if len(listed) > 1:
+        result["price_note"] = f"{len(listed)} variations of this card are listed: the prices are of the cheapest"
+    elif not any(result[column] for column in PRICE_FIELDS):
         result["price_note"] = NOTE_NO_PRICES
     return result
 
@@ -129,81 +110,61 @@ def grading_gain(row: dict, fee: float) -> float | None:
         return None
 
 
-def _is_due(row: dict, max_age_days: int, today: datetime.date) -> bool:
-    try:
-        return (today - datetime.date.fromisoformat(row.get("priced_at") or "")).days >= max_age_days
-    except ValueError:
-        return True
+def price_library(library: Path, redo: bool = False, say=lambda line: None) -> tuple[int, int]:
+    """Fill in the prices of the identified cards of a library from its price guide.
 
-
-def price_library(library: Path, token: str | None = None, redo: bool = False,
-                  max_age_days: int = DEFAULT_MAX_AGE_DAYS, fetch=fetch_product, pause: float = SECONDS_BETWEEN_CALLS,
-                  say=lambda line: None) -> tuple[int, int]:
-    """Look up the prices of the identified cards of a library and write them to its catalogue.
-
-    Returns the number of distinct cards that were looked up, and how many of them have prices.
-    When the service fails part of the way, what was looked up until then is kept and the error
-    is raised.
+    Every card is looked up again, as the guide may have changed, but for the cards whose prices
+    were typed into the app: those are only replaced with ``redo``. Returns the number of distinct
+    cards that were looked up, and how many of them the guide has prices for.
     """
-    token = token or os.environ.get(TOKEN_VARIABLE)
-    if not token:
-        raise PriceError(f"Set {TOKEN_VARIABLE} to the API token of a PriceCharting subscription")
     catalogue_path = library / CATALOGUE_FILE
     if not catalogue_path.is_file():
         raise PriceError(f"{catalogue_path} does not exist: scan or import cards first")
+    guide = load_guide(library)
     with open(catalogue_path, newline="") as f:
         reader = csv.DictReader(f)
         columns, rows = list(reader.fieldnames or []), list(reader)
 
-    today = datetime.date.today()
     by_code: dict[str, list[dict]] = {}
     for row in rows:
-        if row.get("card_code"):
+        if row.get("card_code") and (redo or row.get("price_product") != BY_HAND):
             by_code.setdefault(row["card_code"], []).append(row)
-    todo = [same for same in by_code.values() if redo or any(_is_due(row, max_age_days, today) for row in same)]
 
-    found, failure = 0, None
-    looked_up = 0
-    for number, same in enumerate(todo):
-        if number:
-            time.sleep(pause)
-        try:
-            result = prices_for(same[0], token, fetch)
-        except PriceError as error:
-            failure = error
-            break
-        looked_up += 1
-        found += bool(result["price_product"])
+    found = 0
+    uncovered = set()
+    for code, same in by_code.items():
+        result = guide_prices(same[0], guide)
         for row in same:
             row.update(result)
-        say(f"{same[0]['card_code']}: " + (result["price_note"] or " / ".join(
-            f"{name} ${result[column] or '?'}" for name, column in
-            (("ungraded", "price_ungraded"), ("PSA 9", "price_psa9"), ("PSA 10", "price_psa10")))))
+        if result["price_product"]:
+            found += 1
+            say(f"{code}: " + " / ".join(f"{name} ${result[column] or '?'}" for name, column in zip(
+                ("ungraded", "PSA 9", "PSA 10"), PRICE_FIELDS, strict=True)))
+        elif result["price_note"] == NOTE_NO_GUIDE:
+            uncovered.add(f"{same[0].get('year')} {(same[0].get('brand') or '').title()}")
+    if uncovered:
+        say(f"The price guide ({GUIDE_FILE}) does not cover: {', '.join(sorted(uncovered))}")
 
-    if looked_up:
+    if by_code:
         columns += [column for column in PRICE_COLUMNS if column not in columns]
         write_catalogue(catalogue_path, columns, rows)
-    if failure:
-        raise PriceError(f"{failure} (after {looked_up} of {len(todo)} cards; those are saved)")
-    return looked_up, found
+    return len(by_code), found
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Look up what the identified cards of a library sell for")
+    parser = argparse.ArgumentParser(description="Fill in what the identified cards of a library sell for")
     parser.add_argument("-l", "--library", type=Path, required=True, help="Folder of the card library")
-    parser.add_argument("--redo", action="store_true", help="Also look up the cards that have recent prices")
-    parser.add_argument("--max_age", type=int, default=DEFAULT_MAX_AGE_DAYS,
-                        help="Look a card up again when its prices are this many days old (default: %(default)s)")
+    parser.add_argument("--redo", action="store_true", help="Also replace the prices that were typed into the app")
     parser.add_argument("--fee", type=float, default=25.0,
                         help="What grading one card costs, for the list of cards worth grading (default: %(default)s)")
     parser.add_argument("--min_gain", type=float, default=50.0,
                         help="List the cards that would earn at least this much as a PSA 10 (default: %(default)s)")
     args = parser.parse_args(argv)
     try:
-        looked_up, found = price_library(args.library, redo=args.redo, max_age_days=args.max_age, say=print)
+        looked_up, found = price_library(args.library, redo=args.redo, say=print)
     except PriceError as error:
         raise SystemExit(str(error)) from error
-    print(f"{looked_up} card(s) looked up, {found} with prices")
+    print(f"{looked_up} card(s) looked up, {found} in the price guide")
 
     with open(args.library / CATALOGUE_FILE, newline="") as f:
         rows = list(csv.DictReader(f))

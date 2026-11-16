@@ -156,7 +156,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
       <input type="number" id="fee" value="25" min="0" step="1">
       <label for="mingain">Worth grading when a PSA 10 earns at least ($)</label>
       <input type="number" id="mingain" value="50" min="0" step="5">
-      <label class="check"><input type="checkbox" id="priceredo"> Look up again the cards that have recent prices</label>
+      <label class="check"><input type="checkbox" id="priceredo"> Also replace the prices that I typed in myself</label>
     </section>
 
     <section class="panel">
@@ -254,6 +254,9 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
       <div><label for="f_value">Value ($)</label><input type="text" id="f_value" inputmode="decimal" data-field="value"></div>
       <div><label for="f_rarity">Rarity</label><input type="text" id="f_rarity" list="rarities" data-field="rarity"></div>
       <div class="w2"><label for="f_category">Category</label><input type="text" id="f_category" list="categories" data-field="category"></div>
+      <div><label for="f_price_ungraded">Sells for, ungraded ($)</label><input type="text" id="f_price_ungraded" inputmode="decimal" data-field="price_ungraded"></div>
+      <div><label for="f_price_psa9">As a PSA 9 ($)</label><input type="text" id="f_price_psa9" inputmode="decimal" data-field="price_psa9"></div>
+      <div><label for="f_price_psa10">As a PSA 10 ($)</label><input type="text" id="f_price_psa10" inputmode="decimal" data-field="price_psa10"></div>
       <div class="w4" id="lookup" style="margin-top:8px;font-size:12.5px"></div>
     </div>
     <datalist id="rarities"></datalist>
@@ -343,10 +346,8 @@ function render() {
   $("identifyinfo").textContent = unread ? `${unread} card(s) have not been read yet.` : "Every card has been read.";
 
   const coded = kept.filter(card => card.card_code).length, priced = kept.filter(card => card.priced_at).length;
-  $("priceinfo").textContent = !state.price_token
-    ? "Looks up what each identified card sells for ungraded, as a PSA 9 and as a PSA 10. It needs the API token of a PriceCharting subscription: set PRICECHARTING_TOKEN and start the app again."
-    : `Looks up what each identified card sells for ungraded, as a PSA 9 and as a PSA 10. ${priced} of ${coded} identified card(s) have been looked up.`;
-  $("prices").disabled = !state.price_token;
+  $("priceinfo").textContent = "Fills in what each identified card sells for from the library's price guide (price_guide.csv): the cards of a set that are worth something. You can also type the prices of a card into the card itself."
+    + ` ${priced} of ${coded} identified card(s) have been looked up.`;
 
   const model = $("gmodel").value;
   $("gmodel").replaceChildren(h("option", { value: "" }, "Centring only"), ...state.models.map(found =>
@@ -563,7 +564,7 @@ function watchJob(job) {
   }
   const running = !!job && job.state === "running";
   for (const id of ["scan", "import", "identify", "assess", "backup"]) $(id).disabled = running;
-  $("prices").disabled = running || !state.price_token;
+  $("prices").disabled = running;
   $("scan").disabled = running || !state.scanner;
   if (running) $("train").disabled = true;
   clearTimeout(pollTimer);

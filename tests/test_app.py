@@ -169,3 +169,12 @@ def test_export_training_data(library):
 def test_training_needs_graded_cards(server):
     status, answer = call(server + "/api/train", {})
     assert status == 400 and ("TensorFlow" in answer["error"] or "grade of your own" in answer["error"])
+
+
+def test_prices_can_be_typed_in(server, library):
+    status, card = call(server + "/api/card/box01-0001", {"price_psa10": "$110", "price_ungraded": "2"})
+    assert status == 200
+    assert (card["price_psa10"], card["price_ungraded"], card["price_product"]) == ("110.00", "2.00", "entered by hand")
+    assert call(server + "/api/card/box01-0001", {"price_psa9": "a lot"})[0] == 400
+    card = call(server + "/api/card/box01-0001", {"price_psa10": "", "price_ungraded": ""})[1]
+    assert (card["price_product"], card["priced_at"]) == ("", "")
