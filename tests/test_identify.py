@@ -71,28 +71,28 @@ def read_catalogue(library):
 
 
 def fake_model(monkeypatch, upright_rotation=270):
-    """Stands in for the model server: knows which way up a back is by its size, and reads every card the same.
+    """Stands in for the model server: knows which way up an image is, and reads every card the same.
 
-    A front is the right way up when its top left corner is white.
+    A front is the right way up when its top left corner is white. A back is when the corner is
+    white that the top left corner gets to when the image is turned by ``upright_rotation``.
     """
     questions = []
 
+    def corner_is_white(image, rotation):
+        x, y = {0: (5, 5), 90: (5, -6), 180: (-6, -6), 270: (-6, 5)}[rotation]
+        return image.getpixel((x % image.width, y % image.height))[0] > 200
+
     def ask(images, prompt, schema, url, model):
         questions.append(prompt)
-        if prompt == identify.FRONT_UPRIGHT_PROMPT:
-            return {"upright": "first" if images[0].getpixel((5, 5))[0] > 200 else "second"}
-        if prompt == identify.UPRIGHT_PROMPT:
-            # the backs are stored in portrait; turned by 90 or 270 degrees they are landscape, and
-            # the pretend text is the right way up in the one that the test names
-            first, second = images
-            wanted_landscape = upright_rotation in (90, 270)
-            if (second.width > second.height) == wanted_landscape and (first.width > first.height) != wanted_landscape:
-                return {"upright": "second"}
-            return {"upright": "first"}
+        if prompt in (identify.FRONT_UPRIGHT_PROMPT, identify.UPRIGHT_PROMPT):
+            rotation = 0 if prompt == identify.FRONT_UPRIGHT_PROMPT else upright_rotation
+            first, second = (corner_is_white(image, rotation) for image in images)
+            return {"upright": "second" if second and not first else "first"}
         if prompt == identify.BACK_PROMPT:
-            assert images[0].width > images[0].height   # the back is read turned to landscape
-            assert images[0].width == round(1050 * identify.READ_SCALE)   # and enlarged
+            assert corner_is_white(images[0], upright_rotation)   # the back is read the right way up
+            assert max(images[0].size) == round(1050 * identify.READ_SCALE)   # and enlarged
             return BACK
+        assert corner_is_white(images[0], 0)
         return FRONT
 
     monkeypatch.setattr(identify, "_ask", ask)
@@ -109,16 +109,18 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     # the scan columns are kept, among them the card's position in its batch
     assert (rows[1]["card_id"], rows[1]["status"], rows[1]["position"]) == ("box01-0002", "ok", "2")
     assert rows[1]["player_position"] == "Catcher"
-    # per card: is the front upside down, three comparisons to find the way up of the back, one question per side
-    assert questions.count(identify.FRONT_UPRIGHT_PROMPT) == 2 and questions.count(identify.UPRIGHT_PROMPT) == 6
+    # per card and side: three comparisons, each in both orders, to find the way up, and one question to read it;
+    # the back is the wrong way up both as it is and upside down, so that pair takes a third question
+    assert questions.count(identify.FRONT_UPRIGHT_PROMPT) == 12 and questions.count(identify.UPRIGHT_PROMPT) == 14
     assert questions.count(identify.FRONT_PROMPT) == questions.count(identify.BACK_PROMPT) == 2
 
     # cards that were identified are not read again, unless asked for
     questions.clear()
     identify.main(["--library", str(library)])
     assert questions == []
-    identify.main(["--library", str(library), "--redo", "--back_rotation", "270", "--workers", "1"])
-    assert questions.count(identify.UPRIGHT_PROMPT) == 0 and len(questions) == 6
+    # the backs are the right way up by now
+    identify.main(["--library", str(library), "--redo", "--back_rotation", "0", "--workers", "1"])
+    assert questions.count(identify.UPRIGHT_PROMPT) == 0 and len(questions) == 16
 
     # cards that are scanned later line up with the wider catalogue, and only they are read
     capture.import_folder(folder, library, "box01")
@@ -127,30 +129,53 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     assert rows[2]["card_code"] == "" and rows[2]["front_file"].endswith("box01-0003_front.jpg")
     questions.clear()
     identify.main(["--library", str(library), "--back_rotation", "270", "--keep_images"])
-    assert len(questions) == 4
+    assert len(questions) == 16
     assert all(row["card_code"] for row in read_catalogue(library))
 
 
-def test_cards_that_were_fed_the_other_way_round_are_turned(tmp_path, monkeypatch):
-    library, _ = make_library(tmp_path)
+def test_it_does_not_matter_which_way_round_a_card_was_scanned(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path, cards=3)
     rows = read_catalogue(library)
-    for name in (rows[0]["front_file"], rows[0]["back_file"]):   # the first card is upside down
-        with Image.open(library / name) as image:
-            image.rotate(180).save(library / name, dpi=(300, 300))
-    fake_model(monkeypatch)
+    # the first card is upside down, the second lies on its side, the third is the right way up
+    for row, turns in zip(rows, [(180, 180), (90, 270), (0, 0)], strict=True):
+        for name, turn in zip((row["front_file"], row["back_file"]), turns, strict=True):
+            with Image.open(library / name) as image:
+                image.rotate(turn, expand=True).save(library / name, dpi=(300, 300))
+    fake_model(monkeypatch, upright_rotation=0)
 
-    def corners(row):
+    def images(row):
         found = []
         for side in ("front_file", "back_file"):
             with Image.open(library / row[side]) as image:
-                found.append((image.getpixel((5, 5))[0] > 200, round(image.info["dpi"][0])))
+                found.append((image.getpixel((5, 5))[0] > 200, image.size, round(image.info["dpi"][0])))
         return found
 
     identify.main(["--library", str(library), "--keep_images"])
-    assert corners(rows[0]) == [(False, 300)] * 2
+    assert images(rows[0]) == [(False, (750, 1050), 300)] * 2
+    assert images(rows[1]) == [(False, (1050, 750), 300)] * 2
+    assert all(row["card_code"] for row in read_catalogue(library))   # read the right way up all the same
     identify.main(["--library", str(library), "--redo"])
-    assert corners(rows[0]) == corners(rows[1]) == [(True, 300)] * 2
-    assert all(row["card_code"] for row in read_catalogue(library))
+    assert images(rows[0]) == images(rows[1]) == images(rows[2]) == [(True, (750, 1050), 300)] * 2
+
+
+def test_large_scans_are_not_enlarged_beyond_what_the_model_takes(monkeypatch):
+    sizes = []
+    monkeypatch.setattr(identify, "_ask", lambda images, *args: sizes.append(images[0].size) or {})
+    identify.read_card(Image.new("RGB", (1500, 2100)), Image.new("RGB", (750, 1050)), "http://server", "model")
+    assert sizes == [(1143, 1600), (1125, 1575)]
+
+
+def test_a_pair_is_compared_once_more_when_the_answers_differ(monkeypatch):
+    sizes = []
+
+    def ask(images, prompt, schema, url, model):
+        sizes.append(max(images[0].size))
+        return {"upright": "first"}   # whichever is shown first: the two orders never agree
+
+    monkeypatch.setattr(identify, "_ask", ask)
+    image = Image.new("RGB", (750, 1050))
+    assert identify.upright_rotation(image, identify.UPRIGHT_PROMPT, "http://server", "model") == 0
+    assert sizes == [identify.COMPARISON_SIZE, identify.COMPARISON_SIZE, 1050] * 3
 
 
 def test_problems_are_reported_plainly(tmp_path, monkeypatch):

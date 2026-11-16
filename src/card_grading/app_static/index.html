@@ -115,7 +115,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
   <aside>
     <section class="panel">
       <h2>Scan</h2>
-      <p>Load the feeder (cards sideways, long edge first), then scan. The same batch name continues its numbering.</p>
+      <p>Load the feeder (cards sideways, long edge first), then scan. Which way round the cards face does not matter: Identify turns them the right way up. The same batch name continues its numbering.</p>
       <label for="batch">Batch (the box the cards are in)</label>
       <input type="text" id="batch" list="batches" placeholder="box01" autocomplete="off">
       <datalist id="batches"></datalist>
@@ -125,7 +125,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
         <summary>Options and importing a folder</summary>
         <label for="resolution">Resolution</label>
         <select id="resolution"><option value="300">300 dpi (fast)</option><option value="600">600 dpi (more detail, 4x slower)</option></select>
-        <label class="check"><input type="checkbox" id="flip"> Fronts come out upside down (flip)</label>
+        <label class="check"><input type="checkbox" id="flip"> Fronts come out upside down before Identify (flip)</label>
         <label class="check"><input type="checkbox" id="single"> Fronts only</label>
         <label for="folder">Folder of scans to import instead</label>
         <input type="text" id="folder" placeholder="~/Pictures/FastFoto">
@@ -135,7 +135,8 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 
     <section class="panel">
       <h2>Identify</h2>
-      <p id="identifyinfo">The vision model reads player, year, maker and number off each card.</p>
+      <p id="identifyinfo"></p>
+      <p>The vision model turns each card the right way up and reads player, year, maker and number off it.</p>
       <button class="primary wide" id="identify">Identify cards</button>
       <details class="more">
         <summary>Model server</summary>
@@ -149,7 +150,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 
     <section class="panel">
       <h2>Assess</h2>
-      <p>Measures the centring of every front; with a trained model it also estimates the grade.</p>
+      <p>Measures the centring of every front and finds cards that are in the library twice; with a trained model it also estimates the grade.</p>
       <label for="gmodel">Grade model</label>
       <select id="gmodel"></select>
       <button class="wide" id="assess">Assess cards</button>
@@ -188,6 +189,8 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
         <option value="ungraded">No grade of my own</option>
         <option value="graded">Has a grade of my own</option>
         <option value="novalue">No value yet</option>
+        <option value="undecided">Possible duplicates</option>
+        <option value="rescans">Rescans (hidden elsewhere)</option>
       </select>
       <select id="sort" aria-label="Sort">
         <option value="scan">Scan order</option>
@@ -292,11 +295,12 @@ async function refresh() {
 function render() {
   const cards = state.cards;
   $("library").textContent = state.library;
-  const value = cards.reduce((sum, card) => sum + (parseFloat(card.value) || 0), 0);
-  const stats = [["cards", cards.length], ["identified", cards.filter(card => card.card_code).length],
+  const value = cards.filter(card => !isRescan(card)).reduce((sum, card) => sum + (parseFloat(card.value) || 0), 0);
+  const kept = cards.filter(card => !isRescan(card));
+  const stats = [["cards", kept.length], ["possible duplicates", cards.filter(undecided).length], ["identified", cards.filter(card => card.card_code).length],
     ["need a look", cards.filter(needsLook).length], ["on watchlist", cards.filter(card => card.alert).length],
     ["graded by me", cards.filter(card => card.own_grade).length], ["value", money(value)]];
-  $("stats").replaceChildren(...stats.map(([name, number]) => h("span", { className: "stat" }, h("b", {}, String(number)), " " + name)));
+  $("stats").replaceChildren(...stats.filter(([name, number]) => name !== "possible duplicates" || number).map(([name, number]) => h("span", { className: "stat" }, h("b", {}, String(number)), " " + name)));
 
   const batches = [...new Set(cards.map(card => card.batch))];
   $("batches").replaceChildren(...batches.map(batch => h("option", { value: batch })));
@@ -333,14 +337,19 @@ function render() {
   if (selected) cards.some(card => card.card_id === selected) ? fillDetail(false) : closeDetail();
 }
 
+// a card that looks like an earlier one, until you say whether it is a rescan or another copy
+const isRescan = card => card.duplicate === "rescan";
+const undecided = card => !!card.same_as && !card.duplicate;
 const needsLook = card => card.status === "needs_review" || (!card.card_code && !!card.identify_note);
 
 function renderGrid() {
   const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
   const batch = $("fbatch").value, filter = $("filter").value;
   const tests = { review: needsLook, unidentified: card => !card.card_code, alert: card => card.alert,
-    ungraded: card => !card.own_grade, graded: card => card.own_grade, novalue: card => !card.value };
-  view = state.cards.filter(card => (!batch || card.batch === batch) && (!filter || tests[filter](card)) &&
+    ungraded: card => !card.own_grade, graded: card => card.own_grade, novalue: card => !card.value,
+    undecided, rescans: isRescan };
+  // a rescan is the same card once more: it only shows when it is asked for
+  view = state.cards.filter(card => (filter === "rescans" || !isRescan(card)) && (!batch || card.batch === batch) && (!filter || tests[filter](card)) &&
     words.every(word => [card.card_id, card.card_code, card.player, card.team, card.brand, card.year, card.category, card.rarity, card.note]
       .some(text => (text || "").toLowerCase().includes(word))));
   const grade = card => Number(card.own_grade || card.grade_estimate || 0);
@@ -352,7 +361,7 @@ function renderGrid() {
     centering: (a, b) => Number(b.centering_worst || 0) - Number(a.centering_worst || 0) };
   if (sorts[$("sort").value]) view.sort(sorts[$("sort").value]);
 
-  $("count").textContent = `${view.length} of ${state.cards.length}`;
+  $("count").textContent = `${view.length} of ${state.cards.filter(card => !isRescan(card)).length}`;
   $("grid").replaceChildren(...view.slice(0, shown).map(tile));
   $("more").style.display = view.length > shown ? "block" : "none";
   $("empty").hidden = view.length > 0;
@@ -362,6 +371,7 @@ function renderGrid() {
 function tile(card) {
   const badges = [];
   if (card.alert) badges.push(h("span", { className: "badge alert", title: card.alert }, "watchlist"));
+  if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "duplicate?"));
   if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "needs a look"));
   if (card.own_grade) badges.push(h("span", { className: "badge grade", title: "My grade" }, "grade " + card.own_grade));
   else if (card.grade_estimate) badges.push(h("span", { className: "badge", title: "Estimated by the model" }, "est. " + card.grade_estimate));
@@ -408,7 +418,7 @@ function fillDetail(fields) {
       h("button", { title: "Turn a quarter turn clockwise", onclick: () => rotate(side, 90) }, "↻ 90°"),
       h("button", { title: "Turn upside down", onclick: () => rotate(side, 180) }, "180°")]))));
 
-  const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code).length : 0;
+  const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code && !isRescan(other)).length : 0;
   const facts = [
     card.centering_worst ? `centring ${card.centering_left_right} left/right, ${card.centering_top_bottom} top/bottom` : "centring not measured",
     card.grade_estimate && `model estimates grade ${card.grade_estimate} (${Math.round(card.grade_confidence * 100)}% sure)`,
@@ -417,7 +427,8 @@ function fillDetail(fields) {
   $("notices").replaceChildren(
     card.alert ? h("div", { className: "notice alert" }, "On the watchlist: " + card.alert) : "",
     card.identify_note ? h("div", { className: "notice warn" }, "Reading: " + card.identify_note) : "",
-    card.status === "needs_review" && card.note ? h("div", { className: "notice warn" }, "Scan: " + card.note) : "");
+    card.status === "needs_review" && card.note ? h("div", { className: "notice warn" }, "Scan: " + card.note) : "",
+    card.same_as ? sameNotice(card) : "");
 
   $("grades").replaceChildren(...Array.from({ length: 10 }, (_, i) => String(i + 1)).map(grade =>
     h("button", { className: card.own_grade === grade ? "on" : "", onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
@@ -435,12 +446,26 @@ function fillDetail(fields) {
     if (fields || document.activeElement !== input) input.value = card[input.dataset.field] || (input.dataset.field === "status" ? "ok" : "");
 }
 
+function sameNotice(card) {
+  const other = h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.same_as); } }, card.same_as);
+  const decide = (label, duplicate, title) => h("button", { title, onclick: () => save({ duplicate }) }, label);
+  if (card.duplicate === "rescan")
+    return h("div", { className: "notice" }, "A rescan of ", other, ": hidden from the library and left out of training. ", decide("Undo", ""));
+  if (card.duplicate === "copy")
+    return h("div", { className: "notice" }, "Another copy of ", other, ". ", decide("Undo", ""));
+  return h("div", { className: "notice warn" }, "Looks like the same card as ", other, ". ",
+    decide("It is a rescan", "rescan", "The same piece of cardboard, scanned again: hide it"),
+    " ", decide("It is another copy", "copy", "A second copy of the same card: keep both"));
+}
+
 async function save(changes) {
   const cardId = selected;
   $("saved").textContent = "Saving ...";
   try {
     replaceCard(await api("/api/card/" + encodeURIComponent(cardId), changes));
     $("saved").textContent = "Saved";
+    // a new code may make other cards the same card, or no longer so
+    if (["year", "brand", "card_number", "player"].some(field => field in changes)) await refresh();
   } catch (error) {
     $("saved").textContent = "Not saved";
     toast(error.message);

@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -35,9 +37,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import scans
+from card_grading import duplicates, scans
 
 CATALOGUE_FILE = "cards.csv"
+# where the images that were turned afterwards are kept as they were scanned
+ORIGINALS_DIR = "originals"
 CATALOGUE_COLUMNS = ["card_id", "batch", "position", "front_file", "back_file", "dpi", "status", "note", "scanned_at"]
 STATUS_OK, STATUS_REVIEW = "ok", "needs_review"
 
@@ -224,6 +228,29 @@ def _read_catalogue(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def write_catalogue(path: Path, columns: list[str], rows: list[dict]) -> None:
+    """Replace a catalogue. It is written beside itself first, so that it is never half written."""
+    temporary = path.with_suffix(".csv.tmp")
+    with open(temporary, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temporary, path)
+
+
+def keep_original(library: Path, file: str) -> None:
+    """Keep a copy of an image of the library as it was scanned, before it is changed.
+
+    Turning an image saves it again, which costs a little of its detail every time. The first
+    time, the image goes to ``<library>/originals`` under the same batch and name, and that copy
+    is never written to again.
+    """
+    kept = library / ORIGINALS_DIR / Path(file).relative_to("images")
+    if not kept.exists():
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(library / file, kept)
+
+
 def check_batch_name(batch: str) -> None:
     """Batch names become folder and file names, so they are kept simple."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", batch):
@@ -274,13 +301,13 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
         row["note"] = "; ".join(notes)
         rows.append(row)
 
-    # a catalogue that other commands have added columns to keeps its own columns
-    columns = list(existing[0]) if existing else CATALOGUE_COLUMNS
-    with open(catalogue_path, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns, restval="")
-        if not existing:
-            writer.writeheader()
-        writer.writerows(rows)
+    # the whole catalogue is written again: the look-alikes may add columns to it, and a catalogue
+    # that other commands have added columns to keeps those
+    catalogue = existing + rows
+    duplicates.mark_look_alikes(library, catalogue)
+    columns = list(existing[0]) if existing else list(CATALOGUE_COLUMNS)
+    columns += [column for column in duplicates.DUPLICATE_COLUMNS if column not in columns]
+    write_catalogue(catalogue_path, columns, catalogue)
     return rows
 
 

@@ -62,6 +62,7 @@ card, and a catalogue (`cards.csv`) with one row per card.
 my_cards/cards.csv
 my_cards/images/box01/box01-0001_front.jpg
 my_cards/images/box01/box01-0001_back.jpg
+my_cards/originals/box01/box01-0001_back.jpg    (only of images that were turned afterwards)
 ```
 It is meant for a sheet-fed duplex scanner such as the Epson FastFoto FF-680W, and works in two ways:
 ```
@@ -83,10 +84,19 @@ card-grading-scan --library ./my_cards --batch box01 --from_folder ./fastfoto_ou
   enhanced `name_a.jpg` copies are ignored) and plain page sequences in which fronts and backs alternate. Turn on
   scanning of the backs in the scanner software.
 - Use the same `--batch` name again for the next feeder load of the same box: the numbering continues.
-- Load the cards so that the fronts come out the right way up; if they come out upside down, load them the other
-  way round or add `--flip`. The back is stored as it looks when the card is turned over sideways.
+- It does not matter which way round the cards are loaded: `card-grading-identify` (below) turns every image the
+  right way up. Until then the fronts are the right way up when the cards were loaded one way and upside down
+  when they were loaded the other way (`--flip` swaps the two), and the backs are as they look when the card is
+  turned over sideways.
 - Every image is cropped to the card and turned upright when the card can be told apart from what is around it.
   Cards where that failed, or whose back is missing, are marked `needs_review` in the catalogue with a note.
+- A card that looks like one that is already in the library gets the earlier card's number in the catalogue's
+  `same_as` column: it went through the feeder twice, or you have two copies of it. That is told from a fingerprint
+  of the picture on the front, whichever way round the card lies, and, once the cards are identified, from their
+  codes. Which of the two it is cannot be seen from a scan; you say so in the app (the `duplicate` column: `rescan`
+  or `copy`).
+- Turning an image saves it again, which costs a little detail each time. The first time an image is turned (by
+  `card-grading-identify` or in the app), the scan as it was goes to `originals/`, and that copy is never changed.
 
 Then give every card a code that says what it is:
 ```
@@ -105,13 +115,15 @@ card-grading-identify --library ./my_cards
   Qwen2.5-VL-7B read all 24 cards of a test box of 1981 Fleer correctly, at about 1.2 seconds per card on an
   NVIDIA DGX Spark. Qwen3-VL-8B reads as well, but vLLM 0.20 stops with an error when it is sent several cards
   at once.
-- Reading a card takes several questions to the model, about 4 seconds per card on one DGX Spark. Name several
+- Reading a card takes about fifteen questions to the model, most of them to find which way up its two sides
+  are: about 8 seconds per card on one server. Name several
   servers to share the work: `--url http://localhost:8001,http://localhost:8002`.
-- Backs are often printed sideways, and the model misreads sideways text (it takes the batting average for the
-  card number). So it is first shown each back turned different ways and asked which is the right way up.
-  `--back_rotation 270` (or 0, 90, 180) skips that when you know how the backs of a box have to be turned.
-- A card that was fed the other way round is upside down in the library. The model is asked about the front in
-  the same way, and both images of such a card are turned the right way up (`--keep_images` leaves them).
+- It does not matter which way round a card was scanned. The model misreads text that is sideways or upside down
+  (it takes the batting average for the card number), so it is first shown each side turned different ways and
+  asked which is the right way up. The card is read from that one, and both of its images in the library are
+  turned the right way up (`--keep_images` leaves them). A back that is printed sideways becomes a landscape image.
+- Finding the right way up takes most of the questions. `--back_rotation 270` (or 0, 90, 180) skips it for the
+  backs when you know how the backs of a box have to be turned to be read; their images are then left as they are.
 - Cards that are worth a closer look raise an alert: every card that matches the library's `watchlist.csv` is
   listed at the end (`ALERT: box01-0007  1981-FLEER-57-RYAN  -  ...`) and marked in the `alert` column. Each line
   of the watchlist is a rule with a `reason`; fill in `year`, `brand` and `card_number` for one particular card,
@@ -134,7 +146,8 @@ opens the card library in the browser (http://localhost:8765), with a button for
 - **Scan feeder** scans the cards in the feeder into the batch you name (or imports a folder of scans), and
   measures the centring of the new cards.
 - **Identify cards** lets the vision model read the cards, as `card-grading-identify` does.
-- **Assess cards** measures the centring of every front and, with a trained model, estimates the grades.
+- **Assess cards** measures the centring of every front, finds the cards that are in the library twice (also among
+  cards that were scanned before the library kept track of that) and, with a trained model, estimates the grades.
 - **Train grade model** trains a model on the cards that you have given a grade of your own (at least 20; a model
   that is any good needs hundreds, spread over the grades). The runs are kept in `<library>/models`, and their
   models can then be chosen under Assess. Training needs the `.[train]` install.
@@ -145,6 +158,10 @@ and fill in your own grade (keys `1`-`9`, `0` for 10; the arrow keys go to the n
 how rare it is and a category of your own. Value and rarity are yours to fill in: the app links to the sold
 listings on eBay and PSA's auction prices for the card, but looks no prices up itself. Everything is saved in
 `cards.csv`.
+
+A card that looks like an earlier one shows as a possible duplicate until you open it and say which it is. A rescan
+is hidden from the library, left out of the counts and the value, and left out of training; another copy stays a
+card of its own.
 
 The app has no login and only listens on this computer; `--host 0.0.0.0` opens it to your network.
 
@@ -227,6 +244,7 @@ src/card_grading/
     scans.py              cuts a scan of several cards into one image per card
     centering.py          measures how well a card's picture is centred between its borders
     assess.py             centring and estimated grade for a folder of card images
+    duplicates.py         finds the cards of a library that look like one that is already in it
     app.py                the app: scan, identify, assess, label and train from the browser
     augmentation.py       flipped copies of the training images
     training.py           ResNet-50 model, training and evaluation

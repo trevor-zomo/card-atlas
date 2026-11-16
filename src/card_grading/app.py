@@ -27,7 +27,6 @@ import importlib.util
 import io
 import itertools
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -42,7 +41,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import assess, capture, identify
+from card_grading import assess, capture, duplicates, identify
 from card_grading.capture import CATALOGUE_FILE
 from card_grading.data import GRADES
 
@@ -52,11 +51,12 @@ INDEX_FILE = Path(__file__).parent / "app_static" / "index.html"
 
 # the columns that the app adds to the catalogue
 GRADE_ESTIMATE_COLUMNS = ["grade_estimate", "grade_confidence"]
-APP_COLUMNS = ["own_grade", "value", "rarity", "category", *assess.CENTERING_COLUMNS, *GRADE_ESTIMATE_COLUMNS]
+APP_COLUMNS = ["own_grade", "value", "rarity", "category", *assess.CENTERING_COLUMNS, *GRADE_ESTIMATE_COLUMNS,
+               *duplicates.DUPLICATE_COLUMNS]
 # what can be changed by hand; a change to one of the code's parts gives the card a new code
 CODE_FIELDS = ("year", "brand", "card_number", "player")
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
-                   "category")
+                   "category", duplicates.DUPLICATE_COLUMN)
 MAX_FIELD_LENGTH = 200
 
 # Folders of the library: the fronts of the cards with a grade of your own, in the layout that the
@@ -92,13 +92,7 @@ def write_catalogue(library: Path, columns: list[str], rows: list[dict]) -> None
     """Replace a library's catalogue, adding the app's columns to it."""
     columns = columns + [column for column in APP_COLUMNS if column not in columns]
     columns += [column for row in rows for column in row if column not in columns]
-    path = library / CATALOGUE_FILE
-    temporary = path.with_suffix(".csv.tmp")
-    with open(temporary, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns, restval="")
-        writer.writeheader()
-        writer.writerows(rows)
-    os.replace(temporary, path)
+    capture.write_catalogue(library / CATALOGUE_FILE, columns, rows)
 
 
 def clean_field(field: str, value: object) -> str:
@@ -126,6 +120,8 @@ def clean_field(field: str, value: object) -> str:
         raise ApiError("year: four digits, such as 1981")
     if field == "status" and text not in (capture.STATUS_OK, capture.STATUS_REVIEW):
         raise ApiError("status: ok or needs_review")
+    if field == duplicates.DUPLICATE_COLUMN and text not in (duplicates.RESCAN, duplicates.COPY):
+        raise ApiError("duplicate: rescan, copy or nothing")
     return text.upper() if field in ("player", "brand", "card_number") else text
 
 
@@ -145,13 +141,15 @@ def export_training_data(library: Path, rows: list[dict]) -> dict[int, int]:
 
     The front of every such card is copied into ``<library>/training_data`` under a name that
     holds its grade, where the training divides them into training and test images. Copies of
-    cards that lost their grade, got another one or whose image changed are removed. Returns the
-    number of cards for every grade.
+    cards that lost their grade, got another one or whose image changed are removed. A card that
+    is a rescan of another one is left out: the same card twice would end up in both the training
+    and the test images. Returns the number of cards for every grade.
     """
     base = library / TRAINING_DIR
     base.mkdir(parents=True, exist_ok=True)
     wanted = {f"PSA{row['own_grade']}_{row['card_id']}.jpg": library / row["front_file"] for row in rows
-              if row.get("own_grade") and row.get("front_file") and (library / row["front_file"]).is_file()}
+              if row.get("own_grade") and row.get("front_file") and (library / row["front_file"]).is_file()
+              and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN}
     present = set()
     for path in base.rglob("*.jpg"):
         source = wanted.get(path.name)
@@ -255,8 +253,11 @@ class CardApp:
 
     # ---- changes to one card
 
-    def _edit(self, card_id: str, change) -> dict:
-        """Apply ``change`` to the row of a card and save the catalogue. Returns the row."""
+    def _edit(self, card_id: str, change, new_code: bool = False) -> dict:
+        """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
+
+        ``new_code`` says that the card's code may have changed, and with it which cards are the same.
+        """
         with self.lock:
             if self.job and self.job.state == "running" and self.job.writes_catalogue:
                 raise ApiError(f"Wait until '{self.job.name}' has finished: it is working on the catalogue",
@@ -266,6 +267,8 @@ class CardApp:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             change(row)
+            if new_code:
+                duplicates.mark_same_codes(rows)
             write_catalogue(self.library, columns, rows)
             return row
 
@@ -283,7 +286,7 @@ class CardApp:
                 row["identify_note"] = "" if row["card_code"] else "year, maker, card number or player is missing"
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
                                               if row.get("player") else "")
-        return self._edit(card_id, change)
+        return self._edit(card_id, change, new_code=any(field in cleaned for field in CODE_FIELDS))
 
     def rotate_card(self, card_id: str, side: str, degrees: int) -> dict:
         """Turn an image of a card clockwise by a quarter, half or three-quarter turn."""
@@ -293,6 +296,7 @@ class CardApp:
         def change(row: dict) -> None:
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
+            capture.keep_original(self.library, row[f"{side}_file"])
             path = self.library / row[f"{side}_file"]
             with Image.open(path) as image:
                 dpi = image.info.get("dpi")
@@ -342,8 +346,10 @@ class CardApp:
             measure_centering(self.library, [row for row in catalogue if row["card_id"] in added])
             write_catalogue(self.library, columns, catalogue)
         to_review = sum(row["status"] == capture.STATUS_REVIEW for row in rows)
+        look_alikes = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
         return (f"{len(rows)} card(s) added to batch {batch}: {rows[0]['card_id']} to {rows[-1]['card_id']}"
-                + (f"; {to_review} need a look" if to_review else ""))
+                + (f"; {to_review} need a look" if to_review else "")
+                + (f"; {look_alikes} look like a card that is already in the library" if look_alikes else ""))
 
     def scan(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()
@@ -411,7 +417,13 @@ class CardApp:
                 columns, rows = read_catalogue(self.library)
                 for row in rows:
                     row.update(results.get(row["card_id"], {}))
+                same_before = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
+                duplicates.mark_look_alikes(self.library, rows)
+                duplicates.mark_same_codes(rows)
                 write_catalogue(self.library, columns, rows)
+            same = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
+            if same != same_before:
+                message += f"; {same} card(s) are the same as an earlier one"
             return message
         return self.start("Assess", work)
 
