@@ -16,10 +16,12 @@ import datetime
 import shutil
 from pathlib import Path
 
-from card_grading.capture import CATALOGUE_FILE
+from card_grading import pricedb
+from card_grading.capture import CATALOGUE_FILE, LOCK_FILE, catalogue_lock
 
 # what is not worth a place in the backup: it is made again from the rest
 SKIPPED_FOLDERS = ("training_data",)
+MTIME_ALLOWANCE_SECONDS = 2
 
 
 class BackupError(Exception):
@@ -40,21 +42,53 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
     copied = total = 0
     for source in sorted(library.rglob("*")):
         relative = source.relative_to(library)
-        if not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS or source.name.endswith(".tmp"):
+        if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS
+                or source.name.endswith((".tmp", ".swap", *pricedb.DB_TRANSIENT_SUFFIXES))
+                or source.name == LOCK_FILE or relative in (Path(CATALOGUE_FILE), Path(pricedb.DB_FILE))):
             continue
         total += 1
         copy = target / relative
         if copy.is_file():
             ours, theirs = source.stat(), copy.stat()
-            if ours.st_size == theirs.st_size and ours.st_mtime <= theirs.st_mtime:
+            # exFAT and Mac OS Extended disks keep times to two seconds or one: without the allowance
+            # every file would look newer than its copy and be copied again on every run
+            if ours.st_size == theirs.st_size and ours.st_mtime <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
                 continue
         copy.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, copy)
         copied += 1
 
-    kept = target / "catalogues" / f"cards-{datetime.datetime.now():%Y%m%d-%H%M%S}.csv"
-    kept.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(library / CATALOGUE_FILE, kept)
+    # Copy the catalogue (and SQLite price DB, if present) under the lock for consistency
+    with catalogue_lock(library):
+        db = library / pricedb.DB_FILE
+        if db.is_file():
+            total += 1
+            db_copy = target / pricedb.DB_FILE
+            db_needed = True
+            if db_copy.is_file():
+                ours, theirs = db.stat(), db_copy.stat()
+                wal = library / (pricedb.DB_FILE + "-wal")
+                latest = max(ours.st_mtime, wal.stat().st_mtime) if wal.is_file() else ours.st_mtime
+                if ours.st_size == theirs.st_size and latest <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
+                    db_needed = False
+            if db_needed:
+                pricedb.backup_database(db, db_copy)
+                copied += 1
+        catalogue = library / CATALOGUE_FILE
+        total += 1
+        copy = target / CATALOGUE_FILE
+        copy_needed = True
+        if copy.is_file():
+            ours, theirs = catalogue.stat(), copy.stat()
+            if ours.st_size == theirs.st_size and ours.st_mtime <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
+                copy_needed = False
+        if copy_needed:
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(catalogue, copy)
+            copied += 1
+        kept = target / "catalogues" / f"cards-{datetime.datetime.now():%Y%m%d-%H%M%S}.csv"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(catalogue, kept)
     return copied, total
 
 

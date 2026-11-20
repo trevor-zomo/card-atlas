@@ -1,0 +1,387 @@
+import CardGradingKit
+import SwiftUI
+
+struct CardsView: View {
+    @EnvironmentObject private var store: AppStore
+    @Binding var selectedDetail: CardDetailContext?
+
+    @State private var visibleLimit: Int = 180
+    @State private var pendingBulkDecision: String?
+
+    private struct QuickChip: Identifiable {
+        let filter: CardFilter
+        let label: String
+        let icon: String?
+        let accent: Color
+        var id: String { filter.id }
+    }
+
+    private var quickChips: [QuickChip] {
+        [
+            QuickChip(filter: .all, label: "All", icon: nil, accent: AppColors.accent),
+            QuickChip(filter: .opportunities, label: "Top Finds", icon: "sparkles", accent: AppColors.gold),
+            QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", accent: AppColors.alert),
+            QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", accent: AppColors.accent),
+            QuickChip(filter: .rescanQueue, label: "Rescan 600", icon: "scope", accent: AppColors.warn),
+            QuickChip(filter: .highSeries, label: "High Series", icon: nil, accent: AppColors.gold),
+            QuickChip(filter: .rookiesAndHOF, label: "Rookies & HOF", icon: "star", accent: AppColors.gold),
+            QuickChip(filter: .variations, label: "Variations", icon: "sparkle.magnifyingglass", accent: AppColors.gold),
+            QuickChip(filter: .review, label: "Needs Look", icon: "eye", accent: AppColors.warn),
+            QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", accent: AppColors.warn),
+        ]
+    }
+
+    private var secondaryFilters: [CardFilter] {
+        let quickSet = Set(quickChips.map(\.filter))
+        return CardFilter.allCases.filter { !quickSet.contains($0) }
+    }
+
+    var body: some View {
+        let filtered = store.filteredCards
+        let totalPool = store.state.cards.filter {
+            store.selectedFilter == .rescans ? CardLogic.isRescan($0) : !CardLogic.isRescan($0)
+        }.count
+        let unit = store.selectedFilter == .rescans
+            ? (totalPool == 1 ? "rescan" : "rescans")
+            : (totalPool == 1 ? "card" : "cards")
+        let filteredValue = filtered.reduce(0) { $0 + CardLogic.worth($1) }
+        let viewIds = filtered.map(\.cardId)
+
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                // Search Bar
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    TextField("Search player, #number, team, year, maker...", text: $store.searchText)
+                        .textFieldStyle(.plain)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                    if !store.searchText.isEmpty {
+                        Button {
+                            store.searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(AppColors.hairline, lineWidth: 0.75)
+                }
+
+                // Quick Filter Chips
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(quickChips) { chip in
+                            let selected = (store.selectedFilter == chip.filter)
+                            Button {
+                                store.selectedFilter = chip.filter
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if let icon = chip.icon {
+                                        Image(systemName: icon)
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    Text(chip.label)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    selected ? chip.accent : AppColors.panelBackground,
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(
+                                            selected ? chip.accent : AppColors.hairline,
+                                            lineWidth: 0.75
+                                        )
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // Secondary filters menu
+                        let isSecondarySelected = secondaryFilters.contains(store.selectedFilter)
+                        Menu {
+                            ForEach(secondaryFilters) { filter in
+                                Button {
+                                    store.selectedFilter = filter
+                                } label: {
+                                    if store.selectedFilter == filter {
+                                        Label(filter.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(filter.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(isSecondarySelected ? store.selectedFilter.label : "More")
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSecondarySelected ? AppColors.accent : AppColors.panelBackground,
+                                in: Capsule()
+                            )
+                            .foregroundStyle(isSecondarySelected ? Color.white : Color.secondary)
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        isSecondarySelected ? AppColors.accent : AppColors.hairline,
+                                        lineWidth: 0.75
+                                    )
+                            }
+                        }
+                        #if os(macOS)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        #endif
+                    }
+                    .padding(.vertical, 1)
+                }
+
+                // Compact Box & Sort Pills + Count Summary
+                HStack(spacing: 8) {
+                    // Box pill menu
+                    Menu {
+                        Button {
+                            store.selectedCardBatch = ""
+                        } label: {
+                            if store.selectedCardBatch.isEmpty {
+                                Label("All Boxes", systemImage: "checkmark")
+                            } else {
+                                Text("All Boxes")
+                            }
+                        }
+                        Divider()
+                        ForEach(store.batches, id: \.self) { batch in
+                            let n = store.state.cards.filter { $0.batch == batch }.count
+                            Button {
+                                store.selectedCardBatch = batch
+                            } label: {
+                                if store.selectedCardBatch == batch {
+                                    Label("\(batch) (\(n))", systemImage: "checkmark")
+                                } else {
+                                    Text("\(batch) (\(n))")
+                                }
+                            }
+                        }
+                    } label: {
+                        controlPillLabel(
+                            icon: "shippingbox",
+                            text: store.selectedCardBatch.isEmpty ? "All Boxes" : store.selectedCardBatch,
+                            active: !store.selectedCardBatch.isEmpty
+                        )
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    #endif
+
+                    // Sort pill menu
+                    Menu {
+                        ForEach(CardSort.allCases) { s in
+                            Button {
+                                store.selectedSort = s
+                            } label: {
+                                if store.selectedSort == s {
+                                    Label(s.label, systemImage: "checkmark")
+                                } else {
+                                    Text(s.label)
+                                }
+                            }
+                        }
+                    } label: {
+                        controlPillLabel(
+                            icon: "arrow.up.arrow.down",
+                            text: shortSortLabel(store.selectedSort),
+                            active: store.selectedSort != .scan
+                        )
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    #endif
+
+                    Spacer(minLength: 4)
+
+                    Text((filtered.count == totalPool ? "\(totalPool) \(unit)" : "\(filtered.count) of \(totalPool)")
+                         + (filteredValue > 0 ? " \u{00b7} \(CollectorStyle.compactMoney(filteredValue))" : ""))
+                        .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if let activeSet = store.activeSetFilter {
+                    HStack(spacing: 8) {
+                        PillBadge(text: "Set: \(activeSet.label)", tone: .good, systemImage: "books.vertical")
+                        Button {
+                            store.activeSetFilter = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear set filter")
+                    }
+                }
+
+                if store.selectedFilter == .undecided && !filtered.isEmpty {
+                    bulkDuplicateBar(filtered: filtered)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(AppColors.pageBackground)
+
+            Divider()
+
+            if filtered.isEmpty {
+                ContentUnavailableView {
+                    Label(store.state.cards.isEmpty ? "No Cards Yet" : "No Matching Cards", systemImage: "rectangle.grid.2x2")
+                } description: {
+                    Text(store.state.cards.isEmpty
+                        ? "Scan a stack from the Scan tab to start building your vintage library."
+                        : "Try clearing a quick filter or adjusting your search.")
+                } actions: {
+                    if store.state.cards.isEmpty {
+                        Button("Go to Scan") { store.selectedTab = .scan }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppColors.accent)
+                    } else {
+                        Button("Reset Filters") { store.showCards(filter: .all) }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AppColors.pageBackground)
+            } else {
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 158), spacing: 14)],
+                        spacing: 14
+                    ) {
+                        ForEach(filtered.prefix(visibleLimit)) { card in
+                            Button {
+                                selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: viewIds)
+                            } label: {
+                                CardTileView(card: card)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(16)
+
+                    if filtered.count > visibleLimit {
+                        Button("Load More (\(filtered.count - visibleLimit) remaining)") {
+                            visibleLimit += 180
+                        }
+                        .buttonStyle(.bordered)
+                        .padding(.bottom, 24)
+                    }
+                }
+                .background(AppColors.pageBackground)
+                .refreshable {
+                    await store.refresh()
+                }
+            }
+        }
+        .onChange(of: store.searchText) { _, _ in visibleLimit = 180 }
+        .onChange(of: store.selectedFilter) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
+        .onChange(of: store.selectedCardBatch) { _, _ in visibleLimit = 180 }
+        .onChange(of: store.selectedSort) { _, _ in visibleLimit = 180 }
+    }
+
+    private func controlPillLabel(icon: String, text: String, active: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.semibold))
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .bold))
+                .opacity(0.6)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(active ? AppColors.accent.opacity(0.14) : AppColors.chipBackground, in: Capsule())
+        .foregroundStyle(active ? AppColors.accent : Color.primary)
+        .overlay {
+            Capsule().strokeBorder(active ? AppColors.accent.opacity(0.26) : AppColors.hairline, lineWidth: 0.5)
+        }
+    }
+
+    private func shortSortLabel(_ sort: CardSort) -> String {
+        switch sort {
+        case .scan: "Scan Order"
+        case .newest: "Newest"
+        case .opportunity: "Opportunity"
+        case .value: "Highest Value"
+        case .gradingGain: "Grading Gain"
+        case .player: "Player"
+        case .year: "Year"
+        case .grade: "Top Grade"
+        case .centeringBest: "Best Centring"
+        case .centeringWorst: "Worst Centring"
+        }
+    }
+
+    private func bulkDuplicateBar(filtered: [Card]) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "doc.on.doc.fill")
+                .foregroundStyle(AppColors.warn)
+            if let decision = pendingBulkDecision {
+                let desc = decision == "rescan" ? "rescans (hidden)" : "other copies"
+                Text("Mark \(filtered.count) card(s) as \(desc)?")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Button("Confirm") {
+                    let ids = filtered.map(\.cardId)
+                    pendingBulkDecision = nil
+                    Task { await store.decideDuplicates(cardIds: ids, duplicate: decision) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppColors.accent)
+                .controlSize(.small)
+                Button("Cancel") { pendingBulkDecision = nil }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else {
+                Text("\(filtered.count) possible duplicate(s):")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Button("All Rescans") { pendingBulkDecision = "rescan" }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!store.connectionStatus.isOnline)
+                Button("All Copies") { pendingBulkDecision = "copy" }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!store.connectionStatus.isOnline)
+            }
+        }
+        .padding(11)
+        .background(AppColors.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(AppColors.warn.opacity(0.24), lineWidth: 0.75)
+        }
+    }
+}

@@ -82,7 +82,8 @@ def test_the_codes_of_cards_go_before_their_fingerprints():
             {"card_id": "d", "card_code": "", "same_as": "a", "duplicate": "copy"},
             {"card_id": "e", "card_code": "1981-FLEER-6-CARLTON", "same_as": "b", "duplicate": "rescan"}]
     duplicates.mark_same_codes(rows)
-    assert [row.get("same_as", "") for row in rows] == ["", "a", "", "a", "a"]
+    # (what was decided of a card stays when it names a card of the same code: "e" is a second scan of the copy "b")
+    assert [row.get("same_as", "") for row in rows] == ["", "a", "", "a", "b"]
     # a card that turned out to be another card is no duplicate; one that could not be read stays what it was
     assert [row.get("duplicate", "") for row in rows] == ["", "", "", "copy", "rescan"]
 
@@ -99,7 +100,7 @@ def test_the_scan_is_kept_before_an_image_is_turned(tmp_path):
     assert (library / "originals/box01/box01-0001_front.jpg").read_bytes() == scanned
 
 
-def test_a_rescan_is_decided_in_the_app_and_left_out_of_training(tmp_path):
+def test_a_rescan_is_decided_in_the_app(tmp_path):
     library = tmp_path / "library"
     add_cards(tmp_path, library, "one", [picture_card(1), picture_card(1, shift=4)])
     server = app.make_server(library, port=0)
@@ -117,9 +118,8 @@ def test_a_rescan_is_decided_in_the_app_and_left_out_of_training(tmp_path):
         server.shutdown()
         server.server_close()
     rows = list(catalogue(library).values())
-    rows[0]["own_grade"] = "9"
-    assert app.export_training_data(library, rows)[9] == 1
-    assert [path.name for path in (library / "training_data").rglob("*.jpg")] == ["PSA9_box01-0001.jpg"]
+    assert rows[1]["duplicate"] == "rescan"
+    assert [row["card_id"] for row in app.same_card(rows)["box01-0001"]] == ["box01-0001", "box01-0002"]
 
 
 def test_look_alikes_are_decided_together(tmp_path):
@@ -133,3 +133,57 @@ def test_look_alikes_are_decided_together(tmp_path):
     assert all("fingerprint" not in card for card in card_app.state()["cards"])
     with pytest.raises(app.ApiError):
         card_app.decide_duplicates({"card_ids": [], "duplicate": "rescan"})
+
+
+def test_cards_are_compared_again_when_fingerprints_have_changed(tmp_path):
+    library = tmp_path / "library"
+    add_cards(tmp_path, library, "scans", [picture_card(1), picture_card(2), picture_card(1, shift=3)])
+    rows = list(catalogue(library).values())
+    assert [row["same_as"] for row in rows] == ["", "", "box01-0001"]
+
+    # the first card gets another front: the third no longer looks like it, but the second does
+    picture_card(2, shift=2).save(library / rows[0]["front_file"])
+    rows[0]["fingerprint"] = ""
+    assert duplicates.mark_look_alikes(library, rows, again=True) == 1
+    assert [row["same_as"] for row in rows] == ["", "box01-0001", ""]
+
+    # what you have decided about is left alone
+    rows[1]["duplicate"] = "copy"
+    picture_card(3).save(library / rows[0]["front_file"])
+    rows[0]["fingerprint"] = ""
+    assert duplicates.mark_look_alikes(library, rows, again=True) == 0
+    assert rows[1]["same_as"] == "box01-0001"
+
+
+def second_look(codes, start=1, load="2026-11-18T10:00:00", marked=False):
+    return [{"card_id": f"box01-{start + place:04d}", "batch": "box01", "scanned_at": load,
+             "position": str(start + place), "card_code": code, "second_look": "yes" if marked else ""}
+            for place, code in enumerate(codes)]
+
+
+def test_a_second_look_is_joined_to_the_card_that_it_is_a_scan_of():
+    first = second_look(["A", "B", "C", "C", "C", "D", "E", "F"])
+    # the whole load went through again in order: a copy is the one that lay there, also when copies lie side by side
+    again = second_look(["A", "B", "C", "C", "C", "D", "E", "F"], start=9, load="2026-11-18T11:00:00", marked=True)
+    joined = duplicates.join_second_looks(again, first + again)
+    assert [joined[row["card_id"]] for row in again] == [(f"box01-{place:04d}", True) for place in range(1, 9)]
+    # ... or the other way round, as a stack that is turned over goes through
+    turned = second_look(["F", "E", "D", "C", "C", "C", "B", "A"], start=9, load="2026-11-18T11:00:00", marked=True)
+    joined = duplicates.join_second_looks(turned, first + turned)
+    assert [joined[row["card_id"]][0][-1] for row in turned] == list("87654321")
+    assert all(sure for _, sure in joined.values())
+
+    # a few cards in any order: a card of which there is one is that card; of several copies it is the one whose
+    # borders are nearest, and that is only sure when the next copy is clearly further
+    few = second_look(["E", "C", "Z"], start=9, load="2026-11-18T11:00:00", marked=True)
+    far = {"box01-0003": 0.31, "box01-0004": 0.04, "box01-0005": 0.22}
+    joined = duplicates.join_second_looks(few, first + few, lambda row, earlier: far[earlier["card_id"]])
+    assert joined == {"box01-0009": ("box01-0007", True), "box01-0010": ("box01-0004", True)}   # "Z" is a new card
+    far["box01-0005"] = 0.07
+    assert duplicates.join_second_looks(few, first + few, lambda row, earlier: far[earlier["card_id"]])[
+        "box01-0010"] == ("box01-0004", False)
+    # a card that has a second scan can be looked at once more (it went in the same way round the second time) ...
+    first[6] |= {"same_as": "box01-0001", "duplicate": "rescan", "card_code": "A"}
+    late = second_look(["A", "A"], 9, marked=True)
+    # ... but two cards of one second look are not both scans of the one card that the library holds
+    assert duplicates.join_second_looks(late, [first[0], first[6], *late]) == {"box01-0009": ("box01-0001", True)}

@@ -72,30 +72,53 @@ def distance(first: str, second: str) -> int:
     return min(bin(int(first, 16) ^ int(other, 16)).count("1") for other in (second, _upside_down(second)))
 
 
+# the number of bits that are set in every byte
+_BITS_SET = np.array([bin(byte).count("1") for byte in range(256)], dtype=np.uint16)
+
+
+def _as_bytes(print_: str) -> np.ndarray:
+    return np.frombuffer(bytes.fromhex(print_), dtype=np.uint8)
+
+
 def _is_fingerprint(text: str | None) -> bool:
     return bool(text) and len(text) == FINGERPRINT_BITS // 4 and all(c in "0123456789abcdef" for c in text)
 
 
-def mark_look_alikes(library: Path, rows: list[dict]) -> int:
+def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> int:
     """Give every row that has none a fingerprint, and note which earlier card it looks like.
 
     The rows are those of the whole catalogue, in its order. Rows that have a fingerprint already
-    are left as they are. Returns the number of rows that were found to look like an earlier one.
+    are left as they are, unless ``again`` says that fingerprints have changed: then every row
+    that you have not decided about is compared once more. Returns the number of rows that were
+    found to look like an earlier one.
     """
-    known: list[tuple[str, dict]] = []
+    # the fingerprints of the rows so far, as bytes: a library of thousands of cards is compared at once
+    known = np.zeros((len(rows), FINGERPRINT_BITS // 8), dtype=np.uint8)
+    known_rows: list[dict] = []
     found = 0
     for row in rows:
         print_ = row.get(FINGERPRINT_COLUMN)
-        if not _is_fingerprint(print_) and row.get("front_file") and (library / row["front_file"]).is_file():
-            with Image.open(library / row["front_file"]) as image:
-                print_ = row[FINGERPRINT_COLUMN] = fingerprint(image)
-            if print_ and not row.get(SAME_AS_COLUMN):
-                nearest = min(known, key=lambda other: distance(print_, other[0]), default=None)
-                if nearest and distance(print_, nearest[0]) <= MAX_DISTANCE:
-                    row[SAME_AS_COLUMN] = nearest[1].get(SAME_AS_COLUMN) or nearest[1]["card_id"]
-                    found += 1
+        new = not _is_fingerprint(print_)
+        if new and row.get("front_file") and (library / row["front_file"]).is_file():
+            try:
+                with Image.open(library / row["front_file"]) as image:
+                    print_ = row[FINGERPRINT_COLUMN] = fingerprint(image)
+            except OSError:
+                print_ = ""   # an image that cannot be read gets no fingerprint, and does not stop the others
+        if again and not row.get(DUPLICATE_COLUMN):
+            row[SAME_AS_COLUMN] = ""
+        if print_ and (new or again) and not row.get(SAME_AS_COLUMN) and known_rows:
+            earlier = known[:len(known_rows)]
+            # either way up: turning this image is the same as turning the other one
+            distances = np.minimum(*(_BITS_SET[earlier ^ _as_bytes(way)].sum(axis=1)
+                                     for way in (print_, _upside_down(print_))))
+            nearest = int(distances.argmin())
+            if distances[nearest] <= MAX_DISTANCE:
+                row[SAME_AS_COLUMN] = known_rows[nearest].get(SAME_AS_COLUMN) or known_rows[nearest]["card_id"]
+                found += 1
         if _is_fingerprint(print_):
-            known.append((print_, row))
+            known[len(known_rows)] = _as_bytes(print_)
+            known_rows.append(row)
     return found
 
 
@@ -114,8 +137,98 @@ def mark_same_codes(rows: list[dict]) -> None:
             continue
         earliest = first.setdefault(code, row["card_id"])
         if earliest != row["card_id"]:
-            row[SAME_AS_COLUMN] = earliest
+            # what was decided of a card stays when it names a card of the same code: a second scan
+            # is of one particular copy, which need not be the earliest (see ``join_second_looks``)
+            if not (row.get(DUPLICATE_COLUMN) and codes.get(row.get(SAME_AS_COLUMN) or "") == code):
+                row[SAME_AS_COLUMN] = earliest
         elif row.get(SAME_AS_COLUMN) and codes.get(row[SAME_AS_COLUMN]):
             row[SAME_AS_COLUMN] = ""
         if not row.get(SAME_AS_COLUMN):
             row[DUPLICATE_COLUMN] = ""
+
+
+# A second look: cards that are in the catalogue already and go through the scanner once more, the
+# other way round, so that the scans show what the first ones did not. Which card of the catalogue
+# a scan is of is told by its code; of several copies, by where the copy lay in its load when the
+# whole load went through again in order, or else by how far apart the borders of the two scans
+# are (millimetres): no further than the first of these, and this much nearer than the next copy
+SECOND_LOOK_COLUMN = "second_look"
+SECOND_LOOK_WAITING, SECOND_LOOK_NONE = "yes", "none"
+ORDERED_LOADS = 4            # so many cards without a copy, in one order, say that a load went through in order
+SAME_PLACE = 3               # how many places off a copy may lie from where the order puts it
+SAME_BORDERS_MM = (0.12, 0.08)
+
+
+def join_second_looks(marked: list[dict], rows: list[dict], apart=None) -> dict[str, tuple[str, bool]]:
+    """For the cards of a second look, in the order they were scanned: the card of the catalogue that
+    each is a second scan of, and whether that is beyond doubt. Cards without one are left out.
+
+    ``marked`` are rows of ``rows``, with a code. ``apart(row, earlier)`` says how far apart the
+    borders of two scans are (millimetres), or None when that cannot be told.
+    """
+    theirs = {row["card_id"] for row in marked}
+    # a card may be looked at more than twice (it went in the same way round the second time), but
+    # two cards of one second look are two cards: no copy is given both
+    taken: set[str] = set()
+    firsts: dict[str, list[dict]] = {}
+    for row in rows:
+        if row["card_id"] not in theirs and row.get("card_code") and row.get(DUPLICATE_COLUMN) != RESCAN:
+            firsts.setdefault(row["card_code"], []).append(row)
+
+    def place(row: dict) -> int:
+        return int(row["position"]) if str(row.get("position") or "").isdigit() else 0
+
+    def free(row: dict) -> list[dict]:
+        return [earlier for earlier in firsts.get(row["card_code"], []) if earlier["card_id"] not in taken]
+
+    joined: dict[str, tuple[str, bool]] = {}
+    # the cards of which the catalogue holds one copy: no doubt about those, and they say in which
+    # order the load went through
+    anchors = []
+    for index, row in enumerate(marked):
+        if len(firsts.get(row["card_code"], [])) == 1 and free(row):
+            earlier = free(row)[0]
+            joined[row["card_id"]] = (earlier["card_id"], True)
+            taken.add(earlier["card_id"])
+            anchors.append((index, earlier))
+    loads = [(earlier.get("batch"), earlier.get("scanned_at")) for _, earlier in anchors]
+    load = max(set(loads), key=loads.count) if loads else None
+    ordered = [(index, place(earlier)) for index, earlier in anchors
+               if (earlier.get("batch"), earlier.get("scanned_at")) == load]
+    steps = [second[1] - first[1] for first, second in zip(ordered, ordered[1:], strict=False)]
+    in_order = len(ordered) >= ORDERED_LOADS and (all(step > 0 for step in steps) or all(step < 0 for step in steps))
+
+    for index, row in enumerate(marked):
+        candidates = free(row)
+        if row["card_id"] in joined or not candidates:
+            continue
+        found, sure = None, False
+        if len(candidates) == 1:
+            found, sure = candidates[0], True
+        if found is None and in_order:
+            # where the order puts this card in the earlier load: between the cards before and after it
+            before = [anchor for anchor in ordered if anchor[0] < index][-1:]
+            after = [anchor for anchor in ordered if anchor[0] > index][:1]
+            if before and after:
+                share = (index - before[0][0]) / (after[0][0] - before[0][0])
+                expected = before[0][1] + share * (after[0][1] - before[0][1])
+            else:
+                near = (before or after)[0]
+                expected = near[1] + (index - near[0]) * (1 if steps[0] > 0 else -1)
+            there = sorted((abs(place(earlier) - expected), earlier["card_id"], earlier) for earlier in candidates
+                           if (earlier.get("batch"), earlier.get("scanned_at")) == load)
+            # (copies often lie next to each other in a box: the nearest is the one, when it is nearer than the next)
+            if there and there[0][0] <= SAME_PLACE and (len(there) == 1 or there[1][0] >= there[0][0] + 1):
+                found, sure = there[0][2], True
+        if found is None and apart is not None:
+            far = sorted((distance, earlier["card_id"], earlier) for earlier in candidates
+                         if (distance := apart(row, earlier)) is not None)
+            if far:
+                found = far[0][2]
+                near, margin = SAME_BORDERS_MM
+                sure = far[0][0] <= near and (len(far) == 1 or far[1][0] >= far[0][0] + margin)
+        if found is None:
+            found = candidates[0]
+        joined[row["card_id"]] = (found["card_id"], sure)
+        taken.add(found["card_id"])
+    return joined

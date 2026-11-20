@@ -4,7 +4,8 @@
     {
       "name": "card-app",
       "runtimeExecutable": ".venv/bin/python",
-      "runtimeArgs": ["-m", "card_grading.app", "--library", "my_cards", "--no_browser"],
+      "runtimeArgs": ["-m", "card_grading.app", "--library", "my_cards", "--no_browser",
+                      "--url", "http://localhost:8001,http://localhost:8002"],
       "port": 8765
     }
   ]

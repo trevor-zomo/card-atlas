@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "card-grading"
 version = "0.1.0"
-description = "Automated grading of baseball trading cards using convolutional neural networks"
+description = "Scan, extract, identify, check sets, measure centering and condition, and price trading cards"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -15,26 +15,21 @@ authors = [
 dependencies = [
     "numpy>=1.26",
     "pillow>=10.0",
+    "opencv-python-headless>=4.8",
 ]
 
 [project.optional-dependencies]
-train = ["tensorflow>=2.16"]
-scrape = ["requests>=2.31", "beautifulsoup4>=4.12", "pandas>=2.0"]
-scan = ["opencv-python-headless>=4.8"]
+scan = []
 notebooks = ["pandas>=2.0", "matplotlib>=3.8", "seaborn>=0.13", "jupyter"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
-all = ["card-grading[train,scrape,scan,notebooks,dev]"]
+all = ["card-grading[notebooks,dev]"]
 
 [project.scripts]
-card-grading-scrape = "card_grading.scraping:main"
-card-grading-fetch-psa = "card_grading.psa_api:main"
-card-grading-crop = "card_grading.cropping:main"
-card-grading-flip = "card_grading.augmentation:main"
-card-grading-train = "card_grading.training:main"
 card-grading-scan = "card_grading.capture:main"
 card-grading-identify = "card_grading.identify:main"
 card-grading-app = "card_grading.app:main"
 card-grading-prices = "card_grading.prices:main"
+card-grading-sets = "card_grading.sets:main"
 card-grading-backup = "card_grading.backup:main"
 card-grading-split-scan = "card_grading.scans:main"
 card-grading-assess = "card_grading.assess:main"
@@ -47,12 +42,6 @@ card_grading = ["app_static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-filterwarnings = [
-    # deprecation notices raised inside TensorFlow and its dependencies, not by this package
-    "ignore::DeprecationWarning:gast.*",
-    "ignore::DeprecationWarning:keras.*",
-    "ignore::DeprecationWarning:tensorflow.*",
-]
 
 [tool.ruff]
 line-length = 120

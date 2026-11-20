@@ -1,0 +1,251 @@
+import csv
+
+import pytest
+
+pytest.importorskip("cv2")
+
+from card_grading import capture, identify, prices, sets  # noqa: E402
+
+LIST = """Reggie Jackson #650|1.86|31.00|166.71
+Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
+Graig Nettles [Graig on Back] #87|2.73|31.00|72.49
+Fernando Valenzuela #140 [RC]|3.28|61.00|668.81
+Tom Seaver #200|1.44|13.28|40.84
+Vern Ruhle #53|1.03||19.26
+Steve Stone #170|1.29|12.00|1226.00
+Rickey Henderson #574|2.92|47.88|436.88
+Dave Frost #275|0.99|7.46|42.11
+Don Hood #547|1.06|20.39|64.99
+Pete Vuckovich [Photo Don Hood] #547|1.66|31.00|71.00
+Checklist 268-315 #647|||44.99
+Checklist #404-449 #655|||
+Complete Set #1-660|219.13||
+Dodgers Future Stars: Jack Perconte / Mike Scioscia / Fernando Valenzuela #302 [RC]|9.00|40.00|
+Complete Set|29.98||
+RETAIL BOX #n/a|||""".splitlines()
+
+
+def card(number, player, card_id="box01-0001", **more):
+    code = identify.card_code("1981", "FLEER", number, player)
+    return {"card_id": card_id, "batch": "box01", "position": card_id[-1], "year": "1981", "brand": "FLEER",
+            "card_number": number, "player": player, "card_code": code, "identify_note": ""} | more
+
+
+def make_library(tmp_path, rows):
+    library = tmp_path / "library"
+    library.mkdir()
+    capture.write_catalogue(library / "cards.csv", list(dict.fromkeys(column for row in rows for column in row)), rows)
+    return library
+
+
+def read(path):
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def test_a_list_of_a_set_fills_the_checklist_and_the_price_guide(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    (library / prices.GUIDE_FILE).write_text(
+        "year,brand,card_number,player,price_ungraded,price_psa8,price_psa9,price_psa10,source,as_of\n"
+        "1981,FLEER,1,PETE ROSE,,,,150,an older list,2026-11-12\n"
+        "1981,FLEER,650,REGGIE JACKSON,,9.50,,147,an older list,2026-11-12\n"
+        "1975,TOPPS,228,GEORGE BRETT,,1012.5,,,another set,2026-11-12\n")
+
+    assert sets.add_set(library, "1981", "Fleer", LIST, "a price list", "2026-11-18") == (12, 12)
+
+    checklist = {row["card_number"]: row["player"] for row in read(library / sets.CHECKLIST_FILE)}
+    # one line per card number; a number that shows different players has them all
+    assert checklist["87"] == "GRAIG NETTLES" and checklist["547"] == "DON HOOD | PETE VUCKOVICH"
+    assert list(checklist) == ["53", "87", "140", "170", "200", "275", "302", "547", "574", "647", "650", "655"]
+    # a title may hold a "#" of its own, and the names of several players
+    assert checklist["655"] == "CHECKLIST #404-449"
+    assert checklist["302"] == "DODGERS FUTURE STARS: JACK PERCONTE / MIKE SCIOSCIA / FERNANDO VALENZUELA"
+    guide = read(library / prices.GUIDE_FILE)
+    # the set's lines are replaced, those of other sets stay
+    assert [row["player"] for row in guide if row["card_number"] in ("1", "228")] == ["GEORGE BRETT"]
+    by_player = {row["player"]: row for row in guide}
+    assert by_player["FERNANDO VALENZUELA (ROOKIE CARD)"]["price_psa9"] == "61.00"
+    # the list has no PSA 8 prices: the one that the guide had for a card of the set is kept
+    assert (by_player["REGGIE JACKSON"]["price_psa8"], by_player["REGGIE JACKSON"]["price_psa9"]) == ("9.50", "31.00")
+    assert by_player["REGGIE JACKSON"]["source"] == "a price list; PSA 8: an older list"
+    assert by_player["GRAIG NETTLES (CRAIG ON BACK)"]["price_ungraded"] == "11.42"
+    # a PSA 10 price without a grade 9 price beside it, or far above it, is one sale: it is left out
+    assert by_player["STEVE STONE"]["price_psa10"] == by_player["VERN RUHLE"]["price_psa10"] == ""
+    assert "CHECKLIST 268-315" not in by_player   # no price that can be relied on
+
+    assert sets.parse_list(["1978 Rookie Pitchers #703 /8 [RC]|3.58|61.05|355.15"])[0]["card_number"] == "703"
+    assert sets.left_out(LIST) == ["Complete Set #1-660|219.13||", "Complete Set|29.98||", "RETAIL BOX #n/a|||"]
+
+    with pytest.raises(sets.SetError, match="no line with a card number"):
+        sets.add_set(library, "1982", "Fleer", ["Complete Set|29.98||"])
+
+
+def test_what_was_read_is_held_against_the_list_of_its_set(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    sets.add_set(library, "1981", "Fleer", LIST)
+    checklist = sets.load_checklist(library)
+
+    def checked(row):
+        return row | sets.check_identity(row, checklist)
+
+    # a name that was read a letter or two off is the set's name under that number
+    assert checked(card("200", "TOM SEAVR"))["card_code"] == "1981-FLEER-200-SEAVER"
+    assert checked(card("53", "VERN RUELLE"))["player"] == "VERN RUHLE"
+    # the sides gave different names: the one that the set has under the number is the card
+    two_names = card("650", "ART HOWE", card_code="", identify_note=(
+        "the name differs between front (ART HOWE) and back (REGGIE JACKSON); no team could be read"))
+    assert (checked(two_names)["card_code"], checked(two_names)["identify_note"]) == (
+        "1981-FLEER-650-JACKSON", "no team could be read")
+    # a card without a player of its own is named as the set names it
+    checklist_card = card("647", "ROD CAREW", card_code="", identify_note=(
+        "the name differs between front (ROD CAREW) and back (DAVE KINGMAN)"))
+    assert (checked(checklist_card)["player"], checked(checklist_card)["card_code"]) == (
+        "CHECKLIST 268-315", "1981-FLEER-647-CHECKLIST")
+    # a card of several players is that card whichever of them was read, and has one code
+    for name in ("FERNANDO VALENZUELA", "MIKE SCIOSCIA", "DODGERS FUTURE STARS"):
+        assert checked(card("302", name))["card_code"] == "1981-FLEER-302-VALENZUELA"
+    # a variation that shows another player
+    assert checked(card("547", "PETE VUCKOVICH"))["player"] == "PETE VUCKOVICH"
+    # the number belongs to another player, or to no card: it was misread, and the card gets no code
+    wrong = checked(card("574", "DAVE FROST"))
+    assert wrong["card_code"] == "" and "RICKEY HENDERSON as #574" in wrong["identify_note"]
+    assert checked(wrong) == wrong                                              # the same the next time
+    none = checked(card("999", "DAVE FROST"))
+    assert none["card_code"] == "" and "no card #999" in none["identify_note"]
+    # a set that the checklist does not hold, and a card without a number, are left alone
+    assert sets.check_identity(card("650", "X") | {"year": "1975"}, checklist) == {}
+    assert sets.check_identity(card("", "REGGIE JACKSON"), checklist) == {}
+
+    # An older card prints no year and names its maker by its initials: it is of the one set that has
+    # its player under its number
+    sets.add_set(library, "1975", "Topps", ["George Brett #228 [RC]|67.76||", "Reggie Jackson #300|9.00||"])
+    sets.add_set(library, "1976", "Topps", ["Reggie Jackson #500|9.00||", "Dave Frost #228|1.00||"])
+    checklist = sets.load_checklist(library)
+    brett = card("228", "GEORGE BRETT", card_code="", identify_note="no year could be read") | {
+        "year": "", "brand": "TCG PRTD IN USA"}
+    assert (checked(brett)["year"], checked(brett)["brand"], checked(brett)["card_code"], checked(brett)[
+        "identify_note"]) == ("1975", "TOPPS", "1975-TOPPS-228-BRETT", "")
+    # a year that was read wrongly, as a set that is not in the checklist
+    assert checked(card("228", "GEORGE BRET") | {"year": "1987"})["card_code"] == "1975-TOPPS-228-BRETT"
+    # another player under that number, or the player under it in two sets: nothing is made of it
+    assert sets.check_identity(card("300", "GEORGE BRETT") | {"year": ""}, checklist) == {}
+    sets.add_set(library, "1977", "Topps", ["Reggie Jackson #300|9.00||"])
+    assert sets.check_identity(card("300", "REGGIE JACKSON") | {"year": ""}, sets.load_checklist(library)) == {}
+    # ... unless the year was read, which leaves one of the two
+    narrowed = checked(card("300", "REGGIE JACKSON") | {"year": "1975", "brand": ""})
+    assert narrowed["card_code"] == "1975-TOPPS-300-JACKSON"
+
+    # in a catalogue: what you put right yourself stays, and a card that is another card now loses its prices
+    rows = [card("200", "TOM SEAVR", price_psa9="99.00", price_product="price guide: someone else"),
+            card("574", "DAVE FROST", "box01-0002", read_by=identify.BY_HAND),
+            card("650", "REGGIE JACKSON", "box01-0003")]
+    rules = [{"year": "", "brand": "", "card_number": "", "player": "TOM SEAVER", "reason": "well known"}]
+    assert sets.check_rows(rows, checklist, rules) == 1
+    assert (rows[0]["player"], rows[0]["price_psa9"], rows[0]["alert"]) == ("TOM SEAVER", "", "well known")
+    assert rows[1]["card_code"] == "1981-FLEER-574-FROST"
+
+
+def test_the_inventory_says_what_is_there_and_what_is_missing(tmp_path, capsys):
+    rows = [card("650", "REGGIE JACKSON", "box01-0001", price_ungraded="1.86"),
+            card("650", "REGGIE JACKSON", "box01-0002", price_ungraded="1.86"),
+            card("650", "REGGIE JACKSON", "box01-0003", duplicate="rescan"),          # the same card once more
+            card("200", "TOM SEAVER", "box01-0004", value="5.00", price_ungraded="1.44"),
+            card("999", "NO SUCH CARD", "box01-0005"),
+            card("228", "GEORGE BRETT", "box01-0006") | {"year": "1975", "brand": "TOPPS"}]
+    library = make_library(tmp_path, rows)
+    sets.add_set(library, "1981", "Fleer", LIST)
+
+    topps, fleer = sets.inventory(rows, sets.load_checklist(library))
+
+    assert (topps["cards"], topps["have"], topps["missing"]) == ("", 1, [])       # no list of that set
+    assert (fleer["cards"], fleer["have"], fleer["copies"]) == (12, 2, 4)
+    assert fleer["doubles"] == {"650": 2} and fleer["unknown"] == ["box01-0005"]
+    assert fleer["value"] == pytest.approx(1.86 + 1.86 + 5.00)                     # your own value goes first
+    assert [entry["card_number"] for entry in fleer["missing"]] == ["53", "87", "140", "170", "275", "302", "547",
+                                                                    "574", "647", "655"]
+
+    sets.main(["--library", str(library)])
+    assert "1981 Fleer: 2 of 12 cards (10 missing), 1 more copies" in capsys.readouterr().out
+    sets.main(["--library", str(library), "--missing", "1981", "fleer", "--output", str(tmp_path / "want.csv")])
+    assert read(tmp_path / "want.csv")[0] == {"card_number": "53", "player": "VERN RUHLE"}
+    with pytest.raises(SystemExit, match="no list of that set"):
+        sets.main(["--library", str(library), "--missing", "1975", "Topps"])
+
+
+def test_the_cards_to_set_aside(tmp_path):
+    library = make_library(tmp_path, [card("87", "GRAIG NETTLES"), card("275", "DAVE FROST", "box01-0002")])
+    sets.add_set(library, "1981", "Fleer", LIST)
+    prices.price_library(library)
+    nettles, frost = capture.read_catalogue(library / "cards.csv")[1]
+    # a scan does not tell the variations apart: the card has the prices of the cheapest, and the dearest is named
+    assert (nettles["price_ungraded"], nettles["price_dearest"]) == ("2.73", "11.42")
+    assert "the dearest is GRAIG NETTLES (CRAIG ON BACK), $11.42 ungraded" in nettles["price_note"]
+    assert prices.set_aside_reasons(nettles) == ["a variation of this card sells for $11: see which one it is"]
+    assert prices.set_aside_reasons(frost) == []
+
+    worth = {"price_ungraded": "40.00", "price_psa9": "400.00", "price_psa10": "5000.00", "condition_grade": "9",
+             "centering_worst": "55"}
+    assert prices.set_aside_reasons(worth) == ["sells for about $40 as it is",
+                                               "worth grading: about $335 after the fee as a PSA 9"]
+    # a card whose scan gave no estimate (the centring of its front was not measured) may be worth it: that is said
+    assert prices.scan_grade(worth) == 9 and prices.scan_grade(worth | {"centering_worst": ""}) is None
+    assert prices.set_aside_reasons(worth | {"centering_worst": ""})[1] == (
+        "could be worth grading: about $335 after the fee as a PSA 9, but its scan says nothing of its condition")
+    assert prices.set_aside_reasons({"price_psa10": "5000.00"}) == []              # a long shot is no reason
+    assert prices.set_aside_reasons({"value": "12.00", "price_ungraded": "1.00"}, keep_value=10) == [
+        "sells for about $12 as it is"]
+    # a rule of the watchlist that names the card; a well-known player only while nothing is known of the price
+    starter = identify.STARTER_REASON
+    assert prices.set_aside_reasons({"alert": f"{starter}; the misprint is sought after"}) == [
+        "on the watchlist: the misprint is sought after"]
+    assert prices.set_aside_reasons({"alert": starter}) == [
+        "a well-known player, and the price guide has no price for this card"]
+    assert prices.set_aside_reasons({"alert": starter, "price_ungraded": "1.00", "price_product": "price guide"}) == []
+
+
+def test_a_card_of_the_mini_size_is_of_the_mini_set(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    sets.add_set(library, "1981", "Fleer", LIST)
+    sets.add_set(library, "1981", "Fleer Mini", ["Reggie Jackson #650|4.00|60.00|", "Tom Seaver #200|3.00|30.00|"])
+    checklist = sets.load_checklist(library)
+
+    def checked(row):
+        return row | sets.check_identity(row, checklist)
+
+    # the two sets have the same cards: only the size of a card says which it is of
+    small = checked(card("650", "REGGIE JACKSON", card_size="mini"))
+    assert (small["brand"], small["card_code"]) == ("FLEER MINI", "1981-FLEERMINI-650-JACKSON")
+    assert checked(card("650", "REGGIE JACKSON"))["card_code"] == "1981-FLEER-650-JACKSON"
+    assert checked(small)["brand"] == "FLEER MINI"                                 # and stays that
+    # ... also when neither the year nor the maker could be read
+    unread = {"year": "", "brand": "", "card_code": "", "identify_note": "no year could be read"}
+    assert checked(card("200", "TOM SEAVER") | unread | {"card_size": "mini"})["card_code"] == (
+        "1981-FLEERMINI-200-SEAVER")
+    assert checked(card("200", "TOM SEAVER") | unread)["card_code"] == "1981-FLEER-200-SEAVER"
+    # a card of the mini size that no list of minis has is left as it was read
+    assert checked(card("53", "VERN RUHLE", card_size="mini") | {"year": "1980"})["brand"] == "FLEER"
+    # the price is that of the mini
+    rows = [small | {"card_id": "box01-0001"}, card("650", "REGGIE JACKSON", card_id="box01-0002")]
+    capture.write_catalogue(library / "cards.csv", list(dict.fromkeys(column for row in rows for column in row)), rows)
+    prices.price_library(library)
+    assert [row["price_ungraded"] for row in read(library / "cards.csv")] == ["4.00", "1.86"]
+
+    # ... and a mini whose year was misread is of the mini set that has its player under its number
+    sets.add_set(library, "1982", "Fleer", ["Rod Carew #200|1.00|9.00|", "Texas Rangers Team #650|1.00|9.00|"])
+    checklist = sets.load_checklist(library)
+    misread = checked(card("200", "TOM SEAVER", card_size="mini") | {"year": "1982", "card_code": ""})
+    assert (misread["year"], misread["card_code"]) == ("1981", "1981-FLEERMINI-200-SEAVER")
+    misread = checked(card("650", "REGGIE JACKSON", card_size="mini") | {"year": "1982", "card_code": ""})
+    assert (misread["year"], misread["player"]) == ("1981", "REGGIE JACKSON")       # not the team's card of 1982
+
+
+def test_the_card_of_a_team_is_named_as_the_set_names_it(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    sets.add_set(library, "1981", "Fleer", [*LIST, "Chicago Cubs #638|5.37|95.92|"])
+    checklist = sets.load_checklist(library)
+    team = card("638", "JIM MARSHALL, MGR.", card_code="", team="Chicago Cubs") | sets.check_identity(
+        card("638", "JIM MARSHALL, MGR.", card_code="", team="Chicago Cubs"), checklist)
+    assert (team["player"], team["card_code"]) == ("CHICAGO CUBS", "1981-FLEER-638-CUBS")
+    # a player of that team whose number was misread is not the team's card
+    player = card("638", "RICK MONDAY", card_code="", team="Cubs")
+    assert "the number or the name was misread" in sets.check_identity(player, checklist)["identify_note"]

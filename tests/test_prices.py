@@ -1,4 +1,5 @@
 import csv
+import os
 
 import pytest
 
@@ -43,15 +44,81 @@ def test_the_prices_come_from_the_price_guide(tmp_path):
     jackson, common, uncovered, variations, own = catalogue(library)
     assert (jackson["price_ungraded"], jackson["price_psa9"], jackson["price_psa10"]) == ("2.00", "19.00", "148.00")
     assert jackson["price_product"] == "price guide: REGGIE JACKSON #650 (a top 20, 2026-11-12)"
-    assert common["price_note"] == prices.NOTE_COMMON and common["price_psa10"] == ""
+    assert common["price_note"] == prices.NOTE_NOT_LISTED and common["price_psa10"] == ""
     assert uncovered["price_note"] == prices.NOTE_NO_GUIDE
     assert variations["price_psa10"] == "175.00" and "2 variations" in variations["price_note"]
     assert own["price_psa10"] == "999.00"   # what was typed in is kept
     assert said[-1] == "The price guide (price_guide.csv) does not cover: 1981 Topps"
-    assert prices.grading_gain(jackson, fee=25) == pytest.approx(121.0)
     assert prices.grading_gain(common, fee=25) is None
+    # an older card is priced in the best grade that the guide knows
+    older = {"price_psa8": "400.00", "price_ungraded": "30.00"}
+    assert prices.best_grade(older) == (8, 400.0) and prices.grading_gain(older, fee=25) == pytest.approx(345.0)
+    assert prices.best_grade(jackson) == (10, 148.0)
     assert prices.price_library(library, redo=True)[0] == 5
     assert catalogue(library)[4]["price_psa10"] == "150.00"
+
+
+def test_grading_is_judged_by_a_grade_that_the_card_can_reach():
+    card = {"price_ungraded": "2.00", "price_psa8": "9.00", "price_psa9": "19.00", "price_psa10": "148.00"}
+    # a scan cannot tell a 10 from a 9: the card is judged as a 9, and what a 10 would earn is a long shot
+    assert prices.judged_grade(card) == (9, 19.0)
+    assert prices.grading_gain(card, fee=25) == pytest.approx(-8.0)
+    assert prices.long_shot_gain(card, fee=25) == pytest.approx(121.0)
+    # the centring of the front rules grades out: 60/40 is the most a 10 may have, 65/35 a 9, 70/30 an 8
+    assert [prices.centring_grade({"centering_worst": worst}) for worst in ("53", "60", "61", "66", "77", "90", "")] \
+        == [10, 10, 9, 8, 6, 4, None]
+    assert prices.long_shot_gain(card | {"centering_worst": "61"}, fee=25) is None
+    assert prices.judged_grade(card | {"centering_worst": "61"}) == (9, 19.0)
+    assert prices.judged_grade(card | {"centering_worst": "66"}) == (8, 9.0)
+    # no price for a grade that the card can reach: it is not judged at all
+    assert prices.grading_gain(card | {"centering_worst": "77"}, fee=25) is None
+    assert prices.grading_gain({"price_psa10": "500.00"}, fee=25) is None
+    assert prices.long_shot_gain({"price_psa10": "500.00"}, fee=25) == pytest.approx(475.0)
+    # few cards of before 1980 come back a 9: they are judged as an 8, and a 9 is their long shot
+    older = card | {"year": "1975"}
+    assert prices.judged_grade(older) == (8, 9.0) and prices.long_shot(older) == (9, 19.0)
+    assert prices.judged_grade(older | {"price_psa8": ""}) is None
+    assert prices.long_shot(older | {"centering_worst": "66"}) is None          # its centring allows an 8 at most
+    assert prices.long_shot(card | {"year": "1981"}) == (10, 148.0)
+
+
+def test_a_misread_card_number_does_not_get_another_cards_prices(tmp_path):
+    frost = JACKSON | {"card_id": "box01-0002", "card_code": "1981-FLEER-574-FROST", "card_number": "574",
+                       "player": "DAVE FROST"}
+    seaver = JACKSON | {"card_id": "box01-0003", "card_code": "1981-FLEER-200-SEAVR", "card_number": "200",
+                        "player": "TOM SEAVR"}
+    # the sides of this card gave different names, so it has no code: it is looked up by its number
+    decinces = JACKSON | {"card_id": "box01-0004", "card_code": "", "card_number": "195", "player": "DOUG DE CINCES"}
+    # a card that was priced as another card before its number was taken away
+    unread = JACKSON | {"card_id": "box01-0005", "card_code": "", "card_number": "", "player": "",
+                        "price_psa10": "668.81", "price_product": "price guide: FERNANDO VALENZUELA #140"}
+    library = make_library(tmp_path, [JACKSON, frost, seaver, decinces, unread])
+    (library / prices.GUIDE_FILE).write_bytes(   # as a spreadsheet saves it: with a mark before the first name
+        "\ufeffyear, brand,card_number,player,price_ungraded,price_psa9,price_psa10,source,as_of\n"
+        "1981,Fleer,650,REGGIE JACKSON,2,19,148,,\n"
+        "1981,Fleer,574,RICKEY HENDERSON,5,40,437,,\n"
+        "1981,Fleer,200,TOM SEAVER,1,15,41,,\n"
+        "1981,Fleer,195,DOUG DECINCES,,,100,,\n".encode())
+    assert prices.price_library(library) == (4, 3)
+    jackson, frost, seaver, decinces, unread = catalogue(library)
+    assert jackson["price_psa10"] == "148.00"
+    assert frost["price_psa10"] == "" and "RICKEY HENDERSON as #574" in frost["price_note"]
+    assert seaver["price_psa10"] == "41.00"   # a letter that was misread is the same player
+    assert decinces["price_psa10"] == "100.00" and decinces["price_note"] == prices.NOTE_BY_NUMBER
+    assert unread["price_psa10"] == unread["price_product"] == ""
+
+    # a guide that cannot be matched to the cards says so instead of calling every set uncovered
+    (library / prices.GUIDE_FILE).write_text("Year;Brand;Number\n1981;Fleer;650\n")
+    with pytest.raises(prices.PriceError, match="has no column"):
+        prices.price_library(library)
+    (library / prices.GUIDE_FILE).write_bytes("year,brand,card_number,player\n1981,Fleer,1,PE\xd1A\n".encode("latin-1"))
+    with pytest.raises(prices.PriceError, match="UTF-8"):
+        prices.price_library(library)
+
+
+def test_amounts_are_read_as_they_are_meant():
+    assert [prices._amount(text) for text in ("$1,250", "12,50", "19", "inf", "nan", "about 5", "-3", "")] \
+        == ["1250.00", "12.50", "19.00", "", "", "", "", ""]
 
 
 def test_backup_copies_what_is_new(tmp_path):
@@ -73,3 +140,43 @@ def test_backup_copies_what_is_new(tmp_path):
         backup.back_up(library, library)
     with pytest.raises(backup.BackupError):
         backup.back_up(library, tmp_path / "nowhere")
+
+
+def test_backup_bears_a_disk_that_keeps_times_less_precisely(tmp_path):
+    library = make_library(tmp_path, [JACKSON])
+    destination = tmp_path / "disk"
+    destination.mkdir()
+    assert backup.back_up(library, destination) == (1, 1)                       # the lock file is not part of it
+    # an exFAT or Mac OS Extended disk rounds the time of a file down: the copy seems older than the file
+    copy, ours = destination / "library" / "cards.csv", (library / "cards.csv").stat()
+    os.utime(copy, (ours.st_atime, ours.st_mtime - 1.5))
+    assert backup.back_up(library, destination)[0] == 0
+
+
+def test_mid_grade_psa6_and_psa7_judging_and_legacy_guide_compat():
+    assert prices.GRADED_FIELDS == {
+        10: "price_psa10", 9: "price_psa9", 8: "price_psa8", 7: "price_psa7", 6: "price_psa6",
+    }
+    # Pre-1980 card with no PSA 8 price falls back to PSA 7 when available
+    vintage = {
+        "year": "1975", "price_ungraded": "17.27",
+        "price_psa6": "95.00", "price_psa7": "185.00", "price_psa8": "", "price_psa9": "3125.01",
+        "centering_worst": "66", "condition_grade": "7",
+    }
+    assert prices.judged_grade(vintage) == (7, 185.0)
+    assert prices.grading_gain(vintage, fee=25.0) == pytest.approx(142.73)
+    assert any("PSA 7" in reason for reason in prices.set_aside_reasons(vintage))
+
+    # Worse centering (77 -> PSA 6 max) judges at PSA 6
+    off_center = vintage | {"centering_worst": "77", "condition_grade": "6"}
+    assert prices.judged_grade(off_center) == (6, 95.0)
+    assert prices.grading_gain(off_center, fee=25.0) == pytest.approx(52.73)
+
+    # Legacy guide entries lacking price_psa6 / price_psa7 keys work without KeyError
+    legacy_entries = [{
+        "year": "1981", "brand": "FLEER", "card_number": "650", "player": "REGGIE JACKSON",
+        "price_ungraded": "2.00", "price_psa8": "10.00", "price_psa9": "30.00", "price_psa10": "150.00",
+        "source": "legacy", "as_of": "2026-11-12",
+    }]
+    result = prices.guide_prices(JACKSON, legacy_entries)
+    assert (result["price_psa6"], result["price_psa7"], result["price_psa8"]) == ("", "", "10.00")

@@ -1,0 +1,1366 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Vision
+
+// MARK: - Compatibility Typealias
+
+/// Alias aligning `SetInventory` with callers referencing `SetProgress`.
+public typealias SetProgress = SetInventory
+
+// MARK: - Public Data Models
+
+public enum OwnershipStatus: Sendable, Equatable {
+    case owned(count: Int, bestCardId: String)
+    case missingFromSet(setName: String, cardNumber: String)
+    case notInLibrary
+}
+
+public struct OfflineCardMatch: Identifiable, Sendable, Equatable {
+    public var id: String { card.cardId }
+    public var card: Card
+    public var score: Double
+    public var visualDistance: Float?
+    public var matchReason: String
+
+    public init(
+        card: Card,
+        score: Double,
+        visualDistance: Float? = nil,
+        matchReason: String
+    ) {
+        self.card = card
+        self.score = score
+        self.visualDistance = visualDistance
+        self.matchReason = matchReason
+    }
+}
+
+public struct OnDeviceCardScanResult: Sendable, Equatable {
+    public var recognizedLines: [String]
+    public var extractedPlayer: String
+    public var extractedYear: String
+    public var extractedCardNumber: String
+    public var extractedBrand: String
+    /// Four detected card corners `[topLeft, topRight, bottomRight, bottomLeft]` in UI-oriented normalized `0...1` coordinates.
+    public var detectedQuadNormalized: [CGPoint]?
+    public var estimatedCenteringLR: String?
+    public var estimatedCenteringTB: String?
+    public var matches: [OfflineCardMatch]
+    public var ownershipStatus: OwnershipStatus
+    public var processingMs: Int
+
+    public init(
+        recognizedLines: [String] = [],
+        extractedPlayer: String = "",
+        extractedYear: String = "",
+        extractedCardNumber: String = "",
+        extractedBrand: String = "",
+        detectedQuadNormalized: [CGPoint]? = nil,
+        estimatedCenteringLR: String? = nil,
+        estimatedCenteringTB: String? = nil,
+        matches: [OfflineCardMatch] = [],
+        ownershipStatus: OwnershipStatus = .notInLibrary,
+        processingMs: Int = 0
+    ) {
+        self.recognizedLines = recognizedLines
+        self.extractedPlayer = extractedPlayer
+        self.extractedYear = extractedYear
+        self.extractedCardNumber = extractedCardNumber
+        self.extractedBrand = extractedBrand
+        self.detectedQuadNormalized = detectedQuadNormalized
+        self.estimatedCenteringLR = estimatedCenteringLR
+        self.estimatedCenteringTB = estimatedCenteringTB
+        self.matches = matches
+        self.ownershipStatus = ownershipStatus
+        self.processingMs = processingMs
+    }
+}
+
+public struct OnDeviceIndexStats: Sendable, Equatable {
+    public var indexedCount: Int
+    public var totalCachedCount: Int
+    public var isIndexing: Bool
+
+    public static let empty = OnDeviceIndexStats(
+        indexedCount: 0,
+        totalCachedCount: 0,
+        isIndexing: false
+    )
+
+    public init(indexedCount: Int, totalCachedCount: Int, isIndexing: Bool) {
+        self.indexedCount = indexedCount
+        self.totalCachedCount = totalCachedCount
+        self.isIndexing = isIndexing
+    }
+}
+
+public enum OnDeviceVisionError: Error, LocalizedError, Sendable {
+    case invalidImageData
+    case featurePrintUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidImageData:
+            return "Could not decode image data for Vision analysis."
+        case .featurePrintUnavailable:
+            return "Apple Vision did not return a FeaturePrint observation."
+        }
+    }
+}
+
+// MARK: - On-Device Neural Engine Vision Engine
+
+/// Offline Apple Vision + Neural Engine card matcher and OCR engine for iOS and macOS.
+public actor OnDeviceVisionEngine {
+    private struct ArchivedRecord: Codable {
+        var frontFile: String
+        var observationData: Data
+    }
+
+    private struct DiskArchive: Codable {
+        var version: Int
+        var records: [String: ArchivedRecord]
+    }
+
+    private struct LoadedEntry {
+        var frontFile: String
+        var observation: VNFeaturePrintObservation
+        var archivedData: Data
+    }
+
+    private static let archiveVersion = 1
+    private static let thumbnailWidths: [Int?] = [360, 900, nil, 120]
+
+    private let storageURL: URL
+    private var entries: [String: LoadedEntry] = [:]
+    private var loadedFromDisk: Bool = false
+    private var isIndexingNow: Bool = false
+
+    public init(storageURL: URL? = nil) {
+        if let storageURL {
+            self.storageURL = storageURL
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.storageURL = appSupport
+                .appendingPathComponent("CardGrading/OfflineCache", isDirectory: true)
+                .appendingPathComponent("featureprints.bin")
+        }
+    }
+
+    // MARK: - FeaturePrint Indexing & Persistence
+
+    /// Computes a Neural Engine `VNFeaturePrintObservation` directly from encoded image bytes (JPEG/PNG/HEIC/TIFF).
+    public nonisolated func computeFeaturePrint(from imageData: Data) throws -> VNFeaturePrintObservation {
+        guard let cgImage = Self.decodeUprightCGImage(from: imageData) else {
+            throw OnDeviceVisionError.invalidImageData
+        }
+        return try Self.computeFeaturePrint(from: cgImage)
+    }
+
+    /// Computes a `VNFeaturePrintObservation` from a `CGImage`.
+    private nonisolated static func computeFeaturePrint(from cgImage: CGImage) throws -> VNFeaturePrintObservation {
+        let request = VNGenerateImageFeaturePrintRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        try handler.perform([request])
+        guard let observation = request.results?.first as? VNFeaturePrintObservation else {
+            throw OnDeviceVisionError.featurePrintUnavailable
+        }
+        return observation
+    }
+
+    /// Indexes a single card's image bytes directly into the persistent FeaturePrint store.
+    public func indexImageData(_ imageData: Data, for cardId: String, frontFile: String = "") throws {
+        loadFromDiskIfNeeded()
+        let observation = try computeFeaturePrint(from: imageData)
+        let archived = try NSKeyedArchiver.archivedData(
+            withRootObject: observation,
+            requiringSecureCoding: true
+        )
+        entries[cardId] = LoadedEntry(
+            frontFile: frontFile,
+            observation: observation,
+            archivedData: archived
+        )
+        saveToDisk()
+    }
+
+    /// Removes all stored FeaturePrints from memory and disk.
+    public func clearIndex() {
+        entries.removeAll()
+        loadedFromDisk = true
+        try? FileManager.default.removeItem(at: storageURL)
+    }
+
+    /// Reports how many cached library thumbnails currently have indexed Neural Engine FeaturePrints.
+    public func stats(for cards: [Card], cache: OfflineCache) async -> OnDeviceIndexStats {
+        loadFromDiskIfNeeded()
+        let eligible = cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty }
+        var totalCached = 0
+        var indexed = 0
+
+        for card in eligible {
+            let hasCached = await Self.cachedThumbnailData(for: card, cache: cache) != nil
+            if hasCached {
+                totalCached += 1
+            }
+            if let entry = entries[card.cardId],
+               entry.frontFile.isEmpty || entry.frontFile == card.frontFile {
+                indexed += 1
+            }
+        }
+        return OnDeviceIndexStats(
+            indexedCount: indexed,
+            totalCachedCount: totalCached,
+            isIndexing: isIndexingNow
+        )
+    }
+
+    /// Builds and persists Neural Engine FeaturePrints for all cached card thumbnails in `OfflineCache`.
+    public func indexThumbnails(
+        for cards: [Card],
+        cache: OfflineCache,
+        progress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> OnDeviceIndexStats {
+        loadFromDiskIfNeeded()
+        isIndexingNow = true
+        defer { isIndexingNow = false }
+
+        let eligible = cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty }
+        var cachedCards: [(Card, Data)] = []
+        cachedCards.reserveCapacity(eligible.count)
+
+        for card in eligible {
+            if let data = await Self.cachedThumbnailData(for: card, cache: cache) {
+                cachedCards.append((card, data))
+            }
+        }
+
+        let total = cachedCards.count
+        progress?(0, total)
+
+        var done = 0
+        var dirtyCount = 0
+
+        for (card, imageData) in cachedCards {
+            if Task.isCancelled { break }
+
+            let alreadyCurrent: Bool = {
+                guard let existing = entries[card.cardId] else { return false }
+                return existing.frontFile == card.frontFile
+            }()
+
+            if !alreadyCurrent {
+                if let observation = try? computeFeaturePrint(from: imageData),
+                   let archived = try? NSKeyedArchiver.archivedData(
+                       withRootObject: observation,
+                       requiringSecureCoding: true
+                   ) {
+                    entries[card.cardId] = LoadedEntry(
+                        frontFile: card.frontFile,
+                        observation: observation,
+                        archivedData: archived
+                    )
+                    dirtyCount += 1
+                }
+            }
+
+            done += 1
+            progress?(done, total)
+
+            if dirtyCount > 0 && dirtyCount % 25 == 0 {
+                saveToDisk()
+            }
+        }
+
+        if !eligible.isEmpty && !Task.isCancelled {
+            let validIds = Set(eligible.map(\.cardId))
+            let beforeCount = entries.count
+            entries = entries.filter { validIds.contains($0.key) }
+            if entries.count != beforeCount {
+                dirtyCount += 1
+            }
+        }
+
+        if dirtyCount > 0 {
+            saveToDisk()
+        }
+
+        let indexedCount = eligible.filter { card in
+            guard let entry = entries[card.cardId] else { return false }
+            return entry.frontFile.isEmpty || entry.frontFile == card.frontFile
+        }.count
+
+        return OnDeviceIndexStats(
+            indexedCount: indexedCount,
+            totalCachedCount: total,
+            isIndexing: false
+        )
+    }
+
+    // MARK: - On-Device Card Image Analysis
+
+    /// Runs on-device rectangle detection, accurate Vision OCR, Neural Engine FeaturePrint matching,
+    /// border-centering estimation, and ownership/want-list resolution completely offline.
+    public func analyzeCardImage(
+        _ imageData: Data,
+        cards: [Card],
+        sets: [SetProgress]
+    ) async -> OnDeviceCardScanResult {
+        loadFromDiskIfNeeded()
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        guard let cgImage = Self.decodeUprightCGImage(from: imageData) else {
+            return OnDeviceCardScanResult(
+                ownershipStatus: .notInLibrary,
+                processingMs: Self.elapsedMilliseconds(since: start, clock: clock)
+            )
+        }
+
+        // 1. Detect trading card quadrilateral (standard 2.5x3.5 -> aspect ~0.714)
+        let rectRequest = VNDetectRectanglesRequest()
+        rectRequest.minimumAspectRatio = 0.62
+        rectRequest.maximumAspectRatio = 0.82
+        rectRequest.minimumSize = 0.20
+        rectRequest.minimumConfidence = 0.55
+        rectRequest.maximumObservations = 1
+        rectRequest.quadratureTolerance = 25.0
+
+        // 2. Accurate OCR with language correction disabled for proper names & card numbers
+        let textRequest = VNRecognizeTextRequest()
+        textRequest.recognitionLevel = .accurate
+        textRequest.usesLanguageCorrection = false
+        textRequest.recognitionLanguages = ["en-US"]
+
+        let fullHandler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        try? fullHandler.perform([rectRequest, textRequest])
+
+        let rectObservation = rectRequest.results?.first as? VNRectangleObservation
+        let detectedQuad: [CGPoint]? = rectObservation.map { obs in
+            [
+                CGPoint(x: obs.topLeft.x, y: 1.0 - obs.topLeft.y),
+                CGPoint(x: obs.topRight.x, y: 1.0 - obs.topRight.y),
+                CGPoint(x: obs.bottomRight.x, y: 1.0 - obs.bottomRight.y),
+                CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y),
+            ]
+        }
+
+        let recognizedLines: [String] = (textRequest.results ?? []).compactMap { obs in
+            obs.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+
+        let parsed = Self.parseCardText(lines: recognizedLines)
+
+        // Crop to detected card bounding box when available so background clutter doesn't dilute FeaturePrint.
+        // Also compare the full image in case the input is already a cropped card (where VNDetectRectangles
+        // can lock onto the inner picture frame inside the border) and take the tighter visual distance.
+        let croppedCardImage = Self.cropCardImage(cgImage, visionBoundingBox: rectObservation?.boundingBox)
+        let cardImage = croppedCardImage ?? cgImage
+
+        // 3. Compute FeaturePrint and compare against indexed library prints
+        var visualDistances: [String: Float] = [:]
+        var queryPrints: [VNFeaturePrintObservation] = []
+        if let fullPrint = try? Self.computeFeaturePrint(from: cgImage) {
+            queryPrints.append(fullPrint)
+        }
+        if let croppedCardImage,
+           croppedCardImage.width < cgImage.width || croppedCardImage.height < cgImage.height,
+           let cropPrint = try? Self.computeFeaturePrint(from: croppedCardImage) {
+            queryPrints.append(cropPrint)
+        }
+        if !queryPrints.isEmpty {
+            let validIds = Set(cards.filter { !CardLogic.isRescan($0) }.map(\.cardId))
+            for (cardId, entry) in entries where validIds.contains(cardId) {
+                var bestDist: Float?
+                for queryPrint in queryPrints {
+                    var distance: Float = 0
+                    do {
+                        try queryPrint.computeDistance(&distance, to: entry.observation)
+                        // Normalize Vision Revision 1 scale (~0...30) onto Revision 2 scale (~0...2) if ever mixed
+                        let normalizedDistance: Float
+                        if queryPrint.requestRevision == VNGenerateImageFeaturePrintRequestRevision1
+                            && entry.observation.requestRevision == VNGenerateImageFeaturePrintRequestRevision1 {
+                            normalizedDistance = distance / 18.0
+                        } else {
+                            normalizedDistance = distance
+                        }
+                        if bestDist == nil || normalizedDistance < bestDist! {
+                            bestDist = normalizedDistance
+                        }
+                    } catch {
+                        continue
+                    }
+                }
+                if let bestDist {
+                    visualDistances[cardId] = bestDist
+                }
+            }
+        }
+
+        // 4. Lightweight on-device border centering preview (prefer full image when already card-proportioned)
+        let aspect = Double(min(cgImage.width, cgImage.height)) / Double(max(1, max(cgImage.width, cgImage.height)))
+        let centeringSource = (aspect >= 0.60 && aspect <= 0.82) ? cgImage : cardImage
+        let centering = Self.estimateBorderCentering(in: centeringSource) ?? Self.estimateBorderCentering(in: cardImage)
+
+        // 5. Fuse visual + OCR signals and determine ownership / want-list status
+        let (matches, ownershipStatus) = Self.matchAgainstLibrary(
+            parsed: parsed,
+            visualDistances: visualDistances,
+            cards: cards,
+            sets: sets
+        )
+
+        return OnDeviceCardScanResult(
+            recognizedLines: recognizedLines,
+            extractedPlayer: parsed.player,
+            extractedYear: parsed.year,
+            extractedCardNumber: parsed.cardNumber,
+            extractedBrand: parsed.brand,
+            detectedQuadNormalized: detectedQuad,
+            estimatedCenteringLR: centering?.lr,
+            estimatedCenteringTB: centering?.tb,
+            matches: matches,
+            ownershipStatus: ownershipStatus,
+            processingMs: Self.elapsedMilliseconds(since: start, clock: clock)
+        )
+    }
+
+    // MARK: - Pure Testable OCR Text Parser
+
+    private static let knownBrands: [(pattern: String, canonical: String)] = [
+        ("UPPER DECK", "UPPER DECK"),
+        ("TOPPS CHROME", "TOPPS CHROME"),
+        ("TOPPS HERITAGE", "TOPPS HERITAGE"),
+        ("TOPPS TRADED", "TOPPS TRADED"),
+        ("TOPPS MINI", "TOPPS MINI"),
+        ("BOWMAN CHROME", "BOWMAN CHROME"),
+        ("STADIUM CLUB", "STADIUM CLUB"),
+        ("O-PEE-CHEE", "O-PEE-CHEE"),
+        ("PANINI PRIZM", "PRIZM"),
+        ("PRIZM", "PRIZM"),
+        ("TOPPS", "TOPPS"),
+        ("FLEER", "FLEER"),
+        ("DONRUSS", "DONRUSS"),
+        ("BOWMAN", "BOWMAN"),
+        ("PANINI", "PANINI"),
+        ("SCORE", "SCORE"),
+        ("LEAF", "LEAF"),
+        ("SKYBOX", "SKYBOX"),
+        ("HOOPS", "HOOPS"),
+        ("PINNACLE", "PINNACLE"),
+        ("FINEST", "FINEST"),
+        ("ULTRA", "ULTRA"),
+    ]
+
+    private static let positionTokens: Set<String> = [
+        "PITCHER", "CATCHER", "OUTFIELD", "OUTFIELDER", "INFIELD", "INFIELDER",
+        "SHORTSTOP", "FIRST BASE", "SECOND BASE", "THIRD BASE", "FIRST BASEMAN",
+        "SECOND BASEMAN", "THIRD BASEMAN", "LEFT FIELD", "CENTER FIELD", "RIGHT FIELD",
+        "DESIGNATED HITTER", "MANAGER", "COACH", "QUARTERBACK", "RUNNING BACK",
+        "WIDE RECEIVER", "TIGHT END", "LINEBACKER", "GUARD", "FORWARD", "CENTER",
+        "POINT GUARD", "SHOOTING GUARD", "SMALL FORWARD", "POWER FORWARD",
+        "P", "C", "1B", "2B", "3B", "SS", "OF", "LF", "CF", "RF", "DH", "IF",
+        "QB", "RB", "WR", "TE", "PG", "SG", "SF", "PF",
+    ]
+
+    private static let teamKeywords: Set<String> = [
+        "YANKEES", "RED SOX", "DODGERS", "CUBS", "WHITE SOX", "METS", "GIANTS",
+        "CARDINALS", "BRAVES", "PHILLIES", "ASTROS", "PIRATES", "REDS", "TIGERS",
+        "ORIOLES", "ATHLETICS", "ROYALS", "TWINS", "BREWERS", "ANGELS", "PADRES",
+        "MARINERS", "RANGERS", "BLUE JAYS", "EXPOS", "INDIANS", "GUARDIANS",
+        "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
+        "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT", "PISTONS",
+        "COWBOYS", "49ERS", "PACKERS", "STEELERS", "PATRIOTS", "CHIEFS", "BEARS", "BILLS",
+    ]
+
+    private static let boilerplateKeywords: Set<String> = [
+        "COPYRIGHT", "PRINTED", "CORP", "INC", "LLC", "CO", "COMPANY", "CHEWING",
+        "GUM", "MLB", "MLBPA", "NBA", "NFL", "NHL", "ROOKIE CARD", "ALL-STAR",
+        "ALL STAR", "CHECKLIST", "RECORD BREAKER", "HIGHLIGHTS", "LEAGUE LEADERS",
+        "WORLD SERIES", "HALL OF FAME", "CAREER", "TOTALS", "BATTING", "PITCHING",
+        "MAJOR LEAGUE", "TRADING CARDS", "SERIES", "EDITION", "OFFICIAL", "LICENSED",
+    ]
+
+    private static let nameSuffixes: Set<String> = ["jr", "sr", "ii", "iii", "iv"]
+
+    /// Parses Vision OCR text lines from a trading card into structured player, year, card number, and brand fields.
+    public static func parseCardText(
+        lines: [String]
+    ) -> (player: String, year: String, cardNumber: String, brand: String) {
+        let cleanedLines = lines
+            .map { $0.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard !cleanedLines.isEmpty else {
+            return ("", "", "", "")
+        }
+
+        // 1. Brand extraction
+        var detectedBrand = ""
+        for line in cleanedLines {
+            let upper = line.uppercased()
+            for (pattern, canonical) in knownBrands {
+                if containsWholePhrase(pattern, in: upper) {
+                    detectedBrand = canonical
+                    break
+                }
+            }
+            if !detectedBrand.isEmpty { break }
+        }
+
+        // 2. Year extraction (1950...2030), prioritizing copyright / brand-adjacent lines over stat rows or birthdates
+        var bestYear = ""
+        var bestYearPriority = -1
+
+        for line in cleanedLines {
+            let upper = line.uppercased()
+            let years = extractYears(from: upper)
+            guard !years.isEmpty else { continue }
+
+            let isCopyrightOrBrand = upper.contains("©")
+                || upper.contains("COPYRIGHT")
+                || upper.contains("PRINTED")
+                || knownBrands.contains(where: { containsWholePhrase($0.pattern, in: upper) })
+            let isBioLine = upper.contains("BORN") || upper.contains("HT:") || upper.contains("WT:") || upper.contains("DRAFTED")
+            let isStatRow = upper.split(separator: " ").count >= 4
+                && upper.range(of: #"\.\d{3}"#, options: .regularExpression) != nil
+
+            let priority: Int
+            if isCopyrightOrBrand {
+                priority = 3
+            } else if !isBioLine && !isStatRow && upper.count <= 24 {
+                priority = 2
+            } else if !isBioLine && !isStatRow {
+                priority = 1
+            } else {
+                priority = 0
+            }
+
+            if priority > bestYearPriority {
+                bestYearPriority = priority
+                bestYear = years.last ?? years[0]
+            }
+        }
+
+        // 3. Card number extraction
+        var detectedNumber = ""
+        var numberPriority = -1
+
+        for line in cleanedLines {
+            let upper = line.uppercased()
+
+            // Priority 3: Explicit `#` or `NO.` prefix (e.g. "#57", "NO. 1", "#US175", "#228A")
+            if let explicit = extractExplicitCardNumber(from: upper), !isValidCardYear(explicit) {
+                if 3 > numberPriority {
+                    numberPriority = 3
+                    detectedNumber = explicit
+                }
+                continue
+            }
+
+            // Priority 2: Standalone short card number line (e.g. "57", "260", "12T", "US175")
+            if let standalone = extractStandaloneCardNumber(from: upper), !isValidCardYear(standalone) {
+                if 2 > numberPriority {
+                    numberPriority = 2
+                    detectedNumber = standalone
+                }
+            }
+        }
+
+        // 4. Player name extraction
+        var bestPlayer = ""
+        var bestPlayerScore = 0.0
+
+        for line in cleanedLines {
+            let candidate = cleanPlayerCandidate(from: line, detectedBrand: detectedBrand, detectedYear: bestYear)
+            let score = scorePlayerCandidate(candidate, rawLine: line)
+            if score > bestPlayerScore {
+                bestPlayerScore = score
+                bestPlayer = candidate
+            }
+        }
+
+        return (
+            player: bestPlayer,
+            year: bestYear,
+            cardNumber: detectedNumber,
+            brand: detectedBrand
+        )
+    }
+
+    // MARK: - Pure Testable Library Matcher & Ownership Resolver
+
+    /// Fuses OCR fields and optional Neural Engine FeaturePrint distances against cached library cards & set checklists.
+    public static func matchAgainstLibrary(
+        parsed: (player: String, year: String, cardNumber: String, brand: String),
+        visualDistances: [String: Float],
+        cards: [Card],
+        sets: [SetProgress]
+    ) -> ([OfflineCardMatch], OwnershipStatus) {
+        let keptCards = cards.filter { !CardLogic.isRescan($0) }
+        let normParsedPlayer = normalizeName(parsed.player)
+        let parsedPlayerTokens = nameTokens(from: parsed.player)
+        let parsedSurname = surnameToken(from: parsedPlayerTokens)
+        let normParsedNumber = normalizeCardNumber(parsed.cardNumber)
+        let normParsedBrand = normalizeBrand(parsed.brand)
+        let parsedYear = parsed.year.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasOCRIdentity = !normParsedPlayer.isEmpty || !normParsedNumber.isEmpty
+
+        var rankedMatches: [OfflineCardMatch] = []
+
+        for card in keptCards {
+            let rawDistance = visualDistances[card.cardId]
+            let visualSim: Double? = rawDistance.map { dist in
+                max(0.0, min(1.0, 1.0 - Double(dist) / 1.15))
+            }
+
+            let cardPlayerNorm = normalizeName(card.player)
+            let cardPlayerTokens = nameTokens(from: card.player)
+            let cardSurname = surnameToken(from: cardPlayerTokens)
+            let cardNumNorm = normalizeCardNumber(card.cardNumber)
+            let cardBrandNorm = normalizeBrand(card.brand)
+            let cardYear = card.year.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Player similarity
+            let playerSim: Double
+            if !normParsedPlayer.isEmpty && !cardPlayerNorm.isEmpty {
+                if normParsedPlayer == cardPlayerNorm {
+                    playerSim = 1.0
+                } else if parsedPlayerTokens.count >= 2 && cardPlayerTokens.count >= 2
+                    && parsedPlayerTokens.first == cardPlayerTokens.first
+                    && parsedSurname == cardSurname && !parsedSurname.isEmpty {
+                    playerSim = 0.96
+                } else if !parsedSurname.isEmpty && parsedSurname == cardSurname && parsedSurname.count >= 3 {
+                    playerSim = 0.68
+                } else if parsedPlayerTokens.contains(where: { tok in
+                    tok.count >= 4 && cardPlayerTokens.contains(tok)
+                }) {
+                    playerSim = 0.42
+                } else {
+                    playerSim = 0.0
+                }
+            } else {
+                playerSim = 0.0
+            }
+
+            // Card number match
+            let numberMatched = !normParsedNumber.isEmpty && !cardNumNorm.isEmpty && normParsedNumber == cardNumNorm
+            let numberConflict = !normParsedNumber.isEmpty && !cardNumNorm.isEmpty && !numberMatched
+
+            // Year match
+            let yearMatched = !parsedYear.isEmpty && !cardYear.isEmpty && parsedYear == cardYear
+            let yearConflict = !parsedYear.isEmpty && !cardYear.isEmpty && !yearMatched
+
+            // Brand match
+            let brandSim = brandSimilarity(normParsedBrand, cardBrandNorm)
+            let brandConflict = !normParsedBrand.isEmpty && !cardBrandNorm.isEmpty && brandSim == 0
+
+            // Compute OCR score (avoid false matches from year+brand alone without player or card #)
+            var ocrScore = 0.0
+            if playerSim > 0 || numberMatched {
+                var weighted = 0.0
+                var totalWeight = 0.0
+
+                if !normParsedPlayer.isEmpty {
+                    weighted += 0.46 * playerSim
+                    totalWeight += 0.46
+                }
+                if !normParsedNumber.isEmpty {
+                    weighted += 0.30 * (numberMatched ? 1.0 : 0.0)
+                    totalWeight += 0.30
+                }
+                if !parsedYear.isEmpty {
+                    weighted += 0.14 * (yearMatched ? 1.0 : 0.0)
+                    totalWeight += 0.14
+                }
+                if !normParsedBrand.isEmpty {
+                    weighted += 0.10 * brandSim
+                    totalWeight += 0.10
+                }
+
+                if totalWeight > 0 {
+                    ocrScore = weighted / totalWeight
+                    // Slightly temper single-field OCR confidence when only one attribute was read
+                    if totalWeight < 0.50 {
+                        ocrScore *= 0.84
+                    } else if totalWeight < 0.70 {
+                        ocrScore *= 0.93
+                    }
+                }
+
+                if numberConflict { ocrScore -= 0.28 }
+                if yearConflict { ocrScore -= 0.22 }
+                if brandConflict { ocrScore -= 0.16 }
+                ocrScore = max(0.0, min(1.0, ocrScore))
+            }
+
+            // Fuse Visual FeaturePrint + OCR
+            let finalScore: Double
+            if let vSim = visualSim, hasOCRIdentity {
+                var fused = 0.56 * vSim + 0.44 * ocrScore
+                if vSim >= 0.50 && ocrScore >= 0.50 {
+                    fused += 0.08
+                }
+                if yearConflict && ocrScore < 0.30 {
+                    fused -= 0.12
+                }
+                if numberConflict && playerSim == 0 {
+                    fused -= 0.15
+                }
+                finalScore = max(0.0, min(1.0, fused))
+            } else if let vSim = visualSim {
+                var adjusted = vSim
+                if yearMatched { adjusted += 0.05 }
+                if brandSim > 0 { adjusted += 0.04 }
+                if yearConflict { adjusted -= 0.15 }
+                if brandConflict { adjusted -= 0.10 }
+                finalScore = max(0.0, min(1.0, adjusted))
+            } else {
+                finalScore = ocrScore
+            }
+
+            guard finalScore >= 0.38 else { continue }
+
+            let reason = buildMatchReason(
+                card: card,
+                visualSim: visualSim,
+                playerSim: playerSim,
+                numberMatched: numberMatched,
+                yearMatched: yearMatched,
+                brandSim: brandSim
+            )
+
+            rankedMatches.append(OfflineCardMatch(
+                card: card,
+                score: finalScore,
+                visualDistance: rawDistance,
+                matchReason: reason
+            ))
+        }
+
+        rankedMatches.sort { lhs, rhs in
+            if abs(lhs.score - rhs.score) > 0.0001 {
+                return lhs.score > rhs.score
+            }
+            if let ld = lhs.visualDistance, let rd = rhs.visualDistance, abs(ld - rd) > 0.0001 {
+                return ld < rd
+            }
+            if lhs.card.opportunityScore != rhs.card.opportunityScore {
+                return lhs.card.opportunityScore > rhs.card.opportunityScore
+            }
+            return lhs.card.cardId < rhs.card.cardId
+        }
+
+        let topMatches = Array(rankedMatches.prefix(5))
+
+        // 1. Check Owned status
+        if let top = topMatches.first, top.score >= 0.58 {
+            let matchingCopies = copiesOf(card: top.card, in: keptCards)
+            let bestCopy = matchingCopies.max { a, b in
+                let gradeA = Int(a.ownGrade) ?? Int(a.scanGrade) ?? 0
+                let gradeB = Int(b.ownGrade) ?? Int(b.scanGrade) ?? 0
+                if gradeA != gradeB { return gradeA < gradeB }
+                if a.opportunityScore != b.opportunityScore {
+                    return a.opportunityScore < b.opportunityScore
+                }
+                return a.cardId > b.cardId
+            } ?? top.card
+            return (topMatches, .owned(count: max(1, matchingCopies.count), bestCardId: bestCopy.cardId))
+        }
+
+        // 2. Check Missing-From-Set want lists
+        if let missingHit = findMissingSetMatch(
+            parsedYear: parsedYear,
+            normParsedBrand: normParsedBrand,
+            normParsedNumber: normParsedNumber,
+            normParsedPlayer: normParsedPlayer,
+            parsedPlayerTokens: parsedPlayerTokens,
+            parsedSurname: parsedSurname,
+            sets: sets
+        ) {
+            return (topMatches, .missingFromSet(setName: missingHit.setName, cardNumber: missingHit.cardNumber))
+        }
+
+        return (topMatches, .notInLibrary)
+    }
+
+    // MARK: - Disk Persistence
+
+    private func loadFromDiskIfNeeded() {
+        guard !loadedFromDisk else { return }
+        loadedFromDisk = true
+
+        guard let data = try? Data(contentsOf: storageURL) else { return }
+        let decoder = PropertyListDecoder()
+        guard let archive = try? decoder.decode(DiskArchive.self, from: data),
+              archive.version == Self.archiveVersion else {
+            return
+        }
+
+        var loaded: [String: LoadedEntry] = [:]
+        loaded.reserveCapacity(archive.records.count)
+
+        for (cardId, record) in archive.records {
+            if let obs = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClass: VNFeaturePrintObservation.self,
+                from: record.observationData
+            ) {
+                loaded[cardId] = LoadedEntry(
+                    frontFile: record.frontFile,
+                    observation: obs,
+                    archivedData: record.observationData
+                )
+            }
+        }
+        entries = loaded
+    }
+
+    private func saveToDisk() {
+        let records = entries.mapValues { entry in
+            ArchivedRecord(frontFile: entry.frontFile, observationData: entry.archivedData)
+        }
+        let archive = DiskArchive(version: Self.archiveVersion, records: records)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let data = try? encoder.encode(archive) else { return }
+        try? FileManager.default.createDirectory(
+            at: storageURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: storageURL, options: .atomic)
+    }
+
+    // MARK: - ImageIO Decoding & Lightweight Centering Preview
+
+    private static func cachedThumbnailData(for card: Card, cache: OfflineCache) async -> Data? {
+        guard !card.frontFile.isEmpty else { return nil }
+        for width in thumbnailWidths {
+            if let hit = await cache.cachedImage(relativePath: card.frontFile, width: width) {
+                return hit.data
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func decodeUprightCGImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let rawOrientation = (properties?[kCGImagePropertyOrientation] as? UInt32) ?? CGImagePropertyOrientation.up.rawValue
+        let orientation = CGImagePropertyOrientation(rawValue: rawOrientation) ?? .up
+        if orientation == .up {
+            return cgImage
+        }
+        return applyOrientation(orientation, to: cgImage) ?? cgImage
+    }
+
+    private nonisolated static func applyOrientation(
+        _ orientation: CGImagePropertyOrientation,
+        to image: CGImage
+    ) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        let swapAxes: Bool = switch orientation {
+        case .left, .leftMirrored, .right, .rightMirrored: true
+        default: false
+        }
+        let targetWidth = swapAxes ? height : width
+        let targetHeight = swapAxes ? width : height
+
+        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: targetWidth,
+                  height: targetHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+
+        let w = CGFloat(targetWidth)
+        let h = CGFloat(targetHeight)
+
+        switch orientation {
+        case .up:
+            break
+        case .upMirrored:
+            ctx.translateBy(x: w, y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+        case .down:
+            ctx.translateBy(x: w, y: h)
+            ctx.rotate(by: .pi)
+        case .downMirrored:
+            ctx.translateBy(x: 0, y: h)
+            ctx.scaleBy(x: 1, y: -1)
+        case .leftMirrored:
+            ctx.translateBy(x: w, y: h)
+            ctx.rotate(by: -.pi / 2)
+            ctx.scaleBy(x: -1, y: 1)
+        case .right:
+            ctx.translateBy(x: 0, y: h)
+            ctx.rotate(by: -.pi / 2)
+        case .rightMirrored:
+            ctx.rotate(by: .pi / 2)
+            ctx.scaleBy(x: -1, y: 1)
+        case .left:
+            ctx.translateBy(x: w, y: 0)
+            ctx.rotate(by: .pi / 2)
+        }
+
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        return ctx.makeImage()
+    }
+
+    private nonisolated static func cropCardImage(_ image: CGImage, visionBoundingBox: CGRect?) -> CGImage? {
+        guard let box = visionBoundingBox,
+              box.width >= 0.20,
+              box.height >= 0.20,
+              box.width <= 0.99 || box.height <= 0.99 else {
+            return nil
+        }
+        let imgW = CGFloat(image.width)
+        let imgH = CGFloat(image.height)
+        let cropRect = CGRect(
+            x: max(0, box.minX * imgW),
+            y: max(0, (1.0 - box.maxY) * imgH),
+            width: min(imgW, box.width * imgW),
+            height: min(imgH, box.height * imgH)
+        ).integral
+
+        guard cropRect.width >= 40, cropRect.height >= 40 else { return nil }
+        return image.cropping(to: cropRect)
+    }
+
+    /// Estimates approximate L/R and T/B border centering on a downsampled grayscale buffer of the card.
+    private nonisolated static func estimateBorderCentering(in cgImage: CGImage) -> (lr: String, tb: String)? {
+        let width = 160
+        let height = 224
+        var pixels = [UInt8](repeating: 0, count: width * height)
+
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        func pixel(_ x: Int, _ y: Int) -> Double {
+            Double(pixels[y * width + x])
+        }
+
+        func measureHorizontalMargin(fromLeft: Bool) -> Int? {
+            let yStart = height / 4
+            let yEnd = (height * 3) / 4
+            let maxScan = Int(Double(width) * 0.22)
+            let edgeStart = fromLeft ? 2 : (width - 5)
+            let edgeEnd = fromLeft ? 4 : (width - 3)
+
+            var edgeSum = 0.0
+            var edgeCount = 0
+            for y in yStart ..< yEnd {
+                for x in edgeStart ... edgeEnd {
+                    edgeSum += pixel(x, y)
+                    edgeCount += 1
+                }
+            }
+            guard edgeCount > 0 else { return nil }
+            let borderTone = edgeSum / Double(edgeCount)
+
+            var consecutiveDiff = 0
+            for offset in 3 ..< maxScan {
+                let x = fromLeft ? offset : (width - 1 - offset)
+                var diffSum = 0.0
+                for y in yStart ..< yEnd {
+                    diffSum += abs(pixel(x, y) - borderTone)
+                }
+                let meanDiff = diffSum / Double(yEnd - yStart)
+                if meanDiff >= 24.0 {
+                    consecutiveDiff += 1
+                    if consecutiveDiff >= 2 {
+                        return offset - 1
+                    }
+                } else {
+                    consecutiveDiff = 0
+                }
+            }
+            return nil
+        }
+
+        func measureVerticalMargin(fromTop: Bool) -> Int? {
+            let xStart = width / 4
+            let xEnd = (width * 3) / 4
+            let maxScan = Int(Double(height) * 0.22)
+            let edgeStart = fromTop ? 2 : (height - 5)
+            let edgeEnd = fromTop ? 4 : (height - 3)
+
+            var edgeSum = 0.0
+            var edgeCount = 0
+            for y in edgeStart ... edgeEnd {
+                for x in xStart ..< xEnd {
+                    edgeSum += pixel(x, y)
+                    edgeCount += 1
+                }
+            }
+            guard edgeCount > 0 else { return nil }
+            let borderTone = edgeSum / Double(edgeCount)
+
+            var consecutiveDiff = 0
+            for offset in 3 ..< maxScan {
+                let y = fromTop ? offset : (height - 1 - offset)
+                var diffSum = 0.0
+                for x in xStart ..< xEnd {
+                    diffSum += abs(pixel(x, y) - borderTone)
+                }
+                let meanDiff = diffSum / Double(xEnd - xStart)
+                if meanDiff >= 24.0 {
+                    consecutiveDiff += 1
+                    if consecutiveDiff >= 2 {
+                        return offset - 1
+                    }
+                } else {
+                    consecutiveDiff = 0
+                }
+            }
+            return nil
+        }
+
+        guard let left = measureHorizontalMargin(fromLeft: true),
+              let right = measureHorizontalMargin(fromLeft: false),
+              let top = measureVerticalMargin(fromTop: true),
+              let bottom = measureVerticalMargin(fromTop: false),
+              left + right >= 6,
+              top + bottom >= 6 else {
+            return nil
+        }
+
+        let leftPct = max(15, min(85, Int((Double(left) / Double(left + right) * 100.0).rounded())))
+        let topPct = max(15, min(85, Int((Double(top) / Double(top + bottom) * 100.0).rounded())))
+        return ("\(leftPct)/\(100 - leftPct)", "\(topPct)/\(100 - topPct)")
+    }
+
+    // MARK: - Internal Parsing & Matching Helpers
+
+    private nonisolated static func elapsedMilliseconds(
+        since start: ContinuousClock.Instant,
+        clock: ContinuousClock
+    ) -> Int {
+        let elapsed = start.duration(to: clock.now)
+        let secondsMs = Double(elapsed.components.seconds) * 1000.0
+        let attoMs = Double(elapsed.components.attoseconds) / 1e15
+        return max(0, Int((secondsMs + attoMs).rounded()))
+    }
+
+    private static func containsWholePhrase(_ phrase: String, in upperText: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: phrase)
+        let pattern = "(?<![A-Z0-9])\(escaped)(?![A-Z0-9])"
+        return upperText.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func extractYears(from upper: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)(19[5-9]\d|20[0-2]\d|2030)(?!\d)"#) else {
+            return []
+        }
+        let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)
+        return regex.matches(in: upper, range: range).compactMap { match in
+            guard let r = Range(match.range(at: 1), in: upper) else { return nil }
+            return String(upper[r])
+        }
+    }
+
+    private static func isValidCardYear(_ text: String) -> Bool {
+        guard text.count == 4, let year = Int(text) else { return false }
+        return (1950 ... 2030).contains(year)
+    }
+
+    private static func extractExplicitCardNumber(from upper: String) -> String? {
+        let pattern = #"(?:#|(?<![A-Z])NO\.?)\s*([A-Z]{0,3}-?\d{1,4}[A-Z]?)(?![A-Z0-9])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)
+        guard let match = regex.firstMatch(in: upper, range: range),
+              let r = Range(match.range(at: 1), in: upper) else {
+            return nil
+        }
+        return String(upper[r])
+    }
+
+    private static func extractStandaloneCardNumber(from upper: String) -> String? {
+        let trimmed = upper.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !positionTokens.contains(trimmed) else { return nil }
+        let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?)$"#
+        guard trimmed.range(of: pattern, options: .regularExpression) != nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func cleanPlayerCandidate(from line: String, detectedBrand: String, detectedYear: String) -> String {
+        var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip leading/trailing symbols
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: "•·|-—_*•"))
+        // Remove explicit card numbers like "#57" or "No. 12"
+        text = text.replacingOccurrences(
+            of: #"(?i)(?:#|(?<![A-Z])NO\.?)\s*[A-Z]{0,3}-?\d{1,4}[A-Z]?"#,
+            with: " ",
+            options: .regularExpression
+        )
+        if !detectedYear.isEmpty {
+            text = text.replacingOccurrences(
+                of: "(?<!\\d)\(NSRegularExpression.escapedPattern(for: detectedYear))(?!\\d)",
+                with: " ",
+                options: .regularExpression
+            )
+        }
+        if !detectedBrand.isEmpty {
+            text = text.replacingOccurrences(
+                of: "(?i)(?<![A-Z0-9])\(NSRegularExpression.escapedPattern(for: detectedBrand))(?![A-Z0-9])",
+                with: " ",
+                options: .regularExpression
+            )
+        }
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text
+    }
+
+    private static func scorePlayerCandidate(_ candidate: String, rawLine: String) -> Double {
+        guard candidate.count >= 4 && candidate.count <= 34 else { return 0 }
+        let upper = candidate.uppercased()
+        let rawUpper = rawLine.uppercased()
+
+        // Exclude lines with copyright, digits, or bio/stat punctuation
+        if rawUpper.contains("©") || rawUpper.contains("®") || rawUpper.contains("TM") {
+            return 0
+        }
+        if candidate.contains(where: \.isNumber) {
+            return 0
+        }
+        if candidate.contains(":") || candidate.contains("/") || candidate.contains("%") {
+            return 0
+        }
+        if positionTokens.contains(upper) {
+            return 0
+        }
+        if teamKeywords.contains(where: { containsWholePhrase($0, in: upper) }) {
+            return 0
+        }
+        if boilerplateKeywords.contains(where: { containsWholePhrase($0, in: upper) }) {
+            return 0
+        }
+        if knownBrands.contains(where: { containsWholePhrase($0.pattern, in: upper) }) {
+            return 0
+        }
+
+        let words = candidate.split(separator: " ").map(String.init)
+        guard !words.isEmpty && words.count <= 4 else { return 0 }
+
+        // Ensure tokens look like alphabetic name parts (allow periods, hyphens, apostrophes)
+        let allowed = CharacterSet.letters.union(CharacterSet(charactersIn: ".'-"))
+        for word in words {
+            if word.unicodeScalars.contains(where: { !allowed.contains($0) }) {
+                return 0
+            }
+        }
+
+        var score = 0.0
+        if words.count == 2 {
+            score = 1.0
+        } else if words.count == 3 {
+            let lastLower = words.last?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+            score = nameSuffixes.contains(lastLower) ? 1.05 : 0.88
+        } else if words.count == 1 && candidate.count >= 5 {
+            score = 0.45
+        } else {
+            score = 0.55
+        }
+
+        // Slight preference for clean multi-character first & last names
+        let longTokens = words.filter { $0.count >= 3 }.count
+        score += Double(longTokens) * 0.05
+        return score
+    }
+
+    private static func normalizeName(_ name: String) -> String {
+        nameTokens(from: name).joined(separator: " ")
+    }
+
+    private static func nameTokens(from name: String) -> [String] {
+        let folded = name
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+        let cleaned = folded.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        return String(cleaned)
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func surnameToken(from tokens: [String]) -> String {
+        guard !tokens.isEmpty else { return "" }
+        let nonSuffix = tokens.filter { !nameSuffixes.contains($0) }
+        return nonSuffix.last ?? tokens.last ?? ""
+    }
+
+    private static func normalizeCardNumber(_ number: String) -> String {
+        var s = number.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if s.hasPrefix("#") { s.removeFirst() }
+        if s.hasPrefix("NO.") { s = String(s.dropFirst(3)) }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip leading zeros on pure numeric card numbers ("057" -> "57")
+        if s.allSatisfy(\.isNumber), let intVal = Int(s) {
+            return String(intVal)
+        }
+        return s
+    }
+
+    private static func normalizeBrand(_ brand: String) -> String {
+        brand
+            .uppercased()
+            .replacingOccurrences(of: "[^A-Z0-9 ]", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func brandSimilarity(_ lhs: String, _ rhs: String) -> Double {
+        guard !lhs.isEmpty && !rhs.isEmpty else { return 0 }
+        if lhs == rhs { return 1.0 }
+        if lhs.contains(rhs) || rhs.contains(lhs) { return 0.78 }
+        return 0.0
+    }
+
+    private static func buildMatchReason(
+        card: Card,
+        visualSim: Double?,
+        playerSim: Double,
+        numberMatched: Bool,
+        yearMatched: Bool,
+        brandSim: Double
+    ) -> String {
+        var reasons: [String] = []
+        if let vSim = visualSim, vSim >= 0.45 {
+            reasons.append(vSim >= 0.78 ? "Strong visual print" : "Visual print")
+        }
+        if playerSim >= 0.90 {
+            reasons.append(card.player.isEmpty ? "Player match" : card.player)
+        } else if playerSim >= 0.60 {
+            reasons.append("Surname match")
+        }
+        if numberMatched {
+            reasons.append("#\(card.cardNumber)")
+        }
+        if yearMatched && brandSim > 0 {
+            reasons.append("\(card.year) \(card.brand)")
+        } else if yearMatched {
+            reasons.append(card.year)
+        } else if brandSim > 0 {
+            reasons.append(card.brand)
+        }
+        return reasons.isEmpty ? "On-device match" : reasons.joined(separator: " \u{00b7} ")
+    }
+
+    private static func copiesOf(card target: Card, in keptCards: [Card]) -> [Card] {
+        let targetCode = target.cardCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let targetNum = normalizeCardNumber(target.cardNumber)
+        let targetBrand = normalizeBrand(target.brand)
+        let targetYear = target.year.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetPlayer = normalizeName(target.player)
+
+        return keptCards.filter { other in
+            if other.cardId == target.cardId { return true }
+            if !target.sameAs.isEmpty && (other.cardId == target.sameAs || other.sameAs == target.sameAs) {
+                return true
+            }
+            if other.sameAs == target.cardId { return true }
+
+            let otherCode = other.cardCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if !targetCode.isEmpty && targetCode == otherCode {
+                return true
+            }
+
+            let otherYear = other.year.trimmingCharacters(in: .whitespacesAndNewlines)
+            let otherBrand = normalizeBrand(other.brand)
+            let otherNum = normalizeCardNumber(other.cardNumber)
+
+            if !targetYear.isEmpty && !targetBrand.isEmpty && !targetNum.isEmpty {
+                return otherYear == targetYear && otherBrand == targetBrand && otherNum == targetNum
+            }
+            if !targetYear.isEmpty && !targetBrand.isEmpty && !targetPlayer.isEmpty {
+                return otherYear == targetYear && otherBrand == targetBrand && normalizeName(other.player) == targetPlayer
+            }
+            return false
+        }
+    }
+
+    private static func findMissingSetMatch(
+        parsedYear: String,
+        normParsedBrand: String,
+        normParsedNumber: String,
+        normParsedPlayer: String,
+        parsedPlayerTokens: [String],
+        parsedSurname: String,
+        sets: [SetProgress]
+    ) -> (setName: String, cardNumber: String)? {
+        guard !normParsedNumber.isEmpty || !normParsedPlayer.isEmpty else { return nil }
+
+        for set in sets where !set.missing.isEmpty {
+            let setYear = set.year.trimmingCharacters(in: .whitespacesAndNewlines)
+            let setBrand = normalizeBrand(set.brand)
+
+            let yearMatches = !parsedYear.isEmpty && parsedYear == setYear
+            let yearConflicts = !parsedYear.isEmpty && !setYear.isEmpty && parsedYear != setYear
+            let brandScore = brandSimilarity(normParsedBrand, setBrand)
+            let brandConflicts = !normParsedBrand.isEmpty && !setBrand.isEmpty && brandScore == 0
+
+            if yearConflicts || brandConflicts { continue }
+            let setContextMatched = yearMatches || brandScore > 0
+
+            for missing in set.missing {
+                let missingNum = normalizeCardNumber(missing.cardNumber)
+                let missingPlayerNorm = normalizeName(missing.player)
+                let missingTokens = nameTokens(from: missing.player)
+                let missingSurname = surnameToken(from: missingTokens)
+
+                let numMatches = !normParsedNumber.isEmpty && !missingNum.isEmpty && normParsedNumber == missingNum
+                let fullPlayerMatches = !normParsedPlayer.isEmpty && !missingPlayerNorm.isEmpty && (
+                    normParsedPlayer == missingPlayerNorm
+                        || (parsedPlayerTokens.count >= 2 && missingTokens.count >= 2
+                            && parsedPlayerTokens.first == missingTokens.first
+                            && parsedSurname == missingSurname)
+                )
+                let surnameMatches = !parsedSurname.isEmpty && parsedSurname.count >= 3 && parsedSurname == missingSurname
+
+                // Match rules:
+                // 1) Set year/brand matched AND card number matched (with no contradictory player)
+                // 2) Set year/brand matched AND player matched (great for front-only scans without #)
+                // 3) Even without set year/brand OCR, exact card number + surname match in want list
+                if setContextMatched && numMatches && (normParsedPlayer.isEmpty || fullPlayerMatches || surnameMatches) {
+                    return (set.displayTitle, missing.cardNumber)
+                }
+                if yearMatches && brandScore > 0 && (fullPlayerMatches || (surnameMatches && normParsedNumber.isEmpty)) {
+                    return (set.displayTitle, missing.cardNumber)
+                }
+                if numMatches && (fullPlayerMatches || surnameMatches) {
+                    return (set.displayTitle, missing.cardNumber)
+                }
+            }
+        }
+        return nil
+    }
+}

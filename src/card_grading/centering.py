@@ -1,7 +1,9 @@
 """Measure how well the picture of a card is centred between its borders.
 
 The image has to show one card, cropped to its edges (as ``card-grading-split-scan`` saves
-them), and the card needs a plain border of one colour around its picture.
+them). The card needs a plain border of one colour around its picture, the two-colour border
+of 1975 Topps with a white line around the picture (see ``measure_framed``), or the black
+border of 1971 Topps with a white line around the picture (see ``measure_dark_framed``).
 """
 
 from __future__ import annotations
@@ -31,20 +33,80 @@ MIN_BORDER_LINES = 3
 # If more than this share of the sampled ring differs from its own colour, the card has no plain border
 MAX_BORDER_NOISE = 0.25
 
+# The front of 1975 Topps and its Mini: a border of two colours and a white line around the picture.
+# The border is measured from the card's edge to that line. White is this light in every channel,
+# with its channels this close together, and no bluer than this (the line is bare card, which has
+# yellowed on some cards, and the scanner's backing is as light but blue); a line of pixels is the
+# white line, or the card's edge, when this share of it is white, or card (coloured or dark: not
+# the scanner's light backing)
+WHITE_MIN, WHITE_SPREAD, WHITE_BLUE = 195, 40, 4
+WHITE_LINE_FRACTION = 0.6
+CARD_COLOUR, CARD_DARK, FILL_DARK = 40, 150, 25
+# The proportions of that design, from 152 fronts of the Mini scanned at 600 dpi (88 of them one way
+# round, 32 the other, so that each pair of borders was seen whole): the two side borders are
+# together 6.94 mm and the top and bottom 19.3 mm, which is this ratio; and the top, which holds
+# the team's name, is this share of top and bottom (0.64 to 0.68 for half of the cards)
+FRAMED_SIDES_TO_ENDS = 0.36
+FRAMED_TOP_SHARE = 0.66
+# borders that are further than this from those proportions are not of that design
+FRAMED_RATIO_FIT = (0.75, 1.2)
+FRAMED_TOP_FIT = 0.13
+
+# The front of 1971 Topps: a black border with a white line around the picture, and a taller top
+# border holding the team, player and position (sometimes in white letters, so the white line across
+# the ends is checked over a wider band at a stricter share than the sides). Measured from 35 bare
+# fronts at 300 dpi: sides/ends is 0.24 and the top is 0.86 of top and bottom.
+DARK_BORDER_MAX = 90
+DARK_FILL_MAX = 3
+DARK_BACKING_MIN = 100
+DARK_WHITE_BLUE = 8
+DARK_SIDE_WHITE_FRACTION = 0.75
+DARK_END_WHITE_FRACTION = 0.85
+DARK_FRAMED_SIDES_TO_ENDS = 0.24
+DARK_FRAMED_TOP_SHARE = 0.86
+
 
 @dataclass(frozen=True)
 class Centering:
-    """The widths, in pixels, of the four borders of a card."""
+    """The widths, in pixels, of the four borders of a card.
+
+    ``top_share`` is the share that the top border has of top and bottom on a well-centred card
+    of the design: not a half when the design has more above its picture than below it.
+    ``made_up`` names the side whose border the scan did not show whole (the scan begins there):
+    its width is what the design leaves for it beside the other three.
+    """
 
     left: int
     right: int
     top: int
     bottom: int
+    top_share: float = 0.5
+    made_up: str = ""
+
+    def scaled(self, factor: float) -> Centering:
+        """The same borders at another resolution: ``factor`` times as many pixels."""
+        return Centering(*(round(getattr(self, side) * factor) for side in ("left", "right", "top", "bottom")),
+                         top_share=self.top_share, made_up=self.made_up)
 
     @staticmethod
-    def _shares(first: int, second: int) -> tuple[float, float]:
+    def _shares(first: float, second: float) -> tuple[float, float]:
         total = first + second
         return (50.0, 50.0) if total == 0 else (100 * first / total, 100 * second / total)
+
+    def _ends(self) -> tuple[float, float]:
+        """Top and bottom as they count for the centring: on a design with more at one end, as far
+        from even as the picture is from its place, measured by the width of a side border."""
+        if self.top_share == 0.5:
+            return self.top, self.bottom
+        shift = self.top - self.top_share * (self.top + self.bottom)
+        side = (self.left + self.right) / 2
+        return max(0.0, side + shift), max(0.0, side - shift)
+
+    @property
+    def framed(self) -> bool:
+        """Whether the borders were measured to a line around the picture, on a design with more at one end
+        (see ``measure_framed``), and not as a plain border of one colour."""
+        return self.top_share != 0.5
 
     @property
     def left_right(self) -> str:
@@ -53,12 +115,29 @@ class Centering:
 
     @property
     def top_bottom(self) -> str:
-        return "{:.0f}/{:.0f}".format(*self._shares(self.top, self.bottom))
+        return "{:.0f}/{:.0f}".format(*self._shares(*self._ends()))
 
     @property
     def worst(self) -> float:
         """The larger share of the more off-centre direction: 50 is perfectly centred, 100 has no border on one side."""
-        return max(*self._shares(self.left, self.right), *self._shares(self.top, self.bottom))
+        return max(*self._shares(self.left, self.right), *self._shares(*self._ends()))
+
+
+def combined(centrings: list[Centering]) -> Centering | None:
+    """The borders of a card from several scans of it, the same way up and at one resolution (see ``Centering.scaled``).
+
+    Every border is the mean of the scans that showed it; a border that a scan made up, as its
+    scan began there, only counts when no scan showed it. ``None`` without any.
+    """
+    if not centrings:
+        return None
+    borders, made_up = {}, ""
+    for side in ("left", "right", "top", "bottom"):
+        seen = [getattr(centring, side) for centring in centrings if centring.made_up != side]
+        if not seen:
+            made_up = side
+        borders[side] = round(float(np.mean(seen or [getattr(centring, side) for centring in centrings])))
+    return Centering(**borders, top_share=centrings[0].top_share, made_up=made_up)
 
 
 def _border_width(profile: np.ndarray) -> int | None:
@@ -81,9 +160,175 @@ def _border_width(profile: np.ndarray) -> int | None:
     return None
 
 
-def measure_centering(image: Image.Image) -> Centering | None:
-    """Measure the borders of a card. Returns ``None`` if the card has no plain border that can be measured."""
+def scan_start(image: Image.Image) -> str:
+    """The side of a cropped card at which its scan began: the card lies against that side of the image.
+
+    For a card whose scan may not show the edge that went into the scanner first (see
+    ``capture.NOTE_CUT_OFF``). Where the card went in crooked, the crop reaches past the scan there
+    and is black; otherwise it is the side along which the least of the scanner's backing shows.
+    """
     pixels = np.asarray(image.convert("RGB")).astype(np.int16)
+    height, width = pixels.shape[:2]
+    # Check the outermost pixel row/column for pure-black warp fill first so tightly cropped black
+    # borders (max ~4..20) do not override a real (0, 0, 0) warp-fill edge.
+    outer = {"left": pixels[height // 5:4 * height // 5, :1], "right": pixels[height // 5:4 * height // 5, -1:],
+             "top": pixels[:1, width // 5:4 * width // 5], "bottom": pixels[-1:, width // 5:4 * width // 5]}
+    pure_fill = {side: float((strip.max(axis=2) <= DARK_FILL_MAX).mean()) for side, strip in outer.items()}
+    if max(pure_fill.values()) >= 0.1:
+        return max(pure_fill, key=pure_fill.get)
+    fill = {side: float((strip.max(axis=2) < FILL_DARK).mean()) for side, strip in outer.items()}
+    if max(fill.values()) >= 0.1 and min(fill.values()) < 0.1:
+        return max(fill, key=fill.get)
+    strips = {"left": pixels[height // 5:4 * height // 5, :4], "right": pixels[height // 5:4 * height // 5, -4:],
+              "top": pixels[:4, width // 5:4 * width // 5], "bottom": pixels[-4:, width // 5:4 * width // 5]}
+    backing = {side: float(((strip.max(axis=2) - strip.min(axis=2) < CARD_COLOUR)
+                            & (strip.min(axis=2) >= CARD_DARK)).mean()) for side, strip in strips.items()}
+    return min(backing, key=backing.get)
+
+
+def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
+    """Measure the borders of a front of 1975 Topps: from the card's edge to the white line around its picture.
+
+    ``start`` is the side at which the scan began, when it may not show that edge of the card
+    (see ``scan_start``): its border is what the design leaves for it beside the other three.
+    Returns ``None`` when there is no such line, or the borders do not have the proportions of
+    that design. The image has to be upright or upside down.
+    """
+    pixels = np.asarray(image.convert("RGB")).astype(np.int16)
+    height, width = pixels.shape[:2]
+    if min(height, width) < 50 or width > height:
+        return None
+    brightest, darkest = pixels.max(axis=2), pixels.min(axis=2)
+    white = ((darkest >= WHITE_MIN) & (brightest - darkest <= WHITE_SPREAD)
+             & (pixels[:, :, 2] - pixels[:, :, 0] <= WHITE_BLUE))
+    card = ((brightest - darkest > CARD_COLOUR) | (brightest < CARD_DARK)) & (brightest >= FILL_DARK)
+    across, down = slice(int(width * 0.3), int(width * 0.7)), slice(int(height * 0.25), int(height * 0.75))
+    profiles = {"left": (white[down].mean(axis=0), card[down].mean(axis=0)),
+                "right": (white[down].mean(axis=0)[::-1], card[down].mean(axis=0)[::-1]),
+                "top": (white[:, across].mean(axis=1), card[:, across].mean(axis=1)),
+                "bottom": (white[:, across].mean(axis=1)[::-1], card[:, across].mean(axis=1)[::-1])}
+    borders = {}
+    for side, (white_share, card_share) in profiles.items():
+        surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * 0.3)
+        edge = next((at for at in range(surround) if card_share[at] >= 0.5), None)
+        line = None if edge is None else next(
+            (at for at in range(edge, limit) if white_share[at] >= WHITE_LINE_FRACTION), None)
+        # (the border at which the scan began may be all but gone, on a card that is off centre that way:
+        # what the scan did not show of it is made up below)
+        narrowest = 0 if side == start else max(MIN_BORDER_LINES, round(len(card_share) * MIN_BORDER_FRACTION))
+        if line is None or line - edge < narrowest:
+            return None
+        borders[side] = float(line - edge)
+
+    # the scan did not show one edge whole: its border is what is missing of the design's proportions
+    sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
+    if start in ("left", "right"):
+        borders[start] += max(0.0, FRAMED_SIDES_TO_ENDS * ends - sides)
+    elif start in ("top", "bottom"):
+        borders[start] += max(0.0, sides / FRAMED_SIDES_TO_ENDS - ends)
+    sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
+    upside_down = borders["bottom"] > borders["top"]
+    top_share = 1 - FRAMED_TOP_SHARE if upside_down else FRAMED_TOP_SHARE
+    if (not FRAMED_RATIO_FIT[0] <= sides / ends / FRAMED_SIDES_TO_ENDS <= FRAMED_RATIO_FIT[1]
+            or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
+        return None
+    return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
+                     top_share=top_share, made_up=start)
+
+
+def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None:
+    """Measure the borders of a front of 1971 Topps: from the black card edge to the white picture frame.
+
+    ``start`` is the side at which the scan began, when it may not show that edge of the card
+    (see ``scan_start``): if no backing shows on that side, its border is made up from the other
+    three. Returns ``None`` when there is no such dark border and white frame, or the borders do
+    not have the proportions of that design. The image has to be upright or upside down.
+    """
+    pixels = np.asarray(image.convert("RGB")).astype(np.int16)
+    height, width = pixels.shape[:2]
+    if min(height, width) < 50 or width > height:
+        return None
+    brightest, darkest = pixels.max(axis=2), pixels.min(axis=2)
+    white = ((darkest >= WHITE_MIN) & (brightest - darkest <= WHITE_SPREAD)
+             & (pixels[:, :, 2] - pixels[:, :, 0] <= DARK_WHITE_BLUE))
+    dark = (brightest < DARK_BORDER_MAX) & (brightest - darkest < CARD_COLOUR)
+    zero = brightest <= DARK_FILL_MAX
+    backing = (brightest - darkest < CARD_COLOUR) & (darkest >= DARK_BACKING_MIN) & ~white
+    down, across = slice(int(height * 0.25), int(height * 0.80)), slice(int(width * 0.15), int(width * 0.85))
+    profiles = {
+        "left": (white[down].mean(axis=0), dark[down].mean(axis=0), zero[down].mean(axis=0),
+                 backing[down].mean(axis=0), DARK_SIDE_WHITE_FRACTION),
+        "right": (white[down].mean(axis=0)[::-1], dark[down].mean(axis=0)[::-1], zero[down].mean(axis=0)[::-1],
+                  backing[down].mean(axis=0)[::-1], DARK_SIDE_WHITE_FRACTION),
+        "top": (white[:, across].mean(axis=1), dark[:, across].mean(axis=1), zero[:, across].mean(axis=1),
+                backing[:, across].mean(axis=1), DARK_END_WHITE_FRACTION),
+        "bottom": (white[:, across].mean(axis=1)[::-1], dark[:, across].mean(axis=1)[::-1],
+                   zero[:, across].mean(axis=1)[::-1], backing[:, across].mean(axis=1)[::-1], DARK_END_WHITE_FRACTION),
+    }
+    borders, edges = {}, {}
+    for side, (white_share, dark_share, zero_share, backing_share, white_threshold) in profiles.items():
+        surround, limit = int(len(dark_share) * MAX_SURROUND_FRACTION), int(len(dark_share) * 0.3)
+        scan_from = 0
+        # A crooked leading edge can have pure-black warp fill outside the scanner's backing: step
+        # past both when a strip of backing separates the warp fill from the black border.
+        if zero_share[0] >= 0.3:
+            first_backing = next((at for at in range(surround) if backing_share[at] >= 0.5), None)
+            if first_backing is not None:
+                scan_from = next((at for at in range(first_backing, surround) if backing_share[at] < 0.5), surround)
+        edge = next((at for at in range(scan_from, surround) if dark_share[at] >= 0.5), None)
+        if edge is None and side == start and white_share[0] >= white_threshold:
+            edge = 0
+        if edge is None:
+            return None
+        line = next((at for at in range(edge, limit) if white_share[at] >= white_threshold), None)
+        narrowest = 0 if side == start else max(MIN_BORDER_LINES, round(len(dark_share) * MIN_BORDER_FRACTION))
+        if line is None or line - edge < narrowest:
+            return None
+        if side in ("left", "right") and line > edge and dark_share[max(edge, line - 10):line].mean() < 0.4:
+            return None
+        edges[side] = edge
+        borders[side] = float(line - edge)
+
+    # Only reconstruct the scan-start border when the card actually touched the edge of the image
+    made_up = start if start and edges[start] == 0 else ""
+    sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
+    if made_up in ("left", "right"):
+        borders[made_up] += max(0.0, DARK_FRAMED_SIDES_TO_ENDS * ends - sides)
+    elif made_up in ("top", "bottom"):
+        borders[made_up] += max(0.0, sides / DARK_FRAMED_SIDES_TO_ENDS - ends)
+    sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
+    if ends == 0:
+        return None
+    upside_down = borders["bottom"] > borders["top"]
+    top_share = 1 - DARK_FRAMED_TOP_SHARE if upside_down else DARK_FRAMED_TOP_SHARE
+    if (not FRAMED_RATIO_FIT[0] <= sides / ends / DARK_FRAMED_SIDES_TO_ENDS <= FRAMED_RATIO_FIT[1]
+            or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
+        return None
+    return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
+                     top_share=top_share, made_up=made_up)
+
+
+def measure_centering(image: Image.Image, start: str = "", universal: bool = False) -> Centering | None:
+    """Measure the borders of a card. Returns ``None`` if the card has no border that can be measured.
+
+    ``start`` is the side of the image at which the scan began, when it may not show that edge of
+    the card (see ``scan_start``). When ``universal=True`` and classic border measurement returns
+    ``None``, falls back to ``vision_pro.measure_universal_centering``.
+    """
+    # the framed designs first: a black-bordered front (1971 Topps) before 1975 Topps so frayed
+    # edges do not pass for a two-colour border, and both before a plain border of one colour
+    measured = measure_dark_framed(image, start) or measure_framed(image, start) or _measure_plain(image)
+    if measured is not None or not universal:
+        return measured
+    from card_grading import vision_pro
+
+    result = vision_pro.measure_universal_centering(image)
+    return result.centering if result is not None else None
+
+
+def _measure_plain(image: Image.Image) -> Centering | None:
+    """The borders of a card with a plain border of one colour around its picture, or ``None``."""
+    pixels = np.asarray(image.convert("RGB")).astype(np.float32)
     height, width = pixels.shape[:2]
     if min(height, width) < 50:
         return None
@@ -94,11 +339,13 @@ def measure_centering(image: Image.Image) -> Centering | None:
     inner = pixels[skip_y:height - skip_y, skip_x:width - skip_x]
     ring = np.concatenate([inner[:ring_y - skip_y].reshape(-1, 3), inner[-(ring_y - skip_y):].reshape(-1, 3),
                            inner[:, :ring_x - skip_x].reshape(-1, 3), inner[:, -(ring_x - skip_x):].reshape(-1, 3)])
-    border_color = np.median(ring, axis=0)
+    border_color = np.median(ring, axis=0).astype(np.float32)
     if (np.abs(ring - border_color).max(axis=1) > COLOR_TOLERANCE).mean() > MAX_BORDER_NOISE:
         return None
 
-    differs = np.abs(pixels - border_color).max(axis=2) > COLOR_TOLERANCE
+    # (the largest of the three channels, one channel after the other: much faster than a maximum over the last axis)
+    red, green, blue = (np.abs(pixels[:, :, channel] - border_color[channel]) for channel in range(3))
+    differs = np.maximum(np.maximum(red, green), blue) > COLOR_TOLERANCE
     # the middle of each side is used, so that rounded or worn corners do not count
     columns = differs[int(height * 0.2):int(height * 0.8)].mean(axis=0)
     rows = differs[:, int(width * 0.2):int(width * 0.8)].mean(axis=1)

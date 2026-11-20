@@ -1,4 +1,6 @@
 import csv
+import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -274,3 +276,472 @@ def test_batch_name_is_checked_before_the_scanner_runs(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="batch name"):
         capture.main(["--library", str(tmp_path), "--batch", "my box"])
     assert calls == []
+
+
+def photo_card(seed):
+    """A card whose inside is a picture of many colours, as a front is."""
+    card = make_card((0, 0, 0))
+    hues = Image.linear_gradient("L").rotate(seed * 37).resize((670, 970))
+    full = Image.new("L", hues.size, 255)
+    card.paste(Image.merge("HSV", (hues, full, full)).convert("RGB"), (40, 40))
+    return card
+
+
+def print_card():
+    """A card whose inside is lines of small print in one ink, as a back is."""
+    card = make_card((215, 190, 60))
+    for top in range(60, 990, 12):
+        card.paste((30, 30, 30), (70, top, 680, top + 5))
+    return card
+
+
+def test_cards_that_were_loaded_face_down_get_their_sides_the_right_way(tmp_path):
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    one_ink = make_card((215, 190, 60))
+    for number in range(3):                                                     # back first, then front
+        save(print_card(), folder / f"page_{2 * number + 1:03d}.png")
+        save(photo_card(number), folder / f"page_{2 * number + 2:03d}.png")
+    # a card with as little to see on one side as on the other is taken to lie as the others of the load do
+    save(one_ink, folder / "page_007.png")
+    save(make_card((60, 60, 60)), folder / "page_008.png")
+
+    rows = capture.import_folder(folder, library, "down01")
+
+    assert [row["status"] for row in rows] == ["ok"] * 4
+    assert {row["sides"] for row in read_catalogue(library)} == {"checked"}
+    for row in rows[:3]:
+        with Image.open(library / row["front_file"]) as front, Image.open(library / row["back_file"]) as back:
+            assert capture.picture_score(front) > capture.picture_score(back) + capture.SIDE_CLEAR_MARGIN
+    with Image.open(library / rows[3]["front_file"]) as front:
+        assert front.getpixel((375, 525))[0] < 100                              # the grey side: scanned second
+
+
+def test_every_card_of_a_load_is_told_by_itself(tmp_path):
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    # the first, third and fourth card lie face up, the second and fifth face down
+    for number, face_down in enumerate([False, True, False, False, True]):
+        sides = [photo_card(number), print_card()]
+        for page, side in enumerate(reversed(sides) if face_down else sides, start=1):
+            save(side, folder / f"page_{2 * number + page:03d}.png")
+
+    rows = capture.import_folder(folder, library, "mixed01")
+
+    for row in rows:
+        with Image.open(library / row["front_file"]) as front, Image.open(library / row["back_file"]) as back:
+            assert capture.picture_score(front) > capture.picture_score(back) + capture.SIDE_CLEAR_MARGIN
+
+
+def test_cards_from_before_the_sides_were_told_apart_are_put_right(tmp_path):
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    for number in range(2):
+        save(photo_card(number), folder / f"page_{2 * number + 1:03d}.png")
+        save(print_card(), folder / f"page_{2 * number + 2:03d}.png")
+    capture.import_folder(folder, library, "old01")
+    rows = read_catalogue(library)
+    # as the first card was saved before: its back as its front, and no word about its sides
+    for row in rows:
+        row["sides"] = ""
+    front, back = (library / rows[0][side] for side in ("front_file", "back_file"))
+    front.rename(front.with_suffix(".tmp"))
+    back.rename(front)
+    front.with_suffix(".tmp").rename(back)
+    as_scanned = front.read_bytes()
+
+    assert [row["card_id"] for row in capture.fix_sides(library, rows)] == ["old01-0001"]
+
+    assert [row["sides"] for row in rows] == ["checked", "checked"]
+    with Image.open(front) as now_front, Image.open(back) as now_back:
+        assert capture.picture_score(now_front) > capture.picture_score(now_back) + capture.SIDE_CLEAR_MARGIN
+    assert back.read_bytes() == as_scanned                                      # only its name changed
+    assert (library / "originals/old01/old01-0001_front.jpg").is_file()         # the front was turned: kept as it was
+    assert capture.fix_sides(library, rows) == []                               # looked at once
+
+
+def add_cards(tmp_path, library, batch, cards=1, name="pages"):
+    """Import ``cards`` cards (a front and a back each) into a library. Returns their rows."""
+    folder = tmp_path / f"{name}{len(list(tmp_path.iterdir()))}"
+    for number in range(cards):
+        save(photo_card(number), folder / f"page_{2 * number + 1:03d}.png")
+        save(print_card(), folder / f"page_{2 * number + 2:03d}.png")
+    return capture.import_folder(folder, library, batch)
+
+
+def test_a_batch_typed_with_other_capitals_is_the_same_batch(tmp_path):
+    library = tmp_path / "library"
+    add_cards(tmp_path, library, "box01")
+    first = (library / "images/box01/box01-0001_front.jpg").read_bytes()
+
+    rows = add_cards(tmp_path, library, "Box01")
+
+    # on a Mac's disk "Box01" is the folder "box01": numbered from 1 again, it would overwrite the first card
+    assert [(row["card_id"], row["batch"]) for row in rows] == [("box01-0002", "box01")]
+    assert (library / "images/box01/box01-0001_front.jpg").read_bytes() == first
+    assert [path.name for path in (library / "images").iterdir()] == ["box01"]
+
+
+def test_a_card_never_takes_the_name_of_images_that_are_still_there(tmp_path):
+    library = tmp_path / "library"
+    rows = add_cards(tmp_path, library, "box01", cards=2)
+    capture.keep_original(library, rows[1]["front_file"])
+    # the catalogue lost its last card (it was edited by hand); the card's images are still in the library
+    columns, catalogue = capture.read_catalogue(library / capture.CATALOGUE_FILE)
+    capture.write_catalogue(library / capture.CATALOGUE_FILE, columns, catalogue[:1])
+    lost = (library / rows[1]["front_file"]).read_bytes()
+
+    (row,) = add_cards(tmp_path, library, "box01")
+
+    assert row["card_id"] == "box01-0003"
+    assert (library / rows[1]["front_file"]).read_bytes() == lost
+
+
+def test_a_catalogue_that_was_edited_by_hand_can_still_be_added_to(tmp_path):
+    library = tmp_path / "library"
+    add_cards(tmp_path, library, "box01")
+    # saved by a spreadsheet: without the note column, with a cell beyond the last column and no position
+    path = library / capture.CATALOGUE_FILE
+    columns, rows = capture.read_catalogue(path)
+    columns.remove("note")
+    lines = [",".join(columns), ",".join("" if column == "position" else rows[0][column] for column in columns) + ",x"]
+    path.write_text("\n".join(lines) + "\n")
+
+    (row,) = add_cards(tmp_path, library, "box01")
+
+    assert row["card_id"] == "box01-0002"
+    assert [row["note"] for row in read_catalogue(library)] == ["", ""]
+    assert None not in read_catalogue(library)[0]
+
+
+def test_a_page_that_cannot_be_read_costs_its_card_a_side_and_not_the_load(tmp_path):
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    for number in range(2):
+        save(photo_card(number), folder / f"page_{2 * number + 1:03d}.png")
+        save(print_card(), folder / f"page_{2 * number + 2:03d}.png")
+    last = folder / "page_004.png"
+    last.write_bytes(last.read_bytes()[:300])                                   # the feeder jammed on it
+
+    rows = capture.import_folder(folder, library, "jam01")
+
+    assert [row["status"] for row in rows] == ["ok", "needs_review"]
+    assert rows[1]["front_file"] and not rows[1]["back_file"]
+    assert "back: the scan could not be read" in rows[1]["note"]
+    assert (library / capture.FAILED_SCANS_DIR / "jam01-0002_back.png").is_file()
+    # an image of the library that cannot be read later does not stop the next load either
+    front = library / rows[0]["front_file"]
+    front.write_bytes(front.read_bytes()[:300])
+    columns, catalogue = capture.read_catalogue(library / capture.CATALOGUE_FILE)
+    catalogue[0]["fingerprint"] = catalogue[0]["sides"] = ""
+    capture.write_catalogue(library / capture.CATALOGUE_FILE, columns, catalogue)
+    assert len(add_cards(tmp_path, library, "jam01", name="more")) == 1
+    assert capture.fix_sides(library, catalogue) == []
+
+
+def test_pages_are_kept_when_they_cannot_be_added_to_the_library(tmp_path, monkeypatch):
+    run, _ = fake_scanimage([photo_card(1), print_card()])
+    monkeypatch.setattr(capture.subprocess, "run", run)
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(capture, "write_catalogue", full_disk)
+    with pytest.raises(capture.CaptureError, match="No space left on device.*were kept in"):
+        capture.scan_into_library(tmp_path, "box01")
+    (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    assert sorted(page.name for page in kept.iterdir()) == ["page_0001.tif", "page_0002.tif"]
+
+
+def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    pages = [side for number in range(4) for side in (photo_card(number), print_card())]
+    del pages[3]                                                                # the back of the second card
+    for number, page in enumerate(pages, start=1):
+        save(page, folder / f"page_{number:03d}.png")
+
+    rows = capture.import_folder(folder, library, "gap01")
+
+    # from the second card on every front is paired with the back of another card
+    assert [row["status"] for row in rows] == ["ok", "needs_review", "needs_review", "needs_review"]
+    assert all("a page of this feeder load is missing" in row["note"] for row in rows[1:])
+    # a load that ends on a card without a back is only that
+    rows = capture.import_folder(folder, library, "gap02", single_sided=True)
+    assert {row["status"] for row in rows} == {"needs_review"} and "missing" not in rows[0]["note"]
+    for path in sorted(folder.iterdir())[3:]:
+        path.unlink()
+    rows = capture.import_folder(folder, library, "gap03")
+    assert [row["note"] for row in rows] == ["", "no back image"]
+
+
+def test_a_card_with_narrow_borders_keeps_them(monkeypatch):
+    def cropped(border):
+        scan = as_fed(make_card((200, 40, 40), border=border))
+        scan.info["dpi"] = (300, 300)
+        card, note = capture.isolate_card(scan)
+        assert note == ""
+        return card.size
+
+    # against the backing the picture alone passes for a card: what was cropped to it had lost its borders
+    for border in (22, 24, 26, 40):
+        width, height = cropped(border)
+        assert abs(width - 750) <= 12 and abs(height - 1050) <= 12
+    monkeypatch.setattr(capture, "LARGER_CARD_FACTOR", float("inf"))            # as it was
+    assert min(cropped(border)[0] for border in (22, 24, 26)) < 730
+
+
+def test_a_swap_that_was_interrupted_is_finished_and_not_begun_again(tmp_path):
+    library = tmp_path / "library"
+    (row,) = add_cards(tmp_path, library, "box01")
+    front, back = library / row["front_file"], library / row["back_file"]
+    spare = front.with_name(front.name + ".swap")
+    was_front, was_back = front.read_bytes(), back.read_bytes()
+
+    os.replace(front, spare)                                                    # it ended after its first step
+    capture.swap_sides(library, row)
+    assert (front.read_bytes(), back.read_bytes(), spare.exists()) == (was_back, was_front, False)
+
+    os.replace(front, spare)                                                    # ... after its second step
+    os.replace(back, front)
+    capture.swap_sides(library, row)
+    assert (front.read_bytes(), back.read_bytes(), spare.exists()) == (was_front, was_back, False)
+
+
+def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    (row,) = add_cards(tmp_path, library, "box01")
+
+    def cut_short(source, target):
+        Path(target).write_bytes(b"half")
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(capture.shutil, "copy2", cut_short)
+        with pytest.raises(OSError):
+            capture.keep_original(library, row["front_file"])
+    assert not [path for path in (library / capture.ORIGINALS_DIR).rglob("*") if path.is_file()]
+    capture.keep_original(library, row["front_file"])
+    kept = library / capture.ORIGINALS_DIR / "box01" / "box01-0001_front.jpg"
+    assert kept.read_bytes() == (library / row["front_file"]).read_bytes()
+
+
+def test_the_catalogue_is_held_by_one_at_a_time(tmp_path):
+    entered = []
+
+    def other():
+        with capture.catalogue_lock(tmp_path):
+            entered.append("other")
+
+    thread = threading.Thread(target=other)
+    with capture.catalogue_lock(tmp_path):
+        with capture.catalogue_lock(tmp_path):                                  # the one inside may enter again
+            thread.start()
+            thread.join(0.3)
+            assert thread.is_alive() and entered == []
+    thread.join(5)
+    assert entered == ["other"]
+
+
+def fed_short_edge_first(card, angle=1.5, lost=85):
+    """The card as the feeder shows it when it goes in short edge first: the page begins after
+    the card's leading edge, so that end of the card is not in the picture (7 mm of it, as seen)."""
+    upright = card.rotate(angle, expand=True, fillcolor=BACKING, resample=Image.BICUBIC)
+    scan = Image.new("RGB", (1296, 1181), "white")
+    scan.paste(BACKING, (0, 0, 1296, upright.height - lost + 6))
+    scan.paste(upright, ((1296 - upright.width) // 2, -lost))
+    return scan
+
+
+def test_a_card_that_went_in_short_edge_first_is_said_to_be_cut_off():
+    scan = fed_short_edge_first(make_card((200, 40, 40)))
+    scan.info["dpi"] = (300, 300)
+    assert capture.isolate_card(scan)[1] == capture.NOTE_CUT_OFF
+
+    # a card that begins a few rows into the page is whole, however it went in
+    whole = fed_short_edge_first(make_card((200, 40, 40)), angle=0, lost=-8)
+    whole.info["dpi"] = (300, 300)
+    card, note = capture.isolate_card(whole)
+    assert note == "" and abs(card.height - 1050) <= 12
+
+
+def mini(card):
+    """The same card at the size of the 1975 Topps Mini: 2.25 x 3.125 inches."""
+    return card.resize((675, 938))
+
+
+def test_a_card_of_the_mini_size_is_a_card(tmp_path):
+    scan = as_fed(mini(make_card((200, 40, 40))))
+    scan.info["dpi"] = (300, 300)
+    card, note = capture.isolate_card(scan)
+    assert note == "" and abs(card.width - 675) <= 12 and abs(card.height - 938) <= 12
+    assert capture.size_of(card, 300) == "mini" and capture.size_of(make_card((0, 0, 0)), 300) == "standard"
+    assert capture.size_of(make_card((0, 0, 0)), None) == ""                        # no resolution, no size
+
+    # ... its size is in its row, and so is that of a mini that went in short edge first, of which a part is seen
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    pages = [as_fed(mini(photo_card(1))), as_fed(mini(print_card())), as_fed(photo_card(2)), as_fed(print_card()),
+             as_fed(mini(photo_card(3))), as_fed(mini(print_card())),
+             fed_short_edge_first(mini(photo_card(4)), lost=20), fed_short_edge_first(mini(print_card()), lost=20)]
+    for number, page in enumerate(pages, start=1):
+        save(page, folder / f"page_{number:03d}.png")
+    rows = capture.import_folder(folder, library, "box01")
+    assert [row["card_size"] for row in rows] == ["mini", "standard", "mini", "mini"]
+    assert [row["status"] for row in rows] == ["ok", "ok", "ok", "ok"]
+    assert capture.is_cut_off(rows[3]) and not capture.is_cut_off(rows[0])
+    with Image.open(library / rows[3]["front_file"]) as seen:                       # cropped to what there is of it
+        assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= seen.height <= 938
+
+
+def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch):
+    # a whole load of them: they are cropped to what there is, their sides are told apart, and they are no
+    # cards to look at (they are read and priced like any other)
+    run, _ = fake_scanimage([fed_short_edge_first(photo_card(1)), fed_short_edge_first(print_card()),
+                             fed_short_edge_first(print_card()), fed_short_edge_first(photo_card(2))])
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    library = tmp_path / "library"
+    rows = capture.scan_into_library(library, "box01")
+    assert [(row["status"], row["note"]) for row in rows] == [("ok", capture.NOTE_CUT_OFF)] * 2
+    assert all(capture.is_cut_off(row) for row in rows) and not (library / capture.FAILED_SCANS_DIR).exists()
+    for row in rows:
+        with Image.open(library / row["front_file"]) as front, Image.open(library / row["back_file"]) as back:
+            assert capture.picture_score(front) > capture.picture_score(back) + capture.SIDE_CLEAR_MARGIN
+            assert abs(front.width - 750) <= 12 and 1050 - 85 - 12 <= front.height <= 1050
+
+    # among whole cards such a card is added like them, with its note
+    folder = tmp_path / "pages"
+    pages = [fed_short_edge_first(photo_card(3)), fed_short_edge_first(print_card()),
+             as_fed(photo_card(5)), as_fed(print_card()), as_fed(photo_card(6)), as_fed(print_card())]
+    for number, page in enumerate(pages, start=1):
+        save(page, folder / f"page_{number:03d}.png")
+    rows = capture.import_folder(folder, library, "box01")
+    assert [row["status"] for row in rows] == ["ok", "ok", "ok"]
+    assert [capture.is_cut_off(row) for row in rows] == [True, False, False]
+
+
+def test_a_back_of_two_inks_on_brown_card_is_told_from_the_front():
+    # as 1975 Topps: the back has as many hues as the front, whose border is of two strong colours
+    front = make_card((0, 0, 0), border=0)
+    front.paste((230, 90, 30), (0, 0, 750, 525))
+    front.paste((40, 170, 230), (0, 525, 750, 1050))
+    hues = Image.linear_gradient("L").resize((560, 760))
+    shades = Image.linear_gradient("L").rotate(90).resize((560, 760))
+    front.paste(Image.merge("HSV", (hues, shades, Image.new("L", hues.size, 230))).convert("RGB"), (95, 150))
+    back = make_card((150, 125, 100), border=0)
+    back.paste((190, 60, 60), (60, 60, 690, 300))
+    back.paste((30, 110, 50), (60, 330, 690, 360))
+    for top in range(380, 980, 14):
+        back.paste((30, 110, 50), (70, top, 680, top + 6))
+    assert capture.picture_score(front) > capture.picture_score(back) + capture.SIDE_CLEAR_MARGIN
+
+
+def test_the_size_of_a_cropped_card_is_the_size_that_it_is_nearest_to():
+    # a crop holds a little of what lies around the card: 60.0 x 82.3 mm is a mini (57.2 x 79.4), not no card at all
+    for size, name in (((1417, 1944), "mini"), ((1350, 1875), "mini"), ((1500, 2100), "standard"),
+                       ((1560, 2160), "standard"), ((1200, 1700), ""), ((1800, 2500), "")):
+        assert capture.size_of(Image.new("RGB", size), 600) == name, size
+    assert capture.size_of(Image.new("RGB", (1500, 2100)), None) == ""
+
+
+def test_black_bordered_feeder_card_keeps_surround_margin_for_condition():
+    from card_grading import condition
+
+    black = Image.new("RGB", (750, 1050), (4, 4, 6))
+    black.paste((250, 250, 248), (30, 215, 720, 1015))
+    black.paste((60, 110, 70), (38, 223, 712, 1007))
+    scan = as_fed(black, angle=0)
+    scan.info["dpi"] = (300, 300)
+    card, note = capture.isolate_card(scan)
+    assert note == ""
+    assert card.width > 750 and card.height > 1050
+    found = condition.assess(card, None, dpi=300)
+    assert found.grade is not None and found.grade >= 8
+
+
+def test_sleeved_black_bordered_card_isolates_inside_sleeve():
+    # Card inside a larger pale translucent sleeve with bright glare on a feeder backing
+    sleeve = Image.new("RGB", (820, 1120), (218, 224, 232))
+    sleeve.paste((245, 248, 252), (0, 0, 820, 30))   # bright plastic top glare
+    black = Image.new("RGB", (750, 1050), (4, 4, 6))
+    black.paste((250, 250, 248), (30, 215, 720, 1015))
+    black.paste((60, 110, 70), (38, 223, 712, 1007))
+    sleeve.paste(black, (35, 35))
+    scan = as_fed(sleeve, angle=0)
+    scan.info["dpi"] = (300, 300)
+    card, note = capture.isolate_card(scan)
+    assert note == ""
+    assert abs(card.width - 750) <= 16 and abs(card.height - 1050) <= 16
+
+
+def test_dropped_first_page_flags_whole_load_as_mispaired(tmp_path):
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    pages = [side for number in range(4) for side in (photo_card(number), print_card())]
+    del pages[0]   # card 1's front dropped: every remaining pair is (back_i, front_{i+1}) and last is orphan back
+    for number, page in enumerate(pages, start=1):
+        save(page, folder / f"page_{number:03d}.png")
+    rows = capture.import_folder(folder, library, "drop1")
+    assert all(row["status"] == capture.STATUS_REVIEW for row in rows)
+    assert all("a page of this feeder load is missing" in row["note"] for row in rows)
+
+
+def test_list_scanners_handles_spaces_and_scan_pages_detects_jams_and_cancel(tmp_path, monkeypatch):
+    def fake_list(command, **kwargs):
+        class Res:
+            returncode = 0
+            stdout = "airscan:e0:HP OfficeJet Pro 9010\nepsonds:libusb:001:004\n"
+            stderr = ""
+        return Res()
+
+    monkeypatch.setattr(capture.subprocess, "run", fake_list)
+    scanners = capture.list_scanners()
+    assert scanners[0]["device"] == "epsonds:libusb:001:004" and scanners[0]["preferred"] is True
+    assert scanners[1]["device"] == "airscan:e0:HP OfficeJet Pro 9010" and scanners[1]["preferred"] is False
+
+    # Paper jam after 1 page is reported as CaptureError instead of silently succeeding
+    jam_run, _ = fake_scanimage([make_card((200, 40, 40))], stderr="scanimage: sane_read: Document feeder jammed")
+    monkeypatch.setattr(capture.subprocess, "run", jam_run)
+    with pytest.raises(capture.CaptureError, match="jammed"):
+        capture.scan_pages(tmp_path, device="epsonds:libusb:001:004")
+
+    # Cooperative cancellation via Popen + stop_event terminates the process cleanly
+    terminated = []
+
+    class FakeProc:
+        returncode = -15
+
+        def poll(self):
+            return None if not terminated else -15
+
+        def terminate(self):
+            terminated.append(True)
+
+        def wait(self, timeout=None):
+            return -15
+
+        def communicate(self):
+            return "", ""
+
+    monkeypatch.setattr(capture.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    stop = threading.Event()
+    stop.set()
+    seen_procs = []
+    with pytest.raises(capture.CaptureError, match="stopped"):
+        capture.scan_pages(tmp_path, device="epsonds:libusb:001:004", on_process=seen_procs.append, stop_event=stop)
+    assert terminated == [True] and seen_procs[-1] is None
+
+
+def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_path, monkeypatch):
+    # Blank page with a tiny dark speck touching row 0 must not pass as status="ok"
+    speck = Image.new("RGB", (1296, 1181), "white")
+    speck.paste(BACKING, (0, 0, 1296, 400))
+    speck.paste((10, 10, 10), (500, 0, 520, 20))
+    speck.info["dpi"] = (300, 300)
+    _, note = capture.isolate_card(speck)
+    assert "no card" in note
+
+    # Failed scan saves metadata sidecar outside failed_scans/ and import_folder restores dpi + orientation
+    run, _ = fake_scanimage([photo_card(1), print_card()], page_dpi=None)
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    orig_write = capture.write_catalogue
+    monkeypatch.setattr(capture, "write_catalogue", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(capture.CaptureError, match="kept in"):
+        capture.scan_into_library(tmp_path, "retry01", resolution=600)
+    monkeypatch.setattr(capture, "write_catalogue", orig_write)
+    (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    rows = capture.import_folder(kept, tmp_path, "retry01")
+    assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"

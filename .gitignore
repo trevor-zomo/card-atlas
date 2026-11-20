@@ -162,9 +162,16 @@ cython_debug/
 # macOS
 .DS_Store
 
-# Training output (RESNET-50.py)
+# Local logs and caches
 logs/
 .ruff_cache/
 
 # card libraries scanned locally
 my_cards/
+
+# Apple SwiftPM & Xcode build outputs
+apple/.build/
+apple/build/
+apple/.swiftpm/
+*.xcuserdata/
+*.xcworkspace/xcuserdata/

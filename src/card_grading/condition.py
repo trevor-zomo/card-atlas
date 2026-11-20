@@ -1,0 +1,587 @@
+"""Estimate, from the scans of a card, the highest grade that nothing seen on them rules out.
+
+What a scan from a sheet-fed scanner shows of a card's condition, besides its centring (see
+``centering``):
+
+- **Corners**: how far each corner is worn back from the point where its two edges meet. A sharp
+  corner reaches that point; a rounded or frayed one stops short of it.
+- **Marks** on the front: discolouration of the plain border at the corners and along the edges
+  (toning, dirt, a stain, a crease), as the share of the border there that is not of its colour.
+- The centring of the back, which may be further off than the front's.
+
+Dents in the edges are not looked at: on the scans of a sheet-fed scanner the streaks at the
+edge where the scan begins, and print close to the edge of a back, measure as dents.
+
+Each of these allows a grade at most, and the estimate is the lowest of them. The limits are
+this module's own reading of PSA's grading standards, which are in words, not in millimetres;
+they are constants here, to be set against cards whose grade is known.
+
+What a scan does not show decides between the highest grades: gloss, hairline scratches, print
+quality inside the picture, and wear finer than a pixel or two. So an estimate of 10 says that
+nothing was found, not that the card is one; and at 300 dpi a pixel is 0.085 mm, about the wear
+that tells a 9 from an 8, where 600 dpi shows half of that. One side of a card is the edge at
+which the scan begins, and shows no surround: wear at its corners can be hidden by up to a
+tenth of a millimetre.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from PIL import Image
+
+from card_grading.centering import Centering, combined, measure_centering, scan_start
+
+# How different from the border colour (0-255) a pixel may be and still be card (as in ``centering``)
+TOLERANCE = 28.0
+# so many card pixels in a row end the surround
+RUN = 4
+# a side whose edge lies less than this many pixels inside the image shows no surround
+MIN_SURROUND_PIXELS = 1.5
+# the card's edge is looked for this far (mm) in from the image's edge
+EDGE_DEPTH_MM = 4.0
+# The border is told from the surround by how warm its colour is (red less blue) when the two
+# differ by this much: a card's border is cream, the scanner's backing bluish grey. That holds
+# for a toned or soiled corner, which a comparison with the border's own colour takes for surround
+MIN_WARMTH_CONTRAST = 20.0
+# a pixel this much darker than both border and backing is shadow (or the fill beyond the scan)
+SHADOW_DARKER = 40.0
+# the lines of the edges next to a corner are fitted to this stretch of each edge (mm from the corner)
+CORNER_FIT_MM = (1.5, 12.0)
+# a corner is looked at this far in (mm), in these directions beside the diagonal (degrees)
+CORNER_REACH_MM = 2.5
+CORNER_FAN = (-20, -10, 0, 10, 20)
+# the card has to go on for this long (mm) to count as begun
+CORNER_STAY_MM = 0.25
+# the square at a corner (mm) in which discolouration is looked for, and the strip along an
+# edge (from, to: mm in from the edge)
+MARKS_CORNER_MM = 1.5
+MARKS_STRIP_MM = (0.35, 1.2)
+
+# The highest grade that a corner allows: worn back by at most so many mm (measured along the
+# diagonal: a corner rounded with radius r is worn back 0.41 r). They are set so that a box of
+# 343 cards of 1981, scanned at 600 dpi, spreads as raw cards of that age do: three in a hundred
+# look like a 10, one in seven like a 9, two in three like an 8. With looser limits (0.20 mm for
+# a 9) two thirds of them looked like a 9 or better, which says nothing.
+CORNER_LIMITS = {10: 0.08, 9: 0.12, 8: 0.17, 7: 0.25, 6: 0.40, 5: 0.65}
+# ... that discolouration at a corner allows (share of the border there), and along the edges
+CORNER_MARK_LIMITS = {10: 0.05, 9: 0.12, 8: 0.25, 7: 0.50}
+EDGE_MARK_LIMITS = {10: 0.02, 9: 0.05, 8: 0.12, 7: 0.25}
+# Only the frame of an image is looked at, this wide (mm): the corners, the edges and the border
+# are all in it, and the rest of a 600 dpi scan is two thirds of the work
+FRAME_MM = 7.0
+LOWEST_GRADE = 4
+# the back may be further off centre than the front: PSA allows 75/25 for a 10 and 90/10 for a 9
+BACK_CENTRING_LIMITS = {10: 75.0, 9: 90.0}
+# what a scan of less than this resolution cannot tell: a 10 from a 9
+FINE_DPI = 500
+
+CORNERS = {"top-left": ("left", "top"), "top-right": ("right", "top"),
+           "bottom-left": ("left", "bottom"), "bottom-right": ("right", "bottom")}
+CONDITION_COLUMNS = ["condition_grade", "condition_note", "corner_wear", "border_marks"]
+# what the condition note of a card says when its scan may not show the edge that went into the scanner
+# first (see ``capture.NOTE_CUT_OFF``): nothing is said of that edge and its two corners
+NOTE_CUT_OFF = "the edge that went into the scanner first was not seen: its two corners are left out"
+# A border that is not plain (the two colours of 1975 Topps): a pixel is card when its channels are
+# this far apart, which the scanner's grey backing and its shadow are not. Card that has lost its
+# colour (a chip shows the grey card) is not: it counts as a mark, unless it is as blue as the
+# backing, which shows where a corner is worn back (its blue is this much more than its red)
+COLOUR_MIN = 35.0
+BACKING_BLUE = 6.0
+FILL_DARK = 25.0
+# ... and a pixel is card as well when it is darker than the first of these (a dark brown border has
+# little colour), and not when it is lighter than the second: the shadow beside a card is lighter
+DARK_CARD = (95.0, 135.0)
+# A black/dark neutral border (such as 1971 Topps): its sampled border colour is dark and nearly
+# grey, whereas chipped black ink exposes warm bare cardboard (red more than blue) and the scanner's
+# backing is light and cool/neutral
+DARK_BORDER_MAX = 45.0
+DARK_BORDER_SPREAD = 15.0
+
+
+@dataclass(frozen=True)
+class Condition:
+    """What the scans of a card say of its condition."""
+
+    grade: int | None           # the highest grade that nothing seen rules out; None when nothing could be seen
+    notes: tuple[str, ...]      # what limits the grade, the worst first; then what could not be looked at
+    corner_wear: float | None   # mm that the most worn corner is worn back
+    marks: float | None         # the largest share of the border at a corner or along an edge that is discoloured
+
+    def columns(self) -> dict:
+        """The catalogue columns of the condition."""
+        def number(value: float | None, digits: int) -> str:
+            return "" if value is None else f"{value:.{digits}f}"
+        return {"condition_grade": "" if self.grade is None else str(self.grade),
+                "condition_note": "; ".join(self.notes), "corner_wear": number(self.corner_wear, 2),
+                "border_marks": number(self.marks, 2)}
+
+
+def _allowed(value: float, limits: dict[int, float]) -> int:
+    """The highest grade whose limit a measure keeps within."""
+    return next((grade for grade, limit in limits.items() if value <= limit), min(limits) - 1)
+
+
+def _border_colour(rgb: np.ndarray) -> tuple[np.ndarray, bool]:
+    """The colour of the card's border (from a ring just inside its edge), and whether the border is plain."""
+    height, width = rgb.shape[:2]
+    skip_x, skip_y = max(1, round(width * 0.02)), max(1, round(height * 0.02))
+    ring_x, ring_y = max(1, round(width * 0.02)), max(1, round(height * 0.02))
+    inner = rgb[skip_y:height - skip_y, skip_x:width - skip_x]
+    ring = np.concatenate([inner[:ring_y].reshape(-1, 3), inner[-ring_y:].reshape(-1, 3),
+                           inner[:, :ring_x].reshape(-1, 3), inner[:, -ring_x:].reshape(-1, 3)])
+    border = np.median(ring, axis=0)
+    return border, bool((np.abs(ring - border).max(axis=1) > TOLERANCE).mean() <= 0.25)
+
+
+def _difference(rgb: np.ndarray, border: np.ndarray, dpi: float) -> np.ndarray:
+    """For every pixel of the image's frame: how far its colour is from the border's (0 inside the frame)."""
+    height, width = rgb.shape[:2]
+    frame = min(round(FRAME_MM / 25.4 * dpi), height // 2, width // 2)
+    difference = np.zeros((height, width), np.float32)
+    middle = slice(frame, height - frame)
+    for area in ((slice(0, frame), slice(None)), (slice(height - frame, height), slice(None)),
+                 (middle, slice(0, frame)), (middle, slice(width - frame, width))):
+        red, green, blue = (np.abs(rgb[area][:, :, channel] - border[channel]) for channel in range(3))
+        difference[area] = np.maximum(np.maximum(red, green), blue)
+    return difference
+
+
+def _stock_field(rgb: np.ndarray, border: np.ndarray, dpi: float, difference: np.ndarray) -> np.ndarray | None:
+    """For every pixel: how unlike card stock it is. Up to ``TOLERANCE`` it is card, beyond it surround.
+
+    Where the border is warmer than the scanner's backing, that tells them apart: 0 at the
+    border's warmth, twice the tolerance at the backing's. Otherwise it is the difference from the
+    border's colour, when the backing is clearly of another colour. Shadow and the fill beyond the
+    scan are surround either way. ``None`` when the border cannot be told from the backing (a grey
+    border in front of the grey backing), or no backing shows.
+    """
+    frame = max(2, round(0.5 / 25.4 * dpi))
+    outer = np.concatenate([rgb[:frame].reshape(-1, 3), rgb[-frame:].reshape(-1, 3),
+                            rgb[:, :frame].reshape(-1, 3), rgb[:, -frame:].reshape(-1, 3)])
+    surround = outer[(np.abs(outer - border).max(axis=1) > TOLERANCE) & (outer.max(axis=1) > 60)]
+    if len(surround) < 50:
+        return None
+    backing = np.median(surround, axis=0)
+    contrast = (border[0] - border[2]) - (backing[0] - backing[2])
+    if contrast < MIN_WARMTH_CONTRAST:
+        return difference if np.abs(backing - border).max() >= 2 * TOLERANCE else None
+    # (only the frame matters, but these are cheap over the whole image; inside the frame all is card)
+    field = ((border[0] - border[2]) - (rgb[:, :, 0] - rgb[:, :, 2])) * (2 * TOLERANCE / contrast)
+    brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+    field[brightest < min(border.max(), backing.max()) - SHADOW_DARKER] = 255.0
+    return field
+
+
+def _is_dark_border(border: np.ndarray) -> bool:
+    """Whether a sampled border colour is black/dark neutral (like 1971 Topps), not coloured."""
+    return float(border.max()) <= DARK_BORDER_MAX and float(border.max() - border.min()) <= DARK_BORDER_SPREAD
+
+
+def _dark_border_fields(rgb: np.ndarray, border: np.ndarray,
+                        dpi: float) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """For a card with a black border (such as 1971 Topps): the stock, mark and surround fields.
+
+    The scanner's backing is light and cool/neutral, while the card is either dark ink or warm
+    bare cardboard exposed where the black ink has chipped off. A chipped corner therefore counts
+    as discoloured card stock rather than missing cardboard, while a physically rounded corner
+    reveals the backing and counts as corner wear. ``None`` when no light backing shows.
+    """
+    frame = max(2, round(0.5 / 25.4 * dpi))
+    outer = np.concatenate([rgb[:frame].reshape(-1, 3), rgb[-frame:].reshape(-1, 3),
+                            rgb[:, :frame].reshape(-1, 3), rgb[:, -frame:].reshape(-1, 3)])
+    surround = outer[(np.abs(outer - border).max(axis=1) > TOLERANCE) & (outer.min(axis=1) > 80)]
+    if len(surround) < 50:
+        return None
+    backing = np.median(surround, axis=0)
+    if np.abs(backing - border).max() < 2 * TOLERANCE:
+        return None
+    brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+    colour = brightest - np.minimum(np.minimum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+    light = np.clip((brightest - DARK_CARD[0]) / (DARK_CARD[1] - DARK_CARD[0]), 0.0, 1.0)
+    warm_stock = 2.0 * BACKING_BLUE
+    not_warm = np.clip((warm_stock - (rgb[:, :, 0] - rgb[:, :, 2])) / warm_stock, 0.0, 1.0)
+    uncoloured = np.clip((2.0 * COLOUR_MIN - colour) / COLOUR_MIN, 0.0, 1.0)
+    field = (2.0 * TOLERANCE * light * not_warm * uncoloured).astype(np.float32)
+    mark_floor = max(float(border.max()) + TOLERANCE, 60.0)
+    marked = np.where(brightest >= mark_floor, 2.0 * TOLERANCE, 0.0).astype(np.float32)
+    return field, marked, field
+
+
+def _colour_fields(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """For a card whose border is not plain: the fields that ``_stock_field`` and ``_difference`` give for one that is.
+
+    How unlike card every pixel is (by how little colour it has, how light it is, and whether it is
+    cool/neutral like scanner backing rather than warm chipped cardboard: up to ``TOLERANCE`` it is
+    card), how unlike the border (a mark is card without colour), and the same field with only the
+    backing and what lies beyond the scan as surround, which is what the marks are counted on.
+    """
+    brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+    colour = brightest - np.minimum(np.minimum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+    fill = brightest < FILL_DARK
+    light = np.clip((brightest - DARK_CARD[0]) / (DARK_CARD[1] - DARK_CARD[0]), 0, 1)
+    warm_stock = 2.0 * BACKING_BLUE
+    not_warm = np.clip((warm_stock - (rgb[:, :, 0] - rgb[:, :, 2])) / warm_stock, 0, 1)
+    uncoloured = np.clip(1 - colour / (2 * COLOUR_MIN), 0, 1)
+    field = (2 * TOLERANCE * np.minimum(uncoloured, light * not_warm)).astype(np.float32)
+    field[fill] = 255.0
+    backing = (colour < COLOUR_MIN) & (rgb[:, :, 2] - rgb[:, :, 0] > BACKING_BLUE) & (brightest >= DARK_CARD[1])
+    marked = np.where((colour < COLOUR_MIN) & (brightest >= DARK_CARD[1]) & ~backing, 2 * TOLERANCE, 0.0)
+    return field, marked.astype(np.float32), np.where(backing | fill, 255.0, 0.0).astype(np.float32)
+
+
+def _first_card(strip: np.ndarray) -> np.ndarray:
+    """Per scanline of a strip running in from an edge of the image: where the card begins; NaN if nowhere."""
+    like = strip <= TOLERANCE
+    lines, depth = like.shape
+    begins = np.ones((lines, depth - RUN + 1), bool)
+    for offset in range(RUN):
+        begins &= like[:, offset:depth - RUN + 1 + offset]
+    first = np.where(begins.any(axis=1), begins.argmax(axis=1), -1).astype(float)
+    at = first.astype(int)
+    inside = np.nonzero(at > 0)[0]
+    before, there = strip[inside, at[inside] - 1], strip[inside, at[inside]]
+    crosses = (before > TOLERANCE) & (before != there)
+    first[inside[crosses]] -= (TOLERANCE - there[crosses]) / (before[crosses] - there[crosses])
+    first[first < 0] = np.nan
+    return first
+
+
+def _line(index: np.ndarray, position: np.ndarray, least: int) -> tuple[float, float] | None:
+    """A straight line (slope, offset) through positions, past the ones that stand out (a dent, a fibre)."""
+    if len(index) < least:
+        return None
+    for _ in range(3):
+        slope, offset = np.polyfit(index, position, 1)
+        residual = np.abs(position - (slope * index + offset))
+        fits = residual <= max(0.7, 2.5 * np.median(residual))
+        if fits.sum() < least:
+            break
+        index, position = index[fits], position[fits]
+    return float(slope), float(offset)
+
+
+def _edges(field: np.ndarray, dpi: float) -> dict[str, dict]:
+    """For every side: where the card's edge is, per scanline, as its distance from that side of the image.
+
+    ``line`` is that distance as (slope, offset) over the scanline's index (rows from the top
+    for left and right, columns from the left for top and bottom), fitted to the middle of the
+    side; ``seen`` says whether the side shows surround at all.
+    """
+    depth = max(RUN + 1, round(EDGE_DEPTH_MM / 25.4 * dpi))
+    strips = {"left": field[:, :depth], "right": field[:, ::-1][:, :depth],
+              "top": field[:depth].T, "bottom": field[::-1][:depth].T}
+    edges = {}
+    for side, strip in strips.items():
+        position = _first_card(strip)
+        index = np.arange(len(position))
+        middle = (index >= len(index) * 0.2) & (index < len(index) * 0.8) & ~np.isnan(position)
+        line = _line(index[middle], position[middle], round(len(index) * 0.3))
+        edges[side] = {"position": position, "line": line,
+                       "seen": line is not None and float(np.median(position[middle])) >= MIN_SURROUND_PIXELS}
+    return edges
+
+
+def _meeting(vertical: tuple[float, float], horizontal: tuple[float, float], name: str,
+             shape: tuple[int, int], row: float | None = None) -> tuple[float, float]:
+    """The column and row at which the lines of a vertical and a horizontal edge meet."""
+    height, width = shape
+    row = (0.0 if "top" in name else height - 1.0) if row is None else row
+    for _ in range(3):
+        from_side = vertical[0] * row + vertical[1]
+        column = from_side if "left" in name else (width - 1) - from_side
+        from_end = horizontal[0] * column + horizontal[1]
+        row = from_end if "top" in name else (height - 1) - from_end
+    return column, row
+
+
+def _corner_points(edges: dict, shape: tuple[int, int], dpi: float) -> dict[str, tuple[float, float] | None]:
+    """The column and row of every corner: where the two edges next to it meet. None when it is not in the image.
+
+    The edges are fitted next to the corner, not over their whole length: an edge is not quite
+    straight (the card bows a little as it is fed), and a line through its middle is off at its ends.
+    """
+    height, width = shape
+    near, far = (bound / 25.4 * dpi for bound in CORNER_FIT_MM)
+    points = {}
+    for name, (vertical, horizontal) in CORNERS.items():
+        if edges[vertical]["line"] is None or edges[horizontal]["line"] is None:
+            points[name] = None
+            continue
+        column, row = _meeting(edges[vertical]["line"], edges[horizontal]["line"], name, shape)
+        lines = []
+        for side, at, inward in ((vertical, row, 1 if "top" in name else -1),
+                                 (horizontal, column, 1 if "left" in name else -1)):
+            position = edges[side]["position"]
+            index = np.arange(len(position))
+            along = (index - at) * inward
+            next_to = (along >= near) & (along <= far) & ~np.isnan(position)
+            lines.append(_line(index[next_to], position[next_to], 10) or edges[side]["line"])
+        column, row = _meeting(lines[0], lines[1], name, shape, row)
+        points[name] = (column, row) if -0.5 <= row <= height - 0.5 and -0.5 <= column <= width - 0.5 else None
+    return points
+
+
+def _sample(field: np.ndarray, columns: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """A field at fractional positions (between its pixels); beyond the image it is surround."""
+    height, width = field.shape
+    left, top = np.floor(columns).astype(int), np.floor(rows).astype(int)
+    right_share, bottom_share = columns - left, rows - top
+
+    def at(row: np.ndarray, column: np.ndarray) -> np.ndarray:
+        inside = (row >= 0) & (row < height) & (column >= 0) & (column < width)
+        values = np.full(columns.shape, 255.0)
+        values[inside] = field[row[inside], column[inside]]
+        return values
+
+    upper = at(top, left) * (1 - right_share) + at(top, left + 1) * right_share
+    lower = at(top + 1, left) * (1 - right_share) + at(top + 1, left + 1) * right_share
+    return upper * (1 - bottom_share) + lower * bottom_share
+
+
+def _corner_wear(field: np.ndarray, points: dict, dpi: float) -> dict[str, float | None]:
+    """Per corner: how far (mm) the card is worn back from the point where its two edges meet.
+
+    From that point into the card, along the diagonal and a few directions beside it: the
+    distance at which the card begins and goes on. The median of the directions.
+    """
+    step = 0.2
+    steps = np.arange(0, CORNER_REACH_MM / 25.4 * dpi, step)
+    stay = max(3, round(CORNER_STAY_MM / 25.4 * dpi / step))
+    wear: dict[str, float | None] = {}
+    for name, point in points.items():
+        if point is None:
+            wear[name] = None
+            continue
+        diagonal = np.degrees(np.arctan2(1 if "top" in name else -1, 1 if "left" in name else -1))
+        found = []
+        for turn in CORNER_FAN:
+            angle = np.radians(diagonal + turn)
+            profile = _sample(field, point[0] + np.cos(angle) * steps, point[1] + np.sin(angle) * steps)
+            goes_on = np.convolve(profile <= TOLERANCE, np.ones(stay), "valid") == stay
+            if not goes_on.any():
+                found.append(steps[-1])
+                continue
+            begins = float(goes_on.argmax())
+            if begins > 0 and profile[int(begins) - 1] > TOLERANCE >= profile[int(begins)]:
+                begins -= (TOLERANCE - profile[int(begins)]) / (profile[int(begins) - 1] - profile[int(begins)])
+            found.append(begins * step)
+        wear[name] = float(np.median(found) / dpi * 25.4)
+    return wear
+
+
+def _marks(difference: np.ndarray, field: np.ndarray, edges: dict, points: dict,
+           widths: dict[str, float], dpi: float) -> tuple[dict[str, float], dict[str, float]]:
+    """The share of the border that is not of the border's colour: at every corner, and along every edge.
+
+    Only card stock counts (not the surround that shows where a corner is worn back), and only
+    the border: ``widths`` is how wide it is on every side.
+    """
+    height, width = field.shape
+    stock = field <= TOLERANCE
+    discoloured = (difference > TOLERANCE) & stock
+    corners, along = {}, {}
+    for name, point in points.items():
+        vertical, horizontal = CORNERS[name]
+        reach = min(MARKS_CORNER_MM / 25.4 * dpi, widths[vertical] * 0.8, widths[horizontal] * 0.8)
+        if point is None or reach < 4:
+            continue
+        columns = sorted((round(point[0]), round(point[0] + (reach if "left" in name else -reach))))
+        rows = sorted((round(point[1]), round(point[1] + (reach if "top" in name else -reach))))
+        area = (slice(max(0, rows[0]), min(height, rows[1] + 1)), slice(max(0, columns[0]), min(width, columns[1] + 1)))
+        if stock[area].sum() >= 16:
+            corners[name] = float(discoloured[area].sum() / stock[area].sum())
+    for side, edge in edges.items():
+        start, end = (bound / 25.4 * dpi for bound in MARKS_STRIP_MM)
+        end = min(end, widths[side] * 0.7)
+        if edge["line"] is None or end - start < 2:
+            continue
+        index = np.arange(len(edge["position"]))
+        apart = round(CORNER_REACH_MM / 25.4 * dpi)
+        index = index[apart:len(index) - apart]
+        from_side = edge["line"][0] * index + edge["line"][1]
+        hits = total = 0
+        for depth in np.arange(start, end):
+            inward = np.round(from_side + depth).astype(int)
+            if side in ("left", "right"):
+                column = inward if side == "left" else width - 1 - inward
+                inside = (column >= 0) & (column < width)
+                picked = discoloured[index[inside], column[inside]], stock[index[inside], column[inside]]
+            else:
+                row = inward if side == "top" else height - 1 - inward
+                inside = (row >= 0) & (row < height)
+                picked = discoloured[row[inside], index[inside]], stock[row[inside], index[inside]]
+            hits += int(picked[0].sum())
+            total += int(picked[1].sum())
+        if total:
+            along[side] = hits / total
+    return corners, along
+
+
+@dataclass(frozen=True)
+class Look:
+    """What one image of one side of a card shows: its borders, the side at which its scan began (when
+    the scan may not show that edge), and per corner and edge how worn and how marked it is."""
+
+    centring: Centering | None
+    start: str
+    wear: dict[str, float]
+    corner_marks: dict[str, float]
+    edge_marks: dict[str, float]
+
+
+def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False) -> Look | None:
+    """What one side of a card shows; ``None`` when its outline cannot be told.
+
+    ``centring`` is that of the side when it has been measured already. ``cut_off`` says that the
+    scan may not show the edge that went into the scanner first: that edge and its two corners
+    are left out.
+    """
+    rgb = np.asarray(image.convert("RGB")).astype(np.float32)
+    if min(rgb.shape[:2]) < 100:
+        return None
+    start = scan_start(image) if cut_off else ""
+    border, plain = _border_colour(rgb)
+    centring = centring or measure_centering(image, start)
+    if centring is None and side == "front":
+        return None   # fronts need a border width to measure discolouration safely
+    # (two colours that are much alike pass for one plain border: the design says which it is;
+    # a black border must not route through _colour_fields where dark pixels count as warp fill)
+    if _is_dark_border(border):
+        fields = _dark_border_fields(rgb, border, dpi)
+        field, marked, stock = fields if fields is not None else (None, None, None)
+    elif plain and not (centring and centring.framed):
+        marked = _difference(rgb, border, dpi)
+        field = stock = _stock_field(rgb, border, dpi, marked)
+    elif centring is None:
+        # Back without measurable centering: try stock warmth/contrast first, fall back to colour field
+        marked = _difference(rgb, border, dpi)
+        field = stock = _stock_field(rgb, border, dpi, marked)
+        if field is None:
+            field, marked, stock = _colour_fields(rgb)
+    else:
+        field, marked, stock = _colour_fields(rgb)
+    if field is None:
+        return None   # the card cannot be told from what lies behind it
+    edges = _edges(field, dpi)
+    points = _corner_points(edges, field.shape, dpi)
+    # A side of the image that shows nothing beyond the card (the scan began or ended at the card's
+    # edge, or the crop is tight): its edge is the image's own, and so would its corners be. One
+    # such corner measured as worn back 2.5 mm, on a card whose back showed the same corner sharp
+    unseen = {name for name, edge in edges.items() if not edge["seen"]} | ({start} if start else set())
+    points = {name: None if unseen & set(CORNERS[name]) else point for name, point in points.items()}
+    wear = {name: value for name, value in _corner_wear(field, points, dpi).items() if value is not None}
+    if side == "front" and centring is not None:
+        widths = {"left": centring.left, "right": centring.right, "top": centring.top, "bottom": centring.bottom}
+        corner_marks, edge_marks = _marks(marked, stock,
+                                          {name: edge for name, edge in edges.items() if name not in unseen},
+                                          points, widths, dpi)
+    else:
+        # the stock of a back is rough and printed close to its edges: its discolouration says nothing
+        corner_marks, edge_marks = {}, {}
+    return Look(centring, start, wear, corner_marks, edge_marks) if wear else None
+
+
+def _together(looks: list[Look]) -> Look:
+    """What several scans of one side of a card show together: every corner and edge as the mean of
+    the scans that showed it, and the borders likewise (see ``centering.combined``)."""
+    def mean(measures: list[dict[str, float]]) -> dict[str, float]:
+        return {name: float(np.mean([measure[name] for measure in measures if name in measure]))
+                for name in dict.fromkeys(name for measure in measures for name in measure)}
+    if len(looks) == 1:
+        return looks[0]
+    starts = {look.start for look in looks}
+    centrings = [look.centring for look in looks if look.centring is not None]
+    return Look(combined(centrings), starts.pop() if len(starts) == 1 else "",
+                mean([look.wear for look in looks]), mean([look.corner_marks for look in looks]),
+                mean([look.edge_marks for look in looks]))
+
+
+def _limits(side: str, look: Look) -> list[tuple[int, str]]:
+    """(grade, why) for everything that a side of a card shows and that limits its grade."""
+    limits = []
+    # One corner may be a step worse than the rest: PSA's standards speak of "one or two corners",
+    # and one corner of a scan reads a little high by itself (the one in the scanner's shadow)
+    grades = sorted((_allowed(value, CORNER_LIMITS), value, name) for name, value in look.wear.items())
+    for place, (grade, value, name) in enumerate(grades):
+        if place == 0 and len(grades) > 1:
+            grade = min(grade + 1, grades[1][0])
+        if grade < 10:
+            limits.append((grade, f"{side} {name} corner worn back {value:.2f} mm"))
+    for name, value in look.corner_marks.items():
+        grade = _allowed(value, CORNER_MARK_LIMITS)
+        if grade < 10:
+            limits.append((grade, f"{side} {name} corner discoloured"))
+    for name, value in look.edge_marks.items():
+        grade = _allowed(value, EDGE_MARK_LIMITS)
+        if grade < 10:
+            limits.append((grade, f"{side} {name} border marked"))
+    if side == "back" and look.centring is not None and look.centring.worst > BACK_CENTRING_LIMITS[10]:
+        limits.append((_allowed(look.centring.worst, BACK_CENTRING_LIMITS),
+                       f"back off centre ({look.centring.left_right} or {look.centring.top_bottom})"))
+    return [(max(grade, LOWEST_GRADE), why) for grade, why in limits]
+
+
+def assess(front: Image.Image, back: Image.Image | None = None, dpi: float = 300.0,
+           centring: Centering | None = None, cut_off: bool = False) -> Condition:
+    """What the scans of a card say of its condition (not counting the centring of its front).
+
+    ``centring`` is that of the front when it has been measured already. ``cut_off`` says that
+    the scans may not show the edge that went into the scanner first (see ``NOTE_CUT_OFF``).
+    """
+    return assess_scans([(front, back, cut_off, centring)], dpi)
+
+
+def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
+    """What several scans of one card say of its condition together (see ``assess``, which is this for one scan).
+
+    Each scan is its front, its back if it has one, whether it may not show the edge that went
+    into the scanner first, the centring of its front when that has been measured and, when it
+    is not ``dpi``, its resolution. A card that went in the other way round the second time shows
+    the corners that its first scan did not: a corner counts as it is seen, in whichever scan
+    that is. The images of a side have to be the same way up.
+    """
+    limits: list[tuple[int, str]] = []
+    looked: dict[str, Look | None] = {}
+    resolutions = [scan[4] if len(scan) > 4 and scan[4] else dpi for scan in scans]
+    for side, place in (("front", 0), ("back", 1)):
+        images = [(scan[place], scan[2], scan[3] if side == "front" else None, resolution)
+                  for scan, resolution in zip(scans, resolutions, strict=True) if scan[place]]
+        if images:
+            looks = []
+            base_resolution = images[0][3]
+            for image, cut_off, centring, resolution in images:
+                look = _look(image, resolution, side, centring, cut_off)
+                if look is not None:   # (the borders of every scan in the pixels of the first)
+                    scaled_centring = (look.centring if look.centring is None or resolution == base_resolution
+                                       else look.centring.scaled(base_resolution / resolution))
+                    looks.append(look if scaled_centring is look.centring else Look(
+                        scaled_centring, look.start, look.wear, look.corner_marks, look.edge_marks))
+            looked[side] = _together(looks) if looks else None
+            if looked[side]:
+                limits += _limits(side, looked[side])
+    seen = {side: look for side, look in looked.items() if look is not None}
+    if not seen:
+        return Condition(None, ("the card's outline could not be told from what lies around it",), None, None)
+
+    def worst(measures: list[dict[str, float]]) -> float | None:
+        return max((value for measure in measures for value in measure.values()), default=None)
+
+    limits.sort(key=lambda limit: limit[0])
+    grade = limits[0][0] if limits else 10
+    notes = [why for _, why in limits[:4]] + ([f"and {len(limits) - 4} more"] if len(limits) > 4 else [])
+    notes += [f"the {side} could not be looked at" for side, look in looked.items() if look is None]
+    if grade == 10 and max(resolutions) < FINE_DPI:
+        grade = 9
+        notes.append(f"nothing found at {max(resolutions):.0f} dpi, which cannot tell a 10 from a 9: "
+                     "scan at 600 dpi to look closer")
+    # corners that no scan showed (the scans began at their edge): a 10 has four sharp corners
+    if any(scan[2] for scan in scans) and any(len(look.wear) < len(CORNERS) for look in seen.values()):
+        grade = min(grade, 9)
+        notes.append(NOTE_CUT_OFF)
+    elif len(scans) > 1:
+        notes.append(f"seen in {len(scans)} scans")
+    return Condition(grade, tuple(notes), worst([look.wear for look in seen.values()]),
+                     worst([look.corner_marks | {"edge " + name: value for name, value in look.edge_marks.items()}
+                            for look in seen.values()]))

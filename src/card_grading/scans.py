@@ -24,6 +24,10 @@ SCAN_SUFFIXES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 # A standard card is 2.5 x 3.5 inches
 CARD_SHORT_INCHES, CARD_LONG_INCHES = 2.5, 3.5
 CARD_ASPECT = CARD_SHORT_INCHES / CARD_LONG_INCHES
+# The sizes that cards come in, by name: the 1975 Topps Mini is the same card at nine tenths of the
+# standard size, 2.25 x 3.125 inches
+STANDARD, MINI = "standard", "mini"
+CARD_SIZES_INCHES = {STANDARD: (CARD_SHORT_INCHES, CARD_LONG_INCHES), MINI: (2.25, 3.125)}
 ASPECT_TOLERANCE = 0.10   # accepted difference between a region's short/long ratio and a card's
 SIZE_TOLERANCE = 0.15     # accepted difference from the real card size, when the scan states its resolution
 
@@ -38,6 +42,25 @@ MAX_AREA_RATIO = 1.6
 BACKGROUND_FRAME_FRACTION = 0.02
 # How different from the background (0-255) a pixel must be to count as part of a card
 MIN_CONTRAST = 25
+
+
+def card_size(short: float, long: float, dpi: float, tolerance: float, sides: int = 2) -> str | None:
+    """The name of the card size that a region of ``short`` by ``long`` pixels best fits, or None.
+
+    ``sides`` is how many of the two have to fit: both, or the long one only. When tolerances
+    overlap between sizes (such as standard and mini), the closest fit wins.
+    """
+    best_name: str | None = None
+    best_error = float("inf")
+    for name, (short_inches, long_inches) in CARD_SIZES_INCHES.items():
+        long_err = abs(long / (long_inches * dpi) - 1)
+        short_err = abs(short / (short_inches * dpi) - 1)
+        if long_err <= tolerance and (sides < 2 or short_err <= tolerance):
+            error = max(long_err, short_err) if sides >= 2 else long_err
+            if error < best_error:
+                best_error = error
+                best_name = name
+    return best_name
 
 
 def card_mask(scan: np.ndarray) -> np.ndarray:
@@ -82,7 +105,7 @@ def find_cards(scan: np.ndarray, dpi: float | None = None, size_tolerance: float
         card_shaped = (abs(short / long - CARD_ASPECT) <= ASPECT_TOLERANCE
                        and area / (short * long) >= MIN_RECTANGLE_FILL)
         if card_shaped and dpi:
-            card_shaped = abs(long / (CARD_LONG_INCHES * dpi) - 1) <= size_tolerance
+            card_shaped = card_size(short, long, dpi, size_tolerance, sides=1) is not None
         if card_shaped:
             candidates.append(rectangle)
         else:
@@ -112,15 +135,52 @@ def _in_reading_order(rectangles: list[tuple]) -> list[tuple]:
     return [rect for row in rows for rect in sorted(row, key=lambda rect: rect[0][0])]
 
 
-def extract_card(scan: np.ndarray, rectangle: tuple) -> np.ndarray:
-    """Cut a rotated rectangle out of the scan, straightened and turned upright (portrait)."""
-    corners = cv2.boxPoints(rectangle)
-    sums, differences = corners.sum(axis=1), np.diff(corners, axis=1).ravel()
-    top_left, bottom_right = corners[np.argmin(sums)], corners[np.argmax(sums)]
-    top_right, bottom_left = corners[np.argmin(differences)], corners[np.argmax(differences)]
+def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0) -> np.ndarray:
+    """Cut a rotated rectangle out of the scan, straightened and turned upright (portrait).
 
-    width = int(round(max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left))))
-    height = int(round(max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right))))
+    When ``margin`` is positive, each side that does not already touch the scan boundary is
+    expanded outward by up to ``margin`` pixels (clamped to stay inside the scan) so the
+    extracted image keeps a thin strip of scanner backing around the card's edges.
+    """
+    corners = cv2.boxPoints(rectangle)
+    # Keep the four corners in cyclic clockwise order (screen coordinates: y down), starting from
+    # top-left; sorting solely by sum/difference can pick the same corner twice near 45 degrees.
+    edge1, edge2 = corners[1] - corners[0], corners[2] - corners[1]
+    if edge1[0] * edge2[1] - edge1[1] * edge2[0] < 0:
+        corners = corners[::-1]
+    start = int(np.argmin(corners.sum(axis=1)))
+    top_left, top_right, bottom_right, bottom_left = np.roll(corners, -start, axis=0)
+
+    if margin > 0:
+        scan_h, scan_w = scan.shape[:2]
+        right_vec = top_right - top_left
+        down_vec = bottom_left - top_left
+        right_len = float(np.linalg.norm(right_vec))
+        down_len = float(np.linalg.norm(down_vec))
+        if right_len > 0 and down_len > 0:
+            u = right_vec / right_len
+            v = down_vec / down_len
+
+            def _in_bounds(pts: list[np.ndarray]) -> bool:
+                return all(0 <= p[0] <= scan_w - 1 and 0 <= p[1] <= scan_h - 1 for p in pts)
+
+            def _max_step(p1: np.ndarray, p2: np.ndarray, direction: np.ndarray) -> float:
+                for step in range(margin, 0, -1):
+                    if _in_bounds([p1 + direction * step, p2 + direction * step]):
+                        return float(step)
+                return 0.0
+
+            left_pad = _max_step(top_left, bottom_left, -u)
+            right_pad = _max_step(top_right, bottom_right, u)
+            top_pad = _max_step(top_left, top_right, -v)
+            bottom_pad = _max_step(bottom_left, bottom_right, v)
+            top_left = top_left - u * left_pad - v * top_pad
+            top_right = top_right + u * right_pad - v * top_pad
+            bottom_right = bottom_right + u * right_pad + v * bottom_pad
+            bottom_left = bottom_left - u * left_pad + v * bottom_pad
+
+    width = max(1, int(round(max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left)))))
+    height = max(1, int(round(max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right)))))
     target = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
     transform = cv2.getPerspectiveTransform(np.float32([top_left, top_right, bottom_right, bottom_left]), target)
     card = cv2.warpPerspective(scan, transform, (width, height), flags=cv2.INTER_CUBIC)
@@ -129,7 +189,8 @@ def extract_card(scan: np.ndarray, rectangle: tuple) -> np.ndarray:
 
 def stated_dpi(image: Image.Image) -> float | None:
     """The resolution an image file states, or ``None`` when it states none that can be trusted."""
-    dpi = image.info.get("dpi", (None,))[0]
+    raw = image.info.get("dpi")
+    dpi = raw[0] if isinstance(raw, (tuple, list)) and raw else (None if isinstance(raw, (tuple, list)) else raw)
     # a resolution of 72 or 96 is what software writes when it does not know: no use as a size check
     return float(dpi) if dpi and float(dpi) >= 150 else None
 
@@ -144,10 +205,12 @@ def split_scan(image: Image.Image) -> tuple[list[Image.Image], int]:
 def split_scan_file(path: Path, output_dir: Path) -> tuple[int, int]:
     """Save every card on a scan into ``output_dir``. Returns the number saved and the number left out."""
     with Image.open(path) as image:
+        dpi = stated_dpi(image)
         cards, skipped = split_scan(image)
     output_dir.mkdir(parents=True, exist_ok=True)
     for number, card in enumerate(cards, start=1):
-        card.save(output_dir / f"{path.stem}_{number:02d}.jpg", quality=95)
+        card.save(output_dir / f"{path.stem}_{number:02d}.jpg", quality=95,
+                  **({"dpi": (dpi, dpi)} if dpi else {}))
     return len(cards), skipped
 
 
@@ -157,6 +220,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("-o", "--output_dir", type=Path, required=True, help="Folder the card images are saved to")
     args = parser.parse_args(argv)
 
+    if not args.scans.exists():
+        raise SystemExit(f"Not found: {args.scans}")
     paths = ([args.scans] if args.scans.is_file()
              else sorted(path for path in args.scans.iterdir() if path.suffix.lower() in SCAN_SUFFIXES))
     if not paths:

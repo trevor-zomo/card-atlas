@@ -8,9 +8,9 @@ model, which reads the player, team, position, card number, year and maker off t
 added to the catalogue (``cards.csv``) together with a code such as ``1981-FLEER-371-NICOSIA``.
 
 The model is reached through an OpenAI-compatible server (``--url``), such as vLLM serving
-Qwen3-VL on a machine of your own:
+Qwen2.5-VL on a machine of your own:
 
-    vllm serve Qwen/Qwen3-VL-8B-Instruct --served-model-name card-reader --limit-mm-per-prompt '{"image": 2}'
+    vllm serve Qwen/Qwen2.5-VL-7B-Instruct --served-model-name card-reader --limit-mm-per-prompt '{"image": 2}'
 
 It does not matter which way round a card was scanned. The model misreads text that is sideways or
 upside down (it takes a batting average for the card number, for example), so it is first shown
@@ -29,21 +29,33 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
+import difflib
 import io
 import itertools
 import json
+import os
 import re
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import duplicates
-from card_grading.capture import CATALOGUE_FILE, keep_original, write_catalogue
+from card_grading import assess, condition, duplicates
+from card_grading.capture import (
+    CATALOGUE_FILE,
+    catalogue_lock,
+    is_cut_off,
+    keep_original,
+    read_catalogue,
+    write_catalogue,
+)
 
 DEFAULT_URL = "http://localhost:8001"
 DEFAULT_MODEL = "card-reader"
@@ -56,10 +68,22 @@ READ_SCALE = 1.5
 # that was scanned at 600 dpi would otherwise take more of the model's context than an 8k model has
 READ_MAX_SIDE = 1600
 REQUEST_TIMEOUT_SECONDS = 300
+# How often every server is asked a question before the card is given up for this run, and the
+# pause before the servers are asked once more: a link to a server may drop for a moment
+ASK_ROUNDS = 2
+RETRY_PAUSE_SECONDS = 2
+# What was read is added to the catalogue every so many cards, so that a run that ends early
+# (a server that goes away, the app being closed) keeps what it read
+SAVE_EVERY = 25
+# after so many cards in a row that no server would read, the run is ended: the servers are gone
+MAX_UNREAD_IN_A_ROW = 8
 
-# the columns that are added to the catalogue
+# The columns that are added to the catalogue. ``read_by`` says "hand" of a card whose year, maker,
+# number or player you put right yourself: reading the cards again leaves such a card alone
+READ_BY_COLUMN = "read_by"
+BY_HAND = "hand"
 IDENTITY_COLUMNS = ["card_code", "year", "brand", "card_number", "player", "team", "player_position",
-                    "identify_note"]
+                    "identify_note", READ_BY_COLUMN]
 
 # The watchlist: every line is a rule, and a card matches when it agrees with every field that
 # the rule fills in. The player matches when the card's name holds every word of the rule's.
@@ -112,6 +136,9 @@ ROTATIONS = (0, 180, 270, 90)
 COMPARISON_SIZE = 800
 # the size at which two ways are compared once more when the model's two answers about them differ
 TIEBREAK_SIZE = 1200
+# The cards of a feeder load mostly lie the same way. The way is found in full for the first
+# cards of a load; a later card is only asked whether it lies that way or the other way round
+LOAD_SAMPLE = 3
 # words of a copyright line that are not part of the maker's name
 COMPANY_WORDS = {"CORP", "CORPORATION", "INC", "CO", "COMPANY", "LTD", "CHEWING", "GUM"}
 CODE_FIELDS = ("year", "brand", "card_number", "player")
@@ -120,6 +147,10 @@ NAME_SUFFIXES = {"JR", "SR", "II", "III", "IV"}
 
 class IdentifyError(Exception):
     """The cards could not be identified."""
+
+
+class _Unread(Exception):
+    """No model server answered a question about a card: the card is left to be read another time."""
 
 
 def _data_url(image: Image.Image) -> str:
@@ -132,18 +163,25 @@ _turn_lock = threading.Lock()
 _turns: dict[str, itertools.cycle] = {}
 
 
+def _servers(url: str) -> list[str]:
+    """The servers of ``url``: several are separated by commas."""
+    return [part.strip().rstrip("/") for part in url.split(",") if part.strip()]
+
+
 def _next_server(url: str) -> str:
-    """One of the servers of ``url`` (several are separated by commas), each in its turn."""
+    """One of the servers of ``url``, each in its turn."""
     with _turn_lock:
         if url not in _turns:
-            _turns[url] = itertools.cycle([part.strip().rstrip("/") for part in url.split(",") if part.strip()])
+            _turns[url] = itertools.cycle(_servers(url))
         return next(_turns[url])
 
 
 def _ask(images: list[Image.Image], prompt: str, schema: dict, url: str, model: str) -> dict:
     """The model's answer, in the form of ``schema``, to a question about some images.
 
-    ``url`` may name several servers, separated by commas: the questions are spread over them.
+    ``url`` may name several servers, separated by commas: the questions are spread over them,
+    and a server that does not answer has its question passed on to the next. Raises ``_Unread``
+    when none of them answers.
     """
     body = {
         "model": model, "temperature": 0, "max_tokens": 300,
@@ -152,11 +190,51 @@ def _ask(images: list[Image.Image], prompt: str, schema: dict, url: str, model: 
             {"type": "text", "text": prompt}]}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
     }
-    request = urllib.request.Request(_next_server(url) + "/v1/chat/completions", json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        answer = json.load(response)
-    return json.loads(answer["choices"][0]["message"]["content"])
+    data = json.dumps(body).encode()
+    servers = _servers(url)
+    if not servers:
+        raise IdentifyError("No model server was given")
+    for server in servers:
+        if urllib.parse.urlsplit(server).scheme not in ("http", "https"):
+            raise IdentifyError(f"Model server address must start with http:// or https://: {server}")
+    first = servers.index(_next_server(url))
+    problem = ""
+    for attempt in range(len(servers) * ASK_ROUNDS):
+        if attempt and attempt % len(servers) == 0:
+            time.sleep(RETRY_PAUSE_SECONDS)
+        server = servers[(first + attempt) % len(servers)]
+        request = urllib.request.Request(server + "/v1/chat/completions", data, {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                content = json.load(response)["choices"][0]["message"]["content"]
+        except urllib.error.HTTPError as error:
+            problem = (f"the model server at {server} answered with an error: {error.code} "
+                       f"{error.read().decode(errors='replace')[:300]}")
+            if 400 <= error.code < 500 and error.code not in (408, 429):
+                break   # the question itself is refused: the next server would refuse it too
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+            # no server there, or what answered is not a model server (the page of a proxy, say)
+            problem = f"the model server at {server} could not be reached ({error})"
+        else:
+            answer = json.loads(content)
+            if not isinstance(answer, dict):
+                raise TypeError("the model did not answer with a JSON object")
+            return answer
+    raise _Unread(problem)
+
+
+def _turned(image: Image.Image, rotation: int, size: int = COMPARISON_SIZE) -> Image.Image:
+    """A small copy of an image, turned (degrees, counter-clockwise)."""
+    small = image.copy()
+    small.thumbnail((size, size))
+    return small.rotate(rotation, expand=True)
+
+
+def _second_is_upright(image: Image.Image, prompt: str, url: str, model: str, first: int, second: int,
+                       size: int = COMPARISON_SIZE) -> bool:
+    """Whether the model takes the second of two ways of turning an image for the upright one."""
+    answer = _ask([_turned(image, first, size), _turned(image, second, size)], prompt, UPRIGHT_SCHEMA, url, model)
+    return answer["upright"] == "second"
 
 
 def upright_rotation(image: Image.Image, prompt: str, url: str, model: str) -> int:
@@ -167,22 +245,28 @@ def upright_rotation(image: Image.Image, prompt: str, url: str, model: str) -> i
     About one answer in a hundred is wrong, and mostly not when the two are shown in the other
     order: so every pair is shown in both orders, and once more, larger, when the answers differ.
     """
-    def turned(rotation: int, size: int = COMPARISON_SIZE) -> Image.Image:
-        small = image.copy()
-        small.thumbnail((size, size))
-        return small.rotate(rotation, expand=True)
-
-    def second_is_upright(first: Image.Image, second: Image.Image) -> bool:
-        return _ask([first, second], prompt, UPRIGHT_SCHEMA, url, model)["upright"] == "second"
-
     best = ROTATIONS[0]
     for rotation in ROTATIONS[1:]:
-        better = second_is_upright(turned(best), turned(rotation))
-        if better == second_is_upright(turned(rotation), turned(best)):   # the answers differ
-            better = second_is_upright(turned(best, TIEBREAK_SIZE), turned(rotation, TIEBREAK_SIZE))
+        better = _second_is_upright(image, prompt, url, model, best, rotation)
+        if better == _second_is_upright(image, prompt, url, model, rotation, best):   # the answers differ
+            better = _second_is_upright(image, prompt, url, model, best, rotation, TIEBREAK_SIZE)
         if better:
             best = rotation
     return best
+
+
+def likely_rotation(image: Image.Image, prompt: str, url: str, model: str, likely: int) -> int | None:
+    """Whether an image lies as most of its feeder load do (``likely`` degrees), or the other way round.
+
+    One question settles the common case. An image that the model takes to lie the other way
+    round is asked about once more, in the other order; ``None`` when the two answers differ.
+    An image that lies neither way (on its side among upright ones) gets an answer all the same:
+    that shows when the card is read.
+    """
+    other = (likely + 180) % 360
+    if not _second_is_upright(image, prompt, url, model, likely, other):
+        return likely
+    return None if _second_is_upright(image, prompt, url, model, other, likely) else other
 
 
 def _turn_file(library: Path, file: str, rotation: int) -> Image.Image:
@@ -222,15 +306,128 @@ def _title(text: str) -> str:
     return " ".join(word.upper() if len(word) <= 2 else word.capitalize() for word in text.split())
 
 
+# The clubs of the major leagues in the years of these cards, by the name that a card's team is kept
+# under. A card names its club in many ways ("CUBS", "Chicago Cubs"), and the model reads a letter
+# wrong now and then ("Angles"): a name that is this like a club's, and liker than any other's, is it
+CLUBS = ("Angels", "Astros", "A's", "Blue Jays", "Braves", "Brewers", "Cardinals", "Cubs", "Dodgers", "Expos",
+         "Giants", "Indians", "Mariners", "Mets", "Orioles", "Padres", "Phillies", "Pilots", "Pirates", "Rangers",
+         "Red Sox", "Reds", "Royals", "Senators", "Tigers", "Twins", "White Sox", "Yankees")
+CLUB_ALIASES = {"ATHLETICS": "A's"}
+MIN_CLUB_LIKENESS = 0.75
+# the words of the places that those clubs are named after, and what else the title of a team's own card holds
+CLUB_PLACES = {"ATLANTA", "BALTIMORE", "BOSTON", "CALIFORNIA", "CHICAGO", "CINCINNATI", "CLEVELAND", "DETROIT",
+               "HOUSTON", "KANSAS", "CITY", "LOS", "ANGELES", "MILWAUKEE", "MINNESOTA", "MONTREAL", "NEW", "YORK",
+               "OAKLAND", "PHILADELPHIA", "PITTSBURGH", "ST", "LOUIS", "SAN", "DIEGO", "FRANCISCO", "SEATTLE",
+               "TEXAS", "TORONTO", "WASHINGTON", "TEAM", "CARD", "WORLD", "CHAMPIONS"}
+# The positions, by the name that a card's position is kept under, and how cards write them: in
+# full, by a number ("2nd Base") or by an abbreviation ("2B", "DH-OF"). The patterns are tried in
+# this order on the text in capitals without full stops, and what they find becomes the abbreviation
+POSITIONS = {"P": "Pitcher", "C": "Catcher", "1B": "First Base", "2B": "Second Base", "3B": "Third Base",
+             "SS": "Shortstop", "OF": "Outfield", "DH": "Designated Hitter", "INF": "Infield", "MGR": "Manager",
+             "COACH": "Coach"}
+POSITION_PATTERNS = (
+    (r"\b(1ST|FIRST)\s+BASE(MAN|MEN)?\b", "1B"), (r"\b(2ND|SECOND)\s+BASE(MAN|MEN)?\b", "2B"),
+    (r"\b(3RD|THIRD)\s+BASE(MAN|MEN)?\b", "3B"), (r"\bSHORT\s?STOPS?\b", "SS"),
+    (r"\b(OUTFIELD(ER|ERS)?|(LEFT|CENTER|RIGHT)\s+FIELD(ER)?|LF|CF|RF)\b", "OF"),
+    (r"\b(INFIELD(ER|ERS)?|IF)\b", "INF"), (r"\bPITCHERS?\b", "P"), (r"\bCATCHERS?\b", "C"),
+    (r"\bDES(IG)?(NATED)?\s+HITTERS?\b", "DH"), (r"\bMANAGERS?\b", "MGR"), (r"\bCOACH(ES)?\b", "COACH"))
+# words that say nothing of the position ("Rookie Pitchers"); any other word beside the positions
+# says that the text is none ("Home Run King", "Pitcher of the Year")
+POSITION_FILLERS = {"ROOKIE", "ROOKIES", "AND"}
+POSITIONS_SEPARATOR = " / "
+
+
+def team_name(text: str) -> str:
+    """The name that a card's team is kept under: the club's short name ("Cubs" for "Chicago Cubs", "A's" for
+    "Athletics"); what is no club of the major leagues stays as it is written."""
+    words = [word.replace("'", "") for word in _words(text)]
+    clubs = {tuple(word.replace("'", "") for word in _words(club)): club for club in CLUBS}
+    clubs |= {(alias,): club for alias, club in CLUB_ALIASES.items()}
+    # the club is named somewhere in the text, as a rule at its end ("CHICAGO WHITE SOX"): two words before one
+    for size in (2, 1):
+        for start in range(len(words) - size, -1, -1):
+            if tuple(words[start:start + size]) in clubs:
+                return clubs[tuple(words[start:start + size])]
+    likeness = sorted(((difflib.SequenceMatcher(None, "".join(words), "".join(name)).ratio(), club)
+                       for name, club in clubs.items() if len(name) == len(words)), reverse=True)
+    if likeness and likeness[0][0] >= MIN_CLUB_LIKENESS and (len(likeness) == 1 or likeness[0][0] > likeness[1][0]):
+        return likeness[0][1]
+    return _title(" ".join(text.split()))
+
+
+def club_of(title: str) -> str:
+    """The club that the title of a card names ("Cubs" for "CHICAGO CUBS", "DODGERS FUTURE STARS"), or nothing.
+
+    A player's own card is not titled so: in the lists of the sets, every title that names a club
+    is the card of a team or of several of its players.
+    """
+    club = team_name(title)
+    return club if club in CLUBS else ""
+
+
+def is_team_card(title: str) -> bool:
+    """Whether a title is that of a team's own card: its club, and nothing but where it plays ("NEW YORK YANKEES")."""
+    club = club_of(title)
+    named = {word.replace("'", "") for word in _words(club)} | {"ATHLETICS"}
+    return bool(club) and all(word.replace("'", "") in named | CLUB_PLACES for word in _words(title))
+
+
+def position_name(text: str) -> str:
+    """The name that a card's position is kept under: every position in full, with " / " between several
+    ("Second Base / Third Base" for "2B-3B"). Empty for a text that is no position ("Home Run King")."""
+    found = text.upper().replace(".", "")
+    for pattern, short in POSITION_PATTERNS:
+        found = re.sub(pattern, short, found)
+    words = re.findall(r"[A-Z0-9]+", found)
+    if not words or any(word not in POSITIONS and word not in POSITION_FILLERS for word in words):
+        return ""
+    return POSITIONS_SEPARATOR.join(dict.fromkeys(POSITIONS[word] for word in words if word in POSITIONS))
+
+
+def tidy(row: dict) -> dict:
+    """The team and the position of a card in the one form that they are kept in: the columns that change.
+
+    For what the model read: what you typed in yourself is left as you typed it.
+    """
+    if row.get(READ_BY_COLUMN) == BY_HAND:
+        return {}
+    tidied = {"team": team_name(row.get("team") or ""),
+              "player_position": position_name(row.get("player_position") or "")}
+    # A card that shows no one player has no position, and its team is the one that its title names: what
+    # the model reads on a checklist or on the back of a team's card is a line of the list that is printed there
+    title = row.get("player") or ""
+    if "CHECKLIST" in _words(title):
+        tidied = {"team": "", "player_position": ""}
+    elif club_of(title):
+        tidied = {"team": club_of(title), "player_position": ""}
+    return {column: value for column, value in tidied.items() if value != (row.get(column) or "")}
+
+
 def _surname(player: str) -> str:
-    name = [word for word in _words(player) if word not in NAME_SUFFIXES]
-    return re.sub(r"[^A-Z]", "", name[-1]) if name else ""
+    """The last word of a name that is one: "JR" is none, nor are the numbers of "CHECKLIST 268-315"."""
+    name = [re.sub(r"[^A-Z]", "", word) for word in _words(player) if word not in NAME_SUFFIXES]
+    return next((word for word in reversed(name) if word), "")
 
 
 def card_code(year: str, brand: str, number: str, player: str) -> str:
     """A code such as ``1981-FLEER-371-NICOSIA``, or an empty string when a part of it is missing."""
     parts = [year, "".join(_words(brand)), number, _surname(player)]
     return "-".join(parts) if all(parts) else ""
+
+
+def _team_read(front: str, back: str) -> str:
+    """The team of a card, from what its two sides say of it.
+
+    A back that states the team does so in a heading: with the position after a dash
+    ("PADRES-OUTFIELD": team names hold no dash, so the team ends at one) or with the club's name
+    in full ("SAN DIEGO PADRES"). That goes before the front, where the team is often in a script
+    that is misread ("Meto"). A back without such a heading has clubs only in its table of the
+    player's seasons: a bare "ROYALS" from a back is a club that he played for once, and the
+    club that the front names is his team (12 of 67 cards of 1975 Topps had a former club so).
+    """
+    heading = re.split(r"\s*[-\u2013\u2014]", back)[0]
+    stated = heading != back.strip() or (club_of(heading) and len(_words(heading)) > len(_words(club_of(heading))))
+    return heading if heading and (stated or not club_of(front)) else front or heading
 
 
 def identity(front: dict, back: dict) -> dict:
@@ -251,9 +448,7 @@ def identity(front: dict, back: dict) -> dict:
         "brand": " ".join(brand_words[:end]),
         "card_number": number.group(1).upper() if number else "",
         "player": player,
-        # the front often has the team in a script that is misread ("Meto" for Mets); the back has it in plain type
-        # (as "PADRES-OUTFIELD": team names hold no dash, so the team ends at one)
-        "team": _title(re.split(r"\s*[-\u2013\u2014]", text(back, "team"))[0] or text(front, "team")),
+        "team": _title(_team_read(text(front, "team"), text(back, "team"))),
         # not "position": that column is the card's place in its batch
         "player_position": _title(text(front, "position")),
     }
@@ -275,13 +470,20 @@ def load_watchlist(library: Path) -> list[dict]:
     """The rules of the library's watchlist. A library without one gets the starter list."""
     path = library / WATCHLIST_FILE
     if not path.is_file():
-        with open(path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=WATCHLIST_COLUMNS, restval="")
-            writer.writeheader()
-            writer.writerows({"player": player.upper(), "reason": STARTER_REASON} for player in STARTER_PLAYERS)
-    with open(path, newline="") as f:
+        with catalogue_lock(library):
+            if not path.is_file():
+                temporary = path.with_name(path.name + ".tmp")
+                with open(temporary, "w", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=WATCHLIST_COLUMNS, restval="")
+                    writer.writeheader()
+                    writer.writerows({"player": player.upper(), "reason": STARTER_REASON} for player in STARTER_PLAYERS)
+                os.replace(temporary, path)
+    # "utf-8-sig": a spreadsheet may save the list with a mark before its first column's name
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
         rules = [{column: " ".join((rule.get(column) or "").split()) for column in WATCHLIST_COLUMNS}
-                 for rule in csv.DictReader(f)]
+                 for rule in reader]
     # a rule that fills nothing in would match every card
     return [rule for rule in rules if any(rule[column] for column in WATCHLIST_COLUMNS[:-1])]
 
@@ -309,40 +511,103 @@ def alert_for(row: dict, rules: list[dict]) -> str:
         return exact and all(any(_nearly_equal(word, name) for name in names) for word in _words(rule["player"]))
 
     reasons = [rule["reason"] or "on the watchlist" for rule in rules if matches(rule)]
+    if row.get("price_product"):
+        # "check what this card sells for" is said of a well-known player's card until its prices are known
+        reasons = [reason for reason in reasons if reason != STARTER_REASON]
     return "; ".join(dict.fromkeys(reasons))
 
 
 def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation: int | None,
-                  turn_images: bool = True) -> dict:
+                  turn_images: bool = True, likely: tuple[int, int] | None = None, verified=None,
+                  found: dict | None = None) -> tuple[dict | None, bool, str]:
+    """What the model reads on a card: its identity columns, whether its front image was turned, and a problem.
+
+    The columns are ``None`` when no model server answered: the problem says why, and the card is
+    left to be read another time.
+
+    ``likely`` is how the fronts and the backs of the card's feeder load mostly lie (degrees to
+    turn them by): the card is then only asked whether it lies that way or the other way round
+    (see ``likely_rotation``). When what is read that way does not hold (``verified`` says of
+    the columns whether they do; by default, whether they give a code), or the front gave no
+    name that agrees with the back's, the way is found in full and the card is read again.
+    ``found`` is given the ways that the card's sides were turned, under its ``card_id``.
+    """
+    blank = dict.fromkeys(IDENTITY_COLUMNS, "")
     if not row.get("front_file"):
-        return dict.fromkeys(IDENTITY_COLUMNS, "") | {"identify_note": "no front image"}
-    with Image.open(library / row["front_file"]) as front:
-        front.load()
-    back = None
-    if row.get("back_file"):
-        with Image.open(library / row["back_file"]) as back:
-            back.load()
+        return blank | {"identify_note": "no front image"}, False, ""
     try:
-        rotation = upright_rotation(front, FRONT_UPRIGHT_PROMPT, url, model)
-        if rotation:
-            front = (_turn_file(library, row["front_file"], rotation) if turn_images
-                     else front.rotate(rotation, expand=True))
+        with Image.open(library / row["front_file"]) as front:
+            front.load()
+        back = None
+        if row.get("back_file"):
+            with Image.open(library / row["back_file"]) as back:
+                back.load()
+    except OSError as error:   # that is the card's problem, not the model server's
+        return blank | {"identify_note": f"an image of the card could not be opened ({error})"}, False, ""
+
+    def way(image: Image.Image, prompt: str, guess: int | None) -> tuple[int, bool]:
+        """How far to turn an image, and whether that rests on the one question of ``likely_rotation``."""
+        rotation = None if guess is None else likely_rotation(image, prompt, url, model, guess)
+        return (upright_rotation(image, prompt, url, model), False) if rotation is None else (rotation, True)
+
+    def read(front_way: int, back_way: int) -> tuple[dict, dict]:
+        return read_card(front.rotate(front_way, expand=True) if front_way else front,
+                         back.rotate(back_way, expand=True) if back is not None and back_way else back, url, model)
+
+    def name_on_front(readings: tuple[dict, dict]) -> bool:
+        """Whether the front gave a name, and the back (when it gave one) the same surname but for a letter."""
+        on_front, on_back = (_surname(str(reading.get("player") or "")) for reading in readings)
+        return bool(on_front) and (not on_back or _nearly_equal(on_front, on_back))
+
+    front_way = back_way = 0
+    try:
+        front_way, front_guessed = way(front, FRONT_UPRIGHT_PROMPT, likely[0] if likely else None)
+        back_guessed = False
         if back is not None and back_rotation is not None:
-            back = back.rotate(back_rotation, expand=True)
+            back_way = back_rotation
         elif back is not None:
-            rotation = upright_rotation(back, UPRIGHT_PROMPT, url, model)
-            if rotation:
-                back = (_turn_file(library, row["back_file"], rotation) if turn_images
-                        else back.rotate(rotation, expand=True))
-        readings = read_card(front, back, url, model)
+            back_way, back_guessed = way(back, UPRIGHT_PROMPT, likely[1] if likely else None)
+        readings = read(front_way, back_way)
+        result = blank | identity(*readings)
+        holds = verified(result) if verified else bool(result["card_code"])
+        # A side may lie otherwise than the two ways that were asked about (on its side): then it
+        # cannot be read. The back gives most of the code; the front shows in its name
+        again_front = front_guessed and not (holds and name_on_front(readings))
+        again_back = back_guessed and not holds
+        if again_front or again_back:
+            if again_front:
+                front_way = upright_rotation(front, FRONT_UPRIGHT_PROMPT, url, model)
+            if again_back:
+                back_way = upright_rotation(back, UPRIGHT_PROMPT, url, model)
+            result = blank | identity(*read(front_way, back_way))
     except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-        return dict.fromkeys(IDENTITY_COLUMNS, "") | {"identify_note": "the model's answer could not be understood"}
-    return identity(*readings)
+        return blank | {"identify_note": "the model's answer could not be understood"}, False, ""
+    except _Unread as error:
+        return None, False, str(error)
+    except OSError as error:
+        return None, False, f"the model server at {url} could not be reached ({error})"
+
+    # the images of the library are turned once the card has been read
+    turned = False
+    if turn_images:
+        try:
+            if front_way:
+                _turn_file(library, row["front_file"], front_way)
+                turned = True
+            if back is not None and back_rotation is None and back_way:
+                _turn_file(library, row["back_file"], back_way)
+                turned = True
+        except OSError as error:
+            raise IdentifyError(f"An image of {row.get('card_id')} could not be turned ({error})") from error
+    if found is not None:
+        found[row["card_id"]] = (front_way, back_way if back is not None and back_rotation is None else None)
+    return result, turned, ""
 
 
 def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT_MODEL, batch: str | None = None,
                      redo: bool = False, workers: int | None = None,
-                     back_rotation: int | None = None, turn_images: bool = True) -> tuple[list[dict], list[dict]]:
+                     back_rotation: int | None = None, turn_images: bool = True,
+                     say=lambda line: None, stop=lambda: False) -> tuple[list[dict], list[dict]]:
     """Identify the cards of a library and write the result to its catalogue.
 
     Returns the rows that were read, and the rows (of the batch, when one is given) that match the
@@ -353,47 +618,163 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     ``turn_images`` the images in the library are turned that way. ``back_rotation`` skips that
     for the backs: every back is turned by that many degrees (counter-clockwise) to be read, and
     its image is left as it is.
+
+    What is read is added to the catalogue as the run goes (to the catalogue as it is then: cards
+    may be scanned and worked on meanwhile), so a run that ends early keeps what it read and the
+    next run goes on where it stopped. A card that no server would read is left for the next run;
+    when the servers are gone, the run ends with an ``IdentifyError``. ``say`` is told how far the
+    run is, and ``stop`` is asked now and then whether to end it. ``redo`` reads cards again,
+    but not those that you put right yourself.
+
+    The way that the cards lie is found in full for the first cards of every feeder load, and the
+    others are only asked whether they lie as those do (see ``LOAD_SAMPLE`` and ``_identify_row``):
+    that takes about a third of the questions.
     """
     catalogue_path = library / CATALOGUE_FILE
     if not catalogue_path.is_file():
         raise IdentifyError(f"{catalogue_path} does not exist: scan or import cards first")
-    with open(catalogue_path, newline="") as f:
-        reader = csv.DictReader(f)
-        columns, rows = list(reader.fieldnames or []), list(reader)
-
+    rules = load_watchlist(library)
+    _, rows = read_catalogue(catalogue_path)
     todo = [row for row in rows
             if (batch is None or row["batch"] == batch)
-            and (redo or not (row.get("card_code") or row.get("identify_note")))]
-    if workers is None:
-        workers = DEFAULT_WORKERS * max(1, len([part for part in url.split(",") if part.strip()]))
+            and (not (row.get("card_code") or row.get("identify_note"))
+                 or (redo and row.get(READ_BY_COLUMN) != BY_HAND))]
+
+    def alert(row: dict) -> str:
+        return alert_for(row, rules) if row.get("player") else ""
+
+    # What was read holds when it gives a code, also once the list of its set has had its say
+    # (which puts a letter right, and knows a number that belongs to another player)
+    from card_grading import sets  # here: that module builds on this one
     try:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            results = list(pool.map(lambda row: _identify_row(row, library, url, model, back_rotation, turn_images),
-                                    todo))
-    except urllib.error.HTTPError as error:
-        raise IdentifyError(f"The model server at {url} answered with an error: {error.code} "
-                            f"{error.read().decode(errors='replace')[:300]}") from error
-    except (urllib.error.URLError, OSError) as error:
-        raise IdentifyError(f"The model server at {url} could not be reached ({error}). "
-                            "Start it, or point --url at it.") from error
-    for row, result in zip(todo, results, strict=True):
-        row.update(result)
+        checklist = sets.load_checklist(library)
+    except sets.SetError:
+        checklist = sets.Checklist([])
 
-    rules = load_watchlist(library)
-    alerts_before = [row.get(ALERT_COLUMN) or "" for row in rows]
-    for row in rows:
-        row[ALERT_COLUMN] = alert_for(row, rules) if row.get("player") else ""
-    alerts = [row for row in rows if row[ALERT_COLUMN] and (batch is None or row["batch"] == batch)]
+    def verified(result: dict) -> bool:
+        return bool((result | sets.check_identity(result, checklist))["card_code"])
 
-    same_before = [row.get(duplicates.SAME_AS_COLUMN) or "" for row in rows]
-    duplicates.mark_same_codes(rows)
+    def load_of(row: dict) -> tuple[str, str]:
+        return row.get("batch") or "", row.get("scanned_at") or ""
 
-    if (todo or alerts_before != [row[ALERT_COLUMN] for row in rows]
-            or same_before != [row.get(duplicates.SAME_AS_COLUMN) or "" for row in rows]):
-        added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
-        columns += [column for column in added if column not in columns]
-        write_catalogue(catalogue_path, columns, rows)
-    return todo, alerts
+    # the first cards of every feeder load, whose way up is found in full, and the others
+    first: list[dict] = []
+    later: list[dict] = []
+    sampled: dict[tuple[str, str], int] = {}
+    for row in todo:
+        sampled[load_of(row)] = sampled.get(load_of(row), 0) + 1
+        (first if sampled[load_of(row)] <= LOAD_SAMPLE else later).append(row)
+    ways: dict[str, tuple[int, int | None]] = {}   # how the sides of the cards that were read had to be turned
+
+    def likely(row: dict) -> tuple[int, int] | None:
+        """How the fronts and the backs of a card's load mostly lie, from its first cards."""
+        found = [ways[other["card_id"]] for other in first if load_of(other) == load_of(row)
+                 and other["card_id"] in ways]
+        backs = [back for _, back in found if back is not None]
+        if not found:
+            return None
+        return (max(set(front for front, _ in found), key=[front for front, _ in found].count),
+                max(set(backs), key=backs.count) if backs else 0)
+
+    def save(results: dict[str, tuple[dict | None, bool]], last: bool = False) -> list[dict]:
+        """Add what was read to the catalogue as it is now. Returns its rows."""
+        with catalogue_lock(library):
+            columns, current = read_catalogue(catalogue_path)
+            before = [dict(row) for row in current]
+            for row in current:
+                result, turned = results.get(row["card_id"], (None, False))
+                if result is not None and row.get(READ_BY_COLUMN) != BY_HAND:
+                    row.update(result)
+                    row[ALERT_COLUMN] = alert(row)
+                cut_off = is_cut_off(row)
+                if turned and (row.get(assess.CENTERING_COLUMNS[-1]) or cut_off):
+                    # the centring was measured on the front as it lay before (and a border of two
+                    # colours, with more above the picture than below it, only once the front is upright)
+                    row.update(dict.fromkeys(assess.CENTERING_COLUMNS, ""))
+                    row.update(assess.centering_row(library / row["front_file"], cut_off))
+                if turned and (row.get("condition_grade") or cut_off):
+                    # ... and its corners have changed places
+                    row.update(dict.fromkeys(condition.CONDITION_COLUMNS, ""))
+                    try:
+                        with contextlib.ExitStack() as stack:
+                            front = stack.enter_context(Image.open(library / row["front_file"]))
+                            back = (stack.enter_context(Image.open(library / row["back_file"]))
+                                    if row.get("back_file") and (library / row["back_file"]).is_file() else None)
+                            row.update(condition.assess(front, back, float(row.get("dpi") or 0) or 300.0,
+                                                        cut_off=cut_off).columns())
+                    except (OSError, ValueError):
+                        pass
+                if turned and sets.prices.SCAN_GRADE_COLUMN in row:
+                    # ... and with them the grade that the scans allow
+                    row[sets.prices.SCAN_GRADE_COLUMN] = str(sets.prices.scan_grade(row) or "")
+            if last:
+                for row in current:
+                    row[ALERT_COLUMN] = alert(row)
+            duplicates.mark_same_codes(current)
+
+            def filled(row: dict) -> dict:
+                return {column: value for column, value in row.items() if value}
+            if any(filled(row) != filled(old) for row, old in zip(current, before, strict=True)):
+                added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
+                write_catalogue(catalogue_path, columns + [column for column in added if column not in columns],
+                                current)
+            return current
+
+    if workers is None:
+        workers = DEFAULT_WORKERS * max(1, len(_servers(url)))
+    read: set[str] = set()
+    unread: list[str] = []
+    pending: dict[str, tuple[dict | None, bool]] = {}
+    in_a_row = 0
+    # set to end the run early: the cards that are being read are finished, the others are passed over
+    ending = threading.Event()
+
+    def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, bool, str] | None:
+        if ending.is_set():
+            return None
+        return _identify_row(row, library, url, model, back_rotation, turn_images, likely=guess, verified=verified,
+                             found=ways)
+
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        for rows_of_step in (first, later):
+            if ending.is_set():
+                break
+            cards = {pool.submit(read_card_of, row, likely(row) if rows_of_step is later else None): row
+                     for row in rows_of_step}
+            for card in as_completed(cards):
+                if card.result() is None:
+                    continue
+                result, turned, problem = card.result()
+                card_id = cards[card]["card_id"]
+                if result is None:
+                    unread.append(problem)
+                    in_a_row += 1
+                else:
+                    read.add(card_id)
+                    in_a_row = 0
+                if result is not None or turned:
+                    pending[card_id] = (result, turned)
+                if len(pending) >= SAVE_EVERY:
+                    save(pending)
+                    pending = {}
+                    say(f"{len(read)} of {len(todo)} cards read")
+                if in_a_row >= MAX_UNREAD_IN_A_ROW or stop():
+                    ending.set()
+    finally:
+        ending.set()
+        pool.shutdown(wait=True)
+        current = save(pending, last=True)
+
+    alerts = [row for row in current if row.get(ALERT_COLUMN) and (batch is None or row["batch"] == batch)]
+    if unread:
+        problem = f"{len(unread)} card(s) could not be read: {unread[-1]}"
+        if in_a_row >= MAX_UNREAD_IN_A_ROW or not read:
+            raise IdentifyError(
+                f"{problem}. " + (f"{len(read)} card(s) were read before that and are saved. " if read else "")
+                + "Start the model server, or point --url at it, and run Identify again: it goes on where it stopped.")
+        say(f"{problem}. They are left for the next run.")
+    return [row for row in current if row["card_id"] in read], alerts
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -419,7 +800,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         rows, alerts = identify_library(args.library, args.url, args.model, args.batch, args.redo, args.workers,
-                                        args.back_rotation, not args.keep_images)
+                                        args.back_rotation, not args.keep_images,
+                                        say=lambda line: print(line, flush=True))
     except IdentifyError as error:
         raise SystemExit(str(error)) from error
 

@@ -6,7 +6,7 @@ from PIL import Image
 
 pytest.importorskip("cv2")
 
-from card_grading import capture, identify  # noqa: E402
+from card_grading import assess, capture, identify  # noqa: E402
 
 FRONT = {"player": "STEVE NICOSIA", "team": "Pirates", "position": "CATCHER"}
 BACK = {"player": "STEVE NICOSIA", "team": "PIRATES\u2014CATCHER", "card_number": "371", "year": "\u00a9 1981",
@@ -272,3 +272,181 @@ def test_questions_are_spread_over_several_servers(monkeypatch):
     for _ in range(4):
         identify._ask([image], "question", identify.UPRIGHT_SCHEMA, "http://one:8001/, http://two:8001", "card-reader")
     assert asked == ["http://one:8001/v1/chat/completions", "http://two:8001/v1/chat/completions"] * 2
+
+
+def test_a_run_that_ends_early_keeps_what_it_read(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path, cards=4)
+    fake_model(monkeypatch)
+    working, read = identify._ask, []
+
+    def goes_away(images, prompt, *rest):
+        if read:
+            raise urllib.error.URLError("Connection refused")
+        answer = working(images, prompt, *rest)
+        if prompt == identify.BACK_PROMPT:
+            read.append(prompt)                                                 # the first card has been read
+        return answer
+
+    monkeypatch.setattr(identify, "_ask", goes_away)
+    monkeypatch.setattr(identify, "MAX_UNREAD_IN_A_ROW", 2)
+    with pytest.raises(identify.IdentifyError, match=r"could not be reached.*1 card\(s\) were read before that"):
+        identify.identify_library(library, workers=1)
+    rows = read_catalogue(library)
+    assert [bool(row["card_code"]) for row in rows] == [True, False, False, False]
+    assert not any(row["identify_note"] for row in rows)                        # nothing is marked as unreadable
+
+    # the next run goes on where that one stopped
+    monkeypatch.setattr(identify, "_ask", working)
+    rows, _ = identify.identify_library(library)
+    assert [row["card_id"] for row in rows] == ["box01-0002", "box01-0003", "box01-0004"]
+    assert all(row["card_code"] for row in read_catalogue(library))
+
+
+def test_a_server_that_does_not_answer_has_its_questions_passed_on(monkeypatch):
+    asked = []
+
+    class Response:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *args):
+            return self.body
+
+    def urlopen(request, timeout):
+        asked.append(request.full_url.split("/")[2])
+        if "down" in request.full_url:
+            raise urllib.error.URLError("Connection refused")
+        if "proxy" in request.full_url:
+            return Response(b"<html>502 Bad Gateway</html>")
+        return Response(b'{"choices": [{"message": {"content": "{\\"upright\\": \\"first\\"}"}}]}')
+
+    monkeypatch.setattr(identify.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(identify, "RETRY_PAUSE_SECONDS", 0)
+    image = Image.new("RGB", (40, 40))
+    for _ in range(4):
+        assert identify._ask([image], "question", identify.UPRIGHT_SCHEMA, "http://down:1,http://up:1", "m") \
+            == {"upright": "first"}
+    assert asked.count("up:1") == 4 and asked.count("down:1") == 2
+    # no server, or something that is no model server: the card is left for another time, and not marked
+    with pytest.raises(identify._Unread, match="could not be reached"):
+        identify._ask([image], "question", identify.UPRIGHT_SCHEMA, "http://down:2,http://proxy:2", "m")
+
+
+def test_what_is_scanned_and_changed_meanwhile_is_kept(tmp_path, monkeypatch):
+    library, folder = make_library(tmp_path, cards=1)
+    fake_model(monkeypatch)
+    working, done = identify._ask, []
+
+    def ask(*args):
+        if not done:
+            done.append(True)
+            capture.import_folder(folder, library, "box02")                    # another program scans meanwhile
+            columns, rows = capture.read_catalogue(library / capture.CATALOGUE_FILE)
+            rows[0]["note"] = "mine"                                            # ... and a card is worked on
+            capture.write_catalogue(library / capture.CATALOGUE_FILE, columns, rows)
+        return working(*args)
+
+    monkeypatch.setattr(identify, "_ask", ask)
+    identify.identify_library(library, batch="box01")
+    rows = read_catalogue(library)
+    assert [row["card_id"] for row in rows] == ["box01-0001", "box02-0001"]
+    assert rows[0]["note"] == "mine" and rows[0]["card_code"] and not rows[1]["card_code"]
+
+
+def test_centring_is_measured_again_on_a_front_that_was_turned(tmp_path, monkeypatch):
+    library, folder = tmp_path / "library", tmp_path / "scans"
+    folder.mkdir()
+    front = Image.new("RGB", (750, 1050), (120, 120, 120))                     # its border: 30 left, 50 right
+    front.paste((200, 40, 40), (30, 40, 700, 1010))
+    front.paste((255, 255, 255), (0, 0, 20, 20))                                # the top left corner of the card
+    front.rotate(180).save(folder / "box_0001.jpg", dpi=(300, 300), quality=95)   # it was scanned upside down
+    back = Image.new("RGB", (750, 1050), (200, 40, 40))
+    back.paste((255, 255, 255), (0, 0, 60, 60))
+    back.save(folder / "box_0001_b.jpg", dpi=(300, 300))
+    capture.import_folder(folder, library, "box01")
+    path = library / capture.CATALOGUE_FILE
+    columns, rows = capture.read_catalogue(path)
+    rows[0].update(assess.centering_row(library / rows[0]["front_file"]))
+    assert int(rows[0]["centering_left_right"].split("/")[0]) > 60               # the wide border is on its left
+    capture.write_catalogue(path, columns, rows)
+
+    fake_model(monkeypatch, upright_rotation=0)
+    identify.identify_library(library)
+
+    (row,) = read_catalogue(library)
+    assert row["card_code"] and int(row["centering_left_right"].split("/")[0]) < 40   # as the front lies now
+
+
+def test_reading_the_cards_again_leaves_alone_what_was_put_right_by_hand(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path)
+    fake_model(monkeypatch)
+    identify.identify_library(library)
+    path = library / capture.CATALOGUE_FILE
+    columns, rows = capture.read_catalogue(path)
+    rows[0].update(player="TOM SEAVER", card_code="1981-FLEER-371-SEAVER", read_by=identify.BY_HAND)
+    capture.write_catalogue(path, columns, rows)
+
+    again, _ = identify.identify_library(library, redo=True)
+
+    assert [row["card_id"] for row in again] == ["box01-0002"]
+    assert read_catalogue(library)[0]["player"] == "TOM SEAVER"
+
+
+def test_a_run_can_be_stopped_and_an_image_that_cannot_be_opened_is_the_cards_problem(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path, cards=5)
+    fake_model(monkeypatch)
+    rows, _ = identify.identify_library(library, workers=1, stop=lambda: True)
+    assert 1 <= len(rows) < 5
+    assert sum(bool(row["card_code"]) for row in read_catalogue(library)) == len(rows)
+
+    last = library / read_catalogue(library)[4]["front_file"]
+    last.write_bytes(last.read_bytes()[:200])
+    identify.identify_library(library)
+    rows = read_catalogue(library)
+    assert all(row["card_code"] for row in rows[:4])
+    assert not rows[4]["card_code"] and "could not be opened" in rows[4]["identify_note"]
+
+
+def test_later_cards_of_a_load_are_only_asked_whether_they_lie_as_the_first(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path, cards=8)
+    rows = read_catalogue(library)
+    # the sixth card lies the other way round than the rest of the load, the seventh on its side
+    for row, turn in ((rows[5], 180), (rows[6], 90)):
+        with Image.open(library / row["front_file"]) as image:
+            image.rotate(turn, expand=True).save(library / row["front_file"], dpi=(300, 300))
+    questions = []
+
+    def corner_is_white(image, rotation):
+        x, y = {0: (5, 5), 90: (5, -6), 180: (-6, -6), 270: (-6, 5)}[rotation]
+        return image.getpixel((x % image.width, y % image.height))[0] > 200
+
+    def ask(images, prompt, schema, url, model):
+        questions.append(prompt)
+        if prompt in (identify.FRONT_UPRIGHT_PROMPT, identify.UPRIGHT_PROMPT):
+            first, second = (corner_is_white(image, 0) for image in images)
+            return {"upright": "second" if second and not first else "first"}
+        # a side that is not the right way up cannot be read
+        if not corner_is_white(images[0], 0):
+            return dict.fromkeys(identify.BACK_FIELDS if prompt == identify.BACK_PROMPT else identify.FRONT_FIELDS, "")
+        return BACK if prompt == identify.BACK_PROMPT else FRONT
+
+    monkeypatch.setattr(identify, "_ask", ask)
+    read, _ = identify.identify_library(library, workers=1)
+
+    assert len(read) == 8 and all(row["card_code"] for row in read_catalogue(library))
+    for row in rows:                                                            # every image is the right way up now
+        for side in ("front_file", "back_file"):
+            with Image.open(library / row[side]) as image:
+                assert image.getpixel((5, 5))[0] > 200 and image.size == (750, 1050)
+    upright = questions.count(identify.FRONT_UPRIGHT_PROMPT) + questions.count(identify.UPRIGHT_PROMPT)
+    # The first three cards: six comparisons a side. The next two and the eighth: one a side. The sixth: two for
+    # its front. The seventh: one a side, its front could not be read, then the comparisons in full for its front
+    # (seven: the answers about a card on its side differ once), and it is read again
+    assert upright == 3 * 12 + 3 * 2 + (2 + 1) + (2 + 7)
+    assert questions.count(identify.FRONT_PROMPT) == questions.count(identify.BACK_PROMPT) == 8 + 1

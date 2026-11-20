@@ -87,3 +87,31 @@ def test_command_saves_numbered_card_images(tmp_path, capsys):
 
     assert sorted(path.name for path in output_dir.iterdir()) == [f"page1_{n:02d}.jpg" for n in range(1, 7)]
     assert "page1.png: 6 card(s)" in capsys.readouterr().out
+
+
+def test_card_rotated_at_45_degrees_extracts_cleanly(tmp_path):
+    (card,), skipped = scans.split_scan(make_scan([(make_card(COLORS[0]), (250, 200), 45)]))
+    assert skipped == 0
+    assert abs(card.width - 250) <= 8 and abs(card.height - 350) <= 8
+    assert color_distance(card.getpixel((card.width // 2, card.height // 2)), COLORS[0]) < 30
+    with pytest.raises(SystemExit, match="Not found"):
+        scans.main([str(tmp_path / "missing"), "--output_dir", str(tmp_path / "out")])
+
+
+def test_card_size_prefers_closest_fit_and_preserves_dpi(tmp_path):
+    # Mini dimensions (675 x 938 at 300 dpi) overlap standard's 15% tolerance: closest fit must win
+    assert scans.card_size(675, 938, 300, scans.SIZE_TOLERANCE) == scans.MINI
+    assert scans.card_size(750, 1050, 300, scans.SIZE_TOLERANCE) == scans.STANDARD
+    # Empty dpi tuple never crashes stated_dpi
+    img = Image.new("RGB", (100, 100))
+    img.info["dpi"] = ()
+    assert scans.stated_dpi(img) is None
+    # split_scan_file preserves DPI on saved card images
+    src = tmp_path / "page.png"
+    out = tmp_path / "cards"
+    page = make_scan([(make_card(COLORS[0], size=(750, 1050), border=50), (100, 100), 0)], size=(1100, 1300))
+    page.save(src, dpi=(300, 300))
+    saved, skipped = scans.split_scan_file(src, out)
+    assert (saved, skipped) == (1, 0)
+    with Image.open(out / "page_01.jpg") as card:
+        assert round(card.info["dpi"][0]) == 300
