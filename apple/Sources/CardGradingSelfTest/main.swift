@@ -186,6 +186,299 @@ func testLiveServer(urlString: String) async throws {
     print("  [ok] testLiveServer (\(state.cards.count) real cards, \(state.sets.count) sets, ETag 304 verified)")
 }
 
+// MARK: - Checking a saved /api/state answer
+
+/// The per-card fields the server adds to /api/state, and the ones it stopped sending.
+let addedCardFields = [
+    "unread", "needs_look", "worth", "grading_gain", "worth_grading", "long_gain", "long_shot",
+    "grading_note", "corners_seen", "closer_look", "ladder",
+]
+let removedCardFields = [
+    "opportunity_score", "opportunity_reason", "scarcity_tags", "variation_hint", "upside_grade",
+    "upside_price", "has_surface_relief",
+]
+
+func isAbsent(_ raw: Any?) -> Bool {
+    raw == nil || raw is NSNull
+}
+
+/// Whether a decoded string says what the file says, read as leniently as the models read it.
+func sameText(_ raw: Any?, _ decoded: String) -> Bool {
+    if isAbsent(raw) { return decoded.isEmpty }
+    if let text = raw as? String { return text == decoded }
+    if let number = raw as? NSNumber { return Double(decoded) == number.doubleValue }
+    return false
+}
+
+func sameFlag(_ raw: Any?, _ decoded: Bool) -> Bool {
+    if isAbsent(raw) { return decoded == false }
+    if let text = raw as? String {
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1", "yes", "y": return decoded == true
+        default: return decoded == false
+        }
+    }
+    if let number = raw as? NSNumber { return (number.doubleValue != 0) == decoded }
+    return false
+}
+
+func sameNumber(_ raw: Any?, _ decoded: Int?) -> Bool {
+    if isAbsent(raw) { return decoded == nil }
+    if let text = raw as? String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? decoded == nil : Double(trimmed).map { Int($0.rounded()) } == decoded
+    }
+    if let number = raw as? NSNumber { return Int(number.doubleValue.rounded()) == decoded }
+    return false
+}
+
+/// Decodes a saved /api/state answer with the app's own models and prints what the app would
+/// show for it. The models read leniently, so every value is also held against the file: a
+/// field the models read as something else than what is written counts as a failed decode.
+///
+/// Returns 0 when it decoded, 1 when it did not, and with `strict` 2 when it decoded but the
+/// file lacks fields the server is to send (or still carries ones it is to have dropped).
+func checkStateFile(path: String, strict: Bool) -> Int32 {
+    let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+    guard let data = try? Data(contentsOf: url) else {
+        fputs("ERROR: cannot read \(url.path)\n", stderr)
+        return 1
+    }
+    let raw: [String: Any]
+    do {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            fputs("ERROR: \(url.path) is not a JSON object, so it is not an /api/state answer\n", stderr)
+            return 1
+        }
+        raw = object
+    } catch {
+        fputs("ERROR: \(url.path) is not JSON: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+    let state: AppState
+    do {
+        state = try JSONDecoder().decode(AppState.self, from: data)
+    } catch {
+        fputs("ERROR: the app's models could not decode \(url.path): \(error)\n", stderr)
+        return 1
+    }
+
+    var failures: [String] = []
+    var notSent: [String] = []
+    var stillSent: Set<String> = []
+
+    // ---- cards
+    let rawCards = raw["cards"] as? [[String: Any]]
+    if rawCards == nil {
+        failures.append("\"cards\" is not a list of cards")
+    } else if rawCards!.count != state.cards.count {
+        failures.append("the file holds \(rawCards!.count) cards and \(state.cards.count) were decoded")
+    }
+    var cardsWithout: [String: Int] = [:]
+    var mismatches: [String: (count: Int, first: String)] = [:]
+    func mismatch(_ field: String, _ cardId: String) {
+        let seen = mismatches[field]
+        mismatches[field] = ((seen?.count ?? 0) + 1, seen?.first ?? cardId)
+    }
+    let textFields: [(String, KeyPath<Card, String>)] = [
+        ("card_id", \.cardId), ("worth", \.worth), ("grading_gain", \.gradingGain), ("long_gain", \.longGain),
+        ("grading_note", \.gradingNote), ("corners_seen", \.cornersSeen), ("closer_look", \.closerLook),
+        ("judged_grade", \.judgedGrade), ("judged_price", \.judgedPrice), ("long_grade", \.longGrade),
+        ("long_price", \.longPrice), ("centring_grade", \.centringGrade), ("scan_grade", \.scanGrade),
+        ("condition_grade", \.conditionGrade), ("set_aside", \.setAside), ("triage", \.triage),
+    ]
+    let flagFields: [(String, KeyPath<Card, Bool>)] = [
+        ("unread", \.unread), ("needs_look", \.needsLook), ("worth_grading", \.worthGrading), ("long_shot", \.longShot),
+    ]
+    var oldTriage = 0
+    for (rawCard, card) in zip(rawCards ?? [], state.cards) {
+        for field in addedCardFields where rawCard[field] == nil {
+            cardsWithout[field, default: 0] += 1
+        }
+        for key in rawCard.keys where removedCardFields.contains(key) || key.hasPrefix("ev_") || key.hasPrefix("ai_") {
+            stillSent.insert(key.hasPrefix("ev_") ? "ev_*" : (key.hasPrefix("ai_") ? "ai_*" : key))
+        }
+        if (rawCard["triage"] as? String) == "rescan_600" { oldTriage += 1 }
+
+        for (field, keyPath) in textFields where !sameText(rawCard[field], card[keyPath: keyPath]) {
+            mismatch(field, card.cardId)
+        }
+        for (field, keyPath) in flagFields where !sameFlag(rawCard[field], card[keyPath: keyPath]) {
+            mismatch(field, card.cardId)
+        }
+        if !sameNumber(rawCard["load_place"], card.loadPlace) { mismatch("load_place", card.cardId) }
+        if !sameNumber(rawCard["load_size"], card.loadSize) { mismatch("load_size", card.cardId) }
+
+        if !isAbsent(rawCard["ladder"]) {
+            let rawLadder = rawCard["ladder"] as? [[String: Any]]
+            let rowsMatch = rawLadder.map { rows in
+                rows.count == card.ladder.count && zip(rows, card.ladder).allSatisfy { rawRow, row in
+                    sameText(rawRow["grade"], row.grade) && sameText(rawRow["price"], row.price)
+                        && sameText(rawRow["net"], row.net) && sameText(rawRow["mark"], row.mark)
+                        && sameFlag(rawRow["ruled_out"], row.ruledOut)
+                }
+            } ?? false
+            if !rowsMatch { mismatch("ladder", card.cardId) }
+        }
+    }
+    for (field, found) in mismatches.sorted(by: { $0.key < $1.key }) {
+        failures.append("\(field): read differently from the file on \(found.count) card(s), first \(found.first)")
+    }
+    for field in addedCardFields {
+        if let without = cardsWithout[field], without > 0 {
+            notSent.append(without == state.cards.count ? "cards[].\(field)" : "cards[].\(field) (on \(without) of \(state.cards.count) cards)")
+        }
+    }
+
+    // ---- reader, totals, submission, stale measurements, settings, job
+    if let rawReader = raw["reader"] {
+        if let fields = rawReader as? [String: Any], let reader = state.reader {
+            let reachableMatches: Bool = {
+                if isAbsent(fields["reachable"]) { return reader.reachable == nil }
+                guard let flag = fields["reachable"] as? Bool else { return false }
+                return reader.reachable == flag
+            }()
+            if !sameText(fields["url"], reader.url) || !sameText(fields["model"], reader.model)
+                || !sameText(fields["detail"], reader.detail) || !sameText(fields["checked_at"], reader.checkedAt)
+                || !reachableMatches {
+                failures.append("reader: read differently from the file")
+            }
+        } else {
+            failures.append("reader: the file has one and it was not decoded")
+        }
+    } else {
+        notSent.append("reader")
+    }
+    if let rawTotals = raw["totals"] {
+        if let fields = rawTotals as? [String: Any], let totals = state.totals {
+            if !sameNumber(fields["cards"], totals.cards) || !sameText(fields["value"], totals.value) {
+                failures.append("totals: read differently from the file")
+            }
+        } else {
+            failures.append("totals: the file has them and they were not decoded")
+        }
+    } else {
+        notSent.append("totals")
+    }
+    if let rawSubmission = raw["submission"] {
+        if let fields = rawSubmission as? [String: Any], let submission = state.submission {
+            if !sameNumber(fields["cards"], submission.cards) || !sameText(fields["fees"], submission.fees)
+                || !sameText(fields["raw_value"], submission.rawValue)
+                || !sameText(fields["graded_value"], submission.gradedValue) || !sameText(fields["net"], submission.net) {
+                failures.append("submission: read differently from the file")
+            }
+        } else {
+            failures.append("submission: the file has it and it was not decoded")
+        }
+    } else {
+        notSent.append("submission")
+    }
+    if let rawStale = raw["stale_measurements"] {
+        if !sameNumber(rawStale, state.staleMeasurements) {
+            failures.append("stale_measurements: read differently from the file")
+        }
+    } else {
+        notSent.append("stale_measurements")
+    }
+    let rawSettings = raw["settings"] as? [String: Any] ?? [:]
+    for (field, value) in [("reader_url", state.settings.readerURL), ("reader_model", state.settings.readerModel)] {
+        if rawSettings[field] == nil {
+            notSent.append("settings.\(field)")
+        } else if !sameText(rawSettings[field], value) {
+            failures.append("settings.\(field): read differently from the file")
+        }
+    }
+    if let rawJob = raw["job"] as? [String: Any] {
+        if rawJob["problem"] == nil {
+            notSent.append("job.problem")
+        } else if let job = state.job {
+            let written = (rawJob["problem"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if written != job.problem { failures.append("job.problem: read differently from the file") }
+        } else {
+            failures.append("job: the file has one and it was not decoded")
+        }
+    }
+    if !stillSent.isEmpty {
+        notSent.append("(still sent, though removed: \(stillSent.sorted().joined(separator: ", ")))")
+    }
+    if oldTriage > 0 {
+        notSent.append("(\(oldTriage) card(s) still carry the removed triage value rescan_600)")
+    }
+
+    // ---- what the app would show
+    let cards = state.cards
+    let kept = cards.filter { !CardLogic.isRescan($0) }
+    func counted(_ flag: (Card) -> Bool) -> String {
+        let all = cards.filter(flag).count
+        let shown = kept.filter(flag).count
+        return all == shown ? "\(all)" : "\(all) (\(shown) without hidden rescans)"
+    }
+    func cardCount(_ count: Int) -> String { "\(count) \(count == 1 ? "card" : "cards")" }
+    func absent(_ key: String) -> String { raw[key] == nil ? "not sent" : "in the file, but not decoded" }
+    let readerText: String = {
+        guard let reader = state.reader else { return absent("reader") }
+        let stateWord: String = switch reader.reachable {
+        case true?: "answering"
+        case false?: "NOT answering"
+        case nil: "not checked yet"
+        }
+        let facts = [
+            [reader.model, reader.url].filter { !$0.isEmpty }.joined(separator: " at "),
+            reader.detail,
+            reader.checkedAt.isEmpty ? "" : "checked \(reader.checkedAt)",
+        ].filter { !$0.isEmpty }.joined(separator: "; ")
+        return facts.isEmpty ? stateWord : "\(stateWord) (\(facts))"
+    }()
+    func shown(_ money: String) -> String { money.isEmpty ? "\"\"" : money }
+
+    print("/api/state file: \(url.path)")
+    print("  cards:               \(cards.count)" + (kept.count == cards.count ? "" : " (\(kept.count) kept, \(cards.count - kept.count) hidden as rescans)"))
+    print("  unread:              \(counted(\.unread))")
+    print("  worth grading:       \(counted(\.worthGrading))")
+    print("  long shots:          \(counted(\.longShot))")
+    print("  on closer-look list: \(counted { !$0.closerLook.isEmpty })")
+    print("  reader:              \(readerText)")
+    print("  totals:              " + (state.totals.map { "\(cardCount($0.cards)), value \(shown($0.value))" } ?? absent("totals")))
+    print("  submission:          " + (state.submission.map {
+        "\(cardCount($0.cards)), fees \(shown($0.fees)), raw \(shown($0.rawValue)), graded \(shown($0.gradedValue)), net \(shown($0.net))"
+    } ?? absent("submission")))
+    print("  stale_measurements:  \(state.staleMeasurements)" + (raw["stale_measurements"] == nil ? " (not sent)" : ""))
+    if let job = state.job {
+        print("  job:                 \(job.name), \(job.state)" + (job.problem.isEmpty ? "" : ", problem: \(job.problem)"))
+    }
+    if !notSent.isEmpty {
+        print("  not sent by this server (the app shows these as empty):")
+        for field in notSent { print("    - \(field)") }
+    }
+
+    fflush(stdout)   // the report first, then what is wrong with it
+    if !failures.isEmpty {
+        for failure in failures { fputs("FAIL: \(failure)\n", stderr) }
+        fputs("DECODING FAILED: \(failures.count) problem(s) in \(url.path)\n", stderr)
+        return 1
+    }
+    if strict && !notSent.isEmpty {
+        fputs("DECODED, but the file does not match what the server is to send (--strict)\n", stderr)
+        return 2
+    }
+    print("OK: decoded with the app's models; every checked value reads as the file has it")
+    return 0
+}
+
+// MARK: - Entry
+
+// With the path of a saved /api/state answer: decode that file and report (see checkStateFile).
+// Without one: the self-tests below, as before.
+let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.contains("-h") || arguments.contains("--help") {
+    print("usage: CardGradingSelfTest                              run the self-tests")
+    print("       CardGradingSelfTest [--strict] <state.json>      decode a saved /api/state answer and report")
+    exit(0)
+}
+if let statePath = arguments.first(where: { !$0.hasPrefix("-") }) {
+    exit(checkStateFile(path: statePath, strict: arguments.contains("--strict")))
+}
+
 do {
     try testFlexibleDecoding()
     testFiltersFollowServerFields()
