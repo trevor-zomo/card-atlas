@@ -572,6 +572,100 @@ struct CardGradingKitTests {
         #expect(csv.contains("box01-0001,NOLAN RYAN"))
     }
 
+    @Test("Requests name no card reader; reader check, read-unread and reader settings endpoints")
+    func cardReaderEndpoints() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let client = APIClient(baseURL: URL(string: "http://mock.local:8765")!, session: session)
+
+        let seen = RequestLog()
+        let jobJSON = "{\"number\":3,\"name\":\"Read and price\",\"state\":\"running\",\"message\":\"\",\"log\":[],\"cancellable\":true}"
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/api/reader"):
+                let body = "{\"url\":\"http://spark1:8001\",\"model\":\"card-reader\",\"reachable\":true,\"detail\":\"\",\"checked_at\":\"2026-11-20T21:04:33+00:00\"}"
+                return (ok, Data(body.utf8))
+            case ("POST", "/api/settings"):
+                let body = "{\"fee\":25.0,\"min_gain\":50.0,\"keep_value\":5.0,\"auto\":true,\"notify\":true,\"reader_url\":\"http://spark1:8001\",\"reader_model\":\"card-reader\"}"
+                return (ok, Data(body.utf8))
+            case ("POST", "/api/scan"), ("POST", "/api/import"), ("POST", "/api/upload"), ("POST", "/api/process"),
+                 ("POST", "/api/identify"), ("POST", "/api/failed_scans/retry"), ("POST", "/api/assess"):
+                return (ok, Data(jobJSON.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer { MockURLProtocol.handler = nil }
+
+        // Checking the reader now
+        let reader = try await client.fetchReader(refresh: true)
+        #expect(reader.reachable == true && reader.url == "http://spark1:8001")
+        #expect(seen.last(path: "/api/reader")?.query == "refresh=1")
+        _ = try await client.fetchReader(refresh: false)
+        #expect(seen.last(path: "/api/reader")?.query == "")
+
+        // The reader's address and model are settings of the server
+        let saved = try await client.updateSettings(["reader_url": "http://spark1:8001", "reader_model": "card-reader"])
+        #expect(saved.readerURL == "http://spark1:8001" && saved.readerModel == "card-reader")
+        #expect(seen.last(path: "/api/settings")?.json["reader_url"] as? String == "http://spark1:8001")
+        #expect(seen.last(path: "/api/settings")?.json["reader_model"] as? String == "card-reader")
+
+        // Reading the unread cards of every box is an empty body
+        _ = try await client.startProcessUnread()
+        #expect(seen.last(path: "/api/process")?.json.isEmpty == true)
+
+        // No request that reads cards says which reader to ask
+        _ = try await client.startScan(
+            batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false, singleSided: false, secondLook: true
+        )
+        #expect(seen.last(path: "/api/scan")?.json["resolution"] as? Int == 600)
+        #expect(seen.last(path: "/api/scan")?.json["second_look"] as? Bool == true)
+        _ = try await client.startImportFolder(batch: "box01", folder: "/tmp/scans", singleSided: false, secondLook: false)
+        _ = try await client.uploadCards(batch: "box01", cards: [CardUploadItem(frontJPEG: Data([0xFF, 0xD8]))])
+        _ = try await client.startProcess(redo: false, batch: "box01")
+        _ = try await client.startIdentify(redo: true, batch: "")
+        _ = try await client.retryFailedScan(name: "box02-20261119-100000", batch: "box02")
+        for path in ["/api/scan", "/api/import", "/api/upload", "/api/process", "/api/identify", "/api/failed_scans/retry"] {
+            let body = try #require(seen.last(path: path)?.json, "no request seen for \(path)")
+            #expect(body["url"] == nil, "\(path) still sends a reader address")
+            #expect(body["model"] == nil, "\(path) still sends a model name")
+        }
+        #expect(seen.last(path: "/api/process")?.json["batch"] as? String == "box01")
+        #expect(seen.last(path: "/api/identify")?.json["redo"] as? Bool == true)
+
+        // Measuring every card again
+        _ = try await client.startAssess(batch: "", redo: true)
+        #expect(seen.last(path: "/api/assess")?.json["redo"] as? Bool == true)
+    }
+
+    @Test("Server times: with a zone, without one, and unreadable")
+    func serverTimes() throws {
+        let zoned = try #require(CardLogic.parseServerTime("2026-11-20T21:04:33+00:00"))
+        #expect(zoned.timeIntervalSince1970 == 1_795_208_673)
+        #expect(CardLogic.parseServerTime("2026-11-20T21:04:33Z") == zoned)
+        #expect(CardLogic.parseServerTime("2026-11-20T21:04:33.250000+00:00") != nil)
+
+        // No zone: the server's own clock
+        let naive = try #require(CardLogic.parseServerTime("2026-11-20T21:04:33"))
+        let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: naive)
+        #expect(parts.year == 2026 && parts.month == 11 && parts.day == 20 && parts.hour == 21 && parts.minute == 4)
+        #expect(CardLogic.parseServerTime("2026-11-20T21:04:33.123456") != nil)
+
+        #expect(CardLogic.parseServerTime("") == nil)
+        #expect(CardLogic.parseServerTime("yesterday") == nil)
+        #expect(CardLogic.shortServerTime("") == "")
+        #expect(CardLogic.shortServerTime("yesterday") == "yesterday")
+
+        // Today's check shows the time of day only; an older one carries its date
+        let sameDay = CardLogic.shortServerTime("2026-11-20T21:04:33", now: naive)
+        let laterDay = CardLogic.shortServerTime("2026-11-20T21:04:33", now: naive.addingTimeInterval(3 * 86_400))
+        #expect(!sameDay.isEmpty && laterDay.count > sameDay.count)
+    }
+
     @Test("Filters and sorts follow the server's figures and booleans")
     func filtersFollowServerFields() {
         let ryan = Card(
@@ -706,8 +800,50 @@ struct CardGradingKitTests {
     }
 }
 
+/// What the mock server was sent, by path.
+private final class RequestLog: @unchecked Sendable {
+    struct Entry {
+        let query: String
+        let body: Data
+        var json: [String: Any] {
+            (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+        }
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func record(path: String, query: String, body: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[path] = Entry(query: query, body: body)
+    }
+
+    func last(path: String) -> Entry? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[path]
+    }
+}
+
 private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    /// The body of a request as URLSession hands it to a protocol: as a stream.
+    static func bodyData(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

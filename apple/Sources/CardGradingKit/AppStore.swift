@@ -63,6 +63,7 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var scanners: [ScannerInfo] = []
     @Published public private(set) var scannersLoaded: Bool = false
     @Published public private(set) var isLoadingScanners: Bool = false
+    @Published public private(set) var isCheckingReader: Bool = false
     @Published public private(set) var job: JobStatus?
     @Published public var dismissedJobNumber: Int = 0
     @Published public private(set) var pollDisconnected: Bool = false
@@ -96,12 +97,6 @@ public final class AppStore: ObservableObject {
     @Published public var importFolder: String {
         didSet { defaults.set(importFolder, forKey: Keys.importFolder) }
     }
-    @Published public var modelURL: String {
-        didSet { defaults.set(modelURL, forKey: Keys.modelURL) }
-    }
-    @Published public var modelName: String {
-        didSet { defaults.set(modelName, forKey: Keys.modelName) }
-    }
     @Published public var backupFolder: String {
         didSet { defaults.set(backupFolder, forKey: Keys.backupFolder) }
     }
@@ -133,8 +128,6 @@ public final class AppStore: ObservableObject {
         static let scanResolution = "cardgrading.scanResolution"
         static let selectedDevice = "cardgrading.selectedDevice"
         static let importFolder = "cardgrading.importFolder"
-        static let modelURL = "cardgrading.modelURL"
-        static let modelName = "cardgrading.modelName"
         static let backupFolder = "cardgrading.backupFolder"
     }
 
@@ -152,8 +145,6 @@ public final class AppStore: ObservableObject {
         self.scanResolution = storedRes > 0 ? storedRes : 300
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
-        self.modelURL = userDefaults.string(forKey: Keys.modelURL) ?? ""
-        self.modelName = userDefaults.string(forKey: Keys.modelName) ?? ""
         self.backupFolder = userDefaults.string(forKey: Keys.backupFolder) ?? ""
     }
 
@@ -353,12 +344,6 @@ public final class AppStore: ObservableObject {
 
             if scanBatch.isEmpty {
                 scanBatch = batches.last ?? "box01"
-            }
-            if modelURL.isEmpty {
-                modelURL = fetched.defaults.url
-            }
-            if modelName.isEmpty {
-                modelName = fetched.defaults.model
             }
             if !batches.contains(selectedCardBatch) {
                 selectedCardBatch = ""
@@ -617,9 +602,7 @@ public final class AppStore: ObservableObject {
                 fullArea: scanFullArea,
                 flip: scanFlip,
                 singleSided: scanSingleSided,
-                secondLook: wasSecond,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
             updateJob(started)
@@ -641,9 +624,7 @@ public final class AppStore: ObservableObject {
                 batch: batch,
                 folder: folder,
                 singleSided: scanSingleSided,
-                secondLook: wasSecond,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
             updateJob(started)
@@ -666,9 +647,7 @@ public final class AppStore: ObservableObject {
                 batch: trimmed,
                 cards: items,
                 singleSided: singleSided,
-                secondLook: secondLook,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                secondLook: secondLook
             )
             scanBatch = trimmed
             updateJob(started)
@@ -685,9 +664,7 @@ public final class AppStore: ObservableObject {
         do {
             let started = try await client.retryFailedScan(
                 name: failed.name,
-                batch: batch,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                batch: batch
             )
             updateJob(started)
         } catch {
@@ -847,15 +824,62 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    // MARK: - Card Reader
+
+    /// Saves the one card reader address and model name, which live in the server's settings,
+    /// then has the server check the reader at its new address.
+    public func saveReader(url: String, model: String) async {
+        guard let client else { showToast("Offline — connect to your Mac to change settings"); return }
+        do {
+            _ = try await client.updateSettings([
+                "reader_url": url.trimmingCharacters(in: .whitespacesAndNewlines),
+                "reader_model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+            ])
+            await refresh()
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        await checkReader(notify: true)
+    }
+
+    /// Has the server check its card reader now and takes its answer as the reader's state.
+    public func checkReader(notify: Bool) async {
+        guard let client else {
+            if notify { showToast("Offline — connect to your Mac to check the card reader") }
+            return
+        }
+        isCheckingReader = true
+        defer { isCheckingReader = false }
+        do {
+            let reader = try await client.fetchReader(refresh: true)
+            state.reader = reader
+            if notify {
+                switch reader.reachable {
+                case true?: showToast("The card reader is answering")
+                case false?: showToast("The card reader is not answering")
+                case nil: showToast("The card reader has not been checked yet")
+                }
+            }
+        } catch {
+            showToast("Could not check the card reader: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reads, checks and prices the cards that have not been read yet, in every box.
+    public func readUnreadCards() async {
+        guard let client else { showToast("Offline — connect to your Mac to read cards"); return }
+        do {
+            updateJob(try await client.startProcessUnread())
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
     public func startProcess(redo: Bool) async {
         guard let client else { return }
         do {
-            updateJob(try await client.startProcess(
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName,
-                redo: redo,
-                batch: toolsBatch
-            ))
+            updateJob(try await client.startProcess(redo: redo, batch: toolsBatch))
         } catch {
             showToast(error.localizedDescription)
         }
@@ -864,12 +888,7 @@ public final class AppStore: ObservableObject {
     public func startIdentify(redo: Bool) async {
         guard let client else { return }
         do {
-            updateJob(try await client.startIdentify(
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName,
-                redo: redo,
-                batch: toolsBatch
-            ))
+            updateJob(try await client.startIdentify(redo: redo, batch: toolsBatch))
         } catch {
             showToast(error.localizedDescription)
         }

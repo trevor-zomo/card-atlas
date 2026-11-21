@@ -23,6 +23,9 @@ struct ScanView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 scanControlCard
+                if store.unreadCount > 0 && !store.isJobRunning {
+                    unreadCardsNotice
+                }
                 if !store.state.failedScans.isEmpty {
                     failedScansCard
                 }
@@ -297,6 +300,8 @@ struct ScanView: View {
                 }
             }
 
+            readerStatusRow
+
             if store.connectionStatus.isOnline && !store.state.scanner {
                 NoticeBanner(
                     text: "The scanner CLI (scanimage) was not found on the Mac. Import a folder of scans below instead.",
@@ -480,6 +485,95 @@ struct ScanView: View {
         return true
     }
     #endif
+
+    // MARK: - Card Reader & Unread Cards
+
+    /// What the server last saw of the card reader, so a reader that is down shows before a stack goes in.
+    @ViewBuilder
+    private var readerStatusRow: some View {
+        if store.connectionStatus.isOnline, let reader = store.state.reader {
+            let look: (title: String, tone: BadgeTone, icon: String) = switch reader.reachable {
+            case true?: ("Card reader is answering", .good, "checkmark.circle.fill")
+            case false?: ("Card reader is not answering", .alert, "exclamationmark.octagon.fill")
+            case nil: ("Card reader not checked yet", .neutral, "questionmark.circle")
+            }
+            let checked = CardLogic.shortServerTime(reader.checkedAt)
+            let facts = [
+                reader.detail.isEmpty ? nil : reader.detail,
+                reader.reachable == false ? "Cards scanned now are saved but stay unread until it answers" : nil,
+                [reader.model, reader.url].filter { !$0.isEmpty }.joined(separator: " at "),
+                checked.isEmpty ? nil : "checked \(checked)",
+            ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00b7} ")
+
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: look.icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(look.tone == .neutral ? Color.secondary : look.tone.tint)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(look.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if !facts.isEmpty {
+                        Text(facts)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Button(store.isCheckingReader ? "Checking..." : "Check Again") {
+                    Task { await store.checkReader(notify: false) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isCheckingReader)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                look.tone == .neutral ? AppColors.chipBackground : look.tone.tint.opacity(0.10),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(look.tone.borderColor, lineWidth: 0.75)
+            }
+        }
+    }
+
+    /// Cards that were scanned but never read, with the one button that reads them.
+    private var unreadCardsNotice: some View {
+        let count = store.unreadCount
+
+        return SectionCard(tint: AppColors.warn, padding: 14, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "text.viewfinder")
+                    .font(.title3)
+                    .foregroundStyle(AppColors.warn)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(count) \(count == 1 ? "card" : "cards") not read yet")
+                        .font(.headline)
+                    Text("Scanned and saved, but without a name, a number or a price so far.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 6)
+
+                Button("Read Them Now") {
+                    Task { await store.readUnreadCards() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppColors.accentProminent)
+                .controlSize(.small)
+                .disabled(!store.connectionStatus.isOnline)
+            }
+        }
+    }
 
     // MARK: - Failed Scans Recovery
 

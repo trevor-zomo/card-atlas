@@ -18,6 +18,8 @@ struct ToolsView: View {
     @State private var keepValueText: String = "5"
     @State private var feeText: String = "25"
     @State private var minGainText: String = "50"
+    @State private var readerURLText: String = ""
+    @State private var readerModelText: String = ""
     @State private var priceCSVSource: String = ""
     @State private var priceYear: String = ""
     @State private var priceBrand: String = ""
@@ -236,14 +238,36 @@ struct ToolsView: View {
             Toggle("Re-read cards that were read before", isOn: $identifyRedo)
                 .font(.callout)
 
-            DisclosureGroup("Model Server") {
+            // The one card reader address: it is the library's setting on the Mac, not this device's.
+            DisclosureGroup("Card Reader") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Server address").font(.caption).foregroundStyle(.secondary)
-                    TextField("http://localhost:8001,http://localhost:8002", text: $store.modelURL)
+                    Text("Reader address").font(.caption).foregroundStyle(.secondary)
+                    TextField("http://localhost:8001,http://localhost:8002", text: $readerURLText)
                         .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        #endif
                     Text("Model name").font(.caption).foregroundStyle(.secondary)
-                    TextField("card-reader", text: $store.modelName)
+                    TextField("card-reader", text: $readerModelText)
                         .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("Saved with the library on the Mac. Separate several readers with commas.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button(store.isCheckingReader ? "Checking..." : "Save") {
+                            Task { await store.saveReader(url: readerURLText, model: readerModelText) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!store.connectionStatus.isOnline || store.isCheckingReader)
+                    }
                 }
                 .padding(.top, 6)
             }
@@ -384,6 +408,8 @@ struct ToolsView: View {
         keepValueText = s.keepValue.rounded() == s.keepValue ? String(Int(s.keepValue)) : String(s.keepValue)
         feeText = s.fee.rounded() == s.fee ? String(Int(s.fee)) : String(s.fee)
         minGainText = s.minGain.rounded() == s.minGain ? String(Int(s.minGain)) : String(s.minGain)
+        readerURLText = s.readerURL
+        readerModelText = s.readerModel
     }
 
     // MARK: - Condition & Backup

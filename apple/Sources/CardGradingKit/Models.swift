@@ -308,26 +308,16 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
 
 public struct ServerDefaults: Codable, Sendable, Equatable {
     public var resolution: Int
-    public var url: String
-    public var model: String
 
-    public static let defaults = ServerDefaults(
-        resolution: 300,
-        url: "http://localhost:8001",
-        model: "card-reader"
-    )
+    public static let defaults = ServerDefaults(resolution: 300)
 
-    public init(resolution: Int, url: String, model: String) {
+    public init(resolution: Int) {
         self.resolution = resolution
-        self.url = url
-        self.model = model
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         resolution = c.decodeFlexibleInt(.resolution) ?? 300
-        url = (try? c.decode(String.self, forKey: .url)) ?? "http://localhost:8001"
-        model = (try? c.decode(String.self, forKey: .model)) ?? "card-reader"
     }
 }
 

@@ -234,6 +234,36 @@ public enum CardLogic {
         return String(scannedAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
     }
 
+    /// Reads a time the server wrote. Without a zone it is the server's own clock, which is
+    /// this Mac's or one beside it.
+    public static func parseServerTime(_ text: String) -> Date? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: trimmed) { return date }
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: trimmed) { return date }
+
+        let plain = DateFormatter()
+        plain.locale = Locale(identifier: "en_US_POSIX")
+        plain.timeZone = .current
+        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSSSSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm"] {
+            plain.dateFormat = format
+            if let date = plain.date(from: trimmed) { return date }
+        }
+        return nil
+    }
+
+    /// A server time for display: the time of day when it is today's, else the date with it.
+    public static func shortServerTime(_ text: String, now: Date = Date()) -> String {
+        guard let date = parseServerTime(text) else { return shortScannedAt(text) }
+        let formatter = DateFormatter()
+        formatter.dateStyle = Calendar.current.isDate(date, inSameDayAs: now) ? .none : .short
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
     public static func filterAndSort(
         cards: [Card],
         search: String,

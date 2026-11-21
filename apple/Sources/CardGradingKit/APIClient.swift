@@ -180,6 +180,15 @@ public struct APIClient: Sendable {
         return try JSONDecoder().decode(JobStatus.self, from: data)
     }
 
+    /// The card reader as the server sees it. With `refresh` the server checks it now.
+    public func fetchReader(refresh: Bool) async throws -> ReaderStatus {
+        try await sendJSON(
+            path: "/api/reader",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : [],
+            timeout: 30
+        )
+    }
+
     public func fetchScanners() async throws -> ScannersResponse {
         try await sendJSON(path: "/api/scanners", timeout: 20)
     }
@@ -350,9 +359,7 @@ public struct APIClient: Sendable {
         fullArea: Bool,
         flip: Bool,
         singleSided: Bool,
-        secondLook: Bool,
-        url: String,
-        model: String
+        secondLook: Bool
     ) async throws -> JobStatus {
         var payload: [String: Any] = [
             "batch": batch,
@@ -361,8 +368,6 @@ public struct APIClient: Sendable {
             "flip": flip,
             "single_sided": singleSided,
             "second_look": secondLook,
-            "url": url,
-            "model": model,
         ]
         if let device, !device.isEmpty {
             payload["device"] = device
@@ -374,9 +379,7 @@ public struct APIClient: Sendable {
         batch: String,
         folder: String,
         singleSided: Bool,
-        secondLook: Bool,
-        url: String,
-        model: String
+        secondLook: Bool
     ) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/import",
@@ -386,8 +389,6 @@ public struct APIClient: Sendable {
                 "folder": folder,
                 "single_sided": singleSided,
                 "second_look": secondLook,
-                "url": url,
-                "model": model,
             ]
         )
     }
@@ -396,17 +397,13 @@ public struct APIClient: Sendable {
         batch: String,
         cards: [CardUploadItem],
         singleSided: Bool = false,
-        secondLook: Bool = false,
-        url: String = "",
-        model: String = ""
+        secondLook: Bool = false
     ) async throws -> JobStatus {
         struct UploadBody: Encodable {
             let batch: String
             let cards: [CardUploadItem]
             let single_sided: Bool
             let second_look: Bool
-            let url: String
-            let model: String
         }
         return try await sendEncodable(
             path: "/api/upload",
@@ -414,19 +411,17 @@ public struct APIClient: Sendable {
                 batch: batch,
                 cards: cards,
                 single_sided: singleSided,
-                second_look: secondLook,
-                url: url,
-                model: model
+                second_look: secondLook
             ),
             timeout: 120
         )
     }
 
-    public func retryFailedScan(name: String, batch: String, url: String, model: String) async throws -> JobStatus {
+    public func retryFailedScan(name: String, batch: String) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/failed_scans/retry",
             method: "POST",
-            bodyDict: ["name": name, "batch": batch, "url": url, "model": model]
+            bodyDict: ["name": name, "batch": batch]
         )
     }
 
@@ -434,19 +429,26 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/failed_scans/delete", method: "POST", bodyDict: ["name": name])
     }
 
-    public func startProcess(url: String, model: String, redo: Bool, batch: String) async throws -> JobStatus {
+    // Which card reader is asked is the server's setting (reader_url, reader_model): no request names one.
+
+    public func startProcess(redo: Bool, batch: String) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/process",
             method: "POST",
-            bodyDict: ["url": url, "model": model, "redo": redo, "batch": batch]
+            bodyDict: ["redo": redo, "batch": batch]
         )
     }
 
-    public func startIdentify(url: String, model: String, redo: Bool, batch: String) async throws -> JobStatus {
+    /// Reads, checks and prices the unread cards of every box: the server's answer to an empty body.
+    public func startProcessUnread() async throws -> JobStatus {
+        try await sendJSON(path: "/api/process", method: "POST")
+    }
+
+    public func startIdentify(redo: Bool, batch: String) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/identify",
             method: "POST",
-            bodyDict: ["url": url, "model": model, "redo": redo, "batch": batch]
+            bodyDict: ["redo": redo, "batch": batch]
         )
     }
 
