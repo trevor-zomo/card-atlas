@@ -159,7 +159,6 @@ main { padding: 20px 22px 68px; }
 @media (max-width: 760px) { main { padding: 14px 14px 56px; } }
 .view[hidden] { display: none; }
 .column { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
-.discover { max-width: 1180px; margin: 0 auto; display: grid; gap: 20px; }
 .toolscope { max-width: 1120px; margin: 0 auto 14px; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
 .toolscope label { margin: 0; font-size: 13px; color: var(--ink); font-weight: 600; }
 .toolscope select { width: auto; min-width: 190px; }
@@ -245,113 +244,12 @@ a { color: var(--accent); }
 .spinner { width: 15px; height: 15px; border: 2px solid var(--line-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ---- Discover tab ---- */
-.hero {
-  position: relative; overflow: hidden;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 18px;
-  padding: 24px 26px; box-shadow: var(--shadow);
-}
-.hero::before {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background:
-    radial-gradient(620px 260px at 96% -10%, var(--gold-soft), transparent 65%),
-    radial-gradient(540px 280px at 0% 0%, var(--accent-soft), transparent 65%);
-}
-.hero-inner { position: relative; display: grid; gap: 20px; }
-.hero-top { display: flex; flex-wrap: wrap; gap: 16px 24px; align-items: flex-end; justify-content: space-between; }
-.eyebrow { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .09em; color: var(--accent); margin-bottom: 4px; }
-.hero-value { font-size: clamp(30px, 4.4vw, 42px); font-weight: 800; letter-spacing: -.03em; line-height: 1.05; font-variant-numeric: tabular-nums; }
-.hero-sub { color: var(--muted); font-size: 13px; margin-top: 6px; font-variant-numeric: tabular-nums; }
-.hero-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.hero-metrics {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
-}
-@media (max-width: 780px) { .hero-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.metric-btn {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
-  text-align: left; padding: 13px 15px; border-radius: 12px;
-  background: var(--panel-2); border: 1px solid var(--line);
-  transition: transform .15s, border-color .15s, box-shadow .15s;
-}
-.metric-btn:hover { transform: translateY(-2px); border-color: var(--line-strong); box-shadow: var(--shadow-sm); background: var(--panel); }
-.metric-btn .m-label { font-size: 11.5px; font-weight: 600; color: var(--muted); display: flex; align-items: center; gap: 6px; }
-.metric-btn .m-num { font-size: 22px; font-weight: 750; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.15; }
-.metric-btn .m-sub { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.metric-btn.gold .m-num { color: var(--gold); }
-.metric-btn.emerald .m-num { color: var(--accent); }
-.metric-btn.crimson .m-num { color: var(--alert); }
+/* a small dot that says how something stands */
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; background: var(--muted); }
 .dot.gold { background: var(--gold-solid); }
 .dot.emerald { background: var(--accent); }
 .dot.crimson { background: var(--alert); }
 .dot.amber { background: var(--warn); }
-
-.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-.section-head h2 { font-size: 17px; font-weight: 750; letter-spacing: -.02em; margin: 0; }
-.section-head p { margin: 0; color: var(--muted); font-size: 13px; }
-.section-head-left { display: flex; flex-direction: column; gap: 2px; }
-
-/* horizontal Top Opportunities showcase */
-.opp-rail {
-  display: grid; grid-auto-flow: column; grid-auto-columns: 226px; gap: 14px;
-  overflow-x: auto; padding: 2px 2px 12px; scroll-snap-type: x proximity;
-  scrollbar-width: thin;
-}
-.opp-card {
-  scroll-snap-align: start;
-  display: flex; flex-direction: column; text-align: left; padding: 0; overflow: hidden;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
-  box-shadow: var(--shadow-sm);
-  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
-}
-.opp-card:hover { transform: translateY(-3px); box-shadow: var(--shadow); border-color: var(--gold-ring); background: var(--panel); }
-.opp-stage {
-  position: relative; aspect-ratio: 5 / 6.3; width: 100%;
-  background: var(--stage-bg); padding: 12px; display: grid; place-items: center; overflow: hidden;
-}
-.opp-stage img {
-  width: 100%; height: 100%; object-fit: contain; border-radius: 3px;
-  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, .52));
-}
-.opp-body { padding: 11px 13px 13px; display: flex; flex-direction: column; gap: 5px; flex: 1; width: 100%; }
-.opp-name { font-weight: 700; font-size: 13.5px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.opp-sub { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.opp-upside { font-size: 12px; font-weight: 650; color: var(--accent); font-variant-numeric: tabular-nums; }
-.opp-reason {
-  font-size: 11.5px; color: var(--muted); line-height: 1.38;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-}
-.opp-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: auto; padding-top: 4px; }
-.opp-empty {
-  background: var(--panel); border: 1px dashed var(--line-strong); border-radius: 14px;
-  padding: 28px 20px; text-align: center; color: var(--muted);
-}
-
-/* Grading Funnel cards */
-.funnel-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
-@media (max-width: 980px) { .funnel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 540px) { .funnel-grid { grid-template-columns: 1fr; } }
-.funnel-card {
-  position: relative; display: flex; flex-direction: column; gap: 8px;
-  padding: 16px 18px; border-radius: 14px; text-align: left;
-  background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow-sm);
-  cursor: pointer; transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease;
-}
-.funnel-card:hover { transform: translateY(-2px); box-shadow: var(--shadow); }
-.funnel-card.crimson:hover { border-color: var(--alert-ring); }
-.funnel-card.emerald:hover { border-color: var(--accent-ring); }
-.funnel-card.amber:hover { border-color: var(--warn-ring); }
-.funnel-card.gold:hover { border-color: var(--gold-ring); }
-.funnel-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
-.funnel-title { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
-.funnel-count { font-size: 28px; font-weight: 800; letter-spacing: -.03em; line-height: 1.05; font-variant-numeric: tabular-nums; }
-.funnel-card.crimson .funnel-count { color: var(--alert); }
-.funnel-card.emerald .funnel-count { color: var(--accent); }
-.funnel-card.amber .funnel-count { color: var(--warn); }
-.funnel-card.gold .funnel-count { color: var(--gold); }
-.funnel-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
-.funnel-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.funnel-cta { font-weight: 600; color: var(--ink); }
 
 /* ---- scanning ---- */
 .scanrow {
@@ -503,7 +401,7 @@ a { color: var(--accent); }
 .setrow .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 #library { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 
-/* ---- Pro Grader Inspector Drawer ---- */
+/* ---- the card drawer ---- */
 #shade { position: fixed; inset: 0; background: rgba(7, 10, 14, .54); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); display: none; z-index: 10; }
 #detail {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(840px, 100%);
@@ -587,20 +485,6 @@ a { color: var(--accent); }
 .tbtn[aria-pressed=true].t-rescan_600 { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-ring); }
 .tbtn[aria-pressed=true].t-submit { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .tbtn[aria-pressed=true].t-pass { background: var(--chip-hover); color: var(--muted); border-color: var(--line-strong); }
-
-/* Collector insights & variation callout */
-.insight-box {
-  background: linear-gradient(135deg, var(--gold-soft), var(--panel) 72%);
-  border: 1px solid var(--gold-ring); border-radius: 13px; padding: 14px 16px;
-  display: grid; gap: 9px;
-}
-.insight-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.insight-reason { font-size: 13px; color: var(--ink); line-height: 1.45; }
-.variation-callout {
-  background: var(--panel); border: 1px solid var(--gold-ring); border-radius: 10px;
-  padding: 9px 12px; font-size: 12.5px; line-height: 1.45;
-}
-.variation-callout b { color: var(--gold); }
 
 /* 4-Corner Loupe Grid */
 .seg { display: inline-flex; gap: 2px; background: var(--chip); padding: 2px; border-radius: 8px; border: 1px solid var(--line); }
@@ -741,7 +625,7 @@ dialog pre { max-height: 55vh; overflow: auto; background: var(--panel-2); paddi
 #lightboxcap { color: rgba(255, 255, 255, .74); }
 kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--line-strong); border-radius: 4px; padding: 0 5px; background: var(--panel-2); }
 
-/* ---- Phase 2 Pro AI Studio (Drawer) ---- */
+/* ---- the drawer's stage: the card, or the card with its centring drawn on it ---- */
 .stage-bar {
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px 12px; flex-wrap: wrap; margin-bottom: 12px;
@@ -771,212 +655,6 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
   background: rgba(255, 255, 255, .08); color: rgba(255, 255, 255, .74);
   border-color: rgba(255, 255, 255, .16);
 }
-.stage-caption {
-  margin-top: 10px; text-align: center; font-size: 11.5px;
-  color: rgba(255, 255, 255, .65); line-height: 1.4;
-}
-.relief-stage {
-  display: flex; flex-direction: column; align-items: center; gap: 12px;
-}
-.relief-stage .scan-wrap img { max-height: 46vh; }
-.relief-metrics {
-  display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
-}
-.relief-metrics .pill {
-  background: rgba(255, 255, 255, .08); color: #eef2f6;
-  border-color: rgba(255, 255, 255, .16);
-}
-.sweep-drop {
-  width: 100%; max-width: 520px; margin: 0 auto;
-  padding: 18px 16px; border-radius: 12px; text-align: center;
-  border: 1.5px dashed rgba(255, 255, 255, .24);
-  background: rgba(255, 255, 255, .04); color: var(--stage-ink);
-  display: grid; gap: 10px; justify-items: center;
-}
-.sweep-drop.compact { padding: 11px 14px; max-width: 100%; }
-.sweep-drop p { margin: 0; font-size: 12.5px; color: rgba(255, 255, 255, .72); max-width: 44ch; }
-.sweep-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; }
-.sweep-file-label {
-  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
-  padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
-  background: rgba(255, 255, 255, .10); color: #fff; border: 1px solid rgba(255, 255, 255, .20);
-  margin: 0;
-}
-.sweep-file-label:hover { background: rgba(255, 255, 255, .18); }
-.sweep-file-label input[type=file] { display: none; }
-
-/* Probabilistic EV & Grade Odds */
-.ev-kpis {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
-}
-@media (max-width: 600px) { .ev-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.ev-kpi {
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
-  padding: 9px 11px; display: grid; gap: 2px;
-}
-.ev-kpi-label { font-size: 11px; font-weight: 600; color: var(--muted); }
-.ev-kpi-val { font-size: 17px; font-weight: 780; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.15; }
-.ev-kpi-val.pos { color: var(--accent); }
-.ev-kpi-val.neg { color: var(--muted); }
-.ev-kpi-val.gold { color: var(--gold); }
-.ev-kpi-val.warn { color: var(--warn); }
-.prob-bars {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 12px;
-}
-.prob-col { display: flex; flex-direction: column; align-items: center; gap: 4px; }
-.prob-pct { font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ink); }
-.prob-track {
-  width: 100%; height: 58px; border-radius: 8px; padding: 2px;
-  background: var(--chip); border: 1px solid var(--line);
-  display: flex; align-items: flex-end; overflow: hidden;
-}
-.prob-col.peak .prob-track { border-color: var(--accent-ring); background: var(--accent-soft); }
-.prob-fill {
-  width: 100%; border-radius: 6px; min-height: 2px;
-  background: var(--line-strong); transition: height .25s ease;
-}
-.prob-col.peak .prob-fill { background: linear-gradient(180deg, var(--accent), var(--accent-hover)); }
-.prob-col.high .prob-fill { background: linear-gradient(180deg, var(--gold-solid), var(--gold)); }
-.prob-lbl { font-size: 11px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; }
-.prob-col.peak .prob-lbl { color: var(--accent); font-weight: 750; }
-.ev-reason { margin-top: 10px; font-size: 12px; color: var(--muted); line-height: 1.45; }
-
-/* AI Deep Inspect & Variation Verifier */
-.subscore-grid {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
-}
-@media (max-width: 560px) { .subscore-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.subscore-item {
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
-  padding: 8px 10px; display: grid; gap: 6px;
-}
-.subscore-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--muted); font-weight: 600; }
-.subscore-num { font-size: 14px; font-weight: 750; color: var(--ink); font-variant-numeric: tabular-nums; }
-.subscore-bar { height: 5px; border-radius: 99px; background: var(--chip); overflow: hidden; }
-.subscore-bar i { display: block; height: 100%; border-radius: 99px; background: var(--accent); }
-.subscore-bar i.gold { background: var(--gold-solid); }
-.subscore-bar i.warn { background: var(--warn); }
-.subscore-bar i.alert { background: var(--alert); }
-.ai-summary { margin-top: 10px; font-size: 13px; line-height: 1.48; color: var(--ink); }
-.ai-fallback { margin-top: 6px; font-size: 11.5px; color: var(--muted); line-height: 1.4; }
-.ai-variation {
-  margin-top: 10px; padding: 10px 13px; border-radius: 10px;
-  border: 1px solid var(--gold-ring); background: var(--gold-soft);
-  display: grid; gap: 5px; font-size: 12.5px; line-height: 1.45;
-}
-.ai-variation.confirmed { border-color: var(--accent-ring); background: var(--accent-soft); }
-.ai-variation.standard { border-color: var(--line-strong); background: var(--panel-2); }
-.ai-variation.inconclusive { border-color: var(--warn-ring); background: var(--warn-soft); }
-.ai-var-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.defect-list { display: grid; gap: 6px; margin-top: 10px; }
-.defect-row {
-  display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
-  border-radius: 9px; background: var(--panel-2); border: 1px solid var(--line);
-  font-size: 12.5px; line-height: 1.4;
-}
-.defect-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
-.defect-body { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.defect-type { font-weight: 650; color: var(--ink); }
-.defect-loc { font-size: 11.5px; color: var(--muted); }
-.ai-empty { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--muted); }
-
-/* Micro-Fingerprint Verification */
-.dup-verify {
-  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line);
-  display: grid; gap: 7px;
-}
-.dup-verify-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.dup-metrics { display: flex; flex-wrap: wrap; gap: 5px; }
-.dup-reason { font-size: 12px; color: var(--muted); line-height: 1.4; }
-
-/* Visually Similar Cards Strip */
-.similar-strip {
-  display: grid; grid-auto-flow: column; grid-auto-columns: 118px; gap: 10px;
-  overflow-x: auto; padding: 2px 2px 6px; scrollbar-width: thin;
-}
-.sim-card {
-  display: flex; flex-direction: column; padding: 0; overflow: hidden; text-align: left;
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
-  transition: transform .15s, border-color .15s, box-shadow .15s;
-}
-.sim-card:hover { transform: translateY(-2px); border-color: var(--accent-ring); box-shadow: var(--shadow-sm); background: var(--panel); }
-.sim-stage {
-  position: relative; aspect-ratio: 5 / 6.5; width: 100%;
-  background: var(--stage-bg); padding: 6px; display: grid; place-items: center; overflow: hidden;
-}
-.sim-stage img { width: 100%; height: 100%; object-fit: contain; border-radius: 2px; }
-.sim-pct {
-  position: absolute; top: 5px; right: 5px; padding: 1px 6px; border-radius: 999px;
-  font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums;
-  background: rgba(12, 16, 22, .84); color: #7ef7cc; border: 1px solid rgba(62, 207, 154, .45);
-}
-.sim-info { padding: 6px 7px 7px; min-width: 0; }
-.sim-name { font-size: 11.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
-.sim-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-/* ---- Tools Tab: Local Apple Silicon AI & Visual Search Engine ---- */
-.ai-studio-grid {
-  max-width: 1120px; margin: 0 auto 16px;
-  display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; align-items: start;
-}
-@media (max-width: 880px) { .ai-studio-grid { grid-template-columns: 1fr; } }
-.hw-banner {
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: 11px;
-  padding: 12px 13px; display: grid; gap: 8px; margin: 10px 0 12px;
-}
-.hw-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; justify-content: space-between; }
-.hw-chip { font-weight: 700; font-size: 13.5px; color: var(--ink); }
-.hw-rec { font-size: 12px; color: var(--muted); line-height: 1.4; }
-.hw-rec b { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
-.cmd-box {
-  display: flex; align-items: center; gap: 8px;
-  background: var(--stage); color: #cff8e7; border-radius: 9px;
-  padding: 7px 9px; border: 1px solid rgba(255, 255, 255, .10);
-}
-.cmd-box code {
-  flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap;
-  font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-  scrollbar-width: none;
-}
-.cmd-box code::-webkit-scrollbar { display: none; }
-.cmd-box button {
-  flex: none; padding: 4px 9px; font-size: 11.5px; border-radius: 7px;
-  background: rgba(255, 255, 255, .12); color: #fff; border-color: rgba(255, 255, 255, .22);
-}
-.cmd-box button:hover { background: rgba(62, 207, 154, .25); border-color: rgba(62, 207, 154, .5); }
-.ep-section { display: grid; gap: 6px; margin-bottom: 10px; }
-.ep-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.ep-row { display: flex; flex-wrap: wrap; gap: 6px; }
-.ep-pill {
-  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
-  border-radius: 999px; font-size: 11.5px; font-weight: 600;
-  background: var(--chip); color: var(--muted); border: 1px solid var(--line);
-}
-.ep-pill.online { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-ring); }
-button.ep-pill { cursor: pointer; }
-.ai-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
-@media (max-width: 520px) { .ai-form-grid { grid-template-columns: 1fr; } }
-.ai-btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.ai-btn-row button { flex: 1 1 160px; }
-.photo-drop {
-  margin-top: 12px; border: 1.5px dashed var(--line-strong); border-radius: 12px;
-  padding: 15px 14px; text-align: center; background: var(--panel-2);
-  cursor: pointer; display: grid; gap: 6px; justify-items: center;
-  transition: border-color .15s, background .15s;
-}
-.photo-drop:hover, .photo-drop.drag { border-color: var(--accent); background: var(--accent-soft); }
-.photo-drop input[type=file] { display: none; }
-.photo-drop-title { font-weight: 650; font-size: 13px; color: var(--ink); }
-.photo-drop-sub { font-size: 12px; color: var(--muted); }
-.vsearch-preview {
-  display: flex; align-items: center; gap: 10px; margin-top: 10px;
-  padding: 8px 10px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line);
-  font-size: 12px; color: var(--muted);
-}
-.vsearch-preview img { width: 38px; height: 52px; object-fit: cover; border-radius: 4px; background: var(--stage); }
-.vsearch-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr)); gap: 9px; margin-top: 10px;
-}
 
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }
@@ -994,7 +672,6 @@ button.ep-pill { cursor: pointer; }
     </div>
   </div>
   <nav id="tabs" role="tablist" aria-label="Views">
-    <button role="tab" data-tab="discover">Discover</button>
     <button role="tab" data-tab="scan">Scan</button>
     <button role="tab" data-tab="cards">Cards</button>
     <button role="tab" data-tab="sets">Sets</button>
@@ -1015,51 +692,8 @@ button.ep-pill { cursor: pointer; }
     <details class="more" id="jobdetails"><summary>What it did</summary><pre id="joblog"></pre></details>
   </section>
 
-  <!-- DISCOVER TAB -->
-  <div class="view" id="view-discover">
-    <div class="discover">
-      <section class="hero">
-        <div class="hero-inner">
-          <div class="hero-top">
-            <div>
-              <div class="eyebrow">Collection Portfolio</div>
-              <div class="hero-value" id="hero-value">$0.00</div>
-              <div class="hero-sub" id="hero-sub">Scan your first stack to build your portfolio</div>
-            </div>
-            <div class="hero-actions">
-              <a id="hero-export" class="btn" href="/api/submission.csv" download="psa-submission.csv">Export PSA CSV</a>
-              <button class="primary big" id="hero-scan" type="button">Scan a Stack</button>
-            </div>
-          </div>
-          <div class="hero-metrics" id="hero-metrics"></div>
-        </div>
-      </section>
-
-      <section>
-        <div class="section-head">
-          <div class="section-head-left">
-            <h2>Top Opportunities to Evaluate</h2>
-            <p id="opp-sub">Highest-scoring pulls ranked by scarcity, grade ceiling, and upside</p>
-          </div>
-          <button class="small" id="opp-all" type="button">View all opportunities &rarr;</button>
-        </div>
-        <div id="opp-rail"></div>
-      </section>
-
-      <section>
-        <div class="section-head">
-          <div class="section-head-left">
-            <h2>Grading Funnel</h2>
-            <p>Jump directly into each active collector queue</p>
-          </div>
-        </div>
-        <div class="funnel-grid" id="funnel-grid"></div>
-      </section>
-    </div>
-  </div>
-
   <!-- SCAN TAB -->
-  <div class="view" id="view-scan" hidden>
+  <div class="view" id="view-scan">
     <div class="column">
       <section class="panel">
         <h2>Scan a stack</h2>
@@ -1129,19 +763,14 @@ button.ep-pill { cursor: pointer; }
   <div class="view" id="view-cards" hidden>
     <div class="cards-wrap">
       <div class="toolbar">
-        <input type="text" id="search" placeholder="Search player, #number, team, year, maker, tag ..." autocomplete="off">
+        <input type="text" id="search" placeholder="Search player, #number, team, year, maker ..." autocomplete="off">
         <select id="fbatch" aria-label="Box"></select>
         <select id="filter" aria-label="Filter">
           <option value="">All cards</option>
-          <option value="opportunity">Top opportunities</option>
           <option value="aside">To set aside</option>
           <option value="submit">PSA submit queue</option>
           <option value="rescan_600">600 dpi rescan queue</option>
           <option value="evaluate">Marked to evaluate</option>
-          <option value="high_series">High series / SP</option>
-          <option value="rookie_hof">Rookies &amp; HOF</option>
-          <option value="variation">Variations</option>
-          <option value="rare_sp">Rare &amp; High-Series SPs</option>
           <option value="review">Needs a look</option>
           <option value="undecided">Possible duplicates</option>
           <option value="kept">Kept apart</option>
@@ -1159,8 +788,6 @@ button.ep-pill { cursor: pointer; }
           <option value="rescans">Rescans (hidden elsewhere)</option>
         </select>
         <select id="sort" aria-label="Sort">
-          <option value="opportunity">Opportunity score, highest first</option>
-          <option value="ev">Expected Net EV, highest first</option>
           <option value="scan">Scan order</option>
           <option value="newest">Newest stack first</option>
           <option value="value">Value, highest first</option>
@@ -1193,89 +820,8 @@ button.ep-pill { cursor: pointer; }
     <section class="panel toolscope">
       <label for="tbatch">Run tools on</label>
       <select id="tbatch" aria-label="Box for tools"></select>
-      <span class="muted" style="font-size:12.5px">Applies to AI Deep Inspect, Read, Condition, and PriceCharting API below.</span>
+      <span class="muted" style="font-size:12.5px">Applies to Read, Condition, and PriceCharting API below.</span>
     </section>
-
-    <div class="ai-studio-grid">
-      <section class="panel" id="ai-engine-panel">
-        <div class="head">
-          <h2>Local Apple Silicon AI Engine</h2>
-          <span class="grow" id="ai-status-summary">Checking hardware &amp; endpoints ...</span>
-          <span class="pill" id="ai-inspected-pill" hidden></span>
-          <button class="small" id="ai-refresh" type="button">Refresh</button>
-        </div>
-        <div class="hw-banner" id="ai-hw-banner">
-          <div class="hw-top">
-            <span class="hw-chip" id="ai-hw-label">Detecting host hardware ...</span>
-            <span class="pill" id="ai-hw-badge" hidden></span>
-          </div>
-          <div class="hw-rec" id="ai-mlx-rec"></div>
-          <div class="cmd-box" id="ai-cmd-box" hidden>
-            <code id="ai-mlx-cmd"></code>
-            <button type="button" id="ai-copy-cmd">Copy</button>
-          </div>
-        </div>
-
-        <div class="ep-section">
-          <span class="ep-label">Local &amp; Cloud Endpoints</span>
-          <div class="ep-row" id="ai-endpoints"></div>
-          <div class="ep-row" id="ai-cloud-providers"></div>
-        </div>
-
-        <div class="ai-form-grid">
-          <div>
-            <label for="ai-provider">Provider</label>
-            <select id="ai-provider">
-              <option value="auto">Auto (first reachable)</option>
-              <option value="mlx-vlm">mlx-vlm (Apple Silicon)</option>
-              <option value="vllm">vLLM (OpenAI-compat)</option>
-              <option value="ollama">Ollama</option>
-              <option value="lmstudio">LM Studio</option>
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="custom">Custom OpenAI-compat</option>
-            </select>
-          </div>
-          <div>
-            <label for="ai-min-score">Auto-inspect min score (0 = manual)</label>
-            <input type="number" id="ai-min-score" value="0" min="0" max="100" step="5">
-          </div>
-          <div>
-            <label for="ai-url">Server URL</label>
-            <input type="text" id="ai-url" placeholder="http://127.0.0.1:8080">
-          </div>
-          <div>
-            <label for="ai-model">Model name</label>
-            <input type="text" id="ai-model" placeholder="Auto / recommended MLX model">
-          </div>
-        </div>
-
-        <div class="ai-btn-row">
-          <button type="button" id="ai-save-config">Save AI Config</button>
-          <button type="button" class="primary" id="ai-batch-inspect">AI Deep Inspect Top Opportunities</button>
-        </div>
-        <label class="check"><input type="checkbox" id="ai-batch-force"> Re-inspect cards that already have an AI report</label>
-      </section>
-
-      <section class="panel" id="visual-search-panel">
-        <div class="head">
-          <h2>Visual Search Engine</h2>
-          <span class="pill" id="emb-stats-pill">0 cards indexed</span>
-        </div>
-        <p>Match any card photo against your library or jump to visually similar cards inside the inspector.</p>
-        <button type="button" class="wide" id="emb-index-btn">Build Visual Search Index</button>
-        <label class="check"><input type="checkbox" id="emb-force"> Rebuild embeddings for every card</label>
-
-        <label class="photo-drop" id="visual-dropzone" for="visual-photo-input">
-          <input type="file" id="visual-photo-input" accept="image/*">
-          <span class="photo-drop-title">Visual Photo Match</span>
-          <span class="photo-drop-sub">Drop a card photo here or click to pick an image</span>
-        </label>
-        <div id="visual-search-status"></div>
-        <div id="visual-search-results"></div>
-      </section>
-    </div>
 
     <div class="toolgrid">
       <section class="panel">
@@ -1353,7 +899,7 @@ button.ep-pill { cursor: pointer; }
   </div>
 </main>
 
-<!-- PRO GRADER INSPECTOR DRAWER -->
+<!-- CARD DRAWER -->
 <div id="shade"></div>
 <section id="detail" role="dialog" aria-label="Card">
   <div class="top">
@@ -1363,7 +909,6 @@ button.ep-pill { cursor: pointer; }
       <div class="code" id="dcode"></div>
       <div class="id" id="did"></div>
     </div>
-    <span id="dopp" class="pill gold" hidden></span>
     <span id="saved"></span>
     <button id="close" class="small" title="Close (Esc)">Close</button>
   </div>
@@ -1371,19 +916,12 @@ button.ep-pill { cursor: pointer; }
     <div class="showcase">
       <div class="stage-bar" id="stage-bar"></div>
       <div class="sides" id="sides"></div>
-      <div class="stage-caption" id="stage-caption" hidden></div>
     </div>
 
     <div class="icard triage-bar">
       <span class="icard-title">Triage</span>
       <div class="triage-btns" id="triagebar"></div>
     </div>
-
-    <div class="icard" id="ev-panel" hidden></div>
-
-    <div class="icard" id="ai-panel"></div>
-
-    <div id="insights" hidden></div>
 
     <div class="icard" id="loupe-panel" hidden>
       <div class="icard-head">
@@ -1402,8 +940,6 @@ button.ep-pill { cursor: pointer; }
 
     <div class="facts" id="facts"></div>
     <div id="notices"></div>
-    <div class="icard" id="dup-verify-panel" hidden></div>
-    <div class="icard" id="similar-panel" hidden></div>
 
     <div class="icard">
       <div class="icard-head" style="margin-bottom:8px">
@@ -1485,7 +1021,7 @@ function svgEl(tag, attrs) {
 
 const RARITIES = ["Common", "Uncommon", "Rare", "Very rare", "One of a kind"];
 const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error card", "Duplicate"];
-const TABS = ["discover", "scan", "cards", "sets", "tools"];
+const TABS = ["scan", "cards", "sets", "tools"];
 const TRIAGE_OPTIONS = [
   { value: "evaluate", label: "Evaluate" },
   { value: "rescan_600", label: "Rescan 600" },
@@ -1495,13 +1031,9 @@ const TRIAGE_OPTIONS = [
 ];
 const FILTER_CHIPS = [
   { key: "", label: "All", tone: "" },
-  { key: "opportunity", label: "Top Opportunities", tone: "gold" },
   { key: "aside", label: "Set Aside", tone: "crimson" },
   { key: "submit", label: "PSA Submit", tone: "" },
   { key: "rescan_600", label: "600 dpi Rescan", tone: "amber" },
-  { key: "high_series", label: "High Series / SP", tone: "gold" },
-  { key: "rookie_hof", label: "Rookies & HOF", tone: "gold" },
-  { key: "variation", label: "Variations", tone: "gold" },
   { key: "review", label: "Needs Look", tone: "amber" },
   { key: "undecided", label: "Duplicates", tone: "amber" }
 ];
@@ -1525,16 +1057,6 @@ let loupeSide = "front";
 let stageMode = "card";
 let overlayOn = false;
 let inspectCache = {};
-let aiInspectCache = {};
-let aiInspectLoading = {};
-let surfaceReliefState = {};
-let sweepFiles = [];
-let sweepUploading = false;
-let similarCache = {};
-let dupVerifyCache = {};
-let aiStatusData = null, aiStatusLoading = false;
-let lastJobWasRunning = false;
-let lastVisualPreviewUrl = null;
 let turns = {};
 let scannersLoaded = false, detectedScanners = [];
 let pollTimer = null, pollErrors = 0, lastJob = null, dismissed = 0, openedFailedJob = 0, toastTimer = null;
@@ -1542,12 +1064,11 @@ let asideBefore = null;
 let ticks = 0;
 
 function showTab(name) {
-  name = TABS.includes(name) ? name : "discover";
+  name = TABS.includes(name) ? name : "scan";
   store("tab", name);
   for (const panel of document.querySelectorAll(".view")) panel.hidden = panel.id !== "view-" + name;
   for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
   if (name === "scan" && state.scanner && !scannersLoaded) loadScanners(false);
-  if (name === "tools") loadAiStatus(false);
   window.scrollTo(0, 0);
 }
 function showCards(filter, search = "", batch = "", sort, setFilter = null) {
@@ -1592,74 +1113,10 @@ const moneyShort = amount => {
 const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("/").map(encodeURIComponent).join("/") +
   "?" + (width ? "w=" + width + "&" : "") + "t=" + (turns[card.card_id] || 0);
 const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${turns[card.card_id] || 0}`;
-const heatmapUrl = (card, side) => `/image/heatmap/${encodeURIComponent(card.card_id)}/${side}?t=${turns[card.card_id] || 0}`;
-const surfaceReliefUrl = card => `/image/surface_relief/${encodeURIComponent(card.card_id)}?t=${(surfaceReliefState[card.card_id]?.version || 0) + (turns[card.card_id] || 0)}`;
-const numOrNull = value => {
-  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-};
-const evNet = card => numOrNull(card && card.ev_net);
-const moneySigned = amount => {
-  const n = numOrNull(amount);
-  if (n === null) return "\u2014";
-  return (n > 0 ? "+" : n < 0 ? "-" : "") + money(Math.abs(n));
-};
-const EV_ACTIONS = {
-  submit_now: { label: "Submit Now", tone: "good" },
-  ai_inspect_first: { label: "AI Inspect First", tone: "gold" },
-  rescan_600: { label: "Rescan 600 dpi", tone: "warn" },
-  inspect_in_hand: { label: "Inspect in Hand", tone: "warn" },
-  sell_raw: { label: "Sell Raw", tone: "" },
-  hold_pc: { label: "Hold PC", tone: "" }
-};
 const STAGE_MODES = [
   { key: "card", label: "Card" },
-  { key: "centering", label: "Centring" },
-  { key: "heatmap", label: "Surface Heatmap" },
-  { key: "relief", label: "Raking Relief" }
+  { key: "centering", label: "Centring" }
 ];
-const formatMethodLabel = method => ({
-  classic: "Classic Border",
-  universal_frame: "Universal Frame",
-  reference_aligned: "Reference Aligned"
-}[method] || (method ? String(method).replaceAll("_", " ").replace(/\b[a-z]/g, c => c.toUpperCase()) : ""));
-const formatDefectType = type => String(type || "defect").replaceAll("_", " ").replace(/\b[a-z]/g, c => c.toUpperCase());
-const formatPct = val => {
-  const n = numOrNull(val);
-  if (n === null) return "";
-  return Math.round(n <= 1 ? n * 100 : n) + "%";
-};
-const cardHasRelief = card => !!(card && (card.has_surface_relief
-  || surfaceReliefState[card.card_id]?.has
-  || aiInspectCache[card.card_id]?.has_surface_relief));
-
-function fileToBase64Jpeg(file, maxDim = 1400, quality = 0.88) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read image file"));
-    reader.onload = () => {
-      const dataUrl = String(reader.result || "");
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
-          canvas.height = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
-          canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-          const encoded = canvas.toDataURL("image/jpeg", quality);
-          resolve(encoded.includes(",") ? encoded.split(",")[1] : encoded);
-        } catch {
-          resolve(dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl);
-        }
-      };
-      img.onerror = () => resolve(dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl);
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
-  });
-}
 
 // ---- card helpers ----
 const isRescan = card => card.duplicate === "rescan";
@@ -1683,18 +1140,7 @@ const scanLimits = card => [card.centring_grade && Number(card.centring_grade) <
 const WELL_KNOWN = "well-known player: check what this card sells for";
 const watched = card => (card.alert || "").split("; ").filter(reason => reason && (reason !== WELL_KNOWN || !card.price_product)).join("; ");
 
-const scarcityTags = card => Array.isArray(card.scarcity_tags) ? card.scarcity_tags.filter(Boolean) : [];
-const oppScore = card => Number(card.opportunity_score) || 0;
-const hasHighSeries = card => scarcityTags(card).some(t => /high\s*series|short\s*print|\bsp\b|semi[- ]?high|scarce|low\s*pop/i.test(t));
-const hasRookieHof = card => scarcityTags(card).some(t => /rookie|\brc\b|hof|hall\s*of\s*fame|star|legend|icon|mvp|watchlist/i.test(t))
-  || !!watched(card) || /rookie/i.test(card.category || "");
-const hasVariation = card => !!card.variation_hint
-  || scarcityTags(card).some(t => /var|error|err\b|cor\b|ucor|misprint|blank|tint|swap|promo|no\s*dot/i.test(t))
-  || /variation/i.test(card.price_note || "") || /error/i.test(card.category || "");
-const isRareSp = card => scarcityTags(card).length > 0 || !!card.variation_hint || ["Rare", "Very rare", "One of a kind"].includes(card.rarity);
-const isTopOpportunity = card => !isRescan(card) && card.triage !== "pass" && (oppScore(card) >= 35 || worthGrading(card));
 const cardUpside = card => {
-  if (card.upside_grade && parseFloat(card.upside_price) > 0) return { grade: card.upside_grade, price: parseFloat(card.upside_price) };
   if (card.judged_grade && parseFloat(card.judged_price) > 0) return { grade: card.judged_grade, price: parseFloat(card.judged_price) };
   if (card.long_grade && parseFloat(card.long_price) > 0) return { grade: card.long_grade, price: parseFloat(card.long_price) };
   const bg = bestGrade(card);
@@ -1710,16 +1156,11 @@ const gainTier = card => worthGrading(card) ? 3 : longShot(card) ? 2 : (gain(car
 const gainScore = card => worthGrading(card) ? gain(card) : longShot(card) ? gain10(card) : (gain(card) ?? gain10(card) ?? -1e9);
 
 const FILTER_TESTS = {
-  opportunity: isTopOpportunity,
   aside: toSetAside,
   submit: card => card.triage === "submit",
   rescan_600: card => card.triage === "rescan_600",
   evaluate: card => card.triage === "evaluate",
   pass: card => card.triage === "pass",
-  high_series: hasHighSeries,
-  rookie_hof: hasRookieHof,
-  variation: hasVariation,
-  rare_sp: isRareSp,
   review: needsLook,
   unread: card => !card.card_code && !card.identify_note,
   unidentified: card => !card.card_code,
@@ -1748,7 +1189,7 @@ async function refresh() {
   watchJob(state.job);
 }
 async function setting(name, value) {
-  try { await api("/api/settings", { [name]: value }); aiInspectCache = {}; await refresh(); } catch (error) { toast(error.message); }
+  try { await api("/api/settings", { [name]: value }); await refresh(); } catch (error) { toast(error.message); }
 }
 async function loadScanners(notifyUser) {
   if (!state.scanner) return;
@@ -1806,7 +1247,6 @@ function render() {
   $("library").textContent = state.library || "";
   const kept = cards.filter(card => !isRescan(card));
   renderSummary(kept);
-  renderDiscover(kept);
 
   const batches = [...new Set(cards.map(card => card.batch).filter(Boolean))];
   $("batches").replaceChildren(...batches.map(batch => h("option", { value: batch })));
@@ -1848,188 +1288,13 @@ function renderSummary(kept) {
   $("summary").textContent = kept.length ? `${kept.length.toLocaleString()} ${kept.length === 1 ? "card" : "cards"} \u00b7 ${money(value)}` : "No cards yet";
   const pills = [
     [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").scrollIntoView({ block: "start" }); }],
-    [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "opportunity")],
-    [kept.filter(isTopOpportunity).length, count => count === 1 ? "opportunity" : "opportunities", "gold", () => showCards("opportunity", "", "", "opportunity")],
+    [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "psa10")],
     [state.cards.filter(needsLook).length, count => count === 1 ? "needs look" : "need look", "warn", () => showCards("review")],
     [state.cards.filter(undecided).length, count => count === 1 ? "duplicate?" : "duplicates?", "warn", () => showCards("undecided")],
     [state.cards.filter(card => !card.card_code && !card.identify_note).length, () => "unread", "", () => showCards("unread")]
   ];
   $("stats").replaceChildren(...pills.filter(([count]) => count).map(([count, label, kind, onclick]) =>
     h("button", { className: "pill " + kind, onclick }, h("b", {}, String(count)), " " + label(count))));
-}
-
-// ---- Discover tab ----
-function renderDiscover(kept) {
-  const totalValue = kept.reduce((sum, card) => sum + worth(card), 0);
-  const identified = kept.filter(c => c.card_code).length;
-  const priced = kept.filter(c => bestGrade(c) || c.price_ungraded).length;
-  const batches = new Set(kept.map(c => c.batch).filter(Boolean)).size;
-  const topOpps = kept.filter(isTopOpportunity);
-  const submitCards = kept.filter(c => c.triage === "submit");
-  const rescanCards = kept.filter(c => c.triage === "rescan_600");
-  const asideCards = kept.filter(toSetAside);
-  const rareSpCards = kept.filter(isRareSp);
-
-  $("hero-value").textContent = money(totalValue);
-  $("hero-sub").textContent = kept.length
-    ? `${kept.length.toLocaleString()} ${kept.length === 1 ? "card" : "cards"} across ${batches} ${batches === 1 ? "box" : "boxes"} \u00b7 ${identified.toLocaleString()} identified \u00b7 ${priced.toLocaleString()} priced`
-    : "Scan a stack or import scans to start grading and valuing your collection";
-
-  const exportBtn = $("hero-export");
-  exportBtn.textContent = submitCards.length ? `Export PSA CSV (${submitCards.length})` : "Export PSA CSV";
-  exportBtn.style.borderColor = submitCards.length ? "var(--accent-ring)" : "";
-  exportBtn.style.color = submitCards.length ? "var(--accent)" : "";
-  exportBtn.style.background = submitCards.length ? "var(--accent-soft)" : "";
-
-  const submitUpside = submitCards.reduce((sum, c) => {
-    const up = cardUpside(c);
-    return sum + (up ? up.price : worth(c));
-  }, 0);
-  const asideValue = asideCards.reduce((sum, c) => sum + worth(c), 0);
-
-  $("hero-metrics").replaceChildren(
-    h("button", { className: "metric-btn", onclick: () => showCards("", "", "", "newest") },
-      h("span", { className: "m-label" }, h("span", { className: "dot" }), "Total Cards"),
-      h("span", { className: "m-num" }, kept.length.toLocaleString()),
-      h("span", { className: "m-sub" }, batches ? `${batches} ${batches === 1 ? "box" : "boxes"} catalogued` : "Ready to scan")),
-    h("button", { className: "metric-btn gold", onclick: () => showCards("opportunity", "", "", "opportunity") },
-      h("span", { className: "m-label" }, h("span", { className: "dot gold" }), "Top Opportunities"),
-      h("span", { className: "m-num" }, topOpps.length.toLocaleString()),
-      h("span", { className: "m-sub" }, topOpps.length ? "Ranked by score & upside" : "Score & price cards")),
-    h("button", { className: "metric-btn emerald", onclick: () => showCards("submit", "", "", "opportunity") },
-      h("span", { className: "m-label" }, h("span", { className: "dot emerald" }), "PSA Submit Queue"),
-      h("span", { className: "m-num" }, submitCards.length.toLocaleString()),
-      h("span", { className: "m-sub" }, submitUpside > 0 ? `Est. ${moneyShort(submitUpside)} graded` : "Ready for submission")),
-    h("button", { className: "metric-btn crimson", onclick: () => showCards("aside", "", "", "newest") },
-      h("span", { className: "m-label" }, h("span", { className: "dot crimson" }), "Set Aside"),
-      h("span", { className: "m-num" }, asideCards.length.toLocaleString()),
-      h("span", { className: "m-sub" }, asideValue > 0 ? `${moneyShort(asideValue)} raw value` : "All stacks sorted"))
-  );
-
-  // Top Opportunities horizontal showcase
-  const candidates = kept
-    .filter(c => c.triage !== "pass" && (oppScore(c) > 0 || worthGrading(c) || toSetAside(c) || scarcityTags(c).length > 0))
-    .sort((a, b) => (oppScore(b) - oppScore(a)) || (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)) || (worth(b) - worth(a)))
-    .slice(0, 14);
-  const oppIds = candidates.map(c => c.card_id);
-  $("opp-all").hidden = !kept.length;
-
-  if (!candidates.length) {
-    $("opp-rail").replaceChildren(
-      h("div", { className: "opp-empty" },
-        h("div", { style: "font-weight:650;color:var(--ink);margin-bottom:4px" }, kept.length ? "No scored opportunities yet" : "Your showcase is waiting"),
-        h("div", { style: "font-size:13px;margin-bottom:12px" }, kept.length
-          ? "Run Read, check and price in Tools to surface grading upside, high-series short prints, and variations."
-          : "Scan a stack of cards to automatically crop, identify, measure centring, and rank top grading opportunities."),
-        h("button", { className: "primary small", onclick: () => showTab(kept.length ? "tools" : "scan") }, kept.length ? "Open Tools" : "Scan a Stack"))
-    );
-  } else {
-    $("opp-rail").replaceChildren(h("div", { className: "opp-rail" }, ...candidates.map(card => {
-      const score = oppScore(card);
-      const tags = scarcityTags(card);
-      const up = cardUpside(card);
-      const rawVal = worth(card);
-      const gradeBadge = card.own_grade
-        ? h("span", { className: "float-grade mine" }, "My " + card.own_grade)
-        : card.scan_grade
-          ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : "") }, estimate(card))
-          : null;
-      const scoreBadge = score > 0
-        ? h("span", { className: "float-tag gold" }, `Score ${score}`)
-        : worthGrading(card) ? h("span", { className: "float-tag emerald" }, "Grade Play") : null;
-      const upsideText = up
-        ? (rawVal > 0 ? `Raw ${moneyShort(rawVal)} \u2192 PSA ${up.grade} ${moneyShort(up.price)}` : `PSA ${up.grade} ${moneyShort(up.price)}`)
-        : rawVal > 0 ? `Raw ${moneyShort(rawVal)}` : "";
-      const reason = card.opportunity_reason || card.variation_hint || card.set_aside || (worthGrading(card) ? `Est. +${moneyShort(gain(card))} after fee` : "");
-      const evVal = evNet(card);
-      const pillNodes = [];
-      if (card.ai_variation_status === "confirmed_error") pillNodes.push(h("span", { className: "badge emerald", title: card.ai_variation_evidence || "Confirmed error variation" }, "Error Confirmed"));
-      else if (card.ai_inspected) pillNodes.push(h("span", { className: "badge emerald", title: card.ai_summary || "AI inspected" }, "AI Verified"));
-      if (evVal !== null && evVal > 0) pillNodes.push(h("span", { className: "badge emerald", title: `Expected Net EV: ${moneySigned(evVal)}` }, `EV +${moneyShort(evVal)}`));
-      if (card.triage) pillNodes.push(h("span", { className: "badge " + (card.triage === "submit" ? "emerald" : card.triage === "rescan_600" ? "warn" : "gold") }, triageLabel(card.triage)));
-      if (tags.length) pillNodes.push(h("span", { className: "badge gold" }, tags[0]));
-      else if (card.variation_hint) pillNodes.push(h("span", { className: "badge gold" }, "Check variation"));
-
-      return h("button", { className: "opp-card", onclick: () => openDetail(card.card_id, oppIds) },
-        h("div", { className: "opp-stage" },
-          card.front_file ? h("img", { loading: "lazy", alt: "", src: imageUrl(card, "front", 420) }) : h("span", { className: "no-art" }, "No scan"),
-          scoreBadge,
-          gradeBadge),
-        h("div", { className: "opp-body" },
-          h("div", { className: "opp-name" }, card.player || card.card_id),
-          h("div", { className: "opp-sub" }, [card.year, card.brand, card.card_number && "#" + card.card_number].filter(Boolean).join(" ") || card.batch),
-          upsideText && h("div", { className: "opp-upside" }, upsideText),
-          reason && h("div", { className: "opp-reason" }, reason),
-          pillNodes.length > 0 && h("div", { className: "opp-tags" }, pillNodes.slice(0, 3)))
-      );
-    })));
-  }
-
-  // Grading Funnel Cards
-  const funnels = [
-    {
-      tone: "crimson",
-      title: "Set Aside",
-      count: asideCards.length,
-      desc: "Flagged cards waiting to be pulled from scanned boxes.",
-      meta: asideValue > 0 ? `${moneyShort(asideValue)} raw` : "Pull queue",
-      cta: "Review pulls \u2192",
-      onclick: () => showCards("aside", "", "", "newest")
-    },
-    {
-      tone: "emerald",
-      title: "PSA Submit Queue",
-      count: submitCards.length,
-      desc: "Cards triaged and staged for your next PSA submission.",
-      meta: submitUpside > 0 ? `Est. ${moneyShort(submitUpside)}` : "Submission ready",
-      cta: "Open queue \u2192",
-      csv: submitCards.length > 0,
-      onclick: () => showCards("submit", "", "", "opportunity")
-    },
-    {
-      tone: "amber",
-      title: "600 dpi Rescan Queue",
-      count: rescanCards.length,
-      desc: "High-upside cards flagged for sharper 600 dpi corner scans.",
-      meta: "High-res follow-up",
-      cta: "View rescans \u2192",
-      onclick: () => showCards("rescan_600", "", "", "opportunity")
-    },
-    {
-      tone: "gold",
-      title: "Rare & High-Series SPs",
-      count: rareSpCards.length,
-      desc: "High-series short prints, rookies, HOF stars, and variations.",
-      meta: "Scarcity signals",
-      cta: "Explore rare \u2192",
-      onclick: () => showCards("rare_sp", "", "", "opportunity")
-    }
-  ];
-  $("funnel-grid").replaceChildren(...funnels.map(item => {
-    const csvLink = item.csv
-      ? h("a", {
-        className: "btn small",
-        href: "/api/submission.csv",
-        download: "psa-submission.csv",
-        onclick: event => event.stopPropagation()
-      }, "CSV")
-      : null;
-    return h("div", {
-      className: "funnel-card " + item.tone,
-      role: "button",
-      tabIndex: 0,
-      onclick: item.onclick,
-      onkeydown: event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); item.onclick(); } }
-    },
-      h("div", { className: "funnel-top" },
-        h("span", { className: "funnel-title" }, h("span", { className: "dot " + item.tone }), item.title),
-        csvLink),
-      h("div", { className: "funnel-count" }, item.count.toLocaleString()),
-      h("div", { className: "funnel-desc" }, item.desc),
-      h("div", { className: "funnel-foot" },
-        h("span", {}, item.meta),
-        h("span", { className: "funnel-cta" }, item.cta)));
-  }));
 }
 
 // ---- Scan tab lists ----
@@ -2198,22 +1463,11 @@ function renderGrid() {
     && words.every(word => [
       card.card_id, card.card_code, card.card_number, card.player, card.player_position,
       card.team, card.brand, card.year, card.category, card.rarity, card.note,
-      card.triage, card.opportunity_reason, card.variation_hint, card.ai_summary,
-      card.ai_variation_status === "confirmed_error" ? "error confirmed" : "",
-      card.ai_inspected ? "ai verified" : "",
-      ...scarcityTags(card)
+      card.triage
     ].some(text => (text || "").toLowerCase().includes(word))));
 
   const grade = card => Number(card.own_grade || card.scan_grade || 0);
   const sorts = {
-    opportunity: (a, b) => (oppScore(b) - oppScore(a)) || (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)) || (worth(b) - worth(a)),
-    ev: (a, b) => {
-      const ea = evNet(a), eb = evNet(b);
-      if (ea === null && eb === null) return (oppScore(b) - oppScore(a)) || (gainScore(b) - gainScore(a));
-      if (ea === null) return 1;
-      if (eb === null) return -1;
-      return (eb - ea) || (oppScore(b) - oppScore(a));
-    },
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
     psa10: (a, b) => (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)),
@@ -2270,7 +1524,7 @@ function renderGrid() {
     : ["No cards yet.", h("button", { className: "primary", onclick: () => showTab("scan") }, "Scan a stack")]));
 }
 
-// Gallery-grade tile: dark-slate frame, floating top-right grade pill, at most 2 high-signal badges
+// A tile of the gallery: the card on a dark stage, its grade at the top right, and at most two badges
 function tile(card, listIds) {
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
@@ -2280,26 +1534,15 @@ function tile(card, listIds) {
 
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
-  else if (card.ai_variation_status === "confirmed_error") floatLeft = h("span", { className: "float-tag emerald", title: card.ai_variation_evidence || "Confirmed error variation" }, "Error \u2713");
   else if (card.triage === "rescan_600") floatLeft = h("span", { className: "float-tag amber", title: "600 dpi Rescan Queue" }, "600 dpi");
-  else if (oppScore(card) >= 65) floatLeft = h("span", { className: "float-tag gold", title: card.opportunity_reason || "High opportunity score" }, `\u2605 ${oppScore(card)}`);
-  else if (card.ai_inspected) floatLeft = h("span", { className: "float-tag emerald", title: card.ai_summary || "AI Verified" }, "AI \u2713");
 
-  // Strictly at most 2 high-signal badges: (1) highest-signal status/scarcity/opportunity + (2) value
+  // at most two badges: what most needs saying about the card, and what it is worth
   const badges = [];
-  const tags = scarcityTags(card);
-  const evVal = evNet(card);
   if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: card.set_aside }, "Set aside"));
-  else if (card.ai_variation_status === "confirmed_error") badges.push(h("span", { className: "badge emerald", title: card.ai_variation_evidence || "Confirmed error variation" }, "Error Confirmed"));
   else if (card.triage === "submit") badges.push(h("span", { className: "badge emerald" }, "PSA Submit"));
-  else if (evVal !== null && evVal > 0) badges.push(h("span", { className: "badge emerald", title: `Expected Net EV: ${moneySigned(evVal)}` }, `EV +${moneyShort(evVal)}`));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
-  else if (tags.length) badges.push(h("span", { className: "badge gold", title: tags.join(" \u00b7 ") }, tags[0]));
-  else if (card.variation_hint) badges.push(h("span", { className: "badge gold", title: card.variation_hint }, "Variation?"));
-  else if (card.ai_inspected) badges.push(h("span", { className: "badge emerald", title: card.ai_summary || "AI inspected" }, "AI Verified"));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
   else if (card.triage === "rescan_600") badges.push(h("span", { className: "badge warn" }, "Rescan 600"));
-  else if (oppScore(card) >= 35) badges.push(h("span", { className: "badge gold", title: card.opportunity_reason || "" }, `Opp ${oppScore(card)}`));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));
   else if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "Needs look"));
   else if (watched(card)) badges.push(h("span", { className: "badge alert", title: watched(card) }, "Watchlist"));
@@ -2321,7 +1564,7 @@ function tile(card, listIds) {
       h("div", { className: "badges" }, badges.slice(0, 2))));
 }
 
-// ---- Pro Grader Inspector Drawer ----
+// ---- the card drawer ----
 const current = () => (state.cards || []).find(card => card.card_id === selected);
 
 function openDetail(cardId, listIds) {
@@ -2331,9 +1574,6 @@ function openDetail(cardId, listIds) {
   lastSidesKey = "";
   lastLoupeKey = "";
   loupeSide = "front";
-  sweepFiles = [];
-  sweepUploading = false;
-  if (stageMode === "relief" && !cardHasRelief(current())) stageMode = "card";
   overlayOn = stageMode === "centering";
   $("edit-details").open = false;
   $("detail").style.display = "flex";
@@ -2341,16 +1581,11 @@ function openDetail(cardId, listIds) {
   $("saved").textContent = "";
   resetDeleteButton();
   fillDetail(true);
-  loadAiInspect(cardId);
-  const openedCard = current();
-  if (openedCard && openedCard.front_file && !similarCache[cardId]) loadSimilarCards(cardId, false);
 }
 function closeDetail() {
   selected = null;
   lastSidesKey = "";
   lastLoupeKey = "";
-  sweepFiles = [];
-  sweepUploading = false;
   $("detail").style.display = "none";
   $("shade").style.display = "none";
 }
@@ -2421,20 +1656,19 @@ function setStageMode(mode) {
   if (!card) return;
   renderStageSwitcher(card);
   renderStage(card);
-  if (stageMode === "card" || stageMode === "centering") loadOverlay(card);
+  loadOverlay(card);
 }
 
 function renderStageSwitcher(card) {
   const bar = $("stage-bar");
   if (!bar) return;
-  const hasRelief = cardHasRelief(card);
   const pills = h("div", { className: "stage-pills", role: "group", ariaLabel: "Inspection stage view" },
     ...STAGE_MODES.map(mode => {
       const btn = h("button", {
         type: "button",
         className: "stage-pill",
         onclick: () => setStageMode(mode.key)
-      }, mode.label, mode.key === "relief" && hasRelief && h("span", { className: "dot emerald", style: "margin-left:5px" }));
+      }, mode.label);
       btn.setAttribute("aria-pressed", String(stageMode === mode.key));
       return btn;
     }));
@@ -2442,142 +1676,18 @@ function renderStageSwitcher(card) {
   let rightBadge = null;
   if (stageMode === "centering") {
     const geom = inspectCache[inspectCacheKey(card)];
-    if (geom && geom.method) {
-      const conf = geom.confidence != null ? ` \u00b7 ${formatPct(geom.confidence)}` : "";
-      rightBadge = h("span", { className: "stage-method", title: `Detection method: ${geom.method}` }, formatMethodLabel(geom.method) + conf);
-    } else if (geom && !geom.measured) {
-      rightBadge = h("span", { className: "stage-method muted-pill" }, "Border not detected");
-    } else {
-      rightBadge = h("span", { className: "stage-method muted-pill" }, "Centring overlay");
-    }
-  } else if (stageMode === "heatmap") {
-    rightBadge = h("span", { className: "stage-method muted-pill" }, "Surface Defect Heatmap");
-  } else if (stageMode === "relief") {
-    rightBadge = h("span", { className: "stage-method" + (hasRelief ? "" : " muted-pill") },
-      hasRelief ? "Photometric Surface Relief" : "Upload 2\u20138 Angled Photos");
+    rightBadge = h("span", { className: "stage-method muted-pill" }, geom && !geom.measured ? "Border not detected" : "Centring overlay");
   }
   bar.replaceChildren(pills, rightBadge);
 }
 
 function renderStage(card) {
-  const hasRelief = cardHasRelief(card);
-  const reliefVer = surfaceReliefState[card.card_id]?.version || 0;
-  const reliefKey = stageMode === "relief" ? `|${hasRelief ? 1 : 0}|${reliefVer}|${sweepUploading ? 1 : 0}|${sweepFiles.length}` : "";
-  const sidesKey = `${card.card_id}|${stageMode}|${card.front_file || ""}|${card.back_file || ""}|${turns[card.card_id] || 0}${reliefKey}`;
-  const cap = $("stage-caption");
+  const sidesKey = `${card.card_id}|${stageMode}|${card.front_file || ""}|${card.back_file || ""}|${turns[card.card_id] || 0}`;
 
   if (sidesKey === lastSidesKey) return;
   lastSidesKey = sidesKey;
 
-  if (stageMode === "heatmap") {
-    $("sides").style.gridTemplateColumns = "";
-    $("sides").replaceChildren(...["front", "back"].map(side => {
-      const hasImg = !!card[side + "_file"];
-      let media;
-      if (hasImg) {
-        const src = heatmapUrl(card, side);
-        const wrap = h("div", { className: "scan-wrap" });
-        const img = h("img", {
-          alt: `${side} surface heatmap`,
-          title: "Click to inspect heatmap full resolution",
-          src,
-          onclick: () => openLightbox(src, `${card.player || card.card_id} \u2014 ${side} surface heatmap`),
-          onerror: () => {
-            wrap.replaceWith(h("div", { className: "none" }, `Surface heatmap unavailable (${side})`));
-          }
-        });
-        wrap.append(img);
-        media = wrap;
-      } else {
-        media = h("div", { className: "none" }, `No ${side} scan`);
-      }
-      const tools = h("div", { className: "tools" },
-        h("span", { style: "text-transform:capitalize;font-weight:600" }, `${side} heatmap`));
-      return h("div", { className: "side" }, media, tools);
-    }));
-    cap.hidden = false;
-    cap.textContent = "Surface defect heatmap highlights localized scratches, creases, stains, and print anomalies.";
-    return;
-  }
-
-  if (stageMode === "relief") {
-    $("sides").style.gridTemplateColumns = "1fr";
-    const sweepData = surfaceReliefState[card.card_id]?.sweep || aiInspectCache[card.card_id]?.surface_sweep || null;
-    const makeUploader = compact => {
-      const fileInput = h("input", {
-        type: "file",
-        accept: "image/*",
-        multiple: true,
-        onchange: event => {
-          const picked = Array.from(event.target.files || []);
-          sweepFiles = picked.slice(0, 8);
-          if (picked.length > 8) toast("Using first 8 angled photos (max 8)");
-          lastSidesKey = "";
-          renderStage(card);
-        }
-      });
-      const validCount = sweepFiles.length >= 2 && sweepFiles.length <= 8;
-      const countText = sweepFiles.length
-        ? `${sweepFiles.length} photo${sweepFiles.length === 1 ? "" : "s"} selected` + (sweepFiles.length < 2 ? " (pick at least 2)" : "")
-        : (compact ? "Update relief map with 2\u20135 angled photos" : "Pick 2\u20135 angled photos (up to 8) under raking light");
-      return h("div", { className: "sweep-drop" + (compact ? " compact" : "") },
-        !compact && h("div", { style: "font-weight:700;font-size:14px" }, "Raking-Light Surface Relief"),
-        h("p", {}, compact
-          ? "Capture a fresh raking-light sweep to refresh creases, indents, and gloss maps."
-          : "Upload 2\u20138 photos tilted slightly under directional light. Photometric stereo reconstructs creases, surface indents, and gloss uniformity invisible to flat scanners."),
-        h("div", { className: "sweep-controls" },
-          h("label", { className: "sweep-file-label" }, fileInput, sweepFiles.length ? `Change photos (${sweepFiles.length})` : "Choose angled photos"),
-          h("button", {
-            type: "button",
-            className: "primary small",
-            disabled: !validCount || sweepUploading,
-            onclick: () => uploadSurfaceSweep(card.card_id)
-          }, sweepUploading ? "Analyzing ..." : "Analyze Surface Sweep")),
-        h("span", { style: "font-size:11.5px;color:rgba(255,255,255,.58)" }, countText));
-    };
-
-    const children = [];
-    if (hasRelief) {
-      const src = surfaceReliefUrl(card);
-      const wrap = h("div", { className: "scan-wrap" });
-      const img = h("img", {
-        alt: "Photometric surface relief map",
-        title: "Click to inspect relief map full resolution",
-        src,
-        onclick: () => openLightbox(src, `${card.player || card.card_id} \u2014 Raking Surface Relief`),
-        onerror: () => {
-          surfaceReliefState[card.card_id] = { has: false, version: reliefVer + 1 };
-          card.has_surface_relief = false;
-          lastSidesKey = "";
-          renderStageSwitcher(card);
-          renderStage(card);
-        }
-      });
-      wrap.append(img);
-      children.push(wrap);
-
-      if (sweepData) {
-        const metrics = [
-          numOrNull(sweepData.surface_score) !== null && `Surface ${Number(sweepData.surface_score).toFixed(1)}/10`,
-          numOrNull(sweepData.gloss_uniformity) !== null && `Gloss ${formatPct(sweepData.gloss_uniformity)}`,
-          numOrNull(sweepData.scratch_index) !== null && `Scratch idx ${Number(sweepData.scratch_index).toFixed(2)}`,
-          numOrNull(sweepData.frame_count) !== null && `${sweepData.frame_count} frames`
-        ].filter(Boolean);
-        if (metrics.length) children.push(h("div", { className: "relief-metrics" }, ...metrics.map(m => h("span", { className: "pill" }, m))));
-      }
-      children.push(makeUploader(true));
-    } else {
-      children.push(makeUploader(false));
-    }
-    $("sides").replaceChildren(h("div", { className: "relief-stage" }, ...children));
-    cap.hidden = !hasRelief;
-    cap.textContent = (sweepData && sweepData.summary) || "Photometric surface relief map reconstructed from angled raking-light frames.";
-    return;
-  }
-
-  // Standard Card or Centring mode
   $("sides").style.gridTemplateColumns = "";
-  cap.hidden = true;
   $("sides").replaceChildren(...["front", "back"].map(side => {
     const hasImg = !!card[side + "_file"];
     const media = hasImg
@@ -2611,41 +1721,6 @@ function renderStage(card) {
       ]);
     return h("div", { className: "side" }, media, tools);
   }));
-}
-
-async function uploadSurfaceSweep(cardId) {
-  if (sweepUploading || sweepFiles.length < 2) return;
-  sweepUploading = true;
-  lastSidesKey = "";
-  const active = current();
-  if (active && active.card_id === cardId) renderStage(active);
-  try {
-    const frames = await Promise.all(sweepFiles.slice(0, 8).map(file => fileToBase64Jpeg(file, 1400, 0.88)));
-    const resp = await api(`/api/card/${encodeURIComponent(cardId)}/surface_sweep`, { frames });
-    const prevVer = surfaceReliefState[cardId]?.version || 0;
-    surfaceReliefState[cardId] = {
-      has: true,
-      version: prevVer + 1,
-      sweep: resp.surface_sweep || resp.sweep || resp.analysis || resp
-    };
-    const found = (state.cards || []).find(c => c.card_id === cardId);
-    if (found) found.has_surface_relief = true;
-    delete aiInspectCache[cardId];
-    sweepFiles = [];
-    toast("Surface relief map generated");
-    await refresh();
-    if (selected === cardId) loadAiInspect(cardId);
-  } catch (error) {
-    toast(error.message);
-  } finally {
-    sweepUploading = false;
-    lastSidesKey = "";
-    const now = current();
-    if (now && now.card_id === cardId) {
-      renderStageSwitcher(now);
-      renderStage(now);
-    }
-  }
 }
 
 async function loadOverlay(card) {
@@ -2726,8 +1801,7 @@ function drawOverlay(data, card) {
   const tbPct = data.top_ratio != null
     ? `${Math.round((data.top_ratio <= 1 ? data.top_ratio * 100 : data.top_ratio))}/${100 - Math.round((data.top_ratio <= 1 ? data.top_ratio * 100 : data.top_ratio))}`
     : (card.centering_top_bottom || "");
-  const methodTag = data.method ? ` \u00b7 ${formatMethodLabel(data.method)}` : "";
-  hud.textContent = `L/R ${lrPct || `${l}/${r}px`} (${l}px / ${r}px) \u00b7 T/B ${tbPct || `${t}/${b}px`} (${t}px / ${b}px)${methodTag}`;
+  hud.textContent = `L/R ${lrPct || `${l}/${r}px`} (${l}px / ${r}px) \u00b7 T/B ${tbPct || `${t}/${b}px`} (${t}px / ${b}px)`;
   hud.classList.add("on");
 }
 
@@ -2848,7 +1922,7 @@ function renderLadder(card) {
     { key: "psa10", grade: "10", label: "PSA 10", price: parseFloat(card.price_psa10) || 0 }
   ];
   const maxPrice = Math.max(...tiers.map(t => t.price), 0);
-  const upsideG = String(card.upside_grade || card.long_grade || "");
+  const upsideG = String(card.long_grade || "");
   const judgedG = String(card.judged_grade || "");
 
   const rungs = tiers.map(tier => {
@@ -2893,450 +1967,12 @@ function renderLadder(card) {
     lookup);
 }
 
-function renderInsights(card) {
-  const score = oppScore(card);
-  const tags = scarcityTags(card);
-  const reason = card.opportunity_reason || "";
-  const hint = card.variation_hint || "";
-  const box = $("insights");
-  if (!score && !tags.length && !reason && !hint) {
-    box.hidden = true;
-    box.replaceChildren();
-    return;
-  }
-  box.hidden = false;
-  box.className = "insight-box";
-  box.replaceChildren(
-    (score > 0 || tags.length > 0) && h("div", { className: "insight-tags" },
-      score > 0 && h("span", { className: "badge gold" }, `Opportunity ${score}/100`),
-      ...tags.map(tag => h("span", { className: "badge gold" }, tag))),
-    reason && h("div", { className: "insight-reason" }, reason),
-    hint && h("div", { className: "variation-callout" }, h("b", {}, "Variation check: "), hint)
-  );
-}
-
-function renderEvPanel(card) {
-  const panel = $("ev-panel");
-  const cached = aiInspectCache[card.card_id];
-  const ev = (cached && cached.ev) || (cached && cached.report && cached.report.ev) || {};
-  const probs = ev.grade_probs || (cached && cached.report && cached.report.grade_probs) || card.grade_probs || null;
-  const net = numOrNull(ev.expected_net_ev ?? ev.ev_net ?? card.ev_net);
-  const expVal = numOrNull(ev.expected_graded_value ?? ev.ev_expected_value ?? card.ev_expected_value);
-  const likely = numOrNull(ev.most_likely_grade ?? ev.ev_likely_grade ?? card.ev_likely_grade);
-  const probProf = numOrNull(ev.prob_profitable ?? ev.ev_prob_profitable ?? card.ev_prob_profitable);
-  const downside = numOrNull(ev.downside_risk ?? ev.ev_downside_risk ?? card.ev_downside_risk);
-  const action = ev.recommended_action || ev.ev_action || card.ev_action || "";
-  const reason = ev.action_reason || ev.ev_action_reason || card.ev_action_reason || "";
-
-  if (!probs && net === null && !action) {
-    panel.hidden = true;
-    panel.replaceChildren();
-    return;
-  }
-  panel.hidden = false;
-
-  const actMeta = EV_ACTIONS[action] || (action ? { label: action.replaceAll("_", " "), tone: "" } : null);
-  const actionPill = actMeta ? h("span", { className: "pill " + actMeta.tone }, actMeta.label) : null;
-
-  const kpis = [
-    h("div", { className: "ev-kpi" },
-      h("span", { className: "ev-kpi-label" }, "Expected Net EV"),
-      h("span", { className: "ev-kpi-val " + (net !== null && net > 0 ? "pos" : "neg") }, moneySigned(net))),
-    h("div", { className: "ev-kpi" },
-      h("span", { className: "ev-kpi-label" }, "Profitable Odds"),
-      h("span", { className: "ev-kpi-val " + (probProf !== null ? (probProf >= 0.6 ? "pos" : probProf >= 0.35 ? "gold" : "neg") : "neg") },
-        probProf !== null ? Math.round((probProf <= 1 ? probProf * 100 : probProf)) + "%" : "\u2014")),
-    h("div", { className: "ev-kpi" },
-      h("span", { className: "ev-kpi-label" }, "Most Likely"),
-      h("span", { className: "ev-kpi-val " + (likely >= 9 ? "pos" : likely === 8 ? "gold" : "") },
-        likely ? `PSA ${likely}` : "\u2014")),
-    h("div", { className: "ev-kpi", title: downside !== null ? `Downside risk: ${moneySigned(-Math.abs(downside))}` : "" },
-      h("span", { className: "ev-kpi-label" }, expVal !== null ? "Exp. Graded Val" : "Downside Risk"),
-      h("span", { className: "ev-kpi-val" }, expVal !== null ? money(expVal) : (downside !== null ? moneySigned(-Math.abs(downside)) : "\u2014")))
-  ];
-
-  let barsNode = null;
-  if (probs && typeof probs === "object") {
-    const grades = ["6", "7", "8", "9", "10"];
-    const entries = grades.map(g => {
-      const raw = numOrNull(probs[g] ?? probs[Number(g)]);
-      const p = raw === null ? 0 : (raw > 1 ? raw / 100 : raw);
-      return { grade: g, p: Math.max(0, Math.min(1, p)) };
-    });
-    const maxP = Math.max(...entries.map(e => e.p), 0.01);
-    const scaleTop = Math.max(maxP, 0.45);
-    const peakGrade = likely ? String(likely) : (entries.reduce((best, cur) => cur.p > best.p ? cur : best, entries[0]).grade);
-    barsNode = h("div", { className: "prob-bars" }, ...entries.map(entry => {
-      const pct = Math.round(entry.p * 100);
-      const fillH = entry.p > 0 ? Math.max(5, Math.round((entry.p / scaleTop) * 100)) : 2;
-      const isPeak = entry.grade === peakGrade && entry.p > 0;
-      const isHigh = !isPeak && entry.p >= maxP * 0.72 && entry.p >= 0.18;
-      return h("div", {
-        className: "prob-col" + (isPeak ? " peak" : isHigh ? " high" : ""),
-        title: `PSA ${entry.grade}: ${pct}% probability`
-      },
-        h("span", { className: "prob-pct" }, `${pct}%`),
-        h("div", { className: "prob-track" }, h("div", { className: "prob-fill", style: `height:${fillH}%` })),
-        h("span", { className: "prob-lbl" }, `PSA ${entry.grade}`));
-    }));
-  }
-
-  panel.replaceChildren(
-    h("div", { className: "icard-head" },
-      h("span", { className: "icard-title" }, "Probabilistic EV & Grade Odds"),
-      actionPill),
-    h("div", { className: "ev-kpis" }, ...kpis),
-    barsNode,
-    reason && h("div", { className: "ev-reason" }, reason)
-  );
-}
-
-async function loadAiInspect(cardId) {
-  if (!cardId || aiInspectCache[cardId] !== undefined) return;
-  try {
-    const resp = await api(`/api/card/${encodeURIComponent(cardId)}/ai_inspect`);
-    aiInspectCache[cardId] = resp;
-    if (resp && resp.has_surface_relief) {
-      const prev = surfaceReliefState[cardId]?.version || 0;
-      surfaceReliefState[cardId] = { has: true, version: prev, sweep: resp.surface_sweep || surfaceReliefState[cardId]?.sweep };
-    }
-    if (selected === cardId) {
-      const card = current();
-      if (card) {
-        renderStageSwitcher(card);
-        renderEvPanel(card);
-        renderAiPanel(card);
-      }
-    }
-  } catch {
-    // Endpoint unavailable or not yet inspected — leave graceful empty state
-  }
-}
-
-async function runAiInspect(cardId, force = false) {
-  if (!cardId || aiInspectLoading[cardId]) return;
-  aiInspectLoading[cardId] = true;
-  const active = current();
-  if (active && active.card_id === cardId) renderAiPanel(active);
-  try {
-    const resp = await api(`/api/card/${encodeURIComponent(cardId)}/ai_inspect`, { force: !!force });
-    aiInspectCache[cardId] = resp;
-    if (resp && resp.has_surface_relief) {
-      const prev = surfaceReliefState[cardId]?.version || 0;
-      surfaceReliefState[cardId] = { has: true, version: prev, sweep: resp.surface_sweep || surfaceReliefState[cardId]?.sweep };
-    }
-    toast(resp && resp.report && /vlm/i.test(resp.report.mode || "") ? "AI Deep Inspect complete (VLM)" : "AI Deep Inspect complete (Offline CV)");
-    await refresh();
-  } catch (error) {
-    toast(error.message);
-  } finally {
-    aiInspectLoading[cardId] = false;
-    const now = current();
-    if (now && now.card_id === cardId) {
-      renderEvPanel(now);
-      renderAiPanel(now);
-    }
-  }
-}
-
-function renderAiPanel(card) {
-  const panel = $("ai-panel");
-  const cached = aiInspectCache[card.card_id];
-  const report = (cached && cached.report) || null;
-  const busy = !!aiInspectLoading[card.card_id];
-  const hasReport = !!report || !!card.ai_inspected;
-
-  const modeRaw = (report && report.mode) || card.ai_mode || "";
-  const isVlm = /vlm/i.test(modeRaw);
-  const modePill = hasReport
-    ? h("span", {
-        className: "pill " + (isVlm ? "good" : "gold"),
-        title: report ? [report.provider, report.model, report.fallback_reason].filter(Boolean).join(" \u00b7 ") : ""
-      }, isVlm ? "VLM" : "Offline CV")
-    : null;
-
-  const inspectBtn = h("button", {
-    type: "button",
-    className: hasReport ? "small" : "primary small",
-    disabled: busy,
-    onclick: () => runAiInspect(card.card_id, hasReport)
-  }, busy && h("span", { className: "spinner", style: "width:12px;height:12px" }),
-    busy ? "Inspecting ..." : (hasReport ? "Re-Inspect" : "AI Deep Inspect"));
-
-  const headLeft = h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" },
-    h("span", { className: "icard-title" }, "AI Deep Inspect & Variation Verifier"),
-    modePill);
-
-  if (!hasReport) {
-    panel.replaceChildren(
-      h("div", { className: "icard-head", style: "margin-bottom:6px" }, headLeft, inspectBtn),
-      h("div", { className: "ai-empty" },
-        h("span", {}, "Inspect full card + 4 magnified corners for creases, surface scratches, sub-scores, and automated error/variation verification.")));
-    return;
-  }
-
-  const children = [h("div", { className: "icard-head" }, headLeft, inspectBtn)];
-
-  // 4 compact sub-score meters (1..10 scale)
-  if (report) {
-    const scores = [
-      ["Surface", numOrNull(report.surface_score)],
-      ["Corners", numOrNull(report.corners_score)],
-      ["Edges", numOrNull(report.edges_score)],
-      ["Eye Appeal", numOrNull(report.centering_eye_appeal)]
-    ].filter(([, val]) => val !== null);
-    if (scores.length) {
-      children.push(h("div", { className: "subscore-grid" }, ...scores.map(([lbl, val]) => {
-        const clamped = Math.max(0, Math.min(10, val));
-        const tone = clamped >= 8.5 ? "" : clamped >= 7.5 ? "gold" : clamped >= 6.5 ? "warn" : "alert";
-        return h("div", { className: "subscore-item" },
-          h("div", { className: "subscore-top" },
-            h("span", {}, lbl),
-            h("span", { className: "subscore-num" }, `${clamped.toFixed(1)}`, h("span", { className: "muted", style: "font-size:10.5px;font-weight:500" }, "/10"))),
-          h("div", { className: "subscore-bar" }, h("i", { className: tone, style: `width:${Math.round(clamped * 10)}%` })));
-      })));
-    }
-  }
-
-  // Prominent Variation Verification callout
-  const varStatus = (report && report.variation_status) || card.ai_variation_status || "";
-  const varEvidence = (report && report.variation_evidence) || card.ai_variation_evidence || "";
-  const varLabel = (report && report.variation_label) || "";
-  const varConf = report && numOrNull(report.variation_confidence);
-  if (["confirmed_error", "corrected_standard", "inconclusive"].includes(varStatus) || varEvidence) {
-    const varMeta = {
-      confirmed_error: { cls: "confirmed", badge: "emerald", title: "Confirmed Error" },
-      corrected_standard: { cls: "standard", badge: "", title: "Corrected Standard" },
-      inconclusive: { cls: "inconclusive", badge: "warn", title: "Inconclusive" }
-    }[varStatus] || { cls: "", badge: "gold", title: "Variation Check" };
-    children.push(h("div", { className: "ai-variation " + varMeta.cls },
-      h("div", { className: "ai-var-head" },
-        h("span", { className: "badge " + varMeta.badge }, varMeta.title),
-        varLabel && h("b", {}, varLabel),
-        varConf !== null && h("span", { className: "muted num", style: "font-size:11.5px;margin-left:auto" }, `${formatPct(varConf)} confidence`)),
-      varEvidence && h("div", {}, varEvidence)));
-  }
-
-  // Grader summary
-  const summaryText = (report && report.overall_summary) || card.ai_summary || "";
-  if (summaryText) children.push(h("div", { className: "ai-summary" }, summaryText));
-
-  // Detected defects list with severity chips
-  if (report && Array.isArray(report.defects)) {
-    if (report.defects.length) {
-      children.push(h("div", { className: "defect-list" }, ...report.defects.map(defect => {
-        const sev = String(defect.severity || "minor").toLowerCase();
-        const sevCls = sev === "major" ? "alert" : sev === "moderate" ? "gold" : "";
-        const loc = [defect.side, defect.region].filter(Boolean).join(" \u00b7 ");
-        return h("div", { className: "defect-row" },
-          h("span", { className: "badge " + sevCls, style: "text-transform:capitalize;flex:none" }, sev),
-          h("div", { className: "defect-body" },
-            h("div", { className: "defect-meta" },
-              h("span", { className: "defect-type" }, formatDefectType(defect.type)),
-              loc && h("span", { className: "defect-loc" }, loc)),
-            defect.summary && h("div", { className: "muted", style: "font-size:12px" }, defect.summary)));
-      })));
-    } else {
-      children.push(h("div", { className: "muted", style: "font-size:12px;margin-top:8px" }, "No significant surface, corner, or edge defects flagged."));
-    }
-  } else if (!report && card.ai_inspected) {
-    children.push(h("div", { className: "muted", style: "font-size:12px;margin-top:6px" }, "Loading full inspection report ..."));
-  }
-
-  // Subtle model / fallback metadata
-  const metaBits = [
-    report && report.model && `Model: ${report.model}`,
-    (report && report.inspected_at || card.ai_inspected_at) && `Inspected ${(report?.inspected_at || card.ai_inspected_at).slice(0, 16).replace("T", " ")}`
-  ].filter(Boolean);
-  if (report && report.fallback_reason && !isVlm) {
-    children.push(h("div", { className: "ai-fallback" }, `Fallback note: ${report.fallback_reason}`));
-  }
-  if (metaBits.length) {
-    children.push(h("div", { className: "ai-fallback" }, metaBits.join(" \u00b7 ")));
-  }
-
-  panel.replaceChildren(...children);
-}
-
-function findDuplicateLink(card) {
-  if (card.same_as) return { targetCardId: card.card_id, peerId: card.same_as, isChild: true };
-  const child = (state.cards || []).find(other => other.same_as === card.card_id);
-  if (child) return { targetCardId: child.card_id, peerId: child.card_id, isChild: false };
-  return null;
-}
-
-async function verifyDuplicate(targetCardId) {
-  if (!targetCardId) return;
-  dupVerifyCache[targetCardId] = { ...(dupVerifyCache[targetCardId] || {}), loading: true, error: "" };
-  const active = current();
-  if (active) renderDupVerify(active);
-  try {
-    const resp = await api("/api/duplicates/verify", { card_id: targetCardId });
-    dupVerifyCache[targetCardId] = { loading: false, comparison: resp.comparison || resp, error: "" };
-  } catch (error) {
-    dupVerifyCache[targetCardId] = { loading: false, comparison: null, error: error.message };
-    toast(error.message);
-  }
-  const now = current();
-  if (now) renderDupVerify(now);
-}
-
-function renderDupVerify(card) {
-  const panel = $("dup-verify-panel");
-  const link = findDuplicateLink(card);
-  if (!link) {
-    panel.hidden = true;
-    panel.replaceChildren();
-    return;
-  }
-  panel.hidden = false;
-  const entry = dupVerifyCache[link.targetCardId] || {};
-  const cmp = entry.comparison || null;
-
-  const peerAnchor = h("a", {
-    href: "#",
-    onclick: event => { event.preventDefault(); openDetail(link.peerId); }
-  }, link.peerId);
-
-  const btn = h("button", {
-    type: "button",
-    className: cmp ? "small" : "primary small",
-    disabled: !!entry.loading,
-    onclick: () => verifyDuplicate(link.targetCardId)
-  }, entry.loading && h("span", { className: "spinner", style: "width:12px;height:12px" }),
-    entry.loading ? "Verifying ..." : (cmp ? "Re-Verify" : "Verify Same Physical Card"));
-
-  const children = [
-    h("div", { className: "icard-head", style: cmp || entry.error ? "" : "margin-bottom:4px" },
-      h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" },
-        h("span", { className: "icard-title" }, "Physical Card Micro-Fingerprint"),
-        h("span", { className: "muted", style: "font-size:12px" }, "vs ", peerAnchor)),
-      btn)
-  ];
-
-  if (!cmp && !entry.error) {
-    children.push(h("div", { className: "muted", style: "font-size:12.5px" },
-      "Compares ORB keypoint geometry, border cut offsets, and 4-corner micro-textures to tell a rescan of the same physical card apart from a distinct 2nd copy."));
-  } else if (entry.error) {
-    children.push(h("div", { className: "notice warn" }, entry.error));
-  } else if (cmp) {
-    const verdictMeta = {
-      same_physical_card: { label: "Same Physical Card \u2014 Rescan", tone: "warn" },
-      different_copy: { label: "Distinct 2nd Copy", tone: "good" },
-      different_card: { label: "Different Card", tone: "alert" },
-      inconclusive: { label: "Inconclusive", tone: "" }
-    }[cmp.verdict] || { label: String(cmp.verdict || "Checked").replaceAll("_", " "), tone: "" };
-
-    const metrics = [
-      numOrNull(cmp.confidence) !== null && `Confidence ${formatPct(cmp.confidence)}`,
-      numOrNull(cmp.visual_similarity) !== null && `Visual ${formatPct(cmp.visual_similarity)}`,
-      numOrNull(cmp.micro_match_score) !== null && `Micro-match ${formatPct(cmp.micro_match_score)}`,
-      numOrNull(cmp.inlier_matches) !== null && `${cmp.inlier_matches} inliers`
-    ].filter(Boolean);
-
-    const quickApply = link.isChild && cmp.verdict === "same_physical_card" && card.duplicate !== "rescan"
-      ? h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "rescan" }) }, "Mark as rescan")
-      : (link.isChild && cmp.verdict === "different_copy" && card.duplicate !== "copy"
-        ? h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "copy" }) }, "Mark as another copy")
-        : null);
-
-    children.push(h("div", { className: "dup-verify" },
-      h("div", { className: "dup-verify-top" },
-        h("span", { className: "pill " + verdictMeta.tone }, verdictMeta.label),
-        quickApply),
-      metrics.length > 0 && h("div", { className: "dup-metrics" }, ...metrics.map(m => h("span", { className: "badge" }, m))),
-      cmp.reason && h("div", { className: "dup-reason" }, cmp.reason)));
-  }
-
-  panel.replaceChildren(...children);
-}
-
-async function loadSimilarCards(cardId, force = false) {
-  if (!cardId) return;
-  if (!force && similarCache[cardId] && (similarCache[cardId].loaded || similarCache[cardId].loading)) return;
-  similarCache[cardId] = { loaded: false, loading: true, matches: [], error: "" };
-  const active = current();
-  if (active && active.card_id === cardId) renderSimilarPanel(active);
-  try {
-    const data = await api(`/api/card/${encodeURIComponent(cardId)}/similar?top_k=6`);
-    const raw = Array.isArray(data) ? data : (data.matches || data.similar || data.results || []);
-    const matches = raw.filter(m => m && m.card_id && m.card_id !== cardId);
-    similarCache[cardId] = { loaded: true, loading: false, matches, error: "" };
-  } catch (error) {
-    similarCache[cardId] = { loaded: true, loading: false, matches: [], error: error.message };
-  }
-  const now = current();
-  if (now && now.card_id === cardId) renderSimilarPanel(now);
-}
-
-function makeVisualMatchCard(match, navIds) {
-  const libCard = (state.cards || []).find(c => c.card_id === match.card_id) || {};
-  const frontFile = libCard.front_file || match.front_file || "";
-  const thumbSrc = frontFile ? imageUrl({ card_id: match.card_id, front_file: frontFile }, "front", 200) : "";
-  const simPct = formatPct(match.similarity);
-  const player = match.player || libCard.player || match.card_id;
-  const sub = [match.year || libCard.year, match.brand || libCard.brand, (match.card_number || libCard.card_number) && "#" + (match.card_number || libCard.card_number)].filter(Boolean).join(" ") || match.card_id;
-  return h("button", {
-    type: "button",
-    className: "sim-card",
-    title: `${player} (${sub})${simPct ? " \u2014 " + simPct + " match" : ""}`,
-    onclick: () => openDetail(match.card_id, navIds)
-  },
-    h("div", { className: "sim-stage" },
-      thumbSrc ? h("img", { loading: "lazy", alt: "", src: thumbSrc }) : h("span", { className: "no-art" }, "No scan"),
-      simPct && h("span", { className: "sim-pct" }, simPct)),
-    h("div", { className: "sim-info" },
-      h("div", { className: "sim-name" }, player),
-      h("div", { className: "sim-sub" }, sub)));
-}
-
-function renderSimilarPanel(card) {
-  const panel = $("similar-panel");
-  if (!card.front_file) {
-    panel.hidden = true;
-    panel.replaceChildren();
-    return;
-  }
-  panel.hidden = false;
-  const entry = similarCache[card.card_id] || { loaded: false, loading: false, matches: [], error: "" };
-  const btn = h("button", {
-    type: "button",
-    className: "small",
-    disabled: entry.loading,
-    onclick: () => loadSimilarCards(card.card_id, true)
-  }, entry.loading ? "Searching ..." : (entry.loaded ? "Refresh" : "Find Similar"));
-
-  let body;
-  if (entry.loading) {
-    body = h("div", { className: "muted", style: "font-size:12px" }, "Searching visual embeddings ...");
-  } else if (entry.matches.length) {
-    const navIds = [card.card_id, ...entry.matches.map(m => m.card_id)];
-    body = h("div", { className: "similar-strip" }, ...entry.matches.map(m => makeVisualMatchCard(m, navIds)));
-  } else if (entry.loaded) {
-    body = h("div", { className: "ai-empty" },
-      h("span", {}, entry.error ? `Visual search unavailable (${entry.error}).` : "No indexed visual matches yet. Build the Visual Search Index in Tools."),
-      h("button", { type: "button", className: "small", onclick: () => { closeDetail(); showTab("tools"); } }, "Open Tools"));
-  } else {
-    body = h("div", { className: "muted", style: "font-size:12px" }, "Click Find Similar to search visually matching cards across your library.");
-  }
-
-  panel.replaceChildren(
-    h("div", { className: "icard-head" },
-      h("span", { className: "icard-title" }, "Visually Similar Cards"),
-      btn),
-    body);
-}
-
 function fillDetail(fields) {
   const card = current();
   if (!card) return;
   $("dcode").textContent = card.player || "Not identified";
   $("did").textContent = [[card.year, card.brand, card.card_number && "#" + card.card_number].filter(Boolean).join(" "), card.team,
     card.batch, place(card) && place(card) + " in its stack"].filter(Boolean).join(" \u00b7 ");
-  const score = oppScore(card);
-  $("dopp").hidden = !score;
-  $("dopp").textContent = `Opp ${score}`;
-
   $("dmeta").textContent = [
     card.card_id,
     card.card_code,
@@ -3351,10 +1987,10 @@ function fillDetail(fields) {
   $("prev").disabled = index <= 0;
   $("next").disabled = index < 0 || index >= list.length - 1;
 
-  // Showcase stage with View Switcher (avoid recreating images during polls)
+  // the two sides of the card (the images are not made again at every poll)
   renderStageSwitcher(card);
   renderStage(card);
-  if (stageMode === "card" || stageMode === "centering") loadOverlay(card);
+  loadOverlay(card);
 
   // Quick Triage Bar
   const curTriage = card.triage || "";
@@ -3369,14 +2005,9 @@ function fillDetail(fields) {
     return btn;
   }));
 
-  renderEvPanel(card);
-  renderAiPanel(card);
-  renderInsights(card);
   renderLoupe(card);
   renderCenteringBars(card);
   renderLadder(card);
-  renderDupVerify(card);
-  renderSimilarPanel(card);
 
   const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code && !isRescan(other)).length : 0;
   const facts = [
@@ -3454,11 +2085,7 @@ async function save(changes) {
   try {
     replaceCard(await api("/api/card/" + encodeURIComponent(cardId), changes));
     if (selected === cardId) $("saved").textContent = "Saved";
-    if (REFRESH_FIELDS.some(field => field in changes)) {
-      delete aiInspectCache[cardId];
-      await refresh();
-      if (selected === cardId) loadAiInspect(cardId);
-    }
+    if (REFRESH_FIELDS.some(field => field in changes)) await refresh();
   } catch (error) {
     if (selected === cardId) $("saved").textContent = "Not saved";
     toast(error.message);
@@ -3471,8 +2098,6 @@ function replaceCard(card) {
   render();
 }
 function clearCardInspectCaches(cardId) {
-  delete aiInspectCache[cardId];
-  delete similarCache[cardId];
   for (const key of Object.keys(inspectCache)) {
     if (key.startsWith(cardId + "|")) delete inspectCache[key];
   }
@@ -3517,228 +2142,6 @@ async function remeasureCard() {
   finally { $("remeasure").disabled = false; }
 }
 
-// ---- Tools: Local Apple Silicon AI & Visual Search Engine ----
-async function loadAiStatus(notifyUser = false) {
-  if (aiStatusLoading) return;
-  aiStatusLoading = true;
-  $("ai-refresh").disabled = true;
-  try {
-    const data = await api("/api/ai/status");
-    if (!data.embeddings) {
-      try { data.embeddings = await api("/api/embeddings/stats"); } catch {}
-    }
-    aiStatusData = data;
-    renderAiStatus(data);
-    if (notifyUser) toast("AI engine status refreshed");
-  } catch (error) {
-    $("ai-status-summary").textContent = "AI status endpoint unavailable";
-    if (notifyUser) toast(error.message);
-  } finally {
-    aiStatusLoading = false;
-    $("ai-refresh").disabled = false;
-  }
-}
-
-function renderAiStatus(data) {
-  const hw = data.hardware || {};
-  const recObj = hw.recommended_mlx || hw.mlx_recommendation || data.mlx_recommendation || {};
-  const recModel = recObj.model || hw.recommended_mlx_model || data.recommended_mlx_model || "";
-  const recLabel = recObj.label || "";
-  const recNote = recObj.ram_note || recObj.reason || "";
-  const setupCmd = data.mlx_setup_command || data.setup_command || recObj.setup_command || "";
-  const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
-  const reachable = endpoints.filter(ep => ep && ep.reachable);
-  const clouds = data.cloud_providers || {};
-  const cloudReady = Object.entries(clouds).filter(([, on]) => !!on).map(([k]) => k);
-  const cfg = data.config || {};
-  const emb = data.embeddings || {};
-
-  // Header status summary & inspected pill
-  if (reachable.length) {
-    const first = reachable[0];
-    $("ai-status-summary").textContent = `Local ${first.kind || "VLM"} ready (${first.latency_ms != null ? Math.round(first.latency_ms) + " ms" : first.url})`;
-  } else if (cloudReady.length) {
-    $("ai-status-summary").textContent = `Cloud AI ready (${cloudReady.join(", ")})`;
-  } else {
-    $("ai-status-summary").textContent = "No live VLM detected \u2014 using Offline CV fallback";
-  }
-
-  const inspectedCount = numOrNull(data.inspected_count);
-  $("ai-inspected-pill").hidden = inspectedCount === null;
-  if (inspectedCount !== null) {
-    $("ai-inspected-pill").className = "pill " + (inspectedCount > 0 ? "good" : "");
-    $("ai-inspected-pill").textContent = `${inspectedCount} AI inspected`;
-  }
-
-  // Hardware banner
-  const cpuText = (hw.cpu_brand || [hw.os, hw.arch].filter(Boolean).join(" ") || "Host CPU").trim();
-  const ramNum = numOrNull(hw.ram_gb);
-  const ramText = ramNum !== null && ramNum > 0 ? `${Math.round(ramNum)} GB` : "";
-  $("ai-hw-label").textContent = [cpuText, ramText].filter(Boolean).join(" \u00b7 ");
-  $("ai-hw-badge").hidden = !hw.os && !hw.arch;
-  $("ai-hw-badge").className = "pill " + (hw.is_apple_silicon ? "good" : "");
-  $("ai-hw-badge").textContent = hw.is_apple_silicon ? "Apple Silicon" : [hw.os, hw.arch].filter(Boolean).join(" ");
-
-  if (recModel) {
-    $("ai-mlx-rec").replaceChildren(
-      "Recommended local MLX: ",
-      h("b", {}, recLabel ? `${recLabel} (${recModel})` : recModel),
-      recNote ? ` \u2014 ${recNote}` : "");
-  } else {
-    $("ai-mlx-rec").textContent = recNote || "Configure a local OpenAI-compatible VLM server or cloud API key.";
-  }
-
-  $("ai-cmd-box").hidden = !setupCmd;
-  $("ai-mlx-cmd").textContent = setupCmd;
-
-  // Local endpoints badges (click to apply into config form)
-  $("ai-endpoints").replaceChildren(...endpoints.map(ep => {
-    const online = !!ep.reachable;
-    const hostPort = (ep.url || "").replace(/^https?:\/\//, "");
-    const firstModel = Array.isArray(ep.models) && ep.models.length ? ep.models[0] : "";
-    const lat = online && ep.latency_ms != null ? ` ${Math.round(ep.latency_ms)}ms` : "";
-    return h("button", {
-      type: "button",
-      className: "ep-pill" + (online ? " online" : ""),
-      title: online
-        ? `${ep.url}${firstModel ? " \u2014 " + firstModel : ""} (click to use)`
-        : `${ep.url} \u2014 offline (click to select URL)`,
-      onclick: () => {
-        if (ep.kind && Array.from($("ai-provider").options).some(o => o.value === ep.kind)) $("ai-provider").value = ep.kind;
-        if (ep.url) $("ai-url").value = ep.url;
-        if (firstModel) $("ai-model").value = firstModel;
-        toast(`Selected ${ep.kind || hostPort} \u2014 click Save AI Config to apply`);
-      }
-    },
-      h("span", { className: "dot " + (online ? "emerald" : "") }),
-      `${ep.kind || hostPort}${lat}`);
-  }));
-
-  // Cloud provider badges
-  const cloudNames = [["openai", "OpenAI"], ["anthropic", "Anthropic"], ["gemini", "Gemini"]];
-  $("ai-cloud-providers").replaceChildren(...cloudNames.map(([key, label]) => {
-    const ready = !!clouds[key];
-    return h("span", {
-      className: "ep-pill" + (ready ? " online" : ""),
-      title: ready ? `${label} API key detected in environment` : `${label} API key not set`
-    }, h("span", { className: "dot " + (ready ? "emerald" : "") }), `${label}: ${ready ? "Key set" : "Not set"}`);
-  }));
-
-  // Populate inline config form without interrupting active typing
-  if (document.activeElement !== $("ai-provider") && cfg.provider) {
-    if (Array.from($("ai-provider").options).some(o => o.value === cfg.provider)) $("ai-provider").value = cfg.provider;
-  }
-  if (document.activeElement !== $("ai-url") && cfg.url !== undefined) $("ai-url").value = cfg.url || "";
-  if (document.activeElement !== $("ai-model") && (cfg.inspect_model !== undefined || cfg.model !== undefined)) {
-    $("ai-model").value = cfg.inspect_model || cfg.model || "";
-  }
-  if (document.activeElement !== $("ai-min-score") && cfg.auto_inspect_min_score !== undefined) {
-    $("ai-min-score").value = cfg.auto_inspect_min_score;
-  }
-
-  // Embeddings stats pill
-  const idxCount = numOrNull(emb.indexed) ?? 0;
-  const embParts = [`${idxCount.toLocaleString()} ${idxCount === 1 ? "card" : "cards"} indexed`];
-  if (emb.backend) embParts.push(emb.backend);
-  if (emb.dim) embParts.push(`${emb.dim}d`);
-  $("emb-stats-pill").textContent = embParts.join(" \u00b7 ");
-  $("emb-stats-pill").className = "pill " + (idxCount > 0 ? "good" : "");
-}
-
-async function saveAiConfig() {
-  $("ai-save-config").disabled = true;
-  try {
-    const payload = {
-      provider: $("ai-provider").value,
-      url: $("ai-url").value.trim(),
-      model: $("ai-model").value.trim(),
-      auto_inspect_min_score: Math.max(0, Math.min(100, Number($("ai-min-score").value) || 0))
-    };
-    const resp = await api("/api/ai/config", payload);
-    if (resp && resp.hardware) renderAiStatus(resp);
-    else await loadAiStatus(false);
-    toast("AI configuration saved");
-  } catch (error) {
-    toast(error.message);
-  } finally {
-    $("ai-save-config").disabled = false;
-  }
-}
-
-async function runBatchAiInspect() {
-  const minScore = Number($("ai-min-score").value);
-  const payload = {
-    min_score: minScore > 0 ? minScore : 35,
-    limit: 25,
-    force: $("ai-batch-force").checked
-  };
-  if ($("tbatch").value) payload.box = $("tbatch").value;
-  try {
-    const resp = await api("/api/ai/batch_inspect", payload);
-    if (resp && resp.state && resp.number !== undefined) watchJob(resp);
-    else {
-      toast(resp && resp.message ? resp.message : "Batch AI inspection finished");
-      aiInspectCache = {};
-      await refresh();
-      loadAiStatus(false);
-    }
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
-async function buildEmbeddingIndex() {
-  $("emb-index-btn").disabled = true;
-  try {
-    const resp = await api("/api/embeddings/index", { force: $("emb-force").checked });
-    similarCache = {};
-    if (resp && resp.state && resp.number !== undefined) {
-      watchJob(resp);
-    } else {
-      const count = numOrNull(resp && (resp.indexed ?? resp.total ?? resp.count));
-      toast(count !== null ? `Visual search index ready (${count} cards)` : "Visual search index built");
-      await loadAiStatus(false);
-    }
-  } catch (error) {
-    toast(error.message);
-  } finally {
-    $("emb-index-btn").disabled = !!(lastJob && lastJob.state === "running");
-  }
-}
-
-async function searchByPhoto(file) {
-  if (!file) return;
-  if (lastVisualPreviewUrl) URL.revokeObjectURL(lastVisualPreviewUrl);
-  const previewUrl = URL.createObjectURL(file);
-  lastVisualPreviewUrl = previewUrl;
-  $("visual-search-status").replaceChildren(
-    h("div", { className: "vsearch-preview" },
-      h("img", { src: previewUrl, alt: "Uploaded query card" }),
-      h("div", { style: "display:flex;align-items:center;gap:8px" },
-        h("span", { className: "spinner" }),
-        h("span", {}, `Matching ${file.name} against library ...`))));
-  $("visual-search-results").replaceChildren();
-  try {
-    const image_b64 = await fileToBase64Jpeg(file, 1024, 0.88);
-    const data = await api("/api/embeddings/search", { image_b64, top_k: 8 });
-    const matches = Array.isArray(data) ? data : (data.matches || data.results || []);
-    $("visual-search-status").replaceChildren(
-      h("div", { className: "vsearch-preview" },
-        h("img", { src: previewUrl, alt: "Query card" }),
-        h("div", {},
-          h("b", { style: "color:var(--ink)" }, `${matches.length} visual ${matches.length === 1 ? "match" : "matches"}`),
-          h("div", {}, matches.length ? "Click any match to inspect it in the drawer." : "Build the Visual Search Index above first, then try again."))));
-    if (matches.length) {
-      const navIds = matches.map(m => m.card_id);
-      $("visual-search-results").replaceChildren(
-        h("div", { className: "vsearch-grid" }, ...matches.map(m => makeVisualMatchCard(m, navIds))));
-    }
-  } catch (error) {
-    $("visual-search-status").replaceChildren(h("div", { className: "notice warn", style: "margin-top:10px" }, error.message));
-    toast(error.message);
-  }
-}
-
 // ---- jobs ----
 function watchJob(job) {
   lastJob = job;
@@ -3763,13 +2166,7 @@ function watchJob(job) {
     $("jobclose").style.display = job.state === "running" ? "none" : "inline-flex";
   }
   const running = !!job && job.state === "running";
-  if (lastJobWasRunning && !running) {
-    aiInspectCache = {};
-    similarCache = {};
-    if (!$("view-tools").hidden) loadAiStatus(false);
-  }
-  lastJobWasRunning = running;
-  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "ai-batch-inspect", "emb-index-btn"]) {
+  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup"]) {
     if ($(id)) $(id).disabled = running;
   }
   $("scan").disabled = running || !state.scanner;
@@ -3796,34 +2193,6 @@ async function run(path, options) {
 }
 
 // ---- event wiring ----
-$("hero-scan").onclick = () => { showTab("scan"); $("batch").focus(); };
-$("opp-all").onclick = () => showCards("opportunity", "", "", "opportunity");
-$("ai-refresh").onclick = () => loadAiStatus(true);
-$("ai-copy-cmd").onclick = () => {
-  const cmd = $("ai-mlx-cmd").textContent;
-  if (!cmd) return;
-  navigator.clipboard.writeText(cmd).then(() => toast("Copied mlx-vlm launch command"), () => toast("Could not copy command"));
-};
-$("ai-save-config").onclick = saveAiConfig;
-$("ai-batch-inspect").onclick = runBatchAiInspect;
-$("emb-index-btn").onclick = buildEmbeddingIndex;
-$("visual-photo-input").addEventListener("change", event => {
-  const file = event.target.files && event.target.files[0];
-  if (file) searchByPhoto(file);
-  event.target.value = "";
-});
-$("visual-dropzone").addEventListener("dragover", event => {
-  event.preventDefault();
-  $("visual-dropzone").classList.add("drag");
-});
-$("visual-dropzone").addEventListener("dragleave", () => $("visual-dropzone").classList.remove("drag"));
-$("visual-dropzone").addEventListener("drop", event => {
-  event.preventDefault();
-  $("visual-dropzone").classList.remove("drag");
-  const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
-  if (file) searchByPhoto(file);
-});
-
 $("scan").onclick = async () => {
   store("batch", $("batch").value.trim());
   store("resolution", $("resolution").value);
@@ -3906,7 +2275,7 @@ refresh().then(() => {
   $("folder").value = remember("folder", "");
   $("resolution").value = remember("resolution", String(state.defaults.resolution || 300));
   updateScanMode();
-  showTab(remember("tab", "discover"));
+  showTab(remember("tab", "scan"));
 }).catch(error => toast(error.message));
 </script>
 </body>

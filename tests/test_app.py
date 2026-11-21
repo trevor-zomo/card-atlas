@@ -686,6 +686,10 @@ def test_index_html_api_and_field_contract():
     app_source = (app.INDEX_FILE.parent.parent / "app.py").read_text()
     for endpoint in static_endpoints:
         assert endpoint in app_source, f"{endpoint} referenced in index.html but missing from app.py"
+    # nothing of the grades and scores that were not measured is shown, nor asked for
+    for gone in ("ai_inspect", "/api/ai/", "/api/embeddings", "surface_sweep", "surface_relief", "/image/heatmap",
+                 "opportunity", "scarcity_tags", "variation_hint", "upside_grade", "ev_net", "grade_probs"):
+        assert gone not in html, gone
 
 
 def _encode_card(color):
@@ -740,37 +744,15 @@ def test_optional_bearer_token_protects_lan_server(library):
         srv.server_close()
 
 
-def test_triage_bulk_endpoint_and_card_view_rarity_fields(server, library, monkeypatch):
+def test_triage_bulk_endpoint(server, library, monkeypatch):
     # clean_field validation for triage
     for valid in ("", "evaluate", "rescan_600", "submit", "pass", "SUBMIT"):
         assert app.clean_field("triage", valid) == valid.lower()
     with pytest.raises(app.ApiError):
         app.clean_field("triage", "invalid_stage")
 
-    # Seed a high-upside pre-1980 vintage card so card_view populates rarity + opportunity fields
-    columns, rows = app.read_catalogue(library)
-    rows[0].update(
-        year="1975", brand="TOPPS MINI", card_number="590", player="CESAR CEDENO",
-        card_code="1975-TOPPSMINI-590-CEDENO", card_size="mini",
-        centering_worst="57", condition_grade="9",
-        price_ungraded="2.38", price_psa9="1495.00",
-    )
-    rows[1].update(
-        year="1981", brand="FLEER", card_number="87", player="GRAIG NETTLES",
-        card_code="1981-FLEER-87-NETTLES", price_ungraded="2.73", price_dearest="11.42",
-    )
-    app.write_catalogue(library, columns, rows)
-
     status, state = call(server + "/api/state")
-    assert status == 200
-    cedeno, nettles = state["cards"][0], state["cards"][1]
-    assert cedeno["opportunity_score"] >= 80
-    assert "PSA 9" in cedeno["opportunity_reason"]
-    assert "Vintage Mini" in cedeno["scarcity_tags"] and "Low-Pop Multiplier" in cedeno["scarcity_tags"]
-    assert cedeno["upside_grade"] == "9" and cedeno["upside_price"] == "1495.00"
-    assert cedeno["triage"] == ""
-    assert "Variation / Error" in nettles["scarcity_tags"]
-    assert "Craig" in nettles["variation_hint"]
+    assert status == 200 and state["cards"][0]["triage"] == ""
 
     # Single-card triage edit and bulk POST /api/triage
     status, updated = call(server + "/api/card/box01-0001", {"triage": "evaluate"})
@@ -821,14 +803,13 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
     (library / "images/box01/box01-0003_back.jpg").unlink()
     assert call(server + "/image/corner/box01-0003/back/tl")[0] == 404
 
-    # Inspect endpoint: measured front returns pixel borders & 0..100 ratios with method & confidence
+    # Inspect endpoint: measured front returns pixel borders & 0..100 ratios
     status, geom = call(server + "/api/card/box01-0001/inspect")
     assert status == 200
     assert geom == {
         "measured": True, "width": 750, "height": 1050,
         "left": 30, "right": 50, "top": 40, "bottom": 40,
         "left_ratio": 37.5, "top_ratio": 50.0,
-        "method": "classic", "confidence": 1.0,
     }
     assert call(server + "/api/card/box01-9999/inspect")[0] == 404
 
@@ -873,364 +854,28 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
     assert parsed[0]["note"] == "clean corners"
 
 
-def _make_gradient_border_card(left=32, right=52, top=46, bottom=54, size=(500, 700)):
-    """Multi-colour smooth gradient border where classic plain-border centering returns None."""
-    import cv2
-    import numpy as np
-
-    w, h = size
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    xn, yn = xx / max(1, w - 1), yy / max(1, h - 1)
-    arr = np.zeros((h, w, 3), dtype=np.float32)
-    arr[:, :, 0] = 35.0 + 200.0 * yn
-    arr[:, :, 1] = 70.0 + 135.0 * (1.0 - np.abs(2.0 * xn - 1.0))
-    arr[:, :, 2] = 220.0 - 175.0 * yn
-    img = np.clip(arr, 0, 255).astype(np.uint8)
-    pw, ph = w - left - right, h - top - bottom
-    pic = np.zeros((ph, pw, 3), dtype=np.uint8)
-    pic[: ph // 2] = (85, 140, 205)
-    pic[ph // 2 :] = (55, 120, 62)
-    cv2.circle(pic, (pw // 2, ph // 2), min(pw, ph) // 4, (220, 65, 55), -1)
-    cv2.rectangle(pic, (pw // 6, ph // 8), (pw // 3, ph // 4), (240, 205, 45), -1)
-    img[top : h - bottom, left : w - right] = pic
-    return Image.fromarray(img)
-
-
-def _encode_pil_jpeg(img, quality=92):
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, "JPEG", quality=quality, dpi=(300, 300))
-    return buf.getvalue()
-
-
-def test_state_ev_ai_summary_and_universal_centering_fallback(server, library):
-    from card_grading import ai_inspect, centering
-
-    # Classic vs universal=True on non-plain gradient-border card
-    grad = _make_gradient_border_card(left=32, right=52, top=46, bottom=54)
-    assert centering.measure_centering(grad) is None
-    uni = centering.measure_centering(grad, universal=True)
-    assert uni is not None
-    assert abs(uni.left - 32) <= 4 and abs(uni.right - 52) <= 4
-    assert abs(uni.top - 46) <= 4 and abs(uni.bottom - 54) <= 4
-
-    # Seed priced card so EV fields populate, and verify /api/state does NOT create sqlite files
-    columns, rows = app.read_catalogue(library)
-    rows[0].update(
-        year="1981", brand="FLEER", card_number="57", player="NOLAN RYAN",
-        card_code="1981-FLEER-57-RYAN", centering_worst="55", condition_grade="9",
-        price_ungraded="12.00", price_psa8="30.00", price_psa9="120.00", price_psa10="500.00",
-    )
-    app.write_catalogue(library, columns, rows)
-
-    status, state = call(server + "/api/state")
-    assert status == 200
-    assert not (library / ai_inspect.DB_FILE).exists()
-    card0 = state["cards"][0]
-    for key in (
-        "ev_net", "ev_expected_value", "ev_likely_grade", "ev_prob_profitable",
-        "ev_downside_risk", "ev_action", "ev_action_reason", "grade_probs",
-        "ai_inspected", "ai_mode", "ai_defects_count", "ai_summary",
-        "ai_variation_status", "ai_variation_evidence", "ai_inspected_at",
-        "has_surface_relief",
-    ):
-        assert key in card0, f"missing {key} on /api/state card"
-    assert isinstance(card0["ev_likely_grade"], int) and 6 <= card0["ev_likely_grade"] <= 10
-    assert isinstance(card0["grade_probs"], dict) and set(card0["grade_probs"]) == {"6", "7", "8", "9", "10"}
-    assert card0["ev_action"] in ai_inspect.RECOMMENDED_ACTIONS
-    assert card0["ai_inspected"] is False
-    assert card0["has_surface_relief"] is False
-
-    # Replace card 2 front with a gradient-border card so GET /api/card/<id>/inspect falls back to universal centering
-    grad.save(library / "images/box01/box01-0002_front.jpg", dpi=(300, 300))
-    status, geom = call(server + "/api/card/box01-0002/inspect")
-    assert status == 200
-    assert geom["measured"] is True
-    assert geom["method"] == "universal_frame"
-    assert 0.3 <= geom["confidence"] <= 1.0
-    assert abs(geom["left"] - 32) <= 4 and abs(geom["right"] - 52) <= 4
-    assert "left_ratio" in geom and "top_ratio" in geom
-
-
-def test_ai_inspect_endpoints_and_batch_job(server, library, monkeypatch):
-    from card_grading import ai_inspect, local_ai
-
-    for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(local_ai, "discover_ai_endpoints", lambda *args, **kwargs: [])
-
-    # Seed card 1 with a valuable profile so batch_inspect picks it up
+def test_the_scores_that_were_not_measured_are_gone(server, library):
+    """Nothing is sent of the grade odds, opportunity scores and prices that were made up, and their routes are gone."""
     columns, rows = app.read_catalogue(library)
     rows[0].update(
         year="1975", brand="TOPPS MINI", card_number="590", player="CESAR CEDENO",
-        card_code="1975-TOPPSMINI-590-CEDENO", card_size="mini",
-        centering_worst="56", condition_grade="9",
-        price_ungraded="3.00", price_psa9="1200.00",
+        card_code="1975-TOPPSMINI-590-CEDENO", card_size="mini", centering_worst="57", condition_grade="9",
+        price_ungraded="2.38", price_psa9="1495.00",
     )
     app.write_catalogue(library, columns, rows)
-
-    # GET before inspecting returns report=None without creating sqlite
-    status, before = call(server + "/api/card/box01-0001/ai_inspect")
-    assert status == 200
-    assert before["ok"] is True and before["card_id"] == "box01-0001"
-    assert before["report"] is None
-    assert before["ev"]["most_likely_grade"] in range(6, 11)
-    assert before["has_surface_relief"] is False
-    assert before["surface_sweep"] is None
-    assert not (library / ai_inspect.DB_FILE).exists()
-
-    # POST runs offline_cv fallback + vision_pro surface anomaly detection and persists report
-    status, created = call(server + "/api/card/box01-0001/ai_inspect", {})
-    assert status == 200
-    assert created["ok"] is True and created["card_id"] == "box01-0001"
-    assert created["report"]["mode"] == "offline_cv"
-    assert created["report"]["cached"] is False
-    assert created["surface"]["mode"] == "standalone_cv"
-    assert 1.0 <= created["surface"]["surface_score"] <= 10.0
-    assert created["card"]["ai_inspected"] is True
-    assert created["card"]["ai_mode"] == "offline_cv"
-
-    # GET now hits the SQLite inspection cache
-    status, cached = call(server + "/api/card/box01-0001/ai_inspect")
-    assert status == 200
-    assert cached["report"] is not None
-    assert cached["report"]["mode"] == "offline_cv"
-    assert cached["report"]["card_id"] == "box01-0001"
-
-    # Second POST without force returns cached=True
-    status, again = call(server + "/api/card/box01-0001/ai_inspect", {"force": False})
-    assert status == 200 and again["report"]["cached"] is True
-
-    # /api/state now reflects ai_inspected=True for card 1
     state = call(server + "/api/state")[1]
-    assert state["cards"][0]["ai_inspected"] is True
-    assert state["cards"][1]["ai_inspected"] is False
+    for card in state["cards"]:
+        gone = [field for field in card if field.startswith(("ev_", "ai_")) or field in (
+            "opportunity_score", "opportunity_reason", "scarcity_tags", "variation_hint", "upside_grade",
+            "upside_price", "has_surface_relief", "grade_probs")]
+        assert not gone, gone
 
-    # Batch inspect background job
-    status, job_start = call(server + "/api/ai/batch_inspect", {"min_score": 0, "limit": 5, "box": "box01"})
-    assert status == 200 and job_start["state"] == "running"
-    job = wait_for_job(server)
-    assert job["state"] == "done" and "AI inspected" in job["message"]
-    assert call(server + "/api/card/box01-0002/ai_inspect")[1]["report"] is not None
-
-    # Error handling: missing card and invalid provider
-    assert call(server + "/api/card/box01-9999/ai_inspect")[0] == 404
-    assert call(server + "/api/card/box01-0001/ai_inspect", {"provider": "unknown_provider"})[0] == 400
-
-
-def test_heatmap_and_surface_sweep_endpoints(server, library):
-    import numpy as np
-
-    # Heatmap JPEG with ETag + 304 Not Modified and disk caching under .thumbs/
-    hm_url = server + "/image/heatmap/box01-0001/front"
-    with urllib.request.urlopen(hm_url) as response:
-        assert response.status == 200
-        assert response.headers.get("Content-Type") == "image/jpeg"
-        etag = response.headers.get("ETag")
-        assert etag
-        with Image.open(io.BytesIO(response.read())) as img:
-            assert img.format == "JPEG" and img.width > 0 and img.height > 0
-    assert (library / ".thumbs" / "heatmap_box01-0001_front.jpg").is_file()
-
-    req_304 = urllib.request.Request(hm_url, headers={"If-None-Match": etag})
-    with pytest.raises(urllib.error.HTTPError) as exc:
-        urllib.request.urlopen(req_304)
-    assert exc.value.code == 304
-
-    assert call(server + "/image/heatmap/box01-0001/side")[0] == 400
-    assert call(server + "/image/heatmap/box01-9999/front")[0] == 404
-
-    # Surface relief returns 404 before a sweep is uploaded
-    assert call(server + "/image/surface_relief/box01-0001")[0] == 404
-    # Validation: < 2 frames or invalid base64 rejected with 400
-    assert call(server + "/api/card/box01-0001/surface_sweep", {"frames": []})[0] == 400
-    assert call(server + "/api/card/box01-0001/surface_sweep", {"frames": ["only-one"]})[0] == 400
-    assert call(server + "/api/card/box01-0001/surface_sweep", {"frames": ["bad!!!", "bad!!!"]})[0] == 400
-    assert call(server + "/api/card/box01-9999/surface_sweep", {"frames": ["a", "b"]})[0] == 404
-
-    # Build 3 synthetic angle-lit frames (base card + shifting glare gradient)
-    base = np.asarray(make_card((170, 50, 50), size=(300, 420), left=20, right=20), dtype=np.float32)
-    yy, xx = np.mgrid[0:420, 0:300].astype(np.float32)
-    frames_b64 = []
-    for idx, shift in enumerate((-1.0, 0.0, 1.0)):
-        glare = 12.0 * shift * ((xx / 300.0) - 0.5) + 6.0 * ((yy / 420.0) - 0.5)
-        lit = Image.fromarray(np.clip(base + glare[:, :, None], 0, 255).astype(np.uint8))
-        encoded = base64.b64encode(_encode_pil_jpeg(lit)).decode("ascii")
-        if idx == 0:
-            encoded = "data:image/jpeg;base64," + encoded
-        frames_b64.append(encoded)
-
-    status, swept = call(server + "/api/card/box01-0001/surface_sweep", {"frames": frames_b64})
-    assert status == 200
-    assert swept["ok"] is True and swept["card_id"] == "box01-0001"
-    assert swept["relief_url"] == "/image/surface_relief/box01-0001"
-    assert swept["sweep"]["frame_count"] == 3
-    assert "relief_jpeg" not in swept["sweep"]
-    assert (library / ".surface" / "box01-0001_relief.jpg").is_file()
-    assert (library / ".surface" / "box01-0001_sweep.json").is_file()
-
-    # GET /image/surface_relief/<id> returns 200 JPEG + ETag / 304
-    relief_url = server + "/image/surface_relief/box01-0001"
-    with urllib.request.urlopen(relief_url) as response:
-        assert response.status == 200
-        assert response.headers.get("Content-Type") == "image/jpeg"
-        relief_etag = response.headers.get("ETag")
-        assert relief_etag
-        with Image.open(io.BytesIO(response.read())) as img:
-            assert img.format == "JPEG"
-    req_relief_304 = urllib.request.Request(relief_url, headers={"If-None-Match": relief_etag})
-    with pytest.raises(urllib.error.HTTPError) as exc:
-        urllib.request.urlopen(req_relief_304)
-    assert exc.value.code == 304
-
-    # /api/state and GET /api/card/<id>/ai_inspect now report has_surface_relief=True & saved sweep
-    state = call(server + "/api/state")[1]
-    assert state["cards"][0]["has_surface_relief"] is True
-    assert state["cards"][1]["has_surface_relief"] is False
-    ai_get = call(server + "/api/card/box01-0001/ai_inspect")[1]
-    assert ai_get["has_surface_relief"] is True
-    assert ai_get["surface_sweep"]["frame_count"] == 3
-
-
-def test_embeddings_index_search_similar_and_duplicates_verify(server, library):
-    from card_grading import embeddings
-
-    # GET /api/embeddings/stats before indexing must NOT create embeddings.sqlite
-    status, empty_stats = call(server + "/api/embeddings/stats")
-    assert status == 200
-    assert empty_stats["ok"] is True and empty_stats["indexed"] == 0 and empty_stats["total_cards"] == 0
-    assert not (library / embeddings.INDEX_FILE).exists()
-
-    # POST /api/embeddings/index (sync=True) indexes all 3 cards inline
-    status, indexed = call(server + "/api/embeddings/index", {"sync": True})
-    assert status == 200
-    assert indexed["ok"] is True
-    assert indexed["result"]["indexed"] == 3
-    assert indexed["stats"]["total_cards"] == 3
-    assert (library / embeddings.INDEX_FILE).is_file()
-
-    # GET /api/embeddings/stats reflects the indexed cards
-    status, stats = call(server + "/api/embeddings/stats")
-    assert status == 200
-    assert stats["indexed"] == 3 and stats["total_cards"] == 3 and stats["dim"] == 512
-
-    # POST /api/embeddings/search with JSON base64 (and data URL prefix) finds the matching red card first
-    query_bytes = (library / "images/box01/box01-0001_front.jpg").read_bytes()
-    query_b64 = "data:image/jpeg;base64," + base64.b64encode(query_bytes).decode("ascii")
-    status, found = call(server + "/api/embeddings/search", {"image_b64": query_b64, "top_k": 3})
-    assert status == 200
-    assert found["ok"] is True and len(found["matches"]) == 3
-    assert found["matches"][0]["card_id"] == "box01-0001"
-    assert found["matches"][0]["similarity"] >= 0.98
-
-    # POST /api/embeddings/search also accepts raw JPEG bytes
-    raw_req = urllib.request.Request(
-        server + "/api/embeddings/search?top_k=2",
-        data=query_bytes,
-        headers={"Content-Type": "image/jpeg"},
-        method="POST",
-    )
-    with urllib.request.urlopen(raw_req) as response:
-        assert response.status == 200
-        raw_found = json.load(response)
-    assert raw_found["ok"] is True and len(raw_found["matches"]) == 2
-    assert raw_found["matches"][0]["card_id"] == "box01-0001"
-
-    # GET /api/card/<id>/similar returns other cards ranked by visual similarity
-    status, sim = call(server + "/api/card/box01-0001/similar?top_k=2")
-    assert status == 200
-    assert sim["ok"] is True and sim["card_id"] == "box01-0001"
-    assert len(sim["matches"]) == 2
-    assert all(m["card_id"] != "box01-0001" for m in sim["matches"])
-    assert call(server + "/api/card/box01-9999/similar")[0] == 404
-
-    # POST /api/embeddings/index async background job (sync=False)
-    status, job_info = call(server + "/api/embeddings/index", {"force": False})
-    assert status == 200 and job_info["state"] == "running"
-    assert wait_for_job(server)["state"] == "done"
-
-    # POST /api/duplicates/verify with explicit pair AND with single card_id auto-resolving same_as
-    status, verified = call(
-        server + "/api/duplicates/verify",
-        {"card_id_a": "box01-0001", "card_id_b": "box01-0002"},
-    )
-    assert status == 200
-    assert verified["ok"] is True
-    assert verified["card_id_a"] == "box01-0001" and verified["card_id_b"] == "box01-0002"
-    comp = verified["comparison"]
-    assert comp["verdict"] in ("same_physical_card", "different_copy", "different_card", "inconclusive")
-    assert 0.0 <= comp["micro_match_score"] <= 1.0
-
-    # Auto-resolve same_as partner via single card_id
-    columns, rows = app.read_catalogue(library)
-    rows[1]["same_as"] = "box01-0001"
-    app.write_catalogue(library, columns, rows)
-    status, auto_v = call(server + "/api/duplicates/verify", {"card_id": "box01-0002"})
-    assert status == 200
-    assert auto_v["card_id_a"] == "box01-0002" and auto_v["card_id_b"] == "box01-0001"
-    assert "verdict" in auto_v["comparison"] and "micro_match_score" in auto_v["comparison"]
-    assert call(server + "/api/duplicates/verify", {"card_id": "box01-0003"})[0] == 400
-
-
-def test_ai_status_config_no_secret_leakage_and_auth(library, monkeypatch):
-    from card_grading import ai_inspect, embeddings, local_ai
-
-    secret_val = "sk-test-super-secret-do-not-leak-9876543210"
-    monkeypatch.setenv("OPENAI_API_KEY", secret_val)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.setattr(local_ai, "discover_ai_endpoints", lambda *args, **kwargs: [])
-
-    srv = app.make_server(library, host="127.0.0.1", port=0, token="ai-secret-token")
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-    auth = {"Authorization": "Bearer ai-secret-token"}
-    try:
-        # Bearer token protects all new AI/embeddings/heatmap/relief endpoints
-        assert call(base + "/api/ai/status")[0] == 401
-        assert call(base + "/api/embeddings/stats")[0] == 401
-        assert call(base + "/api/card/box01-0001/ai_inspect")[0] == 401
-        assert call(base + "/image/heatmap/box01-0001/front")[0] == 401
-        assert call(base + "/image/surface_relief/box01-0001")[0] == 401
-
-        # GET /api/ai/status returns hardware, cloud booleans, embeddings, inspected_count without creating DBs
-        status, report = call(base + "/api/ai/status", headers=auth)
-        assert status == 200
-        assert report["ok"] is True
-        assert report["cloud_providers"]["openai"] is True
-        assert report["cloud_providers"]["anthropic"] is False
-        assert report["embeddings"]["indexed"] == 0
-        assert report["inspected_count"] == 0
-        assert secret_val not in json.dumps(report)
-        assert not (library / ai_inspect.DB_FILE).exists()
-        assert not (library / embeddings.INDEX_FILE).exists()
-
-        # POST /api/ai/config persists safe preferences and strictly drops raw secrets
-        status, updated = call(
-            base + "/api/ai/config",
-            {
-                "provider": "openai",
-                "model": "gpt-4o-mini",
-                "embedding_backend": "descriptor",
-                "api_key": secret_val,
-                "api_key_env": secret_val,
-                "token": "ghp_anothersecret1234567890",
-            },
-            headers=auth,
-        )
-        assert status == 200
-        assert updated["ok"] is True
-        assert updated["config"]["provider"] == "openai"
-        assert updated["config"]["model"] == "gpt-4o-mini"
-        assert updated["config"]["embedding_backend"] == "descriptor"
-        assert updated["config"]["api_key_env"] == "OPENAI_API_KEY"
-        assert secret_val not in json.dumps(updated)
-        raw_disk = (library / local_ai.AI_CONFIG_FILE).read_text(encoding="utf-8")
-        assert secret_val not in raw_disk and "ghp_anothersecret" not in raw_disk
-
-        # Path traversal attempts on card_id routes are rejected cleanly
-        assert call(base + "/api/card/..%2Fcards.csv/ai_inspect", headers=auth)[0] == 400
-        assert call(base + "/image/heatmap/..%2Fcards.csv/front", headers=auth)[0] == 400
-        assert call(base + "/image/surface_relief/..%2Fcards.csv", headers=auth)[0] == 400
-    finally:
-        srv.shutdown()
-        srv.server_close()
+    card = "/api/card/box01-0001"
+    for path in (card + "/ai_inspect", "/api/ai/status", "/api/embeddings/stats", card + "/similar",
+                 "/image/surface_relief/box01-0001", "/image/heatmap/box01-0001/front"):
+        assert call(server + path)[0] == 404, path
+    for path in (card + "/ai_inspect", "/api/ai/batch_inspect", "/api/ai/config", "/api/embeddings/index",
+                 "/api/embeddings/search", "/api/duplicates/verify", card + "/surface_sweep"):
+        assert call(server + path, {})[0] == 404, path
+    # nothing of theirs is left behind in the library either
+    assert not [path.name for path in library.iterdir() if path.name.startswith((".surface", "ai_", "embeddings"))]
