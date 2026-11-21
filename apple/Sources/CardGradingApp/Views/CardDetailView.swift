@@ -176,11 +176,68 @@ struct CardDetailView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if card != nil {
+                    if let card {
                         Button {
                             showEditSheet = true
                         } label: {
                             Label("Edit Details", systemImage: "slider.horizontal.3")
+                        }
+                        .disabled(!store.connectionStatus.isOnline)
+
+                        Menu {
+                            if !card.frontFile.isEmpty {
+                                Section("Rotate Front") {
+                                    Button("Rotate Front 90\u{00b0} Left") {
+                                        Task { await store.rotateCard(card.cardId, side: "front", degrees: 270) }
+                                    }
+                                    Button("Rotate Front 90\u{00b0} Right") {
+                                        Task { await store.rotateCard(card.cardId, side: "front", degrees: 90) }
+                                    }
+                                    Button("Rotate Front 180\u{00b0}") {
+                                        Task { await store.rotateCard(card.cardId, side: "front", degrees: 180) }
+                                    }
+                                }
+                            }
+                            if !card.backFile.isEmpty {
+                                Section("Rotate Back") {
+                                    Button("Rotate Back 90\u{00b0} Left") {
+                                        Task { await store.rotateCard(card.cardId, side: "back", degrees: 270) }
+                                    }
+                                    Button("Rotate Back 90\u{00b0} Right") {
+                                        Task { await store.rotateCard(card.cardId, side: "back", degrees: 90) }
+                                    }
+                                    Button("Rotate Back 180\u{00b0}") {
+                                        Task { await store.rotateCard(card.cardId, side: "back", degrees: 180) }
+                                    }
+                                }
+                            }
+                            if !card.frontFile.isEmpty && !card.backFile.isEmpty {
+                                Divider()
+                                Button("Swap Front & Back") {
+                                    Task { await store.swapCard(card.cardId) }
+                                }
+                            }
+                            Divider()
+                            Button {
+                                isMeasuring = true
+                                Task {
+                                    await store.measureCard(card.cardId)
+                                    inspectGeometry = await store.loadInspectGeometry(cardId: card.cardId)
+                                    isMeasuring = false
+                                }
+                            } label: {
+                                Label(isMeasuring ? "Measuring..." : "Re-measure Condition", systemImage: "ruler")
+                            }
+                            .disabled(isMeasuring)
+
+                            Divider()
+                            Button(role: .destructive) {
+                                confirmingDelete = true
+                            } label: {
+                                Label("Delete Card", systemImage: "trash")
+                            }
+                        } label: {
+                            Label("More Actions", systemImage: "ellipsis.circle")
                         }
                         .disabled(!store.connectionStatus.isOnline)
                     }
@@ -763,17 +820,18 @@ struct CardDetailView: View {
         }
     }
 
-    // MARK: - One-Tap Triage Bar & Compact Actions
+    // MARK: - One-Tap Triage Bar
 
     private func triageAndActionsBar(_ card: Card) -> some View {
         let currentTriage = CardLogic.triageStatus(of: card)
         let statuses: [TriageStatus] = [.evaluate, .rescan600, .submit, .pass]
 
-        return SectionCard(padding: 14, spacing: 12) {
+        return SectionCard(padding: 12, spacing: 8) {
             HStack(spacing: 8) {
                 ForEach(Array(statuses.enumerated()), id: \.offset) { _, status in
                     let isSelected = (currentTriage == status)
                     let color = CollectorStyle.triageColor(status)
+                    let onColor = CollectorStyle.triageOnColor(status)
 
                     Button {
                         let next: TriageStatus = isSelected ? .none : status
@@ -786,10 +844,10 @@ struct CardDetailView: View {
                         VStack(spacing: 4) {
                             Image(systemName: status.systemImage)
                                 .font(.subheadline.weight(.semibold))
-                            Text(status.label)
+                            Text(status.shortLabel)
                                 .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.8)
+                                .minimumScaleFactor(0.85)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 9)
@@ -798,98 +856,15 @@ struct CardDetailView: View {
                             isSelected ? color : color.opacity(0.11),
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
-                        .foregroundStyle(isSelected ? Color.white : (status == .pass ? Color.primary : color))
+                        .foregroundStyle(isSelected ? onColor : (status == .pass ? Color.primary : color))
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(isSelected ? color : color.opacity(0.22), lineWidth: 0.75)
+                                .strokeBorder(isSelected ? color : color.opacity(0.24), lineWidth: 0.75)
                         }
                     }
                     .buttonStyle(.plain)
                     .disabled(!store.connectionStatus.isOnline)
                 }
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Menu {
-                    if !card.frontFile.isEmpty {
-                        Section("Rotate Front") {
-                            Button("Rotate Front 90\u{00b0} Left") {
-                                Task { await store.rotateCard(card.cardId, side: "front", degrees: 270) }
-                            }
-                            Button("Rotate Front 90\u{00b0} Right") {
-                                Task { await store.rotateCard(card.cardId, side: "front", degrees: 90) }
-                            }
-                            Button("Rotate Front 180\u{00b0}") {
-                                Task { await store.rotateCard(card.cardId, side: "front", degrees: 180) }
-                            }
-                        }
-                    }
-                    if !card.backFile.isEmpty {
-                        Section("Rotate Back") {
-                            Button("Rotate Back 90\u{00b0} Left") {
-                                Task { await store.rotateCard(card.cardId, side: "back", degrees: 270) }
-                            }
-                            Button("Rotate Back 90\u{00b0} Right") {
-                                Task { await store.rotateCard(card.cardId, side: "back", degrees: 90) }
-                            }
-                            Button("Rotate Back 180\u{00b0}") {
-                                Task { await store.rotateCard(card.cardId, side: "back", degrees: 180) }
-                            }
-                        }
-                    }
-                    if !card.frontFile.isEmpty && !card.backFile.isEmpty {
-                        Divider()
-                        Button("Swap Front & Back") {
-                            Task { await store.swapCard(card.cardId) }
-                        }
-                    }
-                } label: {
-                    Label("Rotate / Swap", systemImage: "rotate.right")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!store.connectionStatus.isOnline)
-
-                Button {
-                    isMeasuring = true
-                    Task {
-                        await store.measureCard(card.cardId)
-                        inspectGeometry = await store.loadInspectGeometry(cardId: card.cardId)
-                        isMeasuring = false
-                    }
-                } label: {
-                    Label(isMeasuring ? "Measuring..." : "Re-measure", systemImage: "ruler")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isMeasuring || !store.connectionStatus.isOnline)
-
-                Spacer()
-
-                Button {
-                    showEditSheet = true
-                } label: {
-                    Label("Edit", systemImage: "pencil")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!store.connectionStatus.isOnline)
-
-                Button(role: .destructive) {
-                    confirmingDelete = true
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!store.connectionStatus.isOnline)
-                .help("Delete Card")
             }
         }
     }
@@ -939,7 +914,41 @@ struct CardDetailView: View {
                     }
                 }
 
-                // Core EV Metric Strip
+                // Core EV Metric Strip — roomy 2-tier layout on iOS, 3-column on macOS
+                #if os(iOS)
+                VStack(spacing: 8) {
+                    evMetricTile(
+                        title: "Expected Net EV (after fee & raw)",
+                        value: netEv.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
+                        subtitle: expVal.map { "Expected graded value \(CollectorStyle.compactMoney($0))" } ?? "No price comps yet",
+                        valueColor: netEv == nil
+                            ? .secondary
+                            : ((netEv ?? 0) > 0.005 ? AppColors.accent : .secondary),
+                        highlight: (netEv ?? 0) >= store.state.settings.minGain
+                    )
+                    HStack(spacing: 8) {
+                        evMetricTile(
+                            title: "Profitable Odds",
+                            value: netEv == nil ? "\u{2014}" : "\(Int((probProfit * 100).rounded()))%",
+                            subtitle: downsideRisk > 0.005
+                                ? "\(Int((downsideRisk * 100).rounded()))% downside"
+                                : "Beats raw sale",
+                            valueColor: probProfit >= 0.65
+                                ? AppColors.accent
+                                : (probProfit >= 0.40 ? AppColors.gold : .secondary),
+                            highlight: false
+                        )
+
+                        evMetricTile(
+                            title: "Most Likely",
+                            value: likelyGrade > 0 ? "PSA \(likelyGrade)" : "\u{2014}",
+                            subtitle: probs[String(likelyGrade)].map { "\(Int(($0 * 100).rounded()))% probability" } ?? "Distribution",
+                            valueColor: likelyGrade >= 9 ? AppColors.accent : (likelyGrade >= 8 ? AppColors.gold : .primary),
+                            highlight: false
+                        )
+                    }
+                }
+                #else
                 HStack(spacing: 8) {
                     evMetricTile(
                         title: "Expected Net EV",
@@ -971,6 +980,7 @@ struct CardDetailView: View {
                         highlight: false
                     )
                 }
+                #endif
 
                 // Horizontal Probability Bar Strip (PSA 6 · 7 · 8 · 9 · 10)
                 if !probs.isEmpty {
@@ -1046,7 +1056,7 @@ struct CardDetailView: View {
             }
             .frame(height: 10)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 ForEach(weights, id: \.0) { grade, p in
                     let pct = Int((p * 100.0).rounded())
                     let isTop = (grade == likelyGrade) && pct > 0
@@ -1054,24 +1064,26 @@ struct CardDetailView: View {
                         HStack(spacing: 3) {
                             Circle()
                                 .fill(gradeBarColor(grade))
-                                .frame(width: 6, height: 6)
-                            Text("PSA \(grade)")
-                                .font(.system(size: 10, weight: isTop ? .bold : .semibold, design: .rounded))
+                                .frame(width: 5.5, height: 5.5)
+                            Text("\(grade)")
+                                .font(.system(size: 11, weight: isTop ? .bold : .semibold, design: .rounded))
                                 .foregroundStyle(isTop ? .primary : .secondary)
                         }
                         Text("\(pct)%")
                             .font(.system(.caption, design: .rounded).weight(isTop ? .bold : .semibold).monospacedDigit())
                             .foregroundStyle(isTop ? gradeBarColor(grade) : .primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                     .background(
-                        isTop ? gradeBarColor(grade).opacity(0.12) : AppColors.chipBackground.opacity(0.5),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        isTop ? gradeBarColor(grade).opacity(0.13) : AppColors.chipBackground.opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                     )
                     .overlay {
                         if isTop {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
                                 .strokeBorder(gradeBarColor(grade).opacity(0.35), lineWidth: 0.75)
                         }
                     }
@@ -1169,14 +1181,23 @@ struct CardDetailView: View {
                 )
             }
 
-            // 4 Sub-Score Meters when inspected
+            // 4 Sub-Score Meters when inspected (2x2 on iOS for breathing room, 4-across on macOS)
             if let report {
+                #if os(iOS)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    subScoreTile(title: "Surface", score: report.surfaceScore)
+                    subScoreTile(title: "Corners", score: report.cornersScore)
+                    subScoreTile(title: "Edges", score: report.edgesScore)
+                    subScoreTile(title: "Eye Appeal", score: report.centeringEyeAppeal)
+                }
+                #else
                 HStack(spacing: 8) {
                     subScoreTile(title: "Surface", score: report.surfaceScore)
                     subScoreTile(title: "Corners", score: report.cornersScore)
                     subScoreTile(title: "Edges", score: report.edgesScore)
                     subScoreTile(title: "Eye Appeal", score: report.centeringEyeAppeal)
                 }
+                #endif
             } else if let surface {
                 HStack(spacing: 8) {
                     subScoreTile(title: "Surface CV", score: surface.surfaceScore)
@@ -1303,11 +1324,13 @@ struct CardDetailView: View {
                         if isRunningAIInspect {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(.white)
+                                .tint(AppColors.onAccent)
                             Text("Inspecting\u{2026}")
                         } else {
                             Image(systemName: isInspected ? "arrow.clockwise.circle.fill" : "sparkles")
                             Text(isInspected ? "Re-Inspect" : "Run AI Deep Inspect")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                     }
                     .font(.subheadline.weight(.semibold))
@@ -1319,7 +1342,7 @@ struct CardDetailView: View {
                             : AppColors.accent,
                         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
-                    .foregroundStyle(.white)
+                    .foregroundStyle(AppColors.onAccent)
                 }
                 .buttonStyle(.plain)
                 .disabled(isRunningAIInspect || !store.connectionStatus.isOnline)
@@ -2121,7 +2144,7 @@ struct CardDetailView: View {
                                 active ? AppColors.accent : AppColors.chipBackground,
                                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                             )
-                            .foregroundStyle(active ? Color.white : Color.primary)
+                            .foregroundStyle(active ? AppColors.onAccent : Color.primary)
                     }
                     .buttonStyle(.plain)
                     .disabled(!store.connectionStatus.isOnline)

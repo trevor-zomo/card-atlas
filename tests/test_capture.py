@@ -745,3 +745,37 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     rows = capture.import_folder(kept, tmp_path, "retry01")
     assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"
+
+
+def test_scanner_parsing_and_wifi_sane_client_helpers(tmp_path, monkeypatch):
+    from card_grading import sane_client
+
+    parsed = capture._parse_scanner_lines(
+        "pixma:MF741C\tCanon MF741C\n"
+        "epsonds:net:192.168.4.20\tEpson FF-680W\n"
+        "epsonds:libusb:000:010\tEpson FF-680W\n"
+    )
+    assert [item["label"] for item in parsed] == [
+        "Epson FF-680W (Wi-Fi)",
+        "Epson FF-680W (USB)",
+        "Canon MF741C",
+    ]
+    assert [item["preferred"] for item in parsed] == [True, True, False]
+
+    fake_conf = tmp_path / "epsonds.conf"
+    fake_conf.write_text("# comment\nnet 192.168.4.20 # scanner\nnet autodiscovery\n", encoding="utf-8")
+    monkeypatch.setattr(capture, "EPSONDS_CONF_CANDIDATES", (fake_conf,))
+    monkeypatch.setenv("CARD_GRADING_SCANNER_IP", "10.0.0.5, 192.168.4.20")
+    assert capture._configured_epsonds_ips(["10.0.0.9"]) == ["10.0.0.9", "10.0.0.5", "192.168.4.20"]
+
+    assert sane_client._parse_extra_option("--depth=8") == ("depth", "8")
+    assert sane_client._parse_extra_option("--adf-crp") == ("adf-crp", True)
+
+    # Dynamic height (lines == -1) with padded RGB rows decodes cleanly to a PIL Image
+    params = sane_client._SaneParameters(
+        format=sane_client.SANE_FRAME_RGB, last_frame=1, bytes_per_line=8, pixels_per_line=2, lines=-1, depth=8
+    )
+    row = bytes([255, 0, 0, 0, 255, 0, 0, 0])  # 2 RGB pixels + 2 pad bytes
+    img = sane_client._frame_to_image(params, row * 3)
+    assert img is not None and img.size == (2, 3)
+    assert img.getpixel((0, 0)) == (255, 0, 0) and img.getpixel((1, 2)) == (0, 255, 0)

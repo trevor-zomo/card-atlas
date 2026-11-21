@@ -1218,21 +1218,25 @@ public final class AppStore: ObservableObject {
         isIndexingVision = true
         visionIndexProgress = (0, max(1, visionIndexStats.totalCachedCount))
 
-        visionIndexTask = Task {
-            let stats = await engineRef.indexThumbnails(for: cardsSnapshot, cache: cacheRef) { done, total in
-                Task { @MainActor [weak self] in
-                    self?.visionIndexProgress = (done, total)
-                }
+        let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
+            guard let store = self else { return }
+            Task { @MainActor in
+                store.visionIndexProgress = (done, total)
             }
-            if !Task.isCancelled {
-                visionIndexStats = stats
-                isIndexingVision = false
-                visionIndexProgress = nil
-                if stats.totalCachedCount == 0 {
-                    showToast("Download offline thumbnails first to index Card Show prints")
-                } else {
-                    showToast("Indexed \(stats.indexedCount) offline Neural Engine card prints")
-                }
+        }
+
+        visionIndexTask = Task { [weak self] in
+            let stats = await engineRef.indexThumbnails(
+                for: cardsSnapshot, cache: cacheRef, progress: onProgress
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.visionIndexStats = stats
+            self.isIndexingVision = false
+            self.visionIndexProgress = nil
+            if stats.totalCachedCount == 0 {
+                self.showToast("Download offline thumbnails first to index Card Show prints")
+            } else {
+                self.showToast("Indexed \(stats.indexedCount) offline Neural Engine card prints")
             }
         }
     }

@@ -12,22 +12,22 @@ struct CardsView: View {
         let filter: CardFilter
         let label: String
         let icon: String?
-        let accent: Color
+        let tone: BadgeTone
         var id: String { filter.id }
     }
 
     private var quickChips: [QuickChip] {
         [
-            QuickChip(filter: .all, label: "All", icon: nil, accent: AppColors.accent),
-            QuickChip(filter: .opportunities, label: "Top Finds", icon: "sparkles", accent: AppColors.gold),
-            QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", accent: AppColors.alert),
-            QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", accent: AppColors.accent),
-            QuickChip(filter: .rescanQueue, label: "Rescan 600", icon: "scope", accent: AppColors.warn),
-            QuickChip(filter: .highSeries, label: "High Series", icon: nil, accent: AppColors.gold),
-            QuickChip(filter: .rookiesAndHOF, label: "Rookies & HOF", icon: "star", accent: AppColors.gold),
-            QuickChip(filter: .variations, label: "Variations", icon: "sparkle.magnifyingglass", accent: AppColors.gold),
-            QuickChip(filter: .review, label: "Needs Look", icon: "eye", accent: AppColors.warn),
-            QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", accent: AppColors.warn),
+            QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
+            QuickChip(filter: .opportunities, label: "Top Finds", icon: "sparkles", tone: .gold),
+            QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", tone: .alert),
+            QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", tone: .good),
+            QuickChip(filter: .rescanQueue, label: "Rescan 600", icon: "scope", tone: .warn),
+            QuickChip(filter: .highSeries, label: "High Series", icon: nil, tone: .gold),
+            QuickChip(filter: .rookiesAndHOF, label: "Rookies & HOF", icon: "star", tone: .gold),
+            QuickChip(filter: .variations, label: "Variations", icon: "sparkle.magnifyingglass", tone: .gold),
+            QuickChip(filter: .review, label: "Needs Look", icon: "eye", tone: .warn),
+            QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]
     }
 
@@ -97,14 +97,14 @@ struct CardsView: View {
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background(
-                                    selected ? chip.accent : AppColors.panelBackground,
+                                    selected ? chip.tone.tint : AppColors.panelBackground,
                                     in: Capsule()
                                 )
-                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                .foregroundStyle(selected ? chip.tone.onTint : Color.primary)
                                 .overlay {
                                     Capsule()
                                         .strokeBorder(
-                                            selected ? chip.accent : AppColors.hairline,
+                                            selected ? chip.tone.tint : AppColors.hairline,
                                             lineWidth: 0.75
                                         )
                                 }
@@ -139,7 +139,7 @@ struct CardsView: View {
                                 isSecondarySelected ? AppColors.accent : AppColors.panelBackground,
                                 in: Capsule()
                             )
-                            .foregroundStyle(isSecondarySelected ? Color.white : Color.secondary)
+                            .foregroundStyle(isSecondarySelected ? AppColors.onAccent : Color.secondary)
                             .overlay {
                                 Capsule()
                                     .strokeBorder(
@@ -247,10 +247,12 @@ struct CardsView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
             .background(AppColors.pageBackground)
 
-            Divider()
+            Rectangle()
+                .fill(AppColors.hairline)
+                .frame(height: 0.75)
 
             if filtered.isEmpty {
                 ContentUnavailableView {
@@ -263,7 +265,7 @@ struct CardsView: View {
                     if store.state.cards.isEmpty {
                         Button("Go to Scan") { store.selectedTab = .scan }
                             .buttonStyle(.borderedProminent)
-                            .tint(AppColors.accent)
+                            .tint(AppColors.accentProminent)
                     } else {
                         Button("Reset Filters") { store.showCards(filter: .all) }
                             .buttonStyle(.bordered)
@@ -358,7 +360,7 @@ struct CardsView: View {
                     Task { await store.decideDuplicates(cardIds: ids, duplicate: decision) }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(AppColors.accent)
+                .tint(AppColors.accentProminent)
                 .controlSize(.small)
                 Button("Cancel") { pendingBulkDecision = nil }
                     .buttonStyle(.bordered)

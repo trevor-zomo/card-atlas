@@ -165,7 +165,7 @@ struct SubmissionQueueView: View {
             Label(isExporting ? "Exporting..." : "Export PSA CSV", systemImage: "square.and.arrow.up")
         }
         .buttonStyle(.borderedProminent)
-        .tint(AppColors.accent)
+        .tint(AppColors.accentProminent)
         .controlSize(.small)
         .disabled(isExporting || submissionCards.isEmpty)
         #else
@@ -177,7 +177,7 @@ struct SubmissionQueueView: View {
                 .font(.caption.weight(.semibold))
         }
         .buttonStyle(.borderedProminent)
-        .tint(AppColors.accent)
+        .tint(AppColors.accentProminent)
         .controlSize(.small)
         #endif
     }

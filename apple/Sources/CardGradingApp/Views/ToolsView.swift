@@ -65,11 +65,13 @@ struct ToolsView: View {
     }
 
     private var scopeBar: some View {
-        SectionCard(padding: 14) {
+        SectionCard(padding: 14, spacing: 6) {
             HStack(spacing: 12) {
                 Label("Run Tools On", systemImage: "shippingbox.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
+
+                Spacer(minLength: 8)
 
                 Picker("Box", selection: $store.toolsBatch) {
                     Text("All Boxes").tag("")
@@ -82,14 +84,11 @@ struct ToolsView: View {
                 #if os(macOS)
                 .frame(maxWidth: 200)
                 #endif
-
-                Spacer()
-
-                Text("Applies to Read, Condition & PriceCharting API")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
+
+            Text("Applies to Read, Condition, AI Deep Inspect & PriceCharting API")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -204,23 +203,30 @@ struct ToolsView: View {
                             .foregroundStyle(.secondary)
                     }
                     if !setupCmd.isEmpty {
-                        HStack(spacing: 8) {
-                            Text(setupCmd)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
-                            Spacer(minLength: 4)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                Text(setupCmd)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.primary.opacity(0.82))
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                            }
+                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(AppColors.hairline, lineWidth: 0.6)
+                            }
+
                             Button {
                                 copyTextToClipboard(setupCmd)
                                 store.showToast("Copied MLX launch command")
                             } label: {
-                                Label("Copy MLX Command", systemImage: "doc.on.doc")
-                                    .font(.caption2.weight(.semibold))
+                                Label("Copy MLX Launch Command", systemImage: "doc.on.doc")
+                                    .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
                     }
                 }
@@ -320,7 +326,7 @@ struct ToolsView: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .tint(AppColors.accent)
+            .tint(AppColors.accentProminent)
             .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
 
             Toggle("Re-inspect cards that already have an AI report", isOn: $aiBatchForce)
@@ -510,7 +516,7 @@ struct ToolsView: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .tint(AppColors.accent)
+            .tint(AppColors.accentProminent)
             .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
 
             Button {
@@ -854,7 +860,7 @@ struct ToolsView: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .tint(AppColors.accent)
+            .tint(AppColors.accentProminent)
         }
     }
     #endif

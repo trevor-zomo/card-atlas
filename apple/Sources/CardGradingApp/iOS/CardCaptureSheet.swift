@@ -136,11 +136,13 @@ struct CardCaptureSheet: View {
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(AppColors.alert)
                             .font(.callout)
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AppColors.pageBackground)
             .navigationTitle("Scan on iPhone")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -18,35 +18,56 @@ import json, sys
 data = json.load(open(sys.argv[1]))
 for dev in data.get("result", {}).get("devices", []):
     hw = dev.get("hardwareProperties", {})
-    if hw.get("reality") != "physical":
+    if hw.get("reality") == "simulated":
         continue
     if hw.get("platform") not in ("iOS", "iPadOS"):
         continue
     conn = dev.get("connectionProperties", {})
-    if conn.get("tunnelState") not in ("connected", "available", "disconnected") and not conn.get("pairingState") == "paired":
-        continue
     udid = hw.get("udid") or dev.get("identifier")
     ident = dev.get("identifier")
     name = dev.get("deviceProperties", {}).get("name", "iPhone")
-    print(f"{udid}\t{ident}\t{name}")
+    pairing = conn.get("pairingState", "")
+    dev_mode = dev.get("deviceProperties", {}).get("developerModeStatus") or ""
+    print(f"{udid}\t{ident}\t{name}\t{pairing}\t{dev_mode}")
     break
 PY
 )"
 
 if [[ -z "$DEVICE_INFO" ]]; then
-  echo "No paired physical iPhone/iPad detected."
+  echo "No physical iPhone/iPad detected."
   echo "1. Plug your iPhone into this Mac via USB and tap 'Trust This Computer'."
   echo "2. On iPhone: Settings -> Privacy & Security -> Developer Mode -> ON (if prompted)."
   exit 1
 fi
 
-IFS=$'\t' read -r UDID DEV_ID DEV_NAME <<< "$DEVICE_INFO"
-echo "==> Target device: $DEV_NAME ($UDID)"
+IFS=$'\t' read -r UDID DEV_ID DEV_NAME PAIRING_STATE DEV_MODE <<< "$DEVICE_INFO"
+echo "==> Target device: $DEV_NAME ($UDID) [pairing: ${PAIRING_STATE:-unknown}, developer mode: ${DEV_MODE:-unknown}]"
+
+if [[ "$PAIRING_STATE" == "unpaired" ]]; then
+  echo "==> Pairing with $DEV_NAME — unlock your iPhone and tap 'Trust This Computer'..."
+  xcrun devicectl manage pair --device "$DEV_ID"
+fi
 
 # 2. Detect Development Team ID (override with DEVELOPMENT_TEAM=...)
 TEAM="${DEVELOPMENT_TEAM:-}"
 if [[ -z "$TEAM" ]]; then
   TEAM="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1 || true)"
+fi
+if [[ -z "$TEAM" ]]; then
+  TEAM="$(python3 - <<'PY'
+import plistlib, subprocess
+try:
+    pl = plistlib.loads(subprocess.check_output(["defaults", "export", "com.apple.dt.Xcode", "-"]))
+    for v in (pl.get("IDEProvisioningTeamByIdentifier") or {}).values():
+        items = v if isinstance(v, list) else [v]
+        for item in items:
+            if isinstance(item, dict) and item.get("teamID"):
+                print(item["teamID"])
+                raise SystemExit(0)
+except Exception:
+    pass
+PY
+)"
 fi
 if [[ -z "$TEAM" ]]; then
   echo "No Apple code-signing identity found yet."

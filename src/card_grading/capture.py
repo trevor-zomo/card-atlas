@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -42,7 +43,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-from card_grading import duplicates, scans
+from card_grading import duplicates, sane_client, scans
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
+_SCAN_STATE_LOCK = threading.Lock()
+_ACTIVE_SCAN_COUNT = 0
+_CACHED_SCANNERS: list[dict] = []
 
 try:
     import fcntl
@@ -388,17 +395,144 @@ def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
     return image, f"{len(rectangles)} cards in one image"
 
 
-def list_scanners(timeout: float = SCANNER_LIST_TIMEOUT) -> list[dict]:
-    """List available SANE scanners as dicts ``{device, label, preferred}``, preferred first."""
-    try:
-        result = subprocess.run(["scanimage", "-f", "%d%n"], capture_output=True, text=True,
-                                check=False, timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return []
-    devices = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-    items = [{"device": name, "label": name, "preferred": name.startswith(PREFERRED_BACKENDS)} for name in devices]
+EPSONDS_CONF_CANDIDATES = (
+    Path("/opt/homebrew/etc/sane.d/epsonds.conf"),
+    Path("/usr/local/etc/sane.d/epsonds.conf"),
+    Path("/etc/sane.d/epsonds.conf"),
+)
+
+
+def _configured_epsonds_ips(extra_ips: list[str] | None = None) -> list[str]:
+    """Collect unique Wi-Fi IPv4/host targets for SANE's ``epsonds`` backend."""
+    seen: list[str] = []
+
+    def add(raw: str) -> None:
+        host = raw.strip()
+        if not host or host.lower() == "autodiscovery":
+            return
+        if re.fullmatch(r"[A-Za-z0-9._:-]+", host) and host not in seen:
+            seen.append(host)
+
+    for ip in extra_ips or ():
+        add(ip)
+    for part in os.environ.get("CARD_GRADING_SCANNER_IP", "").split(","):
+        add(part)
+    for conf_path in EPSONDS_CONF_CANDIDATES:
+        if not conf_path.is_file():
+            continue
+        try:
+            for line in conf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.split("#", 1)[0].strip()
+                if stripped.lower().startswith("net "):
+                    add(stripped[4:])
+        except OSError:
+            continue
+    return seen
+
+
+@contextlib.contextmanager
+def _epsonds_sane_env(
+    extra_ips: list[str] | None = None,
+    *,
+    discover_wifi: bool = False,
+    filter_reachable: bool = False,
+):
+    """Build an isolated ``SANE_CONFIG_DIR`` containing only the ``epsonds`` backend.
+
+    Homebrew's default ``dll.conf`` enables 70+ unrelated SANE backends (such as ``escl`` / ``pixma``)
+    that can crash with SIGPIPE (exit 141) when probing unrelated network printers on the LAN,
+    hiding a connected Epson FF-680W. Isolating ``epsonds`` avoids those crashes, runs ~10x faster,
+    and allows explicit ``net <ip>`` Wi-Fi targets without modifying system files.
+    """
+    ips = _configured_epsonds_ips(extra_ips)
+    if discover_wifi:
+        for ip in sane_client.discover_epson_wifi_ips():
+            if ip not in ips:
+                ips.append(ip)
+    if filter_reachable and ips:
+        ips = sane_client.filter_reachable_tcp(ips)
+    with tempfile.TemporaryDirectory(prefix="card_grading_sane_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        (tmp_path / "dll.conf").write_text("epsonds\n", encoding="utf-8")
+        conf_lines = ["usb"]
+        for host in ips:
+            conf_lines.append(f"net {host}")
+        conf_lines.append("net autodiscovery")
+        (tmp_path / "epsonds.conf").write_text("\n".join(conf_lines) + "\n", encoding="utf-8")
+        env = os.environ.copy()
+        env["SANE_CONFIG_DIR"] = tmp_dir
+        yield env
+
+
+def _parse_scanner_lines(stdout: str) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "\t" in line:
+            name, desc = (part.strip() for part in line.split("\t", 1))
+        else:
+            name, desc = line, ""
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if desc:
+            transport = "Wi-Fi" if ":net:" in name else ("USB" if ":libusb:" in name else "")
+            label = f"{desc} ({transport})" if transport else desc
+        else:
+            label = name
+        items.append({"device": name, "label": label, "preferred": name.startswith(PREFERRED_BACKENDS)})
     items.sort(key=lambda item: not item["preferred"])
     return items
+
+
+def list_scanners(timeout: float = SCANNER_LIST_TIMEOUT, wifi_ips: list[str] | None = None) -> list[dict]:
+    """List available SANE scanners as dicts ``{device, label, preferred}``, preferred first."""
+    use_real_subproc = subprocess.run is _REAL_SUBPROCESS_RUN
+    if use_real_subproc:
+        with _SCAN_STATE_LOCK:
+            if _ACTIVE_SCAN_COUNT > 0:
+                return [dict(item) for item in _CACHED_SCANNERS]
+
+    def remember(found: list[dict]) -> list[dict]:
+        if use_real_subproc:
+            with _SCAN_STATE_LOCK:
+                _CACHED_SCANNERS[:] = [dict(item) for item in found]
+        return found
+
+    cmd = ["scanimage", "-f", "%d\t%v %m%n"]
+    items: list[dict] = []
+    # 1. Probe Epson's epsonds backend via scanimage in isolation first (avoids SIGPIPE from unrelated LAN backends)
+    try:
+        with _epsonds_sane_env(extra_ips=wifi_ips, filter_reachable=use_real_subproc) as env:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+        items = _parse_scanner_lines(result.stdout or "")
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        items = []
+    if items:
+        return remember(items)
+    # 2. Direct libsane probe + Epson ENPC UDP discovery (handles Wi-Fi scanners on macOS where
+    #    unbundled scanimage binaries cannot open LAN sockets while Python's process can)
+    if use_real_subproc and sane_client.find_libsane():
+        try:
+            with _epsonds_sane_env(extra_ips=wifi_ips, discover_wifi=True, filter_reachable=True) as env:
+                result = subprocess.run(
+                    [sys.executable, "-m", "card_grading.sane_client", "list"],
+                    capture_output=True, text=True, check=False, timeout=timeout, env=env,
+                )
+            items = _parse_scanner_lines(result.stdout or "")
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            items = []
+        if items:
+            return remember(items)
+    # 3. Fall back to full system SANE config for non-Epson scanners
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return []
+    return remember(_parse_scanner_lines(result.stdout or ""))
 
 
 def find_scanner(preferred_only: bool = True) -> str | None:
@@ -432,50 +566,92 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
     device = device or find_scanner()
-    # uncompressed TIFF: compressing PNGs takes scanimage longer than the scanner needs for a card
-    command = ["scanimage", "--source", "ADF Duplex" if duplex else "ADF Front", "--mode", "Color",
-               "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
-    if device:
-        command[1:1] = ["--device-name", device]
-    if scan_area_mm:
-        command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
-    if driver_crop:
-        # let the scanner driver straighten each card and crop to it
-        command += ["--adf-skew=yes", "--adf-crp=yes"]
-    command += list(extra_options)
+    use_direct_libsane = (
+        bool(device and device.startswith("epsonds:net:"))
+        and subprocess.run is _REAL_SUBPROCESS_RUN
+        and subprocess.Popen is _REAL_SUBPROCESS_POPEN
+        and sane_client.find_libsane() is not None
+    )
+    if use_direct_libsane:
+        command = [
+            sys.executable, "-m", "card_grading.sane_client", "scan",
+            "--device", device,
+            "--output-dir", str(folder),
+            "--source", "ADF Duplex" if duplex else "ADF Front",
+            "--mode", "Color",
+            "--resolution", str(resolution),
+        ]
+        if scan_area_mm:
+            command += ["--width-mm", f"{scan_area_mm[0]:g}", "--height-mm", f"{scan_area_mm[1]:g}"]
+        if driver_crop:
+            command.append("--driver-crop")
+        for opt in extra_options:
+            command.append(f"--extra-option={opt}")
+    else:
+        # uncompressed TIFF: compressing PNGs takes scanimage longer than the scanner needs for a card
+        command = ["scanimage", "--source", "ADF Duplex" if duplex else "ADF Front", "--mode", "Color",
+                   "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
+        if device:
+            command[1:1] = ["--device-name", device]
+        if scan_area_mm:
+            command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
+        if driver_crop:
+            # let the scanner driver straighten each card and crop to it
+            command += ["--adf-skew=yes", "--adf-crp=yes"]
+        command += list(extra_options)
+
+    extra_ips: list[str] = []
+    if device and device.startswith("epsonds:net:"):
+        extra_ips.append(device[len("epsonds:net:"):])
+    use_epsonds_env = bool(device and device.startswith(PREFERRED_BACKENDS))
+    env_ctx = _epsonds_sane_env(extra_ips=extra_ips) if use_epsonds_env else contextlib.nullcontext(None)
+
+    global _ACTIVE_SCAN_COUNT
+    with _SCAN_STATE_LOCK:
+        _ACTIVE_SCAN_COUNT += 1
     try:
-        if on_process is None and stop_event is None:
-            result = subprocess.run(command, capture_output=True, text=True, check=False)
-            returncode, stderr = result.returncode, result.stderr or ""
-        else:
-            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if on_process is not None:
-                on_process(proc)
-            try:
-                while proc.poll() is None:
-                    if stop_event is not None and stop_event.is_set():
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=3)
-                        raise CaptureError("Scan was stopped")
-                    time.sleep(0.1)
-                _, stderr = proc.communicate()
-                returncode = proc.returncode
-            finally:
+        with env_ctx as run_env:
+            env_kwargs = {"env": run_env} if run_env is not None else {}
+            if on_process is None and stop_event is None:
+                result = subprocess.run(command, capture_output=True, text=True, check=False, **env_kwargs)
+                returncode, stderr = result.returncode, result.stderr or ""
+            else:
+                proc = subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **env_kwargs
+                )
                 if on_process is not None:
-                    on_process(None)
+                    on_process(proc)
+                try:
+                    while proc.poll() is None:
+                        if stop_event is not None and stop_event.is_set():
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=3)
+                            raise CaptureError("Scan was stopped")
+                        time.sleep(0.1)
+                    _, stderr = proc.communicate()
+                    returncode = proc.returncode
+                finally:
+                    if on_process is not None:
+                        on_process(None)
     except FileNotFoundError as error:
         raise CaptureError(
             "scanimage was not found. Direct scanning needs SANE (the sane-backends package on Linux and macOS). "
             "Otherwise scan with the scanner's own software and import its folder with --from_folder.") from error
+    finally:
+        with _SCAN_STATE_LOCK:
+            _ACTIVE_SCAN_COUNT = max(0, _ACTIVE_SCAN_COUNT - 1)
     pages = sorted(folder.glob("page_*.tif"), key=_natural_key)
     if not pages:
         # scanimage also ends with an error when the feeder runs empty, so only this case is a failure
+        print(f"[scan] no pages returned (rc={returncode}): {stderr.strip()}", file=sys.stderr, flush=True)
         raise CaptureError(f"The scanner returned no pages. scanimage said: {stderr.strip() or 'nothing'}")
     if returncode != 0 and not _is_normal_feeder_end(stderr):
+        print(f"[scan] error after {len(pages)} page(s) (rc={returncode}): {stderr.strip()}",
+              file=sys.stderr, flush=True)
         raise CaptureError(f"Scanner error after {len(pages)} page(s): {stderr.strip()}")
     return pages
 

@@ -34,6 +34,8 @@ if [[ -f "$APPLE_DIR/Resources/AppIcon.icns" ]]; then
 fi
 
 cp "$APPLE_DIR/Info-macOS.plist" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable CardGradingApp" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.trevormorgan.cardgrading.macos" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CardGradingRepoPath string $REPO_DIR" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Set :CardGradingRepoPath $REPO_DIR" "$APP_BUNDLE/Contents/Info.plist"
 

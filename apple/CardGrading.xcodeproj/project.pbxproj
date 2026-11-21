@@ -3,72 +3,65 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 56;
+	objectVersion = 60;
 	objects = {
 
 /* Begin PBXBuildFile section */
-		D0E3096FDA87B3E41F7FF5F6 /* APIClient.swift */ = {isa = PBXBuildFile; fileRef = 05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */; };
-		EC9FA27F4C65DDB2A8D13791 /* AppStore.swift */ = {isa = PBXBuildFile; fileRef = 88F7737ED203925284ADEF61 /* AppStore.swift */; };
-		7AD71D91593C25492074B90F /* BonjourDiscovery.swift */ = {isa = PBXBuildFile; fileRef = FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */; };
-		A4648B5B63415CA2082B62C9 /* CardCalculations.swift */ = {isa = PBXBuildFile; fileRef = 881C964B762F6FA24723C985 /* CardCalculations.swift */; };
-		F6C0681149C21D4F2606657B /* Models.swift */ = {isa = PBXBuildFile; fileRef = 8647D446CC0C0CB1C0EE46C8 /* Models.swift */; };
-		7A9EF946781BF54D9E898DF6 /* OfflineCache.swift */ = {isa = PBXBuildFile; fileRef = 411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */; };
-		5DEAD99DF6548DE5028B7C62 /* OnDeviceVisionEngine.swift */ = {isa = PBXBuildFile; fileRef = AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */; };
-		A5770D2D52D76BB5FAE5893B /* APIClient.swift */ = {isa = PBXBuildFile; fileRef = 05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */; };
-		948819A75F94D4767F6B7E83 /* AppStore.swift */ = {isa = PBXBuildFile; fileRef = 88F7737ED203925284ADEF61 /* AppStore.swift */; };
-		2C3C623010015A809CFFA97B /* BonjourDiscovery.swift */ = {isa = PBXBuildFile; fileRef = FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */; };
-		FE9F0761575636023BC342A6 /* CardCalculations.swift */ = {isa = PBXBuildFile; fileRef = 881C964B762F6FA24723C985 /* CardCalculations.swift */; };
-		C47798D9137F2C51A813B56C /* Models.swift */ = {isa = PBXBuildFile; fileRef = 8647D446CC0C0CB1C0EE46C8 /* Models.swift */; };
-		BCD5B908641787B44122CAA7 /* OfflineCache.swift */ = {isa = PBXBuildFile; fileRef = 411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */; };
-		532486E320E70D156BD477C4 /* OnDeviceVisionEngine.swift */ = {isa = PBXBuildFile; fileRef = AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */; };
-		9DE2962C37FBEDF61E8B4DBB /* CardGradingApp.swift */ = {isa = PBXBuildFile; fileRef = E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */; };
-		774E8EE005F29B3043A7BC8F /* CachedAsyncImage.swift */ = {isa = PBXBuildFile; fileRef = AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */; };
-		D4F5B414AE807B6614317A65 /* CardDetailView.swift */ = {isa = PBXBuildFile; fileRef = 76050868845DF26FDDFF8DC3 /* CardDetailView.swift */; };
-		7E19A7DB09248725D4FFF29E /* CardShowScannerView.swift */ = {isa = PBXBuildFile; fileRef = B11109C7FB759B230343E8BB /* CardShowScannerView.swift */; };
-		6A761D081B63B62E74846E0B /* CardTileView.swift */ = {isa = PBXBuildFile; fileRef = 61E568FBD5EEC73F61694D92 /* CardTileView.swift */; };
-		57D9F3DD4C53213573DF295B /* CardsView.swift */ = {isa = PBXBuildFile; fileRef = 584FE20416E91A42E38F1F7A /* CardsView.swift */; };
-		6FA5CE45B089A72D05E85FA4 /* HomeView.swift */ = {isa = PBXBuildFile; fileRef = 45EF3EB74D9420A6C4AA2473 /* HomeView.swift */; };
-		537EAE7845434939071E56DE /* JobBannerView.swift */ = {isa = PBXBuildFile; fileRef = 8048D82567E2C3D4C1F134AF /* JobBannerView.swift */; };
-		359F754C970C1F9D7F176AC8 /* RakingLightScannerView.swift */ = {isa = PBXBuildFile; fileRef = F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */; };
-		A6B1A48062D2300BF5315D7C /* RootNavigationView.swift */ = {isa = PBXBuildFile; fileRef = A43771B4B7756518148B0CBB /* RootNavigationView.swift */; };
-		DF880EA121539D89BEA0F832 /* ScanView.swift */ = {isa = PBXBuildFile; fileRef = 50855C6C3BFFD909D22825FE /* ScanView.swift */; };
-		9EA13F1D101C01DE395276F2 /* SetsView.swift */ = {isa = PBXBuildFile; fileRef = EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */; };
-		765B45EC6489FE20861EEC18 /* SubmissionQueueView.swift */ = {isa = PBXBuildFile; fileRef = 84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */; };
-		4388C7B858169C05D7763AE7 /* Theme.swift */ = {isa = PBXBuildFile; fileRef = 328F70F89835BEC9C847326E /* Theme.swift */; };
-		2989C7F46AF531207E1A17DB /* ToolsView.swift */ = {isa = PBXBuildFile; fileRef = 1BB568FA63A444EB641F9D93 /* ToolsView.swift */; };
-		523D02F1571731BB1D45A91F /* CardCaptureSheet.swift */ = {isa = PBXBuildFile; fileRef = 354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */; };
-		14F88FEC3C18DCDF42310F5C /* ConnectionSheet.swift */ = {isa = PBXBuildFile; fileRef = F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */; };
-		0447CD7A4D0221DC4956075F /* CardGradingApp.swift */ = {isa = PBXBuildFile; fileRef = E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */; };
-		2636207A1F6BEB0A48CCE89C /* CachedAsyncImage.swift */ = {isa = PBXBuildFile; fileRef = AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */; };
-		BE78FF9C9E6BC4FEABF9E15C /* CardDetailView.swift */ = {isa = PBXBuildFile; fileRef = 76050868845DF26FDDFF8DC3 /* CardDetailView.swift */; };
-		51E2DEA25788F79D2D9B19F8 /* CardShowScannerView.swift */ = {isa = PBXBuildFile; fileRef = B11109C7FB759B230343E8BB /* CardShowScannerView.swift */; };
-		02108181248BA028824B4D8B /* CardTileView.swift */ = {isa = PBXBuildFile; fileRef = 61E568FBD5EEC73F61694D92 /* CardTileView.swift */; };
-		BCAB5205912ACF7E8289499E /* CardsView.swift */ = {isa = PBXBuildFile; fileRef = 584FE20416E91A42E38F1F7A /* CardsView.swift */; };
-		33588FDEBE2149B87AC7361C /* HomeView.swift */ = {isa = PBXBuildFile; fileRef = 45EF3EB74D9420A6C4AA2473 /* HomeView.swift */; };
-		2A04D76EDF79820AC6399212 /* JobBannerView.swift */ = {isa = PBXBuildFile; fileRef = 8048D82567E2C3D4C1F134AF /* JobBannerView.swift */; };
-		53648BC65486809D4DBB399B /* RakingLightScannerView.swift */ = {isa = PBXBuildFile; fileRef = F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */; };
-		726CA6FEBD701E6E0CAEB75B /* RootNavigationView.swift */ = {isa = PBXBuildFile; fileRef = A43771B4B7756518148B0CBB /* RootNavigationView.swift */; };
-		9E80AD13C15D900ABAB2106C /* ScanView.swift */ = {isa = PBXBuildFile; fileRef = 50855C6C3BFFD909D22825FE /* ScanView.swift */; };
-		0D52DC468A1CE8727DE37A71 /* SetsView.swift */ = {isa = PBXBuildFile; fileRef = EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */; };
-		3076CA1850E618C8EBDC92F3 /* SubmissionQueueView.swift */ = {isa = PBXBuildFile; fileRef = 84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */; };
-		4848971C35AB941B87DC5362 /* Theme.swift */ = {isa = PBXBuildFile; fileRef = 328F70F89835BEC9C847326E /* Theme.swift */; };
-		A8579435B70C8FF36AEC4991 /* ToolsView.swift */ = {isa = PBXBuildFile; fileRef = 1BB568FA63A444EB641F9D93 /* ToolsView.swift */; };
-		DE97871A15BA111D9B7E5D8F /* LocalServerManager.swift */ = {isa = PBXBuildFile; fileRef = AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */; };
-		D3DA2B2D715987C3183BE4D1 /* MenuBarView.swift */ = {isa = PBXBuildFile; fileRef = E6AA45CB3BE7400B96C884E0 /* MenuBarView.swift */; };
-		7D733FFBE1AEF2BD890D2F4E /* Assets.xcassets */ = {isa = PBXBuildFile; fileRef = 8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */; };
-		DA177FCE8C947582DCD62172 /* Assets.xcassets */ = {isa = PBXBuildFile; fileRef = 8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */; };
-		EAAA5C259CA9679CBC402E99 /* libCardGradingKit.a */ = {isa = PBXBuildFile; fileRef = 178E4445619B2AF33D90F623 /* libCardGradingKit.a */; };
-		2F675984560095C6C39CE716 /* libCardGradingKit.a */ = {isa = PBXBuildFile; fileRef = 3B748852252E66D4F591D6A6 /* libCardGradingKit.a */; };
+		02108181248BA028824B4D8B /* CardTileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61E568FBD5EEC73F61694D92 /* CardTileView.swift */; };
+		0447CD7A4D0221DC4956075F /* CardGradingApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */; };
+		0D52DC468A1CE8727DE37A71 /* SetsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */; };
+		14F88FEC3C18DCDF42310F5C /* ConnectionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */; };
+		2636207A1F6BEB0A48CCE89C /* CachedAsyncImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */; };
+		2989C7F46AF531207E1A17DB /* ToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BB568FA63A444EB641F9D93 /* ToolsView.swift */; };
+		2A04D76EDF79820AC6399212 /* JobBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8048D82567E2C3D4C1F134AF /* JobBannerView.swift */; };
+		2C3C623010015A809CFFA97B /* BonjourDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */; };
+		2F675984560095C6C39CE716 /* libCardGradingKit.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 3B748852252E66D4F591D6A6 /* libCardGradingKit.a */; };
+		3076CA1850E618C8EBDC92F3 /* SubmissionQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */; };
+		33588FDEBE2149B87AC7361C /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45EF3EB74D9420A6C4AA2473 /* HomeView.swift */; };
+		359F754C970C1F9D7F176AC8 /* RakingLightScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */; };
+		4388C7B858169C05D7763AE7 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328F70F89835BEC9C847326E /* Theme.swift */; };
+		4848971C35AB941B87DC5362 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328F70F89835BEC9C847326E /* Theme.swift */; };
+		51E2DEA25788F79D2D9B19F8 /* CardShowScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B11109C7FB759B230343E8BB /* CardShowScannerView.swift */; };
+		523D02F1571731BB1D45A91F /* CardCaptureSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */; };
+		532486E320E70D156BD477C4 /* OnDeviceVisionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */; };
+		53648BC65486809D4DBB399B /* RakingLightScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */; };
+		537EAE7845434939071E56DE /* JobBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8048D82567E2C3D4C1F134AF /* JobBannerView.swift */; };
+		57D9F3DD4C53213573DF295B /* CardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 584FE20416E91A42E38F1F7A /* CardsView.swift */; };
+		5DEAD99DF6548DE5028B7C62 /* OnDeviceVisionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */; };
+		6A761D081B63B62E74846E0B /* CardTileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61E568FBD5EEC73F61694D92 /* CardTileView.swift */; };
+		6FA5CE45B089A72D05E85FA4 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45EF3EB74D9420A6C4AA2473 /* HomeView.swift */; };
+		726CA6FEBD701E6E0CAEB75B /* RootNavigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A43771B4B7756518148B0CBB /* RootNavigationView.swift */; };
+		765B45EC6489FE20861EEC18 /* SubmissionQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */; };
+		774E8EE005F29B3043A7BC8F /* CachedAsyncImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */; };
+		7A9EF946781BF54D9E898DF6 /* OfflineCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */; };
+		7AD71D91593C25492074B90F /* BonjourDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */; };
+		7D733FFBE1AEF2BD890D2F4E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */; };
+		7E19A7DB09248725D4FFF29E /* CardShowScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B11109C7FB759B230343E8BB /* CardShowScannerView.swift */; };
+		948819A75F94D4767F6B7E83 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88F7737ED203925284ADEF61 /* AppStore.swift */; };
+		9DE2962C37FBEDF61E8B4DBB /* CardGradingApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */; };
+		9E80AD13C15D900ABAB2106C /* ScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50855C6C3BFFD909D22825FE /* ScanView.swift */; };
+		9EA13F1D101C01DE395276F2 /* SetsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */; };
+		A4648B5B63415CA2082B62C9 /* CardCalculations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 881C964B762F6FA24723C985 /* CardCalculations.swift */; };
+		A5770D2D52D76BB5FAE5893B /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */; };
+		A6B1A48062D2300BF5315D7C /* RootNavigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A43771B4B7756518148B0CBB /* RootNavigationView.swift */; };
+		A8579435B70C8FF36AEC4991 /* ToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BB568FA63A444EB641F9D93 /* ToolsView.swift */; };
+		BCAB5205912ACF7E8289499E /* CardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 584FE20416E91A42E38F1F7A /* CardsView.swift */; };
+		BCD5B908641787B44122CAA7 /* OfflineCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */; };
+		BE78FF9C9E6BC4FEABF9E15C /* CardDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76050868845DF26FDDFF8DC3 /* CardDetailView.swift */; };
+		C47798D9137F2C51A813B56C /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8647D446CC0C0CB1C0EE46C8 /* Models.swift */; };
+		D0E3096FDA87B3E41F7FF5F6 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */; };
+		D3DA2B2D715987C3183BE4D1 /* MenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6AA45CB3BE7400B96C884E0 /* MenuBarView.swift */; };
+		D4F5B414AE807B6614317A65 /* CardDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76050868845DF26FDDFF8DC3 /* CardDetailView.swift */; };
+		DA177FCE8C947582DCD62172 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */; };
+		DE97871A15BA111D9B7E5D8F /* LocalServerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */; };
+		DF880EA121539D89BEA0F832 /* ScanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50855C6C3BFFD909D22825FE /* ScanView.swift */; };
+		EAAA5C259CA9679CBC402E99 /* libCardGradingKit.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 178E4445619B2AF33D90F623 /* libCardGradingKit.a */; };
+		EC9FA27F4C65DDB2A8D13791 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88F7737ED203925284ADEF61 /* AppStore.swift */; };
+		F6C0681149C21D4F2606657B /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8647D446CC0C0CB1C0EE46C8 /* Models.swift */; };
+		FE9F0761575636023BC342A6 /* CardCalculations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 881C964B762F6FA24723C985 /* CardCalculations.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		C8371E8BEE48395687249547 /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = AFA574C6A772265244684965 /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = 9A45AC3285F7D1ECBFECBC12;
-			remoteInfo = "CardGradingKit-iOS";
-		};
 		2846E0E9DA2BF3492CE3DFC9 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = AFA574C6A772265244684965 /* Project object */;
@@ -76,249 +69,254 @@
 			remoteGlobalIDString = 5E94063348384E5128241BC0;
 			remoteInfo = "CardGradingKit-macOS";
 		};
+		C8371E8BEE48395687249547 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AFA574C6A772265244684965 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9A45AC3285F7D1ECBFECBC12;
+			remoteInfo = "CardGradingKit-iOS";
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "APIClient.swift"; path = "Sources/CardGradingKit/APIClient.swift"; sourceTree = "<group>"; };
-		88F7737ED203925284ADEF61 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppStore.swift"; path = "Sources/CardGradingKit/AppStore.swift"; sourceTree = "<group>"; };
-		FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BonjourDiscovery.swift"; path = "Sources/CardGradingKit/BonjourDiscovery.swift"; sourceTree = "<group>"; };
-		881C964B762F6FA24723C985 /* CardCalculations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardCalculations.swift"; path = "Sources/CardGradingKit/CardCalculations.swift"; sourceTree = "<group>"; };
-		8647D446CC0C0CB1C0EE46C8 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Models.swift"; path = "Sources/CardGradingKit/Models.swift"; sourceTree = "<group>"; };
-		411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OfflineCache.swift"; path = "Sources/CardGradingKit/OfflineCache.swift"; sourceTree = "<group>"; };
-		AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OnDeviceVisionEngine.swift"; path = "Sources/CardGradingKit/OnDeviceVisionEngine.swift"; sourceTree = "<group>"; };
-		E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardGradingApp.swift"; path = "Sources/CardGradingApp/CardGradingApp.swift"; sourceTree = "<group>"; };
-		AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CachedAsyncImage.swift"; path = "Sources/CardGradingApp/Views/CachedAsyncImage.swift"; sourceTree = "<group>"; };
-		76050868845DF26FDDFF8DC3 /* CardDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardDetailView.swift"; path = "Sources/CardGradingApp/Views/CardDetailView.swift"; sourceTree = "<group>"; };
-		B11109C7FB759B230343E8BB /* CardShowScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardShowScannerView.swift"; path = "Sources/CardGradingApp/Views/CardShowScannerView.swift"; sourceTree = "<group>"; };
-		61E568FBD5EEC73F61694D92 /* CardTileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardTileView.swift"; path = "Sources/CardGradingApp/Views/CardTileView.swift"; sourceTree = "<group>"; };
-		584FE20416E91A42E38F1F7A /* CardsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardsView.swift"; path = "Sources/CardGradingApp/Views/CardsView.swift"; sourceTree = "<group>"; };
-		45EF3EB74D9420A6C4AA2473 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HomeView.swift"; path = "Sources/CardGradingApp/Views/HomeView.swift"; sourceTree = "<group>"; };
-		8048D82567E2C3D4C1F134AF /* JobBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "JobBannerView.swift"; path = "Sources/CardGradingApp/Views/JobBannerView.swift"; sourceTree = "<group>"; };
-		F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RakingLightScannerView.swift"; path = "Sources/CardGradingApp/Views/RakingLightScannerView.swift"; sourceTree = "<group>"; };
-		A43771B4B7756518148B0CBB /* RootNavigationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RootNavigationView.swift"; path = "Sources/CardGradingApp/Views/RootNavigationView.swift"; sourceTree = "<group>"; };
-		50855C6C3BFFD909D22825FE /* ScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ScanView.swift"; path = "Sources/CardGradingApp/Views/ScanView.swift"; sourceTree = "<group>"; };
-		EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SetsView.swift"; path = "Sources/CardGradingApp/Views/SetsView.swift"; sourceTree = "<group>"; };
-		84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SubmissionQueueView.swift"; path = "Sources/CardGradingApp/Views/SubmissionQueueView.swift"; sourceTree = "<group>"; };
-		328F70F89835BEC9C847326E /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "Sources/CardGradingApp/Views/Theme.swift"; sourceTree = "<group>"; };
-		1BB568FA63A444EB641F9D93 /* ToolsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ToolsView.swift"; path = "Sources/CardGradingApp/Views/ToolsView.swift"; sourceTree = "<group>"; };
-		354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardCaptureSheet.swift"; path = "Sources/CardGradingApp/iOS/CardCaptureSheet.swift"; sourceTree = "<group>"; };
-		F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ConnectionSheet.swift"; path = "Sources/CardGradingApp/iOS/ConnectionSheet.swift"; sourceTree = "<group>"; };
-		AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalServerManager.swift"; path = "Sources/CardGradingApp/macOS/LocalServerManager.swift"; sourceTree = "<group>"; };
-		E6AA45CB3BE7400B96C884E0 /* MenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MenuBarView.swift"; path = "Sources/CardGradingApp/macOS/MenuBarView.swift"; sourceTree = "<group>"; };
-		94FD65614B0AD501280AB5F2 /* CardGradingKitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardGradingKitTests.swift"; path = "Tests/CardGradingKitTests/CardGradingKitTests.swift"; sourceTree = "<group>"; };
-		B1DA0057F2727CD8D7CCF691 /* OnDeviceVisionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OnDeviceVisionTests.swift"; path = "Tests/CardGradingKitTests/OnDeviceVisionTests.swift"; sourceTree = "<group>"; };
-		8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		35522E79D678C899254D6048 /* Info-iOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-iOS.plist"; sourceTree = "<group>"; };
-		6146D74DC03B9D3871280608 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-macOS.plist"; sourceTree = "<group>"; };
+		05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = APIClient.swift; path = Sources/CardGradingKit/APIClient.swift; sourceTree = "<group>"; };
 		178E4445619B2AF33D90F623 /* libCardGradingKit.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libCardGradingKit.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		1BB568FA63A444EB641F9D93 /* ToolsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ToolsView.swift; path = Sources/CardGradingApp/Views/ToolsView.swift; sourceTree = "<group>"; };
+		328F70F89835BEC9C847326E /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Theme.swift; path = Sources/CardGradingApp/Views/Theme.swift; sourceTree = "<group>"; };
+		354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardCaptureSheet.swift; path = Sources/CardGradingApp/iOS/CardCaptureSheet.swift; sourceTree = "<group>"; };
+		35522E79D678C899254D6048 /* Info-iOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-iOS.plist"; sourceTree = "<group>"; };
 		3B748852252E66D4F591D6A6 /* libCardGradingKit.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libCardGradingKit.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OfflineCache.swift; path = Sources/CardGradingKit/OfflineCache.swift; sourceTree = "<group>"; };
+		45EF3EB74D9420A6C4AA2473 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HomeView.swift; path = Sources/CardGradingApp/Views/HomeView.swift; sourceTree = "<group>"; };
+		50855C6C3BFFD909D22825FE /* ScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ScanView.swift; path = Sources/CardGradingApp/Views/ScanView.swift; sourceTree = "<group>"; };
+		584FE20416E91A42E38F1F7A /* CardsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardsView.swift; path = Sources/CardGradingApp/Views/CardsView.swift; sourceTree = "<group>"; };
+		6146D74DC03B9D3871280608 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-macOS.plist"; sourceTree = "<group>"; };
+		61E568FBD5EEC73F61694D92 /* CardTileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardTileView.swift; path = Sources/CardGradingApp/Views/CardTileView.swift; sourceTree = "<group>"; };
 		73F54A8BE72FBDA9997FA0AD /* CardGrading.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardGrading.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		76050868845DF26FDDFF8DC3 /* CardDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardDetailView.swift; path = Sources/CardGradingApp/Views/CardDetailView.swift; sourceTree = "<group>"; };
+		8048D82567E2C3D4C1F134AF /* JobBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = JobBannerView.swift; path = Sources/CardGradingApp/Views/JobBannerView.swift; sourceTree = "<group>"; };
+		84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SubmissionQueueView.swift; path = Sources/CardGradingApp/Views/SubmissionQueueView.swift; sourceTree = "<group>"; };
+		8647D446CC0C0CB1C0EE46C8 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Models.swift; path = Sources/CardGradingKit/Models.swift; sourceTree = "<group>"; };
+		881C964B762F6FA24723C985 /* CardCalculations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardCalculations.swift; path = Sources/CardGradingKit/CardCalculations.swift; sourceTree = "<group>"; };
 		88C1FD1EFFC87B3F15B38796 /* CardGrading.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardGrading.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		88F7737ED203925284ADEF61 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppStore.swift; path = Sources/CardGradingKit/AppStore.swift; sourceTree = "<group>"; };
+		8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		94FD65614B0AD501280AB5F2 /* CardGradingKitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardGradingKitTests.swift; path = Tests/CardGradingKitTests/CardGradingKitTests.swift; sourceTree = "<group>"; };
+		A43771B4B7756518148B0CBB /* RootNavigationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RootNavigationView.swift; path = Sources/CardGradingApp/Views/RootNavigationView.swift; sourceTree = "<group>"; };
+		AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CachedAsyncImage.swift; path = Sources/CardGradingApp/Views/CachedAsyncImage.swift; sourceTree = "<group>"; };
+		AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LocalServerManager.swift; path = Sources/CardGradingApp/macOS/LocalServerManager.swift; sourceTree = "<group>"; };
+		AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OnDeviceVisionEngine.swift; path = Sources/CardGradingKit/OnDeviceVisionEngine.swift; sourceTree = "<group>"; };
+		B11109C7FB759B230343E8BB /* CardShowScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardShowScannerView.swift; path = Sources/CardGradingApp/Views/CardShowScannerView.swift; sourceTree = "<group>"; };
+		B1DA0057F2727CD8D7CCF691 /* OnDeviceVisionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OnDeviceVisionTests.swift; path = Tests/CardGradingKitTests/OnDeviceVisionTests.swift; sourceTree = "<group>"; };
+		E6AA45CB3BE7400B96C884E0 /* MenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MenuBarView.swift; path = Sources/CardGradingApp/macOS/MenuBarView.swift; sourceTree = "<group>"; };
+		E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardGradingApp.swift; path = Sources/CardGradingApp/CardGradingApp.swift; sourceTree = "<group>"; };
+		EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SetsView.swift; path = Sources/CardGradingApp/Views/SetsView.swift; sourceTree = "<group>"; };
+		F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ConnectionSheet.swift; path = Sources/CardGradingApp/iOS/ConnectionSheet.swift; sourceTree = "<group>"; };
+		F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RakingLightScannerView.swift; path = Sources/CardGradingApp/Views/RakingLightScannerView.swift; sourceTree = "<group>"; };
+		FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BonjourDiscovery.swift; path = Sources/CardGradingKit/BonjourDiscovery.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		43799B694B88DE59FEACC65D /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				EAAA5C259CA9679CBC402E99 /* libCardGradingKit.a */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 		4016E5D68EC619974AFE5E93 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				2F675984560095C6C39CE716 /* libCardGradingKit.a */,
+				2F675984560095C6C39CE716 /* libCardGradingKit.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		43799B694B88DE59FEACC65D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EAAA5C259CA9679CBC402E99 /* libCardGradingKit.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		CC5D242D023A9271190EA7C6 = {
+		0112514560F5BC5CF1ECEF39 /* macOS */ = {
 			isa = PBXGroup;
 			children = (
-				647F22983932505F8226C46F,
-				6DC4FAD667A85B8567F612FB,
-				8DCEFA2A1DE34BE770FA106E,
-				35522E79D678C899254D6048,
-				6146D74DC03B9D3871280608,
-				AE7805B56D1DCAFAA071416F,
-			);
-			sourceTree = "<group>";
-		};
-		647F22983932505F8226C46F = {
-			isa = PBXGroup;
-			children = (
-				E85C1A3941052E46CE0328B7,
-				8B7D052E4656606FC9D1D077,
-			);
-			name = Sources;
-			sourceTree = "<group>";
-		};
-		E85C1A3941052E46CE0328B7 = {
-			isa = PBXGroup;
-			children = (
-				05D3C59B84120E7ACDE6AFF7,
-				88F7737ED203925284ADEF61,
-				FF9351D51C267D8504DB2CBF,
-				881C964B762F6FA24723C985,
-				8647D446CC0C0CB1C0EE46C8,
-				411A4A3ACBE8CB8B1446DFDC,
-				AE3709487442687B32A2A941,
-			);
-			name = CardGradingKit;
-			sourceTree = "<group>";
-		};
-		8B7D052E4656606FC9D1D077 = {
-			isa = PBXGroup;
-			children = (
-				E97A7CBB950D47794EBFE5AD,
-				6C923F6D92369A43B16924F4,
-				ED1D339C2F7345DB0DD72BD9,
-				0112514560F5BC5CF1ECEF39,
-			);
-			name = CardGradingApp;
-			sourceTree = "<group>";
-		};
-		6C923F6D92369A43B16924F4 = {
-			isa = PBXGroup;
-			children = (
-				AA155ED086F08281D5DD2B51,
-				76050868845DF26FDDFF8DC3,
-				B11109C7FB759B230343E8BB,
-				61E568FBD5EEC73F61694D92,
-				584FE20416E91A42E38F1F7A,
-				45EF3EB74D9420A6C4AA2473,
-				8048D82567E2C3D4C1F134AF,
-				F805D6A676460D5BF3E2CBB2,
-				A43771B4B7756518148B0CBB,
-				50855C6C3BFFD909D22825FE,
-				EB5FF59CAA1359E4FAA66D78,
-				84DA45AE84085DB4A4D5805F,
-				328F70F89835BEC9C847326E,
-				1BB568FA63A444EB641F9D93,
-			);
-			name = Views;
-			sourceTree = "<group>";
-		};
-		ED1D339C2F7345DB0DD72BD9 = {
-			isa = PBXGroup;
-			children = (
-				354F44F90D597E85948CE7D9,
-				F277E93F553F0A0495DC57E8,
-			);
-			name = iOS;
-			sourceTree = "<group>";
-		};
-		0112514560F5BC5CF1ECEF39 = {
-			isa = PBXGroup;
-			children = (
-				AA64F7216EE0D52C49B78409,
-				E6AA45CB3BE7400B96C884E0,
+				AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */,
+				E6AA45CB3BE7400B96C884E0 /* MenuBarView.swift */,
 			);
 			name = macOS;
 			sourceTree = "<group>";
 		};
-		6DC4FAD667A85B8567F612FB = {
+		647F22983932505F8226C46F /* Sources */ = {
 			isa = PBXGroup;
 			children = (
-				9C9C58D2599A414222C9B0EE,
+				E85C1A3941052E46CE0328B7 /* CardGradingKit */,
+				8B7D052E4656606FC9D1D077 /* CardGradingApp */,
+			);
+			name = Sources;
+			sourceTree = "<group>";
+		};
+		6C923F6D92369A43B16924F4 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */,
+				76050868845DF26FDDFF8DC3 /* CardDetailView.swift */,
+				B11109C7FB759B230343E8BB /* CardShowScannerView.swift */,
+				61E568FBD5EEC73F61694D92 /* CardTileView.swift */,
+				584FE20416E91A42E38F1F7A /* CardsView.swift */,
+				45EF3EB74D9420A6C4AA2473 /* HomeView.swift */,
+				8048D82567E2C3D4C1F134AF /* JobBannerView.swift */,
+				F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */,
+				A43771B4B7756518148B0CBB /* RootNavigationView.swift */,
+				50855C6C3BFFD909D22825FE /* ScanView.swift */,
+				EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */,
+				84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */,
+				328F70F89835BEC9C847326E /* Theme.swift */,
+				1BB568FA63A444EB641F9D93 /* ToolsView.swift */,
+			);
+			name = Views;
+			sourceTree = "<group>";
+		};
+		6DC4FAD667A85B8567F612FB /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				9C9C58D2599A414222C9B0EE /* CardGradingKitTests */,
 			);
 			name = Tests;
 			sourceTree = "<group>";
 		};
-		9C9C58D2599A414222C9B0EE = {
+		8B7D052E4656606FC9D1D077 /* CardGradingApp */ = {
 			isa = PBXGroup;
 			children = (
-				94FD65614B0AD501280AB5F2,
-				B1DA0057F2727CD8D7CCF691,
+				E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */,
+				6C923F6D92369A43B16924F4 /* Views */,
+				ED1D339C2F7345DB0DD72BD9 /* iOS */,
+				0112514560F5BC5CF1ECEF39 /* macOS */,
+			);
+			name = CardGradingApp;
+			sourceTree = "<group>";
+		};
+		9C9C58D2599A414222C9B0EE /* CardGradingKitTests */ = {
+			isa = PBXGroup;
+			children = (
+				94FD65614B0AD501280AB5F2 /* CardGradingKitTests.swift */,
+				B1DA0057F2727CD8D7CCF691 /* OnDeviceVisionTests.swift */,
 			);
 			name = CardGradingKitTests;
 			sourceTree = "<group>";
 		};
-		AE7805B56D1DCAFAA071416F = {
+		AE7805B56D1DCAFAA071416F /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				178E4445619B2AF33D90F623,
-				3B748852252E66D4F591D6A6,
-				73F54A8BE72FBDA9997FA0AD,
-				88C1FD1EFFC87B3F15B38796,
+				178E4445619B2AF33D90F623 /* libCardGradingKit.a */,
+				3B748852252E66D4F591D6A6 /* libCardGradingKit.a */,
+				73F54A8BE72FBDA9997FA0AD /* CardGrading.app */,
+				88C1FD1EFFC87B3F15B38796 /* CardGrading.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		CC5D242D023A9271190EA7C6 = {
+			isa = PBXGroup;
+			children = (
+				647F22983932505F8226C46F /* Sources */,
+				6DC4FAD667A85B8567F612FB /* Tests */,
+				8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */,
+				35522E79D678C899254D6048 /* Info-iOS.plist */,
+				6146D74DC03B9D3871280608 /* Info-macOS.plist */,
+				AE7805B56D1DCAFAA071416F /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		E85C1A3941052E46CE0328B7 /* CardGradingKit */ = {
+			isa = PBXGroup;
+			children = (
+				05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */,
+				88F7737ED203925284ADEF61 /* AppStore.swift */,
+				FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */,
+				881C964B762F6FA24723C985 /* CardCalculations.swift */,
+				8647D446CC0C0CB1C0EE46C8 /* Models.swift */,
+				411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */,
+				AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */,
+			);
+			name = CardGradingKit;
+			sourceTree = "<group>";
+		};
+		ED1D339C2F7345DB0DD72BD9 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */,
+				F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */,
+			);
+			name = iOS;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		9A45AC3285F7D1ECBFECBC12 /* CardGradingKit-iOS */ = {
+		3717218C6A3D621D898742D5 /* CardGrading-macOS */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = CA88D0AA20DCE21A8D496823;
+			buildConfigurationList = 877B480053174E4CA6CC5169 /* Build configuration list for PBXNativeTarget "CardGrading-macOS" */;
 			buildPhases = (
-				1D13BF6D8A7F5562FF435495,
+				5F9A69DB6E1DAFF6DF00D564 /* Sources */,
+				4016E5D68EC619974AFE5E93 /* Frameworks */,
+				4C0D8F9CF951F31C87C8D2C7 /* Resources */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-
+				12CC1BB5CEFBD387C02B13D2 /* PBXTargetDependency */,
 			);
-			name = "CardGradingKit-iOS";
-			productName = CardGradingKit;
-			productReference = 178E4445619B2AF33D90F623;
-			productType = "com.apple.product-type.library.static";
+			name = "CardGrading-macOS";
+			productName = CardGrading;
+			productReference = 88C1FD1EFFC87B3F15B38796 /* CardGrading.app */;
+			productType = "com.apple.product-type.application";
 		};
 		5E94063348384E5128241BC0 /* CardGradingKit-macOS */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 901845760BD8423BFEEABC66;
+			buildConfigurationList = 901845760BD8423BFEEABC66 /* Build configuration list for PBXNativeTarget "CardGradingKit-macOS" */;
 			buildPhases = (
-				3F6DE9D7A92781AD2096D5C2,
+				3F6DE9D7A92781AD2096D5C2 /* Sources */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-
 			);
 			name = "CardGradingKit-macOS";
 			productName = CardGradingKit;
-			productReference = 3B748852252E66D4F591D6A6;
+			productReference = 3B748852252E66D4F591D6A6 /* libCardGradingKit.a */;
 			productType = "com.apple.product-type.library.static";
 		};
 		5EBEAF26E2DD5B432BAC416F /* CardGrading-iOS */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 3D80D1E22B9B5B1C219BB947;
+			buildConfigurationList = 3D80D1E22B9B5B1C219BB947 /* Build configuration list for PBXNativeTarget "CardGrading-iOS" */;
 			buildPhases = (
-				96C1B56EEBC978A27CE0CC26,
-				43799B694B88DE59FEACC65D,
-				708CFD999B41E1051BA91543,
+				96C1B56EEBC978A27CE0CC26 /* Sources */,
+				43799B694B88DE59FEACC65D /* Frameworks */,
+				708CFD999B41E1051BA91543 /* Resources */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				42F032A0E200B5C4104FF734,
+				42F032A0E200B5C4104FF734 /* PBXTargetDependency */,
 			);
 			name = "CardGrading-iOS";
 			productName = CardGrading;
-			productReference = 73F54A8BE72FBDA9997FA0AD;
+			productReference = 73F54A8BE72FBDA9997FA0AD /* CardGrading.app */;
 			productType = "com.apple.product-type.application";
 		};
-		3717218C6A3D621D898742D5 /* CardGrading-macOS */ = {
+		9A45AC3285F7D1ECBFECBC12 /* CardGradingKit-iOS */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 877B480053174E4CA6CC5169;
+			buildConfigurationList = CA88D0AA20DCE21A8D496823 /* Build configuration list for PBXNativeTarget "CardGradingKit-iOS" */;
 			buildPhases = (
-				5F9A69DB6E1DAFF6DF00D564,
-				4016E5D68EC619974AFE5E93,
-				4C0D8F9CF951F31C87C8D2C7,
+				1D13BF6D8A7F5562FF435495 /* Sources */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				12CC1BB5CEFBD387C02B13D2,
 			);
-			name = "CardGrading-macOS";
-			productName = CardGrading;
-			productReference = 88C1FD1EFFC87B3F15B38796;
-			productType = "com.apple.product-type.application";
+			name = "CardGradingKit-iOS";
+			productName = CardGradingKit;
+			productReference = 178E4445619B2AF33D90F623 /* libCardGradingKit.a */;
+			productType = "com.apple.product-type.library.static";
 		};
 /* End PBXNativeTarget section */
 
@@ -327,10 +325,10 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
-				LastSwiftUpdateCheck = 1600;
-				LastUpgradeCheck = 1600;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
 			};
-			buildConfigurationList = 570D7009BA7F70200C648A59;
+			buildConfigurationList = 570D7009BA7F70200C648A59 /* Build configuration list for PBXProject "CardGrading" */;
 			compatibilityVersion = "Xcode 15.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
@@ -339,7 +337,7 @@
 				Base,
 			);
 			mainGroup = CC5D242D023A9271190EA7C6;
-			productRefGroup = AE7805B56D1DCAFAA071416F;
+			productRefGroup = AE7805B56D1DCAFAA071416F /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -352,19 +350,19 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		708CFD999B41E1051BA91543 /* Resources */ = {
-			isa = PBXResourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				7D733FFBE1AEF2BD890D2F4E /* Assets.xcassets */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 		4C0D8F9CF951F31C87C8D2C7 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				DA177FCE8C947582DCD62172 /* Assets.xcassets */,
+				DA177FCE8C947582DCD62172 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		708CFD999B41E1051BA91543 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7D733FFBE1AEF2BD890D2F4E /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -375,13 +373,13 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				D0E3096FDA87B3E41F7FF5F6,
-				EC9FA27F4C65DDB2A8D13791,
-				7AD71D91593C25492074B90F,
-				A4648B5B63415CA2082B62C9,
-				F6C0681149C21D4F2606657B,
-				7A9EF946781BF54D9E898DF6,
-				5DEAD99DF6548DE5028B7C62,
+				D0E3096FDA87B3E41F7FF5F6 /* APIClient.swift in Sources */,
+				EC9FA27F4C65DDB2A8D13791 /* AppStore.swift in Sources */,
+				7AD71D91593C25492074B90F /* BonjourDiscovery.swift in Sources */,
+				A4648B5B63415CA2082B62C9 /* CardCalculations.swift in Sources */,
+				F6C0681149C21D4F2606657B /* Models.swift in Sources */,
+				7A9EF946781BF54D9E898DF6 /* OfflineCache.swift in Sources */,
+				5DEAD99DF6548DE5028B7C62 /* OnDeviceVisionEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -389,37 +387,13 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A5770D2D52D76BB5FAE5893B,
-				948819A75F94D4767F6B7E83,
-				2C3C623010015A809CFFA97B,
-				FE9F0761575636023BC342A6,
-				C47798D9137F2C51A813B56C,
-				BCD5B908641787B44122CAA7,
-				532486E320E70D156BD477C4,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		96C1B56EEBC978A27CE0CC26 /* Sources */ = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				9DE2962C37FBEDF61E8B4DBB,
-				774E8EE005F29B3043A7BC8F,
-				D4F5B414AE807B6614317A65,
-				7E19A7DB09248725D4FFF29E,
-				6A761D081B63B62E74846E0B,
-				57D9F3DD4C53213573DF295B,
-				6FA5CE45B089A72D05E85FA4,
-				537EAE7845434939071E56DE,
-				359F754C970C1F9D7F176AC8,
-				A6B1A48062D2300BF5315D7C,
-				DF880EA121539D89BEA0F832,
-				9EA13F1D101C01DE395276F2,
-				765B45EC6489FE20861EEC18,
-				4388C7B858169C05D7763AE7,
-				2989C7F46AF531207E1A17DB,
-				523D02F1571731BB1D45A91F,
-				14F88FEC3C18DCDF42310F5C,
+				A5770D2D52D76BB5FAE5893B /* APIClient.swift in Sources */,
+				948819A75F94D4767F6B7E83 /* AppStore.swift in Sources */,
+				2C3C623010015A809CFFA97B /* BonjourDiscovery.swift in Sources */,
+				FE9F0761575636023BC342A6 /* CardCalculations.swift in Sources */,
+				C47798D9137F2C51A813B56C /* Models.swift in Sources */,
+				BCD5B908641787B44122CAA7 /* OfflineCache.swift in Sources */,
+				532486E320E70D156BD477C4 /* OnDeviceVisionEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -427,78 +401,70 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				0447CD7A4D0221DC4956075F,
-				2636207A1F6BEB0A48CCE89C,
-				BE78FF9C9E6BC4FEABF9E15C,
-				51E2DEA25788F79D2D9B19F8,
-				02108181248BA028824B4D8B,
-				BCAB5205912ACF7E8289499E,
-				33588FDEBE2149B87AC7361C,
-				2A04D76EDF79820AC6399212,
-				53648BC65486809D4DBB399B,
-				726CA6FEBD701E6E0CAEB75B,
-				9E80AD13C15D900ABAB2106C,
-				0D52DC468A1CE8727DE37A71,
-				3076CA1850E618C8EBDC92F3,
-				4848971C35AB941B87DC5362,
-				A8579435B70C8FF36AEC4991,
-				DE97871A15BA111D9B7E5D8F,
-				D3DA2B2D715987C3183BE4D1,
+				0447CD7A4D0221DC4956075F /* CardGradingApp.swift in Sources */,
+				2636207A1F6BEB0A48CCE89C /* CachedAsyncImage.swift in Sources */,
+				BE78FF9C9E6BC4FEABF9E15C /* CardDetailView.swift in Sources */,
+				51E2DEA25788F79D2D9B19F8 /* CardShowScannerView.swift in Sources */,
+				02108181248BA028824B4D8B /* CardTileView.swift in Sources */,
+				BCAB5205912ACF7E8289499E /* CardsView.swift in Sources */,
+				33588FDEBE2149B87AC7361C /* HomeView.swift in Sources */,
+				2A04D76EDF79820AC6399212 /* JobBannerView.swift in Sources */,
+				53648BC65486809D4DBB399B /* RakingLightScannerView.swift in Sources */,
+				726CA6FEBD701E6E0CAEB75B /* RootNavigationView.swift in Sources */,
+				9E80AD13C15D900ABAB2106C /* ScanView.swift in Sources */,
+				0D52DC468A1CE8727DE37A71 /* SetsView.swift in Sources */,
+				3076CA1850E618C8EBDC92F3 /* SubmissionQueueView.swift in Sources */,
+				4848971C35AB941B87DC5362 /* Theme.swift in Sources */,
+				A8579435B70C8FF36AEC4991 /* ToolsView.swift in Sources */,
+				DE97871A15BA111D9B7E5D8F /* LocalServerManager.swift in Sources */,
+				D3DA2B2D715987C3183BE4D1 /* MenuBarView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		96C1B56EEBC978A27CE0CC26 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9DE2962C37FBEDF61E8B4DBB /* CardGradingApp.swift in Sources */,
+				774E8EE005F29B3043A7BC8F /* CachedAsyncImage.swift in Sources */,
+				D4F5B414AE807B6614317A65 /* CardDetailView.swift in Sources */,
+				7E19A7DB09248725D4FFF29E /* CardShowScannerView.swift in Sources */,
+				6A761D081B63B62E74846E0B /* CardTileView.swift in Sources */,
+				57D9F3DD4C53213573DF295B /* CardsView.swift in Sources */,
+				6FA5CE45B089A72D05E85FA4 /* HomeView.swift in Sources */,
+				537EAE7845434939071E56DE /* JobBannerView.swift in Sources */,
+				359F754C970C1F9D7F176AC8 /* RakingLightScannerView.swift in Sources */,
+				A6B1A48062D2300BF5315D7C /* RootNavigationView.swift in Sources */,
+				DF880EA121539D89BEA0F832 /* ScanView.swift in Sources */,
+				9EA13F1D101C01DE395276F2 /* SetsView.swift in Sources */,
+				765B45EC6489FE20861EEC18 /* SubmissionQueueView.swift in Sources */,
+				4388C7B858169C05D7763AE7 /* Theme.swift in Sources */,
+				2989C7F46AF531207E1A17DB /* ToolsView.swift in Sources */,
+				523D02F1571731BB1D45A91F /* CardCaptureSheet.swift in Sources */,
+				14F88FEC3C18DCDF42310F5C /* ConnectionSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		42F032A0E200B5C4104FF734 /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = 9A45AC3285F7D1ECBFECBC12;
-			targetProxy = C8371E8BEE48395687249547;
-		};
 		12CC1BB5CEFBD387C02B13D2 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = 5E94063348384E5128241BC0;
-			targetProxy = 2846E0E9DA2BF3492CE3DFC9;
+			target = 5E94063348384E5128241BC0 /* CardGradingKit-macOS */;
+			targetProxy = 2846E0E9DA2BF3492CE3DFC9 /* PBXContainerItemProxy */;
+		};
+		42F032A0E200B5C4104FF734 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9A45AC3285F7D1ECBFECBC12 /* CardGradingKit-iOS */;
+			targetProxy = C8371E8BEE48395687249547 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
-		D1EDA48FE1C006B0F30332A0 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ALWAYS_SEARCH_USER_PATHS = NO;
-				CLANG_ENABLE_MODULES = YES;
-				CLANG_ENABLE_OBJC_ARC = YES;
-				CURRENT_PROJECT_VERSION = 1;
-				DEBUG_INFORMATION_FORMAT = dwarf;
-				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				GCC_OPTIMIZATION_LEVEL = 0;
-				MARKETING_VERSION = "1.0.0";
-				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_VERSION = "6.0";
-			};
-			name = Debug;
-		};
-		C8081D2807F80B04E3F1907F /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ALWAYS_SEARCH_USER_PATHS = NO;
-				CLANG_ENABLE_MODULES = YES;
-				CLANG_ENABLE_OBJC_ARC = YES;
-				CURRENT_PROJECT_VERSION = 1;
-				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				ENABLE_USER_SCRIPT_SANDBOXING = NO;
-				MARKETING_VERSION = "1.0.0";
-				SWIFT_COMPILATION_MODE = wholemodule;
-				SWIFT_OPTIMIZATION_LEVEL = "-O";
-				SWIFT_VERSION = "6.0";
-			};
-			name = Release;
-		};
 		43AA049DF1FC16DA37A38906 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				PRODUCT_MODULE_NAME = CardGradingKit;
 				PRODUCT_NAME = CardGradingKit;
 				SDKROOT = iphoneos;
@@ -507,26 +473,26 @@
 			};
 			name = Debug;
 		};
-		E61737EED96CE886257933B7 /* Release */ = {
+		6CAF09E6407436BB14F9BCFE /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
-				PRODUCT_MODULE_NAME = CardGradingKit;
-				PRODUCT_NAME = CardGradingKit;
-				SDKROOT = iphoneos;
-				SKIP_INSTALL = YES;
-				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-			};
-			name = Release;
-		};
-		DC31B813EED9483456770218 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
-				PRODUCT_MODULE_NAME = CardGradingKit;
-				PRODUCT_NAME = CardGradingKit;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = P3CKFJJJVU;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-macOS.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.trevormorgan.cardgrading.macos;
+				PRODUCT_NAME = CardGrading;
 				SDKROOT = macosx;
-				SKIP_INSTALL = YES;
 				SUPPORTED_PLATFORMS = macosx;
 			};
 			name = Debug;
@@ -534,7 +500,8 @@
 		780B7D162A37BBB406906921 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				DEAD_CODE_STRIPPING = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				PRODUCT_MODULE_NAME = CardGradingKit;
 				PRODUCT_NAME = CardGradingKit;
 				SDKROOT = macosx;
@@ -549,54 +516,20 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = P3CKFJJJVU;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-iOS.plist";
-				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.ios";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.trevormorgan.cardgrading.ios;
 				PRODUCT_NAME = CardGrading;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
-			};
-			name = Debug;
-		};
-		A748775ACA289104C6584922 /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				CODE_SIGN_STYLE = Automatic;
-				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = "Info-iOS.plist";
-				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.ios";
-				PRODUCT_NAME = CardGrading;
-				SDKROOT = iphoneos;
-				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
-				TARGETED_DEVICE_FAMILY = "1,2";
-			};
-			name = Release;
-		};
-		6CAF09E6407436BB14F9BCFE /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
-				CODE_SIGN_STYLE = Automatic;
-				COMBINE_HIDPI_IMAGES = YES;
-				ENABLE_APP_SANDBOX = NO;
-				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = "Info-macOS.plist";
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.macos";
-				PRODUCT_NAME = CardGrading;
-				SDKROOT = macosx;
-				SUPPORTED_PLATFORMS = macosx;
 			};
 			name = Debug;
 		};
@@ -607,49 +540,165 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = P3CKFJJJVU;
 				ENABLE_APP_SANDBOX = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-macOS.plist";
-				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
-				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.macos";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.trevormorgan.cardgrading.macos;
 				PRODUCT_NAME = CardGrading;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
 			};
 			name = Release;
 		};
+		A748775ACA289104C6584922 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = P3CKFJJJVU;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-iOS.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.trevormorgan.cardgrading.ios;
+				PRODUCT_NAME = CardGrading;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C8081D2807F80B04E3F1907F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MARKETING_VERSION = 1.0.0;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		D1EDA48FE1C006B0F30332A0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MARKETING_VERSION = 1.0.0;
+				ONLY_ACTIVE_ARCH = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		DC31B813EED9483456770218 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEAD_CODE_STRIPPING = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_MODULE_NAME = CardGradingKit;
+				PRODUCT_NAME = CardGradingKit;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = macosx;
+			};
+			name = Debug;
+		};
+		E61737EED96CE886257933B7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_MODULE_NAME = CardGradingKit;
+				PRODUCT_NAME = CardGradingKit;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		570D7009BA7F70200C648A59 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				D1EDA48FE1C006B0F30332A0 /* Debug */,
-				C8081D2807F80B04E3F1907F /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		CA88D0AA20DCE21A8D496823 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				43AA049DF1FC16DA37A38906 /* Debug */,
-				E61737EED96CE886257933B7 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		901845760BD8423BFEEABC66 = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				DC31B813EED9483456770218 /* Debug */,
-				780B7D162A37BBB406906921 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		3D80D1E22B9B5B1C219BB947 = {
+		3D80D1E22B9B5B1C219BB947 /* Build configuration list for PBXNativeTarget "CardGrading-iOS" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				7EE651B059C9030312F8887C /* Debug */,
@@ -658,11 +707,38 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		877B480053174E4CA6CC5169 = {
+		570D7009BA7F70200C648A59 /* Build configuration list for PBXProject "CardGrading" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D1EDA48FE1C006B0F30332A0 /* Debug */,
+				C8081D2807F80B04E3F1907F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		877B480053174E4CA6CC5169 /* Build configuration list for PBXNativeTarget "CardGrading-macOS" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				6CAF09E6407436BB14F9BCFE /* Debug */,
 				851BE3CE0CA78C2143F7B293 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		901845760BD8423BFEEABC66 /* Build configuration list for PBXNativeTarget "CardGradingKit-macOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DC31B813EED9483456770218 /* Debug */,
+				780B7D162A37BBB406906921 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CA88D0AA20DCE21A8D496823 /* Build configuration list for PBXNativeTarget "CardGradingKit-iOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43AA049DF1FC16DA37A38906 /* Debug */,
+				E61737EED96CE886257933B7 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

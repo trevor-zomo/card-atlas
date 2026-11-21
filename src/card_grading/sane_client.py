@@ -1,0 +1,471 @@
+"""Direct SANE C-API client (`libsane`) and Epson ENPC Wi-Fi scanner discovery.
+
+Used as a fallback on platforms where the ``scanimage`` CLI binary cannot open
+local-network TCP connections to Wi-Fi scanners (e.g. macOS Local Network
+policies on unbundled Homebrew binaries) while Python's own process can talk to
+``libsane`` directly. Running this module via ``python -m card_grading.sane_client``
+keeps ``SANE_CONFIG_DIR`` and SANE's process-global state isolated per call.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import ctypes
+import ctypes.util
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+from PIL import Image
+
+ENPC_PORT = 3289
+ENPC_QUERY = b"EPSONQ\x03\x00\x00\x01\x00\x00\x00\x00"
+EPSON_SCAN_TCP_PORT = 1865
+
+SANE_STATUS_GOOD = 0
+SANE_STATUS_CANCELLED = 2
+SANE_STATUS_EOF = 5
+SANE_STATUS_NO_DOCS = 7
+
+SANE_TYPE_BOOL = 0
+SANE_TYPE_INT = 1
+SANE_TYPE_FIXED = 2
+SANE_TYPE_STRING = 3
+
+SANE_CAP_SOFT_SELECT = 1 << 0
+SANE_CAP_INACTIVE = 1 << 5
+
+SANE_INFO_RELOAD_OPTIONS = 1 << 1
+
+SANE_ACTION_GET_VALUE = 0
+SANE_ACTION_SET_VALUE = 1
+
+SANE_FRAME_GRAY = 0
+SANE_FRAME_RGB = 1
+
+SANE_FIXED_SCALE = 1 << 16
+
+LIBSANE_CANDIDATES = (
+    "/opt/homebrew/lib/libsane.1.dylib",
+    "/usr/local/lib/libsane.1.dylib",
+    "libsane.1.dylib",
+    "libsane.so.1",
+)
+
+
+class _SaneDevice(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("vendor", ctypes.c_char_p),
+        ("model", ctypes.c_char_p),
+        ("type", ctypes.c_char_p),
+    ]
+
+
+class _SaneOptionDescriptor(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("title", ctypes.c_char_p),
+        ("desc", ctypes.c_char_p),
+        ("type", ctypes.c_int),
+        ("unit", ctypes.c_int),
+        ("size", ctypes.c_int),
+        ("cap", ctypes.c_int),
+        ("constraint_type", ctypes.c_int),
+        ("constraint", ctypes.c_void_p),
+    ]
+
+
+class _SaneParameters(ctypes.Structure):
+    _fields_ = [
+        ("format", ctypes.c_int),
+        ("last_frame", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("pixels_per_line", ctypes.c_int),
+        ("lines", ctypes.c_int),
+        ("depth", ctypes.c_int),
+    ]
+
+
+def find_libsane() -> str | None:
+    """Return a loadable path/name for ``libsane``, or ``None`` if unavailable."""
+    for candidate in LIBSANE_CANDIDATES:
+        if "/" in candidate:
+            if Path(candidate).is_file():
+                return candidate
+        else:
+            try:
+                ctypes.CDLL(candidate)
+                return candidate
+            except OSError:
+                continue
+    found = ctypes.util.find_library("sane")
+    return found or None
+
+
+def _load_libsane() -> ctypes.CDLL:
+    path = find_libsane()
+    if not path:
+        raise RuntimeError("libsane shared library was not found")
+    lib = ctypes.CDLL(path)
+    lib.sane_init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_void_p]
+    lib.sane_init.restype = ctypes.c_int
+    lib.sane_exit.argtypes = []
+    lib.sane_exit.restype = None
+    lib.sane_get_devices.argtypes = [
+        ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(_SaneDevice))),
+        ctypes.c_int,
+    ]
+    lib.sane_get_devices.restype = ctypes.c_int
+    lib.sane_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.sane_open.restype = ctypes.c_int
+    lib.sane_close.argtypes = [ctypes.c_void_p]
+    lib.sane_close.restype = None
+    lib.sane_cancel.argtypes = [ctypes.c_void_p]
+    lib.sane_cancel.restype = None
+    lib.sane_get_option_descriptor.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.sane_get_option_descriptor.restype = ctypes.POINTER(_SaneOptionDescriptor)
+    lib.sane_control_option.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.sane_control_option.restype = ctypes.c_int
+    lib.sane_get_parameters.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SaneParameters)]
+    lib.sane_get_parameters.restype = ctypes.c_int
+    lib.sane_start.argtypes = [ctypes.c_void_p]
+    lib.sane_start.restype = ctypes.c_int
+    lib.sane_read.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.sane_read.restype = ctypes.c_int
+    lib.sane_strstatus.argtypes = [ctypes.c_int]
+    lib.sane_strstatus.restype = ctypes.c_char_p
+    return lib
+
+
+def _strstatus(lib: ctypes.CDLL, code: int) -> str:
+    raw = lib.sane_strstatus(code)
+    return raw.decode("utf-8", errors="replace") if raw else f"status {code}"
+
+
+def discover_epson_wifi_ips(timeout: float = 0.35) -> list[str]:
+    """Broadcast an Epson ENPC discovery query on UDP 3289 and return responder IPs."""
+    found: list[str] = []
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(min(timeout, 0.2))
+        sock.sendto(ENPC_QUERY, ("255.255.255.255", ENPC_PORT))
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                data, addr = sock.recvfrom(4096)
+            except TimeoutError:
+                break
+            if data.startswith(b"EPSON") and addr and addr[0] not in found:
+                found.append(addr[0])
+    except OSError:
+        return found
+    finally:
+        sock.close()
+    return found
+
+
+def filter_reachable_tcp(hosts: list[str], port: int = EPSON_SCAN_TCP_PORT, timeout: float = 0.35) -> list[str]:
+    """Keep only hosts answering on ``port`` within ``timeout`` seconds (prevents long SANE connects)."""
+    if not hosts:
+        return []
+
+    def is_open(host: str) -> str | None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            return host if sock.connect_ex((host, port)) == 0 else None
+        except OSError:
+            return None
+        finally:
+            sock.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(hosts))) as pool:
+        return [host for host in pool.map(is_open, hosts) if host]
+
+
+def _read_options(lib: ctypes.CDLL, handle: ctypes.c_void_p) -> dict[str, tuple[int, _SaneOptionDescriptor]]:
+    count = ctypes.c_int(0)
+    if lib.sane_control_option(handle, 0, SANE_ACTION_GET_VALUE, ctypes.byref(count), None) != SANE_STATUS_GOOD:
+        return {}
+    options: dict[str, tuple[int, _SaneOptionDescriptor]] = {}
+    for index in range(1, count.value):
+        desc_ptr = lib.sane_get_option_descriptor(handle, index)
+        if not desc_ptr or not desc_ptr.contents.name:
+            continue
+        name = desc_ptr.contents.name.decode("utf-8", errors="replace")
+        options[name] = (index, desc_ptr.contents)
+    return options
+
+
+def _set_option(lib: ctypes.CDLL, handle: ctypes.c_void_p,
+                options: dict[str, tuple[int, _SaneOptionDescriptor]],
+                name: str, value: object, *, required: bool = True) -> dict[str, tuple[int, _SaneOptionDescriptor]]:
+    entry = options.get(name)
+    if entry is None:
+        if required:
+            raise RuntimeError(f"Scanner does not support option --{name}")
+        return options
+    index, desc = entry
+    if (desc.cap & SANE_CAP_INACTIVE) or not (desc.cap & SANE_CAP_SOFT_SELECT):
+        if required:
+            raise RuntimeError(f"Scanner option --{name} is not settable")
+        return options
+    info = ctypes.c_int(0)
+    if desc.type == SANE_TYPE_BOOL:
+        if isinstance(value, str):
+            truthy = value.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            truthy = bool(value)
+        buf = ctypes.c_int(1 if truthy else 0)
+        rc = lib.sane_control_option(handle, index, SANE_ACTION_SET_VALUE, ctypes.byref(buf), ctypes.byref(info))
+    elif desc.type == SANE_TYPE_INT:
+        buf = ctypes.c_int(int(value))
+        rc = lib.sane_control_option(handle, index, SANE_ACTION_SET_VALUE, ctypes.byref(buf), ctypes.byref(info))
+    elif desc.type == SANE_TYPE_FIXED:
+        buf = ctypes.c_int(int(round(float(value) * SANE_FIXED_SCALE)))
+        rc = lib.sane_control_option(handle, index, SANE_ACTION_SET_VALUE, ctypes.byref(buf), ctypes.byref(info))
+    elif desc.type == SANE_TYPE_STRING:
+        encoded = str(value).encode("utf-8")
+        buf = ctypes.create_string_buffer(encoded, max(desc.size, len(encoded) + 1))
+        rc = lib.sane_control_option(handle, index, SANE_ACTION_SET_VALUE, buf, ctypes.byref(info))
+    else:
+        return options
+    if rc != SANE_STATUS_GOOD:
+        raise RuntimeError(f"Failed setting --{name}={value!r}: {_strstatus(lib, rc)}")
+    if info.value & SANE_INFO_RELOAD_OPTIONS:
+        return _read_options(lib, handle)
+    return options
+
+
+def _frame_to_image(params: _SaneParameters, raw: bytes) -> Image.Image | None:
+    width = params.pixels_per_line
+    bpl = params.bytes_per_line
+    if width <= 0 or bpl <= 0 or not raw:
+        return None
+    available_lines = len(raw) // bpl
+    height = min(params.lines, available_lines) if params.lines > 0 else available_lines
+    if height <= 0:
+        return None
+    buf = raw[: height * bpl]
+    if params.format == SANE_FRAME_RGB:
+        if params.depth == 8:
+            return Image.frombytes("RGB", (width, height), buf, "raw", "RGB", bpl, 1)
+        if params.depth == 16:
+            # Downsample 16-bit RGB rows to 8-bit RGB cleanly
+            trimmed = bytearray()
+            row_bytes = width * 6
+            for row in range(height):
+                start = row * bpl
+                trimmed.extend(buf[start : start + row_bytes : 2])
+            return Image.frombytes("RGB", (width, height), bytes(trimmed))
+    elif params.format == SANE_FRAME_GRAY:
+        if params.depth == 8:
+            return Image.frombytes("L", (width, height), buf, "raw", "L", bpl, 1)
+        if params.depth == 1:
+            return Image.frombytes("1", (width, height), buf, "raw", "1", bpl, 1)
+    raise RuntimeError(f"Unsupported SANE frame format={params.format}, depth={params.depth}")
+
+
+def _cmd_list() -> int:
+    lib = _load_libsane()
+    version = ctypes.c_int(0)
+    rc = lib.sane_init(ctypes.byref(version), None)
+    if rc != SANE_STATUS_GOOD:
+        print(f"sane_init failed: {_strstatus(lib, rc)}", file=sys.stderr)
+        return rc
+    try:
+        devices = ctypes.POINTER(ctypes.POINTER(_SaneDevice))()
+        rc = lib.sane_get_devices(ctypes.byref(devices), 0)
+        if rc != SANE_STATUS_GOOD:
+            print(f"sane_get_devices failed: {_strstatus(lib, rc)}", file=sys.stderr)
+            return rc
+        i = 0
+        while devices and devices[i]:
+            dev = devices[i].contents
+            name = dev.name.decode("utf-8", errors="replace") if dev.name else ""
+            vendor = dev.vendor.decode("utf-8", errors="replace") if dev.vendor else ""
+            model = dev.model.decode("utf-8", errors="replace") if dev.model else ""
+            desc = f"{vendor} {model}".strip()
+            if name:
+                print(f"{name}\t{desc}" if desc else name)
+            i += 1
+        return 0
+    finally:
+        lib.sane_exit()
+
+
+def _parse_extra_option(raw: str) -> tuple[str, object]:
+    text = raw.strip()
+    if text.startswith("--"):
+        text = text[2:]
+    elif text.startswith("-"):
+        text = text[1:]
+    if "=" in text:
+        name, val = text.split("=", 1)
+        return name.strip(), val.strip()
+    return text, True
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    lib = _load_libsane()
+    version = ctypes.c_int(0)
+    rc = lib.sane_init(ctypes.byref(version), None)
+    if rc != SANE_STATUS_GOOD:
+        print(f"sane_init: {_strstatus(lib, rc)}", file=sys.stderr)
+        return rc
+
+    handle = ctypes.c_void_p()
+    stop_requested = False
+
+    def handle_signal(_signum, _frame) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        if handle.value:
+            lib.sane_cancel(handle)
+
+    prev_term = signal.signal(signal.SIGTERM, handle_signal)
+    prev_int = signal.signal(signal.SIGINT, handle_signal)
+
+    try:
+        rc = lib.sane_open(args.device.encode("utf-8"), ctypes.byref(handle))
+        if rc != SANE_STATUS_GOOD:
+            print(f"open of device {args.device} failed: {_strstatus(lib, rc)}", file=sys.stderr)
+            return rc
+
+        options = _read_options(lib, handle)
+        options = _set_option(lib, handle, options, "source", args.source, required=True)
+        options = _set_option(lib, handle, options, "mode", args.mode, required=True)
+        options = _set_option(lib, handle, options, "resolution", args.resolution, required=True)
+        if args.width_mm is not None:
+            options = _set_option(lib, handle, options, "tl-x", 0.0, required=False)
+            options = _set_option(lib, handle, options, "br-x", args.width_mm, required=False)
+        if args.height_mm is not None:
+            options = _set_option(lib, handle, options, "tl-y", 0.0, required=False)
+            options = _set_option(lib, handle, options, "br-y", args.height_mm, required=False)
+        if args.driver_crop:
+            options = _set_option(lib, handle, options, "adf-skew", True, required=False)
+            options = _set_option(lib, handle, options, "adf-crp", True, required=False)
+        for raw_opt in args.extra_option or ():
+            opt_name, opt_val = _parse_extra_option(raw_opt)
+            if opt_name:
+                options = _set_option(lib, handle, options, opt_name, opt_val, required=False)
+
+        output_dir = Path(args.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        chunk_size = 65536
+        read_buf = (ctypes.c_ubyte * chunk_size)()
+        read_len = ctypes.c_int(0)
+        page_num = 0
+        scanning_started = False
+
+        while not stop_requested:
+            rc = lib.sane_start(handle)
+            if rc in (SANE_STATUS_NO_DOCS, SANE_STATUS_EOF):
+                if page_num == 0:
+                    print(f"sane_start: {_strstatus(lib, rc)}", file=sys.stderr)
+                    return rc
+                return 0
+            if rc != SANE_STATUS_GOOD:
+                print(f"sane_start (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
+                return rc
+            scanning_started = True
+
+            params = _SaneParameters()
+            rc = lib.sane_get_parameters(handle, ctypes.byref(params))
+            if rc != SANE_STATUS_GOOD:
+                print(f"sane_get_parameters (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
+                return rc
+
+            raw = bytearray()
+            feeder_done = False
+            while not stop_requested:
+                read_len.value = 0
+                rc = lib.sane_read(handle, read_buf, chunk_size, ctypes.byref(read_len))
+                if read_len.value > 0:
+                    raw.extend(bytes(read_buf[: read_len.value]))
+                if rc == SANE_STATUS_EOF:
+                    break
+                if rc == SANE_STATUS_NO_DOCS:
+                    feeder_done = True
+                    break
+                if rc != SANE_STATUS_GOOD:
+                    print(
+                        f"sane_read (page {page_num + 1}, {params.pixels_per_line}x{params.lines}, "
+                        f"got {len(raw)} bytes): {_strstatus(lib, rc)}",
+                        file=sys.stderr,
+                    )
+                    return rc
+
+            if stop_requested:
+                return SANE_STATUS_CANCELLED
+
+            image = _frame_to_image(params, bytes(raw))
+            if image is None:
+                if page_num == 0:
+                    print("sane_read: Document feeder out of documents", file=sys.stderr)
+                    return SANE_STATUS_NO_DOCS
+                return 0
+
+            page_num += 1
+            out_path = output_dir / f"page_{page_num:04d}.tif"
+            image.save(out_path, format="TIFF", compression="raw", dpi=(args.resolution, args.resolution))
+
+            if feeder_done:
+                return 0
+
+        return SANE_STATUS_CANCELLED
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    finally:
+        if handle.value:
+            if scanning_started:
+                lib.sane_cancel(handle)
+            lib.sane_close(handle)
+        lib.sane_exit()
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Direct libsane helper for card_grading.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("list")
+    scan_p = sub.add_parser("scan")
+    scan_p.add_argument("--device", required=True)
+    scan_p.add_argument("--output-dir", required=True)
+    scan_p.add_argument("--source", default="ADF Duplex")
+    scan_p.add_argument("--mode", default="Color")
+    scan_p.add_argument("--resolution", type=int, default=300)
+    scan_p.add_argument("--width-mm", type=float, default=None)
+    scan_p.add_argument("--height-mm", type=float, default=None)
+    scan_p.add_argument("--driver-crop", action="store_true")
+    scan_p.add_argument("--extra-option", action="append", default=[])
+    args = parser.parse_args(argv)
+    if args.command == "list":
+        return _cmd_list()
+    return _cmd_scan(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
