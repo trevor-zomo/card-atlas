@@ -473,7 +473,17 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments.contains("-h") || arguments.contains("--help") {
     print("usage: CardGradingSelfTest                              run the self-tests")
     print("       CardGradingSelfTest [--strict] <state.json>      decode a saved /api/state answer and report")
+    print("       CardGradingSelfTest --match <guide export> <cards.csv> <library folder> [--limit N] [--cache FILE]")
+    print("                           [--as-photo] [--examples N] [--show CARD_ID] [--results FILE]")
+    print("                                                        measure, on the scans of a library, how well the")
+    print("                                                        phone finds a card in the lists that it keeps;")
+    print("                                                        --as-photo makes every scan worse first, --show")
+    print("                                                        prints what was read on one card")
     exit(0)
+}
+// With --match: measure the offline matching on the scans of a real library (see MatchMeasurement.swift).
+if let matchAt = arguments.firstIndex(of: "--match") {
+    exit(await measureMatching(arguments: Array(arguments[(matchAt + 1)...])))
 }
 if let statePath = arguments.first(where: { !$0.hasPrefix("-") }) {
     exit(checkStateFile(path: statePath, strict: arguments.contains("--strict")))
