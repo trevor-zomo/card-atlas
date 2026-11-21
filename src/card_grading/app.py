@@ -258,6 +258,9 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["set_aside"] = "; ".join(set_aside(row, effective_settings))
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
     view.setdefault(TRIAGE_COLUMN, "")
+    # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
+    # that is counted)
+    view.setdefault("corners_seen", "")
     return view
 
 
@@ -350,6 +353,14 @@ def clean_field(field: str, value: object) -> str:
 # what is worked out from the images of a card about its condition, and the grade that all of it allows
 # (what the page shows as "looks 8": see ``prices.scan_grade``)
 MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN]
+
+
+def is_stale(row: dict) -> bool:
+    """Whether a card was measured before the corners of its front were counted (see ``condition.corners_seen``).
+
+    Its grade may then rest on corners that no scan showed: it is to be measured again.
+    """
+    return not row.get("corners_seen") and any(row.get(column) for column in MEASURE_COLUMNS)
 
 
 def _front_centring(front: Image.Image, cut_off: bool) -> Centering | None:
@@ -630,6 +641,8 @@ class CardApp:
             "settings": settings,
             # whether the card reader answers, as it was last found (see ``reader_state``)
             "reader": self.reader_state(),
+            # cards whose grade from the scan may rest on corners that no scan showed: measure them again
+            "stale_measurements": sum(is_stale(row) for row in rows),
             # what the library holds of every set that it has cards of, and what is missing
             "sets": held,
             "price_db": db_stats,
@@ -1440,7 +1453,8 @@ class CardApp:
                 else:
                     swapped = 0
             fronts = [row for row in scoped if row.get("front_file") and (self.library / row["front_file"]).is_file()]
-            todo = [row for row in fronts if redo or not row.get("centering_worst")]
+            # with ``redo`` every card: one whose front is gone loses what was measured on it
+            todo = scoped if redo else [row for row in fronts if not row.get("centering_worst") or is_stale(row)]
             job.say(f"Measuring the centring and condition of {cards_of(len(todo))} ...")
             done_count = 0
 

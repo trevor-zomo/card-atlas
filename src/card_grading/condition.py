@@ -22,6 +22,11 @@ nothing was found, not that the card is one; and at 300 dpi a pixel is 0.085 mm,
 that tells a 9 from an 8, where 600 dpi shows half of that. One side of a card is the edge at
 which the scan begins, and shows no surround: wear at its corners can be hidden by up to a
 tenth of a millimetre.
+
+Nothing found is only worth saying of what was looked at. The corners of the front are what a
+card's grade mostly rests on, so ``corners_seen`` says how many of the four a scan showed: a 10
+takes all four, and a card of which none was measured gets no estimate at all, unless something
+else that was measured (a worn corner of its back) already limits it (see ``assess_scans``).
 """
 
 from __future__ import annotations
@@ -79,10 +84,19 @@ FINE_DPI = 500
 
 CORNERS = {"top-left": ("left", "top"), "top-right": ("right", "top"),
            "bottom-left": ("left", "bottom"), "bottom-right": ("right", "bottom")}
-CONDITION_COLUMNS = ["condition_grade", "condition_note", "corner_wear", "border_marks"]
+# ``corners_seen``: how many of the front's four corners a scan showed (0 to 4); empty for a card that was
+# not measured, or was measured before this was counted
+CONDITION_COLUMNS = ["condition_grade", "condition_note", "corner_wear", "border_marks", "corners_seen"]
 # what the condition note of a card says when its scan may not show the edge that went into the scanner
 # first (see ``capture.NOTE_CUT_OFF``): nothing is said of that edge and its two corners
 NOTE_CUT_OFF = "the edge that went into the scanner first was not seen: its two corners are left out"
+# ... and when no corner of its front was measured at all
+NOTE_FRONT_UNSEEN = "the front could not be looked at: its corners were not measured"
+# The highest grade that a card can be given of which no corner of the front was measured: only a limit that
+# was measured elsewhere says anything of it, and only when it is this low. In the owner's library 183 of
+# the 241 cards that "looked like a 9" had not had their front looked at: the 9 was what is left when
+# nothing is found, and nothing had been looked for
+MAX_GRADE_FRONT_UNSEEN = 8
 # A border that is not plain (the two colours of 1975 Topps): a pixel is card when its channels are
 # this far apart, which the scanner's grey backing and its shadow are not. Card that has lost its
 # colour (a chip shows the grey card) is not: it counts as a mark, unless it is as blue as the
@@ -104,10 +118,11 @@ DARK_BORDER_SPREAD = 15.0
 class Condition:
     """What the scans of a card say of its condition."""
 
-    grade: int | None           # the highest grade that nothing seen rules out; None when nothing could be seen
+    grade: int | None           # the highest grade that nothing seen rules out; None when too little was seen
     notes: tuple[str, ...]      # what limits the grade, the worst first; then what could not be looked at
     corner_wear: float | None   # mm that the most worn corner is worn back
     marks: float | None         # the largest share of the border at a corner or along an edge that is discoloured
+    corners_seen: int = 0       # how many of the front's four corners a scan showed
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -115,7 +130,7 @@ class Condition:
             return "" if value is None else f"{value:.{digits}f}"
         return {"condition_grade": "" if self.grade is None else str(self.grade),
                 "condition_note": "; ".join(self.notes), "corner_wear": number(self.corner_wear, 2),
-                "border_marks": number(self.marks, 2)}
+                "border_marks": number(self.marks, 2), "corners_seen": str(self.corners_seen)}
 
 
 def _allowed(value: float, limits: dict[int, float]) -> int:
@@ -541,6 +556,12 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
     is not ``dpi``, its resolution. A card that went in the other way round the second time shows
     the corners that its first scan did not: a corner counts as it is seen, in whichever scan
     that is. The images of a side have to be the same way up.
+
+    The grade is the lowest that anything measured allows, and 10 when nothing was found: but
+    only of a card whose front was looked at. A 10 takes all four corners of the front, seen at
+    ``FINE_DPI`` or more; with fewer, or coarser, it is a 9 at most. With no corner of the front
+    measured there is no grade (see ``MAX_GRADE_FRONT_UNSEEN``), unless something that was
+    measured limits the card to an 8 or lower: such a limit stands, whatever was not seen.
     """
     limits: list[tuple[int, str]] = []
     looked: dict[str, Look | None] = {}
@@ -569,19 +590,31 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
         return max((value for measure in measures for value in measure.values()), default=None)
 
     limits.sort(key=lambda limit: limit[0])
-    grade = limits[0][0] if limits else 10
+    corners_seen = len(seen["front"].wear) if "front" in seen else 0
     notes = [why for _, why in limits[:4]] + ([f"and {len(limits) - 4} more"] if len(limits) > 4 else [])
-    notes += [f"the {side} could not be looked at" for side, look in looked.items() if look is None]
-    if grade == 10 and max(resolutions) < FINE_DPI:
-        grade = 9
-        notes.append(f"nothing found at {max(resolutions):.0f} dpi, which cannot tell a 10 from a 9: "
-                     "scan at 600 dpi to look closer")
-    # corners that no scan showed (the scans began at their edge): a 10 has four sharp corners
+    notes += [NOTE_FRONT_UNSEEN if side == "front" else f"the {side} could not be looked at"
+              for side, look in looked.items() if look is None]
+    grade: int | None
+    if not corners_seen:
+        # nothing is known of the front: nothing found there says nothing, and only a limit that was measured stands
+        grade = limits[0][0] if limits and limits[0][0] <= MAX_GRADE_FRONT_UNSEEN else None
+    else:
+        grade = limits[0][0] if limits else 10
+        if grade == 10 and max(resolutions) < FINE_DPI:
+            grade = 9
+            notes.append(f"nothing found at {max(resolutions):.0f} dpi, which cannot tell a 10 from a 9: "
+                         "scan at 600 dpi to look closer")
+    # corners that no scan showed: a 10 has four sharp corners
     if any(scan[2] for scan in scans) and any(len(look.wear) < len(CORNERS) for look in seen.values()):
-        grade = min(grade, 9)
+        # (the scans began at their edge)
+        grade = None if grade is None else min(grade, 9)
         notes.append(NOTE_CUT_OFF)
-    elif len(scans) > 1:
-        notes.append(f"seen in {len(scans)} scans")
+    else:
+        if 0 < corners_seen < len(CORNERS):   # (the image ends at the card's edge there: see ``_look``)
+            grade = None if grade is None else min(grade, 9)
+            notes.append(f"only {corners_seen} of the front's {len(CORNERS)} corners were seen")
+        if len(scans) > 1:
+            notes.append(f"seen in {len(scans)} scans")
     return Condition(grade, tuple(notes), worst([look.wear for look in seen.values()]),
                      worst([look.corner_marks | {"edge " + name: value for name, value in look.edge_marks.items()}
-                            for look in seen.values()]))
+                            for look in seen.values()]), corners_seen)

@@ -1017,3 +1017,39 @@ def test_the_scores_that_were_not_measured_are_gone(server, library):
         assert call(server + path, {})[0] == 404, path
     # nothing of theirs is left behind in the library either
     assert not [path.name for path in library.iterdir() if path.name.startswith((".surface", "ai_", "embeddings"))]
+
+
+def test_cards_measured_before_the_corners_were_counted_are_measured_again(server, library):
+    """Their "looks like a 9" may be what is left when nothing was found, and nothing looked for."""
+    columns, rows = app.read_catalogue(library)
+    for row in rows:      # as the catalogue had them: a grade, and a note that the front was not looked at
+        row.update(centering_left_right="45/55", centering_top_bottom="50/50", centering_worst="55",
+                   condition_grade="9", condition_note="the front could not be looked at", scan_grade="9")
+    app.write_catalogue(library, [column for column in columns if column != "corners_seen"], rows)
+    state = call(server + "/api/state")[1]
+    assert state["stale_measurements"] == 3
+    assert [(card["scan_grade"], card["corners_seen"]) for card in state["cards"]] == [("9", "")] * 3
+
+    # a front that is gone cannot be measured again: what was measured on it goes
+    (library / "images/box01/box01-0003_front.jpg").unlink()
+    assert call(server + "/api/assess", {"redo": True})[0] == 200
+    assert wait_for_job(server)["state"] == "done"
+    state = call(server + "/api/state")[1]
+    assert state["stale_measurements"] == 0
+    # (a card that fills its image shows no corner: it is measured, and has no grade)
+    assert [(card["scan_grade"], card["condition_grade"], card["corners_seen"]) for card in state["cards"]] == [
+        ("", "", "0"), ("", "", "0"), ("", "", "")]
+    assert state["cards"][0]["condition_note"] == "the card's outline could not be told from what lies around it"
+    assert state["cards"][0]["centering_worst"] and not state["cards"][2]["centering_worst"]
+    assert "corners_seen" in app.read_catalogue(library)[0]
+
+    # without "redo", only what was not measured, or not since the corners are counted
+    columns, rows = app.read_catalogue(library)
+    rows[0].update(corners_seen="", condition_grade="9")
+    rows[1].update(note="untouched", condition_note="as it was")
+    app.write_catalogue(library, columns, rows)
+    call(server + "/api/assess", {})
+    assert wait_for_job(server)["state"] == "done"
+    _, rows = app.read_catalogue(library)
+    assert (rows[0]["corners_seen"], rows[0]["condition_grade"]) == ("0", "")
+    assert rows[1]["condition_note"] == "as it was"

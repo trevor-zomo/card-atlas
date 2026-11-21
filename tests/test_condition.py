@@ -40,8 +40,9 @@ def rounded(scan, corners, radius, margin=14):
 
 def test_a_card_with_nothing_wrong_looks_like_a_ten_as_far_as_the_scan_shows():
     found = condition.assess(scan_of(make_card()), scan_of(make_card()), dpi=600)
-    assert found.grade == 10 and found.corner_wear < 0.05 and found.notes == ()
+    assert found.grade == 10 and found.corner_wear < 0.05 and found.notes == () and found.corners_seen == 4
     assert found.columns()["condition_grade"] == "10" and float(found.columns()["corner_wear"]) < 0.05
+    assert found.columns()["corners_seen"] == "4" and list(found.columns()) == condition.CONDITION_COLUMNS
     # ... which a scan of 300 dpi cannot tell from a 9
     coarse = condition.assess(scan_of(make_card()), None, dpi=300)
     assert coarse.grade == 9 and "cannot tell a 10 from a 9" in coarse.notes[-1]
@@ -76,6 +77,7 @@ def test_a_card_whose_outline_cannot_be_told_gets_no_estimate():
     for image in (scan_of(make_card(border=(200, 206, 214))), make_card()):
         found = condition.assess(image, None, dpi=300)
         assert found.grade is None and found.columns()["condition_grade"] == ""
+        assert found.columns()["corners_seen"] == "0"                          # it was measured: none was seen
     # a back that cannot be looked at leaves the front's estimate standing, and says so
     found = condition.assess(scan_of(make_card()), make_card(), dpi=600)
     assert found.grade == 10 and found.notes == ("the back could not be looked at",)
@@ -188,7 +190,9 @@ def test_a_side_beyond_which_nothing_shows_is_not_looked_at():
     scan = rounded(scan_of(framed_card()), ["top-right"], 12)
     tight = scan.crop((0, 0, scan.width - 14, scan.height))
     found = condition.assess(tight, None, dpi=600)
-    assert found.grade == 10 and found.notes == ()                                   # the left corners, which are sharp
+    # the left corners, which are sharp: nothing is found, and with two corners unseen the card is no 10
+    assert (found.grade, found.corners_seen) == (9, 2)
+    assert found.notes == ("only 2 of the front's 4 corners were seen",)
     assert condition.assess(scan, None, dpi=600).grade < 9                           # with the backing beyond it: worn
     # two colours that are much alike are still a border of two colours, when the design is the framed one
     alike = framed_card()
@@ -308,3 +312,30 @@ def test_600_dpi_second_look_unlocks_grade_ten_and_uncentred_backs_still_measure
     worn_back = rounded(scan_of(back), ["top-left", "top-right"], 10)
     found = condition.assess(scan_of(make_card()), worn_back, dpi=600)
     assert found.grade < 8 and any("back top-" in note for note in found.notes)
+
+
+def test_a_card_whose_front_was_not_seen_is_not_graded_by_what_was_not_found():
+    """183 of the 241 cards that "looked like a 9" had the note that their front could not be looked at."""
+    unseen = make_card()                    # the card fills its image: nothing shows where it ends
+    # a clean back says nothing of the front: no grade, at whatever resolution
+    for dpi in (300, 600):
+        found = condition.assess(unseen, scan_of(make_card()), dpi=dpi)
+        assert (found.grade, found.corners_seen) == (None, 0)
+        assert found.notes == (condition.NOTE_FRONT_UNSEEN,) and "corners were not measured" in found.notes[0]
+        assert found.columns() | {"corner_wear": ""} == {
+            "condition_grade": "", "condition_note": condition.NOTE_FRONT_UNSEEN, "corner_wear": "",
+            "border_marks": "", "corners_seen": "0"}
+    # ... but what was measured stands: a back corner worn back 0.3 mm rules the high grades out all the same
+    worn = condition.assess(unseen, rounded(scan_of(make_card()), ["top-left", "top-right"], 8), dpi=300)
+    assert worn.grade == 6 and worn.corners_seen == 0
+    assert worn.notes[0].startswith("back top-") and worn.notes[-1] == condition.NOTE_FRONT_UNSEEN
+    # a limit above 8 is no grade for a card whose front was not seen: a 9 would rest on nothing found there
+    back = rounded(scan_of(make_card(size=(1500, 2100)), margin=28), ["top-left", "top-right"], 6, margin=28)
+    slight = condition.assess(unseen, back, dpi=600)
+    assert slight.corner_wear == pytest.approx(0.10, abs=0.03) and slight.grade is None
+    assert "back top-left corner worn back" in slight.notes[0]
+
+    # the grade that the page shows follows: nothing, and what grading is judged by is ruled out by nothing
+    row = {"centering_worst": "52"} | found.columns()
+    assert prices.scan_grade(row) is None and prices.ruled_out_above(row) == 10
+    assert prices.scan_grade({"centering_worst": "52"} | worn.columns()) == 6

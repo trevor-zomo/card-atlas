@@ -368,6 +368,8 @@ a { color: var(--accent); }
   backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
 }
 .float-grade.top { background: rgba(31, 111, 84, .88); border-color: rgba(62, 207, 154, .55); color: #fff; }
+/* no grade from the scan: said quietly, so that a grade stands out as one that was measured */
+.float-grade.none { background: rgba(20, 25, 32, .62); border-color: rgba(255, 255, 255, .16); color: rgba(255, 255, 255, .66); font-weight: 550; }
 .float-grade.mine { background: rgba(200, 138, 43, .92); border-color: rgba(255, 220, 145, .6); color: #161006; }
 .float-tag {
   position: absolute; top: 8px; left: 8px;
@@ -749,6 +751,11 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
         </details>
       </section>
 
+      <div class="notice warn row" id="stalenote" hidden>
+        <span class="grow" id="staletext"></span>
+        <button class="small primary" id="remeasureall" type="button">Measure them again</button>
+      </div>
+
       <div class="notice warn row" id="unreadnote" hidden>
         <span class="grow" id="unreadtext"></span>
         <button class="small primary" id="readnow" type="button">Read them now</button>
@@ -800,6 +807,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           <option value="unread">Not read yet</option>
           <option value="unidentified">Not identified</option>
           <option value="top">Looks like a 9 or 10</option>
+          <option value="notmeasured">Not measured</option>
           <option value="worth">Worth grading</option>
           <option value="longshot">Pays only in a top grade</option>
           <option value="alert">On the watchlist</option>
@@ -911,7 +919,8 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 
       <section class="panel">
         <h2>Condition</h2>
-        <p>Measures the centring, corners and border marks of every card, gives the grade the scan allows, and checks for duplicates. A scan does this automatically.</p>
+        <p>Measures the centring, corners and border marks of every card, gives the grade the scan allows, and checks for duplicates. A scan does this automatically. A card of whose front no corner was seen gets no grade: it says "not measured".</p>
+        <div class="notice warn" id="stalenote2" style="margin:0 0 10px" hidden></div>
         <label class="check"><input type="checkbox" id="assessredo" checked> Re-measure cards that were already measured</label>
         <button class="wide" id="assess">Measure condition</button>
       </section>
@@ -1167,6 +1176,11 @@ const needsLook = card => card.status === "needs_review" || (!card.card_code && 
 const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isRescan(card);
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
 const estimate = card => Number(card.scan_grade) >= 10 ? "9\u201310" : "~" + card.scan_grade;
+// how many of the front's four corners a scan showed; nothing for a card that was not measured
+const cornersSeen = card => card.corners_seen === "" || card.corners_seen == null ? "" : `${card.corners_seen} of 4 front corners seen`;
+// why a card has no grade from its scan, in a few words
+const notMeasured = card => !card.centering_worst && !card.condition_note ? "not measured yet"
+  : [!card.centering_worst && "the centring of the front could not be measured", card.condition_note].filter(Boolean).join("; ");
 const allows = grade => Number(grade) >= 10 ? "a 10" : "a PSA " + grade;
 const scanLimits = card => [card.centring_grade && Number(card.centring_grade) < 10 && `centring ${card.centering_worst}/${100 - card.centering_worst}`,
   card.condition_note].filter(Boolean).join("; ") || "nothing found on the scan";
@@ -1205,6 +1219,7 @@ const FILTER_TESTS = {
   undecided,
   rescans: isRescan,
   top: card => Number(card.scan_grade) >= 9,
+  notmeasured: card => !card.scan_grade,
   worth: worthGrading,
   longshot: longShot,
   priced: card => !!(bestGrade(card) || card.price_ungraded)
@@ -1255,6 +1270,17 @@ function renderReader() {
     $("readercheck" + suffix).disabled = readerAsking;
   }
   if (down && !unknown) $("readersettings").open = true;
+}
+// Cards that were measured before the corners of the front were counted: their grade may rest on what no scan showed
+function renderStale() {
+  const stale = state.stale_measurements || 0;
+  const running = !!state.job && state.job.state === "running" || !!lastJob && lastJob.state === "running";
+  const text = `${stale} ${stale === 1 ? "card was" : "cards were"} measured before the corners of the front were counted: `
+    + "a grade of theirs may rest on corners that no scan showed.";
+  $("stalenote").hidden = !stale || running;
+  $("staletext").textContent = text;
+  $("stalenote2").hidden = !stale;
+  $("stalenote2").textContent = text + " Measure the condition again, with every card re-measured.";
 }
 // The cards that were never read wait here until they are: a scan reads them along, and so does this button
 function renderUnread() {
@@ -1339,6 +1365,7 @@ function render() {
   updateScanMode();
   renderReader();
   renderUnread();
+  renderStale();
   const unread = cards.filter(isUnread).length;
   $("identifyinfo").textContent = !cards.length ? "No cards yet." : unread ? `${unread} ${unread === 1 ? "card has" : "cards have"} not been read yet.` : "Every card has been read.";
 
@@ -1608,8 +1635,8 @@ function tile(card, listIds) {
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
     : card.scan_grade
-      ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: scanLimits(card) }, estimate(card))
-      : null;
+      ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
+      : h("span", { className: "float-grade none", title: notMeasured(card) }, "not measured");
 
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
@@ -1893,6 +1920,7 @@ function renderLoupe(card) {
   if (loupeSide === "front" && !hasFront) loupeSide = "back";
 
   const metaParts = [
+    cornersSeen(card),
     card.corner_wear && `most worn corner ${card.corner_wear} mm`,
     card.border_marks && `border marks ${card.border_marks} mm`
   ].filter(Boolean);
@@ -2104,10 +2132,10 @@ function fillDetail(fields) {
     card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
         ? `Lower of centring (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
-      + "Found: " + scanLimits(card) + ". A scan cannot show surface gloss or fine scratches.")
-      : card.condition_note ? h("div", { className: "notice warn" }, h("b", {}, "From the scan: no estimate. "),
-        (card.centering_worst ? "" : "Front centring could not be measured. ")
-        + card.condition_note[0].toUpperCase() + card.condition_note.slice(1) + ".") : "",
+      + "Found: " + scanLimits(card) + (cornersSeen(card) ? " (" + cornersSeen(card) + ")" : "") + ". A scan cannot show surface gloss or fine scratches.")
+      : h("div", { className: "notice warn" }, h("b", {}, "From the scan: not measured. "),
+        notMeasured(card)[0].toUpperCase() + notMeasured(card).slice(1) + "."
+        + (cornersSeen(card) ? " " + cornersSeen(card)[0].toUpperCase() + cornersSeen(card).slice(1) + "." : "")),
     watched(card) ? h("div", { className: "notice alert" }, "Watchlist: " + watched(card)) : "",
     card.identify_note ? h("div", { className: "notice warn" }, "Reading: " + card.identify_note, " ",
       h("button", { className: "small", onclick: () => { $("edit-details").open = true; $("f_player").focus(); } }, "Edit details")) : "",
@@ -2248,11 +2276,12 @@ function watchJob(job) {
     $("jobclose").style.display = job.state === "running" ? "none" : "inline-flex";
   }
   const running = !!job && job.state === "running";
-  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "readnow"]) {
+  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall"]) {
     if ($(id)) $(id).disabled = running;
   }
   $("scan").disabled = running || !state.scanner;
   renderUnread();
+  renderStale();
   clearTimeout(pollTimer);
   if (running) pollTimer = setTimeout(async () => {
     try {
@@ -2316,6 +2345,8 @@ $("readercheck").onclick = $("readercheck2").onclick = () => checkReader(true);
 for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
 $("assess").onclick = () => run("/api/assess", { batch: $("tbatch").value, redo: $("assessredo").checked });
+// every card, of every box: that is what brings the count of the notice to nothing
+$("remeasureall").onclick = () => run("/api/assess", { redo: true });
 $("prices").onclick = () => run("/api/prices", { redo: $("priceredo").checked });
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });
 $("fetchapi").onclick = () => run("/api/prices/api", { token: $("pctoken").value, only_missing: $("pconlymissing").checked, redo: false, batch: $("tbatch").value });
