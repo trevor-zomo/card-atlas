@@ -37,6 +37,30 @@ A native multiplatform SwiftUI app for **macOS 14+** and **iOS / iPadOS 17+** li
   3. On launch, tap **Mac / Offline** in the top-left corner to pair automatically with your Mac over **Bonjour Wi-Fi** (or enter a LAN/Tailscale URL such as `http://192.168.1.25:8765` and optional access token).
   4. Use **Scan Card with iPhone Camera or Photos** (VisionKit document scanner + PhotosPicker) to capture fronts & backs and upload them to `POST /api/upload`, or tap **Download All Thumbnails for Card Show** to browse your entire library, prices, and missing-card want lists completely offline.
 
+  **Without the Mac** (at a card show, or when the Mac is asleep) the iPhone app does two things:
+
+  - **It names and prices any card of your sets.** When the Mac is in reach the app fetches the lists of your sets with their prices (`GET /api/guide`: every card of `checklist.csv` with its number, name and the prices the library would give it) and keeps them on the phone; it fetches them again only when `/api/state` names another `guide_version`. *Tools → Set Lists for Card Shows* says how many cards they hold and when they were fetched. **Card Show Mode** reads the text on a photographed card and finds the card in those lists: name, set, number, ungraded and PSA 8/9/10 prices, the dearest variation where there are several, and whether you have it or it is on a missing list.
+    A photo seldom says everything, and the app does not pretend that it does. The front of most of these cards has the name and the team, and neither the year nor the number, and the same player is in up to thirteen sets: the app then shows every set that has the name, the best first, for you to tap the right one. What narrows it down: **Looking through** (the set of the box in front of you), how much the photo looks like your own cards of a set, and above all **Add a Photo of the Back**. Only the card number together with the name is called *sure*. 1975 Topps and 1975 Topps Mini are always shown together: they differ only in size, which a photo does not show.
+  - **It keeps what you capture and uploads it later.** A capture from the camera sheet or from Card Show's *Add to Library* is saved on the phone first (photos, box, *Fronts only*, *Second look*, when it was taken) and survives quitting the app. The Scan screen and the offline banner say how many captures are waiting; **Look Through** shows them and deletes one, **Upload Now** sends them. When the Mac is in reach again they upload by themselves, the oldest first, one job at a time and in parts that the server takes (40 cards, 50 MB). A capture leaves the phone only when its job has finished without failing; one that failed stays, with the reason. Every upload carries an `upload_id` that the server remembers (`uploads.json` in the library): an upload that is sent again because its answer was lost is answered with `already_added` and is not added twice. The cards are read and priced by the server as any others: what the phone made of a card offline is not sent along.
+
+  How well the phone finds a card can be measured on the scans of a library. Every card goes the way a photo goes in Card Show Mode, through the app's own engine and matcher, with Apple Vision on the Mac, and the answer is held against the catalogue:
+
+  ```bash
+  python -m card_grading.offline --library ./my_cards --output /tmp/guide.json     # what /api/guide hands out
+  cd apple && swift run -c release CardGradingSelfTest --match /tmp/guide.json ../my_cards/cards.csv ../my_cards --cache /tmp/readings.json
+  ```
+
+  On the owner's 1,047 identified cards (1981 Fleer, 1975 Topps Mini, 1971 Topps):
+
+  | The phone sees | Right card first | Right card among those shown | Says *sure* | *Sure*, and not the catalogue's card |
+  |---|---|---|---|---|
+  | the front, its text alone | 52% | 94% (9 cards shown on average) | never | - |
+  | the front, and how much it looks like the owner's other cards | 87% | 94% | never (*likely* of 17%, none of them wrong) | - |
+  | the back alone | 96% | 96% | 92% | 2 cards |
+  | front and back | 97% | 97% | 92% | 2 cards |
+
+  The two cards are team cards that the catalogue has under the first player of the checklist on their back; their backs print the numbers that the app read. Scans are flat, sharp and evenly lit, which a photo taken at a table is not: these figures are the best the phone can do, not what it will do. With `--as-photo` every scan is made worse before it is read (smaller, turned, at a slant, out of focus, duller, on a table); that gave 86% for the front with the likeness, and 96% first and 92% *sure* for front and back, with the same two cards. That is a rough stand-in for a photo, not a photo: glare, a sleeve, a thumb and a busy table are not in it. The likeness only helps for sets that the owner has cards of.
+
 ### Browser Web App
 
 ```bash
