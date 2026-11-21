@@ -748,9 +748,6 @@ public actor OnDeviceVisionEngine {
             if let ld = lhs.visualDistance, let rd = rhs.visualDistance, abs(ld - rd) > 0.0001 {
                 return ld < rd
             }
-            if lhs.card.opportunityScore != rhs.card.opportunityScore {
-                return lhs.card.opportunityScore > rhs.card.opportunityScore
-            }
             return lhs.card.cardId < rhs.card.cardId
         }
 
@@ -763,9 +760,6 @@ public actor OnDeviceVisionEngine {
                 let gradeA = Int(a.ownGrade) ?? Int(a.scanGrade) ?? 0
                 let gradeB = Int(b.ownGrade) ?? Int(b.scanGrade) ?? 0
                 if gradeA != gradeB { return gradeA < gradeB }
-                if a.opportunityScore != b.opportunityScore {
-                    return a.opportunityScore < b.opportunityScore
-                }
                 return a.cardId > b.cardId
             } ?? top.card
             return (topMatches, .owned(count: max(1, matchingCopies.count), bestCardId: bestCopy.cardId))

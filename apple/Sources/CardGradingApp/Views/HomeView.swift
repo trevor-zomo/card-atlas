@@ -3,7 +3,6 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject private var store: AppStore
-    @Binding var selectedDetail: CardDetailContext?
     @Binding var showSubmissionQueue: Bool
     @Binding var showCardShowScanner: Bool
 
@@ -11,7 +10,6 @@ struct HomeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 portfolioHeroCard
-                opportunitiesSection
                 gradingFunnelSection
                 setsAndBoxesSection
             }
@@ -29,10 +27,10 @@ struct HomeView: View {
     // MARK: - Portfolio Hero Card
 
     private var portfolioHeroCard: some View {
-        let totalValue = store.totalLibraryValue
-        let cardCount = store.keptCards.count
-        let oppCount = store.topOpportunities.count
-        let summary = store.submissionSummary
+        // Value, card count and queue size are the server's own totals.
+        let totalValue = store.libraryValue
+        let cardCount = store.libraryCardCount
+        let queuedCount = store.submissionCount
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
@@ -42,7 +40,7 @@ struct HomeView: View {
                         .tracking(1.1)
                         .foregroundStyle(Color.white.opacity(0.60))
 
-                    Text(CardLogic.formatMoney(totalValue))
+                    Text(totalValue.map(CardLogic.formatMoney) ?? "\u{2014}")
                         .font(.system(size: 34, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -75,17 +73,10 @@ struct HomeView: View {
                     text: "\(cardCount.formatted()) \(cardCount == 1 ? "Card" : "Cards")",
                     tint: .white.opacity(0.82)
                 )
-                if oppCount > 0 {
-                    heroPill(
-                        icon: "sparkles",
-                        text: "\(oppCount) Opportunities",
-                        tint: AppColors.heroGold
-                    )
-                }
-                if summary.count > 0 {
+                if queuedCount > 0 {
                     heroPill(
                         icon: "checkmark.seal.fill",
-                        text: "\(summary.count) Queued",
+                        text: "\(queuedCount) Queued",
                         tint: AppColors.heroEmerald
                     )
                 }
@@ -113,8 +104,8 @@ struct HomeView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "tray.full.fill")
                             Text("PSA Queue")
-                            if summary.count > 0 {
-                                Text("\(summary.count)")
+                            if queuedCount > 0 {
+                                Text("\(queuedCount)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -223,83 +214,12 @@ struct HomeView: View {
         .background(Color.white.opacity(0.09), in: Capsule())
     }
 
-    // MARK: - Top Opportunities Carousel
-
-    private var opportunitiesSection: some View {
-        let opportunities = store.topOpportunities
-        let opportunityIds = opportunities.map(\.cardId)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                Text("Top Opportunities")
-                    .font(.title3.weight(.bold))
-                    .lineLimit(1)
-                if !opportunities.isEmpty {
-                    PillBadge(text: "\(opportunities.count)", tone: .gold, compact: true)
-                }
-                Spacer(minLength: 8)
-                if !opportunities.isEmpty {
-                    Button {
-                        store.showCards(filter: .opportunities, sort: .opportunity)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text("See All")
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AppColors.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if opportunities.isEmpty {
-                SectionCard {
-                    HStack(spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(AppColors.gold.opacity(0.14))
-                                .frame(width: 44, height: 44)
-                            Image(systemName: "sparkles")
-                                .font(.title3)
-                                .foregroundStyle(AppColors.gold)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(store.keptCards.isEmpty ? "Ready for your first stack" : "No graded opportunities flagged yet")
-                                .font(.subheadline.weight(.semibold))
-                            Text(store.keptCards.isEmpty
-                                 ? "Scan a stack of vintage cards to uncover rookies, Hall of Famers, high-series short prints, and PSA 9/10 upside."
-                                 : "Run pricing or condition checks from Tools to rank your highest-upside vintage cards.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 14) {
-                        ForEach(opportunities.prefix(20)) { card in
-                            Button {
-                                selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: opportunityIds)
-                            } label: {
-                                OpportunityShowcaseTile(card: card)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 2)
-                }
-            }
-        }
-    }
-
     // MARK: - Pro Grading Funnel Grid
 
     private var gradingFunnelSection: some View {
-        let summary = store.submissionSummary
+        let queuedCount = store.submissionCount
+        let queuedNet = store.submissionNet
+        let closerLookCount = store.closerLookCards.count
         #if os(macOS)
         let columns = [GridItem(.adaptive(minimum: 200), spacing: 12)]
         #else
@@ -326,9 +246,9 @@ struct HomeView: View {
 
                 funnelTile(
                     title: "PSA Submission Queue",
-                    value: "\(summary.count)",
-                    subtitle: summary.count > 0
-                        ? "\(CollectorStyle.signedMoney(summary.estimatedNetGain, compact: true)) est. net"
+                    value: "\(queuedCount)",
+                    subtitle: queuedCount > 0
+                        ? (queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
                         : "Queue grading picks",
                     systemImage: "checkmark.seal.fill",
                     tint: AppColors.accent
@@ -337,23 +257,13 @@ struct HomeView: View {
                 }
 
                 funnelTile(
-                    title: "600 dpi Rescan Queue",
-                    value: "\(store.rescanQueueCards.count)",
-                    subtitle: store.rescanQueueCards.isEmpty ? "No rescans queued" : "Sharp corner check",
+                    title: "Closer Look",
+                    value: "\(closerLookCount)",
+                    subtitle: closerLookCount == 0 ? "Nothing to scan again" : "Scan again at 600 dpi",
                     systemImage: "scope",
                     tint: AppColors.warn
                 ) {
-                    store.showCards(filter: .rescanQueue)
-                }
-
-                funnelTile(
-                    title: "Rare & SP Finds",
-                    value: "\(store.rareFindsCards.count)",
-                    subtitle: store.rareFindsCards.isEmpty ? "Scan to discover" : "SP, HOF & variations",
-                    systemImage: "sparkles",
-                    tint: AppColors.gold
-                ) {
-                    store.showCards(filter: .opportunities, sort: .opportunity)
+                    store.selectedTab = .scan
                 }
             }
         }
@@ -552,168 +462,5 @@ struct HomeView: View {
                 .strokeBorder(AppColors.hairline, lineWidth: 0.75)
         }
         .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 2)
-    }
-}
-
-// MARK: - Editorial Opportunity Showcase Tile
-
-private struct OpportunityShowcaseTile: View {
-    @EnvironmentObject private var store: AppStore
-    let card: Card
-
-    private var tileWidth: CGFloat {
-        #if os(macOS)
-        210
-        #else
-        186
-        #endif
-    }
-
-    private var stageHeight: CGFloat {
-        #if os(macOS)
-        226
-        #else
-        186
-        #endif
-    }
-
-    private var floatingGrade: (text: String, tone: BadgeTone)? {
-        if !card.ownGrade.isEmpty {
-            let n = Int(card.ownGrade) ?? 0
-            return ("PSA \(card.ownGrade)", n >= 9 ? .good : (n >= 7 ? .info : .warn))
-        }
-        if let est = CardLogic.scanEstimateLabel(card) {
-            let n = Int(card.scanGrade) ?? 0
-            let titled = est.prefix(1).uppercased() + est.dropFirst()
-            return (titled, n >= 9 ? .good : .neutral)
-        }
-        if card.opportunityScore > 0 {
-            return ("Score \(card.opportunityScore)", .gold)
-        }
-        return nil
-    }
-
-    private var goldHighlightText: String? {
-        if let tag = card.scarcityTags.first, !tag.isEmpty {
-            return tag
-        }
-        if !card.upsideGrade.isEmpty, let up = Double(card.upsidePrice), up > 0 {
-            return "PSA \(card.upsideGrade) \(CollectorStyle.compactMoney(up))"
-        }
-        if !card.judgedGrade.isEmpty, let jp = Double(card.judgedPrice), jp > 0 {
-            return "PSA \(card.judgedGrade) \(CollectorStyle.compactMoney(jp))"
-        }
-        return nil
-    }
-
-    private var upsidePriceBadge: (text: String, isEV: Bool)? {
-        if let ev = card.evNet, ev >= 15 {
-            return ("EV +$\(Int(ev.rounded()).formatted())", true)
-        }
-        guard !card.scarcityTags.isEmpty,
-              !card.upsideGrade.isEmpty,
-              let up = Double(card.upsidePrice), up > 0 else {
-            return nil
-        }
-        return ("PSA \(card.upsideGrade) \(CollectorStyle.compactMoney(up))", false)
-    }
-
-    var body: some View {
-        let triage = CardLogic.triageStatus(of: card)
-
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack {
-                AppColors.stageBackground
-
-                RadialGradient(
-                    colors: [Color.white.opacity(0.05), .clear],
-                    center: .center,
-                    startRadius: 10,
-                    endRadius: 120
-                )
-
-                CachedCardImage(
-                    relativePath: card.frontFile,
-                    width: 420,
-                    version: store.imageVersions[card.cardId] ?? 0,
-                    contentMode: .fit,
-                    darkStage: true
-                )
-                .shadow(color: .black.opacity(0.55), radius: 10, x: 0, y: 5)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            }
-            .frame(width: tileWidth, height: stageHeight)
-            .clipped()
-            .overlay(alignment: .topLeading) {
-                if let badge = floatingGrade {
-                    FloatingGradePill(text: badge.text, tone: badge.tone)
-                        .padding(8)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if triage != .none {
-                    Image(systemName: triage.systemImage)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(CollectorStyle.triageOnColor(triage))
-                        .padding(6)
-                        .background(CollectorStyle.triageColor(triage), in: Circle())
-                        .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
-                        .padding(8)
-                }
-            }
-
-            Rectangle()
-                .fill(AppColors.hairline)
-                .frame(height: 0.75)
-
-            VStack(alignment: .leading, spacing: 5) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(CardLogic.displayTitle(card))
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(CardLogic.displaySubtitle(card))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                HStack(spacing: 6) {
-                    if let goldText = goldHighlightText {
-                        PillBadge(text: goldText, tone: .gold, compact: true)
-                    }
-                    Spacer(minLength: 0)
-                    if let up = upsidePriceBadge {
-                        Text(up.text)
-                            .font(.system(.caption2, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(up.isEV ? AppColors.accent : AppColors.gold)
-                            .lineLimit(1)
-                    } else if CardLogic.worth(card) > 0 {
-                        Text(CollectorStyle.compactMoney(CardLogic.worth(card)))
-                            .font(.system(.caption2, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if !card.opportunityReason.isEmpty {
-                    Text(card.opportunityReason)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 10)
-            .frame(width: tileWidth, alignment: .leading)
-        }
-        .frame(width: tileWidth)
-        .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
-        .shadow(color: Color.black.opacity(0.06), radius: 10, x: 0, y: 4)
     }
 }

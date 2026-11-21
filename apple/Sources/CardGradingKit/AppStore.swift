@@ -31,36 +31,6 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct SubmissionSummary: Sendable, Equatable {
-    public var count: Int
-    public var totalFees: Double
-    public var totalRawValue: Double
-    public var estimatedGradedValue: Double
-    public var estimatedNetGain: Double
-
-    public static let empty = SubmissionSummary(
-        count: 0,
-        totalFees: 0,
-        totalRawValue: 0,
-        estimatedGradedValue: 0,
-        estimatedNetGain: 0
-    )
-
-    public init(
-        count: Int,
-        totalFees: Double,
-        totalRawValue: Double,
-        estimatedGradedValue: Double,
-        estimatedNetGain: Double
-    ) {
-        self.count = count
-        self.totalFees = totalFees
-        self.totalRawValue = totalRawValue
-        self.estimatedGradedValue = estimatedGradedValue
-        self.estimatedNetGain = estimatedNetGain
-    }
-}
-
 public enum ConnectionStatus: Equatable, Sendable {
     case connecting
     case online
@@ -93,6 +63,7 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var scanners: [ScannerInfo] = []
     @Published public private(set) var scannersLoaded: Bool = false
     @Published public private(set) var isLoadingScanners: Bool = false
+    @Published public private(set) var isCheckingReader: Bool = false
     @Published public private(set) var job: JobStatus?
     @Published public var dismissedJobNumber: Int = 0
     @Published public private(set) var pollDisconnected: Bool = false
@@ -126,20 +97,12 @@ public final class AppStore: ObservableObject {
     @Published public var importFolder: String {
         didSet { defaults.set(importFolder, forKey: Keys.importFolder) }
     }
-    @Published public var modelURL: String {
-        didSet { defaults.set(modelURL, forKey: Keys.modelURL) }
-    }
-    @Published public var modelName: String {
-        didSet { defaults.set(modelName, forKey: Keys.modelName) }
-    }
     @Published public var backupFolder: String {
         didSet { defaults.set(backupFolder, forKey: Keys.backupFolder) }
     }
 
-    // MARK: - AI Engine & On-Device Vision State
+    // MARK: - On-Device Vision State
 
-    @Published public private(set) var aiStatus: AIStatusResponse?
-    @Published public private(set) var isLoadingAIStatus: Bool = false
     @Published public private(set) var visionIndexStats: OnDeviceIndexStats = .empty
     @Published public private(set) var isIndexingVision: Bool = false
     @Published public private(set) var visionIndexProgress: (done: Int, total: Int)?
@@ -165,8 +128,6 @@ public final class AppStore: ObservableObject {
         static let scanResolution = "cardgrading.scanResolution"
         static let selectedDevice = "cardgrading.selectedDevice"
         static let importFolder = "cardgrading.importFolder"
-        static let modelURL = "cardgrading.modelURL"
-        static let modelName = "cardgrading.modelName"
         static let backupFolder = "cardgrading.backupFolder"
     }
 
@@ -184,8 +145,6 @@ public final class AppStore: ObservableObject {
         self.scanResolution = storedRes > 0 ? storedRes : 300
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
-        self.modelURL = userDefaults.string(forKey: Keys.modelURL) ?? ""
-        self.modelName = userDefaults.string(forKey: Keys.modelName) ?? ""
         self.backupFolder = userDefaults.string(forKey: Keys.backupFolder) ?? ""
     }
 
@@ -209,77 +168,13 @@ public final class AppStore: ObservableObject {
         state.cards.filter { !CardLogic.isRescan($0) }
     }
 
-    private static let rareFindTags: Set<String> = [
-        "High Series SP",
-        "Rookie",
-        "Hall of Fame",
-        "All-Time Icon",
-        "Variation / Error",
-    ]
-
-    public var topOpportunities: [Card] {
-        keptCards
-            .filter { $0.opportunityScore >= 30 }
-            .sorted { a, b in
-                if a.opportunityScore != b.opportunityScore {
-                    return a.opportunityScore > b.opportunityScore
-                }
-                return CardLogic.worth(a) > CardLogic.worth(b)
-            }
-    }
-
     public var submissionQueueCards: [Card] {
         keptCards.filter { CardLogic.triageStatus(of: $0) == .submit }
     }
 
-    public var rescanQueueCards: [Card] {
-        keptCards.filter { CardLogic.triageStatus(of: $0) == .rescan600 }
-    }
-
-    public var rareFindsCards: [Card] {
-        keptCards
-            .filter { card in
-                card.scarcityTags.contains(where: Self.rareFindTags.contains)
-            }
-            .sorted { a, b in
-                if a.opportunityScore != b.opportunityScore {
-                    return a.opportunityScore > b.opportunityScore
-                }
-                return CardLogic.worth(a) > CardLogic.worth(b)
-            }
-    }
-
-    public var submissionSummary: SubmissionSummary {
-        let queued = submissionQueueCards
-        guard !queued.isEmpty else { return .empty }
-        let totalFees = Double(queued.count) * state.settings.fee
-        let totalRawValue = queued.reduce(0.0) { $0 + CardLogic.worth($1) }
-        let estimatedGradedValue = queued.reduce(0.0) { $0 + Self.estimatedGradedPrice(for: $1) }
-        let estimatedNetGain = estimatedGradedValue - totalRawValue - totalFees
-        return SubmissionSummary(
-            count: queued.count,
-            totalFees: totalFees,
-            totalRawValue: totalRawValue,
-            estimatedGradedValue: estimatedGradedValue,
-            estimatedNetGain: estimatedNetGain
-        )
-    }
-
-    private static func estimatedGradedPrice(for card: Card) -> Double {
-        if let p = Double(card.judgedPrice), p > 0 { return p }
-        if let p = Double(card.upsidePrice), p > 0 { return p }
-        if let p = Double(card.longPrice), p > 0 { return p }
-        if let best = CardLogic.bestPricedGrade(card) {
-            switch best {
-            case 10: if let p = Double(card.pricePsa10), p > 0 { return p }
-            case 9: if let p = Double(card.pricePsa9), p > 0 { return p }
-            case 8: if let p = Double(card.pricePsa8), p > 0 { return p }
-            case 7: if let p = Double(card.pricePsa7), p > 0 { return p }
-            case 6: if let p = Double(card.pricePsa6), p > 0 { return p }
-            default: break
-            }
-        }
-        return 0
+    /// The cards the server wants scanned once more, most worth the trouble first.
+    public var closerLookCards: [Card] {
+        CardLogic.closerLookOrder(state.cards)
     }
 
     public var batches: [String] {
@@ -300,8 +195,7 @@ public final class AppStore: ObservableObject {
             batch: selectedCardBatch,
             filter: selectedFilter,
             sort: selectedSort,
-            activeSet: activeSetFilter,
-            settings: state.settings
+            activeSet: activeSetFilter
         )
     }
 
@@ -324,12 +218,28 @@ public final class AppStore: ObservableObject {
             .sorted { ($0.loadPlace ?? 0) < ($1.loadPlace ?? 0) }
     }
 
-    public var totalLibraryValue: Double {
-        keptCards.reduce(0) { $0 + CardLogic.worth($1) }
+    // The library's totals and the submission's sums are the server's own figures.
+
+    /// The library's value as the server adds it up; `nil` when the server does not say.
+    public var libraryValue: Double? {
+        state.totals.flatMap { CardLogic.amount($0.value) }
+    }
+
+    public var libraryCardCount: Int {
+        state.totals?.cards ?? keptCards.count
+    }
+
+    public var submissionCount: Int {
+        state.submission?.cards ?? submissionQueueCards.count
+    }
+
+    /// What the queued submission nets after fees, by the server's sums; `nil` when the server does not say.
+    public var submissionNet: Double? {
+        state.submission.flatMap { CardLogic.amount($0.net) }
     }
 
     public var needsLookCount: Int {
-        state.cards.filter(CardLogic.needsLook).count
+        state.cards.filter(\.needsLook).count
     }
 
     public var undecidedDuplicatesCount: Int {
@@ -337,11 +247,11 @@ public final class AppStore: ObservableObject {
     }
 
     public var worthGradingCount: Int {
-        keptCards.filter { CardLogic.isWorthGrading($0, settings: state.settings) }.count
+        keptCards.filter(\.worthGrading).count
     }
 
     public var unreadCount: Int {
-        state.cards.filter(CardLogic.isUnread).count
+        state.cards.filter(\.unread).count
     }
 
     public var availableRarities: [String] {
@@ -435,12 +345,6 @@ public final class AppStore: ObservableObject {
 
             if scanBatch.isEmpty {
                 scanBatch = batches.last ?? "box01"
-            }
-            if modelURL.isEmpty {
-                modelURL = fetched.defaults.url
-            }
-            if modelName.isEmpty {
-                modelName = fetched.defaults.model
             }
             if !batches.contains(selectedCardBatch) {
                 selectedCardBatch = ""
@@ -564,15 +468,17 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    public func exportSubmissionCSV() async -> String? {
+    /// The submission CSV as the server writes it; `nil` when it could not be fetched.
+    /// There is no CSV made on the device to fall back on: a failed export is said.
+    public func exportSubmissionCSV(notify: Bool = true) async -> String? {
         guard let client else {
-            showToast("Offline — connect to your Mac to export CSV")
+            if notify { showToast("Offline — connect to your Mac to export CSV") }
             return nil
         }
         do {
             return try await client.fetchSubmissionCSV()
         } catch {
-            showToast(error.localizedDescription)
+            if notify { showToast("Could not export the PSA CSV: \(error.localizedDescription)") }
             return nil
         }
     }
@@ -697,11 +603,34 @@ public final class AppStore: ObservableObject {
                 fullArea: scanFullArea,
                 flip: scanFlip,
                 singleSided: scanSingleSided,
-                secondLook: wasSecond,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
+            updateJob(started)
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    /// The resolution of a closer look. It is asked for that one scan and saved nowhere.
+    public static let closerLookResolution = 600
+
+    /// Feeds the closer-look cards through once more at 600 dpi as a second look. The resolution
+    /// saved for ordinary scans and the second-look switch stay as they are.
+    public func startCloserLookScan() async {
+        guard let client else { showToast("Not connected to server"); return }
+        let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !batch.isEmpty else { showToast("Enter a box name first"); return }
+        do {
+            let started = try await client.startScan(
+                batch: batch,
+                resolution: Self.closerLookResolution,
+                device: selectedDevice.isEmpty ? nil : selectedDevice,
+                fullArea: scanFullArea,
+                flip: scanFlip,
+                singleSided: scanSingleSided,
+                secondLook: true
+            )
             updateJob(started)
         } catch {
             showToast(error.localizedDescription)
@@ -721,9 +650,7 @@ public final class AppStore: ObservableObject {
                 batch: batch,
                 folder: folder,
                 singleSided: scanSingleSided,
-                secondLook: wasSecond,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
             updateJob(started)
@@ -746,9 +673,7 @@ public final class AppStore: ObservableObject {
                 batch: trimmed,
                 cards: items,
                 singleSided: singleSided,
-                secondLook: secondLook,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                secondLook: secondLook
             )
             scanBatch = trimmed
             updateJob(started)
@@ -765,9 +690,7 @@ public final class AppStore: ObservableObject {
         do {
             let started = try await client.retryFailedScan(
                 name: failed.name,
-                batch: batch,
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName
+                batch: batch
             )
             updateJob(started)
         } catch {
@@ -816,7 +739,6 @@ public final class AppStore: ObservableObject {
             let path = side == "front" ? updated.frontFile : updated.backFile
             if !path.isEmpty { await cache.invalidateImage(relativePath: path) }
             await invalidateCornerImages(cardId: cardId, sides: [side])
-            await cache.invalidateImage(relativePath: Self.heatmapCacheKey(cardId: cardId, side: side))
             imageVersions[cardId, default: 0] += 1
             replaceCard(updated)
             if CardLogic.isRescan(updated) || state.cards.contains(where: { $0.sameAs == cardId && CardLogic.isRescan($0) }) {
@@ -834,8 +756,6 @@ public final class AppStore: ObservableObject {
             if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: updated.frontFile) }
             if !updated.backFile.isEmpty { await cache.invalidateImage(relativePath: updated.backFile) }
             await invalidateCornerImages(cardId: cardId, sides: ["front", "back"])
-            await cache.invalidateImage(relativePath: Self.heatmapCacheKey(cardId: cardId, side: "front"))
-            await cache.invalidateImage(relativePath: Self.heatmapCacheKey(cardId: cardId, side: "back"))
             imageVersions[cardId, default: 0] += 1
             await refresh()
         } catch {
@@ -930,15 +850,62 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    // MARK: - Card Reader
+
+    /// Saves the one card reader address and model name, which live in the server's settings,
+    /// then has the server check the reader at its new address.
+    public func saveReader(url: String, model: String) async {
+        guard let client else { showToast("Offline — connect to your Mac to change settings"); return }
+        do {
+            _ = try await client.updateSettings([
+                "reader_url": url.trimmingCharacters(in: .whitespacesAndNewlines),
+                "reader_model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+            ])
+            await refresh()
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        await checkReader(notify: true)
+    }
+
+    /// Has the server check its card reader now and takes its answer as the reader's state.
+    public func checkReader(notify: Bool) async {
+        guard let client else {
+            if notify { showToast("Offline — connect to your Mac to check the card reader") }
+            return
+        }
+        isCheckingReader = true
+        defer { isCheckingReader = false }
+        do {
+            let reader = try await client.fetchReader(refresh: true)
+            state.reader = reader
+            if notify {
+                switch reader.reachable {
+                case true?: showToast("The card reader is answering")
+                case false?: showToast("The card reader is not answering")
+                case nil: showToast("The card reader has not been checked yet")
+                }
+            }
+        } catch {
+            showToast("Could not check the card reader: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reads, checks and prices the cards that have not been read yet, in every box.
+    public func readUnreadCards() async {
+        guard let client else { showToast("Offline — connect to your Mac to read cards"); return }
+        do {
+            updateJob(try await client.startProcessUnread())
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
     public func startProcess(redo: Bool) async {
         guard let client else { return }
         do {
-            updateJob(try await client.startProcess(
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName,
-                redo: redo,
-                batch: toolsBatch
-            ))
+            updateJob(try await client.startProcess(redo: redo, batch: toolsBatch))
         } catch {
             showToast(error.localizedDescription)
         }
@@ -947,12 +914,7 @@ public final class AppStore: ObservableObject {
     public func startIdentify(redo: Bool) async {
         guard let client else { return }
         do {
-            updateJob(try await client.startIdentify(
-                url: modelURL.isEmpty ? state.defaults.url : modelURL,
-                model: modelName.isEmpty ? state.defaults.model : modelName,
-                redo: redo,
-                batch: toolsBatch
-            ))
+            updateJob(try await client.startIdentify(redo: redo, batch: toolsBatch))
         } catch {
             showToast(error.localizedDescription)
         }
@@ -962,6 +924,16 @@ public final class AppStore: ObservableObject {
         guard let client else { return }
         do {
             updateJob(try await client.startAssess(batch: toolsBatch, redo: redo))
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    /// Measures every card again by the server's current rules, from the scans it already holds.
+    public func measureAgain() async {
+        guard let client else { showToast("Offline — connect to your Mac to measure"); return }
+        do {
+            updateJob(try await client.startAssess(batch: "", redo: true))
         } catch {
             showToast(error.localizedDescription)
         }
@@ -1004,206 +976,7 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - AI Deep Inspection, Heatmaps, Surface Sweep & Visual Search
-
-    private static func heatmapCacheKey(cardId: String, side: String) -> String {
-        "heatmap/\(cardId)/\(side)"
-    }
-
-    private static func reliefCacheKey(cardId: String) -> String {
-        "relief/\(cardId)"
-    }
-
-    public func loadAIInspection(cardId: String) async -> AIInspectionResponse? {
-        guard !cardId.isEmpty, let client, connectionStatus.isOnline else { return nil }
-        do {
-            return try await client.fetchAIInspection(cardId)
-        } catch {
-            return nil
-        }
-    }
-
-    public func runAIDeepInspect(cardId: String, force: Bool = false) async -> AIInspectionResponse? {
-        guard !cardId.isEmpty else { return nil }
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac for AI Deep Inspect")
-            return nil
-        }
-        do {
-            let response = try await client.runAIInspection(cardId, force: force)
-            await refresh()
-            if let mode = response.report?.mode {
-                showToast(mode == "vlm" ? "AI Deep Inspect complete" : "Surface pre-scan complete (offline CV)")
-            }
-            return response
-        } catch {
-            showToast(error.localizedDescription)
-            return nil
-        }
-    }
-
-    public func loadHeatmap(cardId: String, side: String, forceRefresh: Bool = false) async -> Data? {
-        guard !cardId.isEmpty else { return nil }
-        let key = Self.heatmapCacheKey(cardId: cardId, side: side)
-        let cached = await cache.cachedImage(relativePath: key, width: nil)
-        if !forceRefresh, let cached, !connectionStatus.isOnline {
-            return cached.data
-        }
-        guard let client else { return cached?.data }
-        do {
-            let fetched = try await client.fetchHeatmapImageData(
-                cardId: cardId,
-                side: side,
-                etag: forceRefresh ? nil : cached?.etag
-            )
-            if let data = fetched.data {
-                await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: nil)
-                return data
-            }
-            return cached?.data
-        } catch {
-            return cached?.data
-        }
-    }
-
-    public func loadSurfaceRelief(cardId: String, forceRefresh: Bool = false) async -> Data? {
-        guard !cardId.isEmpty else { return nil }
-        let key = Self.reliefCacheKey(cardId: cardId)
-        let cached = await cache.cachedImage(relativePath: key, width: nil)
-        if !forceRefresh, let cached, !connectionStatus.isOnline {
-            return cached.data
-        }
-        guard let client else { return cached?.data }
-        do {
-            let fetched = try await client.fetchSurfaceReliefImageData(
-                cardId: cardId,
-                etag: forceRefresh ? nil : cached?.etag
-            )
-            if let data = fetched.data {
-                await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: nil)
-                return data
-            }
-            return cached?.data
-        } catch {
-            return cached?.data
-        }
-    }
-
-    public func submitSurfaceSweep(
-        cardId: String,
-        frames: [Data]
-    ) async throws -> (response: SurfaceSweepResponse, reliefImageData: Data?) {
-        guard let client, connectionStatus.isOnline else {
-            throw APIError.networkError("Connect to your Mac server to analyze raking-light surface frames.")
-        }
-        let response = try await client.submitSurfaceSweep(cardId: cardId, frames: frames)
-        let reliefKey = Self.reliefCacheKey(cardId: cardId)
-        await cache.invalidateImage(relativePath: reliefKey)
-        let reliefData = await loadSurfaceRelief(cardId: cardId, forceRefresh: true)
-        if let idx = state.cards.firstIndex(where: { $0.cardId == cardId }) {
-            state.cards[idx].hasSurfaceRelief = true
-        }
-        await refresh()
-        showToast("Raking-light surface sweep saved")
-        return (response, reliefData)
-    }
-
-    public func verifyPhysicalDuplicate(
-        cardId: String,
-        otherCardId: String? = nil
-    ) async -> DuplicateVerifyResponse? {
-        guard !cardId.isEmpty else { return nil }
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to verify physical copy")
-            return nil
-        }
-        do {
-            return try await client.verifyPhysicalDuplicate(cardId: cardId, otherCardId: otherCardId)
-        } catch {
-            showToast(error.localizedDescription)
-            return nil
-        }
-    }
-
-    public func loadSimilarCards(cardId: String, topK: Int = 6) async -> [SimilarCardMatch] {
-        guard !cardId.isEmpty, let client, connectionStatus.isOnline else { return [] }
-        do {
-            return try await client.fetchSimilarCards(cardId, topK: topK)
-        } catch {
-            showToast(error.localizedDescription)
-            return []
-        }
-    }
-
-    public func refreshAIStatus(notify: Bool = false) async {
-        guard let client, connectionStatus.isOnline else { return }
-        isLoadingAIStatus = true
-        defer { isLoadingAIStatus = false }
-        do {
-            aiStatus = try await client.fetchAIStatus()
-            if notify {
-                showToast("AI engine status refreshed")
-            }
-        } catch {
-            if notify {
-                showToast(error.localizedDescription)
-            }
-        }
-    }
-
-    public func saveAIConfig(_ config: AIConfigDTO) async -> Bool {
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to save AI settings")
-            return false
-        }
-        do {
-            let saved = try await client.saveAIConfig(config)
-            if var current = aiStatus {
-                current.config = saved
-                aiStatus = current
-            }
-            if !saved.url.isEmpty {
-                modelURL = saved.url
-            }
-            if !saved.model.isEmpty {
-                modelName = saved.model
-            }
-            showToast("AI engine configuration saved")
-            return true
-        } catch {
-            showToast(error.localizedDescription)
-            return false
-        }
-    }
-
-    public func startBatchAIInspect(minScore: Int = 35, limit: Int = 25, force: Bool = false) async {
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to batch inspect")
-            return
-        }
-        do {
-            updateJob(try await client.startBatchAIInspect(
-                minScore: minScore,
-                limit: limit,
-                force: force,
-                box: toolsBatch
-            ))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
-    public func startEmbeddingIndex(force: Bool = false) async {
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to build visual index")
-            return
-        }
-        do {
-            updateJob(try await client.startEmbeddingIndex(force: force, sync: false))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
+    // MARK: - On-Device Vision Index (Card Show Mode)
 
     public func refreshVisionIndexStats() async {
         visionIndexStats = await visionEngine.stats(for: keptCards, cache: cache)

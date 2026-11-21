@@ -7,7 +7,7 @@ struct CardTileView: View {
     let card: Card
     var compact: Bool = false
 
-    private var floatingPill: (text: String, tone: BadgeTone, icon: String?)? {
+    private var floatingPill: (text: String, tone: BadgeTone, icon: String?) {
         if !card.ownGrade.isEmpty {
             let n = Int(card.ownGrade) ?? 0
             return (card.ownGrade, n >= 9 ? .good : (n >= 7 ? .info : .warn), nil)
@@ -16,10 +16,8 @@ struct CardTileView: View {
             let text = n >= 10 ? "9\u{2013}10" : "\(n)"
             return (text, n >= 9 ? .good : .neutral, nil)
         }
-        if card.opportunityScore >= 60 || !card.scarcityTags.isEmpty {
-            return ("\u{2605}", .gold, nil)
-        }
-        return nil
+        // No scan grade from the server: the card says so instead of showing nothing.
+        return (CardLogic.notMeasuredLabel, .neutral, nil)
     }
 
     private var statusIndicator: (text: String, tone: BadgeTone)? {
@@ -27,19 +25,16 @@ struct CardTileView: View {
         if triage != .none {
             return (triage.shortLabel, CollectorStyle.triageTone(triage))
         }
-        if let tag = card.scarcityTags.first, !tag.isEmpty {
-            return (tag, .gold)
-        }
         if CardLogic.isToSetAside(card) {
             return ("Set Aside", .alert)
         }
-        if CardLogic.isWorthGrading(card, settings: store.state.settings) {
+        if card.worthGrading {
             return ("Grade ROI", .good)
         }
         if CardLogic.isUndecidedDuplicate(card) {
             return ("Dup?", .warn)
         }
-        if CardLogic.needsLook(card) {
+        if card.needsLook {
             return ("Review", .warn)
         }
         if !CardLogic.watchedAlert(card).isEmpty {
@@ -49,12 +44,9 @@ struct CardTileView: View {
     }
 
     private var primaryPriceLabel: String? {
-        let w = CardLogic.worth(card)
+        let w = card.worthAmount
         if w > 0 {
             return CollectorStyle.compactMoney(w)
-        }
-        if !card.upsideGrade.isEmpty, let up = Double(card.upsidePrice), up > 0 {
-            return "PSA \(card.upsideGrade) \(CollectorStyle.compactMoney(up))"
         }
         return nil
     }
@@ -79,10 +71,8 @@ struct CardTileView: View {
             .aspectRatio(5.0 / 7.0, contentMode: .fit)
             .clipped()
             .overlay(alignment: .topTrailing) {
-                if let pill = floatingPill {
-                    FloatingGradePill(text: pill.text, tone: pill.tone, systemImage: pill.icon)
-                        .padding(compact ? 6 : 8)
-                }
+                FloatingGradePill(text: floatingPill.text, tone: floatingPill.tone, systemImage: floatingPill.icon)
+                    .padding(compact ? 6 : 8)
             }
 
             Rectangle()
@@ -107,7 +97,7 @@ struct CardTileView: View {
                     if let price = primaryPriceLabel {
                         Text(price)
                             .font(.system(compact ? .caption2 : .caption, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(CardLogic.worth(card) > 0 ? .primary : AppColors.gold)
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                     } else {
                         Text("\u{2014}")

@@ -119,35 +119,138 @@ struct CardGradingKitTests {
         #expect(abs((state.job?.progressFraction ?? 0) - 0.25) < 0.001)
         #expect(state.failedScans.first?.dpi == 300)
 
-        // Old snapshots lacking new opportunity/triage/PSA 6-7/AI/EV fields decode cleanly with defaults.
+        // Old snapshots lacking triage and PSA 6-7 fields decode cleanly with defaults.
         #expect(state.cards[0].pricePsa6 == "")
         #expect(state.cards[0].pricePsa7 == "")
         #expect(state.cards[0].triage == "")
-        #expect(state.cards[0].opportunityScore == 0)
-        #expect(state.cards[0].opportunityReason == "")
-        #expect(state.cards[0].scarcityTags.isEmpty)
-        #expect(state.cards[0].variationHint == "")
-        #expect(state.cards[0].upsideGrade == "")
-        #expect(state.cards[0].upsidePrice == "")
-        #expect(state.cards[0].evNet == nil)
-        #expect(state.cards[0].evExpectedValue == nil)
-        #expect(state.cards[0].evLikelyGrade == 0)
-        #expect(state.cards[0].evProbProfitable == 0)
-        #expect(state.cards[0].evDownsideRisk == 0)
-        #expect(state.cards[0].evAction == "")
-        #expect(state.cards[0].evActionReason == "")
-        #expect(state.cards[0].gradeProbs.isEmpty)
-        #expect(state.cards[0].aiInspected == false)
-        #expect(state.cards[0].aiMode == "")
-        #expect(state.cards[0].aiDefectsCount == 0)
-        #expect(state.cards[0].aiSummary == "")
-        #expect(state.cards[0].aiVariationStatus == "")
-        #expect(state.cards[0].aiVariationEvidence == "")
-        #expect(state.cards[0].aiInspectedAt == "")
-        #expect(state.cards[0].hasSurfaceRelief == false)
+
+        // A server that has not been updated sends none of the figures it now computes:
+        // they are empty, false or nil, and nothing is worked out here in their place.
+        let old = state.cards[0]
+        #expect(old.unread == false && old.needsLook == false)
+        #expect(old.worth == "" && old.worthAmount == 0)
+        #expect(old.gradingGain == "" && old.gradingGainAmount == nil && old.worthGrading == false)
+        #expect(old.longGain == "" && old.longGainAmount == nil && old.longShot == false)
+        #expect(old.gradingNote == "" && old.cornersSeen == "" && old.closerLook == "")
+        #expect(old.ladder.isEmpty)
+        #expect(state.reader == nil && state.totals == nil && state.submission == nil)
+        #expect(state.staleMeasurements == 0)
+        #expect(state.settings.readerURL == "" && state.settings.readerModel == "")
+        #expect(state.job?.problem == "" && state.job?.finishedWithProblem == false)
     }
 
-    @Test("Decodes new Card opportunity/triage/PSA 6-7 fields and CardInspectGeometry")
+    @Test("Decodes what the server computes: per-card figures, ladder, reader, totals, submission")
+    func serverComputedFieldsDecoding() throws {
+        let json = """
+        {
+          "library": "/tmp/my_cards",
+          "cards": [
+            {
+              "card_id": "box01-0001", "batch": "box01", "position": 1,
+              "card_code": "1981-FLEER-57-RYAN", "player": "NOLAN RYAN",
+              "price_ungraded": "12.00", "price_psa9": "95.00", "price_psa10": "350.00",
+              "scan_grade": "9", "condition_grade": "9", "centring_grade": "10",
+              "judged_grade": "9", "judged_price": "95.00", "long_grade": "10", "long_price": "350.00",
+              "unread": false, "needs_look": false,
+              "worth": "12.00", "grading_gain": "58.00", "worth_grading": true,
+              "long_gain": "313.00", "long_shot": false, "grading_note": "",
+              "corners_seen": "4", "closer_look": "",
+              "ladder": [
+                {"grade": "raw", "price": "12.00", "net": "", "mark": "", "ruled_out": false},
+                {"grade": "9", "price": "95.00", "net": "58.00", "mark": "judged", "ruled_out": false},
+                {"grade": "10", "price": "350.00", "net": "313.00", "mark": "long", "ruled_out": true}
+              ]
+            },
+            {
+              "card_id": "box01-0002", "batch": "box01", "position": 2,
+              "card_code": "1981-FLEER-1-ROSE", "player": "PETE ROSE",
+              "price_ungraded": "10.00", "price_psa10": "200.00",
+              "scan_grade": "", "condition_grade": "",
+              "unread": false, "needs_look": true,
+              "worth": "10.00", "grading_gain": "", "worth_grading": false,
+              "long_gain": "165.00", "long_shot": true,
+              "grading_note": "the front corners were not measured",
+              "corners_seen": "2", "closer_look": "only 2 of 4 corners seen",
+              "ladder": [
+                {"grade": "raw", "price": "10.00", "net": "", "mark": "", "ruled_out": false},
+                {"grade": "10", "price": "200.00", "net": "165.00", "mark": "long", "ruled_out": false}
+              ]
+            },
+            {"card_id": "box01-0003", "batch": "box01", "position": 3, "unread": true, "corners_seen": ""}
+          ],
+          "settings": {
+            "fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": true, "notify": false,
+            "reader_url": "http://spark1:8001,http://spark2:8001", "reader_model": "card-reader"
+          },
+          "sets": [],
+          "job": {
+            "number": 7, "name": "Read, check and price", "state": "done", "message": "40 cards checked",
+            "log": [], "cancellable": false, "problem": "12 cards left unread: the card reader did not answer"
+          },
+          "scanner": true,
+          "reader": {
+            "url": "http://spark1:8001,http://spark2:8001", "model": "card-reader",
+            "reachable": false, "detail": "connection refused", "checked_at": "2026-11-20T21:04:33"
+          },
+          "totals": {"cards": 3, "value": "22.00"},
+          "submission": {"cards": 1, "fees": "25.00", "raw_value": "12.00", "graded_value": "95.00", "net": "58.00"},
+          "stale_measurements": 14
+        }
+        """
+        let state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+        #expect(state.cards.count == 3)
+
+        let ryan = state.cards[0]
+        #expect(ryan.worth == "12.00" && ryan.worthAmount == 12.0)
+        #expect(ryan.gradingGain == "58.00" && ryan.gradingGainAmount == 58.0)
+        #expect(ryan.worthGrading && !ryan.longShot)
+        #expect(ryan.longGainAmount == 313.0)
+        #expect(ryan.cornersSeen == "4" && ryan.closerLook == "")
+        #expect(ryan.ladder.map(\.grade) == ["raw", "9", "10"])
+        #expect(ryan.ladder.map(\.label) == ["Raw", "PSA 9", "PSA 10"])
+        #expect(ryan.ladder[0].isRaw && ryan.ladder[0].net == "")
+        #expect(ryan.ladder[1].isJudged && ryan.ladder[1].net == "58.00" && !ryan.ladder[1].ruledOut)
+        #expect(ryan.ladder[2].isLong && ryan.ladder[2].ruledOut)
+
+        let rose = state.cards[1]
+        #expect(rose.needsLook && rose.longShot && !rose.worthGrading)
+        #expect(rose.scanGrade == "" && rose.conditionGrade == "")
+        #expect(rose.gradingGainAmount == nil && rose.longGainAmount == 165.0)
+        #expect(rose.gradingNote == "the front corners were not measured")
+        #expect(rose.cornersSeen == "2" && rose.closerLook == "only 2 of 4 corners seen")
+
+        #expect(state.cards[2].unread && state.cards[2].cornersSeen == "" && state.cards[2].ladder.isEmpty)
+
+        #expect(state.settings.readerURL == "http://spark1:8001,http://spark2:8001")
+        #expect(state.settings.readerModel == "card-reader")
+
+        #expect(state.reader?.reachable == false)
+        #expect(state.reader?.detail == "connection refused")
+        #expect(state.reader?.checkedAt == "2026-11-20T21:04:33")
+        #expect(state.totals == LibraryTotals(cards: 3, value: "22.00"))
+        #expect(state.submission == SubmissionTotals(cards: 1, fees: "25.00", rawValue: "12.00", gradedValue: "95.00", net: "58.00"))
+        #expect(state.staleMeasurements == 14)
+
+        #expect(state.job?.isDone == true)
+        #expect(state.job?.problem == "12 cards left unread: the card reader did not answer")
+        #expect(state.job?.finishedWithProblem == true)
+
+        // "reachable": null means the reader has not been checked yet.
+        let unchecked = try JSONDecoder().decode(
+            ReaderStatus.self,
+            from: Data("{\"url\":\"http://localhost:8001\",\"model\":\"card-reader\",\"reachable\":null,\"detail\":\"\",\"checked_at\":\"\"}".utf8)
+        )
+        #expect(unchecked.reachable == nil && unchecked.url == "http://localhost:8001")
+
+        // The offline snapshot keeps what the server said, the unchecked reader included.
+        let copy = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state))
+        #expect(copy == state)
+        var withUnchecked = state
+        withUnchecked.reader = unchecked
+        #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(withUnchecked)) == withUnchecked)
+    }
+
+    @Test("Decodes Card triage/PSA 6-7 fields, ignores the removed AI fields, and CardInspectGeometry")
     func newModelsDecoding() throws {
         let cardJSON = """
         {
@@ -179,12 +282,10 @@ struct CardGradingKitTests {
         #expect(card.pricePsa7 == "340.00")
         #expect(card.triage == "submit")
         #expect(CardLogic.triageStatus(of: card) == .submit)
-        #expect(card.opportunityScore == 88)
-        #expect(card.opportunityReason == "HOF rookie with strong PSA 7/8 upside")
-        #expect(card.scarcityTags == ["Rookie", "Hall of Fame"])
-        #expect(card.variationHint == "Check white letter variation")
-        #expect(card.upsideGrade == "8")
-        #expect(card.upsidePrice == "780.00")
+        // opportunity_*, scarcity_tags, variation_hint and upside_* above are what an older server
+        // still sends: they are skipped, not an error.
+        #expect(card.judgedGrade == "7")
+        #expect(card.judgedPrice == "340.00")
 
         let measuredJSON = """
         {
@@ -224,10 +325,26 @@ struct CardGradingKitTests {
         #expect(unmeasured.leftRatio == 0)
         #expect(unmeasured.topRatio == 0)
 
-        #expect(TriageStatus.allCases == [.none, .evaluate, .rescan600, .submit, .pass])
+        // Centring geometry with the measuring method and its confidence
+        let geomJSON = """
+        {
+          "measured": true, "width": 750, "height": 1050,
+          "left": 35, "right": 40, "top": 45, "bottom": 45,
+          "left_ratio": 46.7, "top_ratio": 50.0,
+          "method": "universal_frame", "confidence": 0.91
+        }
+        """
+        let geom = try JSONDecoder().decode(CardInspectGeometry.self, from: Data(geomJSON.utf8))
+        #expect(geom.method == "universal_frame")
+        #expect(geom.methodDisplayLabel == "Universal Frame")
+        #expect(abs(geom.confidence - 0.91) < 0.001)
+
+        // "rescan_600" is gone: the closer-look list is the server's, not a triage mark.
+        #expect(TriageStatus.allCases == [.none, .evaluate, .submit, .pass])
+        #expect(TriageStatus(rawValue: "rescan_600") == nil)
+        #expect(CardLogic.triageStatus(of: Card(cardId: "old", triage: "rescan_600")) == .none)
         #expect(TriageStatus.none.label == "None")
         #expect(TriageStatus.evaluate.label == "Evaluate")
-        #expect(TriageStatus.rescan600.label == "Rescan 600")
         #expect(TriageStatus.submit.label == "PSA Submit")
         #expect(TriageStatus.pass.label == "Pass")
         for status in TriageStatus.allCases {
@@ -244,10 +361,8 @@ struct CardGradingKitTests {
         #expect(CornerPosition.allCases.map(\.shortLabel) == ["TL", "TR", "BL", "BR"])
     }
 
-    @Test("ValueLadder, parseCenteringSplit, bestPricedGrade 6-10, and new filters/sorts")
-    func valueLadderAndOpportunityLogic() {
-        let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
-
+    @Test("parseCenteringSplit, money strings, bestPricedGrade 6-10, and triage filters")
+    func parsingAndTriageFilters() {
         // parseCenteringSplit
         let split48 = CardLogic.parseCenteringSplit("48/52")
         #expect(split48 != nil)
@@ -264,6 +379,12 @@ struct CardGradingKitTests {
         #expect(CardLogic.parseCenteringSplit("0/0") == nil)
         #expect(CardLogic.parseCenteringSplit("-5/105") == nil)
 
+        // Money strings from the server: two decimals, "" when there is none
+        #expect(CardLogic.amount("58.00") == 58.0)
+        #expect(CardLogic.amount("-12.50") == -12.5)
+        #expect(CardLogic.amount(" 7.25 ") == 7.25)
+        #expect(CardLogic.amount("") == nil)
+
         // bestPricedGrade checks 10, 9, 8, 7, 6
         let psa6Only = Card(cardId: "p6", pricePsa6: "20.00")
         let psa7Only = Card(cardId: "p7", pricePsa6: "20.00", pricePsa7: "40.00")
@@ -271,116 +392,27 @@ struct CardGradingKitTests {
         #expect(CardLogic.hasAnyPrice(psa6Only))
         #expect(CardLogic.bestPricedGrade(psa7Only) == 7)
 
-        // valueLadder
-        let vintage = Card(
-            cardId: "v1",
-            scanGrade: "8",
-            priceUngraded: "20.00",
-            pricePsa6: "35.00",
-            pricePsa7: "75.00",
-            pricePsa8: "190.00",
-            pricePsa9: "650.00",
-            judgedGrade: "8",
-            judgedPrice: "190.00",
-            centringGrade: "9",
-            upsideGrade: "9",
-            upsidePrice: "650.00"
-        )
-        let ladder = CardLogic.valueLadder(for: vintage, settings: settings)
-        #expect(ladder.map(\.label) == ["Raw", "PSA 6", "PSA 7", "PSA 8", "PSA 9"])
-        #expect(ladder[0].grade == nil)
-        #expect(ladder[0].netGain == nil)
-        #expect(ladder[0].isAchievableByScan == true)
-
-        #expect(ladder[1].grade == 6)
-        #expect(ladder[1].netGain == -10.0) // 35 - (20 + 25)
-        #expect(ladder[1].isAchievableByScan == true)
-
-        #expect(ladder[3].grade == 8)
-        #expect(ladder[3].netGain == 145.0) // 190 - 45
-        #expect(ladder[3].isJudgedTarget == true)
-        #expect(ladder[3].isUpsideTarget == false)
-        #expect(ladder[3].isAchievableByScan == true)
-
-        #expect(ladder[4].grade == 9)
-        #expect(ladder[4].netGain == 605.0)
-        #expect(ladder[4].isJudgedTarget == false)
-        #expect(ladder[4].isUpsideTarget == true)
-        #expect(ladder[4].isAchievableByScan == false) // scanGrade is 8
-
-        let emptyLadder = CardLogic.valueLadder(for: Card(cardId: "empty"), settings: settings)
-        #expect(emptyLadder.isEmpty)
-
-        // New filters and opportunity sort
-        let highSp = Card(
-            cardId: "c1",
-            priceUngraded: "15.00",
-            triage: "submit",
-            opportunityScore: 65,
-            scarcityTags: ["High Series SP"]
-        )
-        let rookieHof = Card(
-            cardId: "c2",
-            priceUngraded: "40.00",
-            triage: "rescan_600",
-            opportunityScore: 85,
-            scarcityTags: ["Rookie", "Hall of Fame"]
-        )
-        let errCard = Card(
-            cardId: "c3",
-            priceUngraded: "8.00",
-            triage: "evaluate",
-            opportunityScore: 65,
-            scarcityTags: ["Variation / Error"],
-            variationHint: "Yellow letters error"
-        )
-        let common = Card(
-            cardId: "c4",
-            priceUngraded: "1.00",
-            triage: "pass",
-            opportunityScore: 10
-        )
-        let rescanSubmit = Card(
-            cardId: "c5",
-            duplicate: "rescan",
-            triage: "submit",
-            opportunityScore: 99,
-            scarcityTags: ["Rookie"]
-        )
-        let deck = [common, errCard, highSp, rookieHof, rescanSubmit]
-
-        let opp = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .opportunities, sort: .opportunity, activeSet: nil, settings: settings
-        )
-        #expect(opp.map(\.cardId) == ["c2", "c1", "c3"]) // 85, then 65 ($15) before 65 ($8); rescan excluded
+        // Triage filters; rescans stay out of every filter but their own
+        let queued = Card(cardId: "c1", triage: "submit", worth: "15.00")
+        let toRescan = Card(cardId: "c2", triage: "rescan_600", worth: "40.00")   // as an older server may still send
+        let evaluating = Card(cardId: "c3", triage: "evaluate", worth: "8.00")
+        let passed = Card(cardId: "c4", triage: "pass", worth: "1.00")
+        let rescanSubmit = Card(cardId: "c5", duplicate: "rescan", triage: "submit")
+        let deck = [passed, evaluating, queued, toRescan, rescanSubmit]
 
         let submit = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil, settings: settings
+            cards: deck, search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil
         )
         #expect(submit.map(\.cardId) == ["c1"])
 
-        let rescanQ = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil, settings: settings
+        // "Value, highest first" orders by the worth the server gives, not by a price worked out here
+        let byValue = CardLogic.filterAndSort(
+            cards: deck, search: "", batch: "", filter: .all, sort: .value, activeSet: nil
         )
-        #expect(rescanQ.map(\.cardId) == ["c2"])
-
-        let highSeries = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .highSeries, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(highSeries.map(\.cardId) == ["c1"])
-
-        let rookies = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .rookiesAndHOF, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(rookies.map(\.cardId) == ["c2"])
-
-        let variations = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .variations, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(variations.map(\.cardId) == ["c3"])
+        #expect(byValue.map(\.cardId) == ["c2", "c1", "c3", "c4"])
     }
 
-    @Test("AppStore Discover tab, queues, rare finds, submission summary, and corner cache")
+    @Test("AppStore Discover tab, queues, the server's totals and submission sums, and corner cache")
     @MainActor
     func appStoreQueuesAndSummary() async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -404,8 +436,9 @@ struct CardGradingKitTests {
             triage: "submit",
             judgedGrade: "9",
             judgedPrice: "95.00",
-            opportunityScore: 70,
-            scarcityTags: ["Hall of Fame"]
+            worth: "12.00",
+            gradingGain: "58.00",
+            worthGrading: true
         )
         let c2 = Card(
             cardId: "s2",
@@ -413,15 +446,17 @@ struct CardGradingKitTests {
             triage: "submit",
             judgedGrade: "8",
             judgedPrice: "60.00",
-            opportunityScore: 55,
-            scarcityTags: ["High Series SP"]
+            needsLook: true,
+            worth: "10.00",
+            gradingGain: "25.00"
         )
         let c3 = Card(
             cardId: "r1",
             priceUngraded: "20.00",
-            triage: "rescan_600",
-            opportunityScore: 70,
-            scarcityTags: ["All-Time Icon"]
+            unread: true,
+            worth: "20.00",
+            longGain: "140.00",
+            closerLook: "a corner was cut off by the scan"
         )
         let c4 = Card(
             cardId: "x1",
@@ -429,13 +464,15 @@ struct CardGradingKitTests {
             priceUngraded: "100.00",
             triage: "submit",
             judgedPrice: "500.00",
-            opportunityScore: 99,
-            scarcityTags: ["Rookie"]
+            worth: "100.00",
+            gradingGain: "375.00",
+            worthGrading: true
         )
+        let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
         store.state = AppState(
             library: "/tmp/lib",
             cards: [c1, c2, c3, c4],
-            settings: LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true),
+            settings: settings,
             sets: [],
             priceDb: .empty,
             job: nil,
@@ -444,17 +481,31 @@ struct CardGradingKitTests {
             defaults: .defaults
         )
 
-        #expect(store.topOpportunities.map(\.cardId) == ["r1", "s1", "s2"])
         #expect(store.submissionQueueCards.map(\.cardId) == ["s1", "s2"])
-        #expect(store.rescanQueueCards.map(\.cardId) == ["r1"])
-        #expect(store.rareFindsCards.map(\.cardId) == ["r1", "s1", "s2"])
+        #expect(store.closerLookCards.map(\.cardId) == ["r1"])
+        #expect(AppStore.closerLookResolution == 600)
 
-        let summary = store.submissionSummary
-        #expect(summary.count == 2)
-        #expect(summary.totalFees == 50.0)
-        #expect(summary.totalRawValue == 22.0)
-        #expect(summary.estimatedGradedValue == 155.0)
-        #expect(summary.estimatedNetGain == 83.0)
+        // Counts read the server's booleans; a hidden rescan is not counted as worth grading.
+        #expect(store.worthGradingCount == 1)
+        #expect(store.needsLookCount == 1)
+        #expect(store.unreadCount == 1)
+
+        // A server that sends no totals: the app adds up no money of its own.
+        #expect(store.libraryValue == nil)
+        #expect(store.submissionNet == nil)
+        #expect(store.libraryCardCount == 3)
+        #expect(store.submissionCount == 2)
+
+        // The server's totals and submission sums are shown as they are, even where they
+        // differ from what the cards in hand would add up to.
+        store.state.totals = LibraryTotals(cards: 1245, value: "18230.50")
+        store.state.submission = SubmissionTotals(
+            cards: 2, fees: "50.00", rawValue: "22.00", gradedValue: "155.00", net: "83.00"
+        )
+        #expect(store.libraryValue == 18230.50)
+        #expect(store.libraryCardCount == 1245)
+        #expect(store.submissionCount == 2)
+        #expect(store.submissionNet == 83.0)
 
         // Corner image cache synthetic key round-trip while offline
         let cornerBytes = Data([0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9])
@@ -520,9 +571,148 @@ struct CardGradingKitTests {
         #expect(csv.contains("box01-0001,NOLAN RYAN"))
     }
 
-    @Test("CardLogic matches Python prices.py / web UI rules")
-    func cardLogicParity() {
-        let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
+    @Test("Requests name no card reader; reader check, read-unread and reader settings endpoints")
+    func cardReaderEndpoints() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let client = APIClient(baseURL: URL(string: "http://mock.local:8765")!, session: session)
+
+        let seen = RequestLog()
+        let jobJSON = "{\"number\":3,\"name\":\"Read and price\",\"state\":\"running\",\"message\":\"\",\"log\":[],\"cancellable\":true}"
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/api/reader"):
+                let body = "{\"url\":\"http://spark1:8001\",\"model\":\"card-reader\",\"reachable\":true,\"detail\":\"\",\"checked_at\":\"2026-11-20T21:04:33+00:00\"}"
+                return (ok, Data(body.utf8))
+            case ("POST", "/api/settings"):
+                let body = "{\"fee\":25.0,\"min_gain\":50.0,\"keep_value\":5.0,\"auto\":true,\"notify\":true,\"reader_url\":\"http://spark1:8001\",\"reader_model\":\"card-reader\"}"
+                return (ok, Data(body.utf8))
+            case ("POST", "/api/scan"), ("POST", "/api/import"), ("POST", "/api/upload"), ("POST", "/api/process"),
+                 ("POST", "/api/identify"), ("POST", "/api/failed_scans/retry"), ("POST", "/api/assess"):
+                return (ok, Data(jobJSON.utf8))
+            default:
+                return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+            }
+        }
+        defer { MockURLProtocol.handler = nil }
+
+        // Checking the reader now
+        let reader = try await client.fetchReader(refresh: true)
+        #expect(reader.reachable == true && reader.url == "http://spark1:8001")
+        #expect(seen.last(path: "/api/reader")?.query == "refresh=1")
+        _ = try await client.fetchReader(refresh: false)
+        #expect(seen.last(path: "/api/reader")?.query == "")
+
+        // The reader's address and model are settings of the server
+        let saved = try await client.updateSettings(["reader_url": "http://spark1:8001", "reader_model": "card-reader"])
+        #expect(saved.readerURL == "http://spark1:8001" && saved.readerModel == "card-reader")
+        #expect(seen.last(path: "/api/settings")?.json["reader_url"] as? String == "http://spark1:8001")
+        #expect(seen.last(path: "/api/settings")?.json["reader_model"] as? String == "card-reader")
+
+        // Reading the unread cards of every box is an empty body
+        _ = try await client.startProcessUnread()
+        #expect(seen.last(path: "/api/process")?.json.isEmpty == true)
+
+        // No request that reads cards says which reader to ask
+        _ = try await client.startScan(
+            batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false, singleSided: false, secondLook: true
+        )
+        #expect(seen.last(path: "/api/scan")?.json["resolution"] as? Int == 600)
+        #expect(seen.last(path: "/api/scan")?.json["second_look"] as? Bool == true)
+        _ = try await client.startImportFolder(batch: "box01", folder: "/tmp/scans", singleSided: false, secondLook: false)
+        _ = try await client.uploadCards(batch: "box01", cards: [CardUploadItem(frontJPEG: Data([0xFF, 0xD8]))])
+        _ = try await client.startProcess(redo: false, batch: "box01")
+        _ = try await client.startIdentify(redo: true, batch: "")
+        _ = try await client.retryFailedScan(name: "box02-20261119-100000", batch: "box02")
+        for path in ["/api/scan", "/api/import", "/api/upload", "/api/process", "/api/identify", "/api/failed_scans/retry"] {
+            let body = try #require(seen.last(path: path)?.json, "no request seen for \(path)")
+            #expect(body["url"] == nil, "\(path) still sends a reader address")
+            #expect(body["model"] == nil, "\(path) still sends a model name")
+        }
+        #expect(seen.last(path: "/api/process")?.json["batch"] as? String == "box01")
+        #expect(seen.last(path: "/api/identify")?.json["redo"] as? Bool == true)
+
+        // Measuring every card again is "redo" and nothing else; a box narrows it
+        _ = try await client.startAssess(batch: "", redo: true)
+        #expect(seen.last(path: "/api/assess")?.json["redo"] as? Bool == true)
+        #expect(seen.last(path: "/api/assess")?.json["batch"] == nil)
+        _ = try await client.startAssess(batch: "box02", redo: false)
+        #expect(seen.last(path: "/api/assess")?.json["batch"] as? String == "box02")
+    }
+
+    @Test("Closer-look list: the server's cards, highest grading gain first, long gain where there is none")
+    func closerLookOrder() {
+        let small = Card(cardId: "a", gradingGain: "20.00", longGain: "900.00", closerLook: "2 of 4 corners seen")
+        let big = Card(cardId: "b", gradingGain: "310.00", closerLook: "scanned at 300 dpi")
+        let longOnly = Card(cardId: "c", longGain: "150.00", closerLook: "a corner was cut off by the scan")
+        let noGain = Card(cardId: "d", closerLook: "the scan begins after the card's leading edge")
+        let notListed = Card(cardId: "e", gradingGain: "5000.00", worthGrading: true)
+        let tied = Card(cardId: "f", longGain: "150.00", closerLook: "2 of 4 corners seen")
+
+        // A card is on the list because the server gave it a reason, and for no other cause.
+        let ordered = CardLogic.closerLookOrder([small, noGain, notListed, longOnly, big, tied])
+        #expect(ordered.map(\.cardId) == ["b", "c", "f", "a", "d"])
+        #expect(CardLogic.closerLookOrder([notListed]).isEmpty)
+    }
+
+    @Test("A card without a scan grade says Not measured, with the corners a scan showed")
+    func notMeasuredAndCornersSeen() {
+        let measured = Card(cardId: "m1", centeringWorst: "52", scanGrade: "9", centringGrade: "10", cornersSeen: "4")
+        #expect(CardLogic.scanEstimateLabel(measured) == "looks 9")
+        #expect(CardLogic.cornersSeenText(measured) == "4 of 4 corners seen")
+        #expect(CardLogic.scanAssessmentText(measured) == "nothing found on the scan")
+
+        // Two corners were cut off: the server gives no scan grade, and none is made up here.
+        let partly = Card(cardId: "p1", centeringWorst: "55", scanGrade: "", centringGrade: "10", cornersSeen: "2")
+        #expect(CardLogic.scanEstimateLabel(partly) == nil)
+        #expect(CardLogic.cornersSeenText(partly) == "2 of 4 corners seen")
+        #expect(CardLogic.scanAssessmentText(partly) == "not measured; 2 of 4 corners seen")
+
+        // Corners unseen, but the centring alone limits the card: the server still gives a grade.
+        let limited = Card(
+            cardId: "l1", centeringWorst: "78", conditionNote: "worn corner", scanGrade: "7",
+            centringGrade: "7", cornersSeen: "3"
+        )
+        #expect(CardLogic.scanEstimateLabel(limited) == "looks 7")
+        #expect(CardLogic.scanAssessmentText(limited) == "centring 78/22; worn corner")
+
+        // Never measured at all: nothing is said of corners, only that it was not measured.
+        let fresh = Card(cardId: "f1")
+        #expect(CardLogic.cornersSeenText(fresh) == nil)
+        #expect(CardLogic.scanAssessmentText(fresh) == "not measured")
+        #expect(CardLogic.notMeasuredLabel == "Not measured")
+    }
+
+    @Test("Server times: with a zone, without one, and unreadable")
+    func serverTimes() throws {
+        let zoned = try #require(CardLogic.parseServerTime("2026-11-20T21:04:33+00:00"))
+        #expect(zoned.timeIntervalSince1970 == 1_795_208_673)
+        #expect(CardLogic.parseServerTime("2026-11-20T21:04:33Z") == zoned)
+        #expect(CardLogic.parseServerTime("2026-11-20T21:04:33.250000+00:00") != nil)
+
+        // No zone: the server's own clock
+        let naive = try #require(CardLogic.parseServerTime("2026-11-20T21:04:33"))
+        let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: naive)
+        #expect(parts.year == 2026 && parts.month == 11 && parts.day == 20 && parts.hour == 21 && parts.minute == 4)
+        #expect(CardLogic.parseServerTime("2026-11-20T21:04:33.123456") != nil)
+
+        #expect(CardLogic.parseServerTime("") == nil)
+        #expect(CardLogic.parseServerTime("yesterday") == nil)
+        #expect(CardLogic.shortServerTime("") == "")
+        #expect(CardLogic.shortServerTime("yesterday") == "yesterday")
+
+        // Today's check shows the time of day only; an older one carries its date
+        let sameDay = CardLogic.shortServerTime("2026-11-20T21:04:33", now: naive)
+        let laterDay = CardLogic.shortServerTime("2026-11-20T21:04:33", now: naive.addingTimeInterval(3 * 86_400))
+        #expect(!sameDay.isEmpty && laterDay.count > sameDay.count)
+    }
+
+    @Test("Filters and sorts follow the server's figures and booleans")
+    func filtersFollowServerFields() {
         let ryan = Card(
             cardId: "box01-0001",
             batch: "box01",
@@ -542,7 +732,11 @@ struct CardGradingKitTests {
             centringGrade: "10",
             longGrade: "10",
             longPrice: "350.00",
-            setAside: "worth grading"
+            setAside: "worth grading",
+            worth: "12.00",
+            gradingGain: "58.00",
+            worthGrading: true,
+            longGain: "313.00"
         )
         let longShotCard = Card(
             cardId: "box01-0002",
@@ -561,45 +755,50 @@ struct CardGradingKitTests {
             judgedGrade: "9",
             judgedPrice: "45.00",
             longGrade: "10",
-            longPrice: "200.00"
+            longPrice: "200.00",
+            worth: "10.00",
+            gradingGain: "10.00",
+            longGain: "165.00",
+            longShot: true
         )
-        let unreadCard = Card(cardId: "box01-0003", batch: "box01", position: 3)
+        let unreadCard = Card(cardId: "box01-0003", batch: "box01", position: 3, unread: true)
         let rescanCard = Card(cardId: "box01-0004", batch: "box01", position: 4, sameAs: "box01-0001", duplicate: "rescan")
+        // Its prices would make it worth grading by the old device-side sums; the server says
+        // it is not (its corners were not measured), and the server is who is asked.
+        let notMeasured = Card(
+            cardId: "box01-0005",
+            batch: "box01",
+            position: 5,
+            player: "GEORGE BRETT",
+            identifyNote: "the card number could not be read",
+            priceUngraded: "5.00",
+            judgedGrade: "9",
+            judgedPrice: "400.00",
+            needsLook: true,
+            worth: "5.00",
+            gradingNote: "the front corners were not measured"
+        )
 
-        #expect(CardLogic.worth(ryan) == 12.0)
-        #expect(CardLogic.gain(ryan, settings: settings) == 58.0)
-        #expect(CardLogic.isWorthGrading(ryan, settings: settings))
-        #expect(!CardLogic.isLongShot(ryan, settings: settings))
-
-        #expect(!CardLogic.isWorthGrading(longShotCard, settings: settings))
-        #expect(CardLogic.isLongShot(longShotCard, settings: settings))
         #expect(CardLogic.scanEstimateLabel(longShotCard) == "looks 9\u{2013}10")
 
-        let all = [ryan, longShotCard, unreadCard, rescanCard]
-        let visible = CardLogic.filterAndSort(
-            cards: all, search: "", batch: "", filter: .all, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(visible.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"])
+        let all = [ryan, longShotCard, unreadCard, rescanCard, notMeasured]
+        func ids(_ filter: CardFilter, search: String = "", sort: CardSort = .scan) -> [String] {
+            CardLogic.filterAndSort(
+                cards: all, search: search, batch: "", filter: filter, sort: sort, activeSet: nil
+            ).map(\.cardId)
+        }
 
-        let byNum = CardLogic.filterAndSort(
-            cards: all, search: "#57", batch: "", filter: .all, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(byNum.map(\.cardId) == ["box01-0001"])
+        #expect(ids(.all) == ["box01-0001", "box01-0002", "box01-0003", "box01-0005"])
+        #expect(ids(.all, search: "#57") == ["box01-0001"])
+        #expect(ids(.unread) == ["box01-0003"])
+        #expect(ids(.review) == ["box01-0005"])
+        #expect(ids(.worth) == ["box01-0001"])
+        #expect(ids(.longshot) == ["box01-0002"])
+        #expect(ids(.all, sort: .player) == ["box01-0005", "box01-0001", "box01-0002", "box01-0003"])
 
-        let unread = CardLogic.filterAndSort(
-            cards: all, search: "", batch: "", filter: .unread, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(unread.map(\.cardId) == ["box01-0003"])
-
-        let byPlayer = CardLogic.filterAndSort(
-            cards: all, search: "", batch: "", filter: .all, sort: .player, activeSet: nil, settings: settings
-        )
-        #expect(byPlayer.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"])
-
-        let byGain = CardLogic.filterAndSort(
-            cards: [unreadCard, longShotCard, ryan], search: "", batch: "", filter: .all, sort: .gradingGain, activeSet: nil, settings: settings
-        )
-        #expect(byGain.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"])
+        // Worth grading first, then long shots, then cards with any gain, then the rest
+        #expect(ids(.all, sort: .gradingGain) == ["box01-0001", "box01-0002", "box01-0003", "box01-0005"])
+        #expect(ids(.all, sort: .value) == ["box01-0001", "box01-0002", "box01-0005", "box01-0003"])
 
         let mini = Card(cardId: "m1", year: "1975", brand: "TOPPS MINI", cardNumber: "228")
         let reg = Card(cardId: "r1", year: "1975", brand: "TOPPS", cardNumber: "228")
@@ -644,326 +843,52 @@ struct CardGradingKitTests {
         #expect(APIClient.normalizeURLString("https://my-mac.ts.net:8765")?.absoluteString == "https://my-mac.ts.net:8765")
         #expect(APIClient.normalizeURLString("   ") == nil)
     }
+}
 
-    @Test("Decodes Phase 2 AI, EV, Surface Sweep, Duplicate Comparison, Similar & AI Status DTOs")
-    func aiAndEVModelsDecoding() throws {
-        // 1. Card with EV & AI summary fields
-        let cardJSON = """
-        {
-          "card_id": "box02-0014",
-          "player": "FRANK THOMAS",
-          "year": "1990",
-          "brand": "TOPPS",
-          "card_number": "414",
-          "ev_net": 142.30,
-          "ev_expected_value": 179.80,
-          "ev_likely_grade": 9,
-          "ev_prob_profitable": 0.78,
-          "ev_downside_risk": 0.14,
-          "ev_action": "submit_now",
-          "ev_action_reason": "Positive expected value with strong PSA 9/10 probability.",
-          "grade_probs": {"6": 0.04, "7": 0.10, "8": 0.24, "9": 0.44, "10": 0.18},
-          "ai_inspected": true,
-          "ai_mode": "vlm",
-          "ai_defects_count": 1,
-          "ai_summary": "Crisp corners and glossy surface; minor print dot on lower back.",
-          "ai_variation_status": "confirmed_error",
-          "ai_variation_evidence": "Nameplate text completely absent in lower-left black box.",
-          "ai_inspected_at": "2026-11-20T14:20:00Z",
-          "has_surface_relief": true
+/// What the mock server was sent, by path.
+private final class RequestLog: @unchecked Sendable {
+    struct Entry {
+        let query: String
+        let body: Data
+        var json: [String: Any] {
+            (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
         }
-        """
-        let card = try JSONDecoder().decode(Card.self, from: Data(cardJSON.utf8))
-        #expect(abs((card.evNet ?? 0) - 142.30) < 0.001)
-        #expect(abs((card.evExpectedValue ?? 0) - 179.80) < 0.001)
-        #expect(card.evLikelyGrade == 9)
-        #expect(abs(card.evProbProfitable - 0.78) < 0.001)
-        #expect(abs(card.evDownsideRisk - 0.14) < 0.001)
-        #expect(card.evAction == "submit_now")
-        #expect(card.gradeProbs["9"] == 0.44)
-        #expect(card.aiInspected == true)
-        #expect(card.aiMode == "vlm")
-        #expect(card.aiDefectsCount == 1)
-        #expect(card.aiVariationStatus == "confirmed_error")
-        #expect(card.hasSurfaceRelief == true)
-
-        // 2. Universal centering geometry with method & confidence
-        let geomJSON = """
-        {
-          "measured": true, "width": 750, "height": 1050,
-          "left": 35, "right": 40, "top": 45, "bottom": 45,
-          "left_ratio": 46.7, "top_ratio": 50.0,
-          "method": "universal_frame", "confidence": 0.91
-        }
-        """
-        let geom = try JSONDecoder().decode(CardInspectGeometry.self, from: Data(geomJSON.utf8))
-        #expect(geom.method == "universal_frame")
-        #expect(geom.methodDisplayLabel == "Universal Frame")
-        #expect(abs(geom.confidence - 0.91) < 0.001)
-
-        // 3. AIInspectionResponse (report + surface + ev + surface_sweep)
-        let aiRespJSON = """
-        {
-          "ok": true,
-          "card_id": "box02-0014",
-          "has_surface_relief": true,
-          "report": {
-            "card_id": "box02-0014",
-            "mode": "vlm",
-            "provider": "openai_compat",
-            "model": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit",
-            "inspected_at": "2026-11-20T14:20:00Z",
-            "cached": false,
-            "surface_score": 9.2,
-            "corners_score": 9.0,
-            "edges_score": 8.8,
-            "centering_eye_appeal": 9.1,
-            "defects": [
-              {"type": "surface_scratch", "side": "front", "region": "upper-right", "severity": "minor", "summary": "Light hairline scratch in gloss", "bbox": [0.6, 0.1, 0.2, 0.05]}
-            ],
-            "grade_probs": {"6": 0.03, "7": 0.08, "8": 0.25, "9": 0.46, "10": 0.18},
-            "overall_summary": "Strong Mint 9 candidate with NNOF error confirmed.",
-            "variation_status": "confirmed_error",
-            "variation_label": "No Name on Front (NNOF)",
-            "variation_confidence": 0.96,
-            "variation_evidence": "Black nameplate area shows solid ink with zero lettering.",
-            "fallback_reason": ""
-          },
-          "surface": {
-            "surface_score": 9.1,
-            "surface_grade_cap": 9,
-            "crease_score": 0.02,
-            "stain_score": 0.01,
-            "edge_chip_score": 0.05,
-            "mode": "standalone",
-            "defects": [],
-            "summary": "Clean surface"
-          },
-          "ev": {
-            "grade_probs": {"6": 0.03, "7": 0.08, "8": 0.25, "9": 0.46, "10": 0.18},
-            "most_likely_grade": 9,
-            "expected_graded_value": 180.0,
-            "raw_value": 12.5,
-            "grading_fee": 25.0,
-            "expected_net_ev": 142.5,
-            "prob_profitable": 0.89,
-            "downside_risk": 0.11,
-            "recommended_action": "submit_now",
-            "action_reason": "High EV gain across PSA 8-10."
-          },
-          "surface_sweep": {
-            "frame_count": 3,
-            "aligned_count": 3,
-            "surface_score": 9.4,
-            "gloss_uniformity": 0.94,
-            "scratch_index": 0.06,
-            "crease_index": 0.0,
-            "defects": ["Faint hairline gloss mark"],
-            "summary": "Uniform gloss across 3/3 frames."
-          }
-        }
-        """
-        let aiResp = try JSONDecoder().decode(AIInspectionResponse.self, from: Data(aiRespJSON.utf8))
-        #expect(aiResp.ok == true)
-        #expect(aiResp.hasSurfaceRelief == true)
-        #expect(aiResp.report?.surfaceScore == 9.2)
-        #expect(aiResp.report?.defects.count == 1)
-        #expect(aiResp.report?.defects.first?.bbox?.count == 4)
-        #expect(aiResp.report?.variationStatus == "confirmed_error")
-        #expect(aiResp.report?.variationLabel == "No Name on Front (NNOF)")
-        #expect(aiResp.surface?.surfaceGradeCap == 9)
-        #expect(aiResp.ev?.expectedNetEv == 142.5)
-        #expect(aiResp.surfaceSweep?.alignedCount == 3)
-        #expect(aiResp.surfaceSweep?.defects.first?.summary == "Faint hairline gloss mark")
-
-        // 4. Physical Duplicate Verification Response
-        let dupJSON = """
-        {
-          "ok": true,
-          "card_id_a": "box01-0001",
-          "card_id_b": "box01-0042",
-          "comparison": {
-            "verdict": "different_copy",
-            "confidence": 0.91,
-            "visual_similarity": 0.96,
-            "micro_match_score": 0.54,
-            "inlier_matches": 134,
-            "border_alignment_diff": 0.021,
-            "corner_micro_similarity": 0.68,
-            "rotated_180": false,
-            "reason": "Same card design, but border cut differs by 2.1%."
-          }
-        }
-        """
-        let dup = try JSONDecoder().decode(DuplicateVerifyResponse.self, from: Data(dupJSON.utf8))
-        #expect(dup.cardIdA == "box01-0001" && dup.cardIdB == "box01-0042")
-        #expect(dup.comparison.verdict == "different_copy")
-        #expect(dup.comparison.inlierMatches == 134)
-        #expect(abs(dup.comparison.microMatchScore - 0.54) < 0.001)
-
-        // 5. AI Status Response (supports both contract keys and local_ai.py keys)
-        let statusJSON = """
-        {
-          "ok": true,
-          "hardware": {
-            "os": "Darwin",
-            "arch": "arm64",
-            "is_apple_silicon": true,
-            "cpu_brand": "Apple M3",
-            "ram_gb": 16.0,
-            "installed_packages": {"mlx": true, "mlx_vlm": true, "torch": false},
-            "recommended_mlx": {
-              "model": "mlx-community/Qwen2.5-VL-7B-Instruct-4bit",
-              "label": "Qwen2.5-VL 7B (4-bit)",
-              "ram_note": "16 GB unified memory fits 7B 4-bit cleanly."
-            }
-          },
-          "mlx_setup_command": "pip install mlx-vlm && python -m mlx_vlm.server --model mlx-community/Qwen2.5-VL-7B-Instruct-4bit --port 8080",
-          "endpoints": [
-            {"url": "http://127.0.0.1:8080", "kind": "mlx-vlm", "reachable": true, "models": ["Qwen2.5-VL-7B"], "latency_ms": 14.2}
-          ],
-          "cloud_providers": {"openai": true, "anthropic": false, "gemini": true},
-          "config": {
-            "provider": "mlx-vlm",
-            "url": "http://127.0.0.1:8080",
-            "model": "Qwen2.5-VL-7B",
-            "inspect_model": "Qwen2.5-VL-7B",
-            "auto_inspect_min_score": 45,
-            "embedding_backend": "descriptor"
-          },
-          "embeddings": {"indexed": 240, "dim": 512, "backend": "descriptor"},
-          "inspected_count": 18
-        }
-        """
-        let status = try JSONDecoder().decode(AIStatusResponse.self, from: Data(statusJSON.utf8))
-        #expect(status.hardware.isAppleSilicon == true)
-        #expect(status.hardware.cpuBrand == "Apple M3")
-        #expect(status.hardware.ramGB == 16.0)
-        #expect(status.hardware.installedPackages["mlx_vlm"] == true)
-        #expect(status.hardware.recommendedMLX?.label == "Qwen2.5-VL 7B (4-bit)")
-        #expect(status.mlxSetupCommand.contains("mlx_vlm.server"))
-        #expect(status.endpoints.first?.reachable == true)
-        #expect(status.cloudProviders.openai == true && status.cloudProviders.anthropic == false && status.cloudProviders.gemini == true)
-        #expect(status.embeddings.indexed == 240 && status.embeddings.dim == 512)
-        #expect(status.inspectedCount == 18)
-
-        // Also test EmbeddingStatsDTO with EmbeddingIndex.stats() shape (`total_cards` + `backends`)
-        let altEmbJSON = """
-        {"total_cards": 120, "backends": {"descriptor": 120}, "dim": 512, "db_size_bytes": 262144}
-        """
-        let altEmb = try JSONDecoder().decode(EmbeddingStatsDTO.self, from: Data(altEmbJSON.utf8))
-        #expect(altEmb.indexed == 120)
-        #expect(altEmb.backend == "descriptor")
-        #expect(altEmb.dbSizeBytes == 262144)
     }
 
-    @Test("APIClient Phase 2 endpoints (AI inspect, heatmap/relief ETag, sweep, embeddings, duplicate verify, AI status)")
-    func apiClientPhase2Endpoints() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockURLProtocol.self]
-        let session = URLSession(configuration: config)
-        let client = APIClient(baseURL: URL(string: "http://mock.local:8765")!, session: session)
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
 
-        MockURLProtocol.handler = { request in
-            let url = request.url!
-            switch (request.httpMethod, url.path) {
-            case ("GET", "/api/card/c1/ai_inspect"), ("POST", "/api/card/c1/ai_inspect"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"ok\":true,\"card_id\":\"c1\",\"has_surface_relief\":true}".utf8))
-            case ("POST", "/api/ai/batch_inspect"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"number\":9,\"name\":\"AI Inspect\",\"state\":\"running\",\"message\":\"\",\"log\":[],\"cancellable\":true}".utf8))
-            case ("GET", "/image/heatmap/c1/front"):
-                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
-                if request.value(forHTTPHeaderField: "If-None-Match") == "\"hm-1\"" {
-                    let resp = HTTPURLResponse(url: url, statusCode: 304, httpVersion: nil, headerFields: ["ETag": "\"hm-1\""])!
-                    return (resp, Data())
-                }
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"hm-1\""])!
-                return (resp, Data([0xFF, 0xD8, 0xAA, 0xFF, 0xD9]))
-            case ("POST", "/api/card/c1/surface_sweep"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                let body = "{\"ok\":true,\"card_id\":\"c1\",\"sweep\":{\"frame_count\":3,\"aligned_count\":3,\"surface_score\":9.1,\"gloss_uniformity\":0.92,\"scratch_index\":0.05,\"crease_index\":0.0,\"defects\":[],\"summary\":\"Clean\"},\"relief_url\":\"/image/surface_relief/c1\"}"
-                return (resp, Data(body.utf8))
-            case ("GET", "/image/surface_relief/c1"):
-                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"rel-1\""])!
-                return (resp, Data([0xFF, 0xD8, 0xBB, 0xFF, 0xD9]))
-            case ("GET", "/api/embeddings/stats"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"indexed\":42,\"dim\":512,\"backend\":\"descriptor\"}".utf8))
-            case ("POST", "/api/embeddings/index"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"number\":10,\"name\":\"Embeddings\",\"state\":\"running\",\"message\":\"\",\"log\":[],\"cancellable\":true}".utf8))
-            case ("GET", "/api/card/c1/similar"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"ok\":true,\"matches\":[{\"card_id\":\"c2\",\"similarity\":0.93,\"rotated_180\":true,\"player\":\"NOLAN RYAN\"}]}".utf8))
-            case ("POST", "/api/embeddings/search"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("[{\"card_id\":\"c3\",\"similarity\":0.89,\"player\":\"GEORGE BRETT\"}]".utf8))
-            case ("POST", "/api/duplicates/verify"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                let body = "{\"ok\":true,\"card_id_a\":\"c1\",\"card_id_b\":\"c2\",\"comparison\":{\"verdict\":\"same_physical_card\",\"confidence\":0.95,\"visual_similarity\":0.98,\"micro_match_score\":0.92,\"inlier_matches\":180,\"reason\":\"Identical borders\"}}"
-                return (resp, Data(body.utf8))
-            case ("GET", "/api/ai/status"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"ok\":true,\"inspected_count\":7}".utf8))
-            case ("POST", "/api/ai/config"):
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, Data("{\"ok\":true,\"config\":{\"provider\":\"mlx-vlm\",\"url\":\"http://127.0.0.1:8080\",\"model\":\"qwen\"}}".utf8))
-            default:
-                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
-                return (resp, Data())
-            }
-        }
-        defer { MockURLProtocol.handler = nil }
+    func record(path: String, query: String, body: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[path] = Entry(query: query, body: body)
+    }
 
-        let aiGet = try await client.fetchAIInspection("c1")
-        #expect(aiGet.hasSurfaceRelief == true)
-
-        let aiPost = try await client.runAIInspection("c1", force: true)
-        #expect(aiPost.ok == true)
-
-        let batchJob = try await client.startBatchAIInspect(minScore: 40, limit: 10, force: false, box: "box01")
-        #expect(batchJob.number == 9)
-
-        let hm1 = try await client.fetchHeatmapImageData(cardId: "c1", side: "front")
-        #expect(hm1.data == Data([0xFF, 0xD8, 0xAA, 0xFF, 0xD9]))
-        let hm304 = try await client.fetchHeatmapImageData(cardId: "c1", side: "front", etag: hm1.etag)
-        #expect(hm304.data == nil)
-
-        let sweep = try await client.submitSurfaceSweep(cardId: "c1", frames: [Data([1, 2]), Data([3, 4])])
-        #expect(sweep.sweep.alignedCount == 3)
-        #expect(sweep.reliefURL == "/image/surface_relief/c1")
-
-        let relief = try await client.fetchSurfaceReliefImageData(cardId: "c1")
-        #expect(relief.data == Data([0xFF, 0xD8, 0xBB, 0xFF, 0xD9]))
-
-        let embStats = try await client.fetchEmbeddingStats()
-        #expect(embStats.indexed == 42)
-
-        let embJob = try await client.startEmbeddingIndex(force: false, sync: false)
-        #expect(embJob.number == 10)
-
-        let similar = try await client.fetchSimilarCards("c1", topK: 6)
-        #expect(similar.count == 1 && similar[0].cardId == "c2" && similar[0].rotated180 == true)
-
-        let imgSearch = try await client.searchSimilarByImage(Data([0xFF, 0xD8]), topK: 5)
-        #expect(imgSearch.count == 1 && imgSearch[0].cardId == "c3")
-
-        let dupRes = try await client.verifyPhysicalDuplicate(cardId: "c1", otherCardId: "c2")
-        #expect(dupRes.comparison.verdict == "same_physical_card")
-
-        let aiStatus = try await client.fetchAIStatus()
-        #expect(aiStatus.inspectedCount == 7)
-
-        let savedCfg = try await client.saveAIConfig(AIConfigDTO(provider: "mlx-vlm", url: "http://127.0.0.1:8080", model: "qwen"))
-        #expect(savedCfg.provider == "mlx-vlm" && savedCfg.model == "qwen")
+    func last(path: String) -> Entry? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[path]
     }
 }
 
 private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    /// The body of a request as URLSession hands it to a protocol: as a stream.
+    static func bodyData(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

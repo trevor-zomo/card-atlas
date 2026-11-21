@@ -14,7 +14,8 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Card Grading")
                         .font(.headline)
-                    Text("\(store.keptCards.count.formatted()) cards \u{00b7} \(CardLogic.formatMoney(store.totalLibraryValue))")
+                    Text("\(store.libraryCardCount.formatted()) cards"
+                         + (store.libraryValue.map { " \u{00b7} \(CardLogic.formatMoney($0))" } ?? ""))
                         .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -58,18 +59,20 @@ struct MenuBarView: View {
                 .tint(AppColors.alert)
             }
 
-            if store.submissionSummary.count > 0 {
+            if store.submissionCount > 0 {
                 Button {
                     store.showCards(filter: .submitQueue)
                     activateApp()
                 } label: {
                     HStack {
-                        Label("PSA Queue: \(store.submissionSummary.count)", systemImage: "checkmark.seal.fill")
+                        Label("PSA Queue: \(store.submissionCount)", systemImage: "checkmark.seal.fill")
                             .font(.caption.weight(.semibold))
                         Spacer()
-                        Text(CollectorStyle.signedMoney(store.submissionSummary.estimatedNetGain, compact: true))
-                            .font(.system(.caption2, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(AppColors.accent)
+                        if let net = store.submissionNet {
+                            Text(CollectorStyle.signedMoney(net, compact: true))
+                                .font(.system(.caption2, design: .rounded).weight(.bold).monospacedDigit())
+                                .foregroundStyle(AppColors.accent)
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)

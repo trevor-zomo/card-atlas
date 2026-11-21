@@ -242,7 +242,6 @@ enum CollectorStyle {
         switch status {
         case .none: .neutral
         case .evaluate: .info
-        case .rescan600: .warn
         case .submit: .good
         case .pass: .neutral
         }
@@ -252,7 +251,6 @@ enum CollectorStyle {
         switch status {
         case .none: .secondary
         case .evaluate: AppColors.info
-        case .rescan600: AppColors.warn
         case .submit: AppColors.accent
         case .pass: .secondary
         }
@@ -262,7 +260,6 @@ enum CollectorStyle {
         switch status {
         case .none: .white
         case .evaluate: AppColors.onInfo
-        case .rescan600: AppColors.onWarn
         case .submit: AppColors.onAccent
         case .pass: .white
         }

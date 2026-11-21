@@ -19,13 +19,8 @@ struct CardsView: View {
     private var quickChips: [QuickChip] {
         [
             QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
-            QuickChip(filter: .opportunities, label: "Top Finds", icon: "sparkles", tone: .gold),
             QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", tone: .alert),
             QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", tone: .good),
-            QuickChip(filter: .rescanQueue, label: "Rescan 600", icon: "scope", tone: .warn),
-            QuickChip(filter: .highSeries, label: "High Series", icon: nil, tone: .gold),
-            QuickChip(filter: .rookiesAndHOF, label: "Rookies & HOF", icon: "star", tone: .gold),
-            QuickChip(filter: .variations, label: "Variations", icon: "sparkle.magnifyingglass", tone: .gold),
             QuickChip(filter: .review, label: "Needs Look", icon: "eye", tone: .warn),
             QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]
@@ -44,7 +39,15 @@ struct CardsView: View {
         let unit = store.selectedFilter == .rescans
             ? (totalPool == 1 ? "rescan" : "rescans")
             : (totalPool == 1 ? "card" : "cards")
-        let filteredValue = filtered.reduce(0) { $0 + CardLogic.worth($1) }
+        // The whole library's value is the server's own total. A narrowed view adds up the server's
+        // worth of the cards it shows, which is the only place such a sum can be made.
+        let showsWholeLibrary = store.selectedFilter == .all
+            && store.selectedCardBatch.isEmpty
+            && store.activeSetFilter == nil
+            && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let filteredValue = showsWholeLibrary
+            ? (store.libraryValue ?? 0)
+            : filtered.reduce(0) { $0 + $1.worthAmount }
         let viewIds = filtered.map(\.cardId)
 
         VStack(spacing: 0) {
@@ -334,7 +337,6 @@ struct CardsView: View {
         switch sort {
         case .scan: "Scan Order"
         case .newest: "Newest"
-        case .opportunity: "Opportunity"
         case .value: "Highest Value"
         case .gradingGain: "Grading Gain"
         case .player: "Player"

@@ -18,13 +18,11 @@
 		2F675984560095C6C39CE716 /* libCardGradingKit.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 3B748852252E66D4F591D6A6 /* libCardGradingKit.a */; };
 		3076CA1850E618C8EBDC92F3 /* SubmissionQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84DA45AE84085DB4A4D5805F /* SubmissionQueueView.swift */; };
 		33588FDEBE2149B87AC7361C /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45EF3EB74D9420A6C4AA2473 /* HomeView.swift */; };
-		359F754C970C1F9D7F176AC8 /* RakingLightScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */; };
 		4388C7B858169C05D7763AE7 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328F70F89835BEC9C847326E /* Theme.swift */; };
 		4848971C35AB941B87DC5362 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328F70F89835BEC9C847326E /* Theme.swift */; };
 		51E2DEA25788F79D2D9B19F8 /* CardShowScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B11109C7FB759B230343E8BB /* CardShowScannerView.swift */; };
 		523D02F1571731BB1D45A91F /* CardCaptureSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */; };
 		532486E320E70D156BD477C4 /* OnDeviceVisionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */; };
-		53648BC65486809D4DBB399B /* RakingLightScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */; };
 		537EAE7845434939071E56DE /* JobBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8048D82567E2C3D4C1F134AF /* JobBannerView.swift */; };
 		57D9F3DD4C53213573DF295B /* CardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 584FE20416E91A42E38F1F7A /* CardsView.swift */; };
 		5DEAD99DF6548DE5028B7C62 /* OnDeviceVisionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE3709487442687B32A2A941 /* OnDeviceVisionEngine.swift */; };
@@ -112,7 +110,6 @@
 		E97A7CBB950D47794EBFE5AD /* CardGradingApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardGradingApp.swift; path = Sources/CardGradingApp/CardGradingApp.swift; sourceTree = "<group>"; };
 		EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SetsView.swift; path = Sources/CardGradingApp/Views/SetsView.swift; sourceTree = "<group>"; };
 		F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ConnectionSheet.swift; path = Sources/CardGradingApp/iOS/ConnectionSheet.swift; sourceTree = "<group>"; };
-		F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RakingLightScannerView.swift; path = Sources/CardGradingApp/Views/RakingLightScannerView.swift; sourceTree = "<group>"; };
 		FF9351D51C267D8504DB2CBF /* BonjourDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BonjourDiscovery.swift; path = Sources/CardGradingKit/BonjourDiscovery.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -164,7 +161,6 @@
 				584FE20416E91A42E38F1F7A /* CardsView.swift */,
 				45EF3EB74D9420A6C4AA2473 /* HomeView.swift */,
 				8048D82567E2C3D4C1F134AF /* JobBannerView.swift */,
-				F805D6A676460D5BF3E2CBB2 /* RakingLightScannerView.swift */,
 				A43771B4B7756518148B0CBB /* RootNavigationView.swift */,
 				50855C6C3BFFD909D22825FE /* ScanView.swift */,
 				EB5FF59CAA1359E4FAA66D78 /* SetsView.swift */,
@@ -409,7 +405,6 @@
 				BCAB5205912ACF7E8289499E /* CardsView.swift in Sources */,
 				33588FDEBE2149B87AC7361C /* HomeView.swift in Sources */,
 				2A04D76EDF79820AC6399212 /* JobBannerView.swift in Sources */,
-				53648BC65486809D4DBB399B /* RakingLightScannerView.swift in Sources */,
 				726CA6FEBD701E6E0CAEB75B /* RootNavigationView.swift in Sources */,
 				9E80AD13C15D900ABAB2106C /* ScanView.swift in Sources */,
 				0D52DC468A1CE8727DE37A71 /* SetsView.swift in Sources */,
@@ -433,7 +428,6 @@
 				57D9F3DD4C53213573DF295B /* CardsView.swift in Sources */,
 				6FA5CE45B089A72D05E85FA4 /* HomeView.swift in Sources */,
 				537EAE7845434939071E56DE /* JobBannerView.swift in Sources */,
-				359F754C970C1F9D7F176AC8 /* RakingLightScannerView.swift in Sources */,
 				A6B1A48062D2300BF5315D7C /* RootNavigationView.swift in Sources */,
 				DF880EA121539D89BEA0F832 /* ScanView.swift in Sources */,
 				9EA13F1D101C01DE395276F2 /* SetsView.swift in Sources */,

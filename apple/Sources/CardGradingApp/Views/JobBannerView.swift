@@ -8,23 +8,35 @@ struct JobBannerView: View {
 
     var body: some View {
         if store.shouldShowJobBanner, let job = store.job {
-            SectionCard(tint: job.isFailed ? AppColors.alert : AppColors.accent, padding: 14, spacing: 10) {
+            // A job that finished with part of it failed is a warning, never a success.
+            let warned = job.finishedWithProblem
+            let tint = job.isFailed ? AppColors.alert : (warned ? AppColors.warn : AppColors.accent)
+
+            SectionCard(tint: tint, padding: 14, spacing: 10) {
                 HStack(spacing: 10) {
                     if job.isRunning {
                         ProgressView()
                             .controlSize(.small)
                     } else {
-                        Image(systemName: job.isFailed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(job.isFailed ? AppColors.alert : AppColors.accent)
+                        Image(systemName: job.isFailed || warned ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(tint)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(headerText(for: job))
                             .font(.subheadline.weight(.semibold))
-                        Text(statusText(for: job))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                        if warned {
+                            Text(job.problem)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !warned || !job.message.isEmpty {
+                            Text(statusText(for: job))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
                     }
 
                     Spacer()
@@ -51,7 +63,7 @@ struct JobBannerView: View {
                         .tint(AppColors.accent)
                 }
 
-                if job.log.count > 1 || job.isFailed {
+                if job.log.count > 1 || job.isFailed || (warned && !job.log.isEmpty) {
                     DisclosureGroup("Activity log (\(job.log.count) lines)", isExpanded: $logExpanded) {
                         ScrollView {
                             Text(job.log.suffix(40).joined(separator: "\n"))
@@ -85,6 +97,7 @@ struct JobBannerView: View {
     private func headerText(for job: JobStatus) -> String {
         if job.isRunning { return "\(job.name)" }
         if job.isFailed { return "\(job.name) failed" }
+        if job.finishedWithProblem { return "\(job.name) finished with a problem" }
         return "\(job.name) complete"
     }
 

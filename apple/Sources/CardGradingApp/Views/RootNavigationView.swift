@@ -159,8 +159,8 @@ struct RootNavigationView: View {
                             Text("PSA Submission")
                                 .font(.callout)
                             Spacer()
-                            if store.submissionSummary.count > 0 {
-                                Text("\(store.submissionSummary.count)")
+                            if store.submissionCount > 0 {
+                                Text("\(store.submissionCount)")
                                     .font(.caption2.monospacedDigit().weight(.bold))
                                     .foregroundStyle(AppColors.accent)
                                     .padding(.horizontal, 6)
@@ -174,22 +174,6 @@ struct RootNavigationView: View {
                         }
                     }
                     .buttonStyle(.plain)
-
-                    attentionButton(
-                        count: store.rescanQueueCards.count,
-                        label: "600 dpi Rescan",
-                        color: AppColors.warn
-                    ) {
-                        store.showCards(filter: .rescanQueue)
-                    }
-
-                    attentionButton(
-                        count: store.topOpportunities.count,
-                        label: "Top Opportunities",
-                        color: AppColors.gold
-                    ) {
-                        store.showCards(filter: .opportunities, sort: .opportunity)
-                    }
                 }
 
                 Section("Needs Attention") {
@@ -239,7 +223,8 @@ struct RootNavigationView: View {
                             .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                             .frame(width: 8, height: 8)
                         Text(store.connectionStatus.isOnline
-                            ? "\(store.keptCards.count.formatted()) cards \u{00b7} \(CollectorStyle.compactMoney(store.totalLibraryValue))"
+                            ? "\(store.libraryCardCount.formatted()) cards"
+                                + (store.libraryValue.map { " \u{00b7} \(CollectorStyle.compactMoney($0))" } ?? "")
                             : server.status.description)
                             .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
                             .lineLimit(1)
@@ -288,10 +273,10 @@ struct RootNavigationView: View {
                         showSubmissionQueue = true
                     } label: {
                         PillBadge(
-                            text: store.submissionSummary.count > 0
-                                ? "PSA Queue (\(store.submissionSummary.count))"
+                            text: store.submissionCount > 0
+                                ? "PSA Queue (\(store.submissionCount))"
                                 : "PSA Queue",
-                            tone: store.submissionSummary.count > 0 ? .good : .neutral,
+                            tone: store.submissionCount > 0 ? .good : .neutral,
                             systemImage: "checkmark.seal"
                         )
                     }
@@ -330,7 +315,6 @@ struct RootNavigationView: View {
         TabView(selection: $store.selectedTab) {
             iosTabWrap(.home) {
                 HomeView(
-                    selectedDetail: $selectedDetail,
                     showSubmissionQueue: $showSubmissionQueue,
                     showCardShowScanner: $showCardShowScanner
                 )
@@ -408,15 +392,15 @@ struct RootNavigationView: View {
                         showSubmissionQueue = true
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: store.submissionSummary.count > 0 ? "checkmark.seal.fill" : "checkmark.seal")
-                            if store.submissionSummary.count > 0 {
-                                Text("\(store.submissionSummary.count)")
+                            Image(systemName: store.submissionCount > 0 ? "checkmark.seal.fill" : "checkmark.seal")
+                            if store.submissionCount > 0 {
+                                Text("\(store.submissionCount)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
                             }
                         }
-                        .foregroundStyle(store.submissionSummary.count > 0 ? AppColors.accent : .primary)
+                        .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : .primary)
                     }
-                    .tint(store.submissionSummary.count > 0 ? AppColors.accent : .primary)
+                    .tint(store.submissionCount > 0 ? AppColors.accent : .primary)
                     .accessibilityLabel("PSA Submission Queue")
 
                     Button {
@@ -440,7 +424,6 @@ struct RootNavigationView: View {
         switch store.selectedTab {
         case .home:
             HomeView(
-                selectedDetail: $selectedDetail,
                 showSubmissionQueue: $showSubmissionQueue,
                 showCardShowScanner: $showCardShowScanner
             )
