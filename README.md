@@ -45,18 +45,26 @@ card-grading-app --library ./my_cards
 card-grading-app --library ./my_cards --lan --no_browser
 ```
 
-This opens the local web app at `http://localhost:8765` (pass `--url http://localhost:8001,http://localhost:8002` to spread vision identification across multiple model servers, `--lan` to listen on `0.0.0.0`, and `--token <secret>` for optional bearer authentication).
+This opens the local web app at `http://localhost:8765`. `--lan` listens on `0.0.0.0`, `--token <secret>` asks for a bearer token, and `--url` names the model server that reads the cards for a library that has not set one of its own (see [Settings](#settings)).
 
 ### Web App Views
 
-The top bar shows your library count, estimated value, and clickable status pills for cards needing action (*to set aside*, *needs a look*, *possible duplicates*, *worth grading*, *not read yet*).
+The top bar shows how many cards the library holds and what they are worth (a rescan is no further card), and a pill for everything that needs doing: *set aside*, *PSA queue*, *needs look*, *duplicates?*, *unread*.
 
-- **Scan** — Pick a box name, review active scan mode pills (resolution, scanner, *Full scan area*, *Second look*, *Fronts only*, *Flip fronts*), and click **Scan feeder** (or import a folder under *More options*). Any interrupted or failed scan loads appear under **Saved scans waiting to retry** so you never need to re-feed the cards. Below it are **Set aside** (with each card's stack position and bulk **All done**) and **Last stack**.
-- **Cards** — Search by player, `#card_number`, team, position, year, maker, category, rarity, or notes; filter by box, set, status (*To set aside*, *Kept apart*, *Needs a look*, *Not read yet*, *Looks like a 9 or 10*, *Worth grading*, *Possible duplicates*, *Rescans*, etc.); and sort by scan order, newest stack, value, grading gain, player, year, grade, or centring (best or worst first).
-- **Sets** — Tracks set completion, extra copies, estimated set value, unknown card numbers, and missing-card want lists (copy or download CSV), with exact per-set filtering into **Cards**.
-- **Tools** — Pick a box scope (or *All boxes*) at the top to run **Read, check and price** / **Only read the cards**, **Prices and grading** (thresholds, local lookup, SportsCardsPro / PriceCharting CSV import with sport selector, and live API sync), **Condition** measurement, and **Backup**.
+- **Scan** — Pick a box and press **Scan feeder** (or import a folder under *More options*, where the scanner, the resolution, *Full scan area*, *Flip fronts*, *Second look* and *Fronts only* are). Under the button the page says whether the card reader answers, with **Check again**. A scan whose cards cannot be read still adds them, and its job ends as a warning that says how many cards were not read. Below:
+  - **N cards not read yet**, with **Read them now**, while cards are unread and no job runs. A scan also reads the unread cards of every other box.
+  - **Measure them again**, when cards were measured before the corners of the front were counted.
+  - **Saved scans waiting to retry**: the pages of a load that was interrupted, so that the cards need not be fed again.
+  - **Set aside**: the cards to pull from the stack, each with its place in it, and **All done**.
+  - **Closer look**: the cards that grading could pay for and whose scans have not shown enough (see [Closer look](#closer-look)), with one button that scans the feeder at 600 dpi as a second look.
+  - **Last stack**.
+- **Cards** — Search by player, `#card_number`, team, position, year, maker, category, rarity or note; filter by box, by set and by state (*To set aside*, *PSA submit queue*, *Closer look*, *Marked to evaluate*, *Needs a look*, *Possible duplicates*, *Kept apart*, *Not read yet*, *Not identified*, *Looks like a 9 or 10*, *Not measured*, *Worth grading*, *Pays only in a top grade*, *On the watchlist*, *Has prices*, *Passed*, *Rescans* and more); sort by scan order, newest stack, value, gain from grading, player, year, grade, or centring (best or worst first). With the *PSA submit queue* filter a bar adds up the cards that are marked to be sent in (fees, ungraded value, graded value as each card is judged, and what is left) and exports them as a CSV.
+- **Sets** — Set completion, extra copies, what the set is worth, card numbers that are not in the set, and the missing cards as a want list (copy or download CSV), with a filter into **Cards** for each.
+- **Tools** — Pick a box (or *All boxes*) at the top, then **Read the cards** (*Read, check and price*, *Only read the cards*, and the **Card reader**: its address, its model and whether it answers), **Prices and grading** (the three amounts of the settings, the price look-up, SportsCardsPro / PriceCharting CSV import and API), **Condition** (measure, or re-measure every card) and **Backup**.
 
-Clicking any card opens the inspection drawer with click-to-zoom full-resolution images, 90° CW/CCW and 180° rotation, side swap, condition re-measure, inline editing (with instant local `prices.db` lookup when you fix a card's identity), manual grade shortcuts (`1`–`9`, `0` for 10, `←`/`→` to step), eBay/PSA lookup links, and card deletion.
+Clicking a card opens its drawer: both sides (click for full resolution; turn by 90° or 180°, swap front and back), the **Centring** view that draws the measured borders on the front, **Triage** (*Evaluate*, *PSA Submit*, *Pass*), the four corners magnified with how many of the front's corners a scan showed, the centring balance against PSA's limits, the **Value & Profit Ladder**, the notices (set aside, what the scan says, what was read, worth grading or why nothing is said of it, closer look, prices), your own grade (keys `1`–`9`, `0` for 10, `←`/`→` to step), the card's details and prices to edit (a corrected identity is looked up in `prices.db` at once), re-measure, and delete.
+
+Everything that the page shows about a card's grade and what grading it earns is worked out once, by the server, from what was measured (`condition.py`, `prices.py`) and is sent with the card: the page and the native apps only display it.
 
 ## CLI Commands
 
@@ -87,7 +95,7 @@ Key behaviors:
 - **Orientation & feeding:** Load cards sideways (long edge first) with the feeder guides snug against the stack. Face up or face down does not matter—fronts and backs are distinguished automatically per card from image texture/colour. Default scanning runs at 300 dpi over a `110 × 100 mm` centred area (~0.5 s/card on an FF-680W). Use `--resolution 600` for finer corner measurement (~2 s/card) and `--full_area` (or *Full scan area* in the UI) for sleeved or tall cards.
 - **Extraction & borders:** Each page is straightened and cropped to the card with a small calibrated surround margin on light-backing feeder scans so dark-bordered cards (such as 1971 Topps) retain clean physical edges. Sleeve-aware fallback isolation handles penny-sleeved cards when bright glare fuses sleeve and border. Standard (`2.5 × 3.5"`) and vintage mini (`2.25 × 3.125"`, e.g. 1975 Topps Mini) sizes are detected and recorded in `card_size`.
 - **Originals & recovery:** The first time an image is rotated, the untouched scan is preserved in `<library>/originals/`. If a scanner jam or disk error interrupts a load, scanned pages and their metadata (DPI, flip/duplex settings) are saved in `<library>/failed_scans/` and can be retried from the **Scan** tab without re-feeding cards.
-- **Leading-edge cut-off & Second Look:** Sheet-fed drivers begin each page at the detected leading edge, which on thick dark/brown stock can clip ~0.5 mm of the leading border and its two corners. To see all four corners on top candidates, turn those cards 180° (opposite long edge first), tick **Second look**, and scan again—rescans are automatically joined to their original cards and measured together across all scans.
+- **Leading-edge cut-off & second look:** Sheet-fed drivers begin each page at the detected leading edge, which on thick dark/brown stock can clip ~0.5 mm of the leading border and its two corners. To see all four corners of the cards for which it matters, scan them once more with the other long edge first, as a second look: the rescans are joined to their cards and measured together with the first scans. The **Closer look** list says which cards those are (see [Closer look](#closer-look)).
 - **Safe concurrency:** Catalogue writes use file and thread locking (`cards.csv.lock`) and atomic replacement, so scanning, background jobs, and browser edits work cleanly together.
 
 ## Vision Identification
@@ -106,13 +114,19 @@ vllm serve Qwen/Qwen2.5-VL-7B-Instruct --served-model-name card-reader --port 80
 - Automatically orients upright fronts and backs (learning feeder orientation from the first cards of a stack to reduce VLM calls), extracts player, team, position, year, maker, and card number, and builds a canonical `card_code` (e.g. `1981-FLEER-371-NICOSIA`).
 - Cross-checks identities against `checklist.csv` / `prices.db` to correct near-miss OCR spellings, distinguish team/checklist cards, and route `mini`-sized cards to `<MAKER> MINI` sets.
 - Flags watchlist matches (`watchlist.csv`, seeded with notable players on first run). Manual edits in the web app set `read_by = hand` so future `--redo` runs preserve your corrections.
+- In the app, the reader's address and model are settings of the library (**Tools → Card reader**). Before a job reads, the reader is asked whether it is there (`/v1/models`, two seconds): when it is not, nothing is sent to it, the checking and pricing are done all the same, and the job says how many cards were left unread. They are read by the next scan, or with **Read them now**.
 
 ## Condition & Centring Estimation
 
-Every scanned card gets an automated `scan_grade`—the highest PSA grade not ruled out by visible scan measurements:
+A card gets a `scan_grade`: the highest PSA grade that nothing measured on its scans rules out.
 - **Centring:** Front and back borders measured across plain white/cream borders, two-tone **1975 Topps / 1975 Topps Mini** borders (calibrated to the asymmetric white inner frame), and dark **1971 Topps** black borders. Evaluated against PSA centring limits (60/40 for 10, 65/35 for 9, 70/30 for 8, 75/25 for 7).
-- **Corners & border marks:** Measures corner wear (in millimetres) and border discolouration/chipping (white/cream, two-tone colour, and black borders with exposed tan cardboard). Scans below 500 dpi cap estimates at PSA 9; rescanning at 600 dpi (and as a *Second look* if the leading edge was clipped) unlocks full 4-corner 9–10 assessment.
-- Scans cannot see surface gloss or hairline scratches—use `scan_grade` to quickly surface the sharpest candidates in a box, then inspect those cards in hand before submitting.
+- **Corners & border marks:** Corner wear (in millimetres) and border discolouration/chipping (white/cream, two-tone colour, and black borders with exposed tan cardboard).
+- **Only what was seen is graded.** `corners_seen` says how many of the front's four corners a scan showed. A 10 takes all four, at 500 dpi or more; with one to three seen, or a coarser scan, the card is a 9 at most. With no corner of the front measured the card has no grade and says *not measured*, unless something that was measured (a worn corner of the back, say) already limits it to an 8 or lower: such a limit stands.
+- Scans cannot see surface gloss or hairline scratches: use `scan_grade` to find the sharpest candidates in a box, then look at those cards in hand before sending them in.
+
+### Closer look
+
+The scanner does not show the edge of a card that goes in first, nor its two corners, and 300 dpi cannot tell a sharp corner from a slightly worn one. The **Closer look** list names the cards for which that matters: grading could pay for them (as they are judged, or as their long shot), and their scans show fewer than four corners of the front or nothing at 500 dpi or more. Pull them (the list gives the box and the place in the stack), put them in the feeder with the other long edge first, and press the list's button: it scans at 600 dpi as a second look, each card is joined to its first scan and measured on both, and the card leaves the list once its scans show all four corners at 500 dpi or more, or rule the grade out. The *Second look* checkbox under *More options* does the same by hand, at the resolution chosen there.
 
 ## Pricing & Grading Decisions
 
@@ -124,9 +138,24 @@ card-grading-prices --library ./my_cards --db_stats
 ```
 
 - Backed by a local SQLite database (`my_cards/prices.db`) that stays synchronized with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro/PriceCharting rows when CSVs are edited.
-- Supports ungraded, **PSA 8**, **PSA 9**, and **PSA 10** prices (including PSA 8 from SportsCardsPro/PriceCharting `new-price`). Hand-entered prices in the web app are marked `entered by hand` and preserved across price refreshes unless `--redo` is checked.
-- A card is flagged **worth grading** when its price at its realistic judged grade (capped at PSA 9, or PSA 8 for pre-1980 cards, and further limited by `scan_grade`) minus ungraded value and the grading fee (default `$25`) clears your minimum gain (default `$50`). Cards that only pay off one grade higher are surfaced separately as long shots.
-- **Set aside** flags cards worth keeping out of storage boxes based on raw value (`keep_value`, default `$5`), grading gain, valuable variations, or watchlist alerts.
+- Prices are ungraded and **PSA 6** to **PSA 10**. Hand-entered prices in the web app are marked `entered by hand` and kept across price look-ups unless you ask for them to be replaced.
+- A grade 9 price that is more than 10 times what is usual in its set, as a multiple of the ungraded price, is not applied to the card, nor the PSA 10 price with it: one freak sale of a common card would otherwise make every copy look worth grading. The guide keeps its line, and the card's price note gives the figures.
+- A card is **worth grading** when its price in the grade that it is judged by (a PSA 9 at most, an 8 for a card of before 1980, and lower when its scans rule that out), less its ungraded price and the grading fee, is at least the least gain that you set. A card that only pays in a higher grade is a **long shot** (*Pays only in a top grade*). When a card has prices and nothing can be said (the guide has no PSA 8 price for a card of before 1980, for example), the card says why.
+- **Set aside** names the cards to keep out of the storage boxes: by what they sell for as they are (`keep_value`), by what grading earns, by a dear variation, or by the watchlist.
+
+## Settings
+
+A library keeps its settings in `<library>/settings.json`; the app's **Scan** and **Tools** tabs change them.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `fee` | `25` | What grading one card costs ($) |
+| `min_gain` | `50` | The least that grading has to earn for a card to be worth grading ($) |
+| `keep_value` | `5` | A card is set aside when it sells for at least this as it is ($) |
+| `auto` | `true` | After a scan, read the cards that are not read yet (of every box), check them against their sets and price them |
+| `notify` | `true` | Notify on this Mac when there are cards to set aside |
+| `reader_url` | the app's `--url` (`http://localhost:8001`) | Address of the model server that reads the cards; several, separated by commas, share the work |
+| `reader_model` | `card-reader` | The model that the server offers |
 
 ## Catalogue Schema (`cards.csv`)
 
@@ -137,12 +166,14 @@ card-grading-prices --library ./my_cards --db_stats
 | `sides`, `status`, `note` | Front/back check (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
 | `fingerprint`, `same_as`, `duplicate`, `second_look` | Visual duplicate detection, rescan/copy decision, and second-look pairing state |
 | `year`, `brand`, `card_number`, `player`, `card_code` | Canonical card identity |
-| `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, OCR/checklist notes, `hand` override flag, watchlist alerts |
+| `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, what could not be read, `hand` override flag, watchlist alerts |
 | `centering_left_right`, `centering_top_bottom`, `centering_worst` | Front border ratios (e.g. `45/55`) and worst side percentage |
-| `condition_grade`, `condition_note`, `corner_wear`, `border_marks`, `scan_grade` | Corner wear (mm), border marks, limiting condition note, and combined scan grade |
-| `price_ungraded`, `price_psa8`, `price_psa9`, `price_psa10`, `price_dearest` | Market prices and highest-priced variation |
-| `price_product`, `price_note`, `priced_at` | Price source/match label, lookup notes, and date |
-| `own_grade`, `value`, `rarity`, `category`, `kept_apart` | Personal grade, value, tags, and set-aside completion flag |
+| `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | The grade that corners and border allow (empty when the front's corners were not measured), what limits it, the most worn corner (mm), border marks |
+| `corners_seen`, `scan_grade` | How many of the front's four corners a scan showed (`0`–`4`; empty when not measured), and the grade that centring and condition allow together |
+| `price_ungraded`, `price_psa6` … `price_psa10`, `price_dearest` | Prices as applied to the card, and what its dearest variation sells for ungraded |
+| `price_product`, `price_note`, `priced_at` | Where the prices are from, why a price is missing or was left out, and the date |
+| `own_grade`, `value`, `rarity`, `category` | Your own grade, value and tags |
+| `kept_apart`, `triage` | `yes` once a card to set aside was pulled; your decision about a card (`evaluate`, `submit`, `pass`) |
 
 ## Development
 
@@ -156,20 +187,23 @@ pytest
 ```text
 pyproject.toml              package metadata, dependencies, CLI entry points, and lint/test config
 src/card_grading/
-  app.py                    local HTTP server, library API, and background job runner
+  app.py                    local HTTP server, library API, background jobs, and what a card is sent with
   app_static/index.html     single-page browser UI (Scan, Cards, Sets, Tools)
   capture.py                SANE duplex scanning, FastFoto/folder import, sleeve/edge extraction, failed-scan rescue
+  sane_client.py            direct libsane client and Epson Wi-Fi scanner discovery, for where scanimage cannot reach the scanner
   scans.py                  card contour detection, perspective cropping, size classification, flatbed splitting
   centering.py              front/back border centring (plain, 1975 two-tone, 1971 dark borders)
-  condition.py              corner wear and border discolouration analysis (single and multi-scan)
-  identify.py               OpenAI-compatible VLM card reader, orientation detection, watchlist matching
+  condition.py              corner wear, border marks and how many corners were seen (single and multi-scan)
+  identify.py               OpenAI-compatible VLM card reader, reader check, orientation detection, watchlist matching
   sets.py                   set checklists, identity verification, set completion and want lists
   pricedb.py                SQLite price/checklist store and SportsCardsPro / PriceCharting CSV & API sync
-  prices.py                 price lookup, judged/long-shot grading economics, and set-aside rules
+  prices.py                 price lookup, and the one answer to "is it worth grading": judged grade, long shot, set aside
   duplicates.py             perceptual duplicate detection and second-look scan pairing
   backup.py                 incremental library backup with catalogue snapshots
   assess.py                 standalone CLI to measure centring for a folder of card images
-tests/                      unit and integration tests
+  psa_api.py, scraping.py, cropping.py, augmentation.py, data.py, training.py
+                            modules of the original capstone project (grade prediction from scraped images); the app does not use them
+tests/                      unit and integration tests (conftest.py keeps every test away from the card readers)
 apple/                      native SwiftUI macOS & iOS app (Package.swift, CardGrading.xcodeproj, CardGradingKit, build scripts)
 notebooks/                  archived exploratory notebooks from the original capstone project
 scripts/                    archived experiment scripts from the original capstone project
