@@ -47,6 +47,7 @@ struct ScanView: View {
         #if os(iOS)
         .sheet(isPresented: $showCaptureSheet) {
             CardCaptureSheet()
+                .tint(AppColors.accent)
         }
         #endif
     }
@@ -138,8 +139,86 @@ struct ScanView: View {
                 }
             }
 
-            // Full-width crisp Scan Feeder primary CTA
+            // Platform-first Scan CTAs: iPhone Camera & Offline Card Show lead on iOS; Mac Feeder leads on macOS
             VStack(spacing: 10) {
+                #if os(iOS)
+                Button {
+                    showCaptureSheet = true
+                } label: {
+                    Label("Scan with iPhone Camera or Photos", systemImage: "camera.viewfinder")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(
+                            (store.isJobRunning || !store.connectionStatus.isOnline)
+                                ? AppColors.accent.opacity(0.35)
+                                : AppColors.accent,
+                            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        )
+                        .foregroundStyle(AppColors.onAccent)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+
+                Button {
+                    showCardShowScanner = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "viewfinder.circle.fill")
+                        Text("Card Show Mode")
+                        Spacer(minLength: 0)
+                        PillBadge(
+                            text: store.visionIndexStats.indexedCount > 0
+                                ? "\(store.visionIndexStats.indexedCount) offline"
+                                : "100% Offline",
+                            tone: .gold,
+                            compact: true
+                        )
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity)
+                    .background(AppColors.gold.opacity(0.13), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .foregroundStyle(AppColors.gold)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(AppColors.gold.opacity(0.32), lineWidth: 0.75)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { await store.startScan() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "scanner")
+                        Text("Trigger Mac Feeder Scanner")
+                        Spacer(minLength: 0)
+                        if !store.connectionStatus.isOnline || !store.state.scanner {
+                            Text(store.connectionStatus.isOnline ? "No USB" : "Offline")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity)
+                    .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .foregroundStyle(
+                        (store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                            ? Color.secondary
+                            : AppColors.accent
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(AppColors.hairline, lineWidth: 0.75)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                #else
                 Button {
                     Task { await store.startScan() }
                 } label: {
@@ -153,29 +232,10 @@ struct ScanView: View {
                                 : AppColors.accent,
                             in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                         )
-                        .foregroundStyle(.white)
+                        .foregroundStyle(AppColors.onAccent)
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
-
-                #if os(iOS)
-                Button {
-                    showCaptureSheet = true
-                } label: {
-                    Label("Scan with iPhone Camera or Photos", systemImage: "camera.viewfinder")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(AppColors.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .foregroundStyle(AppColors.accent)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .strokeBorder(AppColors.accent.opacity(0.24), lineWidth: 0.75)
-                        }
-                }
-                .buttonStyle(.plain)
-                .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
-                #endif
 
                 Button {
                     showCardShowScanner = true
@@ -204,6 +264,7 @@ struct ScanView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                #endif
             }
 
             // Concise active-mode status pills
@@ -452,7 +513,7 @@ struct ScanView: View {
                         Task { await store.retryFailedScan(item) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(AppColors.accent)
+                    .tint(AppColors.accentProminent)
                     .controlSize(.small)
                     .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
 

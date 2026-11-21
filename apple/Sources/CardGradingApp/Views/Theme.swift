@@ -7,88 +7,164 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Adaptive Collector Color System
+// MARK: - Archival Collector Color System (WCAG AA Audited Light & Dark)
 
 enum AppColors {
-    /// Deep forest-emerald in light mode (#1F6F54), luminous emerald in dark mode (#3ECF9A).
+    /// Archival forest-emerald in light mode (#165E46, 7.7:1 on white), luminous emerald in dark mode (#3AD29B, 10.7:1 on obsidian).
     static let accent = Color.adaptive(
-        light: (0.122, 0.435, 0.329),
-        dark: (0.243, 0.812, 0.604)
+        light: (0.086, 0.369, 0.275),
+        dark: (0.227, 0.824, 0.608)
     )
 
-    /// Rich dark forest accent for hero surfaces and prominent gradients.
-    static let accentDeep = Color(red: 0.08, green: 0.25, blue: 0.19)
+    /// High-contrast text/icon color rendered ON TOP OF `accent` fills (white in light mode, deep forest ink in dark mode).
+    static let onAccent = Color.adaptive(
+        light: (1.0, 1.0, 1.0),
+        dark: (0.020, 0.106, 0.075)
+    )
 
-    /// Warm antique gold (#C88A2B light / #E8B24E dark) for rare finds, HOF, SP, and upside value.
+    /// Rich emerald button tint specifically for `.borderedProminent` system buttons so white text stays >= 5.1:1 in both Light and Dark Mode.
+    static let accentProminent = Color.adaptive(
+        light: (0.086, 0.369, 0.275),
+        dark: (0.098, 0.478, 0.345)
+    )
+
+    /// Rich dark forest accent for hero surfaces and prominent studio gradients.
+    static let accentDeep = Color(red: 0.067, green: 0.216, blue: 0.165)
+
+    /// Luminous emerald highlight strictly for dark studio/hero surfaces (always paired with dark hero background).
+    static let heroEmerald = Color(red: 0.227, green: 0.824, blue: 0.608)
+    static let heroEmeraldInk = Color(red: 0.024, green: 0.118, blue: 0.082)
+
+    /// Champagne gold highlight strictly for dark studio/hero surfaces.
+    static let heroGold = Color(red: 0.941, green: 0.757, blue: 0.353)
+
+    /// Burnished antique bronze-gold in light mode (#94600C, 5.3:1 WCAG AA on white) / champagne gold in dark mode (#F0C15A).
     static let gold = Color.adaptive(
-        light: (0.784, 0.541, 0.169),
-        dark: (0.910, 0.698, 0.306)
+        light: (0.580, 0.376, 0.047),
+        dark: (0.941, 0.757, 0.353)
     )
 
-    /// Refined crimson alert tint for critical pull/set-aside and destructive states.
+    /// High-contrast text/icon color rendered ON TOP OF `gold` fills.
+    static let onGold = Color.adaptive(
+        light: (1.0, 1.0, 1.0),
+        dark: (0.122, 0.075, 0.008)
+    )
+
+    /// Archival crimson alert tint (#B8212C light, 6.1:1 / #F55D67 dark) for critical pull/set-aside and destructive states.
     static let alert = Color.adaptive(
-        light: (0.749, 0.161, 0.208),
-        dark: (0.941, 0.345, 0.384)
+        light: (0.722, 0.129, 0.173),
+        dark: (0.961, 0.365, 0.404)
     )
 
-    /// Warm amber tint for 600 dpi rescans, review alerts, and duplicates.
+    /// High-contrast text/icon color rendered ON TOP OF `alert` fills.
+    static let onAlert = Color.adaptive(
+        light: (1.0, 1.0, 1.0),
+        dark: (0.141, 0.024, 0.031)
+    )
+
+    /// Deep burnt amber in light mode (#AD5208, 5.1:1) / warm amber in dark mode (#F5A542) for 600 dpi rescans & review.
     static let warn = Color.adaptive(
-        light: (0.780, 0.392, 0.055),
-        dark: (0.949, 0.616, 0.220)
+        light: (0.678, 0.322, 0.031),
+        dark: (0.961, 0.647, 0.259)
     )
 
-    /// Slate indigo tint for evaluate triage and informational states.
+    /// High-contrast text/icon color rendered ON TOP OF `warn` fills.
+    static let onWarn = Color.adaptive(
+        light: (1.0, 1.0, 1.0),
+        dark: (0.122, 0.067, 0.008)
+    )
+
+    /// Deep cobalt-slate in light mode (#255399, 7.5:1) / sky indigo in dark mode (#6BA5FA) for evaluate triage & info states.
     static let info = Color.adaptive(
-        light: (0.184, 0.400, 0.722),
-        dark: (0.431, 0.643, 0.965)
+        light: (0.145, 0.325, 0.600),
+        dark: (0.420, 0.647, 0.980)
     )
 
-    /// Deep obsidian/slate studio stage that makes vintage white, two-tone, and black card borders pop.
-    static let stageBackground = Color(red: 0.09, green: 0.10, blue: 0.12)
-    static let stageElevated = Color(red: 0.13, green: 0.15, blue: 0.18)
-    static let stageBorder = Color.white.opacity(0.09)
+    /// High-contrast text/icon color rendered ON TOP OF `info` fills.
+    static let onInfo = Color.adaptive(
+        light: (1.0, 1.0, 1.0),
+        dark: (0.027, 0.086, 0.169)
+    )
 
+    /// Recessed deep obsidian studio stage that makes vintage white, two-tone, and black card borders pop in both modes.
+    static let stageBackground = Color.adaptive(
+        light: (0.082, 0.094, 0.110),
+        dark: (0.039, 0.047, 0.055)
+    )
+    static let stageElevated = Color.adaptive(
+        light: (0.122, 0.137, 0.161),
+        dark: (0.075, 0.086, 0.098)
+    )
+    static let stageBorder = Color.white.opacity(0.10)
+
+    /// Crisp pure-white elevated cards on warm alabaster (Light) / elevated slate-graphite on obsidian (Dark).
     static var panelBackground: Color {
         #if os(macOS)
         Color(nsColor: .controlBackgroundColor)
         #else
-        Color(uiColor: .secondarySystemGroupedBackground)
+        Color.adaptive(
+            light: (1.0, 1.0, 1.0),
+            dark: (0.094, 0.110, 0.122)
+        )
         #endif
     }
 
+    /// Warm archival alabaster canvas (#F6F4EF) in Light Mode / velvet obsidian charcoal (#0B0D0E) in Dark Mode.
     static var pageBackground: Color {
         #if os(macOS)
         Color(nsColor: .windowBackgroundColor)
         #else
-        Color(uiColor: .systemGroupedBackground)
+        Color.adaptive(
+            light: (0.965, 0.957, 0.937),
+            dark: (0.043, 0.051, 0.055)
+        )
         #endif
     }
 
+    /// Subtle warm-stone fill for inputs, metric wells, and neutral chips.
     static var chipBackground: Color {
         #if os(macOS)
         Color.primary.opacity(0.06)
         #else
-        Color(uiColor: .tertiarySystemFill)
+        Color.adaptive(
+            light: (0.925, 0.910, 0.875),
+            dark: (0.141, 0.161, 0.176)
+        )
         #endif
     }
 
+    /// Refined warm-stone divider in Light Mode and delicate glass rim in Dark Mode.
     static var hairline: Color {
-        Color.primary.opacity(0.08)
+        #if os(macOS)
+        Color.primary.opacity(0.09)
+        #else
+        Color.adaptive(
+            light: (0.102, 0.086, 0.063, 0.10),
+            dark: (1.0, 1.0, 1.0, 0.10)
+        )
+        #endif
     }
 }
 
 private extension Color {
     static func adaptive(light: (Double, Double, Double), dark: (Double, Double, Double)) -> Color {
+        adaptive(light: (light.0, light.1, light.2, 1.0), dark: (dark.0, dark.1, dark.2, 1.0))
+    }
+
+    static func adaptive(
+        light: (Double, Double, Double, Double),
+        dark: (Double, Double, Double, Double)
+    ) -> Color {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let c = isDark ? dark : light
-            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1.0)
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
         })
         #else
         Color(uiColor: UIColor { traits in
             let c = traits.userInterfaceStyle == .dark ? dark : light
-            return UIColor(red: c.0, green: c.1, blue: c.2, alpha: 1.0)
+            return UIColor(red: c.0, green: c.1, blue: c.2, alpha: c.3)
         })
         #endif
     }
@@ -115,14 +191,26 @@ enum BadgeTone {
         }
     }
 
+    /// Guaranteed WCAG-AA legible text/icon color on top of a solid `tint` fill in both Light and Dark Mode.
+    var onTint: Color {
+        switch self {
+        case .neutral: Color.white
+        case .good: AppColors.onAccent
+        case .gold: AppColors.onGold
+        case .warn: AppColors.onWarn
+        case .alert: AppColors.onAlert
+        case .info: AppColors.onInfo
+        }
+    }
+
     var background: Color {
         switch self {
         case .neutral: AppColors.chipBackground
-        case .good: AppColors.accent.opacity(0.14)
-        case .gold: AppColors.gold.opacity(0.14)
-        case .warn: AppColors.warn.opacity(0.14)
-        case .alert: AppColors.alert.opacity(0.14)
-        case .info: AppColors.info.opacity(0.14)
+        case .good: AppColors.accent.opacity(0.13)
+        case .gold: AppColors.gold.opacity(0.13)
+        case .warn: AppColors.warn.opacity(0.13)
+        case .alert: AppColors.alert.opacity(0.13)
+        case .info: AppColors.info.opacity(0.13)
         }
     }
 
@@ -139,12 +227,12 @@ enum BadgeTone {
 
     var borderColor: Color {
         switch self {
-        case .neutral: Color.primary.opacity(0.07)
-        case .good: AppColors.accent.opacity(0.22)
-        case .gold: AppColors.gold.opacity(0.24)
-        case .warn: AppColors.warn.opacity(0.22)
-        case .alert: AppColors.alert.opacity(0.22)
-        case .info: AppColors.info.opacity(0.22)
+        case .neutral: AppColors.hairline
+        case .good: AppColors.accent.opacity(0.24)
+        case .gold: AppColors.gold.opacity(0.26)
+        case .warn: AppColors.warn.opacity(0.24)
+        case .alert: AppColors.alert.opacity(0.24)
+        case .info: AppColors.info.opacity(0.24)
         }
     }
 }
@@ -167,6 +255,16 @@ enum CollectorStyle {
         case .rescan600: AppColors.warn
         case .submit: AppColors.accent
         case .pass: .secondary
+        }
+    }
+
+    static func triageOnColor(_ status: TriageStatus) -> Color {
+        switch status {
+        case .none: .white
+        case .evaluate: AppColors.onInfo
+        case .rescan600: AppColors.onWarn
+        case .submit: AppColors.onAccent
+        case .pass: .white
         }
     }
 
@@ -214,11 +312,11 @@ struct PillBadge: View {
             solid ? tone.tint : tone.background,
             in: Capsule()
         )
-        .foregroundStyle(solid ? Color.white : tone.foreground)
+        .foregroundStyle(solid ? tone.onTint : tone.foreground)
         .overlay {
             if !solid {
                 Capsule()
-                    .strokeBorder(tone.borderColor, lineWidth: 0.5)
+                    .strokeBorder(tone.borderColor, lineWidth: 0.6)
             }
         }
     }
@@ -248,22 +346,22 @@ struct FloatingGradePill: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(Color.black.opacity(0.72), in: Capsule())
+        .background(Color.black.opacity(0.76), in: Capsule())
         .overlay {
             Capsule()
-                .strokeBorder(indicatorColor.opacity(0.45), lineWidth: 0.75)
+                .strokeBorder(indicatorColor.opacity(0.42), lineWidth: 0.75)
         }
-        .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+        .shadow(color: .black.opacity(0.40), radius: 4, y: 2)
     }
 
     private var indicatorColor: Color {
         switch tone {
-        case .good: Color(red: 0.243, green: 0.812, blue: 0.604)
-        case .gold: Color(red: 0.910, green: 0.698, blue: 0.306)
-        case .warn: Color(red: 0.949, green: 0.616, blue: 0.220)
-        case .alert: Color(red: 0.941, green: 0.345, blue: 0.384)
-        case .info: Color(red: 0.431, green: 0.643, blue: 0.965)
-        case .neutral: Color.white.opacity(0.7)
+        case .good: AppColors.heroEmerald
+        case .gold: AppColors.heroGold
+        case .warn: Color(red: 0.961, green: 0.647, blue: 0.259)
+        case .alert: Color(red: 0.961, green: 0.365, blue: 0.404)
+        case .info: Color(red: 0.420, green: 0.647, blue: 0.980)
+        case .neutral: Color.white.opacity(0.72)
         }
     }
 }
@@ -290,7 +388,7 @@ struct SectionCard<Content: View>: View {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [tint.opacity(0.08), tint.opacity(0.015), .clear],
+                                colors: [tint.opacity(0.07), tint.opacity(0.015), .clear],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
@@ -302,7 +400,7 @@ struct SectionCard<Content: View>: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(tint?.opacity(0.22) ?? AppColors.hairline, lineWidth: 0.75)
         }
-        .shadow(color: Color.black.opacity(0.05), radius: 10, x: 0, y: 3)
+        .shadow(color: Color.black.opacity(0.045), radius: 10, x: 0, y: 3)
     }
 }
 

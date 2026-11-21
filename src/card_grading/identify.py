@@ -60,7 +60,7 @@ from card_grading.capture import (
 DEFAULT_URL = "http://localhost:8001"
 DEFAULT_MODEL = "card-reader"
 # cards that are sent at the same time, for every server
-DEFAULT_WORKERS = 16
+DEFAULT_WORKERS = 4
 # The images are enlarged before they are read: at their own size (300 dpi) the model misreads
 # small print now and then, such as the copyright year (1987 or 1991 for 1981) and a letter of a name
 READ_SCALE = 1.5

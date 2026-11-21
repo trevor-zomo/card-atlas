@@ -26,25 +26,32 @@ struct RootNavigationView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.86), in: Capsule())
+                    .background(Color.black.opacity(0.88), in: Capsule())
                     .overlay {
-                        Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
                     }
-                    .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+                    #if os(iOS)
+                    .padding(.bottom, 92)
+                    #else
                     .padding(.bottom, 22)
+                    #endif
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
         .sheet(item: $selectedDetail) { ctx in
             CardDetailView(initialCardId: ctx.initialCardId, cardIds: ctx.cardIds)
+                .tint(AppColors.accent)
         }
         .sheet(isPresented: $showSubmissionQueue) {
             SubmissionQueueView()
+                .tint(AppColors.accent)
         }
         #if os(iOS)
         .sheet(isPresented: $showConnectionSheet) {
             ConnectionSheet()
+                .tint(AppColors.accent)
         }
         .fullScreenCover(isPresented: $showCardShowScanner) {
             cardShowScannerModal
@@ -383,27 +390,25 @@ struct RootNavigationView: View {
                     Button {
                         showConnectionSheet = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: store.connectionStatus.isOnline ? "wifi" : "wifi.slash")
-                                .font(.caption.weight(.semibold))
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                                .frame(width: 7, height: 7)
                             Text(store.connectionStatus.isOnline ? "Mac" : "Offline")
-                                .font(.caption.weight(.semibold))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            (store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                        .padding(.horizontal, 2)
                     }
+                    .tint(.primary)
+                    .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to Mac" : "Offline mode")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         showSubmissionQueue = true
                     } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "checkmark.seal")
+                        HStack(spacing: 4) {
+                            Image(systemName: store.submissionSummary.count > 0 ? "checkmark.seal.fill" : "checkmark.seal")
                             if store.submissionSummary.count > 0 {
                                 Text("\(store.submissionSummary.count)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
@@ -411,12 +416,17 @@ struct RootNavigationView: View {
                         }
                         .foregroundStyle(store.submissionSummary.count > 0 ? AppColors.accent : .primary)
                     }
+                    .tint(store.submissionSummary.count > 0 ? AppColors.accent : .primary)
+                    .accessibilityLabel("PSA Submission Queue")
 
                     Button {
                         Task { await store.refresh() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(.primary)
                     }
+                    .tint(.primary)
+                    .accessibilityLabel("Refresh Library")
                 }
             }
         }

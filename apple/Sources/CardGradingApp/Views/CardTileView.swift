@@ -85,6 +85,10 @@ struct CardTileView: View {
                 }
             }
 
+            Rectangle()
+                .fill(AppColors.hairline)
+                .frame(height: 0.75)
+
             // Crisp 2-line title + 1 clean bottom row
             VStack(alignment: .leading, spacing: compact ? 3 : 5) {
                 VStack(alignment: .leading, spacing: 1) {

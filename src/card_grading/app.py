@@ -665,6 +665,7 @@ class CardApp:
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
+        default_url, default_model = self._default_identify_endpoint()
         return {
             "library": str(self.library.resolve()),
             "cards": [
@@ -682,15 +683,16 @@ class CardApp:
             "sets": held,
             "price_db": db_stats,
             "job": self.job.as_dict() if self.job else None,
-            "scanner": shutil.which("scanimage") is not None,
+            "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "failed_scans": list_failed_scans(self.library),
-            "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": self.url,
-                         "model": identify.DEFAULT_MODEL},
+            "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": default_url,
+                         "model": default_model},
         }
 
     def list_scanners(self) -> dict:
-        """Installed status of scanimage and any connected SANE scanners."""
-        return {"installed": shutil.which("scanimage") is not None, "scanners": capture.list_scanners()}
+        """Installed status of SANE scanning and any connected SANE scanners."""
+        installed = shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None
+        return {"installed": installed, "scanners": capture.list_scanners()}
 
     def ping(self, auth_required: bool = False) -> dict:
         """Lightweight health/discovery payload used by the Mac and iOS apps."""
@@ -1026,6 +1028,15 @@ class CardApp:
             raise ApiError(f"No surface relief for {safe_id}", HTTPStatus.NOT_FOUND)
         tag = f'"{relief_path.stat().st_mtime_ns}-relief"'
         return relief_path.read_bytes(), tag
+
+    def _default_identify_endpoint(self) -> tuple[str, str]:
+        """Default ``(url, model)`` for card identification, preferring ``ai_config.json`` when present."""
+        if (self.library / local_ai.AI_CONFIG_FILE).is_file():
+            cfg = local_ai.read_ai_config(self.library)
+            url = str(cfg.get("url") or "").strip() or self.url
+            model = str(cfg.get("model") or "").strip() or identify.DEFAULT_MODEL
+            return url, model
+        return self.url, identify.DEFAULT_MODEL
 
     def _resolve_ai_endpoint(self, options: dict) -> tuple[str, str, str, str]:
         """Resolve ``(provider, url, model, api_key)`` from request -> ai_config -> --url -> env keys."""
@@ -1754,8 +1765,8 @@ class CardApp:
                 job.say("Looking for the card scanner ...")
                 device = capture.find_scanner()
                 if device is None:
-                    raise ApiError("The card scanner was not found. Switch it on, check that it is connected by USB, "
-                                   "and press Scan feeder again.")
+                    raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
+                                   "or USB, and press Scan feeder again.")
             job.say(f"Scanning the feeder at {resolution} dpi"
                     + (" (full area)" if scan_area is None else "") + " ...")
             rows = capture.scan_into_library(
@@ -1850,8 +1861,9 @@ class CardApp:
         ``new`` are the cards that were just added: only they are named as cards to set aside. A
         model server that cannot be reached leaves the cards unread, and the rest is done all the same.
         """
-        url = str(options.get("url") or self.url).strip()
-        model = str(options.get("model") or identify.DEFAULT_MODEL).strip()
+        default_url, default_model = self._default_identify_endpoint()
+        url = str(options.get("url") or default_url).strip()
+        model = str(options.get("model") or default_model).strip()
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
         said = []
@@ -1985,8 +1997,9 @@ class CardApp:
             return save_settings(self.library, options)
 
     def identify(self, options: dict) -> dict:
-        url = str(options.get("url") or self.url).strip()
-        model = str(options.get("model") or identify.DEFAULT_MODEL).strip()
+        default_url, default_model = self._default_identify_endpoint()
+        url = str(options.get("url") or default_url).strip()
+        model = str(options.get("model") or default_model).strip()
         batch = str(options.get("batch") or "").strip() or None
 
         def work(job: Job) -> str:

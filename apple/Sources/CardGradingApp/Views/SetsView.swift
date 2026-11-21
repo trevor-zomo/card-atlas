@@ -121,9 +121,6 @@ struct SetsView: View {
                     }
 
                     if let total = set.cardsCount {
-                        ProgressView(value: set.completionFraction)
-                            .tint(AppColors.accent)
-
                         let summary = [
                             "\(set.have) of \(total) cards",
                             "\(set.missing.count) missing",
@@ -151,7 +148,7 @@ struct SetsView: View {
                         Label("Missing (\(set.missing.count))", systemImage: "checklist")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(AppColors.accent)
+                    .tint(AppColors.accentProminent)
                     .controlSize(.small)
                 }
 

@@ -165,6 +165,8 @@ struct ConnectionSheet: View {
                     Text("Your catalogue, set checklists, want lists, and prices are cached automatically on every sync. Download thumbnails before leaving Wi-Fi so card photos show offline too.")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AppColors.pageBackground)
             .navigationTitle("Mac Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
