@@ -1528,8 +1528,12 @@ class CardApp:
                                                  f"{cards_of(len(wanted))} not read")
             job.stoppable = True
             job.say("Reading the cards ...")
-            rows, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
-                                                redo, say=job.say, stop=job.stop.is_set)
+            try:
+                rows, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
+                                                    redo, say=job.say, stop=job.stop.is_set)
+            except identify.IdentifyError:
+                self.reader_state(refresh=True)   # so that the page says how the reader stands now
+                raise
             stopped = "Stopped: the cards that were read are saved. " if job.stop.is_set() else ""
             left = self._unread(wanted)
             if left and not stopped:
