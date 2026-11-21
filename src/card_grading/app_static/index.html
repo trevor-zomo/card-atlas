@@ -932,7 +932,10 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
       <section class="panel">
         <h2>Condition</h2>
         <p>Measures the centring, corners and border marks of every card, gives the grade the scan allows, and checks for duplicates. A scan does this automatically. A card of whose front no corner was seen gets no grade: it says "not measured".</p>
-        <div class="notice warn" id="stalenote2" style="margin:0 0 10px" hidden></div>
+        <div class="notice warn row" id="stalenote2" style="margin:0 0 10px" hidden>
+          <span class="grow" id="staletext2"></span>
+          <button class="small primary" id="remeasureall2" type="button">Measure them again</button>
+        </div>
         <label class="check"><input type="checkbox" id="assessredo" checked> Re-measure cards that were already measured</label>
         <button class="wide" id="assess">Measure condition</button>
       </section>
@@ -1111,7 +1114,7 @@ let scannersLoaded = false, detectedScanners = [];
 let pollTimer = null, pollErrors = 0, lastJob = null, dismissed = 0, openedFailedJob = 0, toastTimer = null;
 let asideBefore = null;
 let ticks = 0;
-let readerAsked = 0, readerAsking = false;
+let readerAsked = 0, readerAsking = false, readerShownDown = false;
 
 function showTab(name) {
   name = TABS.includes(name) ? name : "scan";
@@ -1281,7 +1284,9 @@ function renderReader() {
     $("readertext" + suffix).title = [reader.detail, reader.model && "model " + reader.model, reader.checked_at && "checked " + reader.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
     $("readercheck" + suffix).disabled = readerAsking;
   }
-  if (down && !unknown) $("readersettings").open = true;
+  // the reader's address is brought out once when it is found not to answer: it may be the address that is wrong
+  if (down && !unknown && !readerShownDown) $("readersettings").open = true;
+  if (!unknown) readerShownDown = down;
 }
 // Cards that were measured before the corners of the front were counted: their grade may rest on what no scan showed
 function renderStale() {
@@ -1292,7 +1297,7 @@ function renderStale() {
   $("stalenote").hidden = !stale || running;
   $("staletext").textContent = text;
   $("stalenote2").hidden = !stale;
-  $("stalenote2").textContent = text + " Measure the condition again, with every card re-measured.";
+  $("staletext2").textContent = text;
 }
 // The cards that were never read wait here until they are: a scan reads them along, and so does this button
 function renderUnread() {
@@ -2302,7 +2307,7 @@ function watchJob(job) {
     $("jobclose").style.display = job.state === "running" ? "none" : "inline-flex";
   }
   const running = !!job && job.state === "running";
-  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall"]) {
+  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall", "remeasureall2"]) {
     if ($(id)) $(id).disabled = running;
   }
   $("scan").disabled = $("closerscan").disabled = running || !state.scanner;
@@ -2381,7 +2386,7 @@ for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_m
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
 $("assess").onclick = () => run("/api/assess", { batch: $("tbatch").value, redo: $("assessredo").checked });
 // every card, of every box: that is what brings the count of the notice to nothing
-$("remeasureall").onclick = () => run("/api/assess", { redo: true });
+$("remeasureall").onclick = $("remeasureall2").onclick = () => run("/api/assess", { redo: true });
 $("prices").onclick = () => run("/api/prices", { redo: $("priceredo").checked });
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });
 $("fetchapi").onclick = () => run("/api/prices/api", { token: $("pctoken").value, only_missing: $("pconlymissing").checked, redo: false, batch: $("tbatch").value });
