@@ -452,8 +452,13 @@ public struct APIClient: Sendable {
         )
     }
 
+    /// Measures condition. Without a box it covers every box; with `redo` it measures cards again.
     public func startAssess(batch: String, redo: Bool) async throws -> JobStatus {
-        try await sendJSON(path: "/api/assess", method: "POST", bodyDict: ["batch": batch, "redo": redo])
+        var payload: [String: Any] = ["redo": redo]
+        if !batch.isEmpty {
+            payload["batch"] = batch
+        }
+        return try await sendJSON(path: "/api/assess", method: "POST", bodyDict: payload)
     }
 
     public func startPrices(redo: Bool) async throws -> JobStatus {

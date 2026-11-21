@@ -903,6 +903,16 @@ public final class AppStore: ObservableObject {
         }
     }
 
+    /// Measures every card again by the server's current rules, from the scans it already holds.
+    public func measureAgain() async {
+        guard let client else { showToast("Offline — connect to your Mac to measure"); return }
+        do {
+            updateJob(try await client.startAssess(batch: "", redo: true))
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
     public func startPrices(redo: Bool) async {
         guard let client else { return }
         do {

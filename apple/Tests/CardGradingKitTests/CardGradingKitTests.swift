@@ -637,9 +637,40 @@ struct CardGradingKitTests {
         #expect(seen.last(path: "/api/process")?.json["batch"] as? String == "box01")
         #expect(seen.last(path: "/api/identify")?.json["redo"] as? Bool == true)
 
-        // Measuring every card again
+        // Measuring every card again is "redo" and nothing else; a box narrows it
         _ = try await client.startAssess(batch: "", redo: true)
         #expect(seen.last(path: "/api/assess")?.json["redo"] as? Bool == true)
+        #expect(seen.last(path: "/api/assess")?.json["batch"] == nil)
+        _ = try await client.startAssess(batch: "box02", redo: false)
+        #expect(seen.last(path: "/api/assess")?.json["batch"] as? String == "box02")
+    }
+
+    @Test("A card without a scan grade says Not measured, with the corners a scan showed")
+    func notMeasuredAndCornersSeen() {
+        let measured = Card(cardId: "m1", centeringWorst: "52", scanGrade: "9", centringGrade: "10", cornersSeen: "4")
+        #expect(CardLogic.scanEstimateLabel(measured) == "looks 9")
+        #expect(CardLogic.cornersSeenText(measured) == "4 of 4 corners seen")
+        #expect(CardLogic.scanAssessmentText(measured) == "nothing found on the scan")
+
+        // Two corners were cut off: the server gives no scan grade, and none is made up here.
+        let partly = Card(cardId: "p1", centeringWorst: "55", scanGrade: "", centringGrade: "10", cornersSeen: "2")
+        #expect(CardLogic.scanEstimateLabel(partly) == nil)
+        #expect(CardLogic.cornersSeenText(partly) == "2 of 4 corners seen")
+        #expect(CardLogic.scanAssessmentText(partly) == "not measured; 2 of 4 corners seen")
+
+        // Corners unseen, but the centring alone limits the card: the server still gives a grade.
+        let limited = Card(
+            cardId: "l1", centeringWorst: "78", conditionNote: "worn corner", scanGrade: "7",
+            centringGrade: "7", cornersSeen: "3"
+        )
+        #expect(CardLogic.scanEstimateLabel(limited) == "looks 7")
+        #expect(CardLogic.scanAssessmentText(limited) == "centring 78/22; worn corner")
+
+        // Never measured at all: nothing is said of corners, only that it was not measured.
+        let fresh = Card(cardId: "f1")
+        #expect(CardLogic.cornersSeenText(fresh) == nil)
+        #expect(CardLogic.scanAssessmentText(fresh) == "not measured")
+        #expect(CardLogic.notMeasuredLabel == "Not measured")
     }
 
     @Test("Server times: with a zone, without one, and unreadable")

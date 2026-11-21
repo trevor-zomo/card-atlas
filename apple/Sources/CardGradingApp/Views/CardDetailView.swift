@@ -316,6 +316,8 @@ struct CardDetailView: View {
                     } else if let est = CardLogic.scanEstimateLabel(card) {
                         let n = Int(card.scanGrade) ?? 0
                         PillBadge(text: est.capitalized, tone: n >= 9 ? .good : .neutral, compact: true)
+                    } else {
+                        PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                     }
                 }
             }
@@ -746,6 +748,16 @@ struct CardDetailView: View {
 
                 Spacer()
 
+                // How much of the front's corners a scan showed, as the server counted them.
+                if let seenText = CardLogic.cornersSeenText(card) {
+                    PillBadge(
+                        text: seenText,
+                        tone: card.cornersSeen == "4" ? .good : .warn,
+                        systemImage: card.cornersSeen == "4" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        compact: true
+                    )
+                }
+
                 if hasBack {
                     Picker("Loupe Side", selection: $loupeSide) {
                         Text("Front").tag("front")
@@ -914,18 +926,15 @@ struct CardDetailView: View {
                 }
             }
 
-            if !card.scanGrade.isEmpty || !card.conditionNote.isEmpty {
-                Divider()
-                let limits = CardLogic.scanLimitsText(card)
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
-                    Text("Scan assessment: \(limits)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            Divider()
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                Text("Scan assessment: \(CardLogic.scanAssessmentText(card))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

@@ -347,6 +347,8 @@ struct SubmissionQueueView: View {
                                 PillBadge(text: "PSA \(card.ownGrade)", tone: .good, compact: true)
                             } else if let est = CardLogic.scanEstimateLabel(card) {
                                 PillBadge(text: est.capitalized, tone: .info, compact: true)
+                            } else {
+                                PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                             }
 
                             if mode == .submit {

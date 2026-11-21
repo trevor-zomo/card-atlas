@@ -205,7 +205,16 @@ public enum CardLogic {
         (Int(grade) ?? 0) >= 10 ? "a 10" : "a PSA \(grade)"
     }
 
-    public static func scanLimitsText(_ card: Card) -> String {
+    /// What stands where a card's scan grade would, when the server gave it none.
+    public static let notMeasuredLabel = "Not measured"
+
+    /// "3 of 4 corners seen": how much of the front's corners a scan showed. `nil` when the card was not measured.
+    public static func cornersSeenText(_ card: Card) -> String? {
+        guard let seen = Int(card.cornersSeen.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return "\(seen) of 4 corners seen"
+    }
+
+    private static func scanLimits(_ card: Card) -> [String] {
         var parts: [String] = []
         if let cg = Int(card.centringGrade), cg < 10, let cw = Int(card.centeringWorst) {
             parts.append("centring \(cw)/\(100 - cw)")
@@ -213,7 +222,20 @@ public enum CardLogic {
         if !card.conditionNote.isEmpty {
             parts.append(card.conditionNote)
         }
+        return parts
+    }
+
+    public static func scanLimitsText(_ card: Card) -> String {
+        let parts = scanLimits(card)
         return parts.isEmpty ? "nothing found on the scan" : parts.joined(separator: "; ")
+    }
+
+    /// What the scans say of the card's condition. A card without a scan grade was not measured:
+    /// it says so, with how many corners were seen, instead of passing for a card with nothing found.
+    public static func scanAssessmentText(_ card: Card) -> String {
+        guard card.scanGrade.isEmpty else { return scanLimitsText(card) }
+        let parts = [notMeasuredLabel.lowercased(), cornersSeenText(card)].compactMap { $0 } + scanLimits(card)
+        return parts.joined(separator: "; ")
     }
 
     public static func displayTitle(_ card: Card) -> String {

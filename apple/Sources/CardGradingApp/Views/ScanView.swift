@@ -26,6 +26,9 @@ struct ScanView: View {
                 if store.unreadCount > 0 && !store.isJobRunning {
                     unreadCardsNotice
                 }
+                if store.state.staleMeasurements > 0 {
+                    staleMeasurementsNotice
+                }
                 if !store.state.failedScans.isEmpty {
                     failedScansCard
                 }
@@ -571,6 +574,37 @@ struct ScanView: View {
                 .tint(AppColors.accentProminent)
                 .controlSize(.small)
                 .disabled(!store.connectionStatus.isOnline)
+            }
+        }
+    }
+
+    /// Cards whose condition was measured by rules the server has since replaced.
+    private var staleMeasurementsNotice: some View {
+        let count = store.state.staleMeasurements
+
+        return SectionCard(tint: AppColors.info, padding: 14, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "ruler.fill")
+                    .font(.title3)
+                    .foregroundStyle(AppColors.info)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(count) \(count == 1 ? "card was" : "cards were") measured by the older rules")
+                        .font(.headline)
+                    Text("Measuring again applies the current rules to the scans already saved. Nothing is rescanned.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 6)
+
+                Button("Measure Again") {
+                    Task { await store.measureAgain() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppColors.accentProminent)
+                .controlSize(.small)
+                .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
             }
         }
     }
