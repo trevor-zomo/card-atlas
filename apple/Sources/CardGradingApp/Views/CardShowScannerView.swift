@@ -726,10 +726,13 @@ struct CardShowScannerView: View {
         if let match = guideMatch, !match.candidates.isEmpty {
             let chosen = match.candidates.first { $0.id == chosenCandidateId } ?? match.candidates[0]
             let ownership = GuideMatcher.ownership(of: chosen, cards: store.keptCards, sets: store.state.sets)
+            // the colour says "yours" or "missing" only of a card that the photo or the owner settled on
+            let settled = match.confidence == .sure || match.confidence == .likely
+                || !match.answer.contains { $0.id == chosen.id }
             let tint: Color = switch ownership {
-            case .owned: AppColors.accent
-            case .missing: AppColors.gold
-            case .notInLibrary: AppColors.info
+            case .owned where settled: AppColors.accent
+            case .missing where settled: AppColors.gold
+            default: AppColors.info
             }
             SectionCard(tint: tint, padding: 15, spacing: 10) {
                 GuideResultCard(

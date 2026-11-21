@@ -164,6 +164,27 @@ struct GuideMatcherTests {
         #expect(matcher.match(sides: [fleerBack()]).confidence == .sure)
     }
 
+    @Test("A card that does not fill the photo: the number is in a corner of what is printed, not of the photo")
+    func cardThatDoesNotFillThePhoto() {
+        // the same back, photographed from further away: it takes up the middle of the picture
+        let smaller = fleerBack().map { ReadLine($0.text, x: 0.22 + 0.5 * $0.x, y: 0.30 + 0.4 * $0.y, width: 0.5 * $0.width, height: 0.4 * $0.height) }
+        let match = matcher.match(sides: [smaller])
+        #expect(match.confidence == .sure && match.candidates.first?.id == "1981|fleer|194")
+        #expect(match.candidates.first?.evidence.number == .printed)
+    }
+
+    @Test("A player's name on a card that is titled as a card of several players is not called likely")
+    func titledAsACardOfSeveralPlayers() {
+        let front = [line("1964-MOST VALUABLE PLAYERS", 0.16, 0.08, 0.69, 0.08), line("BOB APODACA", 0.1, 0.8, 0.3, 0.03)]
+        let alike = GuideHints(likeness: ["1975|toppsmini": 1.0])
+        let match = matcher.match(sides: [front], hints: alike)
+        // the set may well be right; the card is not the player's own, and it is not said to be
+        #expect(match.confidence == .unsure && match.candidates.first?.card.player == "BOB APODACA")
+        // the same name on a card without such a title is
+        let own = matcher.match(sides: [[line("METS"), line("BOB APODACA", 0.1, 0.8, 0.3, 0.03)]], hints: alike)
+        #expect(own.confidence == .likely && own.answer.map(\.card.number) == ["659", "659"])
+    }
+
     @Test("A figure of the statistics is not taken for the card number")
     func statisticsAreNotCardNumbers() {
         // the number was not read; "287" among the statistics is Sakata's number in 1981 Topps
@@ -383,7 +404,11 @@ struct GuideMatcherTests {
         let found = GuideMatcher.likeness(from: distances)
         #expect(Set(found.keys) == ["1981|fleer", "1975|toppsmini"])
         #expect(abs((found["1981|fleer"] ?? 0) - (0.72 - 0.61) / 0.14) < 0.0001)
-        #expect(found["1975|toppsmini"] == 0)
+        // a set that the photo does not look like keeps its place behind the nearer one, and no more
+        #expect(found["1975|toppsmini"] == GuideMatcher.leastLikenessOfTheNearest / 2)
+        let far = GuideMatcher.likeness(from: prints("1981|fleer", [0.90, 0.91, 0.92, 0.93, 0.94])
+            + prints("1975|toppsmini", [0.80, 0.81, 0.82, 0.83, 0.84]))
+        #expect(far["1975|toppsmini"] == 0.04 && far["1981|fleer"] == 0.02)
         #expect((found["1981|fleer"] ?? 0) >= GuideMatcher.likenessThatCounts)
         #expect(GuideMatcher.setDistances(from: distances).map(\.setId) == ["1981|fleer", "1975|toppsmini"])
 

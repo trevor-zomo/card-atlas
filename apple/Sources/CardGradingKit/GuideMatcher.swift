@@ -271,8 +271,10 @@ public struct GuideMatcher: Sendable {
     static let largerThanStatistics = 1.3
     /// A side with this many figures of its own is a back: a front has a uniform number at most.
     static let figuresOfABack = 5
-    /// A card number stands in a corner of the back: within this part of its width and height from one.
-    static let cornerOfTheBack = 0.24
+    /// A card number stands in a corner of the back: within this part of the width and the height
+    /// of what is printed on it from one. (Of what is printed, not of the photo: a card seldom
+    /// fills the photo, and lies in it at a slant.)
+    static let cornerOfTheBack = 0.22
     /// ... or right before the card's name: no further from it than this part of the width.
     static let besideTheName = 0.15
 
@@ -287,6 +289,12 @@ public struct GuideMatcher: Sendable {
         "ANGELS", "ASTROS", "ATHLETICS", "AS", "BLUE", "JAYS", "BRAVES", "BREWERS", "CARDINALS", "CUBS", "DODGERS",
         "EXPOS", "GIANTS", "INDIANS", "MARINERS", "METS", "ORIOLES", "PADRES", "PHILLIES", "PILOTS", "PIRATES",
         "RANGERS", "REDS", "ROYALS", "SENATORS", "SOX", "TIGERS", "TWINS", "YANKEES",
+    ]
+    /// Words in the title of a card that shows several players, or none: a name read on such a
+    /// card is of a player who is on it, not the name of the card.
+    private static let titlesOfOtherCards: Set<String> = [
+        "LEADERS", "LDRS", "VALUABLE", "MVP", "MVPS", "CHECKLIST", "SERIES", "CHAMPIONSHIP", "CHAMPIONSHIPS",
+        "CHAMPS", "HIGHLIGHT", "HIGHLIGHTS", "BREAKER", "STARS", "PLAYOFF", "PLAYOFFS",
     ]
     private static let backWords: Set<String> = [
         "BORN", "BATS", "THROWS", "HEIGHT", "WEIGHT", "HT", "WT", "TOTALS", "PRTD", "PRINTED", "LIFE", "AVG", "PCT",
@@ -441,6 +449,8 @@ public struct GuideMatcher: Sendable {
         var maker = ""
         var otherMaker = ""
         var nameLine = ""
+        /// The side has a title of a card of several players ("'74 VICTORY LEADERS", "MOST VALUABLE PLAYERS").
+        var hasOtherTitle = false
     }
 
     private func read(_ lines: [ReadLine]) -> Side {
@@ -478,6 +488,7 @@ public struct GuideMatcher: Sendable {
                 || words.contains("CORP")
             if isCopyright { marks += 2 }
             if words.contains("MGR") || words.contains("MANAGER") { hasManager = true }
+            if words.contains(where: Self.titlesOfOtherCards.contains) { side.hasOtherTitle = true }
             if words.count <= 2, let last = words.last, Self.clubs.contains(last) { clubWords.append(last) }
 
             // the maker, and the years
@@ -596,10 +607,14 @@ public struct GuideMatcher: Sendable {
         // Which figure is the card number. A figure of its own that is printed larger than the
         // statistics and stands in a corner is one, for any card...
         let usual = figureSizes.sorted().dropFirst(figureSizes.count / 2).first ?? 0
+        let left = lines.map(\.x).min() ?? 0, right = lines.map { $0.x + $0.width }.max() ?? 1
+        let top = lines.map(\.y).min() ?? 0, bottom = lines.map { $0.y + $0.height }.max() ?? 1
         for (number, line, marked) in lone {
             side.seenNumbers.insert(number)
             let large = usual > 0 && Self.printSize(line) >= Self.largerThanStatistics * usual
-            let x = line.x + line.width / 2, y = line.y + line.height / 2
+            // where the figure stands in what is printed on the side, from 0 to 1 each way
+            let x = right > left ? (line.x + line.width / 2 - left) / (right - left) : 0.5
+            let y = bottom > top ? (line.y + line.height / 2 - top) / (bottom - top) : 0.5
             let inCorner = min(x, 1 - x) <= Self.cornerOfTheBack && min(y, 1 - y) <= Self.cornerOfTheBack
             if marked || (large && inCorner) || (figureSizes.count <= 1 && inCorner) {
                 side.printedNumbers.insert(number)
@@ -664,6 +679,8 @@ public struct GuideMatcher: Sendable {
         let frontYears = read.filter { !$0.isBack }.reduce(into: Set<Int>()) { $0.formUnion($1.years) }
         let maker = read.map(\.maker).first { !$0.isEmpty } ?? ""
         let otherMaker = maker.isEmpty ? (read.map(\.otherMaker).first { !$0.isEmpty } ?? "") : ""
+        // a front that is titled as a card of several players: a player's name on it is not the card's
+        let listsPlayers = read.contains { !$0.isBack && $0.hasOtherTitle }
 
         func yearEvidence(_ entry: Entry) -> GuideEvidence.Year {
             guard let year = entry.year else { return .unknown }
@@ -774,7 +791,8 @@ public struct GuideMatcher: Sendable {
                   // for a front alone, the set that the owner named or the look of the owner's cards
                   backRead
                     ? top.evidence.number == .printed || top.evidence.number == .seen
-                    : top.evidence.lookingThrough || (top.evidence.likeness ?? 0) >= Self.likenessThatCounts {
+                    : (top.evidence.lookingThrough || (top.evidence.likeness ?? 0) >= Self.likenessThatCounts)
+                        && !(listsPlayers && top.evidence.name == .exact && entryIsPerson(top)) {
             match.confidence = .likely
         } else {
             match.confidence = .unsure
@@ -804,6 +822,11 @@ public struct GuideMatcher: Sendable {
 
     /// A candidate has to be this far ahead of the next to be called likely.
     static let leadOfALikelyCard = 1.0
+
+    /// Whether a candidate is the card of one player, as its name says.
+    private func entryIsPerson(_ candidate: GuideCandidate) -> Bool {
+        candidate.card.names.contains { Self.isPersonName(Self.words($0)) && !$0.contains(where: \.isNumber) }
+    }
 
     static func score(_ evidence: GuideEvidence) -> Double {
         var score = 0.0
@@ -910,13 +933,23 @@ extension GuideMatcher {
         }.sorted { $0.distance < $1.distance }
     }
 
+    /// What the nearest of the owner's sets gets at least, however far it is: enough to go first
+    /// among cards that are otherwise alike, and far too little to make one likely.
+    static let leastLikenessOfTheNearest = 0.04
+
     /// How much a photo looks like the owner's cards of each set, from 0 to 1. It says which
     /// design a card has, not which card it is: every card of a set shares its frame and print.
+    ///
+    /// The distances at which a photo looks like a set were taken from scans; a photo taken by
+    /// hand is further from every card. So the sets also keep their order when none is near: the
+    /// nearest gets a little, the next less.
     public static func likeness(from distances: [PrintDistance]) -> [String: Double] {
         var found: [String: Double] = [:]
-        for item in setDistances(from: distances) {
+        let sets = setDistances(from: distances)
+        for (place, item) in sets.enumerated() {
             let part = (distanceOfAnotherSet - item.distance) / (distanceOfAnotherSet - distanceOfTheSameSet)
-            found[item.setId] = max(0, min(1, part))
+            let byPlace = leastLikenessOfTheNearest * Double(sets.count - place) / Double(sets.count)
+            found[item.setId] = max(byPlace, min(1, part))
         }
         return found
     }

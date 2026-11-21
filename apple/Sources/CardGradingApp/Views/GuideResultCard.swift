@@ -28,13 +28,19 @@ struct GuideResultCard: View {
         return !match.answer.contains { $0.id == chosenId }
     }
 
+    /// Whether the card that is shown can be spoken of as the card in hand: the photo says so
+    /// (sure or likely), or the owner picked it. Otherwise it is one of several that fit.
+    private var isFirm: Bool {
+        pickedByOwner || match.confidence == .sure || match.confidence == .likely
+    }
+
     var body: some View {
         if let chosen {
             let ownership = GuideMatcher.ownership(of: chosen, cards: store.keptCards, sets: store.state.sets)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 6) {
                     confidenceBadge
-                    ownershipBadge(ownership)
+                    if isFirm { ownershipBadge(ownership) }
                     Spacer(minLength: 4)
                     Button(action: onClose) {
                         Image(systemName: "xmark.circle.fill")
@@ -164,11 +170,15 @@ struct GuideResultCard: View {
 
     @ViewBuilder
     private func ownershipLine(_ ownership: GuideOwnership) -> some View {
+        // of a card that is only one of several that fit, nothing is said as if it were the card in hand
+        let unsure = !isFirm
         switch ownership {
         case .owned(let count, let bestCardId):
             HStack(spacing: 8) {
-                Text(count == 1 ? "You have this card." : "You have \(count) copies of this card.")
-                    .font(.callout.weight(.medium))
+                Text((unsure ? "If it is this one, you" : "You")
+                     + (count == 1 ? " have this card." : " have \(count) copies of this card."))
+                    .font(isFirm ? .callout.weight(.medium) : .caption)
+                    .foregroundStyle(isFirm ? Color.primary : Color.secondary)
                 Spacer(minLength: 4)
                 if let onOpenCard, let card = store.card(withId: bestCardId) {
                     Button(count == 1 ? "Open It" : "Open the Best") { onOpenCard(card) }
@@ -177,15 +187,23 @@ struct GuideResultCard: View {
                 }
             }
         case .missing(let setTitle):
-            NoticeBanner(
-                text: "On your missing list for \(setTitle).",
-                tone: .gold,
-                systemImage: "star.fill"
-            )
+            if isFirm {
+                NoticeBanner(
+                    text: "On your missing list for \(setTitle).",
+                    tone: .gold,
+                    systemImage: "star.fill"
+                )
+            } else {
+                Text("If it is this one, it is on your missing list for \(setTitle).")
+                    .font(.caption)
+                    .foregroundStyle(AppColors.gold)
+            }
         case .notInLibrary:
             Text(store.state.cards.isEmpty
                 ? "Your library is not on this device, so it cannot say whether you have this card."
-                : "Not in your library, and on none of your missing lists.")
+                : (unsure
+                    ? "If it is this one, it is not in your library, and on none of your missing lists."
+                    : "Not in your library, and on none of your missing lists."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
