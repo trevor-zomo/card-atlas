@@ -391,3 +391,40 @@ def test_legacy_db_schema_migrates_idempotently_and_maps_mid_grades(tmp_path):
     aaron_row, brett_row = catalogue(library)
     assert aaron_row["price_psa7"] == "185.00"
     assert (brett_row["price_psa6"], brett_row["price_psa7"]) == ("140.00", "280.00")
+
+
+def test_many_threads_can_look_cards_up_at_once(tmp_path):
+    """The cards are read by several threads, and each holds what it reads against the checklist and the guide.
+
+    Without a lock on the one connection that they share, a scan of 26 cards ended with
+    "InterfaceError: bad parameter or other API misuse" after 86 cards.
+    """
+    library = make_library(tmp_path, [{"card_id": "box01-0001", "batch": "box01", "position": "1"}])
+    # a card number is on the list of many sets: every look-up by number reads a few hundred rows
+    for year in range(1960, 1990):
+        sets.add_set(library, str(year), "Topps", [f"Player {year} {number} #{number}|1.00|20.00|100.00"
+                                                    for number in range(1, 121)])
+    checklist, guide = sets.load_checklist(library), pricedb.SqliteGuide(library)
+    numbers = [str(number) for number in range(1, 121)]
+    failures, start = [], threading.Barrier(16)
+
+    def look_up(turn):
+        try:
+            start.wait(10)
+            for number in numbers[turn:] + numbers[:turn]:
+                listed = checklist.numbered.get(number)
+                assert len(listed) == 30 and {entry["card_number"] for entry in listed} == {number}
+                assert checklist.cards.get(("1975", "topps", number))["player"] == f"PLAYER 1975 {number}"
+                (priced,) = guide.cards.get(("1981", "topps", number))
+                assert priced["price_psa9"] == "20.00" and ("1981", "topps") in guide.sets
+        except Exception as error:   # noqa: BLE001 - whatever a thread meets fails the test
+            failures.append(repr(error))
+
+    threads = [threading.Thread(target=look_up, args=(turn * 7,)) for turn in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    checklist.close()
+    guide.close()
+    assert not failures, failures[:3]

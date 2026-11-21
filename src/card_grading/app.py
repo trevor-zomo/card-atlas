@@ -474,6 +474,9 @@ class Job:
         self.writes_catalogue = writes_catalogue
         self.state = "running"
         self.message = ""
+        # what went wrong in a job that went on all the same and finished (cards that could not be read,
+        # say): the page shows such a job as a warning, not as done
+        self.problem = ""
         self.log: list[str] = []
         self.process: subprocess.Popen | None = None
         self.cancelled = False
@@ -485,9 +488,13 @@ class Job:
         self.log.append(line)
         del self.log[:-JOB_LOG_LINES]
 
+    def went_wrong(self, problem: str) -> None:
+        """Note that a part of the job failed (see ``problem``)."""
+        self.problem = "; ".join(filter(None, [self.problem, problem]))
+
     def as_dict(self) -> dict:
         return {"number": self.number, "name": self.name, "state": self.state, "message": self.message,
-                "log": self.log[-JOB_LOG_LINES:],
+                "problem": self.problem, "log": self.log[-JOB_LOG_LINES:],
                 "cancellable": (self.process is not None or self.stoppable) and self.state == "running"}
 
 
@@ -1115,18 +1122,30 @@ class CardApp:
         if to_read:
             job.stoppable = True
             job.say(f"Reading {cards_of(len(to_read))} ...")
+            wanted = {row["card_id"] for row in to_read}
             try:
                 read, _ = identify.identify_library(self.library, url, model, batch, redo=redo,
                                                     say=job.say, stop=job.stop.is_set)
                 said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
+                left = self._unread(wanted)
+                if left and not job.stop.is_set():
+                    said.append(f"{cards_of(left)} could not be read yet: they are read the next time")
+                    job.went_wrong(f"{cards_of(left)} could not be read")
             except identify.IdentifyError as error:
                 # in full for whoever wants to know; in short: nothing is lost, the cards are read another time
                 job.say(str(error))
-                _, now = read_catalogue(self.library)
-                left = sum(1 for row in now if (batch is None or row["batch"] == batch)
-                           and not (row.get("card_code") or row.get("identify_note")))
+                left = self._unread(wanted)
                 said.append(f"{cards_of(left)} could not be read yet, as the card readers did not answer: "
                             "they are read the next time")
+                job.went_wrong(f"{cards_of(left)} could not be read: the card readers did not answer")
+            except Exception as error:   # noqa: BLE001 - whatever it is: the cards are kept, and the rest goes on
+                # (what was read before it went wrong is saved: see ``identify.identify_library``)
+                job.say(traceback.format_exc())
+                left = self._unread(wanted)
+                what = f"{type(error).__name__}: {error}"
+                said.append(f"{cards_of(left)} could not be read yet, as reading the cards stopped ({what}): "
+                            "they are read the next time")
+                job.went_wrong(f"{cards_of(left)} could not be read: reading the cards stopped with {what}")
             job.stoppable = False
         said += self._check_and_price(job)
         said += self._join_second_looks(job)
@@ -1152,6 +1171,12 @@ class CardApp:
         elif new:
             said.append("none to set aside")
         return "; ".join(said)
+
+    def _unread(self, wanted: set[str]) -> int:
+        """How many of some cards have not been read, as the catalogue is now."""
+        _, rows = read_catalogue(self.library)
+        return sum(1 for row in rows if row["card_id"] in wanted
+                   and not (row.get("card_code") or row.get("identify_note")))
 
     def _join_second_looks(self, job: Job) -> list[str]:
         """Join the cards of a second look to their first scans, and measure each card on both.

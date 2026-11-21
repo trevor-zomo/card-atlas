@@ -302,6 +302,25 @@ def test_a_run_that_ends_early_keeps_what_it_read(tmp_path, monkeypatch):
     assert all(row["card_code"] for row in read_catalogue(library))
 
 
+def test_a_card_that_fails_in_another_way_ends_the_run_and_what_was_read_is_kept(tmp_path, monkeypatch):
+    """Not only a server that is gone ends a run: a look-up in the checklist failed in the middle of one."""
+    library, _ = make_library(tmp_path, cards=4)
+    fake_model(monkeypatch)
+    working = identify._identify_row
+
+    def breaks(row, *args, **more):
+        if row["card_id"] != "box01-0001":
+            raise RuntimeError("bad parameter or other API misuse")
+        return working(row, *args, **more)
+
+    monkeypatch.setattr(identify, "_identify_row", breaks)
+    with pytest.raises(RuntimeError, match="API misuse"):
+        identify.identify_library(library, workers=1)
+    rows = read_catalogue(library)
+    assert [bool(row["card_code"]) for row in rows] == [True, False, False, False]
+    assert not any(row["identify_note"] for row in rows)          # the others are left to be read another time
+
+
 def test_a_server_that_does_not_answer_has_its_questions_passed_on(monkeypatch):
     asked = []
 

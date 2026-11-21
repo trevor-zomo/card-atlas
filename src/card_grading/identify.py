@@ -622,7 +622,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     What is read is added to the catalogue as the run goes (to the catalogue as it is then: cards
     may be scanned and worked on meanwhile), so a run that ends early keeps what it read and the
     next run goes on where it stopped. A card that no server would read is left for the next run;
-    when the servers are gone, the run ends with an ``IdentifyError``. ``say`` is told how far the
+    when the servers are gone, the run ends with an ``IdentifyError``. Anything else that goes wrong
+    with a card ends the run as well, with that error, after what the other cards gave has been
+    saved. ``say`` is told how far the
     run is, and ``stop`` is asked now and then whether to end it. ``redo`` reads cards again,
     but not those that you put right yourself.
 
@@ -728,6 +730,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     in_a_row = 0
     # set to end the run early: the cards that are being read are finished, the others are passed over
     ending = threading.Event()
+    # what went wrong with a card other than a server that did not answer: it ends the run, once what
+    # the other cards gave has been saved
+    failure: Exception | None = None
 
     def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, bool, str] | None:
         if ending.is_set():
@@ -743,9 +748,15 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             cards = {pool.submit(read_card_of, row, likely(row) if rows_of_step is later else None): row
                      for row in rows_of_step}
             for card in as_completed(cards):
-                if card.result() is None:
+                try:
+                    outcome = card.result()
+                except Exception as error:   # noqa: BLE001 - whatever it is, the cards that were read are kept
+                    failure = failure or error
+                    ending.set()
                     continue
-                result, turned, problem = card.result()
+                if outcome is None:
+                    continue
+                result, turned, problem = outcome
                 card_id = cards[card]["card_id"]
                 if result is None:
                     unread.append(problem)
@@ -765,6 +776,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         ending.set()
         pool.shutdown(wait=True)
         current = save(pending, last=True)
+    if failure is not None:
+        raise failure
 
     alerts = [row for row in current if row.get(ALERT_COLUMN) and (batch is None or row["batch"] == batch)]
     if unread:

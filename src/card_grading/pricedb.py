@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -510,31 +511,39 @@ class _LazyMap:
         return value
 
 
-class SqliteGuide:
-    """SQLite-backed price guide with the same ``.cards`` and ``.sets`` interface as ``prices._Guide``."""
+class _SqliteView:
+    """One connection to ``prices.db`` that several threads may ask at once.
+
+    The cards are read by several threads at a time (see ``identify.identify_library``), and each
+    of them holds what it reads against the checklist. A connection of ``sqlite3`` is not to be
+    used by two threads at the same moment: a scan of 26 cards ended with "InterfaceError: bad
+    parameter or other API misuse" after 86 cards, when two threads asked for a card number at
+    once. So everything that touches the connection, and what was looked up before, is done
+    under the view's lock.
+    """
 
     def __init__(self, library: Path):
         self.library = library
         self._conn: sqlite3.Connection | None = None
-        self._cache_cards: dict[tuple[str, str, str], list[dict]] = {}
-        self._cache_sets: dict[tuple[str, str], bool] = {}
-        self._has_db = ensure_synced(library, sync_guide=True, sync_checklist=False)
-        self.cards = _LazyMap(self._get_card)
-        self.sets = _LazyMap(self._has_set, self._has_set)
+        self._lock = threading.RLock()
 
-    def _connection(self) -> sqlite3.Connection:
+    def _query(self, sql: str, parameters: tuple) -> list[dict]:
+        """The rows that a query gives. Call it with the lock held."""
         if self._conn is None:
             self._conn = _connect(self.library, check_same_thread=False)
-        return self._conn
+        return [dict(row) for row in self._conn.execute(sql, parameters).fetchall()]
 
     def close(self) -> None:
-        conn = getattr(self, "_conn", None)
-        if conn is not None:
-            self._conn = None
-            with contextlib.suppress(sqlite3.Error):
-                conn.close()
+        lock = getattr(self, "_lock", None)
+        if lock is None:   # it never got as far as having a connection
+            return
+        with lock:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
 
-    def __enter__(self) -> SqliteGuide:
+    def __enter__(self):
         return self
 
     def __exit__(self, *exc) -> None:
@@ -543,39 +552,50 @@ class SqliteGuide:
     def __del__(self) -> None:
         self.close()
 
+
+class SqliteGuide(_SqliteView):
+    """SQLite-backed price guide with the same ``.cards`` and ``.sets`` interface as ``prices._Guide``."""
+
+    def __init__(self, library: Path):
+        super().__init__(library)
+        self._cache_cards: dict[tuple[str, str, str], list[dict]] = {}
+        self._cache_sets: dict[tuple[str, str], bool] = {}
+        self._has_db = ensure_synced(library, sync_guide=True, sync_checklist=False)
+        self.cards = _LazyMap(self._get_card)
+        self.sets = _LazyMap(self._has_set, self._has_set)
+
     def _get_card(self, key: tuple[str, str, str]) -> list[dict] | None:
         if not self._has_db:
             return None
-        if key not in self._cache_cards:
-            rows = self._connection().execute(
-                """SELECT year, brand, card_number, player,
-                          price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
-                          source, as_of
-                   FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?
-                   ORDER BY id""",
-                key,
-            ).fetchall()
-            self._cache_cards[key] = [dict(row) for row in rows]
-        return self._cache_cards[key] or None
+        with self._lock:
+            if key not in self._cache_cards:
+                self._cache_cards[key] = self._query(
+                    """SELECT year, brand, card_number, player,
+                              price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
+                              source, as_of
+                       FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?
+                       ORDER BY id""",
+                    key,
+                )
+            return self._cache_cards[key] or None
 
     def _has_set(self, set_key: tuple[str, str]) -> bool:
         if not self._has_db:
             return False
-        if set_key not in self._cache_sets:
-            found = self._connection().execute(
-                "SELECT 1 FROM guide WHERE year = ? AND brand_key = ? LIMIT 1",
-                set_key,
-            ).fetchone()
-            self._cache_sets[set_key] = found is not None
-        return self._cache_sets[set_key]
+        with self._lock:
+            if set_key not in self._cache_sets:
+                self._cache_sets[set_key] = bool(self._query(
+                    "SELECT 1 FROM guide WHERE year = ? AND brand_key = ? LIMIT 1",
+                    set_key,
+                ))
+            return self._cache_sets[set_key]
 
 
-class SqliteChecklist:
+class SqliteChecklist(_SqliteView):
     """SQLite-backed checklist exposing the same ``.cards``, ``.sets``, and ``.numbered`` interface."""
 
     def __init__(self, library: Path):
-        self.library = library
-        self._conn: sqlite3.Connection | None = None
+        super().__init__(library)
         self._cache_sets: dict[tuple[str, str], list[dict]] = {}
         self._cache_cards: dict[tuple[str, str, str], dict | None] = {}
         self._cache_numbered: dict[str, list[dict]] = {}
@@ -584,41 +604,20 @@ class SqliteChecklist:
         self.sets = _LazyMap(self._get_set, self._has_set)
         self.numbered = _LazyMap(self._get_numbered)
 
-    def _connection(self) -> sqlite3.Connection:
-        if self._conn is None:
-            self._conn = _connect(self.library, check_same_thread=False)
-        return self._conn
-
-    def close(self) -> None:
-        conn = getattr(self, "_conn", None)
-        if conn is not None:
-            self._conn = None
-            with contextlib.suppress(sqlite3.Error):
-                conn.close()
-
-    def __enter__(self) -> SqliteChecklist:
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
     def _get_set(self, set_key: tuple[str, str]) -> list[dict] | None:
         if not self._has_db:
             return None
-        if set_key not in self._cache_sets:
-            rows = self._connection().execute(
-                """SELECT year, brand, card_number, player, source, as_of
-                   FROM checklist WHERE year = ? AND brand_key = ?""",
-                set_key,
-            ).fetchall()
-            loaded = [dict(row) for row in rows]
-            self._cache_sets[set_key] = loaded
-            for entry in loaded:
-                self._cache_cards[card_key(entry)] = entry
-        return self._cache_sets[set_key] or None
+        with self._lock:
+            if set_key not in self._cache_sets:
+                loaded = self._query(
+                    """SELECT year, brand, card_number, player, source, as_of
+                       FROM checklist WHERE year = ? AND brand_key = ?""",
+                    set_key,
+                )
+                self._cache_sets[set_key] = loaded
+                for entry in loaded:
+                    self._cache_cards[card_key(entry)] = entry
+            return self._cache_sets[set_key] or None
 
     def _has_set(self, set_key: tuple[str, str]) -> bool:
         return self._get_set(set_key) is not None
@@ -626,30 +625,31 @@ class SqliteChecklist:
     def _get_card(self, key: tuple[str, str, str]) -> dict | None:
         if not self._has_db:
             return None
-        if key not in self._cache_cards:
-            # Loading the whole set populates cache for subsequent cards in the same set
-            if key[:2] in self._cache_sets:
-                self._cache_cards[key] = None
-            else:
-                row = self._connection().execute(
-                    """SELECT year, brand, card_number, player, source, as_of
-                       FROM checklist WHERE year = ? AND brand_key = ? AND number_key = ?""",
-                    key,
-                ).fetchone()
-                self._cache_cards[key] = dict(row) if row else None
-        return self._cache_cards[key]
+        with self._lock:
+            if key not in self._cache_cards:
+                # Loading the whole set populates cache for subsequent cards in the same set
+                if key[:2] in self._cache_sets:
+                    self._cache_cards[key] = None
+                else:
+                    rows = self._query(
+                        """SELECT year, brand, card_number, player, source, as_of
+                           FROM checklist WHERE year = ? AND brand_key = ? AND number_key = ?""",
+                        key,
+                    )
+                    self._cache_cards[key] = rows[0] if rows else None
+            return self._cache_cards[key]
 
     def _get_numbered(self, number_key: str) -> list[dict] | None:
         if not self._has_db:
             return None
-        if number_key not in self._cache_numbered:
-            rows = self._connection().execute(
-                """SELECT year, brand, card_number, player, source, as_of
-                   FROM checklist WHERE number_key = ?""",
-                (number_key,),
-            ).fetchall()
-            self._cache_numbered[number_key] = [dict(row) for row in rows]
-        return self._cache_numbered[number_key] or None
+        with self._lock:
+            if number_key not in self._cache_numbered:
+                self._cache_numbered[number_key] = self._query(
+                    """SELECT year, brand, card_number, player, source, as_of
+                       FROM checklist WHERE number_key = ?""",
+                    (number_key,),
+                )
+            return self._cache_numbered[number_key] or None
 
 
 def stats(library: Path) -> dict:

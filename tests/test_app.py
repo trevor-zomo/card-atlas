@@ -381,8 +381,43 @@ def test_a_scan_is_kept_when_the_cards_cannot_be_read_afterwards(server, library
     job = wait_for_job(server)
     assert job["state"] == "done" and job["message"].startswith("1 card added to box02")
     assert "1 card could not be read yet, as the card readers did not answer" in job["message"]
+    assert job["problem"] == "1 card could not be read: the card readers did not answer"
     _, rows = app.read_catalogue(library)
     assert len(rows) == 4 and not rows[3].get("card_code") and not rows[3].get("identify_note")   # for the next time
+
+
+def test_reading_that_goes_wrong_leaves_the_cards_unread_and_the_rest_is_done(server, library, monkeypatch):
+    """A scan of 26 cards ended "failed: InterfaceError" while its cards were read, and nothing was priced."""
+    import sqlite3
+
+    from card_grading import sets
+    sets.add_set(library, "1981", "Fleer", ["Nolan Ryan #57|12.00|50.00|363.64"])
+
+    def read(row, *args, **more):
+        if row["card_id"] != "box01-0001":
+            raise sqlite3.InterfaceError("bad parameter or other API misuse")
+        return identify.identity({"player": "NOLAN RYAN"}, {"player": "NOLAN RYAN", "team": "A", "card_number": "57",
+                                                            "year": "1981", "brand": "FLEER"}), False, ""
+
+    monkeypatch.setattr(identify, "_identify_row", read)
+    monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
+    assert call(server + "/api/process", {"url": "http://localhost:1"})[0] == 200
+    job = wait_for_job(server)
+
+    # the job goes on to the prices, and says what went wrong: it is not shown as a success
+    assert job["state"] == "done" and "prices found for 1 of 1" in job["message"]
+    assert job["problem"] == ("2 cards could not be read: reading the cards stopped with InterfaceError: "
+                              "bad parameter or other API misuse")
+    assert "InterfaceError" in "".join(job["log"])
+    _, rows = app.read_catalogue(library)
+    assert (rows[0]["card_code"], rows[0]["price_ungraded"]) == ("1981-FLEER-57-RYAN", "12.00")
+    assert not any(row.get("card_code") or row.get("identify_note") for row in rows[1:])   # for the next time
+
+    # a job that did all it had to do has no problem
+    monkeypatch.setattr(identify, "_identify_row", lambda row, *args, **more: (
+        dict.fromkeys(identify.IDENTITY_COLUMNS, "") | {"identify_note": "nothing could be read"}, False, ""))
+    call(server + "/api/process", {"url": "http://localhost:1"})
+    assert wait_for_job(server)["problem"] == ""
 
 
 def test_a_second_look_is_joined_to_its_first_scan_and_measured_with_it(server, library, tmp_path, monkeypatch):
