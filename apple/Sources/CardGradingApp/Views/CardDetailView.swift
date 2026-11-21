@@ -275,7 +275,7 @@ struct CardDetailView: View {
 
     private func cardHeaderStrip(_ card: Card) -> some View {
         let triage = CardLogic.triageStatus(of: card)
-        let worth = CardLogic.worth(card)
+        let worth = card.worthAmount
         let meta = [
             CardLogic.displaySubtitle(card),
             card.team.isEmpty ? nil : card.team,
@@ -835,13 +835,18 @@ struct CardDetailView: View {
             }
             return nil
         }()
+        // The gauges only show the split; the grade the centring allows is the server's.
+        let gaugeTint: Color = {
+            guard let g = Int(card.centringGrade) else { return AppColors.info }
+            return g >= 10 ? AppColors.accent : (g >= 9 ? AppColors.gold : AppColors.warn)
+        }()
 
         return SectionCard {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Centring Gauges")
                         .font(.headline)
-                    Text("PSA 10 front standard: 60/40 or better")
+                    Text("Border widths measured on the front scan")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -892,7 +897,8 @@ struct CardDetailView: View {
                             leadingTag: "L",
                             trailingTag: "R",
                             firstPercent: lr.0,
-                            secondPercent: lr.1
+                            secondPercent: lr.1,
+                            tint: gaugeTint
                         )
                     }
                     if let tb = tbSplit {
@@ -901,7 +907,8 @@ struct CardDetailView: View {
                             leadingTag: "T",
                             trailingTag: "B",
                             firstPercent: tb.0,
-                            secondPercent: tb.1
+                            secondPercent: tb.1,
+                            tint: gaugeTint
                         )
                     }
                 }
@@ -926,7 +933,8 @@ struct CardDetailView: View {
     // MARK: - Value & ROI Ladder
 
     private func valueLadderSection(_ card: Card) -> some View {
-        let steps = CardLogic.valueLadder(for: card, settings: store.state.settings)
+        // Every row, its price, its net and its marks come from the server as they are.
+        let rows = card.ladder
         let query = [card.year, card.brand, card.cardNumber.isEmpty ? nil : "#\(card.cardNumber)", card.player]
             .compactMap { ($0?.isEmpty == false) ? $0 : nil }
             .joined(separator: " ")
@@ -943,17 +951,19 @@ struct CardDetailView: View {
                 Spacer()
             }
 
-            if steps.isEmpty {
+            if rows.isEmpty {
                 Text("No pricing tiers available for this card yet. Edit Details to enter comps or run pricing from Tools.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
                 VStack(spacing: 6) {
-                    ForEach(steps, id: \.id) { step in
-                        valueLadderRow(step)
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        valueLadderRow(row)
                     }
                 }
             }
+
+            gradingVerdict(card)
 
             if !query.isEmpty,
                let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
@@ -982,53 +992,74 @@ struct CardDetailView: View {
         }
     }
 
-    private func valueLadderRow(_ step: ValueLadderStep) -> some View {
+    /// What the server concludes about grading this card, in its own figures.
+    @ViewBuilder
+    private func gradingVerdict(_ card: Card) -> some View {
+        if card.worthGrading, let gain = card.gradingGainAmount {
+            NoticeBanner(
+                text: "Worth grading: \(CollectorStyle.signedMoney(gain)) after the fee"
+                    + (card.judgedGrade.isEmpty ? "" : " at PSA \(card.judgedGrade)"),
+                tone: .good
+            )
+        } else if card.longShot, let gain = card.longGainAmount {
+            NoticeBanner(
+                text: "Pays only in a top grade: \(CollectorStyle.signedMoney(gain)) after the fee"
+                    + (card.longGrade.isEmpty ? "" : " at PSA \(card.longGrade)"),
+                tone: .gold
+            )
+        } else if !card.gradingNote.isEmpty {
+            NoticeBanner(text: "Grading: \(card.gradingNote)", tone: .neutral)
+        }
+    }
+
+    private func valueLadderRow(_ row: LadderRow) -> some View {
         let highlightColor: Color? = {
-            if step.isJudgedTarget { return AppColors.accent }
-            if step.isUpsideTarget { return AppColors.gold }
+            if row.isJudged { return AppColors.accent }
+            if row.isLong { return AppColors.gold }
             return nil
         }()
+        let price = CardLogic.amount(row.price)
+        let net = CardLogic.amount(row.net)
 
         return HStack(spacing: 10) {
             HStack(spacing: 6) {
-                Text(step.label)
+                Text(row.label)
                     .font(.system(.subheadline, design: .rounded).weight(highlightColor != nil ? .bold : .semibold))
-                    .foregroundStyle(step.isAchievableByScan || step.grade == nil ? .primary : .secondary)
+                    .foregroundStyle(row.ruledOut ? .secondary : .primary)
                     .frame(width: 62, alignment: .leading)
 
-                if step.isJudgedTarget {
+                if row.isJudged {
                     PillBadge(text: "Target", tone: .good, compact: true)
-                } else if step.isUpsideTarget {
-                    PillBadge(text: "Upside", tone: .gold, compact: true)
+                } else if row.isLong {
+                    PillBadge(text: "Long shot", tone: .gold, compact: true)
                 }
 
-                if step.grade != nil && !step.isAchievableByScan {
-                    PillBadge(text: "Scan cap", tone: .neutral, compact: true)
+                if row.ruledOut {
+                    PillBadge(text: "Ruled out", tone: .neutral, compact: true)
                 }
             }
 
             Spacer(minLength: 4)
 
-            Text(CardLogic.formatMoney(step.price))
+            Text(price.map(CardLogic.formatMoney) ?? "\u{2014}")
                 .font(.system(.subheadline, design: .rounded).weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
 
             Group {
-                if let net = step.netGain {
-                    let isStrong = net >= store.state.settings.minGain
+                if let net {
                     let isPositive = net >= 0
                     Text(CollectorStyle.signedMoney(net))
-                        .font(.system(.caption, design: .rounded).weight(isStrong ? .bold : .semibold).monospacedDigit())
+                        .font(.system(.caption, design: .rounded).weight(highlightColor != nil ? .bold : .semibold).monospacedDigit())
                         .foregroundStyle(isPositive ? AppColors.accent : AppColors.alert)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(
-                            (isPositive ? AppColors.accent : AppColors.alert).opacity(isStrong ? 0.16 : 0.10),
+                            (isPositive ? AppColors.accent : AppColors.alert).opacity(highlightColor != nil ? 0.16 : 0.10),
                             in: Capsule()
                         )
                         .frame(minWidth: 78, alignment: .trailing)
                 } else {
-                    Text("Raw")
+                    Text(row.isRaw ? "Raw" : "\u{2014}")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .frame(minWidth: 78, alignment: .trailing)
@@ -1235,23 +1266,8 @@ private struct CenteringGaugeBar: View {
     let trailingTag: String
     let firstPercent: Double
     let secondPercent: Double
-
-    private var worstPercent: Double {
-        max(firstPercent, secondPercent)
-    }
-
-    private var statusInfo: (label: String, color: Color) {
-        if worstPercent <= 60.5 {
-            return ("PSA 10 Target", AppColors.accent)
-        }
-        if worstPercent <= 65.5 {
-            return ("PSA 9 Range", AppColors.gold)
-        }
-        if worstPercent <= 70.5 {
-            return ("PSA 8 Range", AppColors.warn)
-        }
-        return ("Off-Center", AppColors.alert)
-    }
+    /// Follows the centring grade the server allows. The bar shows the split and judges nothing.
+    let tint: Color
 
     var body: some View {
         let clampedPos = min(0.95, max(0.05, firstPercent / 100.0))
@@ -1265,19 +1281,11 @@ private struct CenteringGaugeBar: View {
                 Text("\(Int(firstPercent.rounded())) / \(Int(secondPercent.rounded()))")
                     .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
                     .foregroundStyle(.primary)
-                Text(statusInfo.label)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(statusInfo.color)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(statusInfo.color.opacity(0.13), in: Capsule())
             }
 
             GeometryReader { proxy in
                 let width = proxy.size.width
                 let trackHeight: CGFloat = 10
-                let psa10Start = width * 0.40
-                let psa10Width = width * 0.20
                 let indicatorX = width * clampedPos
 
                 ZStack(alignment: .leading) {
@@ -1285,22 +1293,6 @@ private struct CenteringGaugeBar: View {
                     Capsule()
                         .fill(AppColors.chipBackground)
                         .frame(height: trackHeight)
-
-                    // Shaded PSA 10 window (40% - 60%)
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(AppColors.accent.opacity(0.24))
-                        .frame(width: psa10Width, height: trackHeight)
-                        .offset(x: psa10Start)
-
-                    // 40% & 60% target markers
-                    Rectangle()
-                        .fill(AppColors.accent.opacity(0.65))
-                        .frame(width: 1.2, height: 14)
-                        .offset(x: psa10Start)
-                    Rectangle()
-                        .fill(AppColors.accent.opacity(0.65))
-                        .frame(width: 1.2, height: 14)
-                        .offset(x: psa10Start + psa10Width)
 
                     // Center 50/50 hairline
                     Rectangle()
@@ -1310,12 +1302,12 @@ private struct CenteringGaugeBar: View {
 
                     // Measured indicator knob
                     Circle()
-                        .fill(statusInfo.color)
+                        .fill(tint)
                         .frame(width: 16, height: 16)
                         .overlay {
                             Circle().strokeBorder(Color.white, lineWidth: 2)
                         }
-                        .shadow(color: statusInfo.color.opacity(0.45), radius: 4, y: 1)
+                        .shadow(color: tint.opacity(0.45), radius: 4, y: 1)
                         .offset(x: max(0, min(width - 16, indicatorX - 8)))
                 }
                 .frame(height: 18)
@@ -1326,10 +1318,6 @@ private struct CenteringGaugeBar: View {
                 Text("\(leadingTag) \(Int(firstPercent.rounded()))%")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Spacer()
-                Text("60/40 PSA 10 Zone")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(AppColors.accent.opacity(0.85))
                 Spacer()
                 Text("\(trailingTag) \(Int(secondPercent.rounded()))%")
                     .font(.caption2.monospacedDigit())

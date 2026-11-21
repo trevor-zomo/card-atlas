@@ -82,6 +82,13 @@ public struct AppState: Codable, Sendable, Equatable {
     public var failedScans: [FailedScan]
     public var defaults: ServerDefaults
 
+    // What the server works out for the whole library. Each is `nil` (or 0) when the server
+    // does not send it, which is how a server that has not been updated yet answers.
+    public var reader: ReaderStatus?
+    public var totals: LibraryTotals?
+    public var submission: SubmissionTotals?
+    public var staleMeasurements: Int
+
     public static let empty = AppState(
         library: "",
         cards: [],
@@ -96,8 +103,10 @@ public struct AppState: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case library, cards, settings, sets, job, scanner, defaults
+        case reader, totals, submission
         case priceDb = "price_db"
         case failedScans = "failed_scans"
+        case staleMeasurements = "stale_measurements"
     }
 
     public init(
@@ -109,7 +118,11 @@ public struct AppState: Codable, Sendable, Equatable {
         job: JobStatus?,
         scanner: Bool,
         failedScans: [FailedScan],
-        defaults: ServerDefaults
+        defaults: ServerDefaults,
+        reader: ReaderStatus? = nil,
+        totals: LibraryTotals? = nil,
+        submission: SubmissionTotals? = nil,
+        staleMeasurements: Int = 0
     ) {
         self.library = library
         self.cards = cards
@@ -120,6 +133,10 @@ public struct AppState: Codable, Sendable, Equatable {
         self.scanner = scanner
         self.failedScans = failedScans
         self.defaults = defaults
+        self.reader = reader
+        self.totals = totals
+        self.submission = submission
+        self.staleMeasurements = staleMeasurements
     }
 
     public init(from decoder: Decoder) throws {
@@ -133,6 +150,103 @@ public struct AppState: Codable, Sendable, Equatable {
         scanner = (try? c.decode(Bool.self, forKey: .scanner)) ?? false
         failedScans = (try? c.decode([FailedScan].self, forKey: .failedScans)) ?? []
         defaults = (try? c.decode(ServerDefaults.self, forKey: .defaults)) ?? .defaults
+        reader = try? c.decodeIfPresent(ReaderStatus.self, forKey: .reader)
+        totals = try? c.decodeIfPresent(LibraryTotals.self, forKey: .totals)
+        submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)
+        staleMeasurements = c.decodeFlexibleInt(.staleMeasurements) ?? 0
+    }
+}
+
+/// The card reader (the vision model server) as the library's server last saw it.
+public struct ReaderStatus: Codable, Sendable, Equatable {
+    public var url: String
+    public var model: String
+    /// `nil` until the server has checked the reader.
+    public var reachable: Bool?
+    public var detail: String
+    public var checkedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case url, model, reachable, detail
+        case checkedAt = "checked_at"
+    }
+
+    public init(
+        url: String = "",
+        model: String = "",
+        reachable: Bool? = nil,
+        detail: String = "",
+        checkedAt: String = ""
+    ) {
+        self.url = url
+        self.model = model
+        self.reachable = reachable
+        self.detail = detail
+        self.checkedAt = checkedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = c.decodeFlexibleString(.url)
+        model = c.decodeFlexibleString(.model)
+        reachable = try? c.decodeIfPresent(Bool.self, forKey: .reachable)
+        detail = c.decodeFlexibleString(.detail)
+        checkedAt = c.decodeFlexibleString(.checkedAt)
+    }
+}
+
+/// The library's card count and value, as the server adds them up.
+public struct LibraryTotals: Codable, Sendable, Equatable {
+    public var cards: Int
+    public var value: String
+
+    public init(cards: Int = 0, value: String = "") {
+        self.cards = cards
+        self.value = value
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cards = c.decodeFlexibleInt(.cards) ?? 0
+        value = c.decodeFlexibleString(.value)
+    }
+}
+
+/// The server's sums for the cards with triage "submit".
+public struct SubmissionTotals: Codable, Sendable, Equatable {
+    public var cards: Int
+    public var fees: String
+    public var rawValue: String
+    public var gradedValue: String
+    public var net: String
+
+    enum CodingKeys: String, CodingKey {
+        case cards, fees, net
+        case rawValue = "raw_value"
+        case gradedValue = "graded_value"
+    }
+
+    public init(
+        cards: Int = 0,
+        fees: String = "",
+        rawValue: String = "",
+        gradedValue: String = "",
+        net: String = ""
+    ) {
+        self.cards = cards
+        self.fees = fees
+        self.rawValue = rawValue
+        self.gradedValue = gradedValue
+        self.net = net
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cards = c.decodeFlexibleInt(.cards) ?? 0
+        fees = c.decodeFlexibleString(.fees)
+        rawValue = c.decodeFlexibleString(.rawValue)
+        gradedValue = c.decodeFlexibleString(.gradedValue)
+        net = c.decodeFlexibleString(.net)
     }
 }
 
@@ -142,6 +256,9 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
     public var keepValue: Double
     public var auto: Bool
     public var notify: Bool
+    /// The card reader's address (one or more, comma separated) and its model name.
+    public var readerURL: String
+    public var readerModel: String
 
     public static let defaults = LibrarySettings(
         fee: 25.0,
@@ -155,14 +272,26 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
         case fee, auto, notify
         case minGain = "min_gain"
         case keepValue = "keep_value"
+        case readerURL = "reader_url"
+        case readerModel = "reader_model"
     }
 
-    public init(fee: Double, minGain: Double, keepValue: Double, auto: Bool, notify: Bool) {
+    public init(
+        fee: Double,
+        minGain: Double,
+        keepValue: Double,
+        auto: Bool,
+        notify: Bool,
+        readerURL: String = "",
+        readerModel: String = ""
+    ) {
         self.fee = fee
         self.minGain = minGain
         self.keepValue = keepValue
         self.auto = auto
         self.notify = notify
+        self.readerURL = readerURL
+        self.readerModel = readerModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -172,6 +301,8 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
         keepValue = (try? c.decode(Double.self, forKey: .keepValue)) ?? 5.0
         auto = (try? c.decode(Bool.self, forKey: .auto)) ?? true
         notify = (try? c.decode(Bool.self, forKey: .notify)) ?? true
+        readerURL = c.decodeFlexibleString(.readerURL)
+        readerModel = c.decodeFlexibleString(.readerModel)
     }
 }
 
@@ -254,10 +385,17 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var message: String
     public var log: [String]
     public var cancellable: Bool
+    /// What went wrong in a job that still finished, such as cards left unread; "" otherwise.
+    public var problem: String
 
     public var isRunning: Bool { state == "running" }
     public var isFailed: Bool { state == "failed" }
     public var isDone: Bool { state == "done" }
+
+    /// The job is over and did not fail outright, but part of it did.
+    public var finishedWithProblem: Bool {
+        !isRunning && !isFailed && !problem.isEmpty
+    }
 
     public var latestLogLine: String {
         (log.last ?? "").split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
@@ -276,13 +414,22 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         return min(1.0, max(0.0, done / total))
     }
 
-    public init(number: Int, name: String, state: String, message: String, log: [String], cancellable: Bool) {
+    public init(
+        number: Int,
+        name: String,
+        state: String,
+        message: String,
+        log: [String],
+        cancellable: Bool,
+        problem: String = ""
+    ) {
         self.number = number
         self.name = name
         self.state = state
         self.message = message
         self.log = log
         self.cancellable = cancellable
+        self.problem = problem
     }
 
     public init(from decoder: Decoder) throws {
@@ -293,6 +440,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         message = c.decodeFlexibleString(.message)
         log = (try? c.decode([String].self, forKey: .log)) ?? []
         cancellable = (try? c.decode(Bool.self, forKey: .cancellable)) ?? false
+        problem = c.decodeFlexibleString(.problem).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -558,9 +706,24 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var loadPlace: Int?
     public var loadSize: Int?
 
+    // What the server says about reading and grading the card. Money is a string with two
+    // decimals, "" when there is none. All of it is empty or false from a server that does
+    // not send it yet.
+    public var unread: Bool
+    public var needsLook: Bool
+    public var worth: String
+    public var gradingGain: String
+    public var worthGrading: Bool
+    public var longGain: String
+    public var longShot: Bool
+    public var gradingNote: String
+    public var cornersSeen: String
+    public var closerLook: String
+    public var ladder: [LadderRow]
+
     enum CodingKeys: String, CodingKey {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
-        case value, rarity, category, triage
+        case value, rarity, category, triage, unread, worth, ladder
         case cardId = "card_id"
         case frontFile = "front_file"
         case backFile = "back_file"
@@ -601,6 +764,14 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case setAside = "set_aside"
         case loadPlace = "load_place"
         case loadSize = "load_size"
+        case needsLook = "needs_look"
+        case gradingGain = "grading_gain"
+        case worthGrading = "worth_grading"
+        case longGain = "long_gain"
+        case longShot = "long_shot"
+        case gradingNote = "grading_note"
+        case cornersSeen = "corners_seen"
+        case closerLook = "closer_look"
     }
 
     public init(
@@ -659,7 +830,18 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         longPrice: String = "",
         setAside: String = "",
         loadPlace: Int? = nil,
-        loadSize: Int? = nil
+        loadSize: Int? = nil,
+        unread: Bool = false,
+        needsLook: Bool = false,
+        worth: String = "",
+        gradingGain: String = "",
+        worthGrading: Bool = false,
+        longGain: String = "",
+        longShot: Bool = false,
+        gradingNote: String = "",
+        cornersSeen: String = "",
+        closerLook: String = "",
+        ladder: [LadderRow] = []
     ) {
         self.cardId = cardId
         self.batch = batch
@@ -717,6 +899,17 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         self.setAside = setAside
         self.loadPlace = loadPlace
         self.loadSize = loadSize
+        self.unread = unread
+        self.needsLook = needsLook
+        self.worth = worth
+        self.gradingGain = gradingGain
+        self.worthGrading = worthGrading
+        self.longGain = longGain
+        self.longShot = longShot
+        self.gradingNote = gradingNote
+        self.cornersSeen = cornersSeen
+        self.closerLook = closerLook
+        self.ladder = ladder
     }
 
     public init(from decoder: Decoder) throws {
@@ -777,6 +970,58 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         setAside = c.decodeFlexibleString(.setAside)
         loadPlace = c.decodeFlexibleInt(.loadPlace)
         loadSize = c.decodeFlexibleInt(.loadSize)
+        unread = c.decodeFlexibleBool(.unread, default: false)
+        needsLook = c.decodeFlexibleBool(.needsLook, default: false)
+        worth = c.decodeFlexibleString(.worth)
+        gradingGain = c.decodeFlexibleString(.gradingGain)
+        worthGrading = c.decodeFlexibleBool(.worthGrading, default: false)
+        longGain = c.decodeFlexibleString(.longGain)
+        longShot = c.decodeFlexibleBool(.longShot, default: false)
+        gradingNote = c.decodeFlexibleString(.gradingNote)
+        cornersSeen = c.decodeFlexibleString(.cornersSeen)
+        closerLook = c.decodeFlexibleString(.closerLook)
+        ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
+    }
+}
+
+/// One row of a card's price ladder, in the order the server sends them.
+public struct LadderRow: Codable, Sendable, Equatable, Identifiable {
+    /// "raw", or a PSA grade from "6" to "10".
+    public var grade: String
+    public var price: String
+    /// What the grade earns after the fee; "" for the raw row or when there is no price.
+    public var net: String
+    /// "judged" for the grade the card is judged by, "long" for one grade higher, else "".
+    public var mark: String
+    /// The scans rule this grade out.
+    public var ruledOut: Bool
+
+    public var id: String { grade }
+    public var isRaw: Bool { grade.lowercased() == "raw" }
+    public var isJudged: Bool { mark == "judged" }
+    public var isLong: Bool { mark == "long" }
+    public var label: String { isRaw ? "Raw" : "PSA \(grade)" }
+
+    enum CodingKeys: String, CodingKey {
+        case grade, price, net, mark
+        case ruledOut = "ruled_out"
+    }
+
+    public init(grade: String, price: String = "", net: String = "", mark: String = "", ruledOut: Bool = false) {
+        self.grade = grade
+        self.price = price
+        self.net = net
+        self.mark = mark
+        self.ruledOut = ruledOut
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        grade = c.decodeFlexibleString(.grade)
+        price = c.decodeFlexibleString(.price)
+        net = c.decodeFlexibleString(.net)
+        mark = c.decodeFlexibleString(.mark)
+        ruledOut = c.decodeFlexibleBool(.ruledOut, default: false)
     }
 }
 

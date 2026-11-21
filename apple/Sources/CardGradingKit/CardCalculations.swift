@@ -74,37 +74,6 @@ public enum CardSort: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct ValueLadderStep: Identifiable, Sendable, Equatable {
-    public var id: String
-    public var grade: Int?
-    public var label: String
-    public var price: Double
-    public var netGain: Double?
-    public var isJudgedTarget: Bool
-    public var isUpsideTarget: Bool
-    public var isAchievableByScan: Bool
-
-    public init(
-        id: String,
-        grade: Int?,
-        label: String,
-        price: Double,
-        netGain: Double?,
-        isJudgedTarget: Bool,
-        isUpsideTarget: Bool,
-        isAchievableByScan: Bool
-    ) {
-        self.id = id
-        self.grade = grade
-        self.label = label
-        self.price = price
-        self.netGain = netGain
-        self.isJudgedTarget = isJudgedTarget
-        self.isUpsideTarget = isUpsideTarget
-        self.isAchievableByScan = isAchievableByScan
-    }
-}
-
 public struct ActiveSetFilter: Equatable, Sendable {
     public var year: String
     public var brand: String
@@ -166,10 +135,9 @@ public enum CardLogic {
         !card.sameAs.isEmpty && card.duplicate.isEmpty
     }
 
-    public static func worth(_ card: Card) -> Double {
-        if let v = Double(card.value), v > 0 { return v }
-        if let p = Double(card.priceUngraded), p > 0 { return p }
-        return 0
+    /// Reads a money string from the server ("12.00"); `nil` when it is empty.
+    public static func amount(_ money: String) -> Double? {
+        Double(money.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     public static func bestPricedGrade(_ card: Card) -> Int? {
@@ -204,115 +172,8 @@ public enum CardLogic {
         return (first / total, second / total)
     }
 
-    private static func scanAchievableCeiling(for card: Card) -> Int {
-        let inferredCentering: Int? = {
-            if let cg = Int(card.centringGrade) { return cg }
-            guard let worst = Double(card.centeringWorst), worst > 0 else { return nil }
-            if worst <= 60 { return 10 }
-            if worst <= 65 { return 9 }
-            if worst <= 70 { return 8 }
-            if worst <= 75 { return 7 }
-            if worst <= 80 { return 6 }
-            if worst <= 85 { return 5 }
-            return 4
-        }()
-        let limits = [
-            Int(card.scanGrade),
-            inferredCentering,
-            Int(card.conditionGrade),
-        ].compactMap { $0 }
-        return limits.min() ?? 10
-    }
-
-    public static func valueLadder(for card: Card, settings: LibrarySettings) -> [ValueLadderStep] {
-        var steps: [ValueLadderStep] = []
-        let totalCost = costs(card, settings: settings)
-        let judgedTarget = Int(card.judgedGrade)
-        let upsideTarget = Int(card.longGrade)
-        let maxScanGrade = scanAchievableCeiling(for: card)
-
-        if let rawPrice = Double(card.priceUngraded), rawPrice > 0 {
-            steps.append(ValueLadderStep(
-                id: "raw",
-                grade: nil,
-                label: "Raw",
-                price: rawPrice,
-                netGain: nil,
-                isJudgedTarget: false,
-                isUpsideTarget: false,
-                isAchievableByScan: true
-            ))
-        }
-
-        func priceForGrade(_ grade: Int, field: String) -> Double? {
-            if let p = Double(field), p > 0 { return p }
-            if judgedTarget == grade, let p = Double(card.judgedPrice), p > 0 { return p }
-            if Int(card.longGrade) == grade, let p = Double(card.longPrice), p > 0 { return p }
-            return nil
-        }
-
-        let gradedEntries: [(Int, String)] = [
-            (6, card.pricePsa6),
-            (7, card.pricePsa7),
-            (8, card.pricePsa8),
-            (9, card.pricePsa9),
-            (10, card.pricePsa10),
-        ]
-
-        for (grade, field) in gradedEntries {
-            guard let price = priceForGrade(grade, field: field) else { continue }
-            steps.append(ValueLadderStep(
-                id: "psa\(grade)",
-                grade: grade,
-                label: "PSA \(grade)",
-                price: price,
-                netGain: price - totalCost,
-                isJudgedTarget: judgedTarget == grade,
-                isUpsideTarget: upsideTarget == grade,
-                isAchievableByScan: grade <= maxScanGrade
-            ))
-        }
-
-        return steps
-    }
-
     public static func hasAnyPrice(_ card: Card) -> Bool {
         bestPricedGrade(card) != nil || (Double(card.priceUngraded) ?? 0) > 0
-    }
-
-    public static func costs(_ card: Card, settings: LibrarySettings) -> Double {
-        (Double(card.priceUngraded) ?? 0) + settings.fee
-    }
-
-    public static func gain(_ card: Card, settings: LibrarySettings) -> Double? {
-        guard let judged = Double(card.judgedPrice), judged > 0 else { return nil }
-        return judged - costs(card, settings: settings)
-    }
-
-    public static func isWorthGrading(_ card: Card, settings: LibrarySettings) -> Bool {
-        guard let g = gain(card, settings: settings) else { return false }
-        return g >= settings.minGain
-    }
-
-    public static func longShotGain(_ card: Card, settings: LibrarySettings) -> Double? {
-        guard let price = Double(card.longPrice), price > 0 else { return nil }
-        return price - costs(card, settings: settings)
-    }
-
-    public static func isLongShot(_ card: Card, settings: LibrarySettings) -> Bool {
-        guard !isWorthGrading(card, settings: settings),
-              let g = longShotGain(card, settings: settings) else {
-            return false
-        }
-        return g >= settings.minGain
-    }
-
-    public static func needsLook(_ card: Card) -> Bool {
-        card.status == "needs_review" || (card.cardCode.isEmpty && !card.identifyNote.isEmpty)
-    }
-
-    public static func isUnread(_ card: Card) -> Bool {
-        card.cardCode.isEmpty && card.identifyNote.isEmpty
     }
 
     public static func isToSetAside(_ card: Card) -> Bool {
@@ -379,8 +240,7 @@ public enum CardLogic {
         batch: String,
         filter: CardFilter,
         sort: CardSort,
-        activeSet: ActiveSetFilter?,
-        settings: LibrarySettings
+        activeSet: ActiveSetFilter?
     ) -> [Card] {
         let words = search
             .lowercased()
@@ -402,12 +262,12 @@ public enum CardLogic {
             case .rescanQueue: triageStatus(of: card) == .rescan600
             case .aside: isToSetAside(card)
             case .kept: card.keptApart == "yes"
-            case .review: needsLook(card)
-            case .unread: isUnread(card)
+            case .review: card.needsLook
+            case .unread: card.unread
             case .unidentified: card.cardCode.isEmpty
             case .top: (Int(card.scanGrade) ?? 0) >= 9
-            case .worth: isWorthGrading(card, settings: settings)
-            case .longshot: isLongShot(card, settings: settings)
+            case .worth: card.worthGrading
+            case .longshot: card.longShot
             case .alert: !watchedAlert(card).isEmpty
             case .undecided: isUndecidedDuplicate(card)
             case .priced: hasAnyPrice(card)
@@ -438,18 +298,19 @@ public enum CardLogic {
                 return a.position < b.position
             }
         case .value:
-            result.sort { worth($0) > worth($1) }
+            result.sort { $0.worthAmount > $1.worthAmount }
         case .gradingGain:
+            // The server says which cards are worth grading and what each earns: this only orders them.
             func tier(_ c: Card) -> Int {
-                if isWorthGrading(c, settings: settings) { return 3 }
-                if isLongShot(c, settings: settings) { return 2 }
-                if gain(c, settings: settings) != nil || longShotGain(c, settings: settings) != nil { return 1 }
+                if c.worthGrading { return 3 }
+                if c.longShot { return 2 }
+                if c.gradingGainAmount != nil || c.longGainAmount != nil { return 1 }
                 return 0
             }
             func score(_ c: Card) -> Double {
-                if isWorthGrading(c, settings: settings) { return gain(c, settings: settings) ?? -1e9 }
-                if isLongShot(c, settings: settings) { return longShotGain(c, settings: settings) ?? -1e9 }
-                return gain(c, settings: settings) ?? longShotGain(c, settings: settings) ?? -1e9
+                if c.worthGrading { return c.gradingGainAmount ?? -1e9 }
+                if c.longShot { return c.longGainAmount ?? -1e9 }
+                return c.gradingGainAmount ?? c.longGainAmount ?? -1e9
             }
             result.sort { a, b in
                 let ta = tier(a), tb = tier(b)
@@ -483,4 +344,15 @@ public enum CardLogic {
 
         return result
     }
+}
+
+public extension Card {
+    /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
+    var worthAmount: Double { CardLogic.amount(worth) ?? 0 }
+
+    /// What grading earns at the grade the card is judged by, after the fee; `nil` when the server gives none.
+    var gradingGainAmount: Double? { CardLogic.amount(gradingGain) }
+
+    /// What grading earns one grade higher, after the fee; `nil` when the server gives none.
+    var longGainAmount: Double? { CardLogic.amount(longGain) }
 }

@@ -27,9 +27,10 @@ struct HomeView: View {
     // MARK: - Portfolio Hero Card
 
     private var portfolioHeroCard: some View {
-        let totalValue = store.totalLibraryValue
-        let cardCount = store.keptCards.count
-        let summary = store.submissionSummary
+        // Value, card count and queue size are the server's own totals.
+        let totalValue = store.libraryValue
+        let cardCount = store.libraryCardCount
+        let queuedCount = store.submissionCount
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
@@ -39,7 +40,7 @@ struct HomeView: View {
                         .tracking(1.1)
                         .foregroundStyle(Color.white.opacity(0.60))
 
-                    Text(CardLogic.formatMoney(totalValue))
+                    Text(totalValue.map(CardLogic.formatMoney) ?? "\u{2014}")
                         .font(.system(size: 34, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -72,10 +73,10 @@ struct HomeView: View {
                     text: "\(cardCount.formatted()) \(cardCount == 1 ? "Card" : "Cards")",
                     tint: .white.opacity(0.82)
                 )
-                if summary.count > 0 {
+                if queuedCount > 0 {
                     heroPill(
                         icon: "checkmark.seal.fill",
-                        text: "\(summary.count) Queued",
+                        text: "\(queuedCount) Queued",
                         tint: AppColors.heroEmerald
                     )
                 }
@@ -103,8 +104,8 @@ struct HomeView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "tray.full.fill")
                             Text("PSA Queue")
-                            if summary.count > 0 {
-                                Text("\(summary.count)")
+                            if queuedCount > 0 {
+                                Text("\(queuedCount)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -216,7 +217,8 @@ struct HomeView: View {
     // MARK: - Pro Grading Funnel Grid
 
     private var gradingFunnelSection: some View {
-        let summary = store.submissionSummary
+        let queuedCount = store.submissionCount
+        let queuedNet = store.submissionNet
         #if os(macOS)
         let columns = [GridItem(.adaptive(minimum: 200), spacing: 12)]
         #else
@@ -243,9 +245,9 @@ struct HomeView: View {
 
                 funnelTile(
                     title: "PSA Submission Queue",
-                    value: "\(summary.count)",
-                    subtitle: summary.count > 0
-                        ? "\(CollectorStyle.signedMoney(summary.estimatedNetGain, compact: true)) est. net"
+                    value: "\(queuedCount)",
+                    subtitle: queuedCount > 0
+                        ? (queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
                         : "Queue grading picks",
                     systemImage: "checkmark.seal.fill",
                     tint: AppColors.accent

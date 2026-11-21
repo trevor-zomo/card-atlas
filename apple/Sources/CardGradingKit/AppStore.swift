@@ -31,36 +31,6 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct SubmissionSummary: Sendable, Equatable {
-    public var count: Int
-    public var totalFees: Double
-    public var totalRawValue: Double
-    public var estimatedGradedValue: Double
-    public var estimatedNetGain: Double
-
-    public static let empty = SubmissionSummary(
-        count: 0,
-        totalFees: 0,
-        totalRawValue: 0,
-        estimatedGradedValue: 0,
-        estimatedNetGain: 0
-    )
-
-    public init(
-        count: Int,
-        totalFees: Double,
-        totalRawValue: Double,
-        estimatedGradedValue: Double,
-        estimatedNetGain: Double
-    ) {
-        self.count = count
-        self.totalFees = totalFees
-        self.totalRawValue = totalRawValue
-        self.estimatedGradedValue = estimatedGradedValue
-        self.estimatedNetGain = estimatedNetGain
-    }
-}
-
 public enum ConnectionStatus: Equatable, Sendable {
     case connecting
     case online
@@ -215,38 +185,6 @@ public final class AppStore: ObservableObject {
         keptCards.filter { CardLogic.triageStatus(of: $0) == .rescan600 }
     }
 
-    public var submissionSummary: SubmissionSummary {
-        let queued = submissionQueueCards
-        guard !queued.isEmpty else { return .empty }
-        let totalFees = Double(queued.count) * state.settings.fee
-        let totalRawValue = queued.reduce(0.0) { $0 + CardLogic.worth($1) }
-        let estimatedGradedValue = queued.reduce(0.0) { $0 + Self.estimatedGradedPrice(for: $1) }
-        let estimatedNetGain = estimatedGradedValue - totalRawValue - totalFees
-        return SubmissionSummary(
-            count: queued.count,
-            totalFees: totalFees,
-            totalRawValue: totalRawValue,
-            estimatedGradedValue: estimatedGradedValue,
-            estimatedNetGain: estimatedNetGain
-        )
-    }
-
-    private static func estimatedGradedPrice(for card: Card) -> Double {
-        if let p = Double(card.judgedPrice), p > 0 { return p }
-        if let p = Double(card.longPrice), p > 0 { return p }
-        if let best = CardLogic.bestPricedGrade(card) {
-            switch best {
-            case 10: if let p = Double(card.pricePsa10), p > 0 { return p }
-            case 9: if let p = Double(card.pricePsa9), p > 0 { return p }
-            case 8: if let p = Double(card.pricePsa8), p > 0 { return p }
-            case 7: if let p = Double(card.pricePsa7), p > 0 { return p }
-            case 6: if let p = Double(card.pricePsa6), p > 0 { return p }
-            default: break
-            }
-        }
-        return 0
-    }
-
     public var batches: [String] {
         var seen: Set<String> = []
         var ordered: [String] = []
@@ -265,8 +203,7 @@ public final class AppStore: ObservableObject {
             batch: selectedCardBatch,
             filter: selectedFilter,
             sort: selectedSort,
-            activeSet: activeSetFilter,
-            settings: state.settings
+            activeSet: activeSetFilter
         )
     }
 
@@ -289,12 +226,28 @@ public final class AppStore: ObservableObject {
             .sorted { ($0.loadPlace ?? 0) < ($1.loadPlace ?? 0) }
     }
 
-    public var totalLibraryValue: Double {
-        keptCards.reduce(0) { $0 + CardLogic.worth($1) }
+    // The library's totals and the submission's sums are the server's own figures.
+
+    /// The library's value as the server adds it up; `nil` when the server does not say.
+    public var libraryValue: Double? {
+        state.totals.flatMap { CardLogic.amount($0.value) }
+    }
+
+    public var libraryCardCount: Int {
+        state.totals?.cards ?? keptCards.count
+    }
+
+    public var submissionCount: Int {
+        state.submission?.cards ?? submissionQueueCards.count
+    }
+
+    /// What the queued submission nets after fees, by the server's sums; `nil` when the server does not say.
+    public var submissionNet: Double? {
+        state.submission.flatMap { CardLogic.amount($0.net) }
     }
 
     public var needsLookCount: Int {
-        state.cards.filter(CardLogic.needsLook).count
+        state.cards.filter(\.needsLook).count
     }
 
     public var undecidedDuplicatesCount: Int {
@@ -302,11 +255,11 @@ public final class AppStore: ObservableObject {
     }
 
     public var worthGradingCount: Int {
-        keptCards.filter { CardLogic.isWorthGrading($0, settings: state.settings) }.count
+        keptCards.filter(\.worthGrading).count
     }
 
     public var unreadCount: Int {
-        state.cards.filter(CardLogic.isUnread).count
+        state.cards.filter(\.unread).count
     }
 
     public var availableRarities: [String] {
@@ -529,15 +482,17 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    public func exportSubmissionCSV() async -> String? {
+    /// The submission CSV as the server writes it; `nil` when it could not be fetched.
+    /// There is no CSV made on the device to fall back on: a failed export is said.
+    public func exportSubmissionCSV(notify: Bool = true) async -> String? {
         guard let client else {
-            showToast("Offline — connect to your Mac to export CSV")
+            if notify { showToast("Offline — connect to your Mac to export CSV") }
             return nil
         }
         do {
             return try await client.fetchSubmissionCSV()
         } catch {
-            showToast(error.localizedDescription)
+            if notify { showToast("Could not export the PSA CSV: \(error.localizedDescription)") }
             return nil
         }
     }

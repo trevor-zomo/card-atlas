@@ -663,8 +663,8 @@ struct ScanView: View {
         let cards = store.lastLoadCards
         let newest = cards.first!
         let ids = cards.map(\.cardId)
-        let unread = cards.filter(CardLogic.isUnread).count
-        let look = cards.filter(CardLogic.needsLook).count
+        let unread = cards.filter(\.unread).count
+        let look = cards.filter(\.needsLook).count
         let info = [
             newest.batch,
             "\(cards.count) \(cards.count == 1 ? "card" : "cards")",

@@ -836,7 +836,7 @@ struct CardShowScannerView: View {
 
     private func matchedCardSection(match: OfflineCardMatch, result: OnDeviceCardScanResult) -> some View {
         let card = match.card
-        let rawPrice = CardLogic.worth(card)
+        let rawPrice = card.worthAmount
         let psa9Price = Double(card.pricePsa9) ?? 0
         // A card that is in the library shows the centring the server measured on its scan.
         let storedLR = card.centeringLeftRight.isEmpty ? nil : card.centeringLeftRight

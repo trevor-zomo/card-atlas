@@ -123,6 +123,131 @@ struct CardGradingKitTests {
         #expect(state.cards[0].pricePsa6 == "")
         #expect(state.cards[0].pricePsa7 == "")
         #expect(state.cards[0].triage == "")
+
+        // A server that has not been updated sends none of the figures it now computes:
+        // they are empty, false or nil, and nothing is worked out here in their place.
+        let old = state.cards[0]
+        #expect(old.unread == false && old.needsLook == false)
+        #expect(old.worth == "" && old.worthAmount == 0)
+        #expect(old.gradingGain == "" && old.gradingGainAmount == nil && old.worthGrading == false)
+        #expect(old.longGain == "" && old.longGainAmount == nil && old.longShot == false)
+        #expect(old.gradingNote == "" && old.cornersSeen == "" && old.closerLook == "")
+        #expect(old.ladder.isEmpty)
+        #expect(state.reader == nil && state.totals == nil && state.submission == nil)
+        #expect(state.staleMeasurements == 0)
+        #expect(state.settings.readerURL == "" && state.settings.readerModel == "")
+        #expect(state.job?.problem == "" && state.job?.finishedWithProblem == false)
+    }
+
+    @Test("Decodes what the server computes: per-card figures, ladder, reader, totals, submission")
+    func serverComputedFieldsDecoding() throws {
+        let json = """
+        {
+          "library": "/tmp/my_cards",
+          "cards": [
+            {
+              "card_id": "box01-0001", "batch": "box01", "position": 1,
+              "card_code": "1981-FLEER-57-RYAN", "player": "NOLAN RYAN",
+              "price_ungraded": "12.00", "price_psa9": "95.00", "price_psa10": "350.00",
+              "scan_grade": "9", "condition_grade": "9", "centring_grade": "10",
+              "judged_grade": "9", "judged_price": "95.00", "long_grade": "10", "long_price": "350.00",
+              "unread": false, "needs_look": false,
+              "worth": "12.00", "grading_gain": "58.00", "worth_grading": true,
+              "long_gain": "313.00", "long_shot": false, "grading_note": "",
+              "corners_seen": "4", "closer_look": "",
+              "ladder": [
+                {"grade": "raw", "price": "12.00", "net": "", "mark": "", "ruled_out": false},
+                {"grade": "9", "price": "95.00", "net": "58.00", "mark": "judged", "ruled_out": false},
+                {"grade": "10", "price": "350.00", "net": "313.00", "mark": "long", "ruled_out": true}
+              ]
+            },
+            {
+              "card_id": "box01-0002", "batch": "box01", "position": 2,
+              "card_code": "1981-FLEER-1-ROSE", "player": "PETE ROSE",
+              "price_ungraded": "10.00", "price_psa10": "200.00",
+              "scan_grade": "", "condition_grade": "",
+              "unread": false, "needs_look": true,
+              "worth": "10.00", "grading_gain": "", "worth_grading": false,
+              "long_gain": "165.00", "long_shot": true,
+              "grading_note": "the front corners were not measured",
+              "corners_seen": "2", "closer_look": "only 2 of 4 corners seen",
+              "ladder": [
+                {"grade": "raw", "price": "10.00", "net": "", "mark": "", "ruled_out": false},
+                {"grade": "10", "price": "200.00", "net": "165.00", "mark": "long", "ruled_out": false}
+              ]
+            },
+            {"card_id": "box01-0003", "batch": "box01", "position": 3, "unread": true, "corners_seen": ""}
+          ],
+          "settings": {
+            "fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": true, "notify": false,
+            "reader_url": "http://spark1:8001,http://spark2:8001", "reader_model": "card-reader"
+          },
+          "sets": [],
+          "job": {
+            "number": 7, "name": "Read, check and price", "state": "done", "message": "40 cards checked",
+            "log": [], "cancellable": false, "problem": "12 cards left unread: the card reader did not answer"
+          },
+          "scanner": true,
+          "reader": {
+            "url": "http://spark1:8001,http://spark2:8001", "model": "card-reader",
+            "reachable": false, "detail": "connection refused", "checked_at": "2026-11-20T21:04:33"
+          },
+          "totals": {"cards": 3, "value": "22.00"},
+          "submission": {"cards": 1, "fees": "25.00", "raw_value": "12.00", "graded_value": "95.00", "net": "58.00"},
+          "stale_measurements": 14
+        }
+        """
+        let state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+        #expect(state.cards.count == 3)
+
+        let ryan = state.cards[0]
+        #expect(ryan.worth == "12.00" && ryan.worthAmount == 12.0)
+        #expect(ryan.gradingGain == "58.00" && ryan.gradingGainAmount == 58.0)
+        #expect(ryan.worthGrading && !ryan.longShot)
+        #expect(ryan.longGainAmount == 313.0)
+        #expect(ryan.cornersSeen == "4" && ryan.closerLook == "")
+        #expect(ryan.ladder.map(\.grade) == ["raw", "9", "10"])
+        #expect(ryan.ladder.map(\.label) == ["Raw", "PSA 9", "PSA 10"])
+        #expect(ryan.ladder[0].isRaw && ryan.ladder[0].net == "")
+        #expect(ryan.ladder[1].isJudged && ryan.ladder[1].net == "58.00" && !ryan.ladder[1].ruledOut)
+        #expect(ryan.ladder[2].isLong && ryan.ladder[2].ruledOut)
+
+        let rose = state.cards[1]
+        #expect(rose.needsLook && rose.longShot && !rose.worthGrading)
+        #expect(rose.scanGrade == "" && rose.conditionGrade == "")
+        #expect(rose.gradingGainAmount == nil && rose.longGainAmount == 165.0)
+        #expect(rose.gradingNote == "the front corners were not measured")
+        #expect(rose.cornersSeen == "2" && rose.closerLook == "only 2 of 4 corners seen")
+
+        #expect(state.cards[2].unread && state.cards[2].cornersSeen == "" && state.cards[2].ladder.isEmpty)
+
+        #expect(state.settings.readerURL == "http://spark1:8001,http://spark2:8001")
+        #expect(state.settings.readerModel == "card-reader")
+
+        #expect(state.reader?.reachable == false)
+        #expect(state.reader?.detail == "connection refused")
+        #expect(state.reader?.checkedAt == "2026-11-20T21:04:33")
+        #expect(state.totals == LibraryTotals(cards: 3, value: "22.00"))
+        #expect(state.submission == SubmissionTotals(cards: 1, fees: "25.00", rawValue: "12.00", gradedValue: "95.00", net: "58.00"))
+        #expect(state.staleMeasurements == 14)
+
+        #expect(state.job?.isDone == true)
+        #expect(state.job?.problem == "12 cards left unread: the card reader did not answer")
+        #expect(state.job?.finishedWithProblem == true)
+
+        // "reachable": null means the reader has not been checked yet.
+        let unchecked = try JSONDecoder().decode(
+            ReaderStatus.self,
+            from: Data("{\"url\":\"http://localhost:8001\",\"model\":\"card-reader\",\"reachable\":null,\"detail\":\"\",\"checked_at\":\"\"}".utf8)
+        )
+        #expect(unchecked.reachable == nil && unchecked.url == "http://localhost:8001")
+
+        // The offline snapshot keeps what the server said, the unchecked reader included.
+        let copy = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state))
+        #expect(copy == state)
+        var withUnchecked = state
+        withUnchecked.reader = unchecked
+        #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(withUnchecked)) == withUnchecked)
     }
 
     @Test("Decodes Card triage/PSA 6-7 fields, ignores the removed AI fields, and CardInspectGeometry")
@@ -234,10 +359,8 @@ struct CardGradingKitTests {
         #expect(CornerPosition.allCases.map(\.shortLabel) == ["TL", "TR", "BL", "BR"])
     }
 
-    @Test("ValueLadder, parseCenteringSplit, bestPricedGrade 6-10, and triage filters")
-    func valueLadderAndTriageFilters() {
-        let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
-
+    @Test("parseCenteringSplit, money strings, bestPricedGrade 6-10, and triage filters")
+    func parsingAndTriageFilters() {
         // parseCenteringSplit
         let split48 = CardLogic.parseCenteringSplit("48/52")
         #expect(split48 != nil)
@@ -254,6 +377,12 @@ struct CardGradingKitTests {
         #expect(CardLogic.parseCenteringSplit("0/0") == nil)
         #expect(CardLogic.parseCenteringSplit("-5/105") == nil)
 
+        // Money strings from the server: two decimals, "" when there is none
+        #expect(CardLogic.amount("58.00") == 58.0)
+        #expect(CardLogic.amount("-12.50") == -12.5)
+        #expect(CardLogic.amount(" 7.25 ") == 7.25)
+        #expect(CardLogic.amount("") == nil)
+
         // bestPricedGrade checks 10, 9, 8, 7, 6
         let psa6Only = Card(cardId: "p6", pricePsa6: "20.00")
         let psa7Only = Card(cardId: "p7", pricePsa6: "20.00", pricePsa7: "40.00")
@@ -261,71 +390,32 @@ struct CardGradingKitTests {
         #expect(CardLogic.hasAnyPrice(psa6Only))
         #expect(CardLogic.bestPricedGrade(psa7Only) == 7)
 
-        // valueLadder
-        let vintage = Card(
-            cardId: "v1",
-            scanGrade: "8",
-            priceUngraded: "20.00",
-            pricePsa6: "35.00",
-            pricePsa7: "75.00",
-            pricePsa8: "190.00",
-            pricePsa9: "650.00",
-            judgedGrade: "8",
-            judgedPrice: "190.00",
-            centringGrade: "9",
-            longGrade: "9",
-            longPrice: "650.00"
-        )
-        let ladder = CardLogic.valueLadder(for: vintage, settings: settings)
-        #expect(ladder.map(\.label) == ["Raw", "PSA 6", "PSA 7", "PSA 8", "PSA 9"])
-        #expect(ladder[0].grade == nil)
-        #expect(ladder[0].netGain == nil)
-        #expect(ladder[0].isAchievableByScan == true)
-
-        #expect(ladder[1].grade == 6)
-        #expect(ladder[1].netGain == -10.0) // 35 - (20 + 25)
-        #expect(ladder[1].isAchievableByScan == true)
-
-        #expect(ladder[3].grade == 8)
-        #expect(ladder[3].netGain == 145.0) // 190 - 45
-        #expect(ladder[3].isJudgedTarget == true)
-        #expect(ladder[3].isUpsideTarget == false)
-        #expect(ladder[3].isAchievableByScan == true)
-
-        #expect(ladder[4].grade == 9)
-        #expect(ladder[4].netGain == 605.0)
-        #expect(ladder[4].isJudgedTarget == false)
-        #expect(ladder[4].isUpsideTarget == true)
-        #expect(ladder[4].isAchievableByScan == false) // scanGrade is 8
-
-        let emptyLadder = CardLogic.valueLadder(for: Card(cardId: "empty"), settings: settings)
-        #expect(emptyLadder.isEmpty)
-
         // Triage filters; rescans stay out of every filter but their own
-        let queued = Card(cardId: "c1", priceUngraded: "15.00", triage: "submit")
-        let toRescan = Card(cardId: "c2", priceUngraded: "40.00", triage: "rescan_600")
-        let evaluating = Card(cardId: "c3", priceUngraded: "8.00", triage: "evaluate")
-        let passed = Card(cardId: "c4", priceUngraded: "1.00", triage: "pass")
+        let queued = Card(cardId: "c1", triage: "submit", worth: "15.00")
+        let toRescan = Card(cardId: "c2", triage: "rescan_600", worth: "40.00")
+        let evaluating = Card(cardId: "c3", triage: "evaluate", worth: "8.00")
+        let passed = Card(cardId: "c4", triage: "pass", worth: "1.00")
         let rescanSubmit = Card(cardId: "c5", duplicate: "rescan", triage: "submit")
         let deck = [passed, evaluating, queued, toRescan, rescanSubmit]
 
         let submit = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil, settings: settings
+            cards: deck, search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil
         )
         #expect(submit.map(\.cardId) == ["c1"])
 
         let rescanQ = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil, settings: settings
+            cards: deck, search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil
         )
         #expect(rescanQ.map(\.cardId) == ["c2"])
 
+        // "Value, highest first" orders by the worth the server gives, not by a price worked out here
         let byValue = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .all, sort: .value, activeSet: nil, settings: settings
+            cards: deck, search: "", batch: "", filter: .all, sort: .value, activeSet: nil
         )
         #expect(byValue.map(\.cardId) == ["c2", "c1", "c3", "c4"])
     }
 
-    @Test("AppStore Discover tab, queues, submission summary, and corner cache")
+    @Test("AppStore Discover tab, queues, the server's totals and submission sums, and corner cache")
     @MainActor
     func appStoreQueuesAndSummary() async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -348,31 +438,43 @@ struct CardGradingKitTests {
             priceUngraded: "12.00",
             triage: "submit",
             judgedGrade: "9",
-            judgedPrice: "95.00"
+            judgedPrice: "95.00",
+            worth: "12.00",
+            gradingGain: "58.00",
+            worthGrading: true
         )
         let c2 = Card(
             cardId: "s2",
             priceUngraded: "10.00",
             triage: "submit",
             judgedGrade: "8",
-            judgedPrice: "60.00"
+            judgedPrice: "60.00",
+            needsLook: true,
+            worth: "10.00",
+            gradingGain: "25.00"
         )
         let c3 = Card(
             cardId: "r1",
             priceUngraded: "20.00",
-            triage: "rescan_600"
+            triage: "rescan_600",
+            unread: true,
+            worth: "20.00"
         )
         let c4 = Card(
             cardId: "x1",
             duplicate: "rescan",
             priceUngraded: "100.00",
             triage: "submit",
-            judgedPrice: "500.00"
+            judgedPrice: "500.00",
+            worth: "100.00",
+            gradingGain: "375.00",
+            worthGrading: true
         )
+        let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
         store.state = AppState(
             library: "/tmp/lib",
             cards: [c1, c2, c3, c4],
-            settings: LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true),
+            settings: settings,
             sets: [],
             priceDb: .empty,
             job: nil,
@@ -384,12 +486,27 @@ struct CardGradingKitTests {
         #expect(store.submissionQueueCards.map(\.cardId) == ["s1", "s2"])
         #expect(store.rescanQueueCards.map(\.cardId) == ["r1"])
 
-        let summary = store.submissionSummary
-        #expect(summary.count == 2)
-        #expect(summary.totalFees == 50.0)
-        #expect(summary.totalRawValue == 22.0)
-        #expect(summary.estimatedGradedValue == 155.0)
-        #expect(summary.estimatedNetGain == 83.0)
+        // Counts read the server's booleans; a hidden rescan is not counted as worth grading.
+        #expect(store.worthGradingCount == 1)
+        #expect(store.needsLookCount == 1)
+        #expect(store.unreadCount == 1)
+
+        // A server that sends no totals: the app adds up no money of its own.
+        #expect(store.libraryValue == nil)
+        #expect(store.submissionNet == nil)
+        #expect(store.libraryCardCount == 3)
+        #expect(store.submissionCount == 2)
+
+        // The server's totals and submission sums are shown as they are, even where they
+        // differ from what the cards in hand would add up to.
+        store.state.totals = LibraryTotals(cards: 1245, value: "18230.50")
+        store.state.submission = SubmissionTotals(
+            cards: 2, fees: "50.00", rawValue: "22.00", gradedValue: "155.00", net: "83.00"
+        )
+        #expect(store.libraryValue == 18230.50)
+        #expect(store.libraryCardCount == 1245)
+        #expect(store.submissionCount == 2)
+        #expect(store.submissionNet == 83.0)
 
         // Corner image cache synthetic key round-trip while offline
         let cornerBytes = Data([0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9])
@@ -455,9 +572,8 @@ struct CardGradingKitTests {
         #expect(csv.contains("box01-0001,NOLAN RYAN"))
     }
 
-    @Test("CardLogic matches Python prices.py / web UI rules")
-    func cardLogicParity() {
-        let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
+    @Test("Filters and sorts follow the server's figures and booleans")
+    func filtersFollowServerFields() {
         let ryan = Card(
             cardId: "box01-0001",
             batch: "box01",
@@ -477,7 +593,11 @@ struct CardGradingKitTests {
             centringGrade: "10",
             longGrade: "10",
             longPrice: "350.00",
-            setAside: "worth grading"
+            setAside: "worth grading",
+            worth: "12.00",
+            gradingGain: "58.00",
+            worthGrading: true,
+            longGain: "313.00"
         )
         let longShotCard = Card(
             cardId: "box01-0002",
@@ -496,45 +616,50 @@ struct CardGradingKitTests {
             judgedGrade: "9",
             judgedPrice: "45.00",
             longGrade: "10",
-            longPrice: "200.00"
+            longPrice: "200.00",
+            worth: "10.00",
+            gradingGain: "10.00",
+            longGain: "165.00",
+            longShot: true
         )
-        let unreadCard = Card(cardId: "box01-0003", batch: "box01", position: 3)
+        let unreadCard = Card(cardId: "box01-0003", batch: "box01", position: 3, unread: true)
         let rescanCard = Card(cardId: "box01-0004", batch: "box01", position: 4, sameAs: "box01-0001", duplicate: "rescan")
+        // Its prices would make it worth grading by the old device-side sums; the server says
+        // it is not (its corners were not measured), and the server is who is asked.
+        let notMeasured = Card(
+            cardId: "box01-0005",
+            batch: "box01",
+            position: 5,
+            player: "GEORGE BRETT",
+            identifyNote: "the card number could not be read",
+            priceUngraded: "5.00",
+            judgedGrade: "9",
+            judgedPrice: "400.00",
+            needsLook: true,
+            worth: "5.00",
+            gradingNote: "the front corners were not measured"
+        )
 
-        #expect(CardLogic.worth(ryan) == 12.0)
-        #expect(CardLogic.gain(ryan, settings: settings) == 58.0)
-        #expect(CardLogic.isWorthGrading(ryan, settings: settings))
-        #expect(!CardLogic.isLongShot(ryan, settings: settings))
-
-        #expect(!CardLogic.isWorthGrading(longShotCard, settings: settings))
-        #expect(CardLogic.isLongShot(longShotCard, settings: settings))
         #expect(CardLogic.scanEstimateLabel(longShotCard) == "looks 9\u{2013}10")
 
-        let all = [ryan, longShotCard, unreadCard, rescanCard]
-        let visible = CardLogic.filterAndSort(
-            cards: all, search: "", batch: "", filter: .all, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(visible.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"])
+        let all = [ryan, longShotCard, unreadCard, rescanCard, notMeasured]
+        func ids(_ filter: CardFilter, search: String = "", sort: CardSort = .scan) -> [String] {
+            CardLogic.filterAndSort(
+                cards: all, search: search, batch: "", filter: filter, sort: sort, activeSet: nil
+            ).map(\.cardId)
+        }
 
-        let byNum = CardLogic.filterAndSort(
-            cards: all, search: "#57", batch: "", filter: .all, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(byNum.map(\.cardId) == ["box01-0001"])
+        #expect(ids(.all) == ["box01-0001", "box01-0002", "box01-0003", "box01-0005"])
+        #expect(ids(.all, search: "#57") == ["box01-0001"])
+        #expect(ids(.unread) == ["box01-0003"])
+        #expect(ids(.review) == ["box01-0005"])
+        #expect(ids(.worth) == ["box01-0001"])
+        #expect(ids(.longshot) == ["box01-0002"])
+        #expect(ids(.all, sort: .player) == ["box01-0005", "box01-0001", "box01-0002", "box01-0003"])
 
-        let unread = CardLogic.filterAndSort(
-            cards: all, search: "", batch: "", filter: .unread, sort: .scan, activeSet: nil, settings: settings
-        )
-        #expect(unread.map(\.cardId) == ["box01-0003"])
-
-        let byPlayer = CardLogic.filterAndSort(
-            cards: all, search: "", batch: "", filter: .all, sort: .player, activeSet: nil, settings: settings
-        )
-        #expect(byPlayer.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"])
-
-        let byGain = CardLogic.filterAndSort(
-            cards: [unreadCard, longShotCard, ryan], search: "", batch: "", filter: .all, sort: .gradingGain, activeSet: nil, settings: settings
-        )
-        #expect(byGain.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"])
+        // Worth grading first, then long shots, then cards with any gain, then the rest
+        #expect(ids(.all, sort: .gradingGain) == ["box01-0001", "box01-0002", "box01-0003", "box01-0005"])
+        #expect(ids(.all, sort: .value) == ["box01-0001", "box01-0002", "box01-0005", "box01-0003"])
 
         let mini = Card(cardId: "m1", year: "1975", brand: "TOPPS MINI", cardNumber: "228")
         let reg = Card(cardId: "r1", year: "1975", brand: "TOPPS", cardNumber: "228")

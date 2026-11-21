@@ -27,13 +27,13 @@ struct CardTileView: View {
         if CardLogic.isToSetAside(card) {
             return ("Set Aside", .alert)
         }
-        if CardLogic.isWorthGrading(card, settings: store.state.settings) {
+        if card.worthGrading {
             return ("Grade ROI", .good)
         }
         if CardLogic.isUndecidedDuplicate(card) {
             return ("Dup?", .warn)
         }
-        if CardLogic.needsLook(card) {
+        if card.needsLook {
             return ("Review", .warn)
         }
         if !CardLogic.watchedAlert(card).isEmpty {
@@ -43,7 +43,7 @@ struct CardTileView: View {
     }
 
     private var primaryPriceLabel: String? {
-        let w = CardLogic.worth(card)
+        let w = card.worthAmount
         if w > 0 {
             return CollectorStyle.compactMoney(w)
         }

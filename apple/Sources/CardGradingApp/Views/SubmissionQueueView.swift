@@ -20,6 +20,7 @@ struct SubmissionQueueView: View {
     @State private var inspectedDetail: CardDetailContext?
     @State private var isExporting: Bool = false
     @State private var cachedCSV: String = ""
+    @State private var exportFailed: Bool = false
 
     private var submissionCards: [Card] { store.submissionQueueCards }
     private var rescanCards: [Card] { store.rescanQueueCards }
@@ -68,15 +69,14 @@ struct SubmissionQueueView: View {
                 }
             }
             .task(id: submissionKey) {
-                guard !submissionCards.isEmpty else {
-                    cachedCSV = ""
-                    return
+                cachedCSV = ""
+                exportFailed = false
+                #if os(iOS)
+                // The share sheet needs the file in hand before it opens.
+                if !submissionCards.isEmpty {
+                    await loadCSV(notify: false)
                 }
-                if let serverCSV = await store.exportSubmissionCSV(), !serverCSV.isEmpty {
-                    cachedCSV = serverCSV
-                } else {
-                    cachedCSV = fallbackSubmissionCSV()
-                }
+                #endif
             }
             .sheet(item: $inspectedDetail) { ctx in
                 CardDetailView(initialCardId: ctx.initialCardId, cardIds: ctx.cardIds)
@@ -90,8 +90,9 @@ struct SubmissionQueueView: View {
     // MARK: - Financial Summary Strip
 
     private var submissionSummaryStrip: some View {
-        let s = store.submissionSummary
-        let netPositive = s.estimatedNetGain >= 0
+        // Every figure here is the server's own sum for the cards marked to submit.
+        let s = store.state.submission
+        let net = store.submissionNet
 
         return SectionCard(tint: AppColors.accent) {
             HStack(alignment: .firstTextBaseline) {
@@ -111,31 +112,42 @@ struct SubmissionQueueView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 10)], spacing: 10) {
                 summaryMetric(
                     label: "Cards",
-                    value: "\(s.count)",
+                    value: "\(store.submissionCount)",
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Est. Fees",
-                    value: CardLogic.formatMoney(s.totalFees),
+                    value: moneyText(s?.fees),
                     tint: .secondary
                 )
                 summaryMetric(
                     label: "Raw Value",
-                    value: CardLogic.formatMoney(s.totalRawValue),
+                    value: moneyText(s?.rawValue),
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Est. Graded",
-                    value: CardLogic.formatMoney(s.estimatedGradedValue),
+                    value: moneyText(s?.gradedValue),
                     tint: AppColors.gold
                 )
                 summaryMetric(
                     label: "Est. Net Profit",
-                    value: CollectorStyle.signedMoney(s.estimatedNetGain),
-                    tint: netPositive ? AppColors.accent : AppColors.alert
+                    value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
+                    tint: net.map { $0 >= 0 ? AppColors.accent : AppColors.alert } ?? .secondary
+                )
+            }
+
+            if exportFailed {
+                NoticeBanner(
+                    text: "The PSA CSV could not be exported. Check the connection to your Mac and try again.",
+                    tone: .warn
                 )
             }
         }
+    }
+
+    private func moneyText(_ money: String?) -> String {
+        money.flatMap(CardLogic.amount).map(CardLogic.formatMoney) ?? "\u{2014}"
     }
 
     private func summaryMetric(label: String, value: String, tint: Color) -> some View {
@@ -169,16 +181,30 @@ struct SubmissionQueueView: View {
         .controlSize(.small)
         .disabled(isExporting || submissionCards.isEmpty)
         #else
-        ShareLink(
-            item: CSVSubmissionDocument(csv: cachedCSV.isEmpty ? fallbackSubmissionCSV() : cachedCSV),
-            preview: SharePreview("psa-submission.csv", image: Image(systemName: "doc.text"))
-        ) {
-            Label("Export PSA CSV", systemImage: "square.and.arrow.up")
-                .font(.caption.weight(.semibold))
+        if cachedCSV.isEmpty {
+            // No file from the server yet: fetch it, and say so if that fails.
+            Button {
+                Task { await loadCSV(notify: true) }
+            } label: {
+                Label(isExporting ? "Exporting..." : "Export PSA CSV", systemImage: "square.and.arrow.up")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppColors.accentProminent)
+            .controlSize(.small)
+            .disabled(isExporting || submissionCards.isEmpty)
+        } else {
+            ShareLink(
+                item: CSVSubmissionDocument(csv: cachedCSV),
+                preview: SharePreview("psa-submission.csv", image: Image(systemName: "doc.text"))
+            ) {
+                Label("Export PSA CSV", systemImage: "square.and.arrow.up")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppColors.accentProminent)
+            .controlSize(.small)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(AppColors.accentProminent)
-        .controlSize(.small)
         #endif
     }
 
@@ -280,7 +306,7 @@ struct SubmissionQueueView: View {
     // MARK: - Shared Card Row
 
     private func queueCardRow(card: Card, allIds: [String], mode: QueueTab) -> some View {
-        let netGain = CardLogic.gain(card, settings: store.state.settings)
+        let netGain = card.gradingGainAmount
 
         return HStack(spacing: 12) {
             Button {
@@ -377,13 +403,24 @@ struct SubmissionQueueView: View {
 
     // MARK: - CSV Export Helpers
 
-    #if os(macOS)
-    private func exportCSVMac() async {
+    /// Fetches the CSV the server writes. When that fails the export is off and the screen says so.
+    private func loadCSV(notify: Bool) async {
         isExporting = true
         defer { isExporting = false }
+        if let csv = await store.exportSubmissionCSV(notify: notify), !csv.isEmpty {
+            cachedCSV = csv
+            exportFailed = false
+        } else {
+            cachedCSV = ""
+            exportFailed = true
+        }
+    }
 
-        let csv = await store.exportSubmissionCSV() ?? (cachedCSV.isEmpty ? fallbackSubmissionCSV() : cachedCSV)
-        cachedCSV = csv
+    #if os(macOS)
+    private func exportCSVMac() async {
+        await loadCSV(notify: true)
+        guard !cachedCSV.isEmpty else { return }
+        let csv = cachedCSV
 
         let panel = NSSavePanel()
         panel.title = "Export PSA Submission CSV"
@@ -399,22 +436,6 @@ struct SubmissionQueueView: View {
         }
     }
     #endif
-
-    private func fallbackSubmissionCSV() -> String {
-        func cell(_ raw: String) -> String {
-            "\"\(raw.replacingOccurrences(of: "\"", with: "\"\""))\""
-        }
-        var lines = ["card_id,year,brand,card_number,player,batch,own_grade,scan_grade,judged_grade,judged_price,raw_price,est_net_gain"]
-        for card in submissionCards {
-            let net = CardLogic.gain(card, settings: store.state.settings).map { String(format: "%.2f", $0) } ?? ""
-            let row = [
-                card.cardId, card.year, card.brand, card.cardNumber, card.player, card.batch,
-                card.ownGrade, card.scanGrade, card.judgedGrade, card.judgedPrice, card.priceUngraded, net,
-            ].map(cell).joined(separator: ",")
-            lines.append(row)
-        }
-        return lines.joined(separator: "\n") + "\n"
-    }
 }
 
 #if os(iOS)

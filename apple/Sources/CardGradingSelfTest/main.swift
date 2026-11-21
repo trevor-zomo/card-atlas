@@ -48,57 +48,64 @@ func testFlexibleDecoding() throws {
     print("  [ok] testFlexibleDecoding")
 }
 
-func testCardLogicParity() {
-    let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
+func testFiltersFollowServerFields() {
     let ryan = Card(
         cardId: "box01-0001", batch: "box01", position: 1, year: "1981", brand: "FLEER", cardNumber: "57",
         player: "NOLAN RYAN", centeringWorst: "52", scanGrade: "9", priceUngraded: "12.00", pricePsa9: "95.00",
-        pricePsa10: "350.00", judgedGrade: "9", judgedPrice: "95.00", longGrade: "10", longPrice: "350.00", setAside: "worth"
+        pricePsa10: "350.00", judgedGrade: "9", judgedPrice: "95.00", longGrade: "10", longPrice: "350.00", setAside: "worth",
+        worth: "12.00", gradingGain: "58.00", worthGrading: true, longGain: "313.00"
     )
     let longShot = Card(
         cardId: "box01-0002", batch: "box01", position: 2, year: "1981", brand: "FLEER", cardNumber: "1",
         player: "PETE ROSE", centeringWorst: "58", scanGrade: "10", priceUngraded: "10.00", pricePsa9: "45.00",
-        pricePsa10: "200.00", judgedGrade: "9", judgedPrice: "45.00", longGrade: "10", longPrice: "200.00"
+        pricePsa10: "200.00", judgedGrade: "9", judgedPrice: "45.00", longGrade: "10", longPrice: "200.00",
+        worth: "10.00", gradingGain: "10.00", longGain: "165.00", longShot: true
     )
-    let unread = Card(cardId: "box01-0003", batch: "box01", position: 3)
+    let unread = Card(cardId: "box01-0003", batch: "box01", position: 3, unread: true)
     let rescan = Card(cardId: "box01-0004", batch: "box01", position: 4, sameAs: "box01-0001", duplicate: "rescan")
 
-    check(CardLogic.gain(ryan, settings: settings) == 58.0, "ryan gain")
-    check(CardLogic.isWorthGrading(ryan, settings: settings), "ryan worth grading")
-    check(CardLogic.isLongShot(longShot, settings: settings), "rose long shot")
+    check(ryan.gradingGainAmount == 58.0 && ryan.worthAmount == 12.0, "ryan gain and worth read from the server's strings")
+    check(longShot.longGainAmount == 165.0, "rose long gain")
     check(CardLogic.scanEstimateLabel(longShot) == "looks 9\u{2013}10", "scan estimate label")
 
     let all = [ryan, longShot, unread, rescan]
-    let visible = CardLogic.filterAndSort(cards: all, search: "", batch: "", filter: .all, sort: .scan, activeSet: nil, settings: settings)
-    check(visible.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"], "default hides rescans")
-
-    let byHash = CardLogic.filterAndSort(cards: all, search: "#57", batch: "", filter: .all, sort: .scan, activeSet: nil, settings: settings)
-    check(byHash.map(\.cardId) == ["box01-0001"], "#57 search")
-
-    let byGain = CardLogic.filterAndSort(cards: [unread, longShot, ryan], search: "", batch: "", filter: .all, sort: .gradingGain, activeSet: nil, settings: settings)
-    check(byGain.map(\.cardId) == ["box01-0001", "box01-0002", "box01-0003"], "gradingGain tier sort")
+    func ids(_ cards: [Card], _ filter: CardFilter, search: String = "", sort: CardSort = .scan) -> [String] {
+        CardLogic.filterAndSort(cards: cards, search: search, batch: "", filter: filter, sort: sort, activeSet: nil).map(\.cardId)
+    }
+    check(ids(all, .all) == ["box01-0001", "box01-0002", "box01-0003"], "default hides rescans")
+    check(ids(all, .all, search: "#57") == ["box01-0001"], "#57 search")
+    check(ids(all, .worth) == ["box01-0001"], "worth filter reads worth_grading")
+    check(ids(all, .longshot) == ["box01-0002"], "longshot filter reads long_shot")
+    check(ids(all, .unread) == ["box01-0003"], "unread filter reads unread")
+    check(ids([unread, longShot, ryan], .all, sort: .gradingGain) == ["box01-0001", "box01-0002", "box01-0003"], "gradingGain tier sort")
 
     let exactSet = ActiveSetFilter(year: "1975", brand: "TOPPS", name: "1975 Topps")
     check(exactSet.matches(Card(cardId: "r", year: "1975", brand: "TOPPS")), "exact set match")
     check(!exactSet.matches(Card(cardId: "m", year: "1975", brand: "TOPPS MINI")), "exact set rejects mini")
-    print("  [ok] testCardLogicParity")
+    print("  [ok] testFiltersFollowServerFields")
 }
 
-func testTriageAndValueLadder() throws {
-    let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
-
+func testTriageAndServerLadder() throws {
     let cardJSON = """
     {
       "card_id": "v-001", "year": "1969", "brand": "TOPPS", "card_number": "260", "player": "REGGIE JACKSON",
       "price_ungraded": "45.00", "price_psa6": "180.00", "price_psa7": "340.00", "price_psa8": "780.00",
       "triage": "submit",
       "judged_grade": "7", "judged_price": "340.00", "long_grade": "8", "long_price": "780.00",
-      "scan_grade": "7"
+      "scan_grade": "7", "corners_seen": "4",
+      "worth": "45.00", "grading_gain": "270.00", "worth_grading": true, "long_gain": "710.00", "long_shot": false,
+      "ladder": [
+        {"grade": "raw", "price": "45.00", "net": "", "mark": "", "ruled_out": false},
+        {"grade": "6", "price": "180.00", "net": "110.00", "mark": "", "ruled_out": false},
+        {"grade": "7", "price": "340.00", "net": "270.00", "mark": "judged", "ruled_out": false},
+        {"grade": "8", "price": "780.00", "net": "710.00", "mark": "long", "ruled_out": true}
+      ]
     }
     """
     let decoded = try JSONDecoder().decode(Card.self, from: Data(cardJSON.utf8))
     check(decoded.pricePsa6 == "180.00" && decoded.pricePsa7 == "340.00", "psa 6/7 decode")
     check(CardLogic.triageStatus(of: decoded) == .submit, "triageStatus submit")
+    check(decoded.worthGrading && decoded.gradingGainAmount == 270.0 && decoded.cornersSeen == "4", "server figures decode")
 
     let unmeasured = try JSONDecoder().decode(CardInspectGeometry.self, from: Data("{\"measured\":false}".utf8))
     check(!unmeasured.measured && unmeasured.width == 0 && unmeasured.leftRatio == 0, "unmeasured geometry defaults")
@@ -113,20 +120,21 @@ func testTriageAndValueLadder() throws {
     check(split != nil && abs((split?.0 ?? 0) - 0.48) < 0.0001 && abs((split?.1 ?? 0) - 0.52) < 0.0001, "parseCenteringSplit 48/52")
     check(CardLogic.parseCenteringSplit("invalid") == nil, "parseCenteringSplit invalid")
 
-    let ladder = CardLogic.valueLadder(for: decoded, settings: settings)
-    check(ladder.map(\.label) == ["Raw", "PSA 6", "PSA 7", "PSA 8"], "valueLadder labels")
-    check(ladder[0].netGain == nil && ladder[0].grade == nil, "raw step")
-    check(ladder[2].isJudgedTarget && ladder[2].isAchievableByScan && ladder[2].netGain == 270.0, "judged step")
-    check(ladder[3].isUpsideTarget && !ladder[3].isAchievableByScan, "upside step above scan grade")
+    // The ladder is shown as the server sends it: rows, order, nets and marks.
+    let ladder = decoded.ladder
+    check(ladder.map(\.label) == ["Raw", "PSA 6", "PSA 7", "PSA 8"], "ladder labels")
+    check(ladder[0].isRaw && ladder[0].net == "", "raw row")
+    check(ladder[2].isJudged && !ladder[2].ruledOut && CardLogic.amount(ladder[2].net) == 270.0, "judged row")
+    check(ladder[3].isLong && ladder[3].ruledOut, "long row that the scans rule out")
 
     check(CardLogic.bestPricedGrade(Card(cardId: "p6", pricePsa6: "15.00")) == 6, "bestPricedGrade 6")
     check(CardLogic.bestPricedGrade(Card(cardId: "p7", pricePsa7: "30.00")) == 7, "bestPricedGrade 7")
 
     let highSp = Card(cardId: "sp1", priceUngraded: "10.00", triage: "rescan_600")
-    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["v-001"], "submitQueue filter")
-    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["sp1"], "rescanQueue filter")
+    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil).map(\.cardId) == ["v-001"], "submitQueue filter")
+    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil).map(\.cardId) == ["sp1"], "rescanQueue filter")
     check(AppTab.allCases == [.home, .scan, .cards, .sets, .tools] && AppTab.home.title == "Discover" && AppTab.home.systemImage == "sparkles", "AppTab home first")
-    print("  [ok] testTriageAndValueLadder")
+    print("  [ok] testTriageAndServerLadder")
 }
 
 func testOfflineCacheRoundTrip() async throws {
@@ -180,8 +188,8 @@ func testLiveServer(urlString: String) async throws {
 
 do {
     try testFlexibleDecoding()
-    testCardLogicParity()
-    try testTriageAndValueLadder()
+    testFiltersFollowServerFields()
+    try testTriageAndServerLadder()
     try await testOfflineCacheRoundTrip()
     testURLNormalization()
     if let liveURL = ProcessInfo.processInfo.environment["CARD_GRADING_LIVE_URL"] {

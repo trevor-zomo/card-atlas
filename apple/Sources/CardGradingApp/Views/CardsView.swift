@@ -40,7 +40,15 @@ struct CardsView: View {
         let unit = store.selectedFilter == .rescans
             ? (totalPool == 1 ? "rescan" : "rescans")
             : (totalPool == 1 ? "card" : "cards")
-        let filteredValue = filtered.reduce(0) { $0 + CardLogic.worth($1) }
+        // The whole library's value is the server's own total. A narrowed view adds up the server's
+        // worth of the cards it shows, which is the only place such a sum can be made.
+        let showsWholeLibrary = store.selectedFilter == .all
+            && store.selectedCardBatch.isEmpty
+            && store.activeSetFilter == nil
+            && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let filteredValue = showsWholeLibrary
+            ? (store.libraryValue ?? 0)
+            : filtered.reduce(0) { $0 + $1.worthAmount }
         let viewIds = filtered.map(\.cardId)
 
         VStack(spacing: 0) {
