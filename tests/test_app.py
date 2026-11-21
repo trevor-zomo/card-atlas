@@ -37,9 +37,13 @@ def library(tmp_path):
     return library
 
 
+# where the app of the tests has its card reader: nothing answers there (and see conftest.py)
+NO_READER = "http://127.0.0.1:9"
+
+
 @pytest.fixture
 def server(library):
-    server = app.make_server(library, port=0)
+    server = app.make_server(library, port=0, url=NO_READER)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
@@ -244,8 +248,22 @@ def test_assess_puts_cards_right_that_were_saved_back_first(server, library, tmp
 
 def test_the_app_can_be_started_with_model_servers_of_its_own(library):
     servers = "http://localhost:8001,http://localhost:8002"
-    assert app.CardApp(library, servers).state()["defaults"]["url"] == servers
+    state = app.CardApp(library, servers).state()
+    assert state["defaults"]["url"] == state["settings"]["reader_url"] == state["reader"]["url"] == servers
     assert app.CardApp(library).state()["defaults"]["url"] == "http://localhost:8001"
+
+    # what the library's settings name goes before what the app was started with
+    app.save_settings(library, {"reader_url": " http://10.0.0.5:8001/ , http://10.0.0.6:8001", "reader_model": "qwen"})
+    state = app.CardApp(library, servers).state()
+    assert state["settings"]["reader_url"] == "http://10.0.0.5:8001,http://10.0.0.6:8001"
+    assert (state["reader"]["url"], state["reader"]["model"]) == ("http://10.0.0.5:8001,http://10.0.0.6:8001", "qwen")
+    assert state["defaults"]["url"] == servers
+    # ... and set to nothing, they are the app's own again; other settings do not fix them
+    app.save_settings(library, {"reader_url": "", "reader_model": "", "fee": 20})
+    assert "reader_url" not in (library / "settings.json").read_text()
+    assert app.CardApp(library, servers).settings()["reader_url"] == servers
+    with pytest.raises(app.ApiError):
+        app.save_settings(library, {"reader_url": "localhost:8001"})
 
 
 def test_a_corrected_card_loses_the_prices_of_the_card_it_was_taken_for(server, library):
@@ -315,7 +333,8 @@ def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server,
 
 
 def test_settings_are_kept_with_the_library(server, library):
-    assert call(server + "/api/state")[1]["settings"] == app.DEFAULT_SETTINGS | {"auto": False, "notify": False}
+    assert call(server + "/api/state")[1]["settings"] == app.DEFAULT_SETTINGS | {
+        "auto": False, "notify": False, "reader_url": NO_READER, "reader_model": "card-reader"}
     status, settings = call(server + "/api/settings", {"keep_value": 2, "auto": True})
     assert status == 200 and (settings["keep_value"], settings["auto"], settings["fee"]) == (2.0, True, 25.0)
     assert app.load_settings(library)["keep_value"] == 2.0
@@ -323,16 +342,25 @@ def test_settings_are_kept_with_the_library(server, library):
     assert call(server + "/api/settings", {"auto": "yes"})[0] == 400
     assert call(server + "/api/settings", {"colour": 3})[0] == 400
 
+    # the card reader's address and model are settings as well
+    status, settings = call(server + "/api/settings", {"reader_url": "http://127.0.0.1:1", "reader_model": "reader-2"})
+    assert status == 200 and (settings["reader_url"], settings["reader_model"]) == ("http://127.0.0.1:1", "reader-2")
+    assert call(server + "/api/state")[1]["reader"]["url"] == "http://127.0.0.1:1"
+    assert call(server + "/api/settings", {"reader_url": "not an address"})[0] == 400
+    assert call(server + "/api/settings", {"reader_url": 8001})[0] == 400
+
 
 def test_new_cards_are_read_priced_and_named_for_setting_aside(server, library, tmp_path, monkeypatch):
     from card_grading import sets
     sets.add_set(library, "1981", "Fleer", ["Nolan Ryan #57|12.00|50.00|363.64", "Dave Frost #275|0.99|7.46|42.11",
                                             "Tom Seaver #200|1.44|13.28|40.84"])
-    names = iter(["DAVE FROST", "NOLAN RYAM", "TOM SEAVER"])
+    names = {"1": "DAVE FROST", "2": "NOLAN RYAM", "3": "TOM SEAVER"}
     numbers = {"DAVE FROST": "275", "NOLAN RYAM": "57", "TOM SEAVER": "200"}
 
     def read(row, *args, **more):
-        player = next(names)
+        if row["batch"] != "box02":
+            return dict.fromkeys(identify.IDENTITY_COLUMNS, "") | {"identify_note": "nothing could be read"}, False, ""
+        player = names[row["position"]]
         return identify.identity({"player": player}, {"player": player, "team": "A", "card_number": numbers[player],
                                                       "year": "1981", "brand": "FLEER"}), False, ""
 
@@ -347,11 +375,14 @@ def test_new_cards_are_read_priced_and_named_for_setting_aside(server, library, 
     for number in range(3):
         make_card((30 + 60 * number, 90, 170)).save(scans / f"card{number}.jpg", dpi=(300, 300))
         make_card((90, 90, 90)).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
+    # (an address or a model in the request is no longer looked at: the reader is the library's setting)
     assert call(server + "/api/import", {"batch": "box02", "folder": str(scans), "url": "http://localhost:1"})[0] == 200
     job = wait_for_job(server)
 
-    # one press: scanned, read, held against the set (RYAM is Ryan), priced, and the card of value named by its place
-    assert job["state"] == "done" and job["message"].startswith("3 cards added to box02; 3 of 3 identified")
+    # one press: scanned, read (also the cards of box01 that were never read), held against the set (RYAM is
+    # Ryan), priced, and the card of value named by its place
+    assert job["state"] == "done" and job["message"].startswith("3 cards added to box02; 3 of 6 identified")
+    assert job["problem"] == ""
     assert job["message"].endswith("1 to set aside") and "To set aside: card 2 of 3 Nolan Ryan #57" in job["log"]
     assert shown == [("1 card to set aside from box02", "card 2 of 3 Nolan Ryan #57")]
     state = call(server + "/api/state")[1]
@@ -371,19 +402,126 @@ def test_new_cards_are_read_priced_and_named_for_setting_aside(server, library, 
 
 
 def test_a_scan_is_kept_when_the_cards_cannot_be_read_afterwards(server, library, tmp_path, monkeypatch):
+    """The reader said that it was there, and was gone when the cards were sent to it: nothing answers there."""
     monkeypatch.setattr(identify, "RETRY_PAUSE_SECONDS", 0)
     app.save_settings(library, {"auto": True})
     scans = tmp_path / "more"
     scans.mkdir()
     make_card((30, 90, 170)).save(scans / "card.jpg", dpi=(300, 300))
-    call(server + "/api/import", {"batch": "box02", "folder": str(scans), "single_sided": True,
-                                  "url": "http://127.0.0.1:9"})                  # nothing answers there
+    call(server + "/api/import", {"batch": "box02", "folder": str(scans), "single_sided": True})
     job = wait_for_job(server)
     assert job["state"] == "done" and job["message"].startswith("1 card added to box02")
-    assert "1 card could not be read yet, as the card readers did not answer" in job["message"]
-    assert job["problem"] == "1 card could not be read: the card readers did not answer"
+    # (the new card and the three of box01 that were never read)
+    assert "4 cards could not be read yet, as the card readers did not answer" in job["message"]
+    assert job["problem"] == "4 cards could not be read: the card readers did not answer"
     _, rows = app.read_catalogue(library)
     assert len(rows) == 4 and not rows[3].get("card_code") and not rows[3].get("identify_note")   # for the next time
+
+
+def test_a_reader_that_does_not_answer_is_found_at_once_and_the_rest_is_done(server, library, monkeypatch):
+    """226 cards sat unread behind jobs that ended "done": a read that does not happen is a failure, and is said."""
+    from card_grading import sets
+    sets.add_set(library, "1981", "Fleer", ["Nolan Ryan #57|12.00|50.00|363.64"])
+    call(server + "/api/card/box01-0001",
+         {"player": "NOLAN RYAN", "year": "1981", "brand": "FLEER", "card_number": "57"})
+    gone = "http://127.0.0.1:9 does not answer (Connection refused)"
+    asked = []
+
+    def check(url, model=identify.DEFAULT_MODEL, timeout=0.0):
+        asked.append((url, model))
+        return False, gone
+
+    def never(*args, **more):
+        raise AssertionError("the cards are not sent to a reader that does not answer")
+
+    monkeypatch.setattr(identify, "check_reader", check)
+    monkeypatch.setattr(identify, "identify_library", never)
+
+    assert call(server + "/api/process", {})[0] == 200
+    job = wait_for_job(server)
+    assert job["state"] == "done" and "prices found for 1 of 1" in job["message"]      # the rest is done
+    assert job["message"].startswith("2 cards not read, as the card reader does not answer")
+    assert job["problem"] == f"2 cards not read: the card reader does not answer ({gone})"
+    assert (NO_READER, "card-reader") in asked
+    _, rows = app.read_catalogue(library)
+    assert sum(app.is_unread(row) for row in rows) == 2
+    reader = call(server + "/api/state")[1]["reader"]
+    assert (reader["url"], reader["model"], reader["reachable"], reader["detail"]) == (
+        NO_READER, "card-reader", False, gone)
+    assert reader["checked_at"].startswith("20")
+
+    # "Only read the cards" has nothing else to do: it fails, at once
+    assert call(server + "/api/identify", {})[0] == 200
+    job = wait_for_job(server)
+    assert job["state"] == "failed" and job["message"] == f"The card reader does not answer ({gone}): 2 cards not read"
+
+    # what is known of the reader is what was found last, until it is asked again
+    monkeypatch.setattr(identify, "check_reader", lambda url, model="", timeout=0.0: (True, "it answers"))
+    assert call(server + "/api/reader")[1]["reachable"] is False
+    status, reader = call(server + "/api/reader?refresh=1")
+    assert status == 200 and (reader["reachable"], reader["detail"]) == (True, "it answers")
+    assert call(server + "/api/state")[1]["reader"]["reachable"] is True
+
+
+def test_the_state_does_not_wait_for_the_reader(library, monkeypatch):
+    """The app's state is asked for every few seconds: it hands out what was found last, and asks behind the scenes."""
+    asked, answer = [], threading.Event()
+
+    def slow(url, model=identify.DEFAULT_MODEL, timeout=0.0):
+        asked.append(url)
+        answer.wait(5)
+        return True, "it answers"
+
+    monkeypatch.setattr(identify, "check_reader", slow)
+    card_app = app.CardApp(library, NO_READER)
+    assert card_app.state()["reader"] == {"url": NO_READER, "model": "card-reader", "reachable": None, "detail": "",
+                                          "checked_at": ""}
+    assert card_app.state()["reader"]["reachable"] is None        # still being asked: it is not asked twice
+    answer.set()
+    for _ in range(100):
+        if card_app.reader_state()["reachable"]:
+            break
+        threading.Event().wait(0.02)
+    assert card_app.reader_state()["reachable"] is True and asked == [NO_READER]
+    # another address in the settings: nothing is known of that reader until it has answered
+    answer.clear()
+    app.save_settings(library, {"reader_url": "http://127.0.0.1:1"})
+    assert card_app.reader_state() == {"url": "http://127.0.0.1:1", "model": "card-reader", "reachable": None,
+                                       "detail": "", "checked_at": ""}
+    answer.set()
+
+
+def test_after_a_scan_the_unread_cards_of_every_box_are_read(server, library, tmp_path, monkeypatch):
+    """Cards that were left unread stay so until someone thinks of them, unless the next scan takes them along."""
+    from card_grading import sets
+    sets.add_set(library, "1981", "Fleer", ["Nolan Ryan #57|12.00|50.00|363.64", "Dave Frost #275|0.99|7.46|42.11"])
+    cards = {"box01-0001": ("NOLAN RYAN", "57"), "box02-0001": ("DAVE FROST", "275")}
+
+    def read(row, *args, **more):
+        if row["card_id"] not in cards:
+            return dict.fromkeys(identify.IDENTITY_COLUMNS, "") | {"identify_note": "nothing could be read"}, False, ""
+        player, number = cards[row["card_id"]]
+        return identify.identity({"player": player}, {"player": player, "team": "A", "card_number": number,
+                                                      "year": "1981", "brand": "FLEER"}), False, ""
+
+    shown = []
+    monkeypatch.setattr(identify, "_identify_row", read)
+    monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
+    monkeypatch.setattr(app, "notify", lambda title, text: shown.append((title, text)))
+    app.save_settings(library, {"auto": True, "notify": True})
+    scans = tmp_path / "more"
+    scans.mkdir()
+    make_card((30, 90, 170)).save(scans / "card.jpg", dpi=(300, 300))
+    call(server + "/api/import", {"batch": "box02", "folder": str(scans), "single_sided": True})
+    job = wait_for_job(server)
+
+    assert job["state"] == "done" and job["problem"] == ""
+    assert job["message"].startswith("1 card added to box02") and "; 2 of 4 identified; " in job["message"]
+    state = call(server + "/api/state")[1]
+    ryan = state["cards"][0]
+    assert (ryan["card_code"], ryan["price_ungraded"]) == ("1981-FLEER-57-RYAN", "12.00")   # of box01, read and priced
+    # ... but the list of cards to pull is of the stack that just went through
+    assert ryan["set_aside"] and job["message"].endswith("none to set aside") and not shown
 
 
 def test_reading_that_goes_wrong_leaves_the_cards_unread_and_the_rest_is_done(server, library, monkeypatch):

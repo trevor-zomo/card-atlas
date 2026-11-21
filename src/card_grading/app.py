@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -91,7 +92,14 @@ EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "o
 # read and priced right after they are scanned; and whether the Mac says so when cards are to be set aside
 SETTINGS_FILE = "settings.json"
 DEFAULT_SETTINGS = {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": True, "notify": True}
+# ... and the card reader: the address of the model server that reads the cards (several, separated by
+# commas, share the work) and the model that it offers. Until they are set, they are the address that the
+# app was started with (``--url``) and ``identify.DEFAULT_MODEL``
+READER_URL, READER_MODEL = "reader_url", "reader_model"
 MAX_FIELD_LENGTH = 200
+# How old what is known of the card reader may be (seconds) before a look at the app's state has it asked
+# again. The state is asked for every few seconds, so it only ever hands out what was found last
+READER_CHECK_EVERY_SECONDS = 30.0
 
 JOB_LOG_LINES = 200
 # what the page sends is a few lines of JSON; image uploads from iOS/Mac may be larger
@@ -130,14 +138,35 @@ def write_catalogue(library: Path, columns: list[str], rows: list[dict]) -> None
     capture.write_catalogue(library / CATALOGUE_FILE, columns, rows)
 
 
-def load_settings(library: Path) -> dict:
-    """The settings of a library: what its ``settings.json`` says, and the defaults for the rest."""
+def _stored_settings(library: Path) -> dict:
+    """What a library's ``settings.json`` says, as far as it can be read."""
     try:
         stored = json.loads((library / SETTINGS_FILE).read_text())
     except (OSError, ValueError):
-        stored = {}
-    if not isinstance(stored, dict):
-        return dict(DEFAULT_SETTINGS)
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _reader_setting(name: str, value: object) -> str:
+    """An address or a model name of the card reader as it is kept. Raises ApiError when it is not valid."""
+    if not isinstance(value, str) or len(value) > 5 * MAX_FIELD_LENGTH:
+        raise ApiError(f"{name}: a text is expected")
+    if name == READER_MODEL:
+        return " ".join(value.split())
+    servers = identify._servers(value)
+    for server in servers:
+        if urllib.parse.urlsplit(server).scheme not in ("http", "https"):
+            raise ApiError(f"{name}: an address starts with http:// or https://, such as {identify.DEFAULT_URL} "
+                           "(several are separated by commas)")
+    return ",".join(servers)
+
+
+def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL) -> dict:
+    """The settings of a library: what its ``settings.json`` says, and the defaults for the rest.
+
+    ``reader_url`` is the address of the card reader for a library that has none of its own.
+    """
+    stored = _stored_settings(library)
     loaded = dict(DEFAULT_SETTINGS)
     for name, default in DEFAULT_SETTINGS.items():
         value = stored.get(name)
@@ -146,13 +175,29 @@ def load_settings(library: Path) -> dict:
                 loaded[name] = value
         elif not isinstance(value, bool) and isinstance(value, (int, float)) and 0 <= value < 1e9:
             loaded[name] = float(value)
+    for name, default in ((READER_URL, reader_url), (READER_MODEL, identify.DEFAULT_MODEL)):
+        loaded[name] = default
+        if isinstance(stored.get(name), str):
+            try:
+                loaded[name] = _reader_setting(name, stored[name]) or default
+            except ApiError:   # an address that is none: as if none was set
+                pass
     return loaded
 
 
-def save_settings(library: Path, changes: dict) -> dict:
-    """Change settings of a library. Returns all of them. Raises ApiError for a setting or value that is none."""
-    settings = load_settings(library)
+def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAULT_URL) -> dict:
+    """Change settings of a library. Returns all of them. Raises ApiError for a setting or value that is none.
+
+    An address or a model of the card reader that is given as nothing goes back to what the app
+    was started with: only what was set is kept in the file.
+    """
+    settings = load_settings(library, reader_url)
+    reader = {name: value for name in (READER_URL, READER_MODEL)
+              if (value := _stored_settings(library).get(name)) and isinstance(value, str)}
     for name, value in changes.items():
+        if name in (READER_URL, READER_MODEL):
+            reader[name] = _reader_setting(name, value)
+            continue
         default = DEFAULT_SETTINGS.get(name)
         if default is None:
             raise ApiError(f"No such setting: {name}")
@@ -162,10 +207,17 @@ def save_settings(library: Path, changes: dict) -> dict:
         elif isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e9:
             raise ApiError(f"{name}: an amount such as 25")
         settings[name] = type(default)(value)
+    kept = {name: settings[name] for name in DEFAULT_SETTINGS}
+    kept |= {name: value for name, value in reader.items() if value}
     temporary = library / (SETTINGS_FILE + ".tmp")
-    temporary.write_text(json.dumps(settings, indent=2) + "\n")
+    temporary.write_text(json.dumps(kept, indent=2) + "\n")
     temporary.replace(library / SETTINGS_FILE)
-    return settings
+    return load_settings(library, reader_url)
+
+
+def is_unread(row: dict) -> bool:
+    """Whether a card has not been read yet: it has no code, and nothing says why it has none."""
+    return not (row.get("card_code") or row.get("identify_note"))
 
 
 def load_places(rows: list[dict]) -> dict[str, tuple[int, int]]:
@@ -503,17 +555,66 @@ class CardApp:
 
     def __init__(self, library: Path, url: str = identify.DEFAULT_URL):
         self.library = library
-        self.url = url   # the model server(s) that Identify asks unless the page names others
+        self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.job: Job | None = None
         self.lock = LibraryLock(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
+        # what was last found of the card reader (see ``reader_state``), when, and whether it is being asked
+        self._reader = {"url": "", "model": "", "reachable": None, "detail": "", "checked_at": ""}
+        self._reader_asked = 0.0
+        self._reader_asking = False
+        self._reader_lock = threading.Lock()
+
+    def settings(self) -> dict:
+        """The library's settings (see ``load_settings``)."""
+        return load_settings(self.library, self.url)
+
+    # ---- the card reader
+
+    def reader_state(self, refresh: bool = False) -> dict:
+        """What is known of the card reader: its address and model, and whether it answers.
+
+        ``reachable`` is ``None`` until it has been asked. With ``refresh`` it is asked now, which
+        takes a moment (see ``identify.check_reader``). Otherwise this hands out what was found
+        last, and has the reader asked again behind the scenes when that is not recent: the app's
+        state is asked for every few seconds, and must not wait for a reader that is gone.
+        """
+        settings = self.settings()
+        url, model = settings[READER_URL], settings[READER_MODEL]
+        with self._reader_lock:
+            if (self._reader["url"], self._reader["model"]) != (url, model):   # another reader: nothing is known of it
+                self._reader = {"url": url, "model": model, "reachable": None, "detail": "", "checked_at": ""}
+                self._reader_asked = 0.0
+            stale = time.monotonic() - self._reader_asked > READER_CHECK_EVERY_SECONDS
+            ask_behind = not refresh and not self._reader_asking and (self._reader["reachable"] is None or stale)
+            if ask_behind:
+                self._reader_asking = True
+        if refresh:
+            self._ask_reader(url, model)
+        elif ask_behind:
+            threading.Thread(target=self._ask_reader, args=(url, model), daemon=True).start()
+        with self._reader_lock:
+            return dict(self._reader)
+
+    def _ask_reader(self, url: str, model: str) -> None:
+        """Ask the card reader whether it is there, and keep what it says."""
+        try:
+            reachable, detail = identify.check_reader(url, model)
+        except Exception as error:   # noqa: BLE001 - whatever it is, the reader was not found to answer
+            reachable, detail = False, f"{type(error).__name__}: {error}"
+        with self._reader_lock:
+            self._reader_asking = False
+            if (self._reader["url"], self._reader["model"]) == (url, model):
+                self._reader |= {"reachable": reachable, "detail": detail,
+                                 "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
+                self._reader_asked = time.monotonic()
 
     # ---- what the app shows
 
     def state(self) -> dict:
         _, rows = read_catalogue(self.library)
-        settings, places = load_settings(self.library), load_places(rows)
+        settings, places = self.settings(), load_places(rows)
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
         except sets.SetError:
@@ -523,19 +624,21 @@ class CardApp:
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        default_url, default_model = self._default_identify_endpoint()
         return {
             "library": str(self.library.resolve()),
             "cards": [card_view(row, settings, places) for row in rows],
             "settings": settings,
+            # whether the card reader answers, as it was last found (see ``reader_state``)
+            "reader": self.reader_state(),
             # what the library holds of every set that it has cards of, and what is missing
             "sets": held,
             "price_db": db_stats,
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "failed_scans": list_failed_scans(self.library),
-            "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": default_url,
-                         "model": default_model},
+            # what the app was started with: the reader's address and model are the library's settings now
+            "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": self.url,
+                         "model": identify.DEFAULT_MODEL},
         }
 
     def list_scanners(self) -> dict:
@@ -613,7 +716,7 @@ class CardApp:
                     folder, self.library, batch, single_sided=single_sided,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, options, rows)
+            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
         return self.start(f"Upload into {batch}", work)
 
     def _require_idle_writer(self) -> None:
@@ -740,14 +843,10 @@ class CardApp:
                 }
         return {"measured": False, "width": width, "height": height}
 
-    def _default_identify_endpoint(self) -> tuple[str, str]:
-        """The model server(s) and the model that read the cards unless a request names others."""
-        return self.url, identify.DEFAULT_MODEL
-
     def submission_csv(self) -> bytes:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
         _, rows = read_catalogue(self.library)
-        fee = load_settings(self.library)["fee"]
+        fee = self.settings()["fee"]
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
@@ -802,7 +901,7 @@ class CardApp:
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, load_settings(self.library), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows))
 
     def update_card(self, card_id: str, changes: dict) -> dict:
         unknown = set(changes) - set(EDITABLE_FIELDS)
@@ -854,7 +953,7 @@ class CardApp:
             # re-measure the card together with any rescans of it
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, load_settings(self.library), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows))
 
     def swap_card(self, card_id: str) -> dict:
         """Make the back image of a card its front image and the other way round."""
@@ -879,7 +978,7 @@ class CardApp:
                 to_measure.update(scan["card_id"] for scan in group)
             measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, load_settings(self.library), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows))
 
     def measure_card(self, card_id: str) -> dict:
         """Re-measure the centring and condition of one card (together with any rescans of it)."""
@@ -891,7 +990,7 @@ class CardApp:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, load_settings(self.library), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows))
 
     def delete_card(self, card_id: str) -> dict:
         """Remove a card from the catalogue and delete its images."""
@@ -1023,7 +1122,7 @@ class CardApp:
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop,
                 on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, options, rows)
+            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
         return self.start(f"Scan into {batch}", work)
 
     def import_folder(self, options: dict) -> dict:
@@ -1040,7 +1139,7 @@ class CardApp:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop,
                 on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, options, rows)
+            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
         return self.start(f"Import into {batch}", work)
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -1087,7 +1186,7 @@ class CardApp:
             summary = self._added(rows, bool(options.get("second_look")))
             shutil.rmtree(folder, ignore_errors=True)
             self._remove_failed_meta(folder.name)
-            return summary + self._then_process(job, options, rows)
+            return summary + self._then_process(job, rows)
         return self.start(f"Retry {folder.name}", work)
 
     def delete_failed_scan(self, options: dict) -> dict:
@@ -1096,61 +1195,81 @@ class CardApp:
         self._remove_failed_meta(folder.name)
         return {"deleted": folder.name}
 
-    def _then_process(self, job: Job, options: dict, rows: list[dict]) -> str:
-        """What follows a scan when the library is set to go on by itself: the new cards are read and priced."""
-        if not load_settings(self.library)["auto"]:
+    def _then_process(self, job: Job, rows: list[dict]) -> str:
+        """What follows a scan when the library is set to go on by itself: the cards are read and priced.
+
+        Every card that has not been read is read, of whichever box: cards that a reader that was
+        gone left unread would otherwise wait until someone thought of them. Only the cards that
+        were just added are named as cards to set aside.
+        """
+        if not self.settings()["auto"]:
             return ""
         job.writes_catalogue = False   # the cards can be worked on from here on
-        return "; " + self._process(job, options | {"batch": rows[0]["batch"]}, {row["card_id"] for row in rows})
+        return "; " + self._process(job, new={row["card_id"] for row in rows}, new_batch=rows[0]["batch"])
 
-    def _process(self, job: Job, options: dict, new: set[str] | None = None) -> str:
-        """Read the unread cards, hold them against their sets, look their prices up, and say which to set aside.
+    def _read(self, job: Job, batch: str | None, redo: bool) -> list[str]:
+        """Have the cards read that have not been (with ``redo``, all of them). Returns what there is to say.
 
-        ``new`` are the cards that were just added: only they are named as cards to set aside. A
-        model server that cannot be reached leaves the cards unread, and the rest is done all the same.
+        The card reader is first asked whether it is there, which takes a moment: when it is not,
+        nothing is read. That, and whatever else goes wrong while the cards are read, leaves the
+        cards unread for the next time and is said in the job's ``problem``: a job that could not
+        read its cards has not done what it was for, though the rest of it is done all the same.
         """
-        default_url, default_model = self._default_identify_endpoint()
-        url = str(options.get("url") or default_url).strip()
-        model = str(options.get("model") or default_model).strip()
-        batch = str(options.get("batch") or "").strip() or None
-        redo = bool(options.get("redo"))
-        said = []
         _, rows = read_catalogue(self.library)
         scoped = [row for row in rows if batch is None or row["batch"] == batch]
-        to_read = (scoped if redo else [row for row in scoped
-                                        if not (row.get("card_code") or row.get("identify_note"))])
-        if to_read:
-            job.stoppable = True
-            job.say(f"Reading {cards_of(len(to_read))} ...")
-            wanted = {row["card_id"] for row in to_read}
-            try:
-                read, _ = identify.identify_library(self.library, url, model, batch, redo=redo,
-                                                    say=job.say, stop=job.stop.is_set)
-                said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
-                left = self._unread(wanted)
-                if left and not job.stop.is_set():
-                    said.append(f"{cards_of(left)} could not be read yet: they are read the next time")
-                    job.went_wrong(f"{cards_of(left)} could not be read")
-            except identify.IdentifyError as error:
-                # in full for whoever wants to know; in short: nothing is lost, the cards are read another time
-                job.say(str(error))
-                left = self._unread(wanted)
-                said.append(f"{cards_of(left)} could not be read yet, as the card readers did not answer: "
-                            "they are read the next time")
-                job.went_wrong(f"{cards_of(left)} could not be read: the card readers did not answer")
-            except Exception as error:   # noqa: BLE001 - whatever it is: the cards are kept, and the rest goes on
-                # (what was read before it went wrong is saved: see ``identify.identify_library``)
-                job.say(traceback.format_exc())
-                left = self._unread(wanted)
-                what = f"{type(error).__name__}: {error}"
-                said.append(f"{cards_of(left)} could not be read yet, as reading the cards stopped ({what}): "
-                            "they are read the next time")
-                job.went_wrong(f"{cards_of(left)} could not be read: reading the cards stopped with {what}")
-            job.stoppable = False
+        to_read = scoped if redo else [row for row in scoped if is_unread(row)]
+        if not to_read:
+            return []
+        settings = self.settings()
+        reader = self.reader_state(refresh=True)
+        if not reader["reachable"]:
+            job.say(f"The card reader does not answer: {reader['detail']}")
+            job.went_wrong(f"{cards_of(len(to_read))} not read: the card reader does not answer ({reader['detail']})")
+            return [f"{cards_of(len(to_read))} not read, as the card reader does not answer: read them once it does"]
+        said = []
+        job.stoppable = True
+        job.say(f"Reading {cards_of(len(to_read))} ...")
+        wanted = {row["card_id"] for row in to_read}
+        try:
+            read, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
+                                                redo=redo, say=job.say, stop=job.stop.is_set)
+            said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
+            left = self._unread(wanted)
+            if left and not job.stop.is_set():
+                said.append(f"{cards_of(left)} could not be read yet: they are read the next time")
+                job.went_wrong(f"{cards_of(left)} could not be read")
+        except identify.IdentifyError as error:
+            # in full for whoever wants to know; in short: nothing is lost, the cards are read another time
+            job.say(str(error))
+            left = self._unread(wanted)
+            said.append(f"{cards_of(left)} could not be read yet, as the card readers did not answer: "
+                        "they are read the next time")
+            job.went_wrong(f"{cards_of(left)} could not be read: the card readers did not answer")
+            self.reader_state(refresh=True)   # so that the page says how the reader stands now
+        except Exception as error:   # noqa: BLE001 - whatever it is: the cards are kept, and the rest goes on
+            # (what was read before it went wrong is saved: see ``identify.identify_library``)
+            job.say(traceback.format_exc())
+            left = self._unread(wanted)
+            what = f"{type(error).__name__}: {error}"
+            said.append(f"{cards_of(left)} could not be read yet, as reading the cards stopped ({what}): "
+                        "they are read the next time")
+            job.went_wrong(f"{cards_of(left)} could not be read: reading the cards stopped with {what}")
+        job.stoppable = False
+        return said
+
+    def _process(self, job: Job, batch: str | None = None, redo: bool = False, new: set[str] | None = None,
+                 new_batch: str | None = None) -> str:
+        """Read the unread cards, hold them against their sets, look their prices up, and say which to set aside.
+
+        ``batch`` keeps the reading and the list of cards to set aside to one box. ``new`` are the
+        cards that were just added, to ``new_batch``: only they are named as cards to set aside.
+        Cards that could not be read stay unread, and the rest is done all the same (see ``_read``).
+        """
+        said = self._read(job, batch, redo)
         said += self._check_and_price(job)
         said += self._join_second_looks(job)
 
-        settings = load_settings(self.library)
+        settings = self.settings()
         _, rows = read_catalogue(self.library)
         places = load_places(rows)
         aside = [row for row in rows
@@ -1166,7 +1285,8 @@ class CardApp:
             job.say("To set aside: " + ", ".join(cards))
             said.append(f"{len(aside)} to set aside")
             if settings["notify"]:
-                notify(f"{cards_of(len(aside))} to set aside" + (f" from {batch}" if batch else ""),
+                box = new_batch or batch
+                notify(f"{cards_of(len(aside))} to set aside" + (f" from {box}" if box else ""),
                        ", ".join(cards[:6]) + (f" and {len(cards) - 6} more" if len(cards) > 6 else ""))
         elif new:
             said.append("none to set aside")
@@ -1175,8 +1295,7 @@ class CardApp:
     def _unread(self, wanted: set[str]) -> int:
         """How many of some cards have not been read, as the catalogue is now."""
         _, rows = read_catalogue(self.library)
-        return sum(1 for row in rows if row["card_id"] in wanted
-                   and not (row.get("card_code") or row.get("identify_note")))
+        return sum(1 for row in rows if row["card_id"] in wanted and is_unread(row))
 
     def _join_second_looks(self, job: Job) -> list[str]:
         """Join the cards of a second look to their first scans, and measure each card on both.
@@ -1252,28 +1371,40 @@ class CardApp:
         return lambda line: job.say(line) if line.startswith("The price guide") else None
 
     def process(self, options: dict) -> dict:
-        """Everything that follows a scan, for the cards that are in the library already."""
+        """Everything that follows a scan, for the cards that are in the library already: of one box, or of all."""
         batch = str(options.get("batch") or "").strip() or None
+        redo = bool(options.get("redo"))
         name = f"Read and price ({batch})" if batch else "Read and price"
-        return self.start(name, lambda job: self._process(job, options) or "Nothing to do",
+        return self.start(name, lambda job: self._process(job, batch, redo) or "Nothing to do",
                           writes_catalogue=False)
 
     def change_settings(self, options: dict) -> dict:
         with self.lock:
-            return save_settings(self.library, options)
+            return save_settings(self.library, options, self.url)
 
     def identify(self, options: dict) -> dict:
-        default_url, default_model = self._default_identify_endpoint()
-        url = str(options.get("url") or default_url).strip()
-        model = str(options.get("model") or default_model).strip()
         batch = str(options.get("batch") or "").strip() or None
+        redo = bool(options.get("redo"))
 
         def work(job: Job) -> str:
+            settings = self.settings()
+            _, before = read_catalogue(self.library)
+            wanted = {row["card_id"] for row in before if (batch is None or row["batch"] == batch) and (
+                is_unread(row) or (redo and row.get(identify.READ_BY_COLUMN) != identify.BY_HAND))}
+            if wanted:
+                # asked first: a reader that is gone is found out in a moment, not by a timeout for every card
+                reader = self.reader_state(refresh=True)
+                if not reader["reachable"]:
+                    raise identify.IdentifyError(f"The card reader does not answer ({reader['detail']}): "
+                                                 f"{cards_of(len(wanted))} not read")
             job.stoppable = True
             job.say("Reading the cards ...")
-            rows, _ = identify.identify_library(self.library, url, model, batch, bool(options.get("redo")),
-                                                say=job.say, stop=job.stop.is_set)
+            rows, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
+                                                redo, say=job.say, stop=job.stop.is_set)
             stopped = "Stopped: the cards that were read are saved. " if job.stop.is_set() else ""
+            left = self._unread(wanted)
+            if left and not stopped:
+                job.went_wrong(f"{cards_of(left)} could not be read")
             # what was read is held against the lists of the sets, which puts a name right that was read a letter off
             self._check_sets()
             _, catalogue = read_catalogue(self.library)
@@ -1565,6 +1696,10 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.state())
                 elif url.path == "/api/job":
                     self._json(app.job.as_dict() if app.job else None)
+                elif url.path == "/api/reader":
+                    # with ?refresh=1 the card reader is asked now; without, this is what was found last
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
+                    self._json(app.reader_state(refresh=asked not in ("", "0", "false", "no")))
                 elif url.path == "/api/scanners":
                     self._json(app.list_scanners())
                 elif url.path == "/api/failed_scans":
@@ -1663,8 +1798,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--token", default=os.environ.get(APP_TOKEN_ENV),
                         help=f"Optional bearer token to protect API access (or set {APP_TOKEN_ENV})")
     parser.add_argument("--url", default=identify.DEFAULT_URL,
-                        help="Address of the model server that Identify asks; several, separated by commas, share "
-                             "the work (default: %(default)s)")
+                        help="Address of the model server that reads the cards, for a library whose settings name "
+                             "none (Tools sets it); several, separated by commas, share the work "
+                             "(default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host
