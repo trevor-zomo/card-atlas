@@ -560,6 +560,9 @@ a { color: var(--accent); }
 .rung-tag { font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 99px; }
 .rung-tag.judged { background: var(--accent-soft); color: var(--accent); }
 .rung-tag.upside { background: var(--gold-soft); color: var(--gold); }
+/* a grade that the card's scans rule out: its price is there to see, and is not what the card can reach */
+.rung.out { opacity: .55; }
+.rung-tag.out { background: var(--chip); color: var(--muted); }
 .rung-price { font-size: 14.5px; font-weight: 750; font-variant-numeric: tabular-nums; margin-top: 2px; }
 .rung-price.empty { color: var(--muted); font-weight: 500; }
 .rung-net { font-size: 11px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--muted); }
@@ -1162,17 +1165,17 @@ const STAGE_MODES = [
 // ---- card helpers ----
 const isRescan = card => card.duplicate === "rescan";
 const undecided = card => !!card.same_as && !card.duplicate;
-const worth = card => parseFloat(card.value) || parseFloat(card.price_ungraded) || 0;
-const bestGrade = card => [10, 9, 8, 7, 6].find(grade => parseFloat(card["price_psa" + grade]) > 0);
-const feeAmount = () => Number($("fee").value) || 0;
-const minGainAmount = () => Number($("mingain").value) || 0;
-const costs = card => (parseFloat(card.price_ungraded) || 0) + feeAmount();
-const gain = card => parseFloat(card.judged_price) > 0 ? parseFloat(card.judged_price) - costs(card) : null;
-const worthGrading = card => gain(card) !== null && gain(card) >= minGainAmount();
-const gain10 = card => parseFloat(card.long_price) > 0 ? parseFloat(card.long_price) - costs(card) : null;
-const longShot = card => !worthGrading(card) && gain10(card) !== null && gain10(card) >= minGainAmount();
-const isUnread = card => !card.card_code && !card.identify_note;
-const needsLook = card => card.status === "needs_review" || (!card.card_code && !!card.identify_note);
+// What a card is worth, what grading it earns and whether that is enough are worked out by the server, once
+// (see card_view in app.py): the page only shows them. An amount comes as text, and as "" when there is none
+const amount = text => text === "" || text == null ? null : Number(text);
+const worth = card => amount(card.worth) || 0;
+const hasPrices = card => (card.ladder || []).some(rung => rung.price !== "");
+const gain = card => amount(card.grading_gain);
+const worthGrading = card => !!card.worth_grading;
+const gain10 = card => amount(card.long_gain);
+const longShot = card => !!card.long_shot;
+const isUnread = card => !!card.unread;
+const needsLook = card => !!card.needs_look;
 const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isRescan(card);
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
 const estimate = card => Number(card.scan_grade) >= 10 ? "9\u201310" : "~" + card.scan_grade;
@@ -1187,18 +1190,15 @@ const scanLimits = card => [card.centring_grade && Number(card.centring_grade) <
 const WELL_KNOWN = "well-known player: check what this card sells for";
 const watched = card => (card.alert || "").split("; ").filter(reason => reason && (reason !== WELL_KNOWN || !card.price_product)).join("; ");
 
-const cardUpside = card => {
-  if (card.judged_grade && parseFloat(card.judged_price) > 0) return { grade: card.judged_grade, price: parseFloat(card.judged_price) };
-  if (card.long_grade && parseFloat(card.long_price) > 0) return { grade: card.long_grade, price: parseFloat(card.long_price) };
-  const bg = bestGrade(card);
-  return bg ? { grade: String(bg), price: parseFloat(card["price_psa" + bg]) } : null;
-};
+// the graded price that says most about a card without an ungraded one: the grade it is judged by, else its long shot
+const gradedPrice = card => (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
 const triageLabel = val => ({ evaluate: "Evaluate", rescan_600: "Rescan 600", submit: "PSA Submit", pass: "Pass" }[val] || "");
 const loadOf = card => card.batch + "|" + (card.scanned_at || "");
 const scannedAt = card => (card.scanned_at || "").slice(0, 10) === new Date().toLocaleDateString("sv")
   ? "today " + (card.scanned_at || "").slice(11, 16)
   : (card.scanned_at || "").slice(0, 16).replace("T", " ");
 
+// for the order "gain from grading": the cards that are worth grading first, then the long shots, then the rest
 const gainTier = card => worthGrading(card) ? 3 : longShot(card) ? 2 : (gain(card) !== null || gain10(card) !== null) ? 1 : 0;
 const gainScore = card => worthGrading(card) ? gain(card) : longShot(card) ? gain10(card) : (gain(card) ?? gain10(card) ?? -1e9);
 
@@ -1222,7 +1222,7 @@ const FILTER_TESTS = {
   notmeasured: card => !card.scan_grade,
   worth: worthGrading,
   longshot: longShot,
-  priced: card => !!(bestGrade(card) || card.price_ungraded)
+  priced: hasPrices
 };
 
 async function refresh() {
@@ -1370,7 +1370,7 @@ function render() {
   $("identifyinfo").textContent = !cards.length ? "No cards yet." : unread ? `${unread} ${unread === 1 ? "card has" : "cards have"} not been read yet.` : "Every card has been read.";
 
   const known = kept.filter(card => card.year && card.brand && card.card_number).length;
-  const priced = kept.filter(card => bestGrade(card) || card.price_ungraded).length;
+  const priced = kept.filter(hasPrices).length;
   const db = state.price_db || {};
   $("priceinfo").textContent = (db.guide_rows
     ? `Local SQLite price database: ${db.guide_rows.toLocaleString()} prices across ${db.sets} ${db.sets === 1 ? "set" : "sets"} (${(db.psa8_rows || 0).toLocaleString()} with PSA 8).`
@@ -1390,8 +1390,8 @@ function render() {
 }
 
 function renderSummary(kept) {
-  const value = kept.reduce((sum, card) => sum + worth(card), 0);
-  $("summary").textContent = kept.length ? `${kept.length.toLocaleString()} ${kept.length === 1 ? "card" : "cards"} \u00b7 ${money(value)}` : "No cards yet";
+  const totals = state.totals || { cards: kept.length, value: "" };
+  $("summary").textContent = totals.cards ? `${totals.cards.toLocaleString()} ${totals.cards === 1 ? "card" : "cards"} \u00b7 ${money(totals.value)}` : "No cards yet";
   const pills = [
     [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").scrollIntoView({ block: "start" }); }],
     [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "psa10")],
@@ -1606,12 +1606,14 @@ function renderGrid() {
   const value = view.reduce((sum, card) => sum + worth(card), 0);
   $("count").textContent = (view.length === totalPool ? `${totalPool} ${unit}` : `${view.length} of ${totalPool} ${unit}`) + (value ? ` \u00b7 ${money(value)}` : "");
 
-  $("submitbar").hidden = filter !== "submit" || !view.length;
+  // the cards that are marked to be sent in, of every box: what they cost and what they come back as
+  const sub = state.submission || { cards: 0 };
+  $("submitbar").hidden = filter !== "submit" || !sub.cards;
   if (!$("submitbar").hidden) {
-    const estGraded = view.reduce((s, c) => { const u = cardUpside(c); return s + (u ? u.price : worth(c)); }, 0);
     $("submitbar").replaceChildren(
-      h("b", {}, `${view.length} ${view.length === 1 ? "card" : "cards"} in PSA Submission Queue`),
-      estGraded > 0 ? ` \u00b7 Est. ${money(estGraded)} graded value ` : " ",
+      h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} to send in for grading`),
+      ` \u00b7 fees ${money(sub.fees)} \u00b7 ungraded ${money(sub.raw_value)} \u00b7 graded, as each is judged, ${money(sub.graded_value)} \u00b7 `,
+      h("b", {}, `${amount(sub.net) < 0 ? "loses" : "earns"} ${money(Math.abs(amount(sub.net)))}`), " ",
       h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));
   }
 
@@ -1655,9 +1657,9 @@ function tile(card, listIds) {
   else if (longShot(card)) badges.push(h("span", { className: "badge", title: `Pays only as PSA ${card.long_grade}` }, `PSA ${card.long_grade} play`));
 
   const raw = worth(card);
-  const up = cardUpside(card);
+  const up = gradedPrice(card);
   if (raw > 0) badges.push(h("span", { className: "badge value", title: card.value ? "My value" : "Ungraded price" }, moneyShort(raw)));
-  else if (up && up.price > 0) badges.push(h("span", { className: "badge value", title: `PSA ${up.grade} price` }, `PSA ${up.grade} ${moneyShort(up.price)}`));
+  else if (up) badges.push(h("span", { className: "badge value", title: `PSA ${up.grade} price` }, `PSA ${up.grade} ${moneyShort(up.price)}`));
 
   return h("button", { className: "card", onclick: () => openDetail(card.card_id, listIds) },
     h("div", { className: "thumb-stage" },
@@ -2018,40 +2020,28 @@ function renderCenteringBars(card) {
 }
 
 function renderLadder(card) {
-  const fee = feeAmount(), minG = minGainAmount();
-  const rawPrice = parseFloat(card.price_ungraded) || 0;
-  const tiers = [
-    { key: "ungraded", grade: "", label: "Raw", price: parseFloat(card.price_ungraded) || 0 },
-    { key: "psa6", grade: "6", label: "PSA 6", price: parseFloat(card.price_psa6) || 0 },
-    { key: "psa7", grade: "7", label: "PSA 7", price: parseFloat(card.price_psa7) || 0 },
-    { key: "psa8", grade: "8", label: "PSA 8", price: parseFloat(card.price_psa8) || 0 },
-    { key: "psa9", grade: "9", label: "PSA 9", price: parseFloat(card.price_psa9) || 0 },
-    { key: "psa10", grade: "10", label: "PSA 10", price: parseFloat(card.price_psa10) || 0 }
-  ];
-  const maxPrice = Math.max(...tiers.map(t => t.price), 0);
-  const upsideG = String(card.long_grade || "");
-  const judgedG = String(card.judged_grade || "");
-
-  const rungs = tiers.map(tier => {
-    const isJudged = tier.grade && tier.grade === judgedG;
-    const isUpside = tier.grade && !isJudged && tier.grade === upsideG;
-    let netText = "", netCls = "";
-    if (!tier.grade) {
-      netText = card.value ? `My ${moneyShort(parseFloat(card.value))}` : (tier.price > 0 ? "Baseline" : "No raw");
-    } else if (tier.price > 0) {
-      const net = tier.price - rawPrice - fee;
+  // every rung comes from the server: the price, what grading earns there, which grade the card is judged by,
+  // which is its long shot, and which grades its scans rule out
+  const ladder = card.ladder || [];
+  const settings = state.settings || {};
+  const maxPrice = Math.max(...ladder.map(rung => amount(rung.price) || 0), 0);
+  const rungs = ladder.map(rung => {
+    const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
+    let netText = "\u2014", netCls = "";
+    if (raw) netText = card.value ? `My ${moneyShort(card.value)}` : (price ? "Baseline" : "No raw");
+    else if (net !== null) {
       netText = (net > 0 ? "+" : "") + moneyShort(net) + " net";
-      netCls = net >= minG ? "pos" : net < 0 ? "neg" : "";
-    } else {
-      netText = "\u2014";
+      netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
     }
-    const barW = maxPrice > 0 && tier.price > 0 ? Math.max(8, Math.round((tier.price / maxPrice) * 100)) : 0;
-    return h("div", { className: "rung" + (isJudged ? " judged" : isUpside ? " upside" : "") },
+    const barW = maxPrice > 0 && price ? Math.max(8, Math.round((price / maxPrice) * 100)) : 0;
+    return h("div", { className: "rung" + (rung.mark === "judged" ? " judged" : rung.mark === "long" ? " upside" : "") + (rung.ruled_out ? " out" : ""),
+        title: rung.ruled_out ? "Its scans rule this grade out" : "" },
       h("div", { className: "rung-top" },
-        h("span", { className: "rung-grade" }, tier.label),
-        isJudged && h("span", { className: "rung-tag judged" }, "Judged"),
-        isUpside && h("span", { className: "rung-tag upside" }, "Upside")),
-      h("div", { className: "rung-price" + (tier.price > 0 ? "" : " empty") }, tier.price > 0 ? moneyShort(tier.price) : "\u2014"),
+        h("span", { className: "rung-grade" }, raw ? "Raw" : "PSA " + rung.grade),
+        rung.mark === "judged" && h("span", { className: "rung-tag judged" }, "Judged"),
+        rung.mark === "long" && h("span", { className: "rung-tag upside" }, "Long shot"),
+        rung.ruled_out && price !== null && h("span", { className: "rung-tag out" }, "Ruled out")),
+      h("div", { className: "rung-price" + (price ? "" : " empty") }, price ? moneyShort(price) : "\u2014"),
       h("div", { className: "rung-net " + netCls }, netText),
       barW > 0 && h("div", { className: "rung-bar" }, h("i", { style: `width:${barW}%` })));
   });
@@ -2069,7 +2059,7 @@ function renderLadder(card) {
   $("ladder-panel").replaceChildren(
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Value & Profit Ladder"),
-      h("span", { className: "muted num", style: "font-size:12px" }, `Net after ${moneyShort(fee)} fee`)),
+      h("span", { className: "muted num", style: "font-size:12px" }, `Net after ${moneyShort(settings.fee || 0)} fee`)),
     h("div", { className: "ladder-grid" }, rungs),
     lookup);
 }
@@ -2142,9 +2132,10 @@ function fillDetail(fields) {
     card.status === "needs_review" && card.note ? h("div", { className: "notice warn" }, "Scan: " + card.note) : "",
     worthGrading(card) ? h("div", { className: "notice good" }, `Worth grading if PSA ${card.judged_grade}: est. +${money(gain(card))} after fee.`
       + (card.price_ungraded ? "" : " (No ungraded price on file.)")
-      + (card.scan_grade ? " Inspect edges and surface in hand before submitting." : " Re-measure or inspect in hand.")) : "",
+      + (card.scan_grade ? " Inspect edges and surface in hand before submitting." : " Its scan says nothing of its condition: look at it in hand.")) : "",
     longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
+    card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as ? sameNotice(card) : "");
 

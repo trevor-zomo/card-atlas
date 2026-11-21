@@ -53,6 +53,23 @@ BY_HAND = "entered by hand"
 NAMES_SEPARATOR = " | "
 ROOKIE_REMARK = "RC"
 MAX_PSA10_FACTOR = 25
+# A grade 9 price is not applied to a card when it is more than this many times what is usual in its
+# set, as a multiple of the ungraded price (see ``grade9_multiple`` and ``prices.guide_prices``): one sale
+# of a common card at a freak price would otherwise make every copy of it look worth grading.
+# How many times ungraded a 9 sells for differs by set, so the measure is the set's own middle: in the
+# owner's guide (10,417 lines with both prices) it is 22 times over all, from 12 (1981 Fleer) to 34
+# (1975 Topps Mini), and 191 for 1971 Topps, whose black borders make a 9 truly scarce.
+# At 10 times the set's middle, 108 of those lines are left out (1.0%; between none and 1.8% of a set).
+# In 1975 Topps Mini that is 8 of 657: Cesar Cedeno #590 ($2.38 ungraded, $1,495 in grade 9: 628 times)
+# and seven more commons from 355 to 645 times, while Hank Aaron #660 (181 times) and Nolan Ryan #500
+# (116 times) keep their prices. 98 of the 108 have no PSA 8 price at all. The other ten are star cards
+# whose grade 9 price may well be true (1975 Topps #500 Nolan Ryan at 479 times, 1971 Topps Munson and
+# Rose): they lose their grade 9 price too, and keep the PSA 8 price that such a card is judged by.
+# At 5 times, 381 lines would go (3.7%), and with them prices such as Aaron's; at 20 times, 36.
+MAX_GRADE9_FACTOR = 10
+# ... in a set of which the guide has at least this many lines with both prices: the middle of fewer says
+# little (the smallest set of the owner's guide has 201)
+GRADE9_MIN_LINES = 30
 
 # A card title with number and optional bracketed remarks (variation, [RC]):
 #   Reggie Jackson #650
@@ -168,6 +185,25 @@ def parse_amount(text: str, allow_zero: bool = True) -> str:
     if not allow_zero and amount == 0:
         return ""
     return f"{amount:.2f}"
+
+
+def grade9_multiple(entries: list[dict]) -> float | None:
+    """What a card of a set usually sells for in grade 9, as a multiple of its ungraded price.
+
+    It is the middle (median) of that multiple over the lines of the set that have both prices;
+    ``None`` when fewer than ``GRADE9_MIN_LINES`` of them do.
+    """
+    multiples = []
+    for entry in entries:
+        ungraded, grade9 = (float(parse_amount(entry.get(column) or "") or 0)
+                            for column in ("price_ungraded", "price_psa9"))
+        if ungraded > 0 and grade9 > 0:
+            multiples.append(grade9 / ungraded)
+    if len(multiples) < GRADE9_MIN_LINES:
+        return None
+    multiples.sort()
+    middle = len(multiples) // 2
+    return multiples[middle] if len(multiples) % 2 else (multiples[middle - 1] + multiples[middle]) / 2
 
 
 def parse_product_name(title: str) -> dict | None:
@@ -560,9 +596,23 @@ class SqliteGuide(_SqliteView):
         super().__init__(library)
         self._cache_cards: dict[tuple[str, str, str], list[dict]] = {}
         self._cache_sets: dict[tuple[str, str], bool] = {}
+        self._cache_multiples: dict[tuple[str, str], float | None] = {}
         self._has_db = ensure_synced(library, sync_guide=True, sync_checklist=False)
         self.cards = _LazyMap(self._get_card)
         self.sets = _LazyMap(self._has_set, self._has_set)
+
+    def grade9_multiple(self, set_key: tuple[str, str]) -> float | None:
+        """What a card of a set usually sells for in grade 9, as a multiple of ungraded (see ``grade9_multiple``)."""
+        if not self._has_db:
+            return None
+        with self._lock:
+            if set_key not in self._cache_multiples:
+                self._cache_multiples[set_key] = grade9_multiple(self._query(
+                    """SELECT price_ungraded, price_psa9 FROM guide
+                       WHERE year = ? AND brand_key = ? AND price_ungraded != '' AND price_psa9 != ''""",
+                    set_key,
+                ))
+            return self._cache_multiples[set_key]
 
     def _get_card(self, key: tuple[str, str, str]) -> list[dict] | None:
         if not self._has_db:

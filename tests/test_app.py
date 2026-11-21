@@ -1053,3 +1053,69 @@ def test_cards_measured_before_the_corners_were_counted_are_measured_again(serve
     _, rows = app.read_catalogue(library)
     assert (rows[0]["corners_seen"], rows[0]["condition_grade"]) == ("0", "")
     assert rows[1]["condition_note"] == "as it was"
+
+
+def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(server, library):
+    """Three calculators answered "is it worth grading" and disagreed: prices.py is the one, and the server sends it."""
+    columns, rows = app.read_catalogue(library)
+    # a card of 1981, centred well and with sharp corners as far as its scan showed
+    rows[0].update(year="1981", brand="FLEER", card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN",
+                   centering_worst="55", condition_grade="10", corners_seen="4", price_ungraded="12.00",
+                   price_psa8="30.00", price_psa9="120.00", price_psa10="500.00", triage="submit")
+    # a card of before 1980 that the guide only has a grade 9 price for, and one that was read without a code
+    rows[1].update(year="1975", brand="TOPPS MINI", card_number="590", player="CESAR CEDENO",
+                   card_code="1975-TOPPSMINI-590-CEDENO", price_ungraded="2.38", price_psa9="1495.00", value="4")
+    rows[2].update(identify_note="no year could be read", player="SOMEONE", duplicate="rescan", same_as="box01-0001",
+                   triage="submit", price_ungraded="12.00")
+    app.write_catalogue(library, columns, rows)
+    state = call(server + "/api/state")[1]
+    ryan, cedeno, unsure = state["cards"]
+
+    assert (ryan["unread"], ryan["needs_look"], ryan["worth"]) == (False, False, "12.00")
+    assert (ryan["judged_grade"], ryan["grading_gain"], ryan["worth_grading"]) == ("9", "83.00", True)
+    # a 10 would earn more, but a card that is worth grading as it is judged is no long shot
+    assert (ryan["long_grade"], ryan["long_gain"], ryan["long_shot"]) == ("10", "463.00", False)
+    assert ryan["grading_note"] == ""
+    assert ryan["ladder"] == [
+        {"grade": "raw", "price": "12.00", "net": "", "mark": "", "ruled_out": False},
+        {"grade": "6", "price": "", "net": "", "mark": "", "ruled_out": False},
+        {"grade": "7", "price": "", "net": "", "mark": "", "ruled_out": False},
+        {"grade": "8", "price": "30.00", "net": "-7.00", "mark": "", "ruled_out": False},
+        {"grade": "9", "price": "120.00", "net": "83.00", "mark": "judged", "ruled_out": False},
+        {"grade": "10", "price": "500.00", "net": "463.00", "mark": "long", "ruled_out": False}]
+
+    assert (cedeno["worth"], cedeno["grading_gain"], cedeno["worth_grading"]) == ("4.00", "", False)
+    assert (cedeno["long_grade"], cedeno["long_gain"], cedeno["long_shot"]) == ("9", "1467.62", True)
+    assert cedeno["grading_note"] == "the guide has no PSA 8 price, the grade a card of before 1980 is judged by"
+    assert [rung["mark"] for rung in cedeno["ladder"]] == ["", "", "", "", "long", ""]
+    assert (unsure["unread"], unsure["needs_look"], unsure["corners_seen"]) == (False, True, "")
+    assert call(server + "/api/card/box01-0003", {"note": "x"})[1]["needs_look"]      # a changed card is sent whole
+
+    # the totals leave a rescan out, and the cards to send in are added up at the library's fee
+    assert state["totals"] == {"cards": 2, "value": "16.00"}
+    assert state["submission"] == {"cards": 1, "fees": "25.00", "raw_value": "12.00", "graded_value": "120.00",
+                                   "net": "83.00"}
+    # another fee and another least gain change what the server says, not what a page works out
+    call(server + "/api/settings", {"fee": 50, "min_gain": 60})
+    state = call(server + "/api/state")[1]
+    ryan = state["cards"][0]
+    assert (ryan["grading_gain"], ryan["worth_grading"], ryan["long_shot"]) == ("58.00", False, True)
+    assert ryan["ladder"][4]["net"] == "58.00" and state["submission"]["net"] == "58.00"
+
+    # what was measured on its scans rules grades out: the card is judged by the highest that is left
+    columns, rows = app.read_catalogue(library)
+    rows[0].update(condition_grade="8", condition_note="front top-left corner worn back 0.15 mm")
+    app.write_catalogue(library, columns, rows)
+    ryan = call(server + "/api/state")[1]["cards"][0]
+    assert (ryan["scan_grade"], ryan["judged_grade"], ryan["grading_gain"]) == ("8", "8", "-32.00")
+    assert ryan["long_grade"] == ""
+    assert [(rung["grade"], rung["mark"], rung["ruled_out"]) for rung in ryan["ladder"][3:]] == [
+        ("8", "judged", False), ("9", "", True), ("10", "", True)]
+    assert (ryan["worth_grading"], ryan["long_shot"], ryan["grading_note"]) == (False, False, "")
+
+    # the page asks the server for these, and no longer works them out itself
+    html = app.INDEX_FILE.read_text()
+    for field in ("worth_grading", "long_shot", "grading_gain", "long_gain", "grading_note", "needs_look", "ladder",
+                  "totals", "submission"):
+        assert field in html, field
+    assert "judged_price) - " not in html and "long_price) - " not in html

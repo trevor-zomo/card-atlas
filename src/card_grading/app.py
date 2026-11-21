@@ -237,16 +237,56 @@ def set_aside(row: dict, settings: dict) -> list[str]:
     return prices.set_aside_reasons(row, settings["fee"], settings["min_gain"], settings["keep_value"])
 
 
+def money(amount: float | None) -> str:
+    """An amount as the page gets it: two decimals, and nothing when there is none."""
+    return "" if amount is None else f"{amount:.2f}"
+
+
+def worth(row: dict) -> float:
+    """What a card is worth as it is: the value that you gave it, else what it sells for ungraded."""
+    return prices._price(row, "value") or prices._price(row, "price_ungraded")
+
+
+def needs_look(row: dict) -> bool:
+    """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
+    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and bool(row.get("identify_note")))
+
+
+def ladder(row: dict, fee: float) -> list[dict]:
+    """What a card sells for ungraded and in every grade, as the page shows it, the lowest first.
+
+    ``net`` is what grading it earns in that grade: the price, less the ungraded price and the
+    fee. ``mark`` says which grade grading it is judged by and which is its long shot (see
+    ``prices.judged_grade`` and ``prices.long_shot``); ``ruled_out`` marks a grade that what was
+    measured on its scans does not allow.
+    """
+    judged, shot, allowed = prices.judged_grade(row), prices.long_shot(row), prices.ruled_out_above(row)
+    ungraded = prices._price(row, "price_ungraded")
+    rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
+    for grade in sorted(prices.GRADED_FIELDS):
+        price = prices._price(row, prices.GRADED_FIELDS[grade])
+        mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
+        rungs.append({"grade": str(grade), "price": money(price or None),
+                      "net": money(price - ungraded - fee) if price else "", "mark": mark,
+                      "ruled_out": grade > allowed})
+    return rungs
+
+
 def card_view(row: dict, settings: dict | None = None, places: dict | None = None) -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
-    (see ``prices.judged_grade`` and ``prices.long_shot``), why it is to be set aside (the
-    reasons, with "; " between them), and its place in its feeder load.
+    (see ``prices.judged_grade`` and ``prices.long_shot``), what grading it earns at the
+    library's fee and whether that is enough (``worth_grading``, ``long_shot``), why it is to be
+    set aside (the reasons, with "; " between them), and its place in its feeder load. All of it
+    is worked out here, once: the page and the apps only show it.
     """
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
     effective_settings = settings or DEFAULT_SETTINGS
+    fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
+    view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
+    view["worth"] = money(worth(row) or None)
     judged, centring = prices.judged_grade(row), prices.centring_grade(row)
     view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
     view["centring_grade"] = "" if centring is None else str(centring)
@@ -255,6 +295,13 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["scan_grade"] = "" if scanned is None else str(scanned)
     shot = prices.long_shot(row)
     view["long_grade"], view["long_price"] = (str(shot[0]), f"{shot[1]:.2f}") if shot else ("", "")
+    # what grading earns in the grade that the card is judged by, and in the higher one that it may reach
+    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
+    view["worth_grading"] = gain is not None and gain >= min_gain
+    view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
+    view["grading_note"] = prices.grading_note(row)
+    view["ladder"] = ladder(row, fee)
     view["set_aside"] = "; ".join(set_aside(row, effective_settings))
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
     view.setdefault(TRIAGE_COLUMN, "")
@@ -262,6 +309,21 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # that is counted)
     view.setdefault("corners_seen", "")
     return view
+
+
+def submission(rows: list[dict], fee: float) -> dict:
+    """What the cards that are marked to be sent in for grading come to (``triage`` says "submit").
+
+    ``graded_value`` takes every card in the grade that grading it is judged by; a card without
+    a price for such a grade counts as what it sells for ungraded, so it only costs its fee.
+    ``net`` is what is left of that after the cards' ungraded prices and the fees.
+    """
+    cards = [row for row in rows if (row.get(TRIAGE_COLUMN) or "") == "submit"]
+    raw = sum(prices._price(row, "price_ungraded") for row in cards)
+    graded = sum(judged[1] if (judged := prices.judged_grade(row)) else prices._price(row, "price_ungraded")
+                 for row in cards)
+    return {"cards": len(cards), "fees": money(len(cards) * fee), "raw_value": money(raw),
+            "graded_value": money(graded), "net": money(graded - raw - len(cards) * fee)}
 
 
 def cards_of(number: int) -> str:
@@ -626,6 +688,7 @@ class CardApp:
     def state(self) -> dict:
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
+        kept = [row for row in rows if row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN]
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
         except sets.SetError:
@@ -641,6 +704,9 @@ class CardApp:
             "settings": settings,
             # whether the card reader answers, as it was last found (see ``reader_state``)
             "reader": self.reader_state(),
+            # what the library holds (a rescan is no further card), and what the cards to send in come to
+            "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
+            "submission": submission(kept, settings["fee"]),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(is_stale(row) for row in rows),
             # what the library holds of every set that it has cards of, and what is missing
