@@ -1180,3 +1180,125 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert "rescan_600" not in html and 'id="closerscan"' in html and "closer_look" in html
     assert "resolution: 600," in html and "second_look: true" in html
     assert "the other long edge goes in first" in html
+
+
+def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, library):
+    from card_grading import sets
+
+    # a library without lists: an export without sets, and a version all the same
+    status, empty = call(server + "/api/guide")
+    assert status == 200 and empty["sets"] == [] and empty["version"]
+    assert call(server + "/api/state")[1]["guide_version"] == empty["version"]
+
+    sets.add_set(library, "1981", "Fleer", ["Reggie Jackson #650|1.86|31.00|166.71",
+                                            "Graig Nettles [Craig on Back] #87|11.42|149.98|920.68",
+                                            "Graig Nettles [Graig on Back] #87|2.73|31.00|72.49"], "a price list")
+    version = call(server + "/api/state")[1]["guide_version"]
+    assert version and version != empty["version"]
+    status, guide = call(server + "/api/guide")
+    assert status == 200 and guide["version"] == version and guide["cards"] == 2
+    fleer, = guide["sets"]
+    assert (fleer["year"], fleer["brand"], fleer["twin"]) == ("1981", "FLEER", "")
+    assert fleer["cards"] == [
+        {"number": "87", "player": "GRAIG NETTLES", "ungraded": "2.73", "psa9": "31.00", "psa10": "72.49",
+         "dearest": "11.42", "dearest_name": "GRAIG NETTLES (CRAIG ON BACK)"},
+        {"number": "650", "player": "REGGIE JACKSON", "ungraded": "1.86", "psa9": "31.00", "psa10": "166.71"}]
+
+    # nothing changed: the state names the same version, and does not make the export again to say so
+    made = []
+    original = app.offline.guide_export
+    try:
+        app.offline.guide_export = lambda folder: made.append(folder) or original(folder)
+        assert call(server + "/api/state")[1]["guide_version"] == version
+        assert call(server + "/api/guide")[1]["version"] == version
+        assert made == []
+        # a price that changes is another version, which the next look at the state names
+        sets.add_set(library, "1981", "Fleer", ["Reggie Jackson #650|2.10|31.00|166.71"], "a price list")
+        changed = call(server + "/api/state")[1]["guide_version"]
+        assert changed not in (version, empty["version"]) and made
+    finally:
+        app.offline.guide_export = original
+    assert call(server + "/api/guide")[1]["sets"][0]["cards"] == [
+        {"number": "650", "player": "REGGIE JACKSON", "ungraded": "2.10", "psa9": "31.00", "psa10": "166.71"}]
+
+
+def test_an_upload_that_comes_again_under_its_name_is_not_added_twice(server, library, monkeypatch):
+    def cards_in(batch):
+        return [row for row in app.read_catalogue(library)[1] if row["batch"] == batch]
+
+    upload = {"batch": "ios01", "upload_id": "3F2504E0-4F89-11D3-9A0C-0305E82C3301",
+              "cards": [{"front": _encode_card((170, 50, 50)), "back": _encode_card((85, 85, 85))}]}
+    # a name that could not be one is refused before anything is added
+    assert call(server + "/api/upload", upload | {"upload_id": "../../etc"})[0] == 400
+    assert call(server + "/api/upload", upload | {"upload_id": 7})[0] == 400
+
+    status, started = call(server + "/api/upload", upload)
+    assert status == 200 and started["upload_id"] == upload["upload_id"] and started["state"] == "running"
+    job = wait_for_job(server)
+    assert job["state"] == "done" and job["number"] == started["number"] and len(cards_in("ios01")) == 1
+
+    # the same upload once more (its answer was lost, say): it is in the library, and no job is started for it
+    status, again = call(server + "/api/upload", upload)
+    assert status == 200 and again["already_added"] is True and again["upload_id"] == upload["upload_id"]
+    assert (again["batch"], again["cards"]) == ("ios01", 1) and again["message"].startswith("already added: 1 card")
+    assert "number" not in again and call(server + "/api/job")[1]["number"] == started["number"]
+    assert len(cards_in("ios01")) == 1
+    # it is remembered in the library's folder, so also by an app that was started again
+    assert [known["id"] for known in app.known_uploads(library)] == [upload["upload_id"]]
+    assert app.CardApp(library).upload_cards(upload)["already_added"] is True
+
+    # another name is another upload, and one without a name is added every time, as before
+    assert call(server + "/api/upload", upload | {"upload_id": "second"})[0] == 200
+    assert wait_for_job(server)["state"] == "done" and len(cards_in("ios01")) == 2
+    for _ in range(2):
+        assert call(server + "/api/upload", {"batch": "ios01", "cards": upload["cards"]})[0] == 200
+        assert wait_for_job(server)["state"] == "done"
+    assert len(cards_in("ios01")) == 4
+
+    # an upload that failed before its cards were in the library is not remembered: it can be sent again
+    def no_cards(*args, **more):
+        raise capture.CaptureError("No scans found")
+    with monkeypatch.context() as patched:
+        patched.setattr(capture, "import_folder", no_cards)
+        assert call(server + "/api/upload", upload | {"upload_id": "third"})[0] == 200
+        assert wait_for_job(server)["state"] == "failed"
+    assert "third" not in [known["id"] for known in app.known_uploads(library)]
+    status, retried = call(server + "/api/upload", upload | {"upload_id": "third"})
+    assert status == 200 and "already_added" not in retried
+    assert wait_for_job(server)["state"] == "done" and len(cards_in("ios01")) == 5
+
+
+def test_an_upload_that_is_still_being_taken_in_answers_with_its_job(server, library, monkeypatch):
+    release = threading.Event()
+    import_folder = capture.import_folder
+
+    def slow(*args, **more):
+        release.wait(10)
+        return import_folder(*args, **more)
+    monkeypatch.setattr(capture, "import_folder", slow)
+    upload = {"batch": "ios02", "upload_id": "slow-one", "cards": [{"front": _encode_card((50, 120, 180))}]}
+    try:
+        status, started = call(server + "/api/upload", upload)
+        assert status == 200 and started["state"] == "running"
+        # sent again while it runs: the answer is the job that is taking it in, not a refusal and not a second job
+        status, again = call(server + "/api/upload", upload)
+        assert status == 200 and again["number"] == started["number"] and again["upload_id"] == "slow-one"
+        # ... while another upload has to wait, as any job does
+        status, refused = call(server + "/api/upload", upload | {"upload_id": "another"})
+        assert status == 409 and "still running" in refused["error"]
+    finally:
+        release.set()
+    assert wait_for_job(server)["state"] == "done"
+    assert len([row for row in app.read_catalogue(library)[1] if row["batch"] == "ios02"]) == 1
+    assert call(server + "/api/upload", upload)[1]["already_added"] is True
+
+
+def test_only_the_latest_uploads_are_remembered(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "UPLOADS_KEPT", 3)
+    for number in range(5):
+        app.remember_upload(tmp_path, f"upload-{number}", "box01", number + 1)
+    app.remember_upload(tmp_path, "upload-3", "box02", 9)   # known already: it is not kept twice
+    assert [(known["id"], known["batch"], known["cards"]) for known in app.known_uploads(tmp_path)] == [
+        ("upload-2", "box01", 3), ("upload-4", "box01", 5), ("upload-3", "box02", 9)]
+    (tmp_path / app.UPLOADS_FILE).write_text("not json")
+    assert app.known_uploads(tmp_path) == []

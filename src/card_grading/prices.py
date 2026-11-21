@@ -161,12 +161,21 @@ def _cheapest(listed: list[dict]) -> dict:
 
 def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) -> dict:
     """The price columns of a card, from a price guide."""
+    return guide_lookup(row, guide)[0]
+
+
+def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) -> tuple[dict, dict | None]:
+    """The price columns of a card from a price guide, and the guide's line of its dearest variation.
+
+    The line is ``None`` unless the card has variations of which one sells for more ungraded than
+    the one whose prices are taken (see ``price_dearest``): it says which variation that is.
+    """
     guide = guide if isinstance(guide, (_Guide, pricedb.SqliteGuide)) else _Guide(guide)
     result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": datetime.date.today().isoformat()}
     key = _key(row)
     listed = guide.cards.get(key, [])
     if not listed:
-        return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}
+        return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}, None
 
     # a card without a code was not read with certainty: its name is not held against the guide's
     certain = bool(row.get("card_code"))
@@ -176,7 +185,7 @@ def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
             others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
             return result | {"price_note": f"the price guide has {others} as #{listed[0]['card_number']} of this "
                                            f"set, not {row.get('player')}: the card number or the name was "
-                                           "misread, so no prices were filled in"}
+                                           "misread, so no prices were filled in"}, None
         listed = named
 
     # a card number that is listed more than once has variations that a scan is not told apart by:
@@ -187,12 +196,15 @@ def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
     result["price_product"] = f"price guide: {entry['player'] or row.get('player', '')} #{entry['card_number']}" + (
         f" ({source})" if source else "")
     notes = []
+    dearest = None
     if len(listed) > 1:
         notes.append(f"{len(listed)} variations of this card are listed: the prices are of the cheapest")
         dearest = max(listed, key=lambda other: _price(other, "price_ungraded"))
         if _price(dearest, "price_ungraded") > _price(entry, "price_ungraded"):
             result["price_dearest"] = _amount(dearest["price_ungraded"])
             notes.append(f"the dearest is {dearest['player']}, ${result['price_dearest']} ungraded")
+        else:
+            dearest = None
     elif not any(result[column] for column in PRICE_FIELDS):
         notes.append(NOTE_NO_PRICES)
     if not certain:
@@ -209,7 +221,7 @@ def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
                        f"of this set sells for {usual:,.0f} times in the middle")
         result["price_psa9"] = result["price_psa10"] = ""
     result["price_note"] = "; ".join(notes)
-    return result
+    return result, dearest
 
 
 def forget_prices(row: dict) -> None:

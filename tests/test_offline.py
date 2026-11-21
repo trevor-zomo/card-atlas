@@ -1,0 +1,123 @@
+import csv
+import json
+
+import pytest
+
+pytest.importorskip("cv2")
+
+from card_grading import offline, prices, sets  # noqa: E402
+
+FLEER = """Reggie Jackson #650|1.86|31.00|166.71
+Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
+Graig Nettles [Graig on Back] #87|2.73|31.00|72.49
+Fernando Valenzuela #140 [RC]|3.28|61.00|668.81
+Don Hood #547|1.06|20.39|64.99
+Pete Vuckovich [Photo Don Hood] #547|1.66|31.00|71.00
+Vern Ruhle #53|1.03||19.26
+Checklist 268-315 #647|||
+Complete Set #1-660|219.13||""".splitlines()
+
+TOPPS = ["Hank Aaron #660|17.27|3125.01|3750.00", "Bob Robertson #409|1.10|33.00|", "Nolan Ryan #500|38.94|4500.00|"]
+
+
+def exported(library):
+    """The export by its sets, and the cards of every set by their number."""
+    export = offline.guide_export(library)
+    by_set = {(of_set["year"], of_set["brand"]): of_set for of_set in export["sets"]}
+    cards = {key: {card["number"]: card for card in of_set["cards"]} for key, of_set in by_set.items()}
+    return export, by_set, cards
+
+
+def test_the_export_names_and_prices_every_card_of_the_lists(tmp_path):
+    library = tmp_path / "library"
+    sets.add_set(library, "1981", "Fleer", FLEER, "a price list")
+    sets.add_set(library, "1975", "Topps", TOPPS, "a price list")
+    sets.add_set(library, "1975", "Topps Mini", TOPPS, "a price list")
+    export, by_set, cards = exported(library)
+
+    assert export["format"] == offline.FORMAT and export["cards"] == 6 + 3 + 3
+    assert list(by_set) == [("1975", "TOPPS"), ("1975", "TOPPS MINI"), ("1981", "FLEER")]
+    # the cards come in the order of their numbers, and a line without a card number is no card
+    assert [card["number"] for card in by_set["1981", "FLEER"]["cards"]] == ["53", "87", "140", "547", "647", "650"]
+    assert cards["1981", "FLEER"]["650"] == {"number": "650", "player": "REGGIE JACKSON", "ungraded": "1.86",
+                                             "psa9": "31.00", "psa10": "166.71"}
+    # a price that is not known is left out (the list keeps no PSA 10 price without a grade 9 price beside it),
+    # and a card without any price is there with its name
+    assert cards["1981", "FLEER"]["53"] == {"number": "53", "player": "VERN RUHLE", "ungraded": "1.03"}
+    assert cards["1981", "FLEER"]["647"] == {"number": "647", "player": "CHECKLIST 268-315"}
+    # a card with variations has the prices of the cheapest, and the dearest is named: as the library prices it
+    nettles = cards["1981", "FLEER"]["87"]
+    assert (nettles["player"], nettles["ungraded"], nettles["psa9"]) == ("GRAIG NETTLES", "2.73", "31.00")
+    assert (nettles["dearest"], nettles["dearest_name"]) == ("11.42", "GRAIG NETTLES (CRAIG ON BACK)")
+    row = {"year": "1981", "brand": "FLEER", "card_number": "87", "player": "GRAIG NETTLES", "card_code": "x"}
+    assert prices.guide_prices(row, prices.load_guide(library))["price_dearest"] == nettles["dearest"]
+    # variations that show different players are one card of the list, under both names
+    hood = cards["1981", "FLEER"]["547"]
+    assert hood["player"] == "DON HOOD | PETE VUCKOVICH" and hood["ungraded"] == "1.06"
+    assert hood["dearest_name"] == "PETE VUCKOVICH (PHOTO DON HOOD)"
+
+    # the two sizes of 1975 Topps name each other; no other set has a twin
+    assert by_set["1975", "TOPPS"]["twin"] == "TOPPS MINI" and by_set["1975", "TOPPS MINI"]["twin"] == "TOPPS"
+    assert by_set["1981", "FLEER"]["twin"] == ""
+
+
+def test_a_freak_grade_9_price_is_left_out_of_the_export_as_it_is_of_the_library(tmp_path):
+    # thirty cards whose 9 sells for 30 times ungraded, and one common at 628 times (see test_prices.py)
+    lines = [f"Player {number} #{number}|2.00|60.00|" for number in range(1, 31)]
+    library = tmp_path / "library"
+    sets.add_set(library, "1975", "Topps Mini", [*lines, "Cesar Cedeno #590|2.38|1495.00|1794.00",
+                                                 "Hank Aaron #660|17.27|3125.01|3750.00"], "a price list")
+    _, _, cards = exported(library)
+    assert cards["1975", "TOPPS MINI"]["590"] == {"number": "590", "player": "CESAR CEDENO", "ungraded": "2.38"}
+    assert cards["1975", "TOPPS MINI"]["660"]["psa9"] == "3125.01"
+    assert cards["1975", "TOPPS MINI"]["1"] == {"number": "1", "player": "PLAYER 1", "ungraded": "2.00",
+                                                "psa9": "60.00"}
+
+
+def test_the_version_changes_with_the_lists_and_the_prices_and_only_then(tmp_path):
+    library = tmp_path / "library"
+    sets.add_set(library, "1981", "Fleer", FLEER, "a price list", as_of="2026-11-18")
+    first = offline.guide_export(library)
+    assert offline.guide_export(library)["version"] == first["version"]
+    assert offline.signature(library) == offline.signature(library)
+
+    # the same list once more, from another source and on another day: nothing that the phone keeps has changed
+    seen = offline.signature(library)
+    sets.add_set(library, "1981", "Fleer", FLEER, "the same list, read again", as_of="2026-11-21")
+    assert offline.signature(library) != seen
+    assert offline.guide_export(library)["version"] == first["version"]
+
+    # another price, another name, another set: each is another version
+    dearer = [line.replace("|1.86|", "|2.10|") for line in FLEER]
+    sets.add_set(library, "1981", "Fleer", dearer, "a price list")
+    second = offline.guide_export(library)
+    assert second["version"] != first["version"]
+    sets.add_set(library, "1982", "Fleer", ["Cal Ripken Jr. #176 [RC]|20.00|150.00|"], "a price list")
+    assert offline.guide_export(library)["version"] not in (first["version"], second["version"])
+
+
+def test_a_set_that_only_the_price_guide_has_is_exported_with_the_cards_that_it_names(tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    with open(library / prices.GUIDE_FILE, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=prices.GUIDE_COLUMNS, restval="")
+        writer.writeheader()
+        writer.writerow({"year": "1969", "brand": "TOPPS", "card_number": "260",
+                         "player": "REGGIE JACKSON (ROOKIE CARD)", "price_ungraded": "450", "price_psa8": "4200"})
+    _, by_set, cards = exported(library)
+    assert cards["1969", "TOPPS"]["260"] == {"number": "260", "player": "REGGIE JACKSON", "ungraded": "450.00",
+                                             "psa8": "4200.00"}
+    assert by_set["1969", "TOPPS"]["twin"] == ""
+
+
+def test_a_library_without_lists_exports_none_and_the_command_writes_the_file(tmp_path, capsys):
+    library = tmp_path / "library"
+    library.mkdir()
+    export = offline.guide_export(library)
+    assert export["sets"] == [] and export["cards"] == 0 and export["version"]
+
+    sets.add_set(library, "1981", "Fleer", FLEER, "a price list")
+    offline.main(["--library", str(library), "--output", str(tmp_path / "guide.json")])
+    written = json.loads((tmp_path / "guide.json").read_text())
+    assert written["cards"] == 6 and written["version"] == offline.guide_export(library)["version"]
+    assert "6 cards of 1 set(s)" in capsys.readouterr().out

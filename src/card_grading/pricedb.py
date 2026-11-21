@@ -702,6 +702,25 @@ class SqliteChecklist(_SqliteView):
             return self._cache_numbered[number_key] or None
 
 
+def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
+    """Every line of the checklist and of the price guide, as ``prices.db`` holds them: for all sets at once.
+
+    Both are empty for a library that has neither. The guide's lines come in the order in which
+    a look-up of one card gets them (see ``SqliteGuide``).
+    """
+    if not ensure_synced(library, sync_guide=True, sync_checklist=True):
+        return [], []
+    with contextlib.closing(_connect(library)) as conn:
+        checklist = [dict(row) for row in conn.execute(
+            "SELECT year, brand, card_number, player FROM checklist ORDER BY year, brand_key, rowid")]
+        guide = [dict(row) for row in conn.execute(
+            """SELECT year, brand, card_number, player,
+                      price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
+                      source, as_of
+               FROM guide ORDER BY id""")]
+    return checklist, guide
+
+
 def stats(library: Path) -> dict:
     """Summary of the library's SQLite price & checklist database."""
     has_db = ensure_synced(library, sync_guide=True, sync_checklist=True)

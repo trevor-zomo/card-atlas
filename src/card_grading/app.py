@@ -55,6 +55,7 @@ from card_grading import (
     condition,
     duplicates,
     identify,
+    offline,
     pricedb,
     prices,
     scans,
@@ -108,6 +109,12 @@ JOB_LOG_LINES = 200
 MAX_REQUEST_BYTES = 1_000_000
 MAX_UPLOAD_BYTES = 50_000_000
 MAX_UPLOAD_CARDS = 40
+# The uploads that the library has taken in, by the name that the phone gave each of them (``upload_id``): an
+# upload that comes again under a name that is known here is answered and not added a second time. The phone
+# sends an upload again when it did not get the answer to it. Only the latest are kept
+UPLOADS_FILE = "uploads.json"
+UPLOADS_KEPT = 500
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 APP_TOKEN_ENV = "CARD_GRADING_APP_TOKEN"
 THUMBNAIL_CACHE_SIZE = 1000
 _SAFE_CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -637,15 +644,37 @@ def list_failed_scans(library: Path) -> list[dict]:
     return found
 
 
+def known_uploads(library: Path) -> list[dict]:
+    """The uploads that a library has taken in (see ``UPLOADS_FILE``), the oldest first; none without such a file."""
+    try:
+        stored = json.loads((library / UPLOADS_FILE).read_text())
+    except (OSError, ValueError):
+        return []
+    uploads = stored.get("uploads") if isinstance(stored, dict) else None
+    return [upload for upload in uploads or [] if isinstance(upload, dict) and isinstance(upload.get("id"), str)]
+
+
+def remember_upload(library: Path, upload_id: str, batch: str, cards: int) -> None:
+    """Note that the cards of an upload are in the library, so that it is not added again when it comes again."""
+    uploads = [upload for upload in known_uploads(library) if upload["id"] != upload_id]
+    uploads.append({"id": upload_id, "batch": batch, "cards": cards,
+                    "added_at": datetime.datetime.now().isoformat(timespec="seconds")})
+    temporary = library / (UPLOADS_FILE + ".tmp")
+    temporary.write_text(json.dumps({"uploads": uploads[-UPLOADS_KEPT:]}, indent=1) + "\n")
+    temporary.replace(library / UPLOADS_FILE)
+
+
 class Job:
     """A step that runs in the background, one at a time."""
 
     _numbers = itertools.count(1)
 
-    def __init__(self, name: str, writes_catalogue: bool):
+    def __init__(self, name: str, writes_catalogue: bool, upload_id: str = ""):
         self.number = next(self._numbers)
         self.name = name
         self.writes_catalogue = writes_catalogue
+        # the name that the phone gave the upload that this job takes in; empty for any other job
+        self.upload_id = upload_id
         self.state = "running"
         self.message = ""
         # what went wrong in a job that went on all the same and finished (cards that could not be read,
@@ -669,7 +698,8 @@ class Job:
     def as_dict(self) -> dict:
         return {"number": self.number, "name": self.name, "state": self.state, "message": self.message,
                 "problem": self.problem, "log": self.log[-JOB_LOG_LINES:],
-                "cancellable": (self.process is not None or self.stoppable) and self.state == "running"}
+                "cancellable": (self.process is not None or self.stoppable) and self.state == "running",
+                **({"upload_id": self.upload_id} if self.upload_id else {})}
 
 
 class CardApp:
@@ -687,6 +717,10 @@ class CardApp:
         self._reader_asked = 0.0
         self._reader_asking = False
         self._reader_lock = threading.Lock()
+        # the set lists and prices as the phone keeps them (see ``guide``): what they were made from, the
+        # answer and its version
+        self._guide: tuple[tuple, bytes, str] | None = None
+        self._guide_lock = threading.Lock()
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
@@ -732,6 +766,31 @@ class CardApp:
                                  "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
                 self._reader_asked = time.monotonic()
 
+    # ---- what the phone keeps for when the Mac is out of reach
+
+    def guide(self) -> tuple[bytes, str]:
+        """The set lists with their prices as the phone keeps them (see ``offline.guide_export``), and their version.
+
+        They are made again only when a file that they come from has changed: the app's state
+        names their version every few seconds.
+        """
+        made_from = offline.signature(self.library)
+        with self._guide_lock:
+            if self._guide is None or self._guide[0] != made_from:
+                try:
+                    export = offline.guide_export(self.library)
+                except (pricedb.PriceDbError, prices.PriceError) as error:
+                    raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
+                self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
+            return self._guide[1], self._guide[2]
+
+    def guide_version(self) -> str:
+        """The version of the set lists and prices that ``/api/guide`` hands out; empty when they cannot be made."""
+        try:
+            return self.guide()[1]
+        except (ApiError, OSError):
+            return ""
+
     # ---- what the app shows
 
     def state(self) -> dict:
@@ -762,6 +821,8 @@ class CardApp:
             # what the library holds of every set that it has cards of, and what is missing
             "sets": held,
             "price_db": db_stats,
+            # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
+            "guide_version": self.guide_version(),
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "failed_scans": list_failed_scans(self.library),
@@ -792,9 +853,30 @@ class CardApp:
         }
 
     def upload_cards(self, options: dict) -> dict:
-        """Import base64-encoded front/back card images uploaded from iOS or Mac."""
+        """Import base64-encoded front/back card images uploaded from iOS or Mac.
+
+        With an ``upload_id`` (a name that the sender gave this upload), the upload is taken in
+        once: when its cards are in the library already, the answer says so (``already_added``)
+        and no job is started; when the job that takes it in is still running, the answer is
+        that job. So an upload whose answer was lost can be sent again.
+        """
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
+        upload_id = options.get("upload_id") or ""
+        if not isinstance(upload_id, str) or (upload_id and not _UPLOAD_ID_RE.fullmatch(upload_id)):
+            raise ApiError("upload_id: letters, digits, '-', '_' and '.', 100 at most")
+        if upload_id:
+            earlier = next((upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
+            if earlier is not None:
+                number = earlier.get("cards")
+                return {"already_added": True, "upload_id": upload_id, "batch": earlier.get("batch") or "",
+                        "cards": number if isinstance(number, int) else 0, "added_at": earlier.get("added_at") or "",
+                        "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
+                                   + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
+                                   + (f" at {earlier['added_at']}" if earlier.get("added_at") else "")}
+            running = self.job
+            if running and running.state == "running" and running.upload_id == upload_id:
+                return running.as_dict()
         raw_cards = options.get("cards")
         if not isinstance(raw_cards, list) or not raw_cards:
             raise ApiError("cards: provide at least one card image to upload")
@@ -845,8 +927,12 @@ class CardApp:
                     folder, self.library, batch, single_sided=single_sided,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
+            if upload_id and rows:
+                # the cards are in the library from here on, whatever becomes of reading and pricing them
+                with self.lock:
+                    remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
             return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
-        return self.start(f"Upload into {batch}", work)
+        return self.start(f"Upload into {batch}", work, upload_id=upload_id)
 
     def _require_idle_writer(self) -> None:
         if self.job and self.job.state == "running" and self.job.writes_catalogue:
@@ -1164,12 +1250,12 @@ class CardApp:
 
     # ---- jobs
 
-    def start(self, name: str, work, writes_catalogue: bool = True) -> dict:
+    def start(self, name: str, work, writes_catalogue: bool = True, upload_id: str = "") -> dict:
         """Run ``work(job)`` in the background. It returns the message that is shown when it is done."""
         with self.lock:
             if self.job and self.job.state == "running":
                 raise ApiError(f"'{self.job.name}' is still running", HTTPStatus.CONFLICT)
-            job = self.job = Job(name, writes_catalogue)
+            job = self.job = Job(name, writes_catalogue, upload_id)
 
         def run() -> None:
             try:
@@ -1830,6 +1916,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.state())
                 elif url.path == "/api/job":
                     self._json(app.job.as_dict() if app.job else None)
+                elif url.path == "/api/guide":
+                    # the set lists and prices for the phone to keep (see ``offline``)
+                    self._send(app.guide()[0], "application/json")
                 elif url.path == "/api/reader":
                     # with ?refresh=1 the card reader is asked now; without, this is what was found last
                     asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
