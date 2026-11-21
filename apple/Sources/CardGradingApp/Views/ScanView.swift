@@ -506,11 +506,13 @@ struct ScanView: View {
             }
             let checked = CardLogic.shortServerTime(reader.checkedAt)
             let facts = [
-                reader.detail.isEmpty ? nil : reader.detail,
-                reader.reachable == false ? "Cards scanned now are saved but stay unread until it answers" : nil,
-                [reader.model, reader.url].filter { !$0.isEmpty }.joined(separator: " at "),
-                checked.isEmpty ? nil : "checked \(checked)",
-            ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00b7} ")
+                reader.detail,
+                reader.reachable == false ? "Cards scanned now are saved but stay unread until it answers." : "",
+                [
+                    [reader.model, reader.url].filter { !$0.isEmpty }.joined(separator: " at "),
+                    checked.isEmpty ? "" : "checked \(checked)",
+                ].filter { !$0.isEmpty }.joined(separator: " \u{00b7} "),
+            ].filter { !$0.isEmpty }
 
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: look.icon)
@@ -521,11 +523,11 @@ struct ScanView: View {
                     Text(look.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                    if !facts.isEmpty {
-                        Text(facts)
+                    ForEach(Array(facts.enumerated()), id: \.offset) { _, fact in
+                        Text(fact)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -894,31 +896,43 @@ struct ScanView: View {
                 Text(card.closerLook)
                     .font(.caption)
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(3)
 
                 if !whereabouts.isEmpty {
                     Text(whereabouts)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+
+                #if os(iOS)
+                // A phone is too narrow for the gain beside the text.
+                closerLookGain(card)
+                #endif
             }
 
             Spacer(minLength: 4)
 
-            // The gain the list is ordered by: the grading gain, else the gain one grade higher.
-            if let gain = card.gradingGainAmount {
-                PillBadge(
-                    text: "\(CollectorStyle.signedMoney(gain, compact: true)) net",
-                    tone: gain >= 0 ? .good : .alert,
-                    compact: true
-                )
-            } else if let longGain = card.longGainAmount {
-                PillBadge(
-                    text: "\(CollectorStyle.signedMoney(longGain, compact: true)) a grade up",
-                    tone: .gold,
-                    compact: true
-                )
-            }
+            #if os(macOS)
+            closerLookGain(card)
+            #endif
+        }
+    }
+
+    /// The gain the list is ordered by: the grading gain, else the gain one grade higher.
+    @ViewBuilder
+    private func closerLookGain(_ card: Card) -> some View {
+        if let gain = card.gradingGainAmount {
+            PillBadge(
+                text: "\(CollectorStyle.signedMoney(gain, compact: true)) net",
+                tone: gain >= 0 ? .good : .alert,
+                compact: true
+            )
+        } else if let longGain = card.longGainAmount {
+            PillBadge(
+                text: "\(CollectorStyle.signedMoney(longGain, compact: true)) a grade up",
+                tone: .gold,
+                compact: true
+            )
         }
     }
 

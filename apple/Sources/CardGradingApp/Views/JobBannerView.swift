@@ -63,7 +63,7 @@ struct JobBannerView: View {
                         .tint(AppColors.accent)
                 }
 
-                if job.log.count > 1 || job.isFailed || warned {
+                if job.log.count > 1 || job.isFailed || (warned && !job.log.isEmpty) {
                     DisclosureGroup("Activity log (\(job.log.count) lines)", isExpanded: $logExpanded) {
                         ScrollView {
                             Text(job.log.suffix(40).joined(separator: "\n"))
