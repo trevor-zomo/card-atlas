@@ -1020,7 +1020,6 @@ public struct LadderRow: Codable, Sendable, Equatable, Identifiable {
 public enum TriageStatus: String, CaseIterable, Identifiable, Sendable {
     case none = ""
     case evaluate = "evaluate"
-    case rescan600 = "rescan_600"
     case submit = "submit"
     case pass = "pass"
 
@@ -1030,7 +1029,6 @@ public enum TriageStatus: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .none: "None"
         case .evaluate: "Evaluate"
-        case .rescan600: "Rescan 600"
         case .submit: "PSA Submit"
         case .pass: "Pass"
         }
@@ -1040,7 +1038,6 @@ public enum TriageStatus: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .none: "None"
         case .evaluate: "Evaluate"
-        case .rescan600: "600 dpi"
         case .submit: "Submit"
         case .pass: "Pass"
         }
@@ -1050,7 +1047,6 @@ public enum TriageStatus: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .none: "circle.dashed"
         case .evaluate: "magnifyingglass"
-        case .rescan600: "viewfinder"
         case .submit: "checkmark.seal.fill"
         case .pass: "xmark.circle"
         }

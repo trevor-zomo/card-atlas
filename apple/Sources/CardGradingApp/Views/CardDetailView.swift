@@ -568,7 +568,7 @@ struct CardDetailView: View {
 
     private func triageAndActionsBar(_ card: Card) -> some View {
         let currentTriage = CardLogic.triageStatus(of: card)
-        let statuses: [TriageStatus] = [.evaluate, .rescan600, .submit, .pass]
+        let statuses: [TriageStatus] = [.evaluate, .submit, .pass]
 
         return SectionCard(padding: 12, spacing: 8) {
             HStack(spacing: 8) {
@@ -624,10 +624,15 @@ struct CardDetailView: View {
         let hasPriceNote = !card.priceNote.isEmpty
         let alertText = CardLogic.watchedAlert(card)
 
-        if hasSetAside || hasDup || hasIdentify || hasScanReview || hasPriceNote || !alertText.isEmpty {
+        let hasCloserLook = !card.closerLook.isEmpty
+
+        if hasSetAside || hasDup || hasIdentify || hasScanReview || hasPriceNote || !alertText.isEmpty || hasCloserLook {
             VStack(alignment: .leading, spacing: 8) {
                 if !alertText.isEmpty {
                     NoticeBanner(text: "Watchlist: \(alertText)", tone: .alert, systemImage: "bell.badge.fill")
+                }
+                if hasCloserLook {
+                    NoticeBanner(text: "Closer look: \(card.closerLook)", tone: .gold, systemImage: "scope")
                 }
 
                 if hasSetAside {

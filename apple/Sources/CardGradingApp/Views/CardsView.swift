@@ -21,7 +21,6 @@ struct CardsView: View {
             QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
             QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", tone: .alert),
             QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", tone: .good),
-            QuickChip(filter: .rescanQueue, label: "Rescan 600", icon: "scope", tone: .warn),
             QuickChip(filter: .review, label: "Needs Look", icon: "eye", tone: .warn),
             QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]

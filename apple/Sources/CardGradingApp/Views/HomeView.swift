@@ -219,6 +219,7 @@ struct HomeView: View {
     private var gradingFunnelSection: some View {
         let queuedCount = store.submissionCount
         let queuedNet = store.submissionNet
+        let closerLookCount = store.closerLookCards.count
         #if os(macOS)
         let columns = [GridItem(.adaptive(minimum: 200), spacing: 12)]
         #else
@@ -256,13 +257,13 @@ struct HomeView: View {
                 }
 
                 funnelTile(
-                    title: "600 dpi Rescan Queue",
-                    value: "\(store.rescanQueueCards.count)",
-                    subtitle: store.rescanQueueCards.isEmpty ? "No rescans queued" : "Sharp corner check",
+                    title: "Closer Look",
+                    value: "\(closerLookCount)",
+                    subtitle: closerLookCount == 0 ? "Nothing to scan again" : "Scan again at 600 dpi",
                     systemImage: "scope",
                     tint: AppColors.warn
                 ) {
-                    store.showCards(filter: .rescanQueue)
+                    store.selectedTab = .scan
                 }
             }
         }

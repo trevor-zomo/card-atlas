@@ -10,56 +10,31 @@ struct SubmissionQueueView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    enum QueueTab: String, CaseIterable, Identifiable {
-        case submit
-        case rescan
-        var id: String { rawValue }
-    }
-
-    @State private var selectedQueue: QueueTab = .submit
     @State private var inspectedDetail: CardDetailContext?
     @State private var isExporting: Bool = false
     @State private var cachedCSV: String = ""
     @State private var exportFailed: Bool = false
 
     private var submissionCards: [Card] { store.submissionQueueCards }
-    private var rescanCards: [Card] { store.rescanQueueCards }
     private var submissionKey: String { submissionCards.map(\.cardId).joined(separator: ",") }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                Picker("Queue", selection: $selectedQueue) {
-                    Text("PSA Submission (\(submissionCards.count))").tag(QueueTab.submit)
-                    Text("600 dpi Rescan (\(rescanCards.count))").tag(QueueTab.rescan)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    submissionSummaryStrip
+                    submissionCardsList
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-                .background(AppColors.pageBackground)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if selectedQueue == .submit {
-                            submissionSummaryStrip
-                            submissionCardsList
-                        } else {
-                            rescanHeaderBanner
-                            rescanCardsList
-                        }
-                    }
-                    .padding(16)
-                }
-                .background(AppColors.pageBackground)
+                .padding(16)
             }
-            .navigationTitle("Grading Queues")
+            .background(AppColors.pageBackground)
+            .navigationTitle("PSA Submission Queue")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
-                    if selectedQueue == .submit && !submissionCards.isEmpty {
+                    if !submissionCards.isEmpty {
                         exportButton
                     }
                 }
@@ -236,76 +211,15 @@ struct SubmissionQueueView: View {
                     if index > 0 {
                         Divider().padding(.vertical, 8)
                     }
-                    queueCardRow(card: card, allIds: ids, mode: .submit)
+                    queueCardRow(card: card, allIds: ids)
                 }
             }
         }
     }
 
-    // MARK: - Rescan 600 dpi Queue
+    // MARK: - Card Row
 
-    private var rescanHeaderBanner: some View {
-        SectionCard(tint: AppColors.warn) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(AppColors.warn.opacity(0.14))
-                        .frame(width: 42, height: 42)
-                    Image(systemName: "scope")
-                        .font(.title3)
-                        .foregroundStyle(AppColors.warn)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("600 dpi Rescan Queue")
-                        .font(.headline)
-                    Text("High-value cards scanned at 300 dpi that deserve a crisp 600 dpi corner & surface inspection before submitting.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                if !rescanCards.isEmpty {
-                    Button("Set 600 dpi") {
-                        store.scanResolution = 600
-                        store.scanSecondLook = true
-                        store.selectedTab = .scan
-                        dismiss()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.warn)
-                    .controlSize(.small)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var rescanCardsList: some View {
-        let ids = rescanCards.map(\.cardId)
-        if rescanCards.isEmpty {
-            SectionCard {
-                ContentUnavailableView {
-                    Label("No 600 dpi Rescans Queued", systemImage: "scope")
-                } description: {
-                    Text("Flag promising 300 dpi cards with Rescan 600 inside the Card Inspector to collect them here.")
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
-            }
-        } else {
-            SectionCard(padding: 12, spacing: 0) {
-                ForEach(Array(rescanCards.enumerated()), id: \.element.id) { index, card in
-                    if index > 0 {
-                        Divider().padding(.vertical, 8)
-                    }
-                    queueCardRow(card: card, allIds: ids, mode: .rescan)
-                }
-            }
-        }
-    }
-
-    // MARK: - Shared Card Row
-
-    private func queueCardRow(card: Card, allIds: [String], mode: QueueTab) -> some View {
+    private func queueCardRow(card: Card, allIds: [String]) -> some View {
         let netGain = card.gradingGainAmount
 
         return HStack(spacing: 12) {
@@ -351,21 +265,12 @@ struct SubmissionQueueView: View {
                                 PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                             }
 
-                            if mode == .submit {
-                                if let g = netGain {
-                                    PillBadge(
-                                        text: "\(CollectorStyle.signedMoney(g, compact: true)) net",
-                                        tone: g >= 0 ? .good : .alert,
-                                        compact: true
-                                    )
-                                }
-                            } else {
-                                if !card.dpi.isEmpty {
-                                    PillBadge(text: "\(card.dpi) dpi", tone: .warn, compact: true)
-                                }
-                                if !card.batch.isEmpty {
-                                    PillBadge(text: card.batch, tone: .neutral, compact: true)
-                                }
+                            if let g = netGain {
+                                PillBadge(
+                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) net",
+                                    tone: g >= 0 ? .good : .alert,
+                                    compact: true
+                                )
                             }
                         }
                     }
@@ -375,20 +280,6 @@ struct SubmissionQueueView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            if mode == .rescan {
-                Button {
-                    Task { await store.setTriage(cards: [card], status: .submit) }
-                } label: {
-                    Text("PSA")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .tint(AppColors.accent)
-                .controlSize(.small)
-                .disabled(!store.connectionStatus.isOnline)
-                .help("Move to PSA Submission Queue")
-            }
 
             Button {
                 Task { await store.setTriage(cards: [card], status: .none) }

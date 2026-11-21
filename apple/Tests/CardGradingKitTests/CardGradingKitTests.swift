@@ -339,10 +339,12 @@ struct CardGradingKitTests {
         #expect(geom.methodDisplayLabel == "Universal Frame")
         #expect(abs(geom.confidence - 0.91) < 0.001)
 
-        #expect(TriageStatus.allCases == [.none, .evaluate, .rescan600, .submit, .pass])
+        // "rescan_600" is gone: the closer-look list is the server's, not a triage mark.
+        #expect(TriageStatus.allCases == [.none, .evaluate, .submit, .pass])
+        #expect(TriageStatus(rawValue: "rescan_600") == nil)
+        #expect(CardLogic.triageStatus(of: Card(cardId: "old", triage: "rescan_600")) == .none)
         #expect(TriageStatus.none.label == "None")
         #expect(TriageStatus.evaluate.label == "Evaluate")
-        #expect(TriageStatus.rescan600.label == "Rescan 600")
         #expect(TriageStatus.submit.label == "PSA Submit")
         #expect(TriageStatus.pass.label == "Pass")
         for status in TriageStatus.allCases {
@@ -392,7 +394,7 @@ struct CardGradingKitTests {
 
         // Triage filters; rescans stay out of every filter but their own
         let queued = Card(cardId: "c1", triage: "submit", worth: "15.00")
-        let toRescan = Card(cardId: "c2", triage: "rescan_600", worth: "40.00")
+        let toRescan = Card(cardId: "c2", triage: "rescan_600", worth: "40.00")   // as an older server may still send
         let evaluating = Card(cardId: "c3", triage: "evaluate", worth: "8.00")
         let passed = Card(cardId: "c4", triage: "pass", worth: "1.00")
         let rescanSubmit = Card(cardId: "c5", duplicate: "rescan", triage: "submit")
@@ -402,11 +404,6 @@ struct CardGradingKitTests {
             cards: deck, search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil
         )
         #expect(submit.map(\.cardId) == ["c1"])
-
-        let rescanQ = CardLogic.filterAndSort(
-            cards: deck, search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil
-        )
-        #expect(rescanQ.map(\.cardId) == ["c2"])
 
         // "Value, highest first" orders by the worth the server gives, not by a price worked out here
         let byValue = CardLogic.filterAndSort(
@@ -456,9 +453,10 @@ struct CardGradingKitTests {
         let c3 = Card(
             cardId: "r1",
             priceUngraded: "20.00",
-            triage: "rescan_600",
             unread: true,
-            worth: "20.00"
+            worth: "20.00",
+            longGain: "140.00",
+            closerLook: "a corner was cut off by the scan"
         )
         let c4 = Card(
             cardId: "x1",
@@ -484,7 +482,8 @@ struct CardGradingKitTests {
         )
 
         #expect(store.submissionQueueCards.map(\.cardId) == ["s1", "s2"])
-        #expect(store.rescanQueueCards.map(\.cardId) == ["r1"])
+        #expect(store.closerLookCards.map(\.cardId) == ["r1"])
+        #expect(AppStore.closerLookResolution == 600)
 
         // Counts read the server's booleans; a hidden rescan is not counted as worth grading.
         #expect(store.worthGradingCount == 1)
@@ -643,6 +642,21 @@ struct CardGradingKitTests {
         #expect(seen.last(path: "/api/assess")?.json["batch"] == nil)
         _ = try await client.startAssess(batch: "box02", redo: false)
         #expect(seen.last(path: "/api/assess")?.json["batch"] as? String == "box02")
+    }
+
+    @Test("Closer-look list: the server's cards, highest grading gain first, long gain where there is none")
+    func closerLookOrder() {
+        let small = Card(cardId: "a", gradingGain: "20.00", longGain: "900.00", closerLook: "2 of 4 corners seen")
+        let big = Card(cardId: "b", gradingGain: "310.00", closerLook: "scanned at 300 dpi")
+        let longOnly = Card(cardId: "c", longGain: "150.00", closerLook: "a corner was cut off by the scan")
+        let noGain = Card(cardId: "d", closerLook: "the scan begins after the card's leading edge")
+        let notListed = Card(cardId: "e", gradingGain: "5000.00", worthGrading: true)
+        let tied = Card(cardId: "f", longGain: "150.00", closerLook: "2 of 4 corners seen")
+
+        // A card is on the list because the server gave it a reason, and for no other cause.
+        let ordered = CardLogic.closerLookOrder([small, noGain, notListed, longOnly, big, tied])
+        #expect(ordered.map(\.cardId) == ["b", "c", "f", "a", "d"])
+        #expect(CardLogic.closerLookOrder([notListed]).isEmpty)
     }
 
     @Test("A card without a scan grade says Not measured, with the corners a scan showed")

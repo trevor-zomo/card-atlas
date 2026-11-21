@@ -15,6 +15,7 @@ struct ScanView: View {
     @State private var isDropTargeted: Bool = false
     @State private var confirmingDiscardId: String?
     @State private var isMarkingAside: Bool = false
+    @State private var closerLookExpanded: Bool = false
     #if os(iOS)
     @State private var showCaptureSheet: Bool = false
     #endif
@@ -34,6 +35,9 @@ struct ScanView: View {
                 }
                 if !store.setAsideCards.isEmpty {
                     setAsideCard
+                }
+                if !store.closerLookCards.isEmpty {
+                    closerLookCard
                 }
                 if !store.lastLoadCards.isEmpty {
                     lastLoadCard
@@ -781,6 +785,139 @@ struct ScanView: View {
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(AppColors.accent)
+            }
+        }
+    }
+
+    // MARK: - Closer Look
+
+    /// How many closer-look cards show before "Show All".
+    private static let closerLookPreview = 30
+
+    /// The cards the server wants scanned once more, with the one scan that does it.
+    private var closerLookCard: some View {
+        let cards = store.closerLookCards
+        let allIds = cards.map(\.cardId)
+        let shown = closerLookExpanded ? cards : Array(cards.prefix(Self.closerLookPreview))
+        let box = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canScan = !store.isJobRunning && store.state.scanner && store.connectionStatus.isOnline
+
+        return SectionCard(tint: AppColors.gold) {
+            HStack(spacing: 8) {
+                Image(systemName: "scope")
+                    .foregroundStyle(AppColors.gold)
+                Text("Closer Look")
+                    .font(.headline)
+                PillBadge(text: "\(cards.count)", tone: .gold, compact: true)
+                Spacer()
+            }
+            Text("Pull these cards and feed them once more, turned so the other long edge goes in first. They scan at \(AppStore.closerLookResolution) dpi as a second look\(box.isEmpty ? "" : " into \(box)"); the resolution saved for your stacks stays at \(store.scanResolution) dpi.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Button {
+                Task { await store.startCloserLookScan() }
+            } label: {
+                Label("Scan These at \(AppStore.closerLookResolution) dpi", systemImage: "scanner")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppColors.accentProminent)
+            .disabled(!canScan)
+
+            ForEach(shown) { card in
+                Divider()
+                closerLookRow(card, allIds: allIds)
+            }
+
+            if cards.count > shown.count {
+                Button("Show All \(cards.count)") {
+                    closerLookExpanded = true
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AppColors.accent)
+            }
+        }
+    }
+
+    private func closerLookRow(_ card: Card, allIds: [String]) -> some View {
+        // Where the card is: its box, and its place in the stack it was scanned with.
+        let whereabouts = [
+            card.batch.isEmpty ? nil : card.batch,
+            card.scannedAt.isEmpty ? nil : "stack of \(CardLogic.shortScannedAt(card.scannedAt))",
+            (card.loadSize ?? 0) > 1 && card.loadPlace != nil
+                ? "\((card.loadSize ?? 0) - (card.loadPlace ?? 0) + 1) from end"
+                : nil,
+        ].compactMap { $0 }.joined(separator: " \u{00b7} ")
+
+        return HStack(spacing: 12) {
+            VStack(spacing: 0) {
+                Text(card.loadPlace.map(String.init) ?? "?")
+                    .font(.system(.title3, design: .rounded).weight(.bold).monospacedDigit())
+                    .foregroundStyle(AppColors.gold)
+                if let size = card.loadSize {
+                    Text("of \(size)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 48, height: 54)
+            .background(AppColors.gold.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            ZStack {
+                AppColors.stageBackground
+                CachedCardImage(
+                    relativePath: card.frontFile,
+                    width: 120,
+                    version: store.imageVersions[card.cardId] ?? 0,
+                    contentMode: .fit,
+                    darkStage: true
+                )
+                .padding(2)
+            }
+            .frame(width: 44, height: 60)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Button {
+                    selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: allIds)
+                } label: {
+                    Text(CardLogic.displayTitle(card) + (card.cardNumber.isEmpty ? "" : " #\(card.cardNumber)"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+
+                Text(card.closerLook)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if !whereabouts.isEmpty {
+                    Text(whereabouts)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // The gain the list is ordered by: the grading gain, else the gain one grade higher.
+            if let gain = card.gradingGainAmount {
+                PillBadge(
+                    text: "\(CollectorStyle.signedMoney(gain, compact: true)) net",
+                    tone: gain >= 0 ? .good : .alert,
+                    compact: true
+                )
+            } else if let longGain = card.longGainAmount {
+                PillBadge(
+                    text: "\(CollectorStyle.signedMoney(longGain, compact: true)) a grade up",
+                    tone: .gold,
+                    compact: true
+                )
             }
         }
     }

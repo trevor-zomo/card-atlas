@@ -3,7 +3,6 @@ import Foundation
 public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
     case all = ""
     case submitQueue = "submit_queue"
-    case rescanQueue = "rescan_queue"
     case aside = "aside"
     case kept = "kept"
     case review = "review"
@@ -26,7 +25,6 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .all: "All cards"
         case .submitQueue: "PSA Submit Queue"
-        case .rescanQueue: "600 dpi Rescan Queue"
         case .aside: "To set aside"
         case .kept: "Kept apart"
         case .review: "Needs a look"
@@ -256,6 +254,22 @@ public enum CardLogic {
         return String(scannedAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
     }
 
+    /// The server's closer-look list in the order to work through it: the highest grading gain
+    /// first, with the long gain standing in where a card has no grading gain.
+    public static func closerLookOrder(_ cards: [Card]) -> [Card] {
+        func gain(_ card: Card) -> Double {
+            card.gradingGainAmount ?? card.longGainAmount ?? -.infinity
+        }
+        return cards
+            .filter { !$0.closerLook.isEmpty }
+            .enumerated()
+            .sorted { a, b in
+                let ga = gain(a.element), gb = gain(b.element)
+                return ga != gb ? ga > gb : a.offset < b.offset
+            }
+            .map(\.element)
+    }
+
     /// Reads a time the server wrote. Without a zone it is the server's own clock, which is
     /// this Mac's or one beside it.
     public static func parseServerTime(_ text: String) -> Date? {
@@ -311,7 +325,6 @@ public enum CardLogic {
             let matchesFilter: Bool = switch filter {
             case .all: true
             case .submitQueue: triageStatus(of: card) == .submit
-            case .rescanQueue: triageStatus(of: card) == .rescan600
             case .aside: isToSetAside(card)
             case .kept: card.keptApart == "yes"
             case .review: card.needsLook

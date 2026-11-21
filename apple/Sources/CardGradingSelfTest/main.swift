@@ -131,8 +131,8 @@ func testTriageAndServerLadder() throws {
     check(CardLogic.bestPricedGrade(Card(cardId: "p7", pricePsa7: "30.00")) == 7, "bestPricedGrade 7")
 
     let highSp = Card(cardId: "sp1", priceUngraded: "10.00", triage: "rescan_600")
+    check(CardLogic.triageStatus(of: highSp) == .none, "rescan_600 is no triage mark any more")
     check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil).map(\.cardId) == ["v-001"], "submitQueue filter")
-    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil).map(\.cardId) == ["sp1"], "rescanQueue filter")
     check(AppTab.allCases == [.home, .scan, .cards, .sets, .tools] && AppTab.home.title == "Discover" && AppTab.home.systemImage == "sparkles", "AppTab home first")
     print("  [ok] testTriageAndServerLadder")
 }

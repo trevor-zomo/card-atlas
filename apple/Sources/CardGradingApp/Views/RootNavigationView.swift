@@ -174,14 +174,6 @@ struct RootNavigationView: View {
                         }
                     }
                     .buttonStyle(.plain)
-
-                    attentionButton(
-                        count: store.rescanQueueCards.count,
-                        label: "600 dpi Rescan",
-                        color: AppColors.warn
-                    ) {
-                        store.showCards(filter: .rescanQueue)
-                    }
                 }
 
                 Section("Needs Attention") {

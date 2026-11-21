@@ -172,8 +172,9 @@ public final class AppStore: ObservableObject {
         keptCards.filter { CardLogic.triageStatus(of: $0) == .submit }
     }
 
-    public var rescanQueueCards: [Card] {
-        keptCards.filter { CardLogic.triageStatus(of: $0) == .rescan600 }
+    /// The cards the server wants scanned once more, most worth the trouble first.
+    public var closerLookCards: [Card] {
+        CardLogic.closerLookOrder(state.cards)
     }
 
     public var batches: [String] {
@@ -605,6 +606,31 @@ public final class AppStore: ObservableObject {
                 secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
+            updateJob(started)
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    /// The resolution of a closer look. It is asked for that one scan and saved nowhere.
+    public static let closerLookResolution = 600
+
+    /// Feeds the closer-look cards through once more at 600 dpi as a second look. The resolution
+    /// saved for ordinary scans and the second-look switch stay as they are.
+    public func startCloserLookScan() async {
+        guard let client else { showToast("Not connected to server"); return }
+        let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !batch.isEmpty else { showToast("Enter a box name first"); return }
+        do {
+            let started = try await client.startScan(
+                batch: batch,
+                resolution: Self.closerLookResolution,
+                device: selectedDevice.isEmpty ? nil : selectedDevice,
+                fullArea: scanFullArea,
+                flip: scanFlip,
+                singleSided: scanSingleSided,
+                secondLook: true
+            )
             updateJob(started)
         } catch {
             showToast(error.localizedDescription)
