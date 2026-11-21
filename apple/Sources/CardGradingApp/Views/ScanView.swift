@@ -10,6 +10,7 @@ struct ScanView: View {
     @EnvironmentObject private var store: AppStore
     @Binding var selectedDetail: CardDetailContext?
     @Binding var showCardShowScanner: Bool
+    @Binding var showWaitingCaptures: Bool
 
     @State private var optionsExpanded: Bool = false
     @State private var isDropTargeted: Bool = false
@@ -24,6 +25,9 @@ struct ScanView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 scanControlCard
+                if !store.waitingCaptures.isEmpty {
+                    waitingCapturesCard
+                }
                 if store.unreadCount > 0 && !store.isJobRunning {
                     unreadCardsNotice
                 }
@@ -155,20 +159,15 @@ struct ScanView: View {
                 Button {
                     showCaptureSheet = true
                 } label: {
+                    // works without the Mac too: what is captured waits on the device until it is in reach
                     Label("Scan with iPhone Camera or Photos", systemImage: "camera.viewfinder")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(
-                            (store.isJobRunning || !store.connectionStatus.isOnline)
-                                ? AppColors.accent.opacity(0.35)
-                                : AppColors.accent,
-                            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        )
+                        .background(AppColors.accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         .foregroundStyle(AppColors.onAccent)
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
 
                 Button {
                     showCardShowScanner = true
@@ -178,9 +177,10 @@ struct ScanView: View {
                         Text("Card Show Mode")
                         Spacer(minLength: 0)
                         PillBadge(
-                            text: store.visionIndexStats.indexedCount > 0
-                                ? "\(store.visionIndexStats.indexedCount) offline"
-                                : "100% Offline",
+                            text: store.guideInfo.map { "\($0.cards.formatted()) cards listed" }
+                                ?? (store.visionIndexStats.indexedCount > 0
+                                    ? "\(store.visionIndexStats.indexedCount) offline"
+                                    : "100% Offline"),
                             tone: .gold,
                             compact: true
                         )
@@ -492,6 +492,74 @@ struct ScanView: View {
         return true
     }
     #endif
+
+    // MARK: - Captures That Wait for the Mac
+
+    /// The captures that are kept on the device until the Mac has taken them in.
+    private var waitingCapturesCard: some View {
+        let captures = store.waitingCaptures
+        let cards = store.waitingCardCount
+        let failed = captures.filter { !$0.failure.isEmpty }
+        let tint = failed.isEmpty ? AppColors.info : AppColors.warn
+
+        return SectionCard(tint: tint, padding: 14, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: store.isUploadingCaptures ? "arrow.up.circle.fill" : "tray.full.fill")
+                    .font(.title3)
+                    .foregroundStyle(tint)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(captures.count) \(captures.count == 1 ? "capture" : "captures") waiting to upload")
+                        .font(.headline)
+                    Text("\(cards) \(cards == 1 ? "card" : "cards") kept on this device until the Mac has taken \(cards == 1 ? "it" : "them") in.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 6)
+
+                if store.isUploadingCaptures {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            if store.isUploadingCaptures {
+                Text("Uploading now, one capture at a time.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !store.uploadNote.isEmpty {
+                Text(store.uploadNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let first = failed.first {
+                Text("Could not be uploaded: \(first.failure)")
+                    .font(.caption)
+                    .foregroundStyle(AppColors.alert)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    store.uploadWaitingCaptures(retryFailed: true)
+                } label: {
+                    Text("Upload Now").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppColors.accentProminent)
+                .disabled(store.isUploadingCaptures || !store.connectionStatus.isOnline)
+
+                Button {
+                    showWaitingCaptures = true
+                } label: {
+                    Text("Look Through").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+        }
+    }
 
     // MARK: - Card Reader & Unread Cards
 

@@ -15,7 +15,9 @@ struct CardShowScannerView: View {
     @EnvironmentObject private var store: AppStore
     let engine: OnDeviceVisionEngine
     var onSelectOwnedCard: ((Card) -> Void)? = nil
-    var onUploadNewCard: ((Data) async -> Void)? = nil
+    /// Keeps the photographed card (its front and, when one was taken, its back) to add it to the
+    /// library; returns whether it was kept.
+    var onUploadNewCard: ((Data, Data?) async -> Bool)? = nil
 
     @State private var indexStats: OnDeviceIndexStats = .empty
     @State private var indexingProgress: (done: Int, total: Int)?
@@ -24,6 +26,17 @@ struct CardShowScannerView: View {
     @State private var lastScannedImageData: Data?
     @State private var scanResult: OnDeviceCardScanResult?
     @State private var errorMessage: String?
+
+    // What the set lists on the device say of the photographed card (see GuideMatcher)
+    @State private var guideMatch: GuideMatch?
+    @State private var chosenCandidateId: String?
+    /// The photo of the back of the same card, when the owner added one, and the text read on it.
+    @State private var backPhotoData: Data?
+    @State private var backLines: [ReadLine] = []
+    /// The next photo is the back of the card that was just photographed.
+    @State private var isWaitingForBack: Bool = false
+    /// Says that the card was kept to be added to the library.
+    @State private var keptNote: String?
 
     #if os(iOS)
     @StateObject private var camera = CardShowCameraController()
@@ -39,7 +52,7 @@ struct CardShowScannerView: View {
     init(
         engine: OnDeviceVisionEngine,
         onSelectOwnedCard: ((Card) -> Void)? = nil,
-        onUploadNewCard: ((Data) async -> Void)? = nil
+        onUploadNewCard: ((Data, Data?) async -> Bool)? = nil
     ) {
         self.engine = engine
         self.onSelectOwnedCard = onSelectOwnedCard
@@ -120,7 +133,7 @@ struct CardShowScannerView: View {
                 Spacer(minLength: 8)
 
                 if let result = scanResult {
-                    collectorHUDCard(result)
+                    resultCard(result)
                         .padding(.horizontal, 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -213,6 +226,11 @@ struct CardShowScannerView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+
+            HStack(spacing: 8) {
+                lookingThroughMenu
+                Spacer(minLength: 0)
             }
 
             if needsIndexing && !isIndexingNow {
@@ -385,7 +403,7 @@ struct CardShowScannerView: View {
                 }
 
                 if let result = scanResult {
-                    collectorHUDCard(result)
+                    resultCard(result)
                 }
             }
             .frame(maxWidth: 920)
@@ -471,6 +489,8 @@ struct CardShowScannerView: View {
                     .buttonStyle(.bordered)
                     .disabled(isScanning)
                 }
+
+                lookingThroughMenu
 
                 Spacer()
 
@@ -640,6 +660,177 @@ struct CardShowScannerView: View {
     }
     #endif
 
+    // MARK: - The Set That the Owner Is Looking Through
+
+    /// At a table with a box of one set, the owner says which: its cards then go first.
+    private var lookingThroughMenu: some View {
+        let sets = store.guideMatcher?.guide.sets ?? []
+        let current = sets.first { $0.id == store.lookingThroughSet }
+
+        return Menu {
+            Button {
+                store.lookingThroughSet = ""
+            } label: {
+                if current == nil { Label("Any set", systemImage: "checkmark") } else { Text("Any set") }
+            }
+            ForEach(sets) { set in
+                Button {
+                    store.lookingThroughSet = set.id
+                } label: {
+                    if set.id == current?.id { Label(set.title, systemImage: "checkmark") } else { Text(set.title) }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "books.vertical.fill")
+                    .font(.caption2)
+                Text(sets.isEmpty
+                    ? "No set lists on this device"
+                    : (current.map { "Looking through \($0.title)" } ?? "Looking through: any set"))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                if !sets.isEmpty {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                }
+            }
+            #if os(iOS)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.68), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(
+                    current == nil ? Color.white.opacity(0.18) : AppColors.gold.opacity(0.7),
+                    lineWidth: 0.75
+                )
+            }
+            #endif
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        #endif
+        .disabled(sets.isEmpty)
+        .onChange(of: store.lookingThroughSet) { _, _ in
+            Task { await matchAgainstLists() }
+        }
+    }
+
+    // MARK: - What the Set Lists Say
+
+    /// The card as the set lists name and price it; without lists on the device (or when nothing
+    /// of them fits) what is known of it from the owner's own cards.
+    @ViewBuilder
+    private func resultCard(_ result: OnDeviceCardScanResult) -> some View {
+        if let match = guideMatch, !match.candidates.isEmpty {
+            let chosen = match.candidates.first { $0.id == chosenCandidateId } ?? match.candidates[0]
+            let ownership = GuideMatcher.ownership(of: chosen, cards: store.keptCards, sets: store.state.sets)
+            let tint: Color = switch ownership {
+            case .owned: AppColors.accent
+            case .missing: AppColors.gold
+            case .notInLibrary: AppColors.info
+            }
+            SectionCard(tint: tint, padding: 15, spacing: 10) {
+                GuideResultCard(
+                    match: match,
+                    chosenId: $chosenCandidateId,
+                    hasBackPhoto: backPhotoData != nil,
+                    isWaitingForBack: isWaitingForBack,
+                    onClose: { clearResult() },
+                    onAddBack: { isWaitingForBack = true },
+                    onCancelBack: { isWaitingForBack = false },
+                    onOpenCard: onSelectOwnedCard
+                )
+                addToLibraryRow(primary: ownership == .notInLibrary)
+            }
+        } else {
+            collectorHUDCard(result)
+        }
+    }
+
+    /// Keeps the photographed card to add it to the library: on the device first, and on the Mac
+    /// as soon as it can take it.
+    @ViewBuilder
+    private func addToLibraryRow(primary: Bool) -> some View {
+        if let keptNote {
+            Label(keptNote, systemImage: "tray.and.arrow.down.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AppColors.accent)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if let imageData = lastScannedImageData, let onUploadNewCard {
+            Button {
+                Task {
+                    isUploadingNewCard = true
+                    defer { isUploadingNewCard = false }
+                    if await onUploadNewCard(imageData, backPhotoData) {
+                        keptNote = store.connectionStatus.isOnline
+                            ? "Sent to your Mac to be added to the library."
+                            : "Kept on this device. It is added to the library when the Mac is in reach."
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isUploadingNewCard {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "plus.circle.fill")
+                    }
+                    Text(isUploadingNewCard
+                        ? "Saving\u{2026}"
+                        : (backPhotoData == nil ? "Add to Library" : "Add to Library (Front and Back)"))
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    primary ? AppColors.accent : AppColors.chipBackground,
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+                .foregroundStyle(primary ? AppColors.onAccent : Color.primary)
+                .overlay {
+                    if !primary {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(AppColors.hairline, lineWidth: 0.75)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isUploadingNewCard)
+        }
+    }
+
+    private func clearResult() {
+        scanResult = nil
+        guideMatch = nil
+        chosenCandidateId = nil
+        backPhotoData = nil
+        backLines = []
+        isWaitingForBack = false
+        keptNote = nil
+    }
+
+    /// Holds what was read on the photo (and on the photo of the back, when there is one) against
+    /// the set lists on the device.
+    private func matchAgainstLists() async {
+        guard let matcher = store.guideMatcher, let result = scanResult else {
+            guideMatch = nil
+            return
+        }
+        var sides = [result.lines]
+        if !backLines.isEmpty { sides.append(backLines) }
+        let hints = GuideHints(
+            lookingThrough: store.lookingThroughSet.isEmpty ? nil : store.lookingThroughSet,
+            likeness: result.setLikeness,
+            ownedSets: Set(store.state.sets.map { GuideSet.id(year: $0.year, brand: $0.brand) })
+        )
+        let found = await Task.detached(priority: .userInitiated) {
+            matcher.match(sides: sides, hints: hints)
+        }.value
+        guideMatch = found
+        chosenCandidateId = nil
+    }
+
     // MARK: - Shared Neural Index Status Pill
 
     private var neuralIndexPill: some View {
@@ -702,7 +893,7 @@ struct CardShowScannerView: View {
                     compact: true
                 )
                 Button {
-                    scanResult = nil
+                    clearResult()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
@@ -766,44 +957,19 @@ struct CardShowScannerView: View {
                     .buttonStyle(.plain)
                 }
 
-                if let imageData = lastScannedImageData, let onUploadNewCard {
-                    let isPrimary = resolvedOwnedCard == nil || onSelectOwnedCard == nil
-                    Button {
-                        Task {
-                            isUploadingNewCard = true
-                            defer { isUploadingNewCard = false }
-                            await onUploadNewCard(imageData)
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isUploadingNewCard {
-                                ProgressView().controlSize(.small)
-                                    .tint(isPrimary ? .white : AppColors.accent)
-                            } else {
-                                Image(systemName: "plus.circle.fill")
-                            }
-                            Text(isUploadingNewCard ? "Adding\u{2026}" : "Add to Library")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(
-                            isPrimary
-                                ? (result.ownershipStatus == .notInLibrary ? AppColors.accent : AppColors.gold)
-                                : AppColors.chipBackground,
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        )
-                        .foregroundStyle(isPrimary ? Color.white : Color.primary)
-                        .overlay {
-                            if !isPrimary {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isUploadingNewCard)
-                }
+                addToLibraryRow(primary: resolvedOwnedCard == nil || onSelectOwnedCard == nil)
+            }
+
+            if store.guideMatcher == nil {
+                Text("No set lists on this device: it only knows your own cards. Connect to your Mac once to fetch the lists (Tools).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let note = guideMatch?.note, !note.isEmpty {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -975,15 +1141,54 @@ struct CardShowScannerView: View {
     // MARK: - Engine Execution Helpers
 
     private func analyzeImageBytes(_ data: Data) async {
+        if isWaitingForBack, scanResult != nil {
+            // the second photo of the same card: its back, where the card number is
+            backPhotoData = data
+            backLines = await Task.detached(priority: .userInitiated) {
+                OnDeviceVisionEngine.readText(from: data)
+            }.value
+            isWaitingForBack = false
+            keptNote = nil
+            if backLines.isEmpty {
+                errorMessage = "No text could be read on the photo of the back. Try once more, closer and without glare."
+                backPhotoData = nil
+            }
+            await matchAgainstLists()
+            signalResult()
+            return
+        }
+
         lastScannedImageData = data
+        backPhotoData = nil
+        backLines = []
+        keptNote = nil
         let result = await engine.analyzeCardImage(
             data,
             cards: store.keptCards,
             sets: store.state.sets
         )
         scanResult = result
+        await matchAgainstLists()
+        signalResult()
+    }
+
+    /// A tap that tells, without a look at the screen, what kind of answer came.
+    private func signalResult() {
         #if os(iOS)
         let generator = UINotificationFeedbackGenerator()
+        if let match = guideMatch, let first = match.candidates.first {
+            let certain = match.confidence == .sure || match.confidence == .likely
+            switch GuideMatcher.ownership(of: first, cards: store.keptCards, sets: store.state.sets) {
+            case .owned where certain:
+                generator.notificationOccurred(.success)
+            case .missing where certain:
+                generator.notificationOccurred(.warning)
+            default:
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            return
+        }
+        guard let result = scanResult else { return }
         switch result.ownershipStatus {
         case .owned:
             generator.notificationOccurred(.success)

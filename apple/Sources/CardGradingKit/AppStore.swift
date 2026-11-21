@@ -107,13 +107,47 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var isIndexingVision: Bool = false
     @Published public private(set) var visionIndexProgress: (done: Int, total: Int)?
 
+    // MARK: - Set Lists Kept on the Device
+
+    /// What is known of the set lists and prices that the device keeps; `nil` when it keeps none.
+    @Published public private(set) var guideInfo: GuideInfo?
+    /// Finds a photographed card in those lists; `nil` when the device keeps none.
+    @Published public private(set) var guideMatcher: GuideMatcher?
+    @Published public private(set) var isFetchingGuide: Bool = false
+    /// Why the lists could not be fetched; "" when nothing is wrong.
+    @Published public private(set) var guideNote: String = ""
+    /// The set that the owner is looking through at a table (see `GuideSet.id`); "" for none.
+    @Published public var lookingThroughSet: String {
+        didSet { defaults.set(lookingThroughSet, forKey: Keys.lookingThroughSet) }
+    }
+
+    // MARK: - Captures That Wait for the Mac
+
+    /// The captures that are kept on the device until the Mac has taken them in, the oldest first.
+    @Published public private(set) var waitingCaptures: [QueuedCapture] = []
+    @Published public private(set) var isUploadingCaptures: Bool = false
+    /// The capture that is being sent right now.
+    @Published public private(set) var uploadingCaptureId: String = ""
+    /// Why captures are waiting, in a few words; "" when none are, or they are on their way.
+    @Published public private(set) var uploadNote: String = ""
+
     // MARK: - Toast / Feedback
 
     @Published public private(set) var toastMessage: String?
 
     public let cache: OfflineCache
+    public let guideStore: OfflineGuideStore
+    public let uploadQueue: UploadQueue
     public let visionEngine = OnDeviceVisionEngine()
     private let defaults: UserDefaults
+    private var uploadTask: Task<Void, Never>?
+    private var uploadRetryTask: Task<Void, Never>?
+    private var didBootstrap: Bool = false
+    private var lastRefreshAt: Date = .distantPast
+    /// How long until the next look whether the Mac can take the waiting captures (seconds).
+    private var uploadRetryDelay: Double = AppStore.firstUploadRetry
+    private static let firstUploadRetry: Double = 20
+    private static let longestUploadRetry: Double = 90
     private var pollTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
@@ -129,15 +163,21 @@ public final class AppStore: ObservableObject {
         static let selectedDevice = "cardgrading.selectedDevice"
         static let importFolder = "cardgrading.importFolder"
         static let backupFolder = "cardgrading.backupFolder"
+        static let lookingThroughSet = "cardgrading.lookingThroughSet"
     }
 
     public init(
         defaultServerURL: String = "http://127.0.0.1:8765",
         cache: OfflineCache = OfflineCache(),
+        guideStore: OfflineGuideStore = OfflineGuideStore(),
+        uploadQueue: UploadQueue = UploadQueue(),
         userDefaults: UserDefaults = .standard
     ) {
         self.cache = cache
+        self.guideStore = guideStore
+        self.uploadQueue = uploadQueue
         self.defaults = userDefaults
+        self.lookingThroughSet = userDefaults.string(forKey: Keys.lookingThroughSet) ?? ""
         self.serverURLString = userDefaults.string(forKey: Keys.serverURL) ?? defaultServerURL
         self.authToken = userDefaults.string(forKey: Keys.authToken) ?? ""
         self.scanBatch = userDefaults.string(forKey: Keys.scanBatch) ?? ""
@@ -305,12 +345,22 @@ public final class AppStore: ObservableObject {
             }
         }
         cacheStats = await cache.stats()
+        await loadKeptGuide()
+        waitingCaptures = await uploadQueue.captures()
         await refreshVisionIndexStats()
         await refresh()
+        didBootstrap = true
         await refreshVisionIndexStats()
         if connectionStatus.isOnline && state.scanner {
             await loadScanners(notify: false)
         }
+    }
+
+    /// The app is in front again: look whether the Mac is in reach. A look that finds it brings
+    /// the set lists up to date and sends the captures that were waiting (see `refresh`).
+    public func cameToFront() async {
+        guard didBootstrap, Date().timeIntervalSince(lastRefreshAt) > 5 else { return }
+        await refresh()
     }
 
     public func connect(to urlString: String, token: String? = nil) async -> Bool {
@@ -335,6 +385,7 @@ public final class AppStore: ObservableObject {
             connectionStatus = .offline("Invalid server address")
             return
         }
+        lastRefreshAt = Date()
         do {
             let fetched = try await client.fetchState()
             state = fetched
@@ -356,6 +407,13 @@ public final class AppStore: ObservableObject {
             await cache.saveSnapshot(fetched, serverURL: serverURLString)
             cacheStats = await cache.stats()
             updateJob(fetched.job)
+            // the Mac is in reach: bring the set lists up to date, and send what was waiting for it
+            if !fetched.guideVersion.isEmpty, fetched.guideVersion != guideInfo?.version, !isFetchingGuide {
+                Task { await fetchGuide() }
+            }
+            uploadRetryDelay = Self.firstUploadRetry
+            uploadNote = failedCapturesNote
+            uploadWaitingCaptures()
         } catch {
             let msg = error.localizedDescription
             connectionStatus = .offline(msg)
@@ -363,7 +421,195 @@ public final class AppStore: ObservableObject {
                 state = cached.state
                 lastSyncedAt = cached.savedAt
             }
+            if hasCapturesToSend {
+                uploadNote = Self.outOfReachNote
+                scheduleUploadRetry()
+            }
         }
+    }
+
+    // MARK: - Set Lists Kept on the Device
+
+    /// `true` when the lists on the device are the server's, `false` when the server has others,
+    /// `nil` when the server does not say (offline, or a server that sends no lists).
+    public var guideIsCurrent: Bool? {
+        guard connectionStatus.isOnline, !state.guideVersion.isEmpty else { return nil }
+        return state.guideVersion == guideInfo?.version
+    }
+
+    private func loadKeptGuide() async {
+        guard let kept = await guideStore.load() else { return }
+        guideInfo = kept.info
+        let guide = kept.guide
+        guideMatcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+    }
+
+    /// Fetches the set lists and prices from the server and keeps them in place of the ones before.
+    public func fetchGuide(notify: Bool = false) async {
+        guard let client else {
+            if notify { showToast("Connect to your Mac first") }
+            return
+        }
+        guard !isFetchingGuide else { return }
+        isFetchingGuide = true
+        defer { isFetchingGuide = false }
+        do {
+            let data = try await client.fetchGuideData()
+            let saved = try await guideStore.save(data, serverURL: serverURLString)
+            guideInfo = saved.info
+            let guide = saved.guide
+            guideMatcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+            guideNote = ""
+            if notify {
+                showToast("Set lists saved: \(saved.info.cards.formatted()) cards of \(saved.info.sets) sets")
+            }
+        } catch APIError.httpError(404, _) {
+            guideNote = "The server on this Mac does not send set lists yet. They come with its next update."
+            if notify { showToast(guideNote) }
+        } catch {
+            guideNote = "The set lists could not be fetched: \(error.localizedDescription)"
+            if notify { showToast(guideNote) }
+        }
+    }
+
+    // MARK: - Captures That Wait for the Mac
+
+    private static let outOfReachNote = "The Mac is out of reach. Uploading starts by itself when it is back."
+
+    public var waitingCardCount: Int {
+        waitingCaptures.reduce(0) { $0 + $1.cards.count }
+    }
+
+    /// Captures that are to be sent as soon as the Mac can take them: those that did not fail.
+    private var hasCapturesToSend: Bool {
+        waitingCaptures.contains { $0.failure.isEmpty }
+    }
+
+    /// What is said of the captures that stay because their upload failed; "" when none did.
+    private var failedCapturesNote: String {
+        let failed = waitingCaptures.filter { !$0.failure.isEmpty }.count
+        if failed == 0 { return "" }
+        return failed == 1
+            ? "1 capture could not be uploaded. It is kept here."
+            : "\(failed) captures could not be uploaded. They are kept here."
+    }
+
+    /// Keeps a capture on the device and uploads it as soon as the Mac can take it: at once when
+    /// it is in reach and idle. Returns whether the capture was kept.
+    public func keepCapture(
+        batch: String,
+        cards: [CapturedCard],
+        singleSided: Bool,
+        secondLook: Bool
+    ) async -> Bool {
+        let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { showToast("Enter a box name first"); return false }
+        do {
+            try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided, secondLook: secondLook)
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+        scanBatch = trimmed
+        waitingCaptures = await uploadQueue.captures()
+        if connectionStatus.isOnline {
+            uploadWaitingCaptures()
+        } else {
+            uploadNote = Self.outOfReachNote
+            showToast("Saved on this device. It uploads when the Mac is in reach.")
+            scheduleUploadRetry()
+        }
+        return true
+    }
+
+    /// Sends the waiting captures, the oldest first and one job at a time. With `retryFailed`
+    /// (the owner pressed "Upload Now") the ones that failed before are tried again too.
+    public func uploadWaitingCaptures(retryFailed: Bool = false) {
+        guard uploadTask == nil, let client else { return }
+        guard retryFailed ? !waitingCaptures.isEmpty : hasCapturesToSend else { return }
+        // the server runs one job at a time: while it runs another, its end brings the app back here
+        if let running = job, running.isRunning, !waitingCaptures.contains(where: { $0.id == running.uploadId }) {
+            uploadNote = "The Mac is busy with \u{201C}\(running.name)\u{201D}. Uploading starts when that is done."
+            return
+        }
+        uploadRetryTask?.cancel()
+        uploadRetryTask = nil
+        isUploadingCaptures = true
+        uploadNote = ""
+        let queue = uploadQueue
+        uploadTask = Task { [weak self] in
+            let stop = await UploadQueueRunner.run(
+                queue: queue, transport: client, retryFailed: retryFailed
+            ) { [weak self] event in
+                await self?.uploadQueueReported(event)
+            }
+            await self?.uploadsStopped(stop)
+        }
+    }
+
+    private func uploadQueueReported(_ event: UploadQueueEvent) async {
+        switch event {
+        case .sending(let capture):
+            uploadingCaptureId = capture.id
+        case .job(let status):
+            job = status   // the banner shows the upload's job as it shows any other
+        case .added, .failed:
+            uploadingCaptureId = ""
+            waitingCaptures = await uploadQueue.captures()
+        }
+    }
+
+    private func uploadsStopped(_ stop: UploadQueueStop) async {
+        uploadTask = nil
+        isUploadingCaptures = false
+        uploadingCaptureId = ""
+        waitingCaptures = await uploadQueue.captures()
+        switch stop {
+        case .finished:
+            uploadNote = failedCapturesNote
+            await refresh()   // the cards that went in
+        case .unreachable(let reason):
+            connectionStatus = .offline(reason)
+            uploadNote = Self.outOfReachNote
+            scheduleUploadRetry()
+        case .busy(let what):
+            uploadNote = what.isEmpty
+                ? "The Mac is busy. Uploading starts when it is done."
+                : "The Mac is busy (\(what)). Uploading starts when that is done."
+            scheduleUploadRetry()
+        }
+    }
+
+    /// Looks again in a while whether the Mac can take the waiting captures: a look that finds it
+    /// in reach and idle sends them (see `refresh`), one that does not asks for the next look.
+    /// The looks come further apart while nothing changes, up to a minute and a half.
+    private func scheduleUploadRetry() {
+        guard uploadRetryTask == nil, hasCapturesToSend else { return }
+        let seconds = uploadRetryDelay
+        uploadRetryDelay = min(seconds * 1.5, Self.longestUploadRetry)
+        uploadRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self else { return }
+            self.uploadRetryTask = nil
+            guard self.uploadTask == nil, self.hasCapturesToSend else { return }
+            await self.refresh()
+        }
+    }
+
+    /// Removes a waiting capture from the device: its cards are not uploaded.
+    public func deleteWaitingCapture(_ capture: QueuedCapture) async {
+        guard capture.id != uploadingCaptureId else {
+            showToast("This capture is being uploaded right now")
+            return
+        }
+        await uploadQueue.remove(capture.id)
+        waitingCaptures = await uploadQueue.captures()
+        if waitingCaptures.isEmpty { uploadNote = "" }
+    }
+
+    /// A photo of a waiting capture, to show it.
+    public func waitingPhoto(of capture: QueuedCapture, file: String) async -> Data? {
+        await uploadQueue.photo(of: capture.id, file: file)
     }
 
     public func loadScanners(notify: Bool) async {
@@ -656,31 +902,6 @@ public final class AppStore: ObservableObject {
             updateJob(started)
         } catch {
             showToast(error.localizedDescription)
-        }
-    }
-
-    public func uploadCapturedCards(
-        batch: String,
-        items: [CardUploadItem],
-        singleSided: Bool,
-        secondLook: Bool
-    ) async -> Bool {
-        guard let client else { showToast("Connect to your Mac first"); return false }
-        let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { showToast("Enter a box name first"); return false }
-        do {
-            let started = try await client.uploadCards(
-                batch: trimmed,
-                cards: items,
-                singleSided: singleSided,
-                secondLook: secondLook
-            )
-            scanBatch = trimmed
-            updateJob(started)
-            return true
-        } catch {
-            showToast(error.localizedDescription)
-            return false
         }
     }
 

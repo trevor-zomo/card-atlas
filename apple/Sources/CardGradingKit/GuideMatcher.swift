@@ -1,0 +1,959 @@
+import Foundation
+
+// Finds a photographed card in the lists that the phone keeps (see OfflineGuide.swift), from the
+// text that was read on it. A photo seldom says everything: the front of most of these cards has
+// the name and the team, and neither the year nor the card number, and the same player is in up
+// to thirteen of the sets. So the answer is a list of candidates, the best first, and it says how
+// far it can be trusted. Only a card number together with the name makes it sure.
+
+/// How far an answer can be trusted.
+public enum GuideConfidence: String, Sendable, Equatable {
+    /// The card number and the name were both read, and one card of the lists has both.
+    case sure
+    /// One card stands out, by more than its name: it is still a guess.
+    case likely
+    /// Several cards fit (or one, by its name alone): the owner picks.
+    case unsure
+    /// Nothing of the lists fits what was read.
+    case none
+}
+
+/// What speaks for a candidate.
+public struct GuideEvidence: Sendable, Equatable {
+    public enum Name: Sendable, Equatable {
+        /// The card's name was read as the list has it.
+        case exact
+        /// The card's name was read but for a letter or two.
+        case close
+        /// A name that the card lists was read (a card of several players): how many of how many.
+        case listed(Int, Int)
+        /// Only the surname was read, as on a back that prints the full first names.
+        case surname
+        /// A team's own card: its front names the team and its manager.
+        case team
+        case none
+    }
+
+    public enum Number: Sendable, Equatable {
+        /// The card's number stands on the back as a card number does: beside the card's name,
+        /// or large in a corner.
+        case printed
+        /// The card's number is among the figures on the back: it may be one of the statistics.
+        case seen
+        /// A back was read, with figures, and the card's number is not among them.
+        case absent
+        /// No back was read.
+        case unknown
+    }
+
+    public enum Year: Sendable, Equatable {
+        /// The copyright line names the set's year.
+        case printed
+        /// The last season on the back is the year before the set's: as it is on a card of that set.
+        case fits
+        /// The latest year on the back is the set's own year.
+        case possible
+        /// The years on the back are another set's.
+        case conflict
+        case unknown
+    }
+
+    public enum Maker: Sendable, Equatable {
+        case agrees
+        case conflict
+        case unknown
+    }
+
+    public var name: Name = .none
+    public var number: Number = .unknown
+    public var year: Year = .unknown
+    public var maker: Maker = .unknown
+    /// The set is the one that the owner said they are looking through.
+    public var lookingThrough: Bool = false
+    /// How much the photo looks like the owner's own cards of the set, from 0 to 1; `nil` when
+    /// the owner has no cards of it to compare with.
+    public var likeness: Double?
+}
+
+public struct GuideCandidate: Identifiable, Sendable, Equatable {
+    public var setId: String
+    public var year: String
+    public var brand: String
+    public var card: GuideCard
+    public var evidence: GuideEvidence
+    public var score: Double
+    /// The candidate next to this one is the same card of the same year in the other size (1975
+    /// Topps and 1975 Topps Mini): a photo does not show which of the two it is.
+    public var sizeTwin: Bool
+
+    public var id: String { "\(setId)|\(GuideSet.numberKey(card.number))" }
+    public var setTitle: String { SetInventory.title(year: year, brand: brand) }
+
+    /// Why this card, in a few plain words.
+    public var reasons: [String] {
+        var said: [String] = []
+        switch evidence.name {
+        case .exact: said.append("name read")
+        case .close: said.append("name read, but for a letter")
+        case .listed(let found, let of): said.append(found == of ? "its names read" : "\(found) of its \(of) names read")
+        case .surname: said.append("surname read")
+        case .team: said.append("team and manager read")
+        case .none: break
+        }
+        switch evidence.number {
+        case .printed: said.append("number \(card.number) read")
+        case .seen: said.append("\(card.number) is among the figures on the back")
+        case .absent: said.append("number \(card.number) not found on the back")
+        case .unknown: break
+        }
+        switch evidence.year {
+        case .printed: said.append("printed \(year)")
+        case .fits: said.append("the seasons on the back fit \(year)")
+        case .possible: said.append("\(year) is on the back")
+        case .conflict: said.append("the years on the back are another set's")
+        case .unknown: break
+        }
+        switch evidence.maker {
+        case .agrees: said.append("maker read")
+        case .conflict: said.append("another maker is printed on it")
+        case .unknown: break
+        }
+        if evidence.lookingThrough { said.append("the set you are looking through") }
+        if let likeness = evidence.likeness, likeness >= GuideMatcher.likenessThatCounts {
+            said.append("looks like your cards of this set")
+        }
+        return said
+    }
+}
+
+public struct GuideMatch: Sendable, Equatable {
+    public var confidence: GuideConfidence
+    /// The cards that fit, the best first. With `.sure` and `.likely` the first is the answer
+    /// (and the one after it too, when it is its twin in the other size).
+    public var candidates: [GuideCandidate]
+    /// What was read, for when nothing fits: the line most like a name, the card number, the year and the maker.
+    public var readName: String
+    public var readNumber: String
+    public var readYear: String
+    public var readMaker: String
+    /// What would make the answer sure, or why nothing was found; "" when it is sure.
+    public var note: String
+
+    public static let nothing = GuideMatch(
+        confidence: .none, candidates: [], readName: "", readNumber: "", readYear: "", readMaker: "", note: ""
+    )
+
+    /// The cards that the answer names: the first candidate and, when it has one, its twin in the other size.
+    public var answer: [GuideCandidate] {
+        guard let first = candidates.first else { return [] }
+        if first.sizeTwin, candidates.count > 1, candidates[1].sizeTwin,
+           GuideSet.numberKey(candidates[1].card.number) == GuideSet.numberKey(first.card.number) {
+            return [first, candidates[1]]
+        }
+        return [first]
+    }
+}
+
+/// What the owner and the owner's own cards add to the text of a photo.
+public struct GuideHints: Sendable, Equatable {
+    /// The id of the set that the owner is looking through at a table (see `GuideSet.id`), if any.
+    public var lookingThrough: String?
+    /// For the sets that the owner has cards of: how much the photo looks like those cards, from 0 to 1.
+    public var likeness: [String: Double]
+    /// The sets that the owner has cards of: among candidates that are otherwise alike, theirs go first.
+    public var ownedSets: Set<String>
+
+    public init(lookingThrough: String? = nil, likeness: [String: Double] = [:], ownedSets: Set<String> = []) {
+        self.lookingThrough = lookingThrough
+        self.likeness = likeness
+        self.ownedSets = ownedSets
+    }
+}
+
+public struct GuideMatcher: Sendable {
+    public let guide: OfflineGuide
+
+    private struct Entry: Sendable {
+        var set: Int
+        var card: Int
+        var setId: String
+        var twinId: String?
+        var year: Int?
+        var maker: String
+        var numberKey: String
+        /// The card shows one player: its name is a person's, so that name is on the card.
+        var isPerson: Bool
+    }
+
+    private let entries: [Entry]
+    private let byName: [String: [Int]]
+    private let byListedName: [String: [(entry: Int, of: Int)]]
+    private let bySurname: [String: [Int]]
+    private let byNumber: [String: [Int]]
+    /// The cards of a team, by the last word of their name ("ORIOLES" for BALTIMORE ORIOLES).
+    private let teamCards: [String: [Int]]
+    private let nameKeys: [[UInt8]]
+    private let nameKeyTexts: [String]
+    private let makers: Set<String>
+
+    /// How many candidates an answer holds at most: a player is in up to thirteen of the sets.
+    public static let mostCandidates = 16
+    /// From this likeness on, a photo is said to look like the owner's cards of a set.
+    public static let likenessThatCounts = 0.6
+
+    public init(guide: OfflineGuide) {
+        self.guide = guide
+        var entries: [Entry] = []
+        var byName: [String: [Int]] = [:]
+        var byListedName: [String: [(entry: Int, of: Int)]] = [:]
+        var bySurname: [String: [Int]] = [:]
+        var byNumber: [String: [Int]] = [:]
+        var teamCards: [String: [Int]] = [:]
+        var makers: Set<String> = []
+
+        for (setIndex, set) in guide.sets.enumerated() {
+            let maker = Self.words(set.brand).first ?? ""
+            if !maker.isEmpty { makers.insert(maker) }
+            for (cardIndex, card) in set.cards.enumerated() {
+                let index = entries.count
+                let numberKey = GuideSet.numberKey(card.number)
+                let names = card.names
+                entries.append(Entry(
+                    set: setIndex, card: cardIndex, setId: set.id, twinId: set.twinId,
+                    year: Int(set.year.trimmingCharacters(in: .whitespaces)), maker: maker, numberKey: numberKey,
+                    isPerson: names.contains { Self.isPersonName(Self.words($0)) && !$0.contains(where: \.isNumber) }
+                ))
+                if !numberKey.isEmpty { byNumber[numberKey, default: []].append(index) }
+                for name in names {
+                    let words = Self.words(name)
+                    let key = words.joined()
+                    if key.count >= 3, byName[key]?.last != index { byName[key, default: []].append(index) }
+                    if Self.isPersonName(words), let surname = Self.surname(of: words), surname.count >= 3,
+                       bySurname[surname]?.last != index {
+                        bySurname[surname, default: []].append(index)
+                    }
+                    // a card of several players names them behind a colon: "... FUTURE STARS: A / B / C"
+                    if let colon = name.firstIndex(of: ":") {
+                        let listed = name[name.index(after: colon)...].split(separator: "/")
+                            .map { Self.words(String($0)) }.filter(Self.isPersonName)
+                        for words in listed {
+                            byListedName[words.joined(), default: []].append((index, listed.count))
+                        }
+                    }
+                    // a team's own card: "BALTIMORE ORIOLES", "ORIOLES TEAM"
+                    if !name.contains(":"), !name.contains(where: \.isNumber) {
+                        let club = words.filter { $0 != "TEAM" && $0 != "CARD" }
+                        if let last = club.last, Self.clubs.contains(last), club.count <= 3,
+                           teamCards[last]?.last != index {
+                            teamCards[last, default: []].append(index)
+                        }
+                    }
+                }
+            }
+        }
+        self.entries = entries
+        self.byName = byName
+        self.byListedName = byListedName
+        self.bySurname = bySurname
+        self.byNumber = byNumber
+        self.teamCards = teamCards
+        self.makers = makers
+        let keys = byName.keys.filter { $0.count >= Self.shortestCloseName }.sorted()
+        self.nameKeyTexts = keys
+        self.nameKeys = keys.map { Array($0.utf8) }
+    }
+
+    // MARK: - Reading the text
+
+    /// A name is only taken for one that is a letter off when it has this many letters.
+    static let shortestCloseName = 7
+    /// A figure counts as printed like a card number when it is this much larger than the figures around it.
+    static let largerThanStatistics = 1.3
+    /// A side with this many figures of its own is a back: a front has a uniform number at most.
+    static let figuresOfABack = 5
+    /// A card number stands in a corner of the back: within this part of its width and height from one.
+    static let cornerOfTheBack = 0.24
+    /// ... or right before the card's name: no further from it than this part of the width.
+    static let besideTheName = 0.15
+
+    private static let nameSuffixes: Set<String> = ["JR", "SR", "II", "III", "IV"]
+    private static let notAPerson: Set<String> = [
+        "TEAM", "LEADERS", "LEADER", "CHECKLIST", "ROOKIE", "ROOKIES", "STARS", "STAR", "FUTURE", "RECORD",
+        "BREAKER", "HIGHLIGHTS", "HIGHLIGHT", "SERIES", "WORLD", "PLAYOFFS", "PLAYOFF", "CHAMPIONS",
+        "CHAMPIONSHIP", "CHAMPIONSHIPS", "GAME", "ALL", "PITCHERS", "CATCHERS", "INFIELDERS", "OUTFIELDERS",
+        "SHORTSTOPS", "MANAGERS", "LEAGUE", "FIELD", "CARD", "THE", "MVP", "MVPS", "LDRS",
+    ]
+    private static let clubs: Set<String> = [
+        "ANGELS", "ASTROS", "ATHLETICS", "AS", "BLUE", "JAYS", "BRAVES", "BREWERS", "CARDINALS", "CUBS", "DODGERS",
+        "EXPOS", "GIANTS", "INDIANS", "MARINERS", "METS", "ORIOLES", "PADRES", "PHILLIES", "PILOTS", "PIRATES",
+        "RANGERS", "REDS", "ROYALS", "SENATORS", "SOX", "TIGERS", "TWINS", "YANKEES",
+    ]
+    private static let backWords: Set<String> = [
+        "BORN", "BATS", "THROWS", "HEIGHT", "WEIGHT", "HT", "WT", "TOTALS", "PRTD", "PRINTED", "LIFE", "AVG", "PCT",
+    ]
+    private static let otherMakers: [String: String] = [
+        "DONRUSS": "Donruss", "BOWMAN": "Bowman", "KELLOGG": "Kellogg's", "KELLOGGS": "Kellogg's",
+        "HOSTESS": "Hostess", "OPEECHEE": "O-Pee-Chee",
+    ]
+    /// Letters of other alphabets that look like ours: the reader hands them out now and then
+    /// ("ВОВ АРODAСА" in Cyrillic letters for BOB APODACA).
+    private static let lookAlikes: [Unicode.Scalar: Unicode.Scalar] = [
+        "\u{0410}": "A", "\u{0412}": "B", "\u{0421}": "C", "\u{0415}": "E", "\u{041D}": "H", "\u{0406}": "I",
+        "\u{0408}": "J", "\u{041A}": "K", "\u{041C}": "M", "\u{041E}": "O", "\u{0420}": "P", "\u{0405}": "S",
+        "\u{0422}": "T", "\u{0425}": "X", "\u{0423}": "Y", "\u{0391}": "A", "\u{0392}": "B", "\u{0395}": "E",
+        "\u{0397}": "H", "\u{0399}": "I", "\u{039A}": "K", "\u{039C}": "M", "\u{039D}": "N", "\u{039F}": "O",
+        "\u{03A1}": "P", "\u{03A4}": "T", "\u{03A5}": "Y", "\u{03A7}": "X", "\u{0396}": "Z",
+    ]
+
+    /// The words of a text in capitals, letters only: "O'Brien, Jr." gives OBRIEN and JR. A word
+    /// with a figure in it is none.
+    static func words(_ text: String) -> [String] {
+        let folded = text.folding(options: [.diacriticInsensitive], locale: nil).uppercased()
+        var words: [String] = []
+        var current = ""
+        var hasFigure = false
+        func close() {
+            if !current.isEmpty && !hasFigure { words.append(current) }
+            current = ""
+            hasFigure = false
+        }
+        for raw in folded.unicodeScalars {
+            let scalar = lookAlikes[raw] ?? raw
+            switch scalar {
+            case "A" ... "Z":
+                current.unicodeScalars.append(scalar)
+            case "0" ... "9":
+                hasFigure = true
+                current.unicodeScalars.append(scalar)
+            case "'", "\u{2019}", "`", ".":
+                continue   // within a word: O'BRIEN, JR., T.C.G.
+            default:
+                close()
+            }
+        }
+        close()
+        return words
+    }
+
+    static func isPersonName(_ words: [String]) -> Bool {
+        guard (2 ... 4).contains(words.count) else { return false }
+        return !words.contains(where: notAPerson.contains)
+    }
+
+    static func surname(of words: [String]) -> String? {
+        words.last(where: { !nameSuffixes.contains($0) })
+    }
+
+    /// The years (1950 to 1995) that a text names.
+    static func years(in text: String) -> [Int] {
+        var found: [Int] = []
+        var digits = ""
+        func close() {
+            if digits.count == 4, let year = Int(digits), (1950 ... 1995).contains(year) { found.append(year) }
+            digits = ""
+        }
+        for character in text {
+            if character.isASCII, character.isNumber { digits.append(character) } else { close() }
+        }
+        close()
+        return found
+    }
+
+    /// A text that is nothing but a card number, such as "194", "#194" or "No. 12": the number. Else `nil`.
+    /// (".191" is an average, not a card number.)
+    static func loneNumber(_ text: String) -> String? {
+        var trimmed = text.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix(".") || trimmed.hasPrefix("-") { return nil }
+        trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: " .,:;*•·#"))
+        if trimmed.uppercased().hasPrefix("NO") {
+            trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: " .#"))
+        }
+        guard (1 ... 3).contains(trimmed.count), trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(trimmed), value > 0 else {
+            return nil
+        }
+        return String(value)
+    }
+
+    /// The card number that a line begins with, when more follows it: "409 ROBERT EUGENE ROBERTSON".
+    static func leadingNumber(_ text: String) -> String? {
+        let parts = text.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+        guard parts.count == 2, parts[1].contains(where: \.isLetter) else { return nil }
+        return loneNumber(String(parts[0]))
+    }
+
+    /// Whether a text is one figure of a table: a count, an average, a year.
+    static func isFigure(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.count <= 6 else { return false }
+        return trimmed.contains(where: \.isNumber) && trimmed.allSatisfy { $0.isNumber || $0 == "." || $0 == "-" }
+    }
+
+    /// How large a piece of text is printed, whichever way it runs: from the room that each of its characters takes.
+    static func printSize(_ line: ReadLine) -> Double {
+        let characters = line.text.filter { !$0.isWhitespace }.count
+        guard characters > 0, line.width > 0, line.height > 0 else { return 0 }
+        return (line.width * line.height / Double(characters)).squareRoot()
+    }
+
+    /// How many letters two words differ by, when that is at most `limit`; `nil` when it is more.
+    static func lettersApart(_ a: [UInt8], _ b: [UInt8], limit: Int) -> Int? {
+        if abs(a.count - b.count) > limit { return nil }
+        if a == b { return 0 }
+        guard !a.isEmpty, !b.isEmpty else { return max(a.count, b.count) <= limit ? max(a.count, b.count) : nil }
+        var previous = Array(0 ... b.count)
+        var current = [Int](repeating: 0, count: b.count + 1)
+        for i in 1 ... a.count {
+            current[0] = i
+            var least = current[0]
+            for j in 1 ... b.count {
+                let change = previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)
+                current[j] = min(change, previous[j] + 1, current[j - 1] + 1)
+                least = min(least, current[j])
+            }
+            if least > limit { return nil }
+            swap(&previous, &current)
+        }
+        return previous[b.count] <= limit ? previous[b.count] : nil
+    }
+
+    /// Whether two first names can be one: "BOB" and "BOBBY", "MIKE" and "MICHAEL".
+    static func sameFirstName(_ a: String, _ b: String) -> Bool {
+        if a.hasPrefix(b) || b.hasPrefix(a) { return min(a.count, b.count) >= 2 }
+        return a.count >= 3 && b.count >= 3 && a.prefix(3) == b.prefix(3)
+    }
+
+    /// What one photographed side says.
+    private struct Side {
+        var isBack = false
+        var names: [Int: GuideEvidence.Name] = [:]
+        var listed: [Int: Set<String>] = [:]
+        var listedOf: [Int: Int] = [:]
+        var surnames: Set<Int> = []
+        /// The cards whose number stands on the line of their own name, or right beside it.
+        var numberBesideName: Set<Int> = []
+        /// The figures that are printed as a card number is: large, and in a corner.
+        var printedNumbers: Set<String> = []
+        var seenNumbers: Set<String> = []
+        var copyrightYear: Int?
+        var latestSeason: Int?
+        var years: Set<Int> = []
+        var maker = ""
+        var otherMaker = ""
+        var nameLine = ""
+    }
+
+    private func read(_ lines: [ReadLine]) -> Side {
+        var side = Side()
+        var figureSizes: [Double] = []
+        var figures = 0
+        var marks = 0
+        var lone: [(number: String, line: ReadLine, marked: Bool)] = []
+        // the lines that name a card, or the surname of one, with the number that they begin with
+        var naming: [(line: ReadLine, entries: Set<Int>, leading: String?)] = []
+        var seasons: [Int] = []
+        var hasManager = false
+        var clubWords: [String] = []
+        var bestNameLine: (text: String, rank: Int) = ("", 0)
+        let upright = lines.filter { $0.text.count >= 4 && $0.width > $0.height }.count * 2 >= lines.filter { $0.text.count >= 4 }.count
+
+        for line in lines {
+            let text = line.text
+            let words = Self.words(text)
+            let upper = text.uppercased()
+            let hasDigits = text.contains(where: \.isNumber)
+
+            // figures, and what the side is
+            if Self.isFigure(text) {
+                figures += 1
+                let size = Self.printSize(line)
+                if size > 0 { figureSizes.append(size) }
+            }
+            if let number = Self.loneNumber(text) {
+                lone.append((number, line, text.contains("#") || upper.hasPrefix("NO")))
+            }
+            marks += words.filter(Self.backWords.contains).count
+            let isCopyright = upper.contains("©") || upper.contains("(C)") || words.contains("TCG")
+                || words.contains("PRTD") || words.contains("PRINTED") || words.contains("CHEWING")
+                || words.contains("CORP")
+            if isCopyright { marks += 2 }
+            if words.contains("MGR") || words.contains("MANAGER") { hasManager = true }
+            if words.count <= 2, let last = words.last, Self.clubs.contains(last) { clubWords.append(last) }
+
+            // the maker, and the years
+            for word in words {
+                if word == "TCG" || word == "TOPPS" {
+                    if makers.contains("TOPPS") || side.maker.isEmpty { side.maker = "TOPPS" }
+                } else if makers.contains(word), isCopyright || words.count <= 3 {
+                    side.maker = word
+                } else if let other = Self.otherMakers[word], isCopyright || words.count <= 2 {
+                    side.otherMaker = other
+                }
+            }
+            if words.joined(separator: " ").contains("UPPER DECK") { side.otherMaker = "Upper Deck" }
+            let years = Self.years(in: text)
+            if let latest = years.max() {
+                if isCopyright {
+                    side.copyrightYear = max(side.copyrightYear ?? 0, latest)
+                } else if !words.contains("BORN") {   // a birthday says nothing of the set's year
+                    side.years.formUnion(years)
+                    // a season of the record: a line that is a year, or begins with one ("1974 PIRATES")
+                    let first = text.trimmingCharacters(in: .whitespaces).prefix(4)
+                    if let season = Int(first), first.count == 4, years.contains(season), text.count <= 24 {
+                        seasons.append(season)
+                    }
+                }
+            }
+
+            // names
+            guard !words.isEmpty else { continue }
+            var named: Set<Int> = []
+            let key = words.joined()
+            for hit in byName[key] ?? [] {
+                side.names[hit] = .exact
+                named.insert(hit)
+            }
+            if words.count > 2 {
+                // a name within a line: "TOM SEAVER PITCHER", "3. Nolan Ryan Angels"
+                for length in stride(from: min(4, words.count - 1), through: 2, by: -1) {
+                    for start in 0 ... (words.count - length) {
+                        let part = words[start ..< start + length].joined()
+                        guard part.count >= 6 else { continue }
+                        for hit in byName[part] ?? [] {
+                            side.names[hit] = .exact
+                            named.insert(hit)
+                        }
+                    }
+                }
+            }
+            for length in 2 ... 4 where words.count >= length {
+                for start in 0 ... (words.count - length) {
+                    let part = words[start ..< start + length].joined()
+                    for hit in byListedName[part] ?? [] {
+                        side.listed[hit.entry, default: []].insert(part)
+                        side.listedOf[hit.entry] = hit.of
+                    }
+                }
+            }
+            let nameLike = (2 ... 4).contains(words.count) && !hasDigits
+            if named.isEmpty, nameLike {
+                if key.count >= Self.shortestCloseName {
+                    // a letter or two off: "LARRY BIITNER"
+                    let letters = Array(key.utf8)
+                    let limit = letters.count >= 12 ? 2 : 1
+                    for (index, candidate) in nameKeys.enumerated() {
+                        guard Self.lettersApart(letters, candidate, limit: limit) != nil else { continue }
+                        for hit in byName[nameKeyTexts[index]] ?? [] {
+                            if side.names[hit] == nil { side.names[hit] = .close }
+                            named.insert(hit)
+                        }
+                    }
+                }
+                if named.isEmpty, words.count == 2, let last = words.last {
+                    // the short form of a first name: "BOB COX" for BOBBY COX
+                    for hit in bySurname[last] ?? [] {
+                        let entry = entries[hit]
+                        let listed = guide.sets[entry.set].cards[entry.card].names.map(Self.words)
+                        if listed.contains(where: { $0.count == 2 && $0[1] == last && Self.sameFirstName($0[0], words[0]) }) {
+                            if side.names[hit] == nil { side.names[hit] = .close }
+                            named.insert(hit)
+                        }
+                    }
+                }
+            }
+            var mentioned = named
+            for word in words where word.count >= 3 {
+                for hit in bySurname[word] ?? [] {
+                    side.surnames.insert(hit)
+                    mentioned.insert(hit)
+                }
+            }
+            if !mentioned.isEmpty {
+                naming.append((line, mentioned, Self.leadingNumber(text)))
+            }
+            // the line most like a name, to show when nothing of the lists fits
+            let rank = !named.isEmpty ? 3
+                : (nameLike && Self.isPersonName(words) && !words.contains(where: Self.backWords.contains)
+                    ? (words.count == 2 ? 2 : 1) : 0)
+            if rank > bestNameLine.rank { bestNameLine = (text, rank) }
+        }
+        side.nameLine = bestNameLine.text
+        side.isBack = figures >= Self.figuresOfABack || marks >= 2
+
+        // a team's own card names its manager and the team: "Earl Weaver, Mgr." above ORIOLES
+        if hasManager {
+            for club in clubWords {
+                for hit in teamCards[club] ?? [] where side.names[hit] == nil { side.names[hit] = .team }
+            }
+        }
+
+        // the last season of the record: the latest year that stands in a run of seasons (a year
+        // that was misread stands alone: "1989" among 1968 to 1974)
+        let sorted = Set(seasons).sorted()
+        side.latestSeason = sorted.last { year in sorted.count == 1 || sorted.contains { $0 < year && year - $0 <= 3 } }
+            ?? sorted.last
+
+        // Which figure is the card number. A figure of its own that is printed larger than the
+        // statistics and stands in a corner is one, for any card...
+        let usual = figureSizes.sorted().dropFirst(figureSizes.count / 2).first ?? 0
+        for (number, line, marked) in lone {
+            side.seenNumbers.insert(number)
+            let large = usual > 0 && Self.printSize(line) >= Self.largerThanStatistics * usual
+            let x = line.x + line.width / 2, y = line.y + line.height / 2
+            let inCorner = min(x, 1 - x) <= Self.cornerOfTheBack && min(y, 1 - y) <= Self.cornerOfTheBack
+            if marked || (large && inCorner) || (figureSizes.count <= 1 && inCorner) {
+                side.printedNumbers.insert(number)
+            }
+        }
+        // ... and for the card that a line names: the number that the line begins with ("409 ROBERT
+        // EUGENE ROBERTSON") or that stands beside it, when it is that card's number
+        for (line, mentioned, leading) in naming {
+            var beside: Set<String> = []
+            if let leading {
+                side.seenNumbers.insert(leading)
+                beside.insert(leading)
+            }
+            for (number, figure, _) in lone {
+                // in the line of the name, and right before it (after it too, on a side that was
+                // photographed turned: which way it reads is not known then)
+                let overlap = upright
+                    ? min(figure.y + figure.height, line.y + line.height) - max(figure.y, line.y)
+                    : min(figure.x + figure.width, line.x + line.width) - max(figure.x, line.x)
+                let least = upright ? min(figure.height, line.height) : min(figure.width, line.width)
+                let gap = upright
+                    ? line.x - (figure.x + figure.width)
+                    : max(line.y - (figure.y + figure.height), figure.y - (line.y + line.height))
+                if least > 0, overlap >= 0.5 * least, gap >= -0.02, gap <= Self.besideTheName {
+                    beside.insert(number)
+                }
+            }
+            for entry in mentioned where beside.contains(entries[entry].numberKey) {
+                side.numberBesideName.insert(entry)
+            }
+        }
+        return side
+    }
+
+    // MARK: - Matching
+
+    /// The cards of the lists that fit the text read on one or two sides of a card, the best first.
+    ///
+    /// Which side is the front does not have to be said: a side that has statistics is a back.
+    public func match(sides: [[ReadLine]], hints: GuideHints = GuideHints()) -> GuideMatch {
+        let read = sides.filter { !$0.isEmpty }.map(read)
+        let backs = read.filter(\.isBack)
+        let backRead = !backs.isEmpty
+
+        var names: [Int: GuideEvidence.Name] = [:]
+        var surnames: Set<Int> = []
+        for side in read {
+            for (entry, level) in side.names where names[entry] != .exact { names[entry] = level }
+            for (entry, parts) in side.listed {
+                if let before = names[entry] {
+                    guard case .listed(let found, _) = before, found < parts.count else { continue }
+                }
+                names[entry] = .listed(parts.count, side.listedOf[entry] ?? parts.count)
+            }
+            surnames.formUnion(side.surnames)
+        }
+        let beside = backs.reduce(into: Set<Int>()) { $0.formUnion($1.numberBesideName) }
+        let printed = backs.reduce(into: Set<String>()) { $0.formUnion($1.printedNumbers) }
+        let seen = backs.reduce(into: Set<String>()) { $0.formUnion($1.seenNumbers) }
+        let copyrightYear = backs.compactMap(\.copyrightYear).max() ?? read.compactMap(\.copyrightYear).max()
+        let latestSeason = backs.compactMap(\.latestSeason).max()
+        let frontYears = read.filter { !$0.isBack }.reduce(into: Set<Int>()) { $0.formUnion($1.years) }
+        let maker = read.map(\.maker).first { !$0.isEmpty } ?? ""
+        let otherMaker = maker.isEmpty ? (read.map(\.otherMaker).first { !$0.isEmpty } ?? "") : ""
+
+        func yearEvidence(_ entry: Entry) -> GuideEvidence.Year {
+            guard let year = entry.year else { return .unknown }
+            if copyrightYear == year { return .printed }
+            if let latestSeason, latestSeason + 1 == year { return .fits }
+            if copyrightYear != nil { return .conflict }
+            if let latestSeason { return latestSeason == year ? .possible : .conflict }
+            if !frontYears.isEmpty {
+                // "WORLD SERIES-1974" is on a card of 1975, "1974 ROOKIE PITCHERS" on one of 1974
+                return frontYears.contains(year) || frontYears.contains(year - 1) ? .possible : .conflict
+            }
+            return .unknown
+        }
+        func makerEvidence(_ entry: Entry) -> GuideEvidence.Maker {
+            if !otherMaker.isEmpty { return .conflict }
+            if maker.isEmpty { return .unknown }
+            return maker == entry.maker ? .agrees : .conflict
+        }
+        func numberEvidence(_ index: Int) -> GuideEvidence.Number {
+            guard backRead else { return .unknown }
+            let number = entries[index].numberKey
+            if beside.contains(index) || printed.contains(number) { return .printed }
+            if seen.contains(number) { return .seen }
+            return seen.isEmpty ? .unknown : .absent
+        }
+
+        // Who is a candidate: a card whose name was read; a card whose surname was read on a back
+        // that has its number; and a card that shows no one player (its name is not on it) whose
+        // number is printed on a back of its year.
+        var chosen: [Int: GuideEvidence] = [:]
+        for (index, level) in names {
+            chosen[index] = GuideEvidence(name: level)
+        }
+        for index in surnames where chosen[index] == nil {
+            if beside.contains(index) || printed.contains(entries[index].numberKey) {
+                chosen[index] = GuideEvidence(name: .surname)
+            }
+        }
+        for number in printed {
+            for index in byNumber[number] ?? [] where chosen[index] == nil && !entries[index].isPerson {
+                let year = yearEvidence(entries[index])
+                if year == .printed || year == .fits, makerEvidence(entries[index]) != .conflict {
+                    chosen[index] = GuideEvidence(name: GuideEvidence.Name.none)
+                }
+            }
+        }
+
+        var candidates: [GuideCandidate] = chosen.map { index, evidence in
+            let entry = entries[index]
+            var evidence = evidence
+            evidence.number = numberEvidence(index)
+            evidence.year = yearEvidence(entry)
+            evidence.maker = makerEvidence(entry)
+            evidence.lookingThrough = hints.lookingThrough != nil
+                && (hints.lookingThrough == entry.setId || hints.lookingThrough == entry.twinId)
+            evidence.likeness = [hints.likeness[entry.setId], entry.twinId.flatMap { hints.likeness[$0] }]
+                .compactMap { $0 }.max()
+            let set = guide.sets[entry.set]
+            return GuideCandidate(
+                setId: entry.setId, year: set.year, brand: set.brand, card: set.cards[entry.card],
+                evidence: evidence, score: Self.score(evidence), sizeTwin: false
+            )
+        }
+        candidates.sort { a, b in
+            if abs(a.score - b.score) > 0.0001 { return a.score > b.score }
+            let ownedA = hints.ownedSets.contains(a.setId), ownedB = hints.ownedSets.contains(b.setId)
+            if ownedA != ownedB { return ownedA }
+            if a.year != b.year { return a.year < b.year }
+            if a.brand != b.brand { return a.brand < b.brand }
+            return a.card.number.localizedStandardCompare(b.card.number) == .orderedAscending
+        }
+        candidates = Self.withTwins(Array(candidates.prefix(Self.mostCandidates)), in: self)
+
+        var match = GuideMatch(
+            confidence: .none, candidates: candidates,
+            readName: read.map(\.nameLine).first { !$0.isEmpty } ?? "",
+            readNumber: printed.count == 1 ? printed.first! : "",
+            readYear: (copyrightYear ?? latestSeason.map { $0 + 1 }).map(String.init) ?? "",
+            readMaker: maker.isEmpty ? otherMaker : maker.capitalized, note: ""
+        )
+        guard let top = candidates.first else {
+            match.note = !otherMaker.isEmpty
+                ? "This reads as a \(otherMaker) card: no set of your lists."
+                : (read.isEmpty ? "No text could be read on the photo." : "No card of your lists has this name or number.")
+            return match
+        }
+
+        // Sure is a card whose name and number were both read, with nothing printed on it that
+        // speaks against its set, when no other card can say the same. The same card in the other
+        // size is no other card.
+        func settled(_ candidate: GuideCandidate) -> Bool {
+            let evidence = candidate.evidence
+            return evidence.name != GuideEvidence.Name.none && evidence.number == .printed
+                && evidence.year != .conflict && evidence.maker != .conflict
+        }
+        // (a card that is known by its whole name is not rivalled by one of which only the surname
+        // was read: the back of a team's card lists its players by surname and number)
+        func byWholeName(_ candidate: GuideCandidate) -> Bool { candidate.evidence.name != .surname }
+        let twinOfTop = match.answer.count > 1 ? match.answer[1] : nil
+        let rivals = candidates.filter { $0.id != top.id && $0.id != twinOfTop?.id }
+        let unopposed = top.evidence.year != .conflict && top.evidence.maker != .conflict
+        let lead = top.score - (rivals.first?.score ?? 0)
+
+        if settled(top), !rivals.contains(where: { settled($0) && (byWholeName($0) || !byWholeName(top)) }) {
+            match.confidence = .sure
+        } else if unopposed, lead >= Self.leadOfALikelyCard,
+                  // more than the name has to speak for it: its number on a back that was read; and
+                  // for a front alone, the set that the owner named or the look of the owner's cards
+                  backRead
+                    ? top.evidence.number == .printed || top.evidence.number == .seen
+                    : top.evidence.lookingThrough || (top.evidence.likeness ?? 0) >= Self.likenessThatCounts {
+            match.confidence = .likely
+        } else {
+            match.confidence = .unsure
+        }
+
+        switch match.confidence {
+        case .sure:
+            match.note = twinOfTop == nil ? "" : "The same card in two sizes: a photo does not show which one this is."
+        case .likely, .unsure:
+            if !backRead {
+                let sets = Set(candidates.map(\.setId)).count
+                match.note = rivals.isEmpty
+                    ? "The only card of this name in your lists. A photo of the back makes it sure."
+                    : "The name is in \(sets) sets. A photo of the back says which."
+            } else if top.evidence.number != .printed {
+                match.note = "The card number could not be read on the back."
+            } else if top.evidence.name == GuideEvidence.Name.none {
+                match.note = "Found by its number and year alone: its name was not read."
+            } else {
+                match.note = "The name and the number do not point to one card."
+            }
+        case .none:
+            break
+        }
+        return match
+    }
+
+    /// A candidate has to be this far ahead of the next to be called likely.
+    static let leadOfALikelyCard = 1.0
+
+    static func score(_ evidence: GuideEvidence) -> Double {
+        var score = 0.0
+        switch evidence.name {
+        case .exact: score += 3.0
+        case .close: score += 2.4
+        case .team: score += 2.2
+        case .listed(let found, let of): score += found >= 2 ? 3.4 : (of <= 1 ? 2.6 : 2.0)
+        case .surname: score += 1.5
+        case .none: break
+        }
+        switch evidence.number {
+        case .printed: score += 4.0
+        case .seen: score += 1.0
+        case .absent: score -= 1.5
+        case .unknown: break
+        }
+        switch evidence.year {
+        case .printed: score += 1.5
+        case .fits: score += 1.5
+        case .possible: score += 0.5
+        case .conflict: score -= 2.0
+        case .unknown: break
+        }
+        switch evidence.maker {
+        case .agrees: score += 0.5
+        case .conflict: score -= 2.5
+        case .unknown: break
+        }
+        if evidence.lookingThrough { score += 1.5 }
+        if let likeness = evidence.likeness { score += 1.5 * likeness }
+        return score
+    }
+
+    /// Puts the same card of the other size next to every candidate of a set that has a twin, so
+    /// that the two are always shown together.
+    private static func withTwins(_ candidates: [GuideCandidate], in matcher: GuideMatcher) -> [GuideCandidate] {
+        var result: [GuideCandidate] = []
+        var placed: Set<String> = []
+        let byId = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for candidate in candidates where !placed.contains(candidate.id) {
+            var first = candidate
+            placed.insert(first.id)
+            guard let set = matcher.guide.sets.first(where: { $0.id == first.setId }), let twinId = set.twinId,
+                  let twinSet = matcher.guide.sets.first(where: { $0.id == twinId }),
+                  let twinCard = twinSet.cards.first(where: {
+                      GuideSet.numberKey($0.number) == GuideSet.numberKey(first.card.number)
+                  }) else {
+                result.append(first)
+                continue
+            }
+            let twinKey = "\(twinId)|\(GuideSet.numberKey(twinCard.number))"
+            var twin = byId[twinKey] ?? GuideCandidate(
+                setId: twinId, year: twinSet.year, brand: twinSet.brand, card: twinCard,
+                evidence: first.evidence, score: first.score, sizeTwin: true
+            )
+            first.sizeTwin = true
+            twin.sizeTwin = true
+            placed.insert(twin.id)
+            result.append(first)
+            result.append(twin)
+        }
+        return result
+    }
+}
+
+// MARK: - Likeness to the owner's own cards
+
+extension GuideMatcher {
+    /// How far the print of a photo is from the print of one card that the owner has, and that card's set.
+    public struct PrintDistance: Sendable, Equatable {
+        public var setId: String
+        public var distance: Double
+
+        public init(setId: String, distance: Double) {
+            self.setId = setId
+            self.distance = distance
+        }
+    }
+
+    /// How far a photo is from the owner's cards of one set.
+    public struct SetDistance: Sendable, Equatable {
+        public var setId: String
+        public var distance: Double
+    }
+
+    /// The owner needs this many cards of a set for a photo to be compared with them.
+    public static let fewestCardsToCompare = 5
+    /// A photo is held against this many of the set's cards that are nearest to it.
+    static let nearestCardsCompared = 3
+    /// The print distances between which the likeness goes from 1 down to 0.
+    static let distanceOfTheSameSet = 0.58
+    static let distanceOfAnotherSet = 0.72
+
+    /// How far a photo is from the owner's cards of each set: the mean distance of its nearest
+    /// cards of that set. A set of which the owner has too few cards is left out.
+    public static func setDistances(from distances: [PrintDistance]) -> [SetDistance] {
+        var bySet: [String: [Double]] = [:]
+        for item in distances { bySet[item.setId, default: []].append(item.distance) }
+        return bySet.compactMap { setId, values in
+            guard values.count >= fewestCardsToCompare else { return nil }
+            let nearest = values.sorted().prefix(nearestCardsCompared)
+            return SetDistance(setId: setId, distance: nearest.reduce(0, +) / Double(nearest.count))
+        }.sorted { $0.distance < $1.distance }
+    }
+
+    /// How much a photo looks like the owner's cards of each set, from 0 to 1. It says which
+    /// design a card has, not which card it is: every card of a set shares its frame and print.
+    public static func likeness(from distances: [PrintDistance]) -> [String: Double] {
+        var found: [String: Double] = [:]
+        for item in setDistances(from: distances) {
+            let part = (distanceOfAnotherSet - item.distance) / (distanceOfAnotherSet - distanceOfTheSameSet)
+            found[item.setId] = max(0, min(1, part))
+        }
+        return found
+    }
+}
+
+// MARK: - Whether the owner has the card
+
+/// What the library says of a card of the lists, as far as the phone knows the library.
+public enum GuideOwnership: Sendable, Equatable {
+    /// The owner has it: how many copies, and the best of them.
+    case owned(count: Int, bestCardId: String)
+    /// The owner collects the set and this card is on its list of missing cards.
+    case missing(setTitle: String)
+    /// Neither: a card of a set that the owner has no cards of, or the library was never fetched.
+    case notInLibrary
+}
+
+extension GuideMatcher {
+    /// Whether the owner has a card of the lists, from the cards and the missing lists that the
+    /// phone last got from the server. The best copy is the one with the highest grade.
+    public static func ownership(of candidate: GuideCandidate, cards: [Card], sets: [SetInventory]) -> GuideOwnership {
+        let number = GuideSet.numberKey(candidate.card.number)
+        let copies = cards.filter { card in
+            !CardLogic.isRescan(card) && GuideSet.numberKey(card.cardNumber) == number
+                && GuideSet.id(year: card.year, brand: card.brand) == candidate.setId
+        }
+        if !copies.isEmpty {
+            func grade(_ card: Card) -> Int { Int(card.ownGrade) ?? Int(card.scanGrade) ?? 0 }
+            let best = copies.max { a, b in
+                grade(a) != grade(b) ? grade(a) < grade(b) : a.cardId > b.cardId
+            } ?? copies[0]
+            return .owned(count: copies.count, bestCardId: best.cardId)
+        }
+        if let set = sets.first(where: { GuideSet.id(year: $0.year, brand: $0.brand) == candidate.setId }),
+           set.missing.contains(where: { GuideSet.numberKey($0.cardNumber) == number }) {
+            return .missing(setTitle: set.displayTitle)
+        }
+        return .notInLibrary
+    }
+}

@@ -11,6 +11,7 @@ struct RootNavigationView: View {
     @State private var showSubmissionQueue: Bool = false
     @State private var showConnectionSheet: Bool = false
     @State private var showCardShowScanner: Bool = false
+    @State private var showWaitingCaptures: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -48,6 +49,10 @@ struct RootNavigationView: View {
             SubmissionQueueView()
                 .tint(AppColors.accent)
         }
+        .sheet(isPresented: $showWaitingCaptures) {
+            WaitingCapturesView()
+                .tint(AppColors.accent)
+        }
         #if os(iOS)
         .sheet(isPresented: $showConnectionSheet) {
             ConnectionSheet()
@@ -76,19 +81,15 @@ struct RootNavigationView: View {
                         cardIds: ids.contains(card.cardId) ? ids : [card.cardId]
                     )
                 },
-                onUploadNewCard: { jpegData in
+                onUploadNewCard: { front, back in
+                    // the capture is kept on the device first, and goes to the Mac when it can take it
                     let trimmed = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let batch = trimmed.isEmpty ? "card-show" : trimmed
-                    let ok = await store.uploadCapturedCards(
-                        batch: batch,
-                        items: [CardUploadItem(frontJPEG: jpegData)],
-                        singleSided: true,
+                    return await store.keepCapture(
+                        batch: trimmed.isEmpty ? "card-show" : trimmed,
+                        cards: [CapturedCard(front: front, back: back)],
+                        singleSided: back == nil,
                         secondLook: false
                     )
-                    if ok {
-                        store.showToast("Uploaded new card to \(batch)")
-                        showCardShowScanner = false
-                    }
                 }
             )
             .navigationTitle("Card Show Mode")
@@ -325,7 +326,8 @@ struct RootNavigationView: View {
             iosTabWrap(.scan) {
                 ScanView(
                     selectedDetail: $selectedDetail,
-                    showCardShowScanner: $showCardShowScanner
+                    showCardShowScanner: $showCardShowScanner,
+                    showWaitingCaptures: $showWaitingCaptures
                 )
             }
             .tabItem { Label(AppTab.scan.title, systemImage: AppTab.scan.systemImage) }
@@ -430,7 +432,8 @@ struct RootNavigationView: View {
         case .scan:
             ScanView(
                 selectedDetail: $selectedDetail,
-                showCardShowScanner: $showCardShowScanner
+                showCardShowScanner: $showCardShowScanner,
+                showWaitingCaptures: $showWaitingCaptures
             )
         case .cards:
             CardsView(selectedDetail: $selectedDetail)
@@ -452,6 +455,18 @@ struct RootNavigationView: View {
                     Text("Last synced \(synced.formatted(date: .abbreviated, time: .shortened))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+                if !store.waitingCaptures.isEmpty {
+                    let captures = store.waitingCaptures.count
+                    let cards = store.waitingCardCount
+                    Button {
+                        showWaitingCaptures = true
+                    } label: {
+                        Text("\(captures) \(captures == 1 ? "capture" : "captures") (\(cards) \(cards == 1 ? "card" : "cards")) waiting to upload")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AppColors.warn)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             Spacer()

@@ -11,8 +11,9 @@ struct CapturedCardPair: Identifiable {
     var back: UIImage?
 }
 
-/// Native iOS card capture sheet supporting VisionKit document scanning and Photos library selection,
-/// uploading straight to the Mac server's `POST /api/upload` endpoint for OpenCV extraction & grading.
+/// Native iOS card capture sheet supporting VisionKit document scanning and Photos library selection.
+/// What is captured is kept on the device first and goes to the Mac server's `POST /api/upload`
+/// when the Mac can take it: at once when it is in reach, later when it is not.
 struct CardCaptureSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -133,6 +134,17 @@ struct CardCaptureSheet: View {
                     }
                 }
 
+                if !store.connectionStatus.isOnline {
+                    Section {
+                        Label(
+                            "The Mac is out of reach. These cards are kept on this device and upload by themselves when it is back.",
+                            systemImage: "tray.and.arrow.down"
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -150,7 +162,9 @@ struct CardCaptureSheet: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isUploading ? "Uploading..." : "Upload (\(pairs.count))") {
+                    Button(isUploading
+                        ? "Saving..."
+                        : (store.connectionStatus.isOnline ? "Upload (\(pairs.count))" : "Keep (\(pairs.count))")) {
                         Task { await upload() }
                     }
                     .disabled(pairs.isEmpty || batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUploading)
@@ -220,23 +234,26 @@ struct CardCaptureSheet: View {
         errorMessage = nil
         defer { isUploading = false }
 
-        let items: [CardUploadItem] = pairs.compactMap { pair in
+        let cards: [CapturedCard] = pairs.compactMap { pair in
             guard let frontData = pair.front.jpegData(compressionQuality: 0.92) else { return nil }
             let backData = singleSided ? nil : pair.back?.jpegData(compressionQuality: 0.92)
-            return CardUploadItem(frontJPEG: frontData, backJPEG: backData)
+            return CapturedCard(front: frontData, back: backData)
         }
-        guard !items.isEmpty else {
+        guard !cards.isEmpty else {
             errorMessage = "Could not encode captured images."
             return
         }
-        let ok = await store.uploadCapturedCards(
+        // kept on the device before anything is sent: nothing is lost when the Mac does not answer
+        let kept = await store.keepCapture(
             batch: batch,
-            items: items,
+            cards: cards,
             singleSided: singleSided,
             secondLook: secondLook
         )
-        if ok {
+        if kept {
             dismiss()
+        } else {
+            errorMessage = "The cards could not be saved on this device. They are still here: try again."
         }
     }
 }

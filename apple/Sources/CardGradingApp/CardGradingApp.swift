@@ -10,6 +10,8 @@ struct CardGradingApp: App {
     @StateObject private var store: AppStore
     #if os(macOS)
     @StateObject private var server = LocalServerManager()
+    #else
+    @Environment(\.scenePhase) private var scenePhase
     #endif
 
     init() {
@@ -33,6 +35,14 @@ struct CardGradingApp: App {
                     #endif
                     await store.bootstrap()
                 }
+                #if os(iOS)
+                // back in front (after a card show, say): the Mac may be in reach again
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        Task { await store.cameToFront() }
+                    }
+                }
+                #endif
         }
         #if os(macOS)
         .defaultSize(width: 1220, height: 840)

@@ -88,6 +88,8 @@ public struct AppState: Codable, Sendable, Equatable {
     public var totals: LibraryTotals?
     public var submission: SubmissionTotals?
     public var staleMeasurements: Int
+    /// Which set lists and prices the server hands out at /api/guide; "" from a server that has none to hand out.
+    public var guideVersion: String
 
     public static let empty = AppState(
         library: "",
@@ -107,6 +109,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case priceDb = "price_db"
         case failedScans = "failed_scans"
         case staleMeasurements = "stale_measurements"
+        case guideVersion = "guide_version"
     }
 
     public init(
@@ -122,8 +125,10 @@ public struct AppState: Codable, Sendable, Equatable {
         reader: ReaderStatus? = nil,
         totals: LibraryTotals? = nil,
         submission: SubmissionTotals? = nil,
-        staleMeasurements: Int = 0
+        staleMeasurements: Int = 0,
+        guideVersion: String = ""
     ) {
+        self.guideVersion = guideVersion
         self.library = library
         self.cards = cards
         self.settings = settings
@@ -154,6 +159,7 @@ public struct AppState: Codable, Sendable, Equatable {
         totals = try? c.decodeIfPresent(LibraryTotals.self, forKey: .totals)
         submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)
         staleMeasurements = c.decodeFlexibleInt(.staleMeasurements) ?? 0
+        guideVersion = c.decodeFlexibleString(.guideVersion)
     }
 }
 
@@ -377,6 +383,13 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var cancellable: Bool
     /// What went wrong in a job that still finished, such as cards left unread; "" otherwise.
     public var problem: String
+    /// The name of the upload that this job takes in (see `QueuedCapture.id`); "" for any other job.
+    public var uploadId: String
+
+    enum CodingKeys: String, CodingKey {
+        case number, name, state, message, log, cancellable, problem
+        case uploadId = "upload_id"
+    }
 
     public var isRunning: Bool { state == "running" }
     public var isFailed: Bool { state == "failed" }
@@ -411,7 +424,8 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         message: String,
         log: [String],
         cancellable: Bool,
-        problem: String = ""
+        problem: String = "",
+        uploadId: String = ""
     ) {
         self.number = number
         self.name = name
@@ -420,6 +434,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         self.log = log
         self.cancellable = cancellable
         self.problem = problem
+        self.uploadId = uploadId
     }
 
     public init(from decoder: Decoder) throws {
@@ -431,6 +446,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         log = (try? c.decode([String].self, forKey: .log)) ?? []
         cancellable = (try? c.decode(Bool.self, forKey: .cancellable)) ?? false
         problem = c.decodeFlexibleString(.problem).trimmingCharacters(in: .whitespacesAndNewlines)
+        uploadId = c.decodeFlexibleString(.uploadId)
     }
 }
 
@@ -568,12 +584,17 @@ public struct SetInventory: Codable, Sendable, Equatable, Identifiable {
     public var missing: [MissingCard]
 
     public var displayTitle: String {
+        SetInventory.title(year: year, brand: brand)
+    }
+
+    /// A set as it is named: its year and its maker ("1975 Topps Mini").
+    public static func title(year: String, brand: String) -> String {
         let titled = brand.lowercased().split(separator: " ").map { part in
             part.split(separator: "-").map { sub in
                 sub.prefix(1).uppercased() + sub.dropFirst()
             }.joined(separator: "-")
         }.joined(separator: " ")
-        return "\(year) \(titled)"
+        return "\(year) \(titled)".trimmingCharacters(in: .whitespaces)
     }
 
     public var extraCopiesCount: Int {

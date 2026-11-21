@@ -624,7 +624,9 @@ struct CardGradingKitTests {
         #expect(seen.last(path: "/api/scan")?.json["resolution"] as? Int == 600)
         #expect(seen.last(path: "/api/scan")?.json["second_look"] as? Bool == true)
         _ = try await client.startImportFolder(batch: "box01", folder: "/tmp/scans", singleSided: false, secondLook: false)
-        _ = try await client.uploadCards(batch: "box01", cards: [CardUploadItem(frontJPEG: Data([0xFF, 0xD8]))])
+        _ = try await client.uploadCards(
+            batch: "box01", cards: [CardUploadItem(frontJPEG: Data([0xFF, 0xD8]))], uploadId: "capture-1"
+        )
         _ = try await client.startProcess(redo: false, batch: "box01")
         _ = try await client.startIdentify(redo: true, batch: "")
         _ = try await client.retryFailedScan(name: "box02-20261119-100000", batch: "box02")

@@ -34,6 +34,7 @@ struct ToolsView: View {
                 scopeBar
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 16, alignment: .top)], spacing: 16) {
+                    setListsPanel
                     cardShowIndexPanel
                     readCardsPanel
                     pricesPanel
@@ -98,6 +99,57 @@ struct ToolsView: View {
             }
             Text(title)
                 .font(.headline)
+        }
+    }
+
+    // MARK: - Set Lists Kept on the Device
+
+    /// The set lists and prices that Card Show Mode names and prices a card by without the Mac.
+    private var setListsPanel: some View {
+        let info = store.guideInfo
+        let current = store.guideIsCurrent
+
+        return SectionCard(tint: AppColors.gold) {
+            HStack {
+                panelHeader(title: "Set Lists for Card Shows", icon: "list.bullet.rectangle.portrait.fill", tint: AppColors.gold)
+                Spacer()
+                if info != nil, let current {
+                    PillBadge(
+                        text: current ? "Up to date" : "The Mac has newer lists",
+                        tone: current ? .good : .warn,
+                        compact: true
+                    )
+                }
+            }
+
+            if let info {
+                Text("\(info.cards.formatted()) cards of \(info.sets) \(info.sets == 1 ? "set" : "sets") are kept on this device, with their prices.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("Fetched \(info.fetchedAt.formatted(date: .abbreviated, time: .shortened)). Card Show Mode names and prices a card of these sets without the Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No set lists on this device yet.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("They are fetched from the Mac when it is in reach: every card of your sets with its number, name and prices, to name and price a card without the Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !store.guideNote.isEmpty {
+                NoticeBanner(text: store.guideNote, tone: .warn)
+            }
+
+            Button {
+                Task { await store.fetchGuide(notify: true) }
+            } label: {
+                Text(store.isFetchingGuide ? "Fetching\u{2026}" : (info == nil ? "Fetch Set Lists" : "Fetch Again"))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(store.isFetchingGuide || !store.connectionStatus.isOnline)
         }
     }
 

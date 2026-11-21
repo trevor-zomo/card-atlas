@@ -49,6 +49,11 @@ public struct OnDeviceCardScanResult: Sendable, Equatable {
     public var matches: [OfflineCardMatch]
     public var ownershipStatus: OwnershipStatus
     public var processingMs: Int
+    /// The text as it was read, piece by piece with its place: what the card is found in the set lists by.
+    public var lines: [ReadLine]
+    /// How much the photo looks like the owner's own cards of each set that they have cards of
+    /// (by the set's id, see `GuideSet.id`), from 0 to 1.
+    public var setLikeness: [String: Double]
 
     public init(
         recognizedLines: [String] = [],
@@ -61,8 +66,12 @@ public struct OnDeviceCardScanResult: Sendable, Equatable {
         estimatedCenteringTB: String? = nil,
         matches: [OfflineCardMatch] = [],
         ownershipStatus: OwnershipStatus = .notInLibrary,
-        processingMs: Int = 0
+        processingMs: Int = 0,
+        lines: [ReadLine] = [],
+        setLikeness: [String: Double] = [:]
     ) {
+        self.lines = lines
+        self.setLikeness = setLikeness
         self.recognizedLines = recognizedLines
         self.extractedPlayer = extractedPlayer
         self.extractedYear = extractedYear
@@ -92,6 +101,24 @@ public struct OnDeviceIndexStats: Sendable, Equatable {
         self.indexedCount = indexedCount
         self.totalCachedCount = totalCachedCount
         self.isIndexing = isIndexing
+    }
+}
+
+/// One piece of text that was read on a photo, and where it stands: the box is in parts of the
+/// photo's width and height, from its top left corner.
+public struct ReadLine: Codable, Sendable, Equatable {
+    public var text: String
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(_ text: String, x: Double = 0, y: Double = 0, width: Double = 0, height: Double = 0) {
+        self.text = text
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
     }
 }
 
@@ -168,6 +195,60 @@ public actor OnDeviceVisionEngine {
             throw OnDeviceVisionError.featurePrintUnavailable
         }
         return observation
+    }
+
+    /// The text on a photo of a card, piece by piece, with where each piece stands.
+    public nonisolated static func readText(from imageData: Data) -> [ReadLine] {
+        guard let cgImage = decodeUprightCGImage(from: imageData) else { return [] }
+        return readText(in: cgImage)
+    }
+
+    /// The text on an upright image, piece by piece. Names and card numbers are read as they are
+    /// printed: nothing is corrected towards a word of the language.
+    public nonisolated static func readText(in cgImage: CGImage) -> [ReadLine] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["en-US"]
+        try? VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:]).perform([request])
+        return readLines(from: request.results ?? [])
+    }
+
+    private nonisolated static func readLines(from observations: [VNRecognizedTextObservation]) -> [ReadLine] {
+        observations.compactMap { observation in
+            guard let text = observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                return nil
+            }
+            let box = observation.boundingBox
+            return ReadLine(
+                text,
+                x: Double(box.minX),
+                y: Double(1.0 - box.maxY),
+                width: Double(box.width),
+                height: Double(box.height)
+            )
+        }
+    }
+
+    /// How far two prints are apart, on the scale of the newer prints (about 0 to 2); `nil` when
+    /// they cannot be compared.
+    public nonisolated static func printDistance(
+        _ print: VNFeaturePrintObservation,
+        _ other: VNFeaturePrintObservation
+    ) -> Float? {
+        var distance: Float = 0
+        do {
+            try print.computeDistance(&distance, to: other)
+        } catch {
+            return nil
+        }
+        // the older prints measure on a scale of about 0 to 30
+        if print.requestRevision == VNGenerateImageFeaturePrintRequestRevision1
+            && other.requestRevision == VNGenerateImageFeaturePrintRequestRevision1 {
+            return distance / 18.0
+        }
+        return distance
     }
 
     /// Indexes a single card's image bytes directly into the persistent FeaturePrint store.
@@ -347,9 +428,8 @@ public actor OnDeviceVisionEngine {
             ]
         }
 
-        let recognizedLines: [String] = (textRequest.results ?? []).compactMap { obs in
-            obs.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        }.filter { !$0.isEmpty }
+        let lines = Self.readLines(from: textRequest.results ?? [])
+        let recognizedLines: [String] = lines.map(\.text)
 
         let parsed = Self.parseCardText(lines: recognizedLines)
 
@@ -375,22 +455,9 @@ public actor OnDeviceVisionEngine {
             for (cardId, entry) in entries where validIds.contains(cardId) {
                 var bestDist: Float?
                 for queryPrint in queryPrints {
-                    var distance: Float = 0
-                    do {
-                        try queryPrint.computeDistance(&distance, to: entry.observation)
-                        // Normalize Vision Revision 1 scale (~0...30) onto Revision 2 scale (~0...2) if ever mixed
-                        let normalizedDistance: Float
-                        if queryPrint.requestRevision == VNGenerateImageFeaturePrintRequestRevision1
-                            && entry.observation.requestRevision == VNGenerateImageFeaturePrintRequestRevision1 {
-                            normalizedDistance = distance / 18.0
-                        } else {
-                            normalizedDistance = distance
-                        }
-                        if bestDist == nil || normalizedDistance < bestDist! {
-                            bestDist = normalizedDistance
-                        }
-                    } catch {
-                        continue
+                    guard let distance = Self.printDistance(queryPrint, entry.observation) else { continue }
+                    if bestDist == nil || distance < bestDist! {
+                        bestDist = distance
                     }
                 }
                 if let bestDist {
@@ -423,8 +490,25 @@ public actor OnDeviceVisionEngine {
             estimatedCenteringTB: centering?.tb,
             matches: matches,
             ownershipStatus: ownershipStatus,
-            processingMs: Self.elapsedMilliseconds(since: start, clock: clock)
+            processingMs: Self.elapsedMilliseconds(since: start, clock: clock),
+            lines: lines,
+            setLikeness: Self.setLikeness(visualDistances: visualDistances, cards: cards)
         )
+    }
+
+    /// How much a photo looks like the owner's cards of each set, from how far its print is from
+    /// the prints of those cards (see `GuideMatcher.likeness`). A card whose set is not known says nothing.
+    public nonisolated static func setLikeness(visualDistances: [String: Float], cards: [Card]) -> [String: Double] {
+        var distances: [GuideMatcher.PrintDistance] = []
+        for card in cards where !CardLogic.isRescan(card) {
+            guard let distance = visualDistances[card.cardId] else { continue }
+            let year = card.year.trimmingCharacters(in: .whitespaces)
+            guard !year.isEmpty, !card.brand.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            distances.append(GuideMatcher.PrintDistance(
+                setId: GuideSet.id(year: year, brand: card.brand), distance: Double(distance)
+            ))
+        }
+        return GuideMatcher.likeness(from: distances)
     }
 
     // MARK: - Pure Testable OCR Text Parser

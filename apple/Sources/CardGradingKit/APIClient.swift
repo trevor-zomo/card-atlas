@@ -393,28 +393,81 @@ public struct APIClient: Sendable {
         )
     }
 
+    /// Uploads photographed cards. `uploadId` names the upload: the server takes an upload in
+    /// once, and answers one that it has already with `.alreadyAdded` and no job. A server from
+    /// before it knew such names starts a job every time.
     public func uploadCards(
         batch: String,
         cards: [CardUploadItem],
         singleSided: Bool = false,
-        secondLook: Bool = false
-    ) async throws -> JobStatus {
+        secondLook: Bool = false,
+        uploadId: String
+    ) async throws -> UploadAnswer {
         struct UploadBody: Encodable {
             let batch: String
             let cards: [CardUploadItem]
             let single_sided: Bool
             let second_look: Bool
+            let upload_id: String
         }
-        return try await sendEncodable(
+        struct Answer: Decodable {
+            let alreadyAdded: Bool
+            let message: String
+            let job: JobStatus?
+
+            enum CodingKeys: String, CodingKey {
+                case message
+                case alreadyAdded = "already_added"
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                alreadyAdded = (try? c.decodeIfPresent(Bool.self, forKey: .alreadyAdded)) ?? false
+                message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? ""
+                job = alreadyAdded ? nil : try? JobStatus(from: decoder)
+            }
+        }
+        let answer: Answer = try await sendEncodable(
             path: "/api/upload",
             body: UploadBody(
                 batch: batch,
                 cards: cards,
                 single_sided: singleSided,
-                second_look: secondLook
+                second_look: secondLook,
+                upload_id: uploadId
             ),
             timeout: 120
         )
+        if answer.alreadyAdded {
+            return .alreadyAdded(answer.message.isEmpty ? "already added" : answer.message)
+        }
+        guard let job = answer.job, job.number > 0 else {
+            throw APIError.decodeError("the answer to the upload names no job")
+        }
+        return .started(job)
+    }
+
+    /// The set lists and prices for the phone to keep, as the server sends them (see OfflineGuide.swift).
+    /// A server that has no such thing answers 404.
+    public func fetchGuideData() async throws -> Data {
+        var request = try makeRequest(path: "/api/guide", timeout: 60)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw APIError.networkError(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.networkError("Unexpected response from server")
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            let message = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error)
+                ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw APIError.httpError(http.statusCode, message)
+        }
+        return data
     }
 
     public func retryFailedScan(name: String, batch: String) async throws -> JobStatus {
@@ -487,5 +540,27 @@ public struct APIClient: Sendable {
 
     public func cancelJob() async throws -> JobStatus {
         try await sendJSON(path: "/api/cancel", method: "POST")
+    }
+}
+
+extension APIClient: UploadTransport {
+    public func upload(_ capture: QueuedCapture, items: [CardUploadItem]) async throws -> UploadAnswer {
+        try await uploadCards(
+            batch: capture.batch,
+            cards: items,
+            singleSided: capture.singleSided,
+            secondLook: capture.secondLook,
+            uploadId: capture.id
+        )
+    }
+
+    public func currentJob() async throws -> JobStatus? {
+        do {
+            return try await fetchJob()
+        } catch let error as APIError {
+            throw error
+        } catch {
+            throw APIError.networkError(error.localizedDescription)
+        }
     }
 }

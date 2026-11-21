@@ -1,0 +1,411 @@
+import Foundation
+
+// Captures that wait on the phone until the Mac can take them. A capture is kept here before
+// anything is sent, and leaves only when the server's job that took it in has finished without
+// failing. Every capture has a name of its own (its id), which the server remembers: one that is
+// sent again, because the answer to it was lost, is not added a second time.
+
+/// One photographed card of a waiting capture: the files of its sides, in the capture's folder.
+public struct QueuedCard: Codable, Sendable, Equatable {
+    public var front: String
+    public var back: String?
+
+    public init(front: String, back: String? = nil) {
+        self.front = front
+        self.back = back
+    }
+}
+
+/// A capture that waits to be uploaded: no more cards than the server takes in one upload.
+public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
+    /// The name that the server knows this upload by (`upload_id`).
+    public var id: String
+    public var batch: String
+    public var singleSided: Bool
+    public var secondLook: Bool
+    public var takenAt: Date
+    public var cards: [QueuedCard]
+    /// How large its photos are together, in bytes.
+    public var bytes: Int
+    /// Why the last try to upload it failed; "" when none did.
+    public var failure: String
+    public var triedAt: Date?
+
+    public init(
+        id: String,
+        batch: String,
+        singleSided: Bool,
+        secondLook: Bool,
+        takenAt: Date,
+        cards: [QueuedCard],
+        bytes: Int,
+        failure: String = "",
+        triedAt: Date? = nil
+    ) {
+        self.id = id
+        self.batch = batch
+        self.singleSided = singleSided
+        self.secondLook = secondLook
+        self.takenAt = takenAt
+        self.cards = cards
+        self.bytes = bytes
+        self.failure = failure
+        self.triedAt = triedAt
+    }
+}
+
+/// A photographed card as it is handed to the queue: its front and, when it has one, its back, as JPEG.
+public struct CapturedCard: Sendable {
+    public var front: Data
+    public var back: Data?
+
+    public init(front: Data, back: Data? = nil) {
+        self.front = front
+        self.back = back
+    }
+}
+
+public enum UploadQueueError: LocalizedError, Sendable {
+    case nothingToKeep
+    case couldNotKeep(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .nothingToKeep: "There is no photo to keep."
+        case .couldNotKeep(let reason): "The capture could not be saved on this device: \(reason)"
+        }
+    }
+}
+
+/// The waiting captures, kept in a folder that survives quitting the app and that the system
+/// does not empty by itself (Application Support, not the caches).
+public actor UploadQueue {
+    /// What the server takes in one upload: 40 cards, and a request of 50 MB (the photos are sent
+    /// as text, which makes them a third larger; some room is left for the rest of the request).
+    public static let mostCards = 40
+    public static let mostRequestBytes = 46_000_000
+
+    private let folder: URL
+    private static let describedIn = "capture.json"
+    private static let unfinished = ".partial"
+
+    public init(directory: URL? = nil) {
+        if let directory {
+            folder = directory
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            folder = appSupport.appendingPathComponent("CardGrading/UploadQueue", isDirectory: true)
+        }
+    }
+
+    /// How much room a photo takes in an upload: as text, with its place in the request.
+    static func requestBytes(of photo: Data?) -> Int {
+        guard let photo else { return 0 }
+        return (photo.count + 2) / 3 * 4 + 16
+    }
+
+    /// The cards of one capture in as many parts as the server needs them in: each no larger than one upload.
+    static func parts(of cards: [CapturedCard], singleSided: Bool) -> [[CapturedCard]] {
+        var parts: [[CapturedCard]] = []
+        var part: [CapturedCard] = []
+        var size = 0
+        for card in cards {
+            let needed = requestBytes(of: card.front) + requestBytes(of: singleSided ? nil : card.back) + 32
+            if !part.isEmpty, part.count >= mostCards || size + needed > mostRequestBytes {
+                parts.append(part)
+                part = []
+                size = 0
+            }
+            part.append(card)
+            size += needed
+        }
+        if !part.isEmpty { parts.append(part) }
+        return parts
+    }
+
+    /// The waiting captures, the oldest first.
+    public func captures() -> [QueuedCapture] {
+        guard let folders = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        // (the times are kept to the fraction of a second: the parts of one capture are told apart by them)
+        let decoder = JSONDecoder()
+        var found: [QueuedCapture] = []
+        for item in folders {
+            if item.lastPathComponent.hasSuffix(Self.unfinished) {
+                // a capture that was not saved to its end: whoever asked for it was told that it failed
+                try? FileManager.default.removeItem(at: item)
+                continue
+            }
+            guard let data = try? Data(contentsOf: item.appendingPathComponent(Self.describedIn)),
+                  let capture = try? decoder.decode(QueuedCapture.self, from: data) else {
+                continue
+            }
+            found.append(capture)
+        }
+        return found.sorted { a, b in
+            a.takenAt != b.takenAt ? a.takenAt < b.takenAt : a.id < b.id
+        }
+    }
+
+    /// Keeps a capture: its photos, the box that it goes into and how it was taken. A capture
+    /// that is larger than one upload is kept as several, each with a name of its own.
+    @discardableResult
+    public func add(
+        batch: String,
+        cards: [CapturedCard],
+        singleSided: Bool,
+        secondLook: Bool,
+        takenAt: Date = Date()
+    ) throws -> [QueuedCapture] {
+        guard !cards.isEmpty else { throw UploadQueueError.nothingToKeep }
+        var kept: [QueuedCapture] = []
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for (position, part) in Self.parts(of: cards, singleSided: singleSided).enumerated() {
+                let id = UUID().uuidString
+                let saving = folder.appendingPathComponent(id + Self.unfinished, isDirectory: true)
+                try FileManager.default.createDirectory(at: saving, withIntermediateDirectories: true)
+                var files: [QueuedCard] = []
+                var bytes = 0
+                for (index, card) in part.enumerated() {
+                    let front = String(format: "card-%03d-front.jpg", index + 1)
+                    try card.front.write(to: saving.appendingPathComponent(front), options: .atomic)
+                    bytes += card.front.count
+                    var back: String?
+                    if !singleSided, let photo = card.back {
+                        let name = String(format: "card-%03d-back.jpg", index + 1)
+                        try photo.write(to: saving.appendingPathComponent(name), options: .atomic)
+                        bytes += photo.count
+                        back = name
+                    }
+                    files.append(QueuedCard(front: front, back: back))
+                }
+                // the parts of one capture keep their order: each is a moment later than the one before
+                let capture = QueuedCapture(
+                    id: id, batch: batch, singleSided: singleSided, secondLook: secondLook,
+                    takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
+                )
+                try write(capture, in: saving)
+                // only a capture that is whole gets its name
+                try FileManager.default.moveItem(at: saving, to: folder.appendingPathComponent(id, isDirectory: true))
+                kept.append(capture)
+            }
+        } catch {
+            // nothing of a capture that could not be kept whole stays behind
+            for capture in kept { remove(capture.id) }
+            throw UploadQueueError.couldNotKeep(error.localizedDescription)
+        }
+        return kept
+    }
+
+    private func write(_ capture: QueuedCapture, in directory: URL) throws {
+        try JSONEncoder().encode(capture).write(to: directory.appendingPathComponent(Self.describedIn), options: .atomic)
+    }
+
+    private func directory(of id: String) -> URL {
+        folder.appendingPathComponent(id, isDirectory: true)
+    }
+
+    public func remove(_ id: String) {
+        guard !id.isEmpty, !id.contains("/") else { return }
+        try? FileManager.default.removeItem(at: directory(of: id))
+    }
+
+    /// Notes why a try to upload a capture failed ("" when it is to be forgotten).
+    public func setFailure(_ id: String, _ reason: String, at date: Date = Date()) {
+        guard var capture = captures().first(where: { $0.id == id }) else { return }
+        capture.failure = reason
+        capture.triedAt = reason.isEmpty ? capture.triedAt : date
+        try? write(capture, in: directory(of: id))
+    }
+
+    /// A photo of a waiting capture, by the name of its file.
+    public func photo(of id: String, file: String) -> Data? {
+        guard !file.contains("/") else { return nil }
+        return try? Data(contentsOf: directory(of: id).appendingPathComponent(file))
+    }
+
+    /// The cards of a capture as they are uploaded; `nil` when a photo of it is no longer there.
+    public func uploadItems(for capture: QueuedCapture) -> [CardUploadItem]? {
+        var items: [CardUploadItem] = []
+        for card in capture.cards {
+            guard let front = photo(of: capture.id, file: card.front) else { return nil }
+            var back: Data?
+            if let file = card.back {
+                guard let photo = photo(of: capture.id, file: file) else { return nil }
+                back = photo
+            }
+            items.append(CardUploadItem(frontJPEG: front, backJPEG: back))
+        }
+        return items.isEmpty ? nil : items
+    }
+}
+
+// MARK: - Uploading
+
+/// What the server answers to an upload.
+public enum UploadAnswer: Sendable, Equatable {
+    /// A job was started that takes the cards in (or is still running, for an upload that was sent before).
+    case started(JobStatus)
+    /// The cards of this upload are in the library already: nothing was started.
+    case alreadyAdded(String)
+}
+
+/// How the queue reaches the server. The app's is `APIClient`; the tests have their own.
+public protocol UploadTransport: Sendable {
+    func upload(_ capture: QueuedCapture, items: [CardUploadItem]) async throws -> UploadAnswer
+    /// The job that the server is running or ran last; `nil` when it has run none.
+    func currentJob() async throws -> JobStatus?
+}
+
+/// Why uploading stopped.
+public enum UploadQueueStop: Sendable, Equatable {
+    /// Every capture that could be sent was sent.
+    case finished
+    /// The Mac did not answer: what is left waits until it does.
+    case unreachable(String)
+    /// The Mac is working on something else: what is left waits until that is done.
+    case busy(String)
+}
+
+public enum UploadQueueEvent: Sendable, Equatable {
+    case sending(QueuedCapture)
+    case job(JobStatus)
+    case added(QueuedCapture, String)
+    case failed(QueuedCapture, String)
+}
+
+public enum UploadQueueRunner {
+    /// Uploads the waiting captures, the oldest first and one at a time: the next is sent only
+    /// when the job of the one before has finished.
+    ///
+    /// A capture leaves the queue when its job finished without failing, or when the server says
+    /// that it has its cards already. One whose job failed stays, with the reason; it is tried
+    /// again only with `retryFailed` (the owner pressed "Upload Now"). When the Mac does not
+    /// answer, or is busy with another job, the rest waits: nothing is marked as failed for that.
+    public static func run(
+        queue: UploadQueue,
+        transport: any UploadTransport,
+        retryFailed: Bool,
+        pollEvery: Duration = .seconds(1),
+        report: @Sendable (UploadQueueEvent) async -> Void = { _ in }
+    ) async -> UploadQueueStop {
+        for capture in await queue.captures() {
+            if Task.isCancelled { return .finished }
+            if !capture.failure.isEmpty && !retryFailed { continue }
+
+            // the server runs one job at a time: while another is running, this one waits its turn
+            let current: JobStatus?
+            do {
+                current = try await transport.currentJob()
+            } catch {
+                return .unreachable(error.localizedDescription)
+            }
+            if let current, current.isRunning, current.uploadId != capture.id {
+                return .busy(current.name)
+            }
+
+            guard let items = await queue.uploadItems(for: capture) else {
+                let reason = "Its photos are no longer on this device."
+                await queue.setFailure(capture.id, reason)
+                await report(.failed(capture, reason))
+                continue
+            }
+            await report(.sending(capture))
+            // (sent a second time only when the server went on to another job before it said how
+            // this one ended: the server then answers by the capture's name)
+            var tries = 0
+            sending: while tries < 2 {
+                tries += 1
+                let answer: UploadAnswer
+                do {
+                    answer = try await transport.upload(capture, items: items)
+                } catch let error as APIError {
+                    switch error {
+                    case .networkError(let reason):
+                        return .unreachable(reason)
+                    case .httpError(409, let reason):
+                        return .busy(reason)
+                    case .httpError(401, let reason), .httpError(403, let reason):
+                        return .unreachable(reason)
+                    default:
+                        let reason = error.localizedDescription
+                        await queue.setFailure(capture.id, reason)
+                        await report(.failed(capture, reason))
+                        break sending
+                    }
+                } catch {
+                    return .unreachable(error.localizedDescription)
+                }
+
+                switch answer {
+                case .alreadyAdded(let message):
+                    await queue.remove(capture.id)
+                    await report(.added(capture, message))
+                    break sending
+                case .started(let started):
+                    await report(.job(started))
+                    switch await waitForJob(started, transport: transport, pollEvery: pollEvery, report: report) {
+                    case .ended(let finished):
+                        if finished.isFailed {
+                            let reason = finished.message.isEmpty ? "The upload failed on the Mac." : finished.message
+                            await queue.setFailure(capture.id, reason)
+                            await report(.failed(capture, reason))
+                        } else {
+                            await queue.remove(capture.id)
+                            await report(.added(capture, finished.message))
+                        }
+                        break sending
+                    case .lost:
+                        // The Mac went out of reach while it worked: the capture stays as it is.
+                        // Sent again later, the server says whether its cards went in.
+                        return .unreachable("The Mac stopped answering while it took the cards in.")
+                    case .replaced:
+                        if tries >= 2 {
+                            // the Mac keeps starting other jobs: this capture waits until it is quiet
+                            return .busy("")
+                        }
+                        continue sending
+                    }
+                }
+            }
+        }
+        return .finished
+    }
+
+    private enum JobEnd {
+        case ended(JobStatus)
+        /// The server stopped answering.
+        case lost
+        /// The server is on another job, and did not say how this one ended.
+        case replaced
+    }
+
+    /// Waits until the server's job has ended, and says how.
+    private static func waitForJob(
+        _ started: JobStatus,
+        transport: any UploadTransport,
+        pollEvery: Duration,
+        report: @Sendable (UploadQueueEvent) async -> Void
+    ) async -> JobEnd {
+        if !started.isRunning { return .ended(started) }
+        var misses = 0
+        while !Task.isCancelled {
+            try? await Task.sleep(for: pollEvery)
+            do {
+                guard let latest = try await transport.currentJob(), latest.number == started.number else {
+                    return .replaced
+                }
+                misses = 0
+                await report(.job(latest))
+                if !latest.isRunning { return .ended(latest) }
+            } catch {
+                misses += 1
+                if misses >= 5 { return .lost }
+            }
+        }
+        return .lost
+    }
+}
