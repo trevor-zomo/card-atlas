@@ -34,11 +34,11 @@ import os
 import re
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -49,21 +49,16 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from card_grading import (
-    ai_inspect,
     assess,
     backup,
     capture,
     condition,
     duplicates,
-    embeddings,
     identify,
-    local_ai,
     pricedb,
     prices,
-    rarity,
     scans,
     sets,
-    vision_pro,
 )
 from card_grading.capture import CATALOGUE_FILE
 from card_grading.centering import Centering, combined, scan_start
@@ -78,7 +73,9 @@ GRADES = tuple(range(1, 11))
 # ``kept_apart`` says "yes" of a card that you have taken out of its box, as the app said to (see ``set aside``)
 KEPT_APART_COLUMN = "kept_apart"
 TRIAGE_COLUMN = "triage"
-TRIAGE_VALUES = ("", "evaluate", "rescan_600", "submit", "pass")
+# what you decided about a card. (A card that is to be scanned once more is no longer marked by hand: the
+# closer-look list is worked out, see ``closer_look``)
+TRIAGE_VALUES = ("", "evaluate", "submit", "pass")
 CORNER_CROP_FRACTION = 0.22
 SUBMISSION_COLUMNS = [
     "card_id", "batch", "year", "brand", "card_number", "player", "scan_grade",
@@ -97,7 +94,14 @@ EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "o
 # read and priced right after they are scanned; and whether the Mac says so when cards are to be set aside
 SETTINGS_FILE = "settings.json"
 DEFAULT_SETTINGS = {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": True, "notify": True}
+# ... and the card reader: the address of the model server that reads the cards (several, separated by
+# commas, share the work) and the model that it offers. Until they are set, they are the address that the
+# app was started with (``--url``) and ``identify.DEFAULT_MODEL``
+READER_URL, READER_MODEL = "reader_url", "reader_model"
 MAX_FIELD_LENGTH = 200
+# How old what is known of the card reader may be (seconds) before a look at the app's state has it asked
+# again. The state is asked for every few seconds, so it only ever hands out what was found last
+READER_CHECK_EVERY_SECONDS = 30.0
 
 JOB_LOG_LINES = 200
 # what the page sends is a few lines of JSON; image uploads from iOS/Mac may be larger
@@ -106,11 +110,6 @@ MAX_UPLOAD_BYTES = 50_000_000
 MAX_UPLOAD_CARDS = 40
 APP_TOKEN_ENV = "CARD_GRADING_APP_TOKEN"
 THUMBNAIL_CACHE_SIZE = 1000
-SURFACE_DIR = ".surface"
-THUMBS_DIR = ".thumbs"
-MIN_SWEEP_FRAMES = 2
-MAX_SWEEP_FRAMES = 8
-SMALL_LIBRARY_AUTO_INDEX_LIMIT = 200
 _SAFE_CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
@@ -130,99 +129,6 @@ def _safe_card_id(card_id: str) -> str:
     return cleaned
 
 
-def _first_url(raw: object) -> str:
-    for part in str(raw or "").split(","):
-        cleaned = part.strip()
-        if cleaned:
-            return cleaned
-    return ""
-
-
-def _parse_int_option(value: object, *, default: int, minimum: int, maximum: int, name: str) -> int:
-    if value is None or value == "":
-        return default
-    if isinstance(value, bool):
-        raise ApiError(f"{name}: expected a whole number")
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError) as error:
-        raise ApiError(f"{name}: expected a whole number") from error
-    if not minimum <= parsed <= maximum:
-        raise ApiError(f"{name}: from {minimum} to {maximum}")
-    return parsed
-
-
-def _looks_like_raw_image(data: bytes) -> bool:
-    if len(data) < 4:
-        return False
-    return (
-        data.startswith(b"\xff\xd8\xff")
-        or data.startswith(b"\x89PNG\r\n\x1a\n")
-        or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
-        or data.startswith((b"II*\x00", b"MM\x00*", b"GIF87a", b"GIF89a", b"BM"))
-    )
-
-
-def _decode_raw_image_pil(raw: bytes, label: str = "image") -> Image.Image:
-    if not raw:
-        raise ApiError(f"{label}: image data is required")
-    try:
-        with Image.open(io.BytesIO(raw)) as img:
-            rgb = ImageOps.exif_transpose(img).convert("RGB")
-            rgb.load()
-            return rgb
-    except (OSError, ValueError) as error:
-        raise ApiError(f"{label}: unreadable image ({error})") from error
-
-
-def _decode_base64_pil(encoded: object, label: str = "image") -> Image.Image:
-    if not isinstance(encoded, str) or not encoded.strip():
-        raise ApiError(f"{label}: image data is required")
-    text = encoded.strip()
-    if "," in text and text[:64].lower().startswith("data:"):
-        text = text.split(",", 1)[1]
-    compact = re.sub(r"\s+", "", text)
-    if not compact:
-        raise ApiError(f"{label}: image data is required")
-    try:
-        raw = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError) as error:
-        raise ApiError(f"{label}: invalid base64 image data") from error
-    return _decode_raw_image_pil(raw, label)
-
-
-def _surface_paths(library: Path, card_id: str) -> tuple[Path, Path]:
-    safe_id = _safe_card_id(card_id)
-    root = (library / SURFACE_DIR).resolve()
-    relief = (root / f"{safe_id}_relief.jpg").resolve()
-    sweep = (root / f"{safe_id}_sweep.json").resolve()
-    if not relief.is_relative_to(root) or not sweep.is_relative_to(root):
-        raise ApiError("Invalid card_id", HTTPStatus.BAD_REQUEST)
-    return relief, sweep
-
-
-def _has_surface_relief(library: Path, card_id: str) -> bool:
-    try:
-        relief, _ = _surface_paths(library, card_id)
-    except ApiError:
-        return False
-    return relief.is_file()
-
-
-def _read_surface_sweep(library: Path, card_id: str) -> dict | None:
-    try:
-        _, sweep_path = _surface_paths(library, card_id)
-    except ApiError:
-        return None
-    if not sweep_path.is_file():
-        return None
-    try:
-        parsed = json.loads(sweep_path.read_text(encoding="utf-8"))
-        return parsed if isinstance(parsed, dict) else None
-    except (OSError, ValueError):
-        return None
-
-
 def read_catalogue(library: Path) -> tuple[list[str], list[dict]]:
     """The columns and rows of a library's catalogue; both empty when it has none yet."""
     return capture.read_catalogue(library / CATALOGUE_FILE)
@@ -234,14 +140,35 @@ def write_catalogue(library: Path, columns: list[str], rows: list[dict]) -> None
     capture.write_catalogue(library / CATALOGUE_FILE, columns, rows)
 
 
-def load_settings(library: Path) -> dict:
-    """The settings of a library: what its ``settings.json`` says, and the defaults for the rest."""
+def _stored_settings(library: Path) -> dict:
+    """What a library's ``settings.json`` says, as far as it can be read."""
     try:
         stored = json.loads((library / SETTINGS_FILE).read_text())
     except (OSError, ValueError):
-        stored = {}
-    if not isinstance(stored, dict):
-        return dict(DEFAULT_SETTINGS)
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _reader_setting(name: str, value: object) -> str:
+    """An address or a model name of the card reader as it is kept. Raises ApiError when it is not valid."""
+    if not isinstance(value, str) or len(value) > 5 * MAX_FIELD_LENGTH:
+        raise ApiError(f"{name}: a text is expected")
+    if name == READER_MODEL:
+        return " ".join(value.split())
+    servers = identify._servers(value)
+    for server in servers:
+        if urllib.parse.urlsplit(server).scheme not in ("http", "https"):
+            raise ApiError(f"{name}: an address starts with http:// or https://, such as {identify.DEFAULT_URL} "
+                           "(several are separated by commas)")
+    return ",".join(servers)
+
+
+def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL) -> dict:
+    """The settings of a library: what its ``settings.json`` says, and the defaults for the rest.
+
+    ``reader_url`` is the address of the card reader for a library that has none of its own.
+    """
+    stored = _stored_settings(library)
     loaded = dict(DEFAULT_SETTINGS)
     for name, default in DEFAULT_SETTINGS.items():
         value = stored.get(name)
@@ -250,13 +177,29 @@ def load_settings(library: Path) -> dict:
                 loaded[name] = value
         elif not isinstance(value, bool) and isinstance(value, (int, float)) and 0 <= value < 1e9:
             loaded[name] = float(value)
+    for name, default in ((READER_URL, reader_url), (READER_MODEL, identify.DEFAULT_MODEL)):
+        loaded[name] = default
+        if isinstance(stored.get(name), str):
+            try:
+                loaded[name] = _reader_setting(name, stored[name]) or default
+            except ApiError:   # an address that is none: as if none was set
+                pass
     return loaded
 
 
-def save_settings(library: Path, changes: dict) -> dict:
-    """Change settings of a library. Returns all of them. Raises ApiError for a setting or value that is none."""
-    settings = load_settings(library)
+def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAULT_URL) -> dict:
+    """Change settings of a library. Returns all of them. Raises ApiError for a setting or value that is none.
+
+    An address or a model of the card reader that is given as nothing goes back to what the app
+    was started with: only what was set is kept in the file.
+    """
+    settings = load_settings(library, reader_url)
+    reader = {name: value for name in (READER_URL, READER_MODEL)
+              if (value := _stored_settings(library).get(name)) and isinstance(value, str)}
     for name, value in changes.items():
+        if name in (READER_URL, READER_MODEL):
+            reader[name] = _reader_setting(name, value)
+            continue
         default = DEFAULT_SETTINGS.get(name)
         if default is None:
             raise ApiError(f"No such setting: {name}")
@@ -266,10 +209,17 @@ def save_settings(library: Path, changes: dict) -> dict:
         elif isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e9:
             raise ApiError(f"{name}: an amount such as 25")
         settings[name] = type(default)(value)
+    kept = {name: settings[name] for name in DEFAULT_SETTINGS}
+    kept |= {name: value for name, value in reader.items() if value}
     temporary = library / (SETTINGS_FILE + ".tmp")
-    temporary.write_text(json.dumps(settings, indent=2) + "\n")
+    temporary.write_text(json.dumps(kept, indent=2) + "\n")
     temporary.replace(library / SETTINGS_FILE)
-    return settings
+    return load_settings(library, reader_url)
+
+
+def is_unread(row: dict) -> bool:
+    """Whether a card has not been read yet: it has no code, and nothing says why it has none."""
+    return not (row.get("card_code") or row.get("identify_note"))
 
 
 def load_places(rows: list[dict]) -> dict[str, tuple[int, int]]:
@@ -289,25 +239,101 @@ def set_aside(row: dict, settings: dict) -> list[str]:
     return prices.set_aside_reasons(row, settings["fee"], settings["min_gain"], settings["keep_value"])
 
 
-def card_view(
-    row: dict,
-    settings: dict | None = None,
-    places: dict | None = None,
-    *,
-    inspection: dict | None = None,
-    has_surface_relief: bool | None = None,
-    library: Path | None = None,
-) -> dict:
+def money(amount: float | None) -> str:
+    """An amount as the page gets it: two decimals, and nothing when there is none."""
+    return "" if amount is None else f"{amount:.2f}"
+
+
+def worth(row: dict) -> float:
+    """What a card is worth as it is: the value that you gave it, else what it sells for ungraded."""
+    return prices._price(row, "value") or prices._price(row, "price_ungraded")
+
+
+def needs_look(row: dict) -> bool:
+    """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
+    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and bool(row.get("identify_note")))
+
+
+def ladder(row: dict, fee: float) -> list[dict]:
+    """What a card sells for ungraded and in every grade, as the page shows it, the lowest first.
+
+    ``net`` is what grading it earns in that grade: the price, less the ungraded price and the
+    fee. ``mark`` says which grade grading it is judged by and which is its long shot (see
+    ``prices.judged_grade`` and ``prices.long_shot``); ``ruled_out`` marks a grade that what was
+    measured on its scans does not allow.
+    """
+    judged, shot, allowed = prices.judged_grade(row), prices.long_shot(row), prices.ruled_out_above(row)
+    ungraded = prices._price(row, "price_ungraded")
+    rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
+    for grade in sorted(prices.GRADED_FIELDS):
+        price = prices._price(row, prices.GRADED_FIELDS[grade])
+        mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
+        rungs.append({"grade": str(grade), "price": money(price or None),
+                      "net": money(price - ungraded - fee) if price else "", "mark": mark,
+                      "ruled_out": grade > allowed})
+    return rungs
+
+
+def _dpi(row: dict) -> float:
+    """The resolution that a card was scanned at; 0 when the catalogue does not say."""
+    try:
+        return float(row.get("dpi") or 0)
+    except ValueError:
+        return 0.0
+
+
+def finest_scans(rows: list[dict]) -> dict[str, float]:
+    """For every card: the highest resolution (dpi) among its scans, those of a second look counted in."""
+    groups = same_card(rows)
+    return {row["card_id"]: max(_dpi(scan) for scan in groups.get(row["card_id"], [row])) for row in rows}
+
+
+def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
+    """Why a card is to be scanned once more for a closer look, in a few words; empty when it is not.
+
+    That is a card that grading could pay for (it is worth grading as it is judged, or as its
+    long shot: see ``card_view``), whose scans leave that grade open and have not shown enough
+    to rest it on: fewer than four corners of its front, or nothing at ``condition.FINE_DPI`` or
+    more. A second look at 600 dpi, with the other long edge first, shows the rest. The card is
+    off the list once its scans show all four corners at such a resolution, or rule the grade
+    out so that grading no longer pays. A rescan is no card of its own, and is never on it.
+    """
+    if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+        return ""
+    fee, min_gain = settings["fee"], settings["min_gain"]
+    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    if not any(earned is not None and earned >= min_gain for earned in (gain, long_gain)):
+        return ""
+    seen = (row.get("corners_seen") or "").strip()
+    reasons = []
+    if not seen.isdigit():
+        reasons.append("not measured yet")
+    elif int(seen) == 0:
+        reasons.append("no corner of the front seen")
+    elif int(seen) < len(condition.CORNERS):
+        reasons.append(f"{seen} of {len(condition.CORNERS)} front corners seen")
+    if finest_dpi < condition.FINE_DPI:
+        reasons.append(f"scanned at {finest_dpi:.0f} dpi only" if finest_dpi else "resolution of its scan not known")
+    return "; ".join(reasons)
+
+
+def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
+              finest: dict[str, float] | None = None) -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
-    (see ``prices.judged_grade`` and ``prices.long_shot``), why it is to be set aside (the
-    reasons, with "; " between them), its place in its feeder load, and probabilistic EV / AI
-    inspection summary fields.
+    (see ``prices.judged_grade`` and ``prices.long_shot``), what grading it earns at the
+    library's fee and whether that is enough (``worth_grading``, ``long_shot``), why it is to be
+    set aside (the reasons, with "; " between them), why it is on the closer-look list
+    (``finest`` says how fine the scans of every card are: see ``finest_scans``), and its place
+    in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
     effective_settings = settings or DEFAULT_SETTINGS
+    fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
+    view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
+    view["worth"] = money(worth(row) or None)
     judged, centring = prices.judged_grade(row), prices.centring_grade(row)
     view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
     view["centring_grade"] = "" if centring is None else str(centring)
@@ -316,22 +342,37 @@ def card_view(
     view["scan_grade"] = "" if scanned is None else str(scanned)
     shot = prices.long_shot(row)
     view["long_grade"], view["long_price"] = (str(shot[0]), f"{shot[1]:.2f}") if shot else ("", "")
+    # what grading earns in the grade that the card is judged by, and in the higher one that it may reach
+    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
+    view["worth_grading"] = gain is not None and gain >= min_gain
+    view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
+    view["grading_note"] = prices.grading_note(row)
+    view["ladder"] = ladder(row, fee)
     view["set_aside"] = "; ".join(set_aside(row, effective_settings))
+    view["closer_look"] = closer_look(row, effective_settings, (finest or {}).get(row.get("card_id"), _dpi(row)))
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
-    profile = rarity.opportunity_profile(row, effective_settings)
-    view["opportunity_score"] = profile["opportunity_score"]
-    view["opportunity_reason"] = profile["opportunity_reason"]
-    view["scarcity_tags"] = rarity.scarcity_tags(row)
-    view["variation_hint"] = rarity.variation_hint(row)
-    view["upside_grade"] = profile["upside_grade"]
-    view["upside_price"] = profile["upside_price"]
-    view.setdefault(TRIAGE_COLUMN, "")
-    view.update(ai_inspect.summary_fields(inspection, view, grading_fee=effective_settings["fee"]))
-    if has_surface_relief is None:
-        cid = str(row.get("card_id") or "")
-        has_surface_relief = _has_surface_relief(library, cid) if (library is not None and cid) else False
-    view["has_surface_relief"] = bool(has_surface_relief)
+    # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
+    view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
+    # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
+    # that is counted)
+    view.setdefault("corners_seen", "")
     return view
+
+
+def submission(rows: list[dict], fee: float) -> dict:
+    """What the cards that are marked to be sent in for grading come to (``triage`` says "submit").
+
+    ``graded_value`` takes every card in the grade that grading it is judged by; a card without
+    a price for such a grade counts as what it sells for ungraded, so it only costs its fee.
+    ``net`` is what is left of that after the cards' ungraded prices and the fees.
+    """
+    cards = [row for row in rows if (row.get(TRIAGE_COLUMN) or "") == "submit"]
+    raw = sum(prices._price(row, "price_ungraded") for row in cards)
+    graded = sum(judged[1] if (judged := prices.judged_grade(row)) else prices._price(row, "price_ungraded")
+                 for row in cards)
+    return {"cards": len(cards), "fees": money(len(cards) * fee), "raw_value": money(raw),
+            "graded_value": money(graded), "net": money(graded - raw - len(cards) * fee)}
 
 
 def cards_of(number: int) -> str:
@@ -410,7 +451,7 @@ def clean_field(field: str, value: object) -> str:
     if field == TRIAGE_COLUMN:
         lowered = text.lower()
         if lowered not in TRIAGE_VALUES:
-            raise ApiError("triage: evaluate, rescan_600, submit, pass or nothing")
+            raise ApiError("triage: evaluate, submit, pass or nothing")
         return lowered
     # a team and a position are kept in one form, however they are typed ("Cubs", "Shortstop")
     if field == "team":
@@ -425,8 +466,16 @@ def clean_field(field: str, value: object) -> str:
 MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN]
 
 
+def is_stale(row: dict) -> bool:
+    """Whether a card was measured before the corners of its front were counted (see ``condition.corners_seen``).
+
+    Its grade may then rest on corners that no scan showed: it is to be measured again.
+    """
+    return not row.get("corners_seen") and any(row.get(column) for column in MEASURE_COLUMNS)
+
+
 def _front_centring(front: Image.Image, cut_off: bool) -> Centering | None:
-    return measure_centering_of(front, scan_start(front) if cut_off else "", universal=not cut_off)
+    return measure_centering_of(front, scan_start(front) if cut_off else "")
 
 
 def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
@@ -599,6 +648,9 @@ class Job:
         self.writes_catalogue = writes_catalogue
         self.state = "running"
         self.message = ""
+        # what went wrong in a job that went on all the same and finished (cards that could not be read,
+        # say): the page shows such a job as a warning, not as done
+        self.problem = ""
         self.log: list[str] = []
         self.process: subprocess.Popen | None = None
         self.cancelled = False
@@ -610,9 +662,13 @@ class Job:
         self.log.append(line)
         del self.log[:-JOB_LOG_LINES]
 
+    def went_wrong(self, problem: str) -> None:
+        """Note that a part of the job failed (see ``problem``)."""
+        self.problem = "; ".join(filter(None, [self.problem, problem]))
+
     def as_dict(self) -> dict:
         return {"number": self.number, "name": self.name, "state": self.state, "message": self.message,
-                "log": self.log[-JOB_LOG_LINES:],
+                "problem": self.problem, "log": self.log[-JOB_LOG_LINES:],
                 "cancellable": (self.process is not None or self.stoppable) and self.state == "running"}
 
 
@@ -621,41 +677,68 @@ class CardApp:
 
     def __init__(self, library: Path, url: str = identify.DEFAULT_URL):
         self.library = library
-        self.url = url   # the model server(s) that Identify asks unless the page names others
+        self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.job: Job | None = None
         self.lock = LibraryLock(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
-        self._heatmap_lock = threading.Lock()
-        self._heatmap_tags: dict[str, str] = {}
+        # what was last found of the card reader (see ``reader_state``), when, and whether it is being asked
+        self._reader = {"url": "", "model": "", "reachable": None, "detail": "", "checked_at": ""}
+        self._reader_asked = 0.0
+        self._reader_asking = False
+        self._reader_lock = threading.Lock()
 
-    def _cached_inspections(self) -> dict[str, dict]:
-        try:
-            return ai_inspect.InspectionStore(self.library).get_all()
-        except sqlite3.Error:
-            return {}
+    def settings(self) -> dict:
+        """The library's settings (see ``load_settings``)."""
+        return load_settings(self.library, self.url)
 
-    def _cached_inspection(self, card_id: str) -> dict | None:
+    # ---- the card reader
+
+    def reader_state(self, refresh: bool = False) -> dict:
+        """What is known of the card reader: its address and model, and whether it answers.
+
+        ``reachable`` is ``None`` until it has been asked. With ``refresh`` it is asked now, which
+        takes a moment (see ``identify.check_reader``). Otherwise this hands out what was found
+        last, and has the reader asked again behind the scenes when that is not recent: the app's
+        state is asked for every few seconds, and must not wait for a reader that is gone.
+        """
+        settings = self.settings()
+        url, model = settings[READER_URL], settings[READER_MODEL]
+        with self._reader_lock:
+            if (self._reader["url"], self._reader["model"]) != (url, model):   # another reader: nothing is known of it
+                self._reader = {"url": url, "model": model, "reachable": None, "detail": "", "checked_at": ""}
+                self._reader_asked = 0.0
+            stale = time.monotonic() - self._reader_asked > READER_CHECK_EVERY_SECONDS
+            ask_behind = not refresh and not self._reader_asking and (self._reader["reachable"] is None or stale)
+            if ask_behind:
+                self._reader_asking = True
+        if refresh:
+            self._ask_reader(url, model)
+        elif ask_behind:
+            threading.Thread(target=self._ask_reader, args=(url, model), daemon=True).start()
+        with self._reader_lock:
+            return dict(self._reader)
+
+    def _ask_reader(self, url: str, model: str) -> None:
+        """Ask the card reader whether it is there, and keep what it says."""
         try:
-            return ai_inspect.InspectionStore(self.library).get(card_id)
-        except sqlite3.Error:
-            return None
+            reachable, detail = identify.check_reader(url, model)
+        except Exception as error:   # noqa: BLE001 - whatever it is, the reader was not found to answer
+            reachable, detail = False, f"{type(error).__name__}: {error}"
+        with self._reader_lock:
+            self._reader_asking = False
+            if (self._reader["url"], self._reader["model"]) == (url, model):
+                self._reader |= {"reachable": reachable, "detail": detail,
+                                 "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
+                self._reader_asked = time.monotonic()
 
     # ---- what the app shows
 
     def state(self) -> dict:
         _, rows = read_catalogue(self.library)
-        settings, places = load_settings(self.library), load_places(rows)
-        inspections = self._cached_inspections()
-        surface_dir = self.library / SURFACE_DIR
-        relief_ids: set[str] = set()
-        if surface_dir.is_dir():
-            try:
-                for entry in surface_dir.iterdir():
-                    if entry.is_file() and entry.name.endswith("_relief.jpg"):
-                        relief_ids.add(entry.name[:-len("_relief.jpg")])
-            except OSError:
-                relief_ids = set()
+        settings, places = self.settings(), load_places(rows)
+        kept = [row for row in rows if row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN]
+        finest = finest_scans(rows)
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
         except sets.SetError:
@@ -665,28 +748,26 @@ class CardApp:
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        default_url, default_model = self._default_identify_endpoint()
         return {
             "library": str(self.library.resolve()),
-            "cards": [
-                card_view(
-                    row,
-                    settings,
-                    places,
-                    inspection=inspections.get(row["card_id"]),
-                    has_surface_relief=row["card_id"] in relief_ids,
-                )
-                for row in rows
-            ],
+            "cards": [card_view(row, settings, places, finest) for row in rows],
             "settings": settings,
+            # whether the card reader answers, as it was last found (see ``reader_state``)
+            "reader": self.reader_state(),
+            # what the library holds (a rescan is no further card), and what the cards to send in come to
+            "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
+            "submission": submission(kept, settings["fee"]),
+            # cards whose grade from the scan may rest on corners that no scan showed: measure them again
+            "stale_measurements": sum(is_stale(row) for row in rows),
             # what the library holds of every set that it has cards of, and what is missing
             "sets": held,
             "price_db": db_stats,
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "failed_scans": list_failed_scans(self.library),
-            "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": default_url,
-                         "model": default_model},
+            # what the app was started with: the reader's address and model are the library's settings now
+            "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": self.url,
+                         "model": identify.DEFAULT_MODEL},
         }
 
     def list_scanners(self) -> dict:
@@ -764,7 +845,7 @@ class CardApp:
                     folder, self.library, batch, single_sided=single_sided,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, options, rows)
+            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
         return self.start(f"Upload into {batch}", work)
 
     def _require_idle_writer(self) -> None:
@@ -867,44 +948,6 @@ class CardApp:
             raise ApiError("No such image", HTTPStatus.NOT_FOUND)
         return row, path
 
-    def _find_reference_card_path(self, rows: list[dict], row: dict, side: str) -> Path | None:
-        """Find the cleanest other physical copy of the same ``card_code`` for reference comparison."""
-        code = str(row.get("card_code") or "").strip()
-        if not code:
-            return None
-        card_id = row.get("card_id")
-        is_rescan = row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN
-        same_as = row.get(duplicates.SAME_AS_COLUMN) or ""
-        images = (self.library / "images").resolve()
-        candidates: list[tuple[tuple[int, int, float, str], Path]] = []
-        for other in rows:
-            other_id = other.get("card_id") or ""
-            if not other_id or other_id == card_id:
-                continue
-            if str(other.get("card_code") or "").strip() != code:
-                continue
-            if other.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
-                continue
-            if is_rescan and other_id == same_as:
-                continue
-            rel = other.get(f"{side}_file") or ""
-            if not rel:
-                continue
-            path = (self.library / rel).resolve()
-            if not path.is_relative_to(images) or not path.is_file():
-                continue
-            cond_g = prices.condition_grade(other) or 0
-            scan_g = prices.scan_grade(other) or 0
-            try:
-                wear = float(other.get("corner_wear")) if other.get("corner_wear") else 9.9
-            except (TypeError, ValueError):
-                wear = 9.9
-            candidates.append(((cond_g, scan_g, -wear, other_id), path))
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        return candidates[0][1]
-
     def inspect_card(self, card_id: str) -> dict:
         """Measure pixel border geometry and centering ratios on a card's front image."""
         _, rows = read_catalogue(self.library)
@@ -926,532 +969,13 @@ class CardApp:
                     "bottom": measured.bottom,
                     "left_ratio": left_ratio,
                     "top_ratio": top_ratio,
-                    "method": "classic",
-                    "confidence": 1.0,
                 }
-            universal = vision_pro.measure_universal_centering(front)
-            if universal is not None:
-                return universal.to_inspect_dict()
         return {"measured": False, "width": width, "height": height}
-
-    def heatmap_image(self, card_id: str, side: str) -> tuple[bytes, str]:
-        """Render and cache a surface defect heatmap JPEG for ``card_id`` (``front`` or ``back``)."""
-        safe_id = _safe_card_id(card_id)
-        _, rows = read_catalogue(self.library)
-        row, path = self._resolve_card_image(rows, safe_id, side)
-        ref_path = self._find_reference_card_path(rows, row, side)
-        src_mtime_ns = path.stat().st_mtime_ns
-        ref_mtime_ns = ref_path.stat().st_mtime_ns if ref_path is not None else 0
-        tag = f'"{src_mtime_ns}-{ref_mtime_ns}-heatmap-{side}"'
-
-        thumbs_dir = (self.library / THUMBS_DIR).resolve()
-        cache_path = (thumbs_dir / f"heatmap_{safe_id}_{side}.jpg").resolve()
-        if not cache_path.is_relative_to(thumbs_dir):
-            raise ApiError("Invalid card_id", HTTPStatus.BAD_REQUEST)
-
-        cache_key = str(cache_path)
-        with self._heatmap_lock:
-            if cache_path.is_file():
-                cache_mtime_ns = cache_path.stat().st_mtime_ns
-                recorded_tag = self._heatmap_tags.get(cache_key)
-                if (
-                    cache_mtime_ns >= src_mtime_ns
-                    and cache_mtime_ns >= ref_mtime_ns
-                    and (recorded_tag is None or recorded_tag == tag)
-                ):
-                    self._heatmap_tags[cache_key] = tag
-                    return cache_path.read_bytes(), tag
-
-        with Image.open(path) as src_img:
-            dpi = float(row.get("dpi") or 0) or scans.stated_dpi(src_img) or 300.0
-            if ref_path is not None:
-                with Image.open(ref_path) as ref_img:
-                    analysis = vision_pro.detect_surface_anomalies(src_img, reference=ref_img, dpi=dpi)
-            else:
-                analysis = vision_pro.detect_surface_anomalies(src_img, dpi=dpi)
-            jpeg_bytes = vision_pro.render_defect_heatmap(src_img, analysis=analysis)
-
-        with self._heatmap_lock:
-            thumbs_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = thumbs_dir / f"heatmap_{safe_id}_{side}.{threading.get_ident()}.tmp"
-            tmp_path.write_bytes(jpeg_bytes)
-            os.replace(tmp_path, cache_path)
-            self._heatmap_tags[cache_key] = tag
-        return jpeg_bytes, tag
-
-    def surface_sweep_card(self, card_id: str, options: dict) -> dict:
-        """Fuse 2–8 raking-light photos for ``card_id`` into a relief map and surface report."""
-        safe_id = _safe_card_id(card_id)
-        _, rows = read_catalogue(self.library)
-        if not any(other["card_id"] == safe_id for other in rows):
-            raise ApiError(f"No card {safe_id}", HTTPStatus.NOT_FOUND)
-        frames_raw = options.get("frames")
-        if not isinstance(frames_raw, list) or len(frames_raw) < MIN_SWEEP_FRAMES:
-            raise ApiError(f"frames: provide between {MIN_SWEEP_FRAMES} and {MAX_SWEEP_FRAMES} images")
-        if len(frames_raw) > MAX_SWEEP_FRAMES:
-            raise ApiError(f"frames: at most {MAX_SWEEP_FRAMES} images per surface sweep")
-
-        pil_frames = [_decode_base64_pil(frame, f"frame {idx}") for idx, frame in enumerate(frames_raw, start=1)]
-        try:
-            result = vision_pro.analyze_raking_light_sweep(pil_frames)
-        except ValueError as error:
-            raise ApiError(str(error)) from error
-        finally:
-            for frame_img in pil_frames:
-                frame_img.close()
-
-        relief_path, sweep_path = _surface_paths(self.library, safe_id)
-        relief_path.parent.mkdir(parents=True, exist_ok=True)
-        public_sweep = result.to_public_dict()
-
-        tid = threading.get_ident()
-        tmp_relief = relief_path.parent / f"{safe_id}_relief.{tid}.tmp"
-        tmp_relief.write_bytes(result["relief_jpeg"])
-        os.replace(tmp_relief, relief_path)
-
-        tmp_sweep = sweep_path.parent / f"{safe_id}_sweep.{tid}.tmp"
-        tmp_sweep.write_text(json.dumps(public_sweep, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_sweep, sweep_path)
-
-        return {
-            "ok": True,
-            "card_id": safe_id,
-            "sweep": public_sweep,
-            "relief_url": f"/image/surface_relief/{safe_id}",
-        }
-
-    def surface_relief_image(self, card_id: str) -> tuple[bytes, str]:
-        """Serve a card's saved photometric raking-light relief JPEG with ETag."""
-        safe_id = _safe_card_id(card_id)
-        relief_path, _ = _surface_paths(self.library, safe_id)
-        if not relief_path.is_file():
-            raise ApiError(f"No surface relief for {safe_id}", HTTPStatus.NOT_FOUND)
-        tag = f'"{relief_path.stat().st_mtime_ns}-relief"'
-        return relief_path.read_bytes(), tag
-
-    def _default_identify_endpoint(self) -> tuple[str, str]:
-        """Default ``(url, model)`` for card identification, preferring ``ai_config.json`` when present."""
-        if (self.library / local_ai.AI_CONFIG_FILE).is_file():
-            cfg = local_ai.read_ai_config(self.library)
-            url = str(cfg.get("url") or "").strip() or self.url
-            model = str(cfg.get("model") or "").strip() or identify.DEFAULT_MODEL
-            return url, model
-        return self.url, identify.DEFAULT_MODEL
-
-    def _resolve_ai_endpoint(self, options: dict) -> tuple[str, str, str, str]:
-        """Resolve ``(provider, url, model, api_key)`` from request -> ai_config -> --url -> env keys."""
-        cfg = local_ai.read_ai_config(self.library)
-        has_cfg_file = (self.library / local_ai.AI_CONFIG_FILE).is_file()
-
-        req_provider = str(options.get("provider") or "").strip().lower()
-        req_url = _first_url(options.get("url") or "")
-        req_model = str(options.get("model") or "").strip()
-
-        cfg_provider = str(cfg.get("provider") or "auto").strip().lower()
-        cfg_url = _first_url(cfg.get("url") or "") if has_cfg_file else ""
-        cfg_model = str(cfg.get("inspect_model") or cfg.get("model") or "").strip()
-        cfg_key_env = str(cfg.get("api_key_env") or "").strip()
-        server_url = _first_url(self.url)
-
-        chosen_model = req_model or cfg_model
-
-        if req_provider in ("offline", "offline_cv", "none"):
-            return "openai_compat", "", "", ""
-
-        effective_provider = req_provider or (cfg_provider if has_cfg_file else "auto")
-        valid_local_compat = ("openai_compat", "mlx-vlm", "vllm", "ollama", "lmstudio", "custom")
-        local_default_urls = {
-            "mlx-vlm": "http://127.0.0.1:8080",
-            "vllm": "http://127.0.0.1:8001",
-            "ollama": "http://127.0.0.1:11434",
-            "lmstudio": "http://127.0.0.1:1234",
-        }
-        if effective_provider not in ("auto", "openai", "anthropic", "gemini", *valid_local_compat):
-            raise ApiError(f"Unsupported AI provider: {effective_provider}")
-
-        def env_key(default_var: str) -> str:
-            if cfg_key_env:
-                custom_val = os.environ.get(cfg_key_env, "").strip()
-                if custom_val:
-                    return custom_val
-            return os.environ.get(default_var, "").strip()
-
-        if effective_provider == "anthropic":
-            return "anthropic", req_url, chosen_model, env_key("ANTHROPIC_API_KEY")
-        if effective_provider == "gemini":
-            return "gemini", req_url, chosen_model, env_key("GEMINI_API_KEY")
-        if effective_provider == "openai":
-            return (
-                "openai_compat",
-                req_url or "https://api.openai.com",
-                chosen_model or "gpt-4o-mini",
-                env_key("OPENAI_API_KEY"),
-            )
-        if effective_provider in valid_local_compat:
-            url = req_url or cfg_url or local_default_urls.get(effective_provider, "") or server_url
-            key = os.environ.get(cfg_key_env, "").strip() if cfg_key_env else ""
-            return "openai_compat", url, chosen_model, key
-
-        # effective_provider == "auto"
-        if req_url:
-            key = os.environ.get(cfg_key_env, "").strip() if cfg_key_env else ""
-            return "openai_compat", req_url, chosen_model, key
-
-        probe_urls: list[str] = []
-        if cfg_url:
-            probe_urls.append(cfg_url)
-        if self.url:
-            probe_urls.extend(part.strip() for part in self.url.split(",") if part.strip())
-        endpoints = local_ai.discover_ai_endpoints(probe_urls, timeout=0.35)
-        reachable = [ep for ep in endpoints if ep.get("reachable")]
-        if reachable:
-            first = reachable[0]
-            model = chosen_model or (first["models"][0] if first.get("models") else "")
-            key = os.environ.get(cfg_key_env, "").strip() if cfg_key_env else ""
-            return "openai_compat", first["url"], model, key
-
-        if cfg_url and cfg_url != local_ai.DEFAULT_AI_CONFIG["url"]:
-            key = os.environ.get(cfg_key_env, "").strip() if cfg_key_env else ""
-            return "openai_compat", cfg_url, chosen_model, key
-        if server_url and server_url != identify.DEFAULT_URL:
-            return "openai_compat", server_url, chosen_model, ""
-
-        openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-        if openai_key:
-            return "openai_compat", "https://api.openai.com", chosen_model or "gpt-4o-mini", openai_key
-        anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-        if anthropic_key:
-            return "anthropic", "", chosen_model, anthropic_key
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if gemini_key:
-            return "gemini", "", chosen_model, gemini_key
-
-        return "openai_compat", "", chosen_model, ""
-
-    def get_ai_inspect(self, card_id: str) -> dict:
-        """Return cached AI inspection report, fresh EV breakdown, and saved surface sweep."""
-        safe_id = _safe_card_id(card_id)
-        _, rows = read_catalogue(self.library)
-        row = next((other for other in rows if other["card_id"] == safe_id), None)
-        if row is None:
-            raise ApiError(f"No card {safe_id}", HTTPStatus.NOT_FOUND)
-        fee = load_settings(self.library)["fee"]
-        report = self._cached_inspection(safe_id)
-        ev = ai_inspect.compute_grading_ev(row, grading_fee=fee, ai_report=report)
-        return {
-            "ok": True,
-            "card_id": safe_id,
-            "report": report,
-            "ev": ev,
-            "has_surface_relief": _has_surface_relief(self.library, safe_id),
-            "surface_sweep": _read_surface_sweep(self.library, safe_id),
-        }
-
-    def ai_inspect_card(self, card_id: str, options: dict) -> dict:
-        """Run AI deep inspection + surface anomaly detection for one card and persist the report."""
-        safe_id = _safe_card_id(card_id)
-        _, rows = read_catalogue(self.library)
-        row = next((other for other in rows if other["card_id"] == safe_id), None)
-        if row is None:
-            raise ApiError(f"No card {safe_id}", HTTPStatus.NOT_FOUND)
-        settings = load_settings(self.library)
-        fee = settings["fee"]
-        places = load_places(rows)
-        force = bool(options.get("force", False))
-        provider, url, model, api_key = self._resolve_ai_endpoint(options)
-
-        relief_path, _ = _surface_paths(self.library, safe_id)
-        has_relief = relief_path.is_file()
-        extra_surface = [relief_path] if has_relief else None
-
-        try:
-            report = ai_inspect.deep_inspect_card(
-                self.library,
-                row,
-                url=url,
-                model=model,
-                api_key=api_key,
-                provider=provider,
-                grading_fee=fee,
-                force=force,
-                extra_surface_images=extra_surface,
-                offline_fallback=True,
-                save=True,
-            )
-        except ai_inspect.AiInspectError as error:
-            raise ApiError(str(error)) from error
-
-        surface_dict: dict | None = None
-        front_rel = row.get("front_file") or ""
-        if front_rel:
-            images = (self.library / "images").resolve()
-            front_path = (self.library / front_rel).resolve()
-            if front_path.is_relative_to(images) and front_path.is_file():
-                ref_path = self._find_reference_card_path(rows, row, "front")
-                with Image.open(front_path) as front_img:
-                    dpi = float(row.get("dpi") or 0) or scans.stated_dpi(front_img) or 300.0
-                    if ref_path is not None:
-                        with Image.open(ref_path) as ref_img:
-                            surface = vision_pro.detect_surface_anomalies(front_img, reference=ref_img, dpi=dpi)
-                    else:
-                        surface = vision_pro.detect_surface_anomalies(front_img, dpi=dpi)
-                surface_dict = surface.to_dict()
-
-        updated_card = card_view(row, settings, places, inspection=report, has_surface_relief=has_relief)
-        return {
-            "ok": True,
-            "card_id": safe_id,
-            "report": report,
-            "surface": surface_dict,
-            "card": updated_card,
-        }
-
-    def batch_ai_inspect(self, options: dict) -> dict:
-        """Start a tracked background job inspecting top opportunity cards."""
-        min_score = _parse_int_option(options.get("min_score"), default=35, minimum=0, maximum=100, name="min_score")
-        limit = _parse_int_option(options.get("limit"), default=25, minimum=1, maximum=500, name="limit")
-        force = bool(options.get("force", False))
-        box = str(options.get("box") or options.get("batch") or "").strip() or None
-        provider, url, model, api_key = self._resolve_ai_endpoint(options)
-
-        def work(job: Job) -> str:
-            job.stoppable = True
-            _, rows = read_catalogue(self.library)
-            scoped = [row for row in rows if box is None or row.get("batch") == box]
-            fee = load_settings(self.library)["fee"]
-            job.say(f"Running AI inspection on up to {cards_of(limit)} (min score {min_score}) ...")
-
-            def on_progress(done: int, total: int, cid: str) -> None:
-                job.say(f"Inspected {done} of {total}: {cid}")
-
-            reports = ai_inspect.batch_inspect_opportunities(
-                self.library,
-                scoped,
-                limit=limit,
-                min_score=min_score,
-                progress=on_progress,
-                stop=job.stop.is_set,
-                url=url,
-                model=model,
-                api_key=api_key,
-                provider=provider,
-                grading_fee=fee,
-                force=force,
-                offline_fallback=True,
-            )
-            stopped = "Stopped: " if job.stop.is_set() else ""
-            if not reports:
-                return f"{stopped}No cards needed AI inspection (min score {min_score})"
-            vlm_count = sum(1 for item in reports if item.get("mode") == "vlm")
-            cv_count = len(reports) - vlm_count
-            mode_note = f"{vlm_count} VLM, {cv_count} offline CV" if vlm_count else "offline CV"
-            return f"{stopped}AI inspected {cards_of(len(reports))} ({mode_note})"
-
-        name = f"AI Inspect ({box})" if box else "AI Inspect"
-        return self.start(name, work, writes_catalogue=False)
-
-    def embeddings_stats(self) -> dict:
-        """Read visual embedding index stats without creating the SQLite DB if absent."""
-        db_path = self.library / embeddings.INDEX_FILE
-        avail = embeddings.available_backends()
-        if not db_path.is_file():
-            return {
-                "ok": True,
-                "indexed": 0,
-                "total_cards": 0,
-                "backends": {},
-                "dim": 0,
-                "db_path": str(db_path),
-                "db_size_bytes": 0,
-                "available_backends": avail,
-            }
-        stats = embeddings.EmbeddingIndex(self.library).stats()
-        return {
-            "ok": True,
-            "indexed": stats["total_cards"],
-            **stats,
-            "available_backends": avail,
-        }
-
-    def index_embeddings(self, options: dict) -> dict:
-        """Index card visual embeddings inline (``sync=True``) or in a tracked background job."""
-        force = bool(options.get("force", False))
-        sync = bool(options.get("sync", False))
-        cfg_backend = str(local_ai.read_ai_config(self.library).get("embedding_backend") or "auto")
-        backend = str(options.get("backend") or cfg_backend).strip() or "auto"
-        try:
-            embeddings.resolve_backend(backend)
-        except ValueError as error:
-            raise ApiError(str(error)) from error
-
-        if sync:
-            _, rows = read_catalogue(self.library)
-            idx = embeddings.EmbeddingIndex(self.library)
-            try:
-                result = idx.index_library(self.library, rows, backend=backend, force=force)
-            except embeddings.EmbeddingError as error:
-                raise ApiError(str(error)) from error
-            stats = idx.stats()
-            return {"ok": True, "result": result, "stats": {"indexed": stats["total_cards"], **stats}}
-
-        def work(job: Job) -> str:
-            _, rows = read_catalogue(self.library)
-            job.say(f"Indexing visual embeddings for {cards_of(len(rows))} ({backend}) ...")
-            idx = embeddings.EmbeddingIndex(self.library)
-
-            def on_progress(done: int, total: int) -> None:
-                if done == total or done % 25 == 0:
-                    job.say(f"Embedded {done} of {total} ...")
-
-            result = idx.index_library(self.library, rows, backend=backend, force=force, progress=on_progress)
-            return (
-                f"Indexed {cards_of(result['indexed'])} ({result['unchanged']} unchanged, "
-                f"{result['skipped']} skipped) in {result['elapsed_ms']:.0f} ms [{result['backend']}]"
-            )
-
-        return self.start("Index visual embeddings", work, writes_catalogue=False)
-
-    def similar_cards(self, card_id: str, top_k: int = 6) -> dict:
-        """Find visually similar cards to ``card_id`` via the embedding index."""
-        safe_id = _safe_card_id(card_id)
-        k = _parse_int_option(top_k, default=6, minimum=1, maximum=100, name="top_k")
-        _, rows = read_catalogue(self.library)
-        rows_by_id = {row["card_id"]: row for row in rows}
-        row = rows_by_id.get(safe_id)
-        if row is None:
-            raise ApiError(f"No card {safe_id}", HTTPStatus.NOT_FOUND)
-
-        db_path = self.library / embeddings.INDEX_FILE
-        idx: embeddings.EmbeddingIndex | None = None
-        if db_path.is_file():
-            idx = embeddings.EmbeddingIndex(self.library)
-            if idx.stats()["total_cards"] == 0 and len(rows) <= SMALL_LIBRARY_AUTO_INDEX_LIMIT:
-                backend = str(local_ai.read_ai_config(self.library).get("embedding_backend") or "auto")
-                idx.index_library(self.library, rows, backend=backend)
-        elif len(rows) <= SMALL_LIBRARY_AUTO_INDEX_LIMIT:
-            idx = embeddings.EmbeddingIndex(self.library)
-            backend = str(local_ai.read_ai_config(self.library).get("embedding_backend") or "auto")
-            idx.index_library(self.library, rows, backend=backend)
-
-        if idx is None:
-            return {"ok": True, "card_id": safe_id, "matches": []}
-
-        if idx.get(safe_id) is not None:
-            matches = idx.search_by_card(safe_id, top_k=k, rows_by_id=rows_by_id)
-        else:
-            front_rel = row.get("front_file") or ""
-            images = (self.library / "images").resolve()
-            front_path = (self.library / front_rel).resolve() if front_rel else None
-            if front_path is not None and front_path.is_relative_to(images) and front_path.is_file():
-                try:
-                    with Image.open(front_path) as front_img:
-                        matches = idx.search_image(front_img, top_k=k, exclude_card_id=safe_id, rows_by_id=rows_by_id)
-                except embeddings.EmbeddingError as error:
-                    raise ApiError(str(error)) from error
-            else:
-                matches = []
-        return {"ok": True, "card_id": safe_id, "matches": matches}
-
-    def _search_embeddings_image(self, image: Image.Image, top_k: int) -> dict:
-        k = _parse_int_option(top_k, default=8, minimum=1, maximum=100, name="top_k")
-        db_path = self.library / embeddings.INDEX_FILE
-        if not db_path.is_file():
-            return {"ok": True, "matches": []}
-        _, rows = read_catalogue(self.library)
-        rows_by_id = {row["card_id"]: row for row in rows}
-        idx = embeddings.EmbeddingIndex(self.library)
-        try:
-            matches = idx.search_image(image, top_k=k, rows_by_id=rows_by_id)
-        except embeddings.EmbeddingError as error:
-            raise ApiError(str(error)) from error
-        return {"ok": True, "matches": matches}
-
-    def search_embeddings(self, options: dict) -> dict:
-        """Search visually similar cards from a base64-encoded query image."""
-        top_k = _parse_int_option(options.get("top_k"), default=8, minimum=1, maximum=100, name="top_k")
-        encoded = options.get("image_b64")
-        if encoded is None:
-            encoded = options.get("image")
-        img = _decode_base64_pil(encoded, "image_b64")
-        try:
-            return self._search_embeddings_image(img, top_k=top_k)
-        finally:
-            img.close()
-
-    def search_embeddings_bytes(self, raw_bytes: bytes, top_k: int = 8) -> dict:
-        """Search visually similar cards from raw JPEG/PNG image bytes."""
-        k = _parse_int_option(top_k, default=8, minimum=1, maximum=100, name="top_k")
-        img = _decode_raw_image_pil(raw_bytes, "image")
-        try:
-            return self._search_embeddings_image(img, top_k=k)
-        finally:
-            img.close()
-
-    def verify_duplicate(self, options: dict) -> dict:
-        """Physically compare two card scans to distinguish rescans from separate copies."""
-        _, rows = read_catalogue(self.library)
-        rows_by_id = {row["card_id"]: row for row in rows}
-
-        if "card_id_a" in options or "card_id_b" in options:
-            card_id_a = _safe_card_id(options.get("card_id_a") or "")
-            card_id_b = _safe_card_id(options.get("card_id_b") or "")
-        elif "card_id" in options:
-            card_id_a = _safe_card_id(options.get("card_id") or "")
-            row_a = rows_by_id.get(card_id_a)
-            if row_a is None:
-                raise ApiError(f"No card {card_id_a}", HTTPStatus.NOT_FOUND)
-            partner = str(row_a.get(duplicates.SAME_AS_COLUMN) or "").strip()
-            if not partner:
-                partner = next(
-                    (
-                        other["card_id"]
-                        for other in rows
-                        if str(other.get(duplicates.SAME_AS_COLUMN) or "").strip() == card_id_a
-                    ),
-                    "",
-                )
-            if not partner:
-                raise ApiError(f"Card {card_id_a} has no same_as duplicate partner")
-            card_id_b = _safe_card_id(partner)
-        else:
-            raise ApiError("Provide card_id_a and card_id_b, or card_id")
-
-        _, path_a = self._resolve_card_image(rows, card_id_a, "front")
-        _, path_b = self._resolve_card_image(rows, card_id_b, "front")
-        with Image.open(path_a) as img_a, Image.open(path_b) as img_b:
-            comparison = embeddings.compare_physical_cards(img_a, img_b)
-        return {
-            "ok": True,
-            "card_id_a": card_id_a,
-            "card_id_b": card_id_b,
-            "comparison": comparison,
-        }
-
-    def ai_status(self) -> dict:
-        """Unified local/cloud AI hardware, endpoint discovery, config, embeddings, and inspect count."""
-        urls = [part.strip() for part in self.url.split(",") if part.strip()]
-        report = local_ai.ai_status_report(self.library, configured_urls=urls)
-        emb_stats = {key: value for key, value in self.embeddings_stats().items() if key != "ok"}
-        inspected_count = len(self._cached_inspections())
-        return {
-            "ok": True,
-            **report,
-            "embeddings": emb_stats,
-            "inspected_count": inspected_count,
-        }
-
-    def update_ai_config(self, options: dict) -> dict:
-        """Persist library AI preferences safely (never storing raw secrets) and return refreshed status."""
-        try:
-            local_ai.write_ai_config(self.library, options)
-        except local_ai.LocalAIError as error:
-            raise ApiError(str(error)) from error
-        return self.ai_status()
 
     def submission_csv(self) -> bytes:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
         _, rows = read_catalogue(self.library)
-        fee = load_settings(self.library)["fee"]
+        fee = self.settings()["fee"]
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
@@ -1506,13 +1030,7 @@ class CardApp:
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(
-                row,
-                load_settings(self.library),
-                load_places(rows),
-                inspection=self._cached_inspection(row["card_id"]),
-                library=self.library,
-            )
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def update_card(self, card_id: str, changes: dict) -> dict:
         unknown = set(changes) - set(EDITABLE_FIELDS)
@@ -1564,13 +1082,7 @@ class CardApp:
             # re-measure the card together with any rescans of it
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(
-                row,
-                load_settings(self.library),
-                load_places(rows),
-                inspection=self._cached_inspection(row["card_id"]),
-                library=self.library,
-            )
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def swap_card(self, card_id: str) -> dict:
         """Make the back image of a card its front image and the other way round."""
@@ -1595,13 +1107,7 @@ class CardApp:
                 to_measure.update(scan["card_id"] for scan in group)
             measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(
-                row,
-                load_settings(self.library),
-                load_places(rows),
-                inspection=self._cached_inspection(row["card_id"]),
-                library=self.library,
-            )
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def measure_card(self, card_id: str) -> dict:
         """Re-measure the centring and condition of one card (together with any rescans of it)."""
@@ -1613,13 +1119,7 @@ class CardApp:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(
-                row,
-                load_settings(self.library),
-                load_places(rows),
-                inspection=self._cached_inspection(row["card_id"]),
-                library=self.library,
-            )
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def delete_card(self, card_id: str) -> dict:
         """Remove a card from the catalogue and delete its images."""
@@ -1658,31 +1158,8 @@ class CardApp:
                     orig = None
                 if orig is not None and orig.is_relative_to(originals_root) and orig.is_file():
                     orig.unlink(missing_ok=True)
-            try:
-                safe_id = _safe_card_id(card_id)
-                thumbs_dir = (self.library / THUMBS_DIR).resolve()
-                for side in ("front", "back"):
-                    hm = (thumbs_dir / f"heatmap_{safe_id}_{side}.jpg").resolve()
-                    if hm.is_relative_to(thumbs_dir):
-                        hm.unlink(missing_ok=True)
-                relief_path, sweep_path = _surface_paths(self.library, safe_id)
-                relief_path.unlink(missing_ok=True)
-                sweep_path.unlink(missing_ok=True)
-            except ApiError:
-                pass
-            try:
-                ai_inspect.InspectionStore(self.library).delete(card_id)
-            except sqlite3.Error:
-                pass
-            if (self.library / embeddings.INDEX_FILE).is_file():
-                try:
-                    embeddings.EmbeddingIndex(self.library).delete(card_id)
-                except sqlite3.Error:
-                    pass
             with self._thumbnails_lock:
                 self._thumbnails.clear()
-            with self._heatmap_lock:
-                self._heatmap_tags.clear()
         return {"deleted": card_id}
 
     # ---- jobs
@@ -1699,8 +1176,7 @@ class CardApp:
                 job.message = work(job) or "Done"
                 job.state = "done"
             except (capture.CaptureError, identify.IdentifyError, prices.PriceError, pricedb.PriceDbError,
-                    backup.BackupError, sets.SetError, ai_inspect.AiInspectError, embeddings.EmbeddingError,
-                    local_ai.LocalAIError, ApiError) as error:
+                    backup.BackupError, sets.SetError, ApiError) as error:
                 job.message, job.state = str(error), "failed"
             except Exception as error:   # shown in the app instead of ending the thread silently
                 job.say(traceback.format_exc())
@@ -1775,7 +1251,7 @@ class CardApp:
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop,
                 on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, options, rows)
+            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
         return self.start(f"Scan into {batch}", work)
 
     def import_folder(self, options: dict) -> dict:
@@ -1792,7 +1268,7 @@ class CardApp:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop,
                 on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, options, rows)
+            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
         return self.start(f"Import into {batch}", work)
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -1839,7 +1315,7 @@ class CardApp:
             summary = self._added(rows, bool(options.get("second_look")))
             shutil.rmtree(folder, ignore_errors=True)
             self._remove_failed_meta(folder.name)
-            return summary + self._then_process(job, options, rows)
+            return summary + self._then_process(job, rows)
         return self.start(f"Retry {folder.name}", work)
 
     def delete_failed_scan(self, options: dict) -> dict:
@@ -1848,49 +1324,81 @@ class CardApp:
         self._remove_failed_meta(folder.name)
         return {"deleted": folder.name}
 
-    def _then_process(self, job: Job, options: dict, rows: list[dict]) -> str:
-        """What follows a scan when the library is set to go on by itself: the new cards are read and priced."""
-        if not load_settings(self.library)["auto"]:
+    def _then_process(self, job: Job, rows: list[dict]) -> str:
+        """What follows a scan when the library is set to go on by itself: the cards are read and priced.
+
+        Every card that has not been read is read, of whichever box: cards that a reader that was
+        gone left unread would otherwise wait until someone thought of them. Only the cards that
+        were just added are named as cards to set aside.
+        """
+        if not self.settings()["auto"]:
             return ""
         job.writes_catalogue = False   # the cards can be worked on from here on
-        return "; " + self._process(job, options | {"batch": rows[0]["batch"]}, {row["card_id"] for row in rows})
+        return "; " + self._process(job, new={row["card_id"] for row in rows}, new_batch=rows[0]["batch"])
 
-    def _process(self, job: Job, options: dict, new: set[str] | None = None) -> str:
-        """Read the unread cards, hold them against their sets, look their prices up, and say which to set aside.
+    def _read(self, job: Job, batch: str | None, redo: bool) -> list[str]:
+        """Have the cards read that have not been (with ``redo``, all of them). Returns what there is to say.
 
-        ``new`` are the cards that were just added: only they are named as cards to set aside. A
-        model server that cannot be reached leaves the cards unread, and the rest is done all the same.
+        The card reader is first asked whether it is there, which takes a moment: when it is not,
+        nothing is read. That, and whatever else goes wrong while the cards are read, leaves the
+        cards unread for the next time and is said in the job's ``problem``: a job that could not
+        read its cards has not done what it was for, though the rest of it is done all the same.
         """
-        default_url, default_model = self._default_identify_endpoint()
-        url = str(options.get("url") or default_url).strip()
-        model = str(options.get("model") or default_model).strip()
-        batch = str(options.get("batch") or "").strip() or None
-        redo = bool(options.get("redo"))
-        said = []
         _, rows = read_catalogue(self.library)
         scoped = [row for row in rows if batch is None or row["batch"] == batch]
-        to_read = (scoped if redo else [row for row in scoped
-                                        if not (row.get("card_code") or row.get("identify_note"))])
-        if to_read:
-            job.stoppable = True
-            job.say(f"Reading {cards_of(len(to_read))} ...")
-            try:
-                read, _ = identify.identify_library(self.library, url, model, batch, redo=redo,
-                                                    say=job.say, stop=job.stop.is_set)
-                said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
-            except identify.IdentifyError as error:
-                # in full for whoever wants to know; in short: nothing is lost, the cards are read another time
-                job.say(str(error))
-                _, now = read_catalogue(self.library)
-                left = sum(1 for row in now if (batch is None or row["batch"] == batch)
-                           and not (row.get("card_code") or row.get("identify_note")))
-                said.append(f"{cards_of(left)} could not be read yet, as the card readers did not answer: "
-                            "they are read the next time")
-            job.stoppable = False
+        to_read = scoped if redo else [row for row in scoped if is_unread(row)]
+        if not to_read:
+            return []
+        settings = self.settings()
+        reader = self.reader_state(refresh=True)
+        if not reader["reachable"]:
+            job.say(f"The card reader does not answer: {reader['detail']}")
+            job.went_wrong(f"{cards_of(len(to_read))} not read: the card reader does not answer ({reader['detail']})")
+            return [f"{cards_of(len(to_read))} not read, as the card reader does not answer: read them once it does"]
+        said = []
+        job.stoppable = True
+        job.say(f"Reading {cards_of(len(to_read))} ...")
+        wanted = {row["card_id"] for row in to_read}
+        try:
+            read, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
+                                                redo=redo, say=job.say, stop=job.stop.is_set)
+            said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
+            left = self._unread(wanted)
+            if left and not job.stop.is_set():
+                said.append(f"{cards_of(left)} could not be read yet: they are read the next time")
+                job.went_wrong(f"{cards_of(left)} could not be read")
+        except identify.IdentifyError as error:
+            # in full for whoever wants to know; in short: nothing is lost, the cards are read another time
+            job.say(str(error))
+            left = self._unread(wanted)
+            said.append(f"{cards_of(left)} could not be read yet, as the card readers did not answer: "
+                        "they are read the next time")
+            job.went_wrong(f"{cards_of(left)} could not be read: the card readers did not answer")
+            self.reader_state(refresh=True)   # so that the page says how the reader stands now
+        except Exception as error:   # noqa: BLE001 - whatever it is: the cards are kept, and the rest goes on
+            # (what was read before it went wrong is saved: see ``identify.identify_library``)
+            job.say(traceback.format_exc())
+            left = self._unread(wanted)
+            what = f"{type(error).__name__}: {error}"
+            said.append(f"{cards_of(left)} could not be read yet, as reading the cards stopped ({what}): "
+                        "they are read the next time")
+            job.went_wrong(f"{cards_of(left)} could not be read: reading the cards stopped with {what}")
+        job.stoppable = False
+        return said
+
+    def _process(self, job: Job, batch: str | None = None, redo: bool = False, new: set[str] | None = None,
+                 new_batch: str | None = None) -> str:
+        """Read the unread cards, hold them against their sets, look their prices up, and say which to set aside.
+
+        ``batch`` keeps the reading and the list of cards to set aside to one box. ``new`` are the
+        cards that were just added, to ``new_batch``: only they are named as cards to set aside.
+        Cards that could not be read stay unread, and the rest is done all the same (see ``_read``).
+        """
+        said = self._read(job, batch, redo)
         said += self._check_and_price(job)
         said += self._join_second_looks(job)
 
-        settings = load_settings(self.library)
+        settings = self.settings()
         _, rows = read_catalogue(self.library)
         places = load_places(rows)
         aside = [row for row in rows
@@ -1906,11 +1414,17 @@ class CardApp:
             job.say("To set aside: " + ", ".join(cards))
             said.append(f"{len(aside)} to set aside")
             if settings["notify"]:
-                notify(f"{cards_of(len(aside))} to set aside" + (f" from {batch}" if batch else ""),
+                box = new_batch or batch
+                notify(f"{cards_of(len(aside))} to set aside" + (f" from {box}" if box else ""),
                        ", ".join(cards[:6]) + (f" and {len(cards) - 6} more" if len(cards) > 6 else ""))
         elif new:
             said.append("none to set aside")
         return "; ".join(said)
+
+    def _unread(self, wanted: set[str]) -> int:
+        """How many of some cards have not been read, as the catalogue is now."""
+        _, rows = read_catalogue(self.library)
+        return sum(1 for row in rows if row["card_id"] in wanted and is_unread(row))
 
     def _join_second_looks(self, job: Job) -> list[str]:
         """Join the cards of a second look to their first scans, and measure each card on both.
@@ -1986,28 +1500,44 @@ class CardApp:
         return lambda line: job.say(line) if line.startswith("The price guide") else None
 
     def process(self, options: dict) -> dict:
-        """Everything that follows a scan, for the cards that are in the library already."""
+        """Everything that follows a scan, for the cards that are in the library already: of one box, or of all."""
         batch = str(options.get("batch") or "").strip() or None
+        redo = bool(options.get("redo"))
         name = f"Read and price ({batch})" if batch else "Read and price"
-        return self.start(name, lambda job: self._process(job, options) or "Nothing to do",
+        return self.start(name, lambda job: self._process(job, batch, redo) or "Nothing to do",
                           writes_catalogue=False)
 
     def change_settings(self, options: dict) -> dict:
         with self.lock:
-            return save_settings(self.library, options)
+            return save_settings(self.library, options, self.url)
 
     def identify(self, options: dict) -> dict:
-        default_url, default_model = self._default_identify_endpoint()
-        url = str(options.get("url") or default_url).strip()
-        model = str(options.get("model") or default_model).strip()
         batch = str(options.get("batch") or "").strip() or None
+        redo = bool(options.get("redo"))
 
         def work(job: Job) -> str:
+            settings = self.settings()
+            _, before = read_catalogue(self.library)
+            wanted = {row["card_id"] for row in before if (batch is None or row["batch"] == batch) and (
+                is_unread(row) or (redo and row.get(identify.READ_BY_COLUMN) != identify.BY_HAND))}
+            if wanted:
+                # asked first: a reader that is gone is found out in a moment, not by a timeout for every card
+                reader = self.reader_state(refresh=True)
+                if not reader["reachable"]:
+                    raise identify.IdentifyError(f"The card reader does not answer ({reader['detail']}): "
+                                                 f"{cards_of(len(wanted))} not read")
             job.stoppable = True
             job.say("Reading the cards ...")
-            rows, _ = identify.identify_library(self.library, url, model, batch, bool(options.get("redo")),
-                                                say=job.say, stop=job.stop.is_set)
+            try:
+                rows, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
+                                                    redo, say=job.say, stop=job.stop.is_set)
+            except identify.IdentifyError:
+                self.reader_state(refresh=True)   # so that the page says how the reader stands now
+                raise
             stopped = "Stopped: the cards that were read are saved. " if job.stop.is_set() else ""
+            left = self._unread(wanted)
+            if left and not stopped:
+                job.went_wrong(f"{cards_of(left)} could not be read")
             # what was read is held against the lists of the sets, which puts a name right that was read a letter off
             self._check_sets()
             _, catalogue = read_catalogue(self.library)
@@ -2043,7 +1573,8 @@ class CardApp:
                 else:
                     swapped = 0
             fronts = [row for row in scoped if row.get("front_file") and (self.library / row["front_file"]).is_file()]
-            todo = [row for row in fronts if redo or not row.get("centering_worst")]
+            # with ``redo`` every card: one whose front is gone loses what was measured on it
+            todo = scoped if redo else [row for row in fronts if not row.get("centering_worst") or is_stale(row)]
             job.say(f"Measuring the centring and condition of {cards_of(len(todo))} ...")
             done_count = 0
 
@@ -2215,13 +1746,10 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/cancel": lambda options: app.cancel(),
              "/api/prices": app.prices, "/api/prices/import": app.import_prices_csv,
              "/api/prices/api": app.fetch_prices_api, "/api/duplicates": app.decide_duplicates,
-             "/api/duplicates/verify": app.verify_duplicate,
              "/api/kept_apart": app.set_kept_apart, "/api/triage": app.set_triage,
              "/api/failed_scans/retry": app.retry_failed_scan,
              "/api/failed_scans/delete": app.delete_failed_scan, "/api/backup": app.back_up,
-             "/api/process": app.process, "/api/settings": app.change_settings,
-             "/api/ai/batch_inspect": app.batch_ai_inspect, "/api/ai/config": app.update_ai_config,
-             "/api/embeddings/index": app.index_embeddings}
+             "/api/process": app.process, "/api/settings": app.change_settings}
     expected_token = (token or "").strip() or None
 
     class Handler(BaseHTTPRequestHandler):
@@ -2302,14 +1830,14 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.state())
                 elif url.path == "/api/job":
                     self._json(app.job.as_dict() if app.job else None)
+                elif url.path == "/api/reader":
+                    # with ?refresh=1 the card reader is asked now; without, this is what was found last
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
+                    self._json(app.reader_state(refresh=asked not in ("", "0", "false", "no")))
                 elif url.path == "/api/scanners":
                     self._json(app.list_scanners())
                 elif url.path == "/api/failed_scans":
                     self._json(list_failed_scans(app.library))
-                elif url.path == "/api/ai/status":
-                    self._json(app.ai_status())
-                elif url.path == "/api/embeddings/stats":
-                    self._json(app.embeddings_stats())
                 elif url.path == "/api/submission.csv":
                     self._send(
                         app.submission_csv(),
@@ -2318,27 +1846,12 @@ def make_handler(app: CardApp, check_host: bool = True,
                     )
                 elif (inspect_match := re.fullmatch(r"/api/card/([^/]+)/inspect", url.path)):
                     self._json(app.inspect_card(urllib.parse.unquote(inspect_match.group(1))))
-                elif (ai_match := re.fullmatch(r"/api/card/([^/]+)/ai_inspect", url.path)):
-                    self._json(app.get_ai_inspect(urllib.parse.unquote(ai_match.group(1))))
-                elif (similar_match := re.fullmatch(r"/api/card/([^/]+)/similar", url.path)):
-                    top_k_text = urllib.parse.parse_qs(url.query).get("top_k", [""])[0]
-                    top_k = int(top_k_text) if top_k_text else 6
-                    self._json(app.similar_cards(urllib.parse.unquote(similar_match.group(1)), top_k=top_k))
                 elif (corner_match := re.fullmatch(r"/image/corner/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     body, tag = app.corner_image(
                         urllib.parse.unquote(corner_match.group(1)),
                         urllib.parse.unquote(corner_match.group(2)),
                         urllib.parse.unquote(corner_match.group(3)),
                     )
-                    self._send_jpeg_etag(body, tag)
-                elif (heatmap_match := re.fullmatch(r"/image/heatmap/([^/]+)/([^/]+)", url.path)):
-                    body, tag = app.heatmap_image(
-                        urllib.parse.unquote(heatmap_match.group(1)),
-                        urllib.parse.unquote(heatmap_match.group(2)),
-                    )
-                    self._send_jpeg_etag(body, tag)
-                elif (relief_match := re.fullmatch(r"/image/surface_relief/([^/]+)", url.path)):
-                    body, tag = app.surface_relief_image(urllib.parse.unquote(relief_match.group(1)))
                     self._send_jpeg_etag(body, tag)
                 elif url.path.startswith("/image/"):
                     width_text = urllib.parse.parse_qs(url.query).get("w", [""])[0]
@@ -2356,37 +1869,15 @@ def make_handler(app: CardApp, check_host: bool = True,
 
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
-                url = urllib.parse.urlsplit(self.path)
-                path = url.path
-                is_large = (
-                    path in ("/api/upload", "/api/embeddings/search")
-                    or re.fullmatch(r"/api/card/[^/]+/surface_sweep", path) is not None
-                )
-                limit = MAX_UPLOAD_BYTES if is_large else MAX_REQUEST_BYTES
+                path = urllib.parse.urlsplit(self.path).path
+                limit = MAX_UPLOAD_BYTES if path == "/api/upload" else MAX_REQUEST_BYTES
                 length = int(self.headers.get("Content-Length") or 0)
                 if not 0 <= length <= limit:
                     raise ApiError("The request is too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                raw_payload = self.rfile.read(length)
-                if path == "/api/embeddings/search":
-                    content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                    if content_type.startswith(("image/", "application/octet-stream")) or (
-                        content_type != "application/json" and _looks_like_raw_image(raw_payload)
-                    ):
-                        top_k_text = urllib.parse.parse_qs(url.query).get("top_k", [""])[0]
-                        top_k = int(top_k_text) if top_k_text else 8
-                        self._json(app.search_embeddings_bytes(raw_payload, top_k=top_k))
-                        return
-                    body = json.loads(raw_payload or b"{}")
-                    if not isinstance(body, dict):
-                        raise ApiError("A JSON object is expected")
-                    self._json(app.search_embeddings(body))
-                    return
-                body = json.loads(raw_payload or b"{}")
+                body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
-                card = re.fullmatch(
-                    r"/api/card/([^/]+)(/rotate|/swap|/measure|/delete|/ai_inspect|/surface_sweep)?", path
-                )
+                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/delete)?", path)
                 if card and card.group(2) == "/swap":
                     self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/measure":
@@ -2396,10 +1887,6 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif card and card.group(2) == "/rotate":
                     self._json(app.rotate_card(urllib.parse.unquote(card.group(1)), body.get("side"),
                                                int(body.get("degrees") or 0)))
-                elif card and card.group(2) == "/ai_inspect":
-                    self._json(app.ai_inspect_card(urllib.parse.unquote(card.group(1)), body))
-                elif card and card.group(2) == "/surface_sweep":
-                    self._json(app.surface_sweep_card(urllib.parse.unquote(card.group(1)), body))
                 elif card:
                     self._json(app.update_card(urllib.parse.unquote(card.group(1)), body))
                 elif path in posts:
@@ -2445,8 +1932,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--token", default=os.environ.get(APP_TOKEN_ENV),
                         help=f"Optional bearer token to protect API access (or set {APP_TOKEN_ENV})")
     parser.add_argument("--url", default=identify.DEFAULT_URL,
-                        help="Address of the model server that Identify asks; several, separated by commas, share "
-                             "the work (default: %(default)s)")
+                        help="Address of the model server that reads the cards, for a library whose settings name "
+                             "none (Tools sets it); several, separated by commas, share the work "
+                             "(default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host

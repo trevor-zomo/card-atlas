@@ -3,8 +3,6 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
-#else
-import UIKit
 #endif
 
 struct ToolsView: View {
@@ -17,11 +15,11 @@ struct ToolsView: View {
     @State private var identifyRedo: Bool = false
     @State private var assessRedo: Bool = true
     @State private var priceRedo: Bool = false
-    @State private var aiBatchForce: Bool = false
-    @State private var embeddingRebuild: Bool = false
     @State private var keepValueText: String = "5"
     @State private var feeText: String = "25"
     @State private var minGainText: String = "50"
+    @State private var readerURLText: String = ""
+    @State private var readerModelText: String = ""
     @State private var priceCSVSource: String = ""
     @State private var priceYear: String = ""
     @State private var priceBrand: String = ""
@@ -36,8 +34,7 @@ struct ToolsView: View {
                 scopeBar
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 16, alignment: .top)], spacing: 16) {
-                    aiGradingEnginePanel
-                    visualIndexHubPanel
+                    cardShowIndexPanel
                     readCardsPanel
                     pricesPanel
                     conditionPanel
@@ -57,9 +54,6 @@ struct ToolsView: View {
         .onAppear { syncThresholdFields() }
         .task(id: "\(store.connectionStatus.isOnline)|\(store.keptCards.count)|\(store.cacheStats.cachedImages)") {
             await store.refreshVisionIndexStats()
-            if store.connectionStatus.isOnline {
-                await store.refreshAIStatus(notify: false)
-            }
         }
         .onChange(of: store.state.settings) { _, _ in syncThresholdFields() }
     }
@@ -86,7 +80,7 @@ struct ToolsView: View {
                 #endif
             }
 
-            Text("Applies to Read, Condition, AI Deep Inspect & PriceCharting API")
+            Text("Applies to Read, Condition & PriceCharting API")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -107,293 +101,16 @@ struct ToolsView: View {
         }
     }
 
-    // MARK: - AI Grading Engine & Local Apple Silicon MLX Hub
+    // MARK: - Offline Neural Engine Prints for Card Show Mode
 
-    private var aiGradingEnginePanel: some View {
-        let status = store.aiStatus
-        let hw = status?.hardware
-        let reachableCount = status?.endpoints.filter(\.reachable).count ?? 0
-        let inspectedCount = status?.inspectedCount ?? store.keptCards.filter(\.aiInspected).count
-        let setupCmd = status?.mlxSetupCommand ?? hw?.recommendedMLX?.setupCommand ?? ""
-
-        return SectionCard(tint: reachableCount > 0 ? AppColors.accent : AppColors.gold) {
-            HStack {
-                panelHeader(title: "AI Grading Engine", icon: "cpu.fill", tint: AppColors.accent)
-                Spacer()
-                if inspectedCount > 0 {
-                    PillBadge(text: "\(inspectedCount) inspected", tone: .good, compact: true)
-                }
-                Button {
-                    Task { await store.refreshAIStatus(notify: true) }
-                } label: {
-                    if store.isLoadingAIStatus {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(store.isLoadingAIStatus || !store.connectionStatus.isOnline)
-                .help("Probe local Apple Silicon MLX, Ollama, LM Studio & vLLM endpoints")
-            }
-
-            // Hardware Detection Row
-            if let hw, !hw.cpuBrand.isEmpty || hw.ramGB > 0 {
-                let ramText = hw.ramGB > 0 ? "\(Int(hw.ramGB.rounded())) GB" : ""
-                let hwTitle = [
-                    hw.cpuBrand.isEmpty ? hw.arch : hw.cpuBrand,
-                    ramText.isEmpty ? nil : ramText,
-                ].compactMap { $0 }.joined(separator: " \u{00b7} ")
-
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill((hw.isAppleSilicon ? AppColors.accent : AppColors.info).opacity(0.14))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: hw.isAppleSilicon ? "apple.logo" : "desktopcomputer")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(hw.isAppleSilicon ? AppColors.accent : AppColors.info)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(hwTitle)
-                            .font(.caption.weight(.bold))
-                            .lineLimit(1)
-                        let installed = hw.installedPackages.filter(\.value).map(\.key).sorted()
-                        Text(installed.isEmpty
-                             ? (hw.isAppleSilicon ? "Apple Silicon ready for MLX VLM" : "\(hw.os) (\(hw.arch))")
-                             : "Installed: \(installed.joined(separator: ", "))")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    if hw.isAppleSilicon {
-                        PillBadge(text: "Apple Silicon", tone: .good, compact: true)
-                    }
-                }
-                .padding(10)
-                .background(AppColors.chipBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-                }
-            }
-
-            // Recommended Local MLX VLM Model + 1-Tap Copy Launch Command
-            if let rec = hw?.recommendedMLX, !rec.model.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(AppColors.gold)
-                        Text("Recommended Local MLX Model")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(AppColors.gold)
-                        Spacer()
-                    }
-                    Text(rec.label.isEmpty ? rec.model : rec.label)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    if !rec.ramNote.isEmpty {
-                        Text(rec.ramNote)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !setupCmd.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                Text(setupCmd)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(.primary.opacity(0.82))
-                                    .textSelection(.enabled)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6)
-                            }
-                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(AppColors.hairline, lineWidth: 0.6)
-                            }
-
-                            Button {
-                                copyTextToClipboard(setupCmd)
-                                store.showToast("Copied MLX launch command")
-                            } label: {
-                                Label("Copy MLX Launch Command", systemImage: "doc.on.doc")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                .padding(10)
-                .background(AppColors.gold.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(AppColors.gold.opacity(0.24), lineWidth: 0.75)
-                }
-            }
-
-            // Live Reachable Local & Cloud Endpoints
-            if let status {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Endpoints & Cloud Providers")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        PillBadge(
-                            text: reachableCount > 0 ? "\(reachableCount) live" : "Offline CV fallback",
-                            tone: reachableCount > 0 ? .good : .neutral,
-                            compact: true
-                        )
-                    }
-
-                    ForEach(status.endpoints) { ep in
-                        let isActive = !status.config.url.isEmpty && status.config.url == ep.url
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(ep.reachable ? AppColors.accent : Color.secondary.opacity(0.35))
-                                .frame(width: 7, height: 7)
-                            VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 5) {
-                                    Text(ep.kind.uppercased())
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(ep.reachable ? AppColors.accent : .secondary)
-                                    Text(ep.url)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                }
-                                if ep.reachable {
-                                    let modelText = ep.models.first ?? "ready"
-                                    Text("\(modelText) \u{00b7} \(Int(ep.latencyMs.rounded())) ms")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            Spacer(minLength: 4)
-                            if ep.reachable {
-                                Button(isActive ? "Active" : "Use") {
-                                    var updated = status.config
-                                    updated.provider = ep.kind
-                                    updated.url = ep.url
-                                    if let firstModel = ep.models.first, !firstModel.isEmpty {
-                                        updated.model = firstModel
-                                        updated.inspectModel = firstModel
-                                    }
-                                    Task { _ = await store.saveAIConfig(updated) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .disabled(isActive)
-                            }
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(
-                            ep.reachable ? AppColors.accent.opacity(0.08) : AppColors.chipBackground.opacity(0.5),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                    }
-
-                    FlowLayout(spacing: 6) {
-                        cloudProviderPill("OpenAI", ready: status.cloudProviders.openai)
-                        cloudProviderPill("Anthropic", ready: status.cloudProviders.anthropic)
-                        cloudProviderPill("Gemini", ready: status.cloudProviders.gemini)
-                    }
-                    .padding(.top, 2)
-                }
-            } else if !store.connectionStatus.isOnline {
-                Text("Connect to your Mac server to view local MLX hardware, live VLM endpoints, and run batch AI Deep Inspect.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider()
-
-            Button {
-                Task { await store.startBatchAIInspect(minScore: 35, limit: 25, force: aiBatchForce) }
-            } label: {
-                Label("AI Deep Inspect Top Opportunities", systemImage: "sparkles")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(AppColors.accentProminent)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
-
-            Toggle("Re-inspect cards that already have an AI report", isOn: $aiBatchForce)
-                .font(.caption)
-        }
-    }
-
-    private func cloudProviderPill(_ name: String, ready: Bool) -> some View {
-        PillBadge(
-            text: ready ? "\(name) Ready" : "\(name) Key Unset",
-            tone: ready ? .good : .neutral,
-            systemImage: ready ? "checkmark.circle.fill" : "key",
-            compact: true
-        )
-    }
-
-    // MARK: - Visual Search Index & Offline Neural Engine Prints Hub
-
-    private var visualIndexHubPanel: some View {
+    private var cardShowIndexPanel: some View {
         let totalKept = store.keptCards.count
-        let emb = store.aiStatus?.embeddings ?? .empty
         let visionStats = store.visionIndexStats
 
         return SectionCard(tint: AppColors.info) {
-            panelHeader(title: "Visual Search & Card Show Index", icon: "square.stack.3d.up.fill", tint: AppColors.info)
+            panelHeader(title: "Card Show Index", icon: "square.stack.3d.up.fill", tint: AppColors.info)
 
-            // 1. Server Visual Embedding Index
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Visual Embedding Index")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    PillBadge(
-                        text: "\(emb.indexed) / \(totalKept) indexed",
-                        tone: emb.indexed > 0 && emb.indexed >= totalKept ? .good : (emb.indexed > 0 ? .info : .neutral),
-                        compact: true
-                    )
-                }
-
-                let embDetail: String = {
-                    var parts: [String] = []
-                    if !emb.backend.isEmpty { parts.append("Backend: \(emb.backend)") }
-                    if emb.dim > 0 { parts.append("\(emb.dim)-dim vectors") }
-                    return parts.isEmpty
-                        ? "Powers instant similar-card retrieval and physical duplicate verification."
-                        : parts.joined(separator: " \u{00b7} ") + " \u{00b7} Similar-card search & micro-verification."
-                }()
-                Text(embDetail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    Task { await store.startEmbeddingIndex(force: embeddingRebuild) }
-                } label: {
-                    Label("Build Visual Search Index", systemImage: "magnifyingglass.circle.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
-
-                Toggle("Rebuild all visual embeddings from scratch", isOn: $embeddingRebuild)
-                    .font(.caption)
-            }
-
-            Divider()
-
-            // 2. On-Device Apple Neural Engine FeaturePrints for Offline Card Shows
+            // On-Device Apple Neural Engine FeaturePrints for Offline Card Shows
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Offline Neural Engine Prints")
@@ -474,15 +191,6 @@ struct ToolsView: View {
         }
     }
 
-    private func copyTextToClipboard(_ text: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #else
-        UIPasteboard.general.string = text
-        #endif
-    }
-
     // MARK: - Read Cards
 
     private var readCardsPanel: some View {
@@ -530,14 +238,36 @@ struct ToolsView: View {
             Toggle("Re-read cards that were read before", isOn: $identifyRedo)
                 .font(.callout)
 
-            DisclosureGroup("Model Server") {
+            // The one card reader address: it is the library's setting on the Mac, not this device's.
+            DisclosureGroup("Card Reader") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Server address").font(.caption).foregroundStyle(.secondary)
-                    TextField("http://localhost:8001,http://localhost:8002", text: $store.modelURL)
+                    Text("Reader address").font(.caption).foregroundStyle(.secondary)
+                    TextField("http://localhost:8001,http://localhost:8002", text: $readerURLText)
                         .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        #endif
                     Text("Model name").font(.caption).foregroundStyle(.secondary)
-                    TextField("card-reader", text: $store.modelName)
+                    TextField("card-reader", text: $readerModelText)
                         .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        #endif
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("Saved with the library on the Mac. Separate several readers with commas.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button(store.isCheckingReader ? "Checking..." : "Save") {
+                            Task { await store.saveReader(url: readerURLText, model: readerModelText) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!store.connectionStatus.isOnline || store.isCheckingReader)
+                    }
                 }
                 .padding(.top, 6)
             }
@@ -678,6 +408,8 @@ struct ToolsView: View {
         keepValueText = s.keepValue.rounded() == s.keepValue ? String(Int(s.keepValue)) : String(s.keepValue)
         feeText = s.fee.rounded() == s.fee ? String(Int(s.fee)) : String(s.fee)
         minGainText = s.minGain.rounded() == s.minGain ? String(Int(s.minGain)) : String(s.minGain)
+        readerURLText = s.readerURL
+        readerModelText = s.readerModel
     }
 
     // MARK: - Condition & Backup

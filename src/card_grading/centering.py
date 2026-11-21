@@ -308,22 +308,15 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
                      top_share=top_share, made_up=made_up)
 
 
-def measure_centering(image: Image.Image, start: str = "", universal: bool = False) -> Centering | None:
+def measure_centering(image: Image.Image, start: str = "") -> Centering | None:
     """Measure the borders of a card. Returns ``None`` if the card has no border that can be measured.
 
     ``start`` is the side of the image at which the scan began, when it may not show that edge of
-    the card (see ``scan_start``). When ``universal=True`` and classic border measurement returns
-    ``None``, falls back to ``vision_pro.measure_universal_centering``.
+    the card (see ``scan_start``).
     """
     # the framed designs first: a black-bordered front (1971 Topps) before 1975 Topps so frayed
     # edges do not pass for a two-colour border, and both before a plain border of one colour
-    measured = measure_dark_framed(image, start) or measure_framed(image, start) or _measure_plain(image)
-    if measured is not None or not universal:
-        return measured
-    from card_grading import vision_pro
-
-    result = vision_pro.measure_universal_centering(image)
-    return result.centering if result is not None else None
+    return measure_dark_framed(image, start) or measure_framed(image, start) or _measure_plain(image)
 
 
 def _measure_plain(image: Image.Image) -> Centering | None:

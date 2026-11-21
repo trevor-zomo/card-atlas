@@ -836,10 +836,11 @@ struct CardShowScannerView: View {
 
     private func matchedCardSection(match: OfflineCardMatch, result: OnDeviceCardScanResult) -> some View {
         let card = match.card
-        let rawPrice = CardLogic.worth(card)
+        let rawPrice = card.worthAmount
         let psa9Price = Double(card.pricePsa9) ?? 0
-        let liveLR = result.estimatedCenteringLR ?? (card.centeringLeftRight.isEmpty ? nil : card.centeringLeftRight)
-        let liveTB = result.estimatedCenteringTB ?? (card.centeringTopBottom.isEmpty ? nil : card.centeringTopBottom)
+        // A card that is in the library shows the centring the server measured on its scan.
+        let storedLR = card.centeringLeftRight.isEmpty ? nil : card.centeringLeftRight
+        let storedTB = card.centeringTopBottom.isEmpty ? nil : card.centeringTopBottom
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
@@ -888,7 +889,7 @@ struct CardShowScannerView: View {
                 Spacer(minLength: 0)
             }
 
-            // Raw vs PSA 9 Price Strip + Live Centering
+            // Raw vs PSA 9 Price Strip + Stored Centring
             HStack(spacing: 8) {
                 hudMetricPill(
                     title: "Raw",
@@ -900,27 +901,13 @@ struct CardShowScannerView: View {
                     value: psa9Price > 0 ? CollectorStyle.compactMoney(psa9Price) : "\u{2014}",
                     tint: psa9Price > 0 ? AppColors.accent : .secondary
                 )
-                if let lr = liveLR {
-                    let centeringText = liveTB.map { "\(lr) \u{00b7} \($0)" } ?? lr
+                if let lr = storedLR {
+                    let centeringText = storedTB.map { "\(lr) \u{00b7} \($0)" } ?? lr
                     hudMetricPill(
-                        title: result.estimatedCenteringLR != nil ? "Live Centering" : "Centering",
+                        title: "Centering",
                         value: centeringText,
                         tint: AppColors.info
                     )
-                }
-            }
-
-            // Scarcity Tags
-            if !card.scarcityTags.isEmpty {
-                FlowLayout(spacing: 6) {
-                    ForEach(card.scarcityTags, id: \.self) { tag in
-                        PillBadge(
-                            text: tag,
-                            tone: scarcityTone(for: tag),
-                            systemImage: scarcityIcon(for: tag),
-                            compact: true
-                        )
-                    }
                 }
             }
         }
@@ -983,26 +970,6 @@ struct CardShowScannerView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(AppColors.hairline, lineWidth: 0.75)
         }
-    }
-
-    private func scarcityTone(for tag: String) -> BadgeTone {
-        if tag.localizedCaseInsensitiveContains("hall of fame")
-            || tag.localizedCaseInsensitiveContains("rookie")
-            || tag.localizedCaseInsensitiveContains("high series")
-            || tag.localizedCaseInsensitiveContains("icon") {
-            return .gold
-        }
-        if tag.localizedCaseInsensitiveContains("error") || tag.localizedCaseInsensitiveContains("variation") {
-            return .warn
-        }
-        return .info
-    }
-
-    private func scarcityIcon(for tag: String) -> String {
-        if tag.localizedCaseInsensitiveContains("hall of fame") { return "trophy.fill" }
-        if tag.localizedCaseInsensitiveContains("rookie") { return "star.fill" }
-        if tag.localizedCaseInsensitiveContains("high series") { return "flame.fill" }
-        return "sparkles"
     }
 
     // MARK: - Engine Execution Helpers

@@ -8,6 +8,9 @@ pytest.importorskip("cv2")
 
 from card_grading import assess, capture, identify  # noqa: E402
 
+# the check itself: conftest.py stands in for it in every test
+REAL_CHECK_READER = identify.check_reader
+
 FRONT = {"player": "STEVE NICOSIA", "team": "Pirates", "position": "CATCHER"}
 BACK = {"player": "STEVE NICOSIA", "team": "PIRATES\u2014CATCHER", "card_number": "371", "year": "\u00a9 1981",
         "brand": "FLEER CORP., PHILA. PA"}
@@ -302,6 +305,25 @@ def test_a_run_that_ends_early_keeps_what_it_read(tmp_path, monkeypatch):
     assert all(row["card_code"] for row in read_catalogue(library))
 
 
+def test_a_card_that_fails_in_another_way_ends_the_run_and_what_was_read_is_kept(tmp_path, monkeypatch):
+    """Not only a server that is gone ends a run: a look-up in the checklist failed in the middle of one."""
+    library, _ = make_library(tmp_path, cards=4)
+    fake_model(monkeypatch)
+    working = identify._identify_row
+
+    def breaks(row, *args, **more):
+        if row["card_id"] != "box01-0001":
+            raise RuntimeError("bad parameter or other API misuse")
+        return working(row, *args, **more)
+
+    monkeypatch.setattr(identify, "_identify_row", breaks)
+    with pytest.raises(RuntimeError, match="API misuse"):
+        identify.identify_library(library, workers=1)
+    rows = read_catalogue(library)
+    assert [bool(row["card_code"]) for row in rows] == [True, False, False, False]
+    assert not any(row["identify_note"] for row in rows)          # the others are left to be read another time
+
+
 def test_a_server_that_does_not_answer_has_its_questions_passed_on(monkeypatch):
     asked = []
 
@@ -450,3 +472,42 @@ def test_later_cards_of_a_load_are_only_asked_whether_they_lie_as_the_first(tmp_
     # (seven: the answers about a card on its side differ once), and it is read again
     assert upright == 3 * 12 + 3 * 2 + (2 + 1) + (2 + 7)
     assert questions.count(identify.FRONT_PROMPT) == questions.count(identify.BACK_PROMPT) == 8 + 1
+
+
+def test_the_reader_is_asked_whether_it_is_there(monkeypatch):
+    """Before a job reads: a moment for a server that is gone, instead of a timeout for every card."""
+    import http.server
+    import json
+    import threading
+    import time
+
+    class Models(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"data": [{"id": "card-reader"}, {"id": "other"}]}).encode()
+            self.send_response(200 if self.path == "/v1/models" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Models)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    here, gone = f"http://127.0.0.1:{server.server_address[1]}", "http://127.0.0.1:9"
+    try:
+        assert REAL_CHECK_READER(here) == (True, f"{here} answers")
+        reachable, detail = REAL_CHECK_READER(here, "qwen")
+        assert not reachable
+        assert detail == f"{here} answers, but does not offer the model qwen (it offers card-reader, other)"
+        started = time.monotonic()
+        reachable, detail = REAL_CHECK_READER(gone)
+        assert not reachable and detail.startswith(f"{gone} does not answer (") and time.monotonic() - started < 2.5
+        # one of several is enough: the questions of the other are passed on to it
+        reachable, detail = REAL_CHECK_READER(f"{gone}, {here}/")
+        assert reachable and detail.startswith(f"{gone} does not answer (") and detail.endswith(f"; {here} answers")
+        assert REAL_CHECK_READER("") == (False, "no address of a card reader is set")
+        assert REAL_CHECK_READER("localhost:8001")[0] is False
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -77,6 +77,9 @@ RETRY_PAUSE_SECONDS = 2
 SAVE_EVERY = 25
 # after so many cards in a row that no server would read, the run is ended: the servers are gone
 MAX_UNREAD_IN_A_ROW = 8
+# How long a server gets to say that it is there, when it is asked before a run (see ``check_reader``).
+# A server that is gone would otherwise be found out by its questions, one timeout after another
+READER_CHECK_SECONDS = 2.0
 
 # The columns that are added to the catalogue. ``read_by`` says "hand" of a card whose year, maker,
 # number or player you put right yourself: reading the cards again leaves such a card alone
@@ -166,6 +169,45 @@ _turns: dict[str, itertools.cycle] = {}
 def _servers(url: str) -> list[str]:
     """The servers of ``url``: several are separated by commas."""
     return [part.strip().rstrip("/") for part in url.split(",") if part.strip()]
+
+
+def _check_server(server: str, model: str, timeout: float) -> tuple[bool, str]:
+    """Whether one model server answers and offers ``model``, and what was found, in words."""
+    if urllib.parse.urlsplit(server).scheme not in ("http", "https"):
+        return False, f"{server}: the address must start with http:// or https://"
+    try:
+        with urllib.request.urlopen(server + "/v1/models", timeout=timeout) as response:
+            listed = json.load(response)
+        offered = [str(entry.get("id") or "") for entry in listed["data"]]
+    except urllib.error.HTTPError as error:
+        if error.code >= 500:   # what stands in front of the server answers that the server is not there
+            return False, f"{server} answers with an error ({error.code})"
+        # something is there, and does not list its models: the cards will show whether it reads them
+        return True, f"{server} answers (it does not list its models: {error.code})"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        reason = getattr(error, "reason", None) or error
+        return False, f"{server} does not answer ({getattr(reason, 'strerror', None) or reason})"
+    if model not in offered:
+        return False, (f"{server} answers, but does not offer the model {model}"
+                       + (f" (it offers {', '.join(offered)})" if offered else ""))
+    return True, f"{server} answers"
+
+
+def check_reader(url: str, model: str = DEFAULT_MODEL, timeout: float = READER_CHECK_SECONDS) -> tuple[bool, str]:
+    """Whether the cards can be read now: whether a model server of ``url`` answers and offers ``model``.
+
+    Returns that, and what was found of every server, in words. Every server is asked for the
+    models that it offers, all at the same time, and gets ``timeout`` seconds to answer: this is
+    what a job asks before it starts to read, so that a server that is gone costs a moment, not
+    a timeout for every card. One server that answers is enough: the questions of the others
+    are passed on to it (see ``_ask``).
+    """
+    servers = _servers(url)
+    if not servers:
+        return False, "no address of a card reader is set"
+    with ThreadPoolExecutor(max_workers=len(servers)) as pool:
+        found = list(pool.map(lambda server: _check_server(server, model, timeout), servers))
+    return any(answers for answers, _ in found), "; ".join(detail for _, detail in found)
 
 
 def _next_server(url: str) -> str:
@@ -622,7 +664,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     What is read is added to the catalogue as the run goes (to the catalogue as it is then: cards
     may be scanned and worked on meanwhile), so a run that ends early keeps what it read and the
     next run goes on where it stopped. A card that no server would read is left for the next run;
-    when the servers are gone, the run ends with an ``IdentifyError``. ``say`` is told how far the
+    when the servers are gone, the run ends with an ``IdentifyError``. Anything else that goes wrong
+    with a card ends the run as well, with that error, after what the other cards gave has been
+    saved. ``say`` is told how far the
     run is, and ``stop`` is asked now and then whether to end it. ``redo`` reads cards again,
     but not those that you put right yourself.
 
@@ -728,6 +772,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     in_a_row = 0
     # set to end the run early: the cards that are being read are finished, the others are passed over
     ending = threading.Event()
+    # what went wrong with a card other than a server that did not answer: it ends the run, once what
+    # the other cards gave has been saved
+    failure: Exception | None = None
 
     def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, bool, str] | None:
         if ending.is_set():
@@ -743,9 +790,15 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             cards = {pool.submit(read_card_of, row, likely(row) if rows_of_step is later else None): row
                      for row in rows_of_step}
             for card in as_completed(cards):
-                if card.result() is None:
+                try:
+                    outcome = card.result()
+                except Exception as error:   # noqa: BLE001 - whatever it is, the cards that were read are kept
+                    failure = failure or error
+                    ending.set()
                     continue
-                result, turned, problem = card.result()
+                if outcome is None:
+                    continue
+                result, turned, problem = outcome
                 card_id = cards[card]["card_id"]
                 if result is None:
                     unread.append(problem)
@@ -765,6 +818,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         ending.set()
         pool.shutdown(wait=True)
         current = save(pending, last=True)
+    if failure is not None:
+        raise failure
 
     alerts = [row for row in current if row.get(ALERT_COLUMN) and (batch is None or row["batch"] == batch)]
     if unread:

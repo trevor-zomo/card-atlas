@@ -180,3 +180,81 @@ def test_mid_grade_psa6_and_psa7_judging_and_legacy_guide_compat():
     }]
     result = prices.guide_prices(JACKSON, legacy_entries)
     assert (result["price_psa6"], result["price_psa7"], result["price_psa8"]) == ("", "", "10.00")
+
+
+def mini_set(cards=40):
+    """The lines of a guide for a set whose cards sell for 30 times their ungraded price in grade 9."""
+    return [{"year": "1975", "brand": "TOPPS MINI", "card_number": str(number), "player": f"PLAYER {number}",
+             "price_ungraded": "2.00", "price_psa8": "", "price_psa9": "60.00", "price_psa10": "240.00",
+             "source": "", "as_of": ""} for number in range(1, cards + 1)]
+
+
+def test_a_grade_9_price_far_beyond_what_is_usual_in_its_set_is_not_applied(tmp_path):
+    """Cesar Cedeno #590 of 1975 Topps Mini: $2.38 ungraded, $1,495 in grade 9; the set's middle is 34 times."""
+    cedeno = {"year": "1975", "brand": "TOPPS MINI", "card_number": "590", "player": "CESAR CEDENO",
+              "price_ungraded": "2.38", "price_psa8": "", "price_psa9": "1495.00", "price_psa10": "1794.00",
+              "source": "", "as_of": ""}
+    aaron = cedeno | {"card_number": "660", "player": "HANK AARON", "price_ungraded": "17.27", "price_psa8": "450.00",
+                      "price_psa9": "3125.01", "price_psa10": ""}
+    guide = [*mini_set(), cedeno, aaron]
+    card = {"card_code": "1975-TOPPSMINI-590-CEDENO", "year": "1975", "brand": "TOPPS MINI", "card_number": "590",
+            "player": "CESAR CEDENO"}
+
+    found = prices.guide_prices(card, guide)
+    assert (found["price_ungraded"], found["price_psa9"], found["price_psa10"]) == ("2.38", "", "")
+    assert found["price_note"] == (
+        "the guide's grade 9 price of $1,495.00 is left out, and its PSA 10 price of $1,794.00 with it: it is 628 "
+        "times the ungraded price ($2.38), where a card of this set sells for 30 times in the middle")
+    assert found["price_product"].startswith("price guide: CESAR CEDENO #590")
+    # with its only graded price gone, nothing is said of grading it: neither a gain nor a long shot
+    priced = card | found
+    assert prices.grading_gain(priced, 25) is None and prices.long_shot(priced) is None
+    assert prices.grading_note(priced) == "the guide has only an ungraded price for this card"
+
+    # a star whose 9 is dear, though not beyond ten times what is usual, keeps it (181 times, where 300 is the bound)
+    kept = prices.guide_prices(card | {"card_code": "1975-TOPPSMINI-660-AARON", "card_number": "660",
+                                       "player": "HANK AARON"}, guide)
+    assert (kept["price_psa8"], kept["price_psa9"], kept["price_note"]) == ("450.00", "3125.01", "")
+    # the bound is the set's own: in a set whose 9s are scarce (1971 Topps: 191 times) the same multiple is usual
+    scarce = [entry | {"year": "1971", "brand": "TOPPS", "price_psa9": "400.00"} for entry in mini_set()]
+    munson = cedeno | {"year": "1971", "brand": "TOPPS", "card_number": "590"}
+    assert prices.guide_prices(card | {"year": "1971", "brand": "TOPPS"}, [*scarce, munson])["price_psa9"] == "1495.00"
+    # ... and a guide that lists too few cards of a set to say what is usual leaves the price alone
+    assert prices.guide_prices(card, [*mini_set(cards=20), cedeno])["price_psa9"] == "1495.00"
+    assert pricedb_multiple(mini_set()) == 30.0 and pricedb_multiple(mini_set(cards=29)) is None
+
+    # in the library: the guide keeps its line, the card does not get the price, and what was typed in stays
+    typed = card | {"card_id": "box02-0064", "batch": "box02", "position": "2", "price_psa9": "1495.00",
+                    "price_product": prices.BY_HAND}
+    library = make_library(tmp_path, [card | {"card_id": "box02-0038", "batch": "box02", "position": "1"}, typed])
+    with open(library / prices.GUIDE_FILE, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=prices.GUIDE_COLUMNS, restval="")
+        writer.writeheader()
+        writer.writerows(guide)
+    prices.price_library(library)
+    looked_up, by_hand = catalogue(library)
+    assert (looked_up["price_ungraded"], looked_up["price_psa9"], looked_up["price_psa10"]) == ("2.38", "", "")
+    assert "is left out" in looked_up["price_note"] and by_hand["price_psa9"] == "1495.00"
+    assert "CESAR CEDENO,2.38,,,,1495.00,1794.00" in (library / prices.GUIDE_FILE).read_text()
+
+
+def pricedb_multiple(entries):
+    from card_grading import pricedb
+    return pricedb.grade9_multiple(entries)
+
+
+def test_why_nothing_is_said_of_grading_a_card_that_has_prices():
+    older = {"year": "1975", "price_ungraded": "2.00", "price_psa9": "60.00"}
+    # judged as an 8 at most, and the guide has no price for an 8: its 9 is a long shot, not what it is judged by
+    assert prices.judged_grade(older) is None and prices.long_shot(older) == (9, 60.0)
+    assert prices.grading_note(older) == "the guide has no PSA 8 price, the grade a card of before 1980 is judged by"
+    assert prices.grading_note(older | {"price_psa8": "20.00"}) == ""
+    assert prices.grading_note({"year": "1981", "price_ungraded": "2.00", "price_psa10": "90.00"}) == (
+        "the guide has no PSA 9 price, the highest grade that a card is judged by")
+    # the scans rule the grades out that the guide has prices for
+    worn = older | {"price_psa8": "20.00", "centering_worst": "52", "condition_grade": "6"}
+    assert prices.grading_note(worn) == (
+        "its scans allow a PSA 6 at most, and the guide has no price for that grade or a lower one")
+    assert prices.grading_note({"year": "1981", "price_ungraded": "2.00"}) == (
+        "the guide has only an ungraded price for this card")
+    assert prices.grading_note({"year": "1981"}) == ""                          # no prices: nothing to explain

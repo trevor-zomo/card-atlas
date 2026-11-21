@@ -20,56 +20,6 @@ private struct ErrorEnvelope: Decodable {
     let error: String?
 }
 
-private struct JobOrWrapped: Decodable {
-    let job: JobStatus
-
-    init(from decoder: Decoder) throws {
-        if let wrapped = try? decoder.container(keyedBy: CodingKeys.self),
-           let inner = try? wrapped.decode(JobStatus.self, forKey: .job) {
-            self.job = inner
-            return
-        }
-        self.job = try JobStatus(from: decoder)
-    }
-
-    enum CodingKeys: String, CodingKey { case job }
-}
-
-private struct AIConfigOrWrapped: Decodable {
-    let config: AIConfigDTO
-
-    init(from decoder: Decoder) throws {
-        if let wrapped = try? decoder.container(keyedBy: CodingKeys.self),
-           let inner = try? wrapped.decode(AIConfigDTO.self, forKey: .config) {
-            self.config = inner
-            return
-        }
-        self.config = try AIConfigDTO(from: decoder)
-    }
-
-    enum CodingKeys: String, CodingKey { case config }
-}
-
-private struct EmbeddingStatsOrWrapped: Decodable {
-    let stats: EmbeddingStatsDTO
-
-    init(from decoder: Decoder) throws {
-        if let wrapped = try? decoder.container(keyedBy: CodingKeys.self) {
-            if let inner = try? wrapped.decode(EmbeddingStatsDTO.self, forKey: .embeddings) {
-                self.stats = inner
-                return
-            }
-            if let inner = try? wrapped.decode(EmbeddingStatsDTO.self, forKey: .stats) {
-                self.stats = inner
-                return
-            }
-        }
-        self.stats = try EmbeddingStatsDTO(from: decoder)
-    }
-
-    enum CodingKeys: String, CodingKey { case embeddings, stats }
-}
-
 public struct ChangedResponse: Codable, Sendable {
     public let changed: Int
 }
@@ -230,6 +180,15 @@ public struct APIClient: Sendable {
         return try JSONDecoder().decode(JobStatus.self, from: data)
     }
 
+    /// The card reader as the server sees it. With `refresh` the server checks it now.
+    public func fetchReader(refresh: Bool) async throws -> ReaderStatus {
+        try await sendJSON(
+            path: "/api/reader",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : [],
+            timeout: 30
+        )
+    }
+
     public func fetchScanners() async throws -> ScannersResponse {
         try await sendJSON(path: "/api/scanners", timeout: 20)
     }
@@ -335,58 +294,6 @@ public struct APIClient: Sendable {
         return (data, http.value(forHTTPHeaderField: "ETag"))
     }
 
-    private func fetchBinaryImageData(
-        path: String,
-        etag: String? = nil,
-        errorLabel: String
-    ) async throws -> (data: Data?, etag: String?) {
-        var req = try makeRequest(path: path)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch {
-            throw APIError.networkError(error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.networkError("Invalid \(errorLabel.lowercased()) response")
-        }
-        if http.statusCode == 304 {
-            return (nil, etag)
-        }
-        guard (200 ..< 300).contains(http.statusCode) else {
-            throw APIError.httpError(http.statusCode, "\(errorLabel) unavailable (HTTP \(http.statusCode))")
-        }
-        return (data, http.value(forHTTPHeaderField: "ETag"))
-    }
-
-    public func fetchHeatmapImageData(
-        cardId: String,
-        side: String,
-        etag: String? = nil
-    ) async throws -> (data: Data?, etag: String?) {
-        let encodedSide = side.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? side
-        return try await fetchBinaryImageData(
-            path: "/image/heatmap/\(Self.encodedCardId(cardId))/\(encodedSide)",
-            etag: etag,
-            errorLabel: "Surface heatmap"
-        )
-    }
-
-    public func fetchSurfaceReliefImageData(
-        cardId: String,
-        etag: String? = nil
-    ) async throws -> (data: Data?, etag: String?) {
-        try await fetchBinaryImageData(
-            path: "/image/surface_relief/\(Self.encodedCardId(cardId))",
-            etag: etag,
-            errorLabel: "Surface relief map"
-        )
-    }
-
     // MARK: - Card Edits
 
     public func updateCard(_ cardId: String, changes: [String: String]) async throws -> Card {
@@ -452,9 +359,7 @@ public struct APIClient: Sendable {
         fullArea: Bool,
         flip: Bool,
         singleSided: Bool,
-        secondLook: Bool,
-        url: String,
-        model: String
+        secondLook: Bool
     ) async throws -> JobStatus {
         var payload: [String: Any] = [
             "batch": batch,
@@ -463,8 +368,6 @@ public struct APIClient: Sendable {
             "flip": flip,
             "single_sided": singleSided,
             "second_look": secondLook,
-            "url": url,
-            "model": model,
         ]
         if let device, !device.isEmpty {
             payload["device"] = device
@@ -476,9 +379,7 @@ public struct APIClient: Sendable {
         batch: String,
         folder: String,
         singleSided: Bool,
-        secondLook: Bool,
-        url: String,
-        model: String
+        secondLook: Bool
     ) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/import",
@@ -488,8 +389,6 @@ public struct APIClient: Sendable {
                 "folder": folder,
                 "single_sided": singleSided,
                 "second_look": secondLook,
-                "url": url,
-                "model": model,
             ]
         )
     }
@@ -498,17 +397,13 @@ public struct APIClient: Sendable {
         batch: String,
         cards: [CardUploadItem],
         singleSided: Bool = false,
-        secondLook: Bool = false,
-        url: String = "",
-        model: String = ""
+        secondLook: Bool = false
     ) async throws -> JobStatus {
         struct UploadBody: Encodable {
             let batch: String
             let cards: [CardUploadItem]
             let single_sided: Bool
             let second_look: Bool
-            let url: String
-            let model: String
         }
         return try await sendEncodable(
             path: "/api/upload",
@@ -516,19 +411,17 @@ public struct APIClient: Sendable {
                 batch: batch,
                 cards: cards,
                 single_sided: singleSided,
-                second_look: secondLook,
-                url: url,
-                model: model
+                second_look: secondLook
             ),
             timeout: 120
         )
     }
 
-    public func retryFailedScan(name: String, batch: String, url: String, model: String) async throws -> JobStatus {
+    public func retryFailedScan(name: String, batch: String) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/failed_scans/retry",
             method: "POST",
-            bodyDict: ["name": name, "batch": batch, "url": url, "model": model]
+            bodyDict: ["name": name, "batch": batch]
         )
     }
 
@@ -536,24 +429,36 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/failed_scans/delete", method: "POST", bodyDict: ["name": name])
     }
 
-    public func startProcess(url: String, model: String, redo: Bool, batch: String) async throws -> JobStatus {
+    // Which card reader is asked is the server's setting (reader_url, reader_model): no request names one.
+
+    public func startProcess(redo: Bool, batch: String) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/process",
             method: "POST",
-            bodyDict: ["url": url, "model": model, "redo": redo, "batch": batch]
+            bodyDict: ["redo": redo, "batch": batch]
         )
     }
 
-    public func startIdentify(url: String, model: String, redo: Bool, batch: String) async throws -> JobStatus {
+    /// Reads, checks and prices the unread cards of every box: the server's answer to an empty body.
+    public func startProcessUnread() async throws -> JobStatus {
+        try await sendJSON(path: "/api/process", method: "POST")
+    }
+
+    public func startIdentify(redo: Bool, batch: String) async throws -> JobStatus {
         try await sendJSON(
             path: "/api/identify",
             method: "POST",
-            bodyDict: ["url": url, "model": model, "redo": redo, "batch": batch]
+            bodyDict: ["redo": redo, "batch": batch]
         )
     }
 
+    /// Measures condition. Without a box it covers every box; with `redo` it measures cards again.
     public func startAssess(batch: String, redo: Bool) async throws -> JobStatus {
-        try await sendJSON(path: "/api/assess", method: "POST", bodyDict: ["batch": batch, "redo": redo])
+        var payload: [String: Any] = ["redo": redo]
+        if !batch.isEmpty {
+            payload["batch"] = batch
+        }
+        return try await sendJSON(path: "/api/assess", method: "POST", bodyDict: payload)
     }
 
     public func startPrices(redo: Bool) async throws -> JobStatus {
@@ -582,117 +487,5 @@ public struct APIClient: Sendable {
 
     public func cancelJob() async throws -> JobStatus {
         try await sendJSON(path: "/api/cancel", method: "POST")
-    }
-
-    // MARK: - AI Deep Inspect, Surface Sweep, Embeddings & Local AI
-
-    public func fetchAIInspection(_ cardId: String) async throws -> AIInspectionResponse {
-        try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/ai_inspect", timeout: 30)
-    }
-
-    public func runAIInspection(_ cardId: String, force: Bool = false) async throws -> AIInspectionResponse {
-        try await sendJSON(
-            path: "/api/card/\(Self.encodedCardId(cardId))/ai_inspect",
-            method: "POST",
-            bodyDict: ["force": force],
-            timeout: 150
-        )
-    }
-
-    public func startBatchAIInspect(
-        minScore: Int? = nil,
-        limit: Int? = nil,
-        force: Bool = false,
-        box: String = ""
-    ) async throws -> JobStatus {
-        var payload: [String: Any] = ["force": force]
-        if let minScore { payload["min_score"] = minScore }
-        if let limit { payload["limit"] = limit }
-        if !box.isEmpty { payload["box"] = box }
-        let res: JobOrWrapped = try await sendJSON(
-            path: "/api/ai/batch_inspect",
-            method: "POST",
-            bodyDict: payload
-        )
-        return res.job
-    }
-
-    public func submitSurfaceSweep(cardId: String, frames: [Data]) async throws -> SurfaceSweepResponse {
-        struct SweepBody: Encodable {
-            let frames: [String]
-        }
-        return try await sendEncodable(
-            path: "/api/card/\(Self.encodedCardId(cardId))/surface_sweep",
-            body: SweepBody(frames: frames.map { $0.base64EncodedString() }),
-            timeout: 120
-        )
-    }
-
-    public func fetchEmbeddingStats() async throws -> EmbeddingStatsDTO {
-        let res: EmbeddingStatsOrWrapped = try await sendJSON(path: "/api/embeddings/stats", timeout: 15)
-        return res.stats
-    }
-
-    public func startEmbeddingIndex(force: Bool = false, sync: Bool = false) async throws -> JobStatus {
-        let res: JobOrWrapped = try await sendJSON(
-            path: "/api/embeddings/index",
-            method: "POST",
-            bodyDict: ["force": force, "sync": sync],
-            timeout: sync ? 120 : 20
-        )
-        return res.job
-    }
-
-    public func fetchSimilarCards(_ cardId: String, topK: Int = 6) async throws -> [SimilarCardMatch] {
-        let res: SimilarCardsResponse = try await sendJSON(
-            path: "/api/card/\(Self.encodedCardId(cardId))/similar",
-            query: [URLQueryItem(name: "top_k", value: String(topK))],
-            timeout: 25
-        )
-        return res.matches
-    }
-
-    public func searchSimilarByImage(_ imageData: Data, topK: Int = 6) async throws -> [SimilarCardMatch] {
-        struct SearchBody: Encodable {
-            let image_b64: String
-            let top_k: Int
-        }
-        let res: SimilarCardsResponse = try await sendEncodable(
-            path: "/api/embeddings/search",
-            body: SearchBody(image_b64: imageData.base64EncodedString(), top_k: topK),
-            timeout: 30
-        )
-        return res.matches
-    }
-
-    public func verifyPhysicalDuplicate(
-        cardId: String,
-        otherCardId: String? = nil
-    ) async throws -> DuplicateVerifyResponse {
-        let payload: [String: Any]
-        if let otherCardId, !otherCardId.isEmpty {
-            payload = ["card_id_a": cardId, "card_id_b": otherCardId]
-        } else {
-            payload = ["card_id": cardId]
-        }
-        return try await sendJSON(
-            path: "/api/duplicates/verify",
-            method: "POST",
-            bodyDict: payload,
-            timeout: 45
-        )
-    }
-
-    public func fetchAIStatus() async throws -> AIStatusResponse {
-        try await sendJSON(path: "/api/ai/status", timeout: 15)
-    }
-
-    public func saveAIConfig(_ config: AIConfigDTO) async throws -> AIConfigDTO {
-        let res: AIConfigOrWrapped = try await sendEncodable(
-            path: "/api/ai/config",
-            body: config,
-            timeout: 15
-        )
-        return res.config
     }
 }

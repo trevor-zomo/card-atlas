@@ -116,6 +116,14 @@ class _Guide:
         for entry in entries:
             self.cards.setdefault(_key(entry), []).append(entry)
         self.sets = {key[:2] for key in self.cards}
+        self._multiples: dict[tuple[str, str], float | None] = {}
+
+    def grade9_multiple(self, set_key: tuple[str, str]) -> float | None:
+        """What a card of a set usually sells for in grade 9, as a multiple of ungraded (as the database has it)."""
+        if set_key not in self._multiples:
+            self._multiples[set_key] = pricedb.grade9_multiple(
+                [entry for key, listed in self.cards.items() if key[:2] == set_key for entry in listed])
+        return self._multiples[set_key]
 
 
 def _amount(text: str) -> str:
@@ -189,6 +197,17 @@ def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
         notes.append(NOTE_NO_PRICES)
     if not certain:
         notes.append(NOTE_BY_NUMBER)
+    # A grade 9 price far beyond what a 9 sells for in this set is one freak sale, not what the card is worth:
+    # it is not applied (see ``pricedb.MAX_GRADE9_FACTOR``). The guide keeps its line, and the note the figures
+    ungraded, grade9 = _price(result, "price_ungraded"), _price(result, "price_psa9")
+    usual = guide.grade9_multiple(key[:2]) if ungraded > 0 and grade9 > 0 else None
+    if usual and grade9 / ungraded > pricedb.MAX_GRADE9_FACTOR * usual:
+        notes.append(f"the guide's grade 9 price of ${grade9:,.2f} is left out"
+                     + (f", and its PSA 10 price of ${_price(result, 'price_psa10'):,.2f} with it"
+                        if result["price_psa10"] else "")
+                     + f": it is {grade9 / ungraded:,.0f} times the ungraded price (${ungraded:,.2f}), where a card "
+                       f"of this set sells for {usual:,.0f} times in the middle")
+        result["price_psa9"] = result["price_psa10"] = ""
     result["price_note"] = "; ".join(notes)
     return result
 
@@ -299,6 +318,24 @@ def grading_gain(row: dict, fee: float) -> float | None:
     """
     judged = judged_grade(row)
     return None if judged is None else judged[1] - _price(row, "price_ungraded") - fee
+
+
+def grading_note(row: dict) -> str:
+    """Why nothing is said of what grading a card earns, although the card has prices. Empty otherwise.
+
+    That is a card without a price in the grade that it is judged by, nor in a lower one (see
+    ``judged_grade``): the guide gives a card of before 1980 a grade 9 price only, say.
+    """
+    if judged_grade(row) is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
+        return ""
+    if best_grade(row) is None:
+        return "the guide has only an ungraded price for this card"
+    highest, allowed = max_judged_grade(row), ruled_out_above(row)
+    if allowed < highest and any(_price(row, GRADED_FIELDS[grade]) > 0 for grade in GRADED_FIELDS if grade <= highest):
+        return f"its scans allow a PSA {allowed} at most, and the guide has no price for that grade or a lower one"
+    if highest == MAX_JUDGED_GRADE_OLDER:
+        return f"the guide has no PSA {highest} price, the grade a card of before {OLDER_BEFORE_YEAR} is judged by"
+    return f"the guide has no PSA {highest} price, the highest grade that a card is judged by"
 
 
 def long_shot_gain(row: dict, fee: float) -> float | None:
