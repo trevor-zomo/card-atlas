@@ -32,13 +32,11 @@
 		<string>_cardgrading._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Card Grading uses your camera to scan trading cards, run offline Card Show matching, and capture raking-light surface sweeps.</string>
+	<string>Card Grading uses your camera to scan trading cards and run offline Card Show matching.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Card Grading finds your Mac on local Wi-Fi to sync cards, prices, set checklists, and trigger feeder scans.</string>
-	<key>NSMotionUsageDescription</key>
-	<string>Card Grading uses device tilt sensors to guide photometric raking-light surface inspection angles.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Card Grading lets you pick existing card photos for library upload, offline Card Show scanning, and raking-light surface sweeps.</string>
+	<string>Card Grading lets you pick existing card photos for library upload and offline Card Show scanning.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

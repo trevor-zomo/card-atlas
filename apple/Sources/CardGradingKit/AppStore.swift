@@ -136,10 +136,8 @@ public final class AppStore: ObservableObject {
         didSet { defaults.set(backupFolder, forKey: Keys.backupFolder) }
     }
 
-    // MARK: - AI Engine & On-Device Vision State
+    // MARK: - On-Device Vision State
 
-    @Published public private(set) var aiStatus: AIStatusResponse?
-    @Published public private(set) var isLoadingAIStatus: Bool = false
     @Published public private(set) var visionIndexStats: OnDeviceIndexStats = .empty
     @Published public private(set) var isIndexingVision: Bool = false
     @Published public private(set) var visionIndexProgress: (done: Int, total: Int)?
@@ -209,44 +207,12 @@ public final class AppStore: ObservableObject {
         state.cards.filter { !CardLogic.isRescan($0) }
     }
 
-    private static let rareFindTags: Set<String> = [
-        "High Series SP",
-        "Rookie",
-        "Hall of Fame",
-        "All-Time Icon",
-        "Variation / Error",
-    ]
-
-    public var topOpportunities: [Card] {
-        keptCards
-            .filter { $0.opportunityScore >= 30 }
-            .sorted { a, b in
-                if a.opportunityScore != b.opportunityScore {
-                    return a.opportunityScore > b.opportunityScore
-                }
-                return CardLogic.worth(a) > CardLogic.worth(b)
-            }
-    }
-
     public var submissionQueueCards: [Card] {
         keptCards.filter { CardLogic.triageStatus(of: $0) == .submit }
     }
 
     public var rescanQueueCards: [Card] {
         keptCards.filter { CardLogic.triageStatus(of: $0) == .rescan600 }
-    }
-
-    public var rareFindsCards: [Card] {
-        keptCards
-            .filter { card in
-                card.scarcityTags.contains(where: Self.rareFindTags.contains)
-            }
-            .sorted { a, b in
-                if a.opportunityScore != b.opportunityScore {
-                    return a.opportunityScore > b.opportunityScore
-                }
-                return CardLogic.worth(a) > CardLogic.worth(b)
-            }
     }
 
     public var submissionSummary: SubmissionSummary {
@@ -267,7 +233,6 @@ public final class AppStore: ObservableObject {
 
     private static func estimatedGradedPrice(for card: Card) -> Double {
         if let p = Double(card.judgedPrice), p > 0 { return p }
-        if let p = Double(card.upsidePrice), p > 0 { return p }
         if let p = Double(card.longPrice), p > 0 { return p }
         if let best = CardLogic.bestPricedGrade(card) {
             switch best {
@@ -816,7 +781,6 @@ public final class AppStore: ObservableObject {
             let path = side == "front" ? updated.frontFile : updated.backFile
             if !path.isEmpty { await cache.invalidateImage(relativePath: path) }
             await invalidateCornerImages(cardId: cardId, sides: [side])
-            await cache.invalidateImage(relativePath: Self.heatmapCacheKey(cardId: cardId, side: side))
             imageVersions[cardId, default: 0] += 1
             replaceCard(updated)
             if CardLogic.isRescan(updated) || state.cards.contains(where: { $0.sameAs == cardId && CardLogic.isRescan($0) }) {
@@ -834,8 +798,6 @@ public final class AppStore: ObservableObject {
             if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: updated.frontFile) }
             if !updated.backFile.isEmpty { await cache.invalidateImage(relativePath: updated.backFile) }
             await invalidateCornerImages(cardId: cardId, sides: ["front", "back"])
-            await cache.invalidateImage(relativePath: Self.heatmapCacheKey(cardId: cardId, side: "front"))
-            await cache.invalidateImage(relativePath: Self.heatmapCacheKey(cardId: cardId, side: "back"))
             imageVersions[cardId, default: 0] += 1
             await refresh()
         } catch {
@@ -1004,206 +966,7 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - AI Deep Inspection, Heatmaps, Surface Sweep & Visual Search
-
-    private static func heatmapCacheKey(cardId: String, side: String) -> String {
-        "heatmap/\(cardId)/\(side)"
-    }
-
-    private static func reliefCacheKey(cardId: String) -> String {
-        "relief/\(cardId)"
-    }
-
-    public func loadAIInspection(cardId: String) async -> AIInspectionResponse? {
-        guard !cardId.isEmpty, let client, connectionStatus.isOnline else { return nil }
-        do {
-            return try await client.fetchAIInspection(cardId)
-        } catch {
-            return nil
-        }
-    }
-
-    public func runAIDeepInspect(cardId: String, force: Bool = false) async -> AIInspectionResponse? {
-        guard !cardId.isEmpty else { return nil }
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac for AI Deep Inspect")
-            return nil
-        }
-        do {
-            let response = try await client.runAIInspection(cardId, force: force)
-            await refresh()
-            if let mode = response.report?.mode {
-                showToast(mode == "vlm" ? "AI Deep Inspect complete" : "Surface pre-scan complete (offline CV)")
-            }
-            return response
-        } catch {
-            showToast(error.localizedDescription)
-            return nil
-        }
-    }
-
-    public func loadHeatmap(cardId: String, side: String, forceRefresh: Bool = false) async -> Data? {
-        guard !cardId.isEmpty else { return nil }
-        let key = Self.heatmapCacheKey(cardId: cardId, side: side)
-        let cached = await cache.cachedImage(relativePath: key, width: nil)
-        if !forceRefresh, let cached, !connectionStatus.isOnline {
-            return cached.data
-        }
-        guard let client else { return cached?.data }
-        do {
-            let fetched = try await client.fetchHeatmapImageData(
-                cardId: cardId,
-                side: side,
-                etag: forceRefresh ? nil : cached?.etag
-            )
-            if let data = fetched.data {
-                await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: nil)
-                return data
-            }
-            return cached?.data
-        } catch {
-            return cached?.data
-        }
-    }
-
-    public func loadSurfaceRelief(cardId: String, forceRefresh: Bool = false) async -> Data? {
-        guard !cardId.isEmpty else { return nil }
-        let key = Self.reliefCacheKey(cardId: cardId)
-        let cached = await cache.cachedImage(relativePath: key, width: nil)
-        if !forceRefresh, let cached, !connectionStatus.isOnline {
-            return cached.data
-        }
-        guard let client else { return cached?.data }
-        do {
-            let fetched = try await client.fetchSurfaceReliefImageData(
-                cardId: cardId,
-                etag: forceRefresh ? nil : cached?.etag
-            )
-            if let data = fetched.data {
-                await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: nil)
-                return data
-            }
-            return cached?.data
-        } catch {
-            return cached?.data
-        }
-    }
-
-    public func submitSurfaceSweep(
-        cardId: String,
-        frames: [Data]
-    ) async throws -> (response: SurfaceSweepResponse, reliefImageData: Data?) {
-        guard let client, connectionStatus.isOnline else {
-            throw APIError.networkError("Connect to your Mac server to analyze raking-light surface frames.")
-        }
-        let response = try await client.submitSurfaceSweep(cardId: cardId, frames: frames)
-        let reliefKey = Self.reliefCacheKey(cardId: cardId)
-        await cache.invalidateImage(relativePath: reliefKey)
-        let reliefData = await loadSurfaceRelief(cardId: cardId, forceRefresh: true)
-        if let idx = state.cards.firstIndex(where: { $0.cardId == cardId }) {
-            state.cards[idx].hasSurfaceRelief = true
-        }
-        await refresh()
-        showToast("Raking-light surface sweep saved")
-        return (response, reliefData)
-    }
-
-    public func verifyPhysicalDuplicate(
-        cardId: String,
-        otherCardId: String? = nil
-    ) async -> DuplicateVerifyResponse? {
-        guard !cardId.isEmpty else { return nil }
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to verify physical copy")
-            return nil
-        }
-        do {
-            return try await client.verifyPhysicalDuplicate(cardId: cardId, otherCardId: otherCardId)
-        } catch {
-            showToast(error.localizedDescription)
-            return nil
-        }
-    }
-
-    public func loadSimilarCards(cardId: String, topK: Int = 6) async -> [SimilarCardMatch] {
-        guard !cardId.isEmpty, let client, connectionStatus.isOnline else { return [] }
-        do {
-            return try await client.fetchSimilarCards(cardId, topK: topK)
-        } catch {
-            showToast(error.localizedDescription)
-            return []
-        }
-    }
-
-    public func refreshAIStatus(notify: Bool = false) async {
-        guard let client, connectionStatus.isOnline else { return }
-        isLoadingAIStatus = true
-        defer { isLoadingAIStatus = false }
-        do {
-            aiStatus = try await client.fetchAIStatus()
-            if notify {
-                showToast("AI engine status refreshed")
-            }
-        } catch {
-            if notify {
-                showToast(error.localizedDescription)
-            }
-        }
-    }
-
-    public func saveAIConfig(_ config: AIConfigDTO) async -> Bool {
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to save AI settings")
-            return false
-        }
-        do {
-            let saved = try await client.saveAIConfig(config)
-            if var current = aiStatus {
-                current.config = saved
-                aiStatus = current
-            }
-            if !saved.url.isEmpty {
-                modelURL = saved.url
-            }
-            if !saved.model.isEmpty {
-                modelName = saved.model
-            }
-            showToast("AI engine configuration saved")
-            return true
-        } catch {
-            showToast(error.localizedDescription)
-            return false
-        }
-    }
-
-    public func startBatchAIInspect(minScore: Int = 35, limit: Int = 25, force: Bool = false) async {
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to batch inspect")
-            return
-        }
-        do {
-            updateJob(try await client.startBatchAIInspect(
-                minScore: minScore,
-                limit: limit,
-                force: force,
-                box: toolsBatch
-            ))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
-    public func startEmbeddingIndex(force: Bool = false) async {
-        guard let client, connectionStatus.isOnline else {
-            showToast("Offline — connect to your Mac to build visual index")
-            return
-        }
-        do {
-            updateJob(try await client.startEmbeddingIndex(force: force, sync: false))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
+    // MARK: - On-Device Vision Index (Card Show Mode)
 
     public func refreshVisionIndexStats() async {
         visionIndexStats = await visionEngine.stats(for: keptCards, cache: cache)

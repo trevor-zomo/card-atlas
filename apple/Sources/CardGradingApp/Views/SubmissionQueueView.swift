@@ -194,8 +194,8 @@ struct SubmissionQueueView: View {
                 } description: {
                     Text("Open any card in Discover or Cards and tap PSA Submit to build your grading submission order.")
                 } actions: {
-                    Button("Browse Top Opportunities") {
-                        store.showCards(filter: .opportunities, sort: .opportunity)
+                    Button("Browse Worth Grading") {
+                        store.showCards(filter: .worth, sort: .gradingGain)
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
@@ -281,7 +281,6 @@ struct SubmissionQueueView: View {
 
     private func queueCardRow(card: Card, allIds: [String], mode: QueueTab) -> some View {
         let netGain = CardLogic.gain(card, settings: store.state.settings)
-        let upsideVal = Double(card.upsidePrice) ?? 0
 
         return HStack(spacing: 12) {
             Button {
@@ -329,12 +328,6 @@ struct SubmissionQueueView: View {
                                     PillBadge(
                                         text: "\(CollectorStyle.signedMoney(g, compact: true)) net",
                                         tone: g >= 0 ? .good : .alert,
-                                        compact: true
-                                    )
-                                } else if upsideVal > 0 && !card.upsideGrade.isEmpty {
-                                    PillBadge(
-                                        text: "PSA \(card.upsideGrade) \(CollectorStyle.compactMoney(upsideVal))",
-                                        tone: .gold,
                                         compact: true
                                     )
                                 }

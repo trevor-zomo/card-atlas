@@ -84,24 +84,21 @@ func testCardLogicParity() {
     print("  [ok] testCardLogicParity")
 }
 
-func testOpportunityTriageAndValueLadder() throws {
+func testTriageAndValueLadder() throws {
     let settings = LibrarySettings(fee: 25, minGain: 50, keepValue: 5, auto: true, notify: true)
 
     let cardJSON = """
     {
       "card_id": "v-001", "year": "1969", "brand": "TOPPS", "card_number": "260", "player": "REGGIE JACKSON",
       "price_ungraded": "45.00", "price_psa6": "180.00", "price_psa7": "340.00", "price_psa8": "780.00",
-      "triage": "submit", "opportunity_score": 88, "opportunity_reason": "HOF RC",
-      "scarcity_tags": ["Rookie", "Hall of Fame"], "variation_hint": "White letters",
-      "judged_grade": "7", "judged_price": "340.00", "upside_grade": "8", "upside_price": "780.00",
+      "triage": "submit",
+      "judged_grade": "7", "judged_price": "340.00", "long_grade": "8", "long_price": "780.00",
       "scan_grade": "7"
     }
     """
     let decoded = try JSONDecoder().decode(Card.self, from: Data(cardJSON.utf8))
     check(decoded.pricePsa6 == "180.00" && decoded.pricePsa7 == "340.00", "psa 6/7 decode")
     check(CardLogic.triageStatus(of: decoded) == .submit, "triageStatus submit")
-    check(decoded.opportunityScore == 88 && decoded.scarcityTags == ["Rookie", "Hall of Fame"], "opportunity + tags")
-    check(decoded.variationHint == "White letters" && decoded.upsideGrade == "8", "variation + upside")
 
     let unmeasured = try JSONDecoder().decode(CardInspectGeometry.self, from: Data("{\"measured\":false}".utf8))
     check(!unmeasured.measured && unmeasured.width == 0 && unmeasured.leftRatio == 0, "unmeasured geometry defaults")
@@ -125,18 +122,11 @@ func testOpportunityTriageAndValueLadder() throws {
     check(CardLogic.bestPricedGrade(Card(cardId: "p6", pricePsa6: "15.00")) == 6, "bestPricedGrade 6")
     check(CardLogic.bestPricedGrade(Card(cardId: "p7", pricePsa7: "30.00")) == 7, "bestPricedGrade 7")
 
-    let highSp = Card(cardId: "sp1", priceUngraded: "10.00", triage: "rescan_600", opportunityScore: 45, scarcityTags: ["High Series SP"])
-    let filteredOpp = CardLogic.filterAndSort(
-        cards: [highSp, decoded], search: "", batch: "", filter: .opportunities, sort: .opportunity, activeSet: nil, settings: settings
-    )
-    check(filteredOpp.map(\.cardId) == ["v-001", "sp1"], "opportunities filter + sort")
+    let highSp = Card(cardId: "sp1", priceUngraded: "10.00", triage: "rescan_600")
     check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .submitQueue, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["v-001"], "submitQueue filter")
     check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .rescanQueue, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["sp1"], "rescanQueue filter")
-    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .highSeries, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["sp1"], "highSeries filter")
-    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .rookiesAndHOF, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["v-001"], "rookiesAndHOF filter")
-    check(CardLogic.filterAndSort(cards: [highSp, decoded], search: "", batch: "", filter: .variations, sort: .scan, activeSet: nil, settings: settings).map(\.cardId) == ["v-001"], "variations filter")
     check(AppTab.allCases == [.home, .scan, .cards, .sets, .tools] && AppTab.home.title == "Discover" && AppTab.home.systemImage == "sparkles", "AppTab home first")
-    print("  [ok] testOpportunityTriageAndValueLadder")
+    print("  [ok] testTriageAndValueLadder")
 }
 
 func testOfflineCacheRoundTrip() async throws {
@@ -191,7 +181,7 @@ func testLiveServer(urlString: String) async throws {
 do {
     try testFlexibleDecoding()
     testCardLogicParity()
-    try testOpportunityTriageAndValueLadder()
+    try testTriageAndValueLadder()
     try await testOfflineCacheRoundTrip()
     testURLNormalization()
     if let liveURL = ProcessInfo.processInfo.environment["CARD_GRADING_LIVE_URL"] {

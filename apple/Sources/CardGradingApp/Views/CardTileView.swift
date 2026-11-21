@@ -16,9 +16,6 @@ struct CardTileView: View {
             let text = n >= 10 ? "9\u{2013}10" : "\(n)"
             return (text, n >= 9 ? .good : .neutral, nil)
         }
-        if card.opportunityScore >= 60 || !card.scarcityTags.isEmpty {
-            return ("\u{2605}", .gold, nil)
-        }
         return nil
     }
 
@@ -26,9 +23,6 @@ struct CardTileView: View {
         let triage = CardLogic.triageStatus(of: card)
         if triage != .none {
             return (triage.shortLabel, CollectorStyle.triageTone(triage))
-        }
-        if let tag = card.scarcityTags.first, !tag.isEmpty {
-            return (tag, .gold)
         }
         if CardLogic.isToSetAside(card) {
             return ("Set Aside", .alert)
@@ -52,9 +46,6 @@ struct CardTileView: View {
         let w = CardLogic.worth(card)
         if w > 0 {
             return CollectorStyle.compactMoney(w)
-        }
-        if !card.upsideGrade.isEmpty, let up = Double(card.upsidePrice), up > 0 {
-            return "PSA \(card.upsideGrade) \(CollectorStyle.compactMoney(up))"
         }
         return nil
     }
@@ -107,7 +98,7 @@ struct CardTileView: View {
                     if let price = primaryPriceLabel {
                         Text(price)
                             .font(.system(compact ? .caption2 : .caption, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(CardLogic.worth(card) > 0 ? .primary : AppColors.gold)
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                     } else {
                         Text("\u{2014}")

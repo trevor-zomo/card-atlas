@@ -19,13 +19,9 @@ struct CardsView: View {
     private var quickChips: [QuickChip] {
         [
             QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
-            QuickChip(filter: .opportunities, label: "Top Finds", icon: "sparkles", tone: .gold),
             QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", tone: .alert),
             QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", tone: .good),
             QuickChip(filter: .rescanQueue, label: "Rescan 600", icon: "scope", tone: .warn),
-            QuickChip(filter: .highSeries, label: "High Series", icon: nil, tone: .gold),
-            QuickChip(filter: .rookiesAndHOF, label: "Rookies & HOF", icon: "star", tone: .gold),
-            QuickChip(filter: .variations, label: "Variations", icon: "sparkle.magnifyingglass", tone: .gold),
             QuickChip(filter: .review, label: "Needs Look", icon: "eye", tone: .warn),
             QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]
@@ -334,7 +330,6 @@ struct CardsView: View {
         switch sort {
         case .scan: "Scan Order"
         case .newest: "Newest"
-        case .opportunity: "Opportunity"
         case .value: "Highest Value"
         case .gradingGain: "Grading Gain"
         case .player: "Player"

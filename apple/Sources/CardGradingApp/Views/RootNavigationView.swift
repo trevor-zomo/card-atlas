@@ -182,14 +182,6 @@ struct RootNavigationView: View {
                     ) {
                         store.showCards(filter: .rescanQueue)
                     }
-
-                    attentionButton(
-                        count: store.topOpportunities.count,
-                        label: "Top Opportunities",
-                        color: AppColors.gold
-                    ) {
-                        store.showCards(filter: .opportunities, sort: .opportunity)
-                    }
                 }
 
                 Section("Needs Attention") {
@@ -330,7 +322,6 @@ struct RootNavigationView: View {
         TabView(selection: $store.selectedTab) {
             iosTabWrap(.home) {
                 HomeView(
-                    selectedDetail: $selectedDetail,
                     showSubmissionQueue: $showSubmissionQueue,
                     showCardShowScanner: $showCardShowScanner
                 )
@@ -440,7 +431,6 @@ struct RootNavigationView: View {
         switch store.selectedTab {
         case .home:
             HomeView(
-                selectedDetail: $selectedDetail,
                 showSubmissionQueue: $showSubmissionQueue,
                 showCardShowScanner: $showCardShowScanner
             )

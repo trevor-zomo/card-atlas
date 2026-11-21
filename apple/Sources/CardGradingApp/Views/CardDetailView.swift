@@ -10,8 +10,6 @@ struct CardDetailContext: Identifiable, Equatable {
 private enum StageOverlayMode: String, CaseIterable, Identifiable {
     case card
     case centering
-    case heatmap
-    case relief
 
     var id: String { rawValue }
 
@@ -19,8 +17,6 @@ private enum StageOverlayMode: String, CaseIterable, Identifiable {
         switch self {
         case .card: "Card"
         case .centering: "Centring"
-        case .heatmap: "Surface Heatmap"
-        case .relief: "Raking Relief"
         }
     }
 
@@ -28,16 +24,8 @@ private enum StageOverlayMode: String, CaseIterable, Identifiable {
         switch self {
         case .card: "rectangle.portrait"
         case .centering: "viewfinder"
-        case .heatmap: "flame"
-        case .relief: "square.3.layers.3d.top.filled"
         }
     }
-}
-
-private struct ZoomDataTarget: Identifiable {
-    let id = UUID()
-    let title: String
-    let data: Data
 }
 
 struct CardDetailView: View {
@@ -53,27 +41,11 @@ struct CardDetailView: View {
     @State private var inspectGeometry: CardInspectGeometry?
     @State private var loupeSide: String = "front"
     @State private var zoomedSide: String?
-    @State private var zoomedDataTarget: ZoomDataTarget?
     @State private var zoomedCorner: CornerPosition?
     @State private var showEditSheet: Bool = false
-    @State private var showRakingScanner: Bool = false
     @State private var confirmingDelete: Bool = false
     @State private var isMeasuring: Bool = false
     @State private var saveLabel: String = ""
-
-    // AI Inspection, Heatmap, Relief, Duplicate Fingerprint & Similar Cards state
-    @State private var aiInspection: AIInspectionResponse?
-    @State private var isRunningAIInspect: Bool = false
-    @State private var heatmapFrontData: Data?
-    @State private var heatmapBackData: Data?
-    @State private var isLoadingHeatmap: Bool = false
-    @State private var reliefImageData: Data?
-    @State private var isLoadingRelief: Bool = false
-    @State private var latestSweep: SurfaceSweepDTO?
-    @State private var duplicateVerification: DuplicateVerifyResponse?
-    @State private var isVerifyingDuplicate: Bool = false
-    @State private var similarMatches: [SimilarCardMatch]?
-    @State private var isLoadingSimilar: Bool = false
 
     init(initialCardId: String, cardIds: [String]) {
         _currentId = State(initialValue: initialCardId)
@@ -98,19 +70,8 @@ struct CardDetailView: View {
         return idx + 1 < cardIds.count
     }
 
-    private var hasSurfaceReliefAvailable: Bool {
-        (card?.hasSurfaceRelief ?? false)
-            || (aiInspection?.hasSurfaceRelief ?? false)
-            || reliefImageData != nil
-            || latestSweep != nil
-    }
-
     private var geometryTaskKey: String {
         "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(store.serverURLString)"
-    }
-
-    private var aiInspectTaskKey: String {
-        "\(currentId)|\(card?.aiInspectedAt ?? "")|\(card?.hasSurfaceRelief ?? false)|\(store.serverURLString)"
     }
 
     var body: some View {
@@ -122,15 +83,11 @@ struct CardDetailView: View {
                             cardHeaderStrip(card)
                             showcaseStage(card)
                             triageAndActionsBar(card)
-                            evAndGradeOddsSection(card)
-                            aiDeepInspectSection(card)
-                            scarcityAndHintsSection(card)
                             noticesAndWorkflowBanners(card)
                             cornerLoupeSection(card)
                             centeringGaugesSection(card)
                             valueLadderSection(card)
                             quickGradeSection(card)
-                            similarCardsSection(card)
                             metadataFooter(card)
                         }
                         .frame(maxWidth: 920)
@@ -251,31 +208,12 @@ struct CardDetailView: View {
             .task(id: geometryTaskKey) {
                 inspectGeometry = await store.loadInspectGeometry(cardId: currentId)
             }
-            .task(id: aiInspectTaskKey) {
-                let loaded = await store.loadAIInspection(cardId: currentId)
-                if !Task.isCancelled {
-                    aiInspection = loaded
-                    if let sweep = loaded?.surfaceSweep {
-                        latestSweep = sweep
-                    }
-                }
-            }
-            .task(id: "\(currentId)|\(stageMode.rawValue)|\(store.imageVersions[currentId] ?? 0)") {
-                await loadStageArtifactsIfNeeded()
-            }
             .onChange(of: currentId) { _, _ in
                 confirmingDelete = false
                 activeStageSide = "front"
                 stageMode = .card
                 loupeSide = "front"
                 saveLabel = ""
-                aiInspection = nil
-                heatmapFrontData = nil
-                heatmapBackData = nil
-                reliefImageData = nil
-                latestSweep = nil
-                duplicateVerification = nil
-                similarMatches = nil
             }
             .onChange(of: store.state.cards) { _, _ in
                 if store.card(withId: currentId) == nil {
@@ -285,37 +223,6 @@ struct CardDetailView: View {
             .sheet(isPresented: $showEditSheet) {
                 if let card {
                     EditCardDetailsSheet(card: card)
-                }
-            }
-            .sheet(isPresented: $showRakingScanner) {
-                if let card {
-                    let storeRef = store
-                    let cardId = card.cardId
-                    RakingLightScannerView(card: card) { frames in
-                        let (response, reliefBytes) = try await storeRef.submitSurfaceSweep(
-                            cardId: cardId,
-                            frames: frames
-                        )
-                        let defectStrings = response.sweep.defects.map { defect in
-                            defect.summary.isEmpty ? defect.displayType : defect.summary
-                        }
-                        await MainActor.run {
-                            latestSweep = response.sweep
-                            if let reliefBytes {
-                                reliefImageData = reliefBytes
-                            }
-                            stageMode = .relief
-                        }
-                        return RakingLightSweepOutcome(
-                            surfaceScore: response.sweep.surfaceScore,
-                            glossUniformity: response.sweep.glossUniformity,
-                            scratchIndex: response.sweep.scratchIndex,
-                            creaseIndex: response.sweep.creaseIndex,
-                            summary: response.sweep.summary,
-                            defects: defectStrings,
-                            reliefImageData: reliefBytes
-                        )
-                    }
                 }
             }
             .sheet(item: Binding(
@@ -331,9 +238,6 @@ struct CardDetailView: View {
                         initialShowOverlay: target.side == "front" && stageMode == .centering
                     )
                 }
-            }
-            .sheet(item: $zoomedDataTarget) { target in
-                ZoomableDataImageSheet(title: target.title, data: target.data)
             }
             .sheet(item: Binding(
                 get: { zoomedCorner.map { CornerZoomTarget(corner: $0) } },
@@ -420,13 +324,6 @@ struct CardDetailView: View {
 
     // MARK: - Card Showcase Stage
 
-    private var availableStageModes: [StageOverlayMode] {
-        if hasSurfaceReliefAvailable {
-            return [.card, .centering, .heatmap, .relief]
-        }
-        return [.card, .centering, .heatmap]
-    }
-
     private func showcaseStage(_ card: Card) -> some View {
         let hasBack = !card.backFile.isEmpty
         let hasMeasuredGeometry = inspectGeometry?.measured == true
@@ -438,7 +335,7 @@ struct CardDetailView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     #if os(iOS)
-                    if hasBack && stageMode != .relief {
+                    if hasBack {
                         Picker("Side", selection: $activeStageSide) {
                             Text("Front").tag("front")
                             Text("Back").tag("back")
@@ -447,15 +344,13 @@ struct CardDetailView: View {
                         .frame(maxWidth: 152)
                         .environment(\.colorScheme, .dark)
                     } else {
-                        Text(stageMode == .relief ? "PHOTOMETRIC RELIEF" : "FRONT SCAN")
+                        Text("FRONT SCAN")
                             .font(.caption2.weight(.bold))
                             .tracking(0.8)
                             .foregroundStyle(.white.opacity(0.6))
                     }
                     #else
-                    Text(stageMode == .relief
-                         ? "STUDIO VIEW \u{00b7} PHOTOMETRIC RELIEF"
-                         : (hasBack ? "STUDIO VIEW \u{00b7} FRONT & BACK" : "STUDIO VIEW \u{00b7} FRONT"))
+                    Text(hasBack ? "STUDIO VIEW \u{00b7} FRONT & BACK" : "STUDIO VIEW \u{00b7} FRONT")
                         .font(.caption2.weight(.bold))
                         .tracking(0.8)
                         .foregroundStyle(.white.opacity(0.55))
@@ -465,17 +360,13 @@ struct CardDetailView: View {
 
                     if stageMode == .centering, let geom = inspectGeometry, geom.measured {
                         centeringMethodBadge(geom)
-                    } else if stageMode == .heatmap {
-                        FloatingGradePill(text: "Surface Anomaly Map", tone: .warn, systemImage: "flame.fill")
-                    } else if stageMode == .relief {
-                        FloatingGradePill(text: "Raking-Light Relief", tone: .gold, systemImage: "rays")
                     }
                 }
 
                 // Stage Overlay Mode Picker
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(availableStageModes) { mode in
+                        ForEach(StageOverlayMode.allCases) { mode in
                             let isSelected = (stageMode == mode)
                             let isDisabled = (mode == .centering && !hasMeasuredGeometry)
                             Button {
@@ -522,89 +413,36 @@ struct CardDetailView: View {
             }
 
             // Stage artwork presentation
-            if stageMode == .relief {
-                stageBinaryImagePanel(
-                    title: "\(CardLogic.displayTitle(card)) \u{2014} Raking-Light Surface Relief",
-                    badgeLabel: "RAKING RELIEF",
-                    data: reliefImageData,
-                    isLoading: isLoadingRelief,
-                    emptyIcon: "rays",
-                    emptyMessage: "No raking-light relief map loaded yet.",
-                    maxHeight: 390
-                )
-            } else if stageMode == .heatmap {
-                #if os(macOS)
-                HStack(alignment: .center, spacing: 16) {
-                    stageBinaryImagePanel(
-                        title: "\(CardLogic.displayTitle(card)) \u{2014} Front Surface Heatmap",
-                        badgeLabel: "FRONT HEATMAP",
-                        data: heatmapFrontData,
-                        isLoading: isLoadingHeatmap && heatmapFrontData == nil,
-                        emptyIcon: "flame",
-                        emptyMessage: store.connectionStatus.isOnline
-                            ? "Heatmap unavailable for front scan."
-                            : "Connect to your Mac to generate surface heatmaps.",
-                        maxHeight: 380
-                    )
-                    if hasBack {
-                        stageBinaryImagePanel(
-                            title: "\(CardLogic.displayTitle(card)) \u{2014} Back Surface Heatmap",
-                            badgeLabel: "BACK HEATMAP",
-                            data: heatmapBackData,
-                            isLoading: isLoadingHeatmap && heatmapBackData == nil,
-                            emptyIcon: "flame",
-                            emptyMessage: "Heatmap unavailable for back scan.",
-                            maxHeight: 380
-                        )
-                    }
-                }
-                #else
-                let shownSide = hasBack ? activeStageSide : "front"
-                let shownData = shownSide == "front" ? heatmapFrontData : heatmapBackData
-                stageBinaryImagePanel(
-                    title: "\(CardLogic.displayTitle(card)) \u{2014} \(shownSide.capitalized) Surface Heatmap",
-                    badgeLabel: "\(shownSide.uppercased()) HEATMAP",
-                    data: shownData,
-                    isLoading: isLoadingHeatmap && shownData == nil,
-                    emptyIcon: "flame",
-                    emptyMessage: store.connectionStatus.isOnline
-                        ? "Surface heatmap unavailable."
-                        : "Connect to your Mac to generate surface heatmaps.",
-                    maxHeight: 390
-                )
-                #endif
-            } else {
-                #if os(macOS)
-                HStack(alignment: .center, spacing: 16) {
-                    stageImagePanel(
-                        card: card,
-                        side: "front",
-                        path: card.frontFile,
-                        geometry: stageMode == .centering ? inspectGeometry : nil,
-                        maxHeight: 380
-                    )
-                    if hasBack {
-                        stageImagePanel(
-                            card: card,
-                            side: "back",
-                            path: card.backFile,
-                            geometry: nil,
-                            maxHeight: 380
-                        )
-                    }
-                }
-                #else
-                let shownSide = hasBack ? activeStageSide : "front"
-                let shownPath = shownSide == "front" ? card.frontFile : card.backFile
+            #if os(macOS)
+            HStack(alignment: .center, spacing: 16) {
                 stageImagePanel(
                     card: card,
-                    side: shownSide,
-                    path: shownPath,
-                    geometry: (shownSide == "front" && stageMode == .centering) ? inspectGeometry : nil,
-                    maxHeight: 390
+                    side: "front",
+                    path: card.frontFile,
+                    geometry: stageMode == .centering ? inspectGeometry : nil,
+                    maxHeight: 380
                 )
-                #endif
+                if hasBack {
+                    stageImagePanel(
+                        card: card,
+                        side: "back",
+                        path: card.backFile,
+                        geometry: nil,
+                        maxHeight: 380
+                    )
+                }
             }
+            #else
+            let shownSide = hasBack ? activeStageSide : "front"
+            let shownPath = shownSide == "front" ? card.frontFile : card.backFile
+            stageImagePanel(
+                card: card,
+                side: shownSide,
+                path: shownPath,
+                geometry: (shownSide == "front" && stageMode == .centering) ? inspectGeometry : nil,
+                maxHeight: 390
+            )
+            #endif
 
             HStack {
                 Label("Tap card to zoom full resolution", systemImage: "plus.magnifyingglass")
@@ -638,8 +476,6 @@ struct CardDetailView: View {
         switch mode {
         case .card: Color.white
         case .centering: Color(red: 0.243, green: 0.812, blue: 0.604)
-        case .heatmap: Color(red: 0.949, green: 0.616, blue: 0.220)
-        case .relief: Color(red: 0.910, green: 0.698, blue: 0.306)
         }
     }
 
@@ -647,8 +483,6 @@ struct CardDetailView: View {
         switch mode {
         case .card: Color.white
         case .centering: Color(red: 0.35, green: 0.90, blue: 0.69)
-        case .heatmap: Color(red: 0.98, green: 0.72, blue: 0.35)
-        case .relief: Color(red: 0.96, green: 0.78, blue: 0.40)
         }
     }
 
@@ -669,98 +503,6 @@ struct CardDetailView: View {
         default: "ruler"
         }
         FloatingGradePill(text: methodLabel + confSuffix, tone: tone, systemImage: icon)
-    }
-
-    private func stageBinaryImagePanel(
-        title: String,
-        badgeLabel: String,
-        data: Data?,
-        isLoading: Bool,
-        emptyIcon: String,
-        emptyMessage: String,
-        maxHeight: CGFloat
-    ) -> some View {
-        ZStack {
-            if let data, let img = PlatformImage(data: data) {
-                Group {
-                    #if os(macOS)
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                    #else
-                    Image(uiImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                    #endif
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .shadow(color: .black.opacity(0.65), radius: 14, x: 0, y: 8)
-            } else if isLoading {
-                VStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.regular)
-                        .tint(.white.opacity(0.85))
-                    Text("Loading \(badgeLabel.lowercased())\u{2026}")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: emptyIcon)
-                        .font(.title2)
-                        .foregroundStyle(.white.opacity(0.4))
-                    Text(emptyMessage)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.62))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: maxHeight)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if let data {
-                zoomedDataTarget = ZoomDataTarget(title: title, data: data)
-            }
-        }
-        .overlay(alignment: .bottomLeading) {
-            Text(badgeLabel)
-                .font(.system(size: 9, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(.white.opacity(0.75))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.58), in: Capsule())
-                .padding(6)
-        }
-    }
-
-    private func loadStageArtifactsIfNeeded() async {
-        guard let card else { return }
-        switch stageMode {
-        case .heatmap:
-            isLoadingHeatmap = true
-            defer { isLoadingHeatmap = false }
-            let version = store.imageVersions[card.cardId] ?? 0
-            if heatmapFrontData == nil || version > 0 {
-                let data = await store.loadHeatmap(cardId: card.cardId, side: "front", forceRefresh: version > 0)
-                if !Task.isCancelled { heatmapFrontData = data }
-            }
-            if !card.backFile.isEmpty && (heatmapBackData == nil || version > 0) {
-                let backData = await store.loadHeatmap(cardId: card.cardId, side: "back", forceRefresh: version > 0)
-                if !Task.isCancelled { heatmapBackData = backData }
-            }
-        case .relief:
-            guard reliefImageData == nil else { return }
-            isLoadingRelief = true
-            defer { isLoadingRelief = false }
-            let data = await store.loadSurfaceRelief(cardId: card.cardId)
-            if !Task.isCancelled { reliefImageData = data }
-        case .card, .centering:
-            break
-        }
     }
 
     private func stageImagePanel(
@@ -869,712 +611,6 @@ struct CardDetailView: View {
         }
     }
 
-    // MARK: - Probabilistic Grade Odds & Expected Value (EV) Card
-
-    @ViewBuilder
-    private func evAndGradeOddsSection(_ card: Card) -> some View {
-        let ev = aiInspection?.ev
-        let probs: [String: Double] = {
-            if let p = ev?.gradeProbs, !p.isEmpty { return p }
-            if let p = aiInspection?.report?.gradeProbs, !p.isEmpty { return p }
-            return card.gradeProbs
-        }()
-        let netEv = ev?.expectedNetEv ?? card.evNet
-        let expVal = ev?.expectedGradedValue ?? card.evExpectedValue
-        let likelyGrade = (ev?.mostLikelyGrade ?? 0) > 0 ? (ev?.mostLikelyGrade ?? 0) : card.evLikelyGrade
-        let probProfit = ev?.probProfitable ?? card.evProbProfitable
-        let downsideRisk = ev?.downsideRisk ?? card.evDownsideRisk
-        let actionCode = (ev?.recommendedAction.isEmpty == false) ? (ev?.recommendedAction ?? "") : card.evAction
-        let actionReason = (ev?.actionReason.isEmpty == false) ? (ev?.actionReason ?? "") : card.evActionReason
-
-        let hasAnyEVData = !probs.isEmpty || netEv != nil || expVal != nil || !actionCode.isEmpty
-
-        if hasAnyEVData {
-            let evPositive = (netEv ?? 0) > 0.005
-            let actionBadge = evActionPresentation(actionCode)
-
-            SectionCard(tint: evPositive ? AppColors.accent : nil) {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label("Grade Odds & Expected Value", systemImage: "chart.bar.xaxis")
-                            .font(.headline)
-                        Text("Calibrated PSA 6\u{2013}10 probability distribution & fee-adjusted EV")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 6)
-                    if let actionBadge {
-                        PillBadge(
-                            text: actionBadge.label,
-                            tone: actionBadge.tone,
-                            systemImage: actionBadge.icon,
-                            compact: true,
-                            solid: actionCode == "submit_now"
-                        )
-                    }
-                }
-
-                // Core EV Metric Strip — roomy 2-tier layout on iOS, 3-column on macOS
-                #if os(iOS)
-                VStack(spacing: 8) {
-                    evMetricTile(
-                        title: "Expected Net EV (after fee & raw)",
-                        value: netEv.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
-                        subtitle: expVal.map { "Expected graded value \(CollectorStyle.compactMoney($0))" } ?? "No price comps yet",
-                        valueColor: netEv == nil
-                            ? .secondary
-                            : ((netEv ?? 0) > 0.005 ? AppColors.accent : .secondary),
-                        highlight: (netEv ?? 0) >= store.state.settings.minGain
-                    )
-                    HStack(spacing: 8) {
-                        evMetricTile(
-                            title: "Profitable Odds",
-                            value: netEv == nil ? "\u{2014}" : "\(Int((probProfit * 100).rounded()))%",
-                            subtitle: downsideRisk > 0.005
-                                ? "\(Int((downsideRisk * 100).rounded()))% downside"
-                                : "Beats raw sale",
-                            valueColor: probProfit >= 0.65
-                                ? AppColors.accent
-                                : (probProfit >= 0.40 ? AppColors.gold : .secondary),
-                            highlight: false
-                        )
-
-                        evMetricTile(
-                            title: "Most Likely",
-                            value: likelyGrade > 0 ? "PSA \(likelyGrade)" : "\u{2014}",
-                            subtitle: probs[String(likelyGrade)].map { "\(Int(($0 * 100).rounded()))% probability" } ?? "Distribution",
-                            valueColor: likelyGrade >= 9 ? AppColors.accent : (likelyGrade >= 8 ? AppColors.gold : .primary),
-                            highlight: false
-                        )
-                    }
-                }
-                #else
-                HStack(spacing: 8) {
-                    evMetricTile(
-                        title: "Expected Net EV",
-                        value: netEv.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
-                        subtitle: expVal.map { "Est. \(CollectorStyle.compactMoney($0))" } ?? "No price comps",
-                        valueColor: netEv == nil
-                            ? .secondary
-                            : ((netEv ?? 0) > 0.005 ? AppColors.accent : .secondary),
-                        highlight: (netEv ?? 0) >= store.state.settings.minGain
-                    )
-
-                    evMetricTile(
-                        title: "Profitable Odds",
-                        value: netEv == nil ? "\u{2014}" : "\(Int((probProfit * 100).rounded()))%",
-                        subtitle: downsideRisk > 0.005
-                            ? "\(Int((downsideRisk * 100).rounded()))% downside risk"
-                            : "After fee & raw",
-                        valueColor: probProfit >= 0.65
-                            ? AppColors.accent
-                            : (probProfit >= 0.40 ? AppColors.gold : .secondary),
-                        highlight: false
-                    )
-
-                    evMetricTile(
-                        title: "Most Likely",
-                        value: likelyGrade > 0 ? "PSA \(likelyGrade)" : "\u{2014}",
-                        subtitle: probs[String(likelyGrade)].map { "\(Int(($0 * 100).rounded()))% chance" } ?? "Distribution",
-                        valueColor: likelyGrade >= 9 ? AppColors.accent : (likelyGrade >= 8 ? AppColors.gold : .primary),
-                        highlight: false
-                    )
-                }
-                #endif
-
-                // Horizontal Probability Bar Strip (PSA 6 · 7 · 8 · 9 · 10)
-                if !probs.isEmpty {
-                    gradeProbabilityStrip(probs: probs, likelyGrade: likelyGrade)
-                }
-
-                if !actionReason.isEmpty {
-                    HStack(alignment: .top, spacing: 7) {
-                        Image(systemName: "lightbulb.min")
-                            .font(.caption)
-                            .foregroundStyle(actionBadge?.tone.tint ?? .secondary)
-                            .padding(.top, 1)
-                        Text(actionReason)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-    }
-
-    private func evMetricTile(
-        title: String,
-        value: String,
-        subtitle: String,
-        valueColor: Color,
-        highlight: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.system(.title3, design: .rounded).weight(.bold).monospacedDigit())
-                .foregroundStyle(valueColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(subtitle)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            highlight ? AppColors.accent.opacity(0.11) : AppColors.chipBackground.opacity(0.75),
-            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(highlight ? AppColors.accent.opacity(0.32) : AppColors.hairline, lineWidth: 0.75)
-        }
-    }
-
-    private func gradeProbabilityStrip(probs: [String: Double], likelyGrade: Int) -> some View {
-        let grades = [6, 7, 8, 9, 10]
-        let weights: [(Int, Double)] = grades.map { g in (g, max(0, probs[String(g)] ?? 0)) }
-        let total = max(0.0001, weights.reduce(0) { $0 + $1.1 })
-
-        return VStack(spacing: 8) {
-            GeometryReader { geo in
-                HStack(spacing: 2) {
-                    ForEach(weights, id: \.0) { grade, p in
-                        if p > 0.001 {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(gradeBarColor(grade))
-                                .frame(width: max(4, (geo.size.width - 8) * CGFloat(p / total)))
-                        }
-                    }
-                }
-            }
-            .frame(height: 10)
-
-            HStack(spacing: 5) {
-                ForEach(weights, id: \.0) { grade, p in
-                    let pct = Int((p * 100.0).rounded())
-                    let isTop = (grade == likelyGrade) && pct > 0
-                    VStack(spacing: 2) {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(gradeBarColor(grade))
-                                .frame(width: 5.5, height: 5.5)
-                            Text("\(grade)")
-                                .font(.system(size: 11, weight: isTop ? .bold : .semibold, design: .rounded))
-                                .foregroundStyle(isTop ? .primary : .secondary)
-                        }
-                        Text("\(pct)%")
-                            .font(.system(.caption, design: .rounded).weight(isTop ? .bold : .semibold).monospacedDigit())
-                            .foregroundStyle(isTop ? gradeBarColor(grade) : .primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .background(
-                        isTop ? gradeBarColor(grade).opacity(0.13) : AppColors.chipBackground.opacity(0.55),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    )
-                    .overlay {
-                        if isTop {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(gradeBarColor(grade).opacity(0.35), lineWidth: 0.75)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func gradeBarColor(_ grade: Int) -> Color {
-        switch grade {
-        case 10: AppColors.accent
-        case 9: Color(red: 0.25, green: 0.72, blue: 0.56)
-        case 8: AppColors.gold
-        case 7: AppColors.warn
-        default: Color.secondary.opacity(0.75)
-        }
-    }
-
-    private func evActionPresentation(_ code: String) -> (label: String, tone: BadgeTone, icon: String)? {
-        switch code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "submit_now": return ("Submit Now", .good, "checkmark.seal.fill")
-        case "ai_inspect_first": return ("AI Inspect First", .gold, "sparkles")
-        case "rescan_600": return ("Rescan 600 dpi", .warn, "scope")
-        case "inspect_in_hand": return ("Inspect In Hand", .info, "hand.raised.fill")
-        case "sell_raw": return ("Sell Raw", .neutral, "dollarsign.circle")
-        case "hold_pc": return ("Hold PC", .neutral, "archivebox")
-        case "": return nil
-        default: return (code.replacingOccurrences(of: "_", with: " ").capitalized, .neutral, "sparkles")
-        }
-    }
-
-    // MARK: - AI Deep Inspect & Variation Verification Card
-
-    private func aiDeepInspectSection(_ card: Card) -> some View {
-        let report = aiInspection?.report
-        let surface = aiInspection?.surface
-        let activeSweep = latestSweep ?? aiInspection?.surfaceSweep
-        let isInspected = (report != nil) || card.aiInspected
-        let mode = report?.mode ?? card.aiMode
-        let summaryText = (report?.overallSummary.isEmpty == false) ? (report?.overallSummary ?? "") : card.aiSummary
-        let varStatus = (report?.variationStatus.isEmpty == false && report?.variationStatus != "not_applicable")
-            ? (report?.variationStatus ?? "")
-            : card.aiVariationStatus
-        let varEvidence = (report?.variationEvidence.isEmpty == false)
-            ? (report?.variationEvidence ?? "")
-            : card.aiVariationEvidence
-        let varLabel = report?.variationLabel ?? ""
-        let varConfidence = report?.variationConfidence ?? 0
-        let defects: [AIDefect] = {
-            if let rDefects = report?.defects, !rDefects.isEmpty { return rDefects }
-            if let sDefects = surface?.defects, !sDefects.isEmpty { return sDefects }
-            return []
-        }()
-
-        let cardTint: Color? = {
-            if varStatus == "confirmed_error" { return AppColors.gold }
-            if mode == "vlm" { return AppColors.accent }
-            return nil
-        }()
-
-        return SectionCard(tint: cardTint) {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("AI Deep Inspect & Surface Lab", systemImage: "cpu.fill")
-                        .font(.headline)
-                    if let report, !report.model.isEmpty {
-                        Text("\(report.provider.replacingOccurrences(of: "_", with: " ")) \u{00b7} \(report.model)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        Text("Multi-crop VLM defect grading, variation verification & photometric sweep")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 6)
-                if isInspected {
-                    PillBadge(
-                        text: mode == "vlm" ? "VLM Verified" : "Offline CV",
-                        tone: mode == "vlm" ? .good : .info,
-                        systemImage: mode == "vlm" ? "sparkles" : "waveform.path.ecg",
-                        compact: true
-                    )
-                }
-            }
-
-            // Variation Verification Banner (Confirmed Error / Corrected Standard / Inconclusive)
-            if varStatus == "confirmed_error" || varStatus == "corrected_standard" || varStatus == "inconclusive" {
-                variationVerificationBanner(
-                    status: varStatus,
-                    label: varLabel,
-                    confidence: varConfidence,
-                    evidence: varEvidence
-                )
-            }
-
-            // 4 Sub-Score Meters when inspected (2x2 on iOS for breathing room, 4-across on macOS)
-            if let report {
-                #if os(iOS)
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    subScoreTile(title: "Surface", score: report.surfaceScore)
-                    subScoreTile(title: "Corners", score: report.cornersScore)
-                    subScoreTile(title: "Edges", score: report.edgesScore)
-                    subScoreTile(title: "Eye Appeal", score: report.centeringEyeAppeal)
-                }
-                #else
-                HStack(spacing: 8) {
-                    subScoreTile(title: "Surface", score: report.surfaceScore)
-                    subScoreTile(title: "Corners", score: report.cornersScore)
-                    subScoreTile(title: "Edges", score: report.edgesScore)
-                    subScoreTile(title: "Eye Appeal", score: report.centeringEyeAppeal)
-                }
-                #endif
-            } else if let surface {
-                HStack(spacing: 8) {
-                    subScoreTile(title: "Surface CV", score: surface.surfaceScore)
-                    evMetricTile(
-                        title: "Surface Cap",
-                        value: "PSA \(surface.surfaceGradeCap)",
-                        subtitle: surface.mode.capitalized,
-                        valueColor: surface.surfaceGradeCap >= 9 ? AppColors.accent : AppColors.warn,
-                        highlight: false
-                    )
-                }
-            }
-
-            // Grader Verdict Summary
-            if !summaryText.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("GRADER VERDICT")
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.7)
-                        .foregroundStyle(.secondary)
-                    Text(summaryText)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppColors.chipBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
-
-            if let fallback = report?.fallbackReason, !fallback.isEmpty, report?.mode == "offline_cv" {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 1)
-                    Text("Offline CV pre-scan used: \(fallback)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // Defect Callouts with Severity Pills
-            if !defects.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        Text("Detected Defects (\(defects.count))")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("View Surface Heatmap") {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                stageMode = .heatmap
-                            }
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.accent)
-                        .buttonStyle(.plain)
-                    }
-
-                    ForEach(defects) { defect in
-                        defectCalloutRow(defect)
-                    }
-                }
-            } else if isInspected {
-                NoticeBanner(
-                    text: "No major surface, corner, or edge defects flagged during AI inspection.",
-                    tone: .good,
-                    systemImage: "checkmark.seal.fill"
-                )
-            }
-
-            // Photometric Raking-Light Sweep Telemetry (when completed)
-            if let sweep = activeSweep {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(AppColors.gold.opacity(0.16))
-                            .frame(width: 34, height: 34)
-                        Image(systemName: "rays")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(AppColors.gold)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Raking-Light Relief \u{00b7} Surface \(String(format: "%.1f", sweep.surfaceScore))/10")
-                            .font(.caption.weight(.bold))
-                        Text("Gloss \(Int((sweep.glossUniformity * 100).rounded()))% \u{00b7} Scratch \(Int((sweep.scratchIndex * 100).rounded()))% \u{00b7} Crease \(Int((sweep.creaseIndex * 100).rounded()))%")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("View Relief") {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            stageMode = .relief
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(10)
-                .background(AppColors.gold.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(AppColors.gold.opacity(0.24), lineWidth: 0.75)
-                }
-            }
-
-            // Primary Action Buttons: Run AI Deep Inspect + Raking-Light Surface Scan
-            HStack(spacing: 10) {
-                Button {
-                    isRunningAIInspect = true
-                    let shouldForce = isInspected
-                    Task {
-                        let res = await store.runAIDeepInspect(cardId: card.cardId, force: shouldForce)
-                        if let res {
-                            aiInspection = res
-                            if let sweep = res.surfaceSweep {
-                                latestSweep = sweep
-                            }
-                        }
-                        isRunningAIInspect = false
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isRunningAIInspect {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(AppColors.onAccent)
-                            Text("Inspecting\u{2026}")
-                        } else {
-                            Image(systemName: isInspected ? "arrow.clockwise.circle.fill" : "sparkles")
-                            Text(isInspected ? "Re-Inspect" : "Run AI Deep Inspect")
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(
-                        (isRunningAIInspect || !store.connectionStatus.isOnline)
-                            ? AppColors.accent.opacity(0.40)
-                            : AppColors.accent,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    )
-                    .foregroundStyle(AppColors.onAccent)
-                }
-                .buttonStyle(.plain)
-                .disabled(isRunningAIInspect || !store.connectionStatus.isOnline)
-
-                Button {
-                    showRakingScanner = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "rays")
-                        Text("Raking-Light Scan")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(AppColors.gold.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .foregroundStyle(AppColors.gold)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(AppColors.gold.opacity(0.32), lineWidth: 0.75)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.connectionStatus.isOnline)
-            }
-        }
-    }
-
-    private func variationVerificationBanner(
-        status: String,
-        label: String,
-        confidence: Double,
-        evidence: String
-    ) -> some View {
-        let meta: (title: String, tone: BadgeTone, icon: String) = switch status {
-        case "confirmed_error":
-            ("Confirmed Error", .gold, "star.circle.fill")
-        case "corrected_standard":
-            ("Corrected Standard", .info, "checkmark.circle.fill")
-        default:
-            ("Variation Inconclusive", .warn, "questionmark.circle.fill")
-        }
-
-        return HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(meta.tone.tint.opacity(0.18))
-                    .frame(width: 34, height: 34)
-                Image(systemName: meta.icon)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(meta.tone.tint)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(meta.title)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(meta.tone.foreground)
-                    if !label.isEmpty {
-                        PillBadge(text: label, tone: meta.tone, compact: true)
-                    }
-                    if confidence > 0 {
-                        Text("\(Int((confidence * 100).rounded()))% conf.")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if !evidence.isEmpty {
-                    Text(evidence)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(meta.tone.tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(meta.tone.tint.opacity(0.35), lineWidth: 1)
-        }
-    }
-
-    private func subScoreTile(title: String, score: Double) -> some View {
-        let clamped = max(0, min(10, score))
-        let color: Color = clamped >= 8.8 ? AppColors.accent : (clamped >= 7.5 ? AppColors.gold : (clamped >= 6.0 ? AppColors.warn : AppColors.alert))
-
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(String(format: "%.1f", clamped))
-                .font(.system(.headline, design: .rounded).weight(.bold).monospacedDigit())
-                .foregroundStyle(color)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(AppColors.hairline)
-                    Capsule()
-                        .fill(color)
-                        .frame(width: geo.size.width * CGFloat(clamped / 10.0))
-                }
-            }
-            .frame(height: 5)
-        }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.chipBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
-    }
-
-    private func defectCalloutRow(_ defect: AIDefect) -> some View {
-        let sevLower = defect.severity.lowercased()
-        let tone: BadgeTone = switch sevLower {
-        case "major", "high", "severe": .alert
-        case "moderate", "medium": .warn
-        default: .info
-        }
-        let location = [defect.side, defect.region]
-            .compactMap { ($0?.isEmpty == false) ? $0 : nil }
-            .joined(separator: " \u{00b7} ")
-
-        return HStack(alignment: .top, spacing: 8) {
-            PillBadge(text: defect.severity.capitalized, tone: tone, compact: true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(defect.displayType)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.primary)
-                    if !location.isEmpty {
-                        Text(location)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if !defect.summary.isEmpty {
-                    Text(defect.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(tone.background.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tone.borderColor, lineWidth: 0.5)
-        }
-    }
-
-    // MARK: - Scarcity Tags & Variation Hint Card
-
-    @ViewBuilder
-    private func scarcityAndHintsSection(_ card: Card) -> some View {
-        let alertText = CardLogic.watchedAlert(card)
-        let hasContent = !card.scarcityTags.isEmpty
-            || !card.variationHint.isEmpty
-            || !card.opportunityReason.isEmpty
-            || !alertText.isEmpty
-
-        if hasContent {
-            SectionCard(tint: AppColors.gold) {
-                HStack(alignment: .center) {
-                    Label("Collector Signals & Scarcity", systemImage: "sparkles")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(AppColors.gold)
-                    Spacer()
-                    if card.opportunityScore > 0 {
-                        PillBadge(
-                            text: "Score \(card.opportunityScore)",
-                            tone: .gold,
-                            systemImage: "star.fill",
-                            compact: true
-                        )
-                    }
-                }
-
-                if !card.scarcityTags.isEmpty {
-                    FlowLayout(spacing: 6) {
-                        ForEach(card.scarcityTags, id: \.self) { tag in
-                            PillBadge(text: tag, tone: .gold, systemImage: "sparkle")
-                        }
-                    }
-                }
-
-                if !card.opportunityReason.isEmpty {
-                    Text(card.opportunityReason)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                }
-
-                if !card.variationHint.isEmpty {
-                    HStack(alignment: .top, spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(AppColors.gold.opacity(0.18))
-                                .frame(width: 32, height: 32)
-                            Image(systemName: "sparkle.magnifyingglass")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(AppColors.gold)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("VARIATION / PRINT CHECK")
-                                .font(.caption2.weight(.bold))
-                                .tracking(0.7)
-                                .foregroundStyle(AppColors.gold)
-                            Text(card.variationHint)
-                                .font(.callout.weight(.medium))
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AppColors.gold.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(AppColors.gold.opacity(0.28), lineWidth: 0.75)
-                    }
-                }
-
-                if !alertText.isEmpty {
-                    NoticeBanner(text: "Watchlist: \(alertText)", tone: .alert, systemImage: "bell.badge.fill")
-                }
-            }
-        }
-    }
-
     // MARK: - Workflow & Review Notices
 
     @ViewBuilder
@@ -1584,9 +620,14 @@ struct CardDetailView: View {
         let hasIdentify = !card.identifyNote.isEmpty
         let hasScanReview = card.status == "needs_review" && !card.note.isEmpty
         let hasPriceNote = !card.priceNote.isEmpty
+        let alertText = CardLogic.watchedAlert(card)
 
-        if hasSetAside || hasDup || hasIdentify || hasScanReview || hasPriceNote {
+        if hasSetAside || hasDup || hasIdentify || hasScanReview || hasPriceNote || !alertText.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
+                if !alertText.isEmpty {
+                    NoticeBanner(text: "Watchlist: \(alertText)", tone: .alert, systemImage: "bell.badge.fill")
+                }
+
                 if hasSetAside {
                     let place = CardLogic.placeText(card)
                     let prefix = card.keptApart == "yes" ? "Kept apart: " : "Set aside\(place.isEmpty ? "" : " (\(place))"): "
@@ -1669,95 +710,6 @@ struct CardDetailView: View {
                         .disabled(!store.connectionStatus.isOnline)
                 }
             }
-
-            // Physical Card Micro-Fingerprint Verification
-            Divider()
-
-            if let verification = duplicateVerification {
-                let comp = verification.comparison
-                let verdictMeta: (label: String, tone: BadgeTone, icon: String) = switch comp.verdict.lowercased() {
-                case "same_physical_card":
-                    ("Same Physical Card (Rescan)", .warn, "exclamationmark.triangle.fill")
-                case "different_copy":
-                    ("2nd Physical Copy", .good, "checkmark.seal.fill")
-                case "different_card":
-                    ("Different Card", .info, "rectangle.on.rectangle.slash")
-                default:
-                    ("Inconclusive", .neutral, "questionmark.circle")
-                }
-
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
-                        PillBadge(
-                            text: verdictMeta.label,
-                            tone: verdictMeta.tone,
-                            systemImage: verdictMeta.icon,
-                            compact: true,
-                            solid: comp.verdict == "different_copy"
-                        )
-                        Spacer()
-                        Button("Re-Check") {
-                            Task { await runDuplicateVerification(card) }
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(AppColors.accent)
-                        .disabled(isVerifyingDuplicate || !store.connectionStatus.isOnline)
-                    }
-
-                    FlowLayout(spacing: 6) {
-                        PillBadge(
-                            text: "Micro-Match \(Int((comp.microMatchScore * 100).rounded()))%",
-                            tone: comp.microMatchScore >= 0.78 ? .warn : .good,
-                            compact: true
-                        )
-                        PillBadge(
-                            text: "Visual \(Int((comp.visualSimilarity * 100).rounded()))%",
-                            tone: .neutral,
-                            compact: true
-                        )
-                        PillBadge(
-                            text: "\(Int((comp.confidence * 100).rounded()))% conf.",
-                            tone: .info,
-                            compact: true
-                        )
-                        if comp.inlierMatches > 0 {
-                            PillBadge(
-                                text: "\(comp.inlierMatches) ORB inliers",
-                                tone: .neutral,
-                                compact: true
-                            )
-                        }
-                    }
-
-                    if !comp.reason.isEmpty {
-                        Text(comp.reason)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await runDuplicateVerification(card) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isVerifyingDuplicate {
-                                ProgressView().controlSize(.mini)
-                                Text("Comparing corner & border micro-fingerprints\u{2026}")
-                            } else {
-                                Image(systemName: "touchid")
-                                Text("Verify Same Physical Card vs. 2nd Copy")
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isVerifyingDuplicate || !store.connectionStatus.isOnline)
-                    Spacer()
-                }
-            }
         }
         .padding(12)
         .background(
@@ -1768,15 +720,6 @@ struct CardDetailView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder((card.duplicate.isEmpty ? AppColors.warn : Color.secondary).opacity(0.22), lineWidth: 0.75)
         }
-    }
-
-    private func runDuplicateVerification(_ card: Card) async {
-        isVerifyingDuplicate = true
-        defer { isVerifyingDuplicate = false }
-        duplicateVerification = await store.verifyPhysicalDuplicate(
-            cardId: card.cardId,
-            otherCardId: card.sameAs.isEmpty ? nil : card.sameAs
-        )
     }
 
     // MARK: - 4-Corner Loupe Grid
@@ -2151,142 +1094,6 @@ struct CardDetailView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Visually Similar Cards Strip
-
-    private func similarCardsSection(_ card: Card) -> some View {
-        SectionCard {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Visually Similar Cards", systemImage: "square.grid.3x1.below.line.grid.1x2")
-                        .font(.headline)
-                    Text("Embedding nearest neighbors across your library (handles 180\u{00b0} flips)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 6)
-                Button {
-                    Task { await fetchSimilarCards(card) }
-                } label: {
-                    if isLoadingSimilar {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text("Searching\u{2026}")
-                        }
-                        .font(.caption.weight(.semibold))
-                    } else {
-                        Label(similarMatches == nil ? "Find Similar" : "Refresh", systemImage: "sparkle.magnifyingglass")
-                            .font(.caption.weight(.semibold))
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isLoadingSimilar || !store.connectionStatus.isOnline)
-            }
-
-            if let matches = similarMatches {
-                if matches.isEmpty {
-                    Text("No visually indexed neighbors found yet. Build the Visual Search Index in Tools to enable instant similarity lookup.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(matches) { match in
-                                similarCardTile(match)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-        }
-    }
-
-    private func similarCardTile(_ match: SimilarCardMatch) -> some View {
-        let localCard = store.card(withId: match.cardId)
-        let title = !match.player.isEmpty
-            ? match.player
-            : (localCard.map(CardLogic.displayTitle) ?? match.cardId)
-        let subtitle: String = {
-            let parts = [
-                match.year.isEmpty ? localCard?.year : match.year,
-                match.brand.isEmpty ? localCard?.brand : match.brand,
-                (match.cardNumber.isEmpty ? localCard?.cardNumber : match.cardNumber).flatMap { $0.isEmpty ? nil : "#\($0)" },
-            ].compactMap { ($0?.isEmpty == false) ? $0 : nil }
-            return parts.isEmpty ? match.cardId : parts.joined(separator: " ")
-        }()
-        let simPct = Int((max(0, min(1, match.similarity)) * 100.0).rounded())
-
-        return Button {
-            openRelated(match.cardId)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                ZStack {
-                    AppColors.stageBackground
-                    if let frontFile = localCard?.frontFile, !frontFile.isEmpty {
-                        CachedCardImage(
-                            relativePath: frontFile,
-                            width: 180,
-                            version: store.imageVersions[match.cardId] ?? 0,
-                            contentMode: .fit,
-                            darkStage: true
-                        )
-                        .padding(5)
-                    } else {
-                        Image(systemName: "rectangle.portrait")
-                            .font(.title3)
-                            .foregroundStyle(.white.opacity(0.35))
-                    }
-                }
-                .frame(width: 108, height: 140)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(alignment: .topTrailing) {
-                    FloatingGradePill(
-                        text: "\(simPct)%",
-                        tone: simPct >= 88 ? .good : (simPct >= 75 ? .gold : .info)
-                    )
-                    .padding(5)
-                }
-                .overlay(alignment: .bottomLeading) {
-                    if match.rotated180 {
-                        Text("180\u{00b0}")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.72), in: Capsule())
-                            .padding(5)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .frame(width: 108, alignment: .leading)
-            }
-            .padding(6)
-            .background(AppColors.chipBackground.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func fetchSimilarCards(_ card: Card) async {
-        isLoadingSimilar = true
-        defer { isLoadingSimilar = false }
-        similarMatches = await store.loadSimilarCards(cardId: card.cardId, topK: 6)
     }
 
     // MARK: - Metadata Footer
@@ -2882,74 +1689,6 @@ private struct CornerZoomSheet: View {
         }
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 640, minHeight: 540, idealHeight: 640)
-        #endif
-    }
-}
-
-private struct ZoomableDataImageSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    let title: String
-    let data: Data
-
-    @State private var scale: CGFloat = 1.0
-    @State private var baseScale: CGFloat = 1.0
-
-    var body: some View {
-        NavigationStack {
-            ScrollView([.horizontal, .vertical]) {
-                Group {
-                    if let img = PlatformImage(data: data) {
-                        #if os(macOS)
-                        Image(nsImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                        #else
-                        Image(uiImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                        #endif
-                    } else {
-                        ContentUnavailableView("Image Unavailable", systemImage: "photo")
-                    }
-                }
-                .scaleEffect(scale)
-                .gesture(
-                    MagnifyGesture()
-                        .onChanged { value in
-                            scale = max(1.0, min(6.0, baseScale * value.magnification))
-                        }
-                        .onEnded { _ in
-                            baseScale = scale
-                        }
-                )
-                .onTapGesture(count: 2) {
-                    withAnimation(.spring(duration: 0.25)) {
-                        scale = scale > 1.2 ? 1.0 : 2.5
-                        baseScale = scale
-                    }
-                }
-                .padding(24)
-            }
-            .background(AppColors.stageBackground)
-            .navigationTitle(title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItemGroup(placement: .automatic) {
-                    Button("100%") { withAnimation { scale = 1.0; baseScale = 1.0 } }
-                    Button("200%") { withAnimation { scale = 2.0; baseScale = 2.0 } }
-                    Button("400%") { withAnimation { scale = 4.0; baseScale = 4.0 } }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Close") { dismiss() }
-                        .keyboardShortcut(.escape, modifiers: [])
-                }
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 780, idealWidth: 960, minHeight: 740, idealHeight: 900)
         #endif
     }
 }

@@ -2,12 +2,8 @@ import Foundation
 
 public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
     case all = ""
-    case opportunities = "opportunities"
     case submitQueue = "submit_queue"
     case rescanQueue = "rescan_queue"
-    case highSeries = "high_series"
-    case rookiesAndHOF = "rookies_hof"
-    case variations = "variations"
     case aside = "aside"
     case kept = "kept"
     case review = "review"
@@ -29,12 +25,8 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
     public var label: String {
         switch self {
         case .all: "All cards"
-        case .opportunities: "Top Opportunities"
         case .submitQueue: "PSA Submit Queue"
         case .rescanQueue: "600 dpi Rescan Queue"
-        case .highSeries: "High Series / SP"
-        case .rookiesAndHOF: "Rookies & HOF"
-        case .variations: "Variations & Errors"
         case .aside: "To set aside"
         case .kept: "Kept apart"
         case .review: "Needs a look"
@@ -57,7 +49,6 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
 public enum CardSort: String, CaseIterable, Identifiable, Sendable {
     case scan = "scan"
     case newest = "newest"
-    case opportunity = "opportunity"
     case value = "value"
     case gradingGain = "psa10"
     case player = "player"
@@ -72,7 +63,6 @@ public enum CardSort: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .scan: "Scan order"
         case .newest: "Newest stack first"
-        case .opportunity: "Opportunity score, highest first"
         case .value: "Value, highest first"
         case .gradingGain: "Gain from grading, highest first"
         case .player: "Player"
@@ -238,7 +228,7 @@ public enum CardLogic {
         var steps: [ValueLadderStep] = []
         let totalCost = costs(card, settings: settings)
         let judgedTarget = Int(card.judgedGrade)
-        let upsideTarget = Int(card.upsideGrade) ?? Int(card.longGrade)
+        let upsideTarget = Int(card.longGrade)
         let maxScanGrade = scanAchievableCeiling(for: card)
 
         if let rawPrice = Double(card.priceUngraded), rawPrice > 0 {
@@ -257,7 +247,6 @@ public enum CardLogic {
         func priceForGrade(_ grade: Int, field: String) -> Double? {
             if let p = Double(field), p > 0 { return p }
             if judgedTarget == grade, let p = Double(card.judgedPrice), p > 0 { return p }
-            if Int(card.upsideGrade) == grade, let p = Double(card.upsidePrice), p > 0 { return p }
             if Int(card.longGrade) == grade, let p = Double(card.longPrice), p > 0 { return p }
             return nil
         }
@@ -409,33 +398,8 @@ public enum CardLogic {
 
             let matchesFilter: Bool = switch filter {
             case .all: true
-            case .opportunities: card.opportunityScore >= 30
             case .submitQueue: triageStatus(of: card) == .submit
             case .rescanQueue: triageStatus(of: card) == .rescan600
-            case .highSeries:
-                card.scarcityTags.contains { tag in
-                    tag == "High Series SP"
-                        || tag.localizedCaseInsensitiveContains("high series")
-                        || tag.localizedCaseInsensitiveContains("short print")
-                }
-            case .rookiesAndHOF:
-                card.scarcityTags.contains { tag in
-                    tag == "Rookie"
-                        || tag == "Hall of Fame"
-                        || tag == "All-Time Icon"
-                        || tag.localizedCaseInsensitiveContains("rookie")
-                        || tag.localizedCaseInsensitiveContains("hall of fame")
-                        || tag.localizedCaseInsensitiveContains("hof")
-                        || tag.localizedCaseInsensitiveContains("all-time icon")
-                } || card.category.localizedCaseInsensitiveContains("rookie")
-            case .variations:
-                card.scarcityTags.contains { tag in
-                    tag == "Variation / Error"
-                        || tag.localizedCaseInsensitiveContains("variation")
-                        || tag.localizedCaseInsensitiveContains("error")
-                } || !card.variationHint.isEmpty
-                    || (Double(card.priceDearest) ?? 0) > 0
-                    || card.category.localizedCaseInsensitiveContains("error")
             case .aside: isToSetAside(card)
             case .kept: card.keptApart == "yes"
             case .review: needsLook(card)
@@ -459,8 +423,6 @@ public enum CardLogic {
                 card.cardId, card.cardCode, card.cardNumber, card.player,
                 card.playerPosition, card.team, card.brand, card.year,
                 card.category, card.rarity, card.note,
-                card.opportunityReason, card.variationHint,
-                card.scarcityTags.joined(separator: " "),
             ].map { $0.lowercased() }
             return words.allSatisfy { word in
                 haystack.contains { $0.contains(word) }
@@ -474,13 +436,6 @@ public enum CardLogic {
             result.sort { a, b in
                 if a.scannedAt != b.scannedAt { return a.scannedAt > b.scannedAt }
                 return a.position < b.position
-            }
-        case .opportunity:
-            result.sort { a, b in
-                if a.opportunityScore != b.opportunityScore {
-                    return a.opportunityScore > b.opportunityScore
-                }
-                return worth(a) > worth(b)
             }
         case .value:
             result.sort { worth($0) > worth($1) }
