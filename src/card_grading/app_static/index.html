@@ -305,6 +305,10 @@ a { color: var(--accent); }
 .asiderow a { cursor: pointer; font-weight: 650; text-decoration: none; color: var(--ink); }
 .asiderow a:hover { color: var(--accent); text-decoration: underline; }
 .asiderow .why { font-size: 12.5px; margin: 2px 0; }
+/* the closer-look list is the same kind of list: the place of a card in its stack, and why it is on it */
+#closerlist .asiderow .place b { color: var(--warn); }
+.asiderow .gain { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.asiderow .gain small { display: block; font-weight: 500; }
 @media (max-width: 480px) { .asiderow { grid-template-columns: 48px minmax(0, 1fr) auto; } .asiderow .mini-wrap { display: none; } }
 
 /* ---- Cards gallery ---- */
@@ -496,7 +500,6 @@ a { color: var(--accent); }
   background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--ink);
 }
 .tbtn[aria-pressed=true].t-evaluate { background: var(--gold-soft); color: var(--gold); border-color: var(--gold-ring); }
-.tbtn[aria-pressed=true].t-rescan_600 { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-ring); }
 .tbtn[aria-pressed=true].t-submit { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .tbtn[aria-pressed=true].t-pass { background: var(--chip-hover); color: var(--muted); border-color: var(--line-strong); }
 
@@ -746,7 +749,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           <select id="resolution"><option value="300">300 dpi (fast; corners measured coarsely)</option><option value="600">600 dpi (sharpest corner check; 4&times; slower)</option></select>
           <label class="check"><input type="checkbox" id="fullarea"> Full scan area (slower &mdash; use for sleeved or tall cards)</label>
           <label class="check"><input type="checkbox" id="flip"> The fronts come out upside down (only matters until the cards are read)</label>
-          <label class="check" title="The scanner does not show the edge of a card that goes in first, nor its two corners. Put cards that are in the library already through again with the other long edge first: each is joined to its first scan, and all four corners count."><input type="checkbox" id="second"> Second look: these cards are in the library already, and go in the other way round this time</label>
+          <label class="check" title="The scanner does not show the edge of a card that goes in first, nor its two corners. Put cards that are in the library already through again with the other long edge first: each is joined to its first scan, and all four corners count. The Closer look list does this for the cards that it names, at 600 dpi."><input type="checkbox" id="second"> Second look: these cards are in the library already, and go in the other way round this time</label>
           <label class="check"><input type="checkbox" id="single"> Fronts only</label>
           <label for="folder">Folder of scans to import instead</label>
           <input type="text" id="folder" placeholder="~/Pictures/FastFoto">
@@ -776,6 +779,12 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
         <div id="asidelist"></div>
       </section>
 
+      <section class="panel" id="closer" hidden>
+        <div class="head"><h2>Closer look</h2><span class="grow" id="closercount"></span><button id="closerscan" class="small primary" type="button">Scan feeder at 600 dpi as a second look</button></div>
+        <p>Grading these could pay, and their scans have not shown enough to say: a corner of the front was not seen, or the scan is too coarse to tell a sharp corner. Pull them (the big number is the card's place in its stack), put them in the feeder turned so that the other long edge goes in first, and scan them once more. Each is joined to its first scan and measured on both; it leaves this list once all four corners are seen at 600 dpi, or its scans rule the grade out. The resolution that you scan stacks at stays as it is.</p>
+        <div id="closerlist"></div>
+      </section>
+
       <section class="panel" id="lastload" hidden>
         <div class="head"><h2>Last stack</h2><span class="grow" id="lastinfo"></span><button id="lastall" class="small">Open in Cards</button></div>
         <div id="lastgrid"></div>
@@ -802,7 +811,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           <option value="">All cards</option>
           <option value="aside">To set aside</option>
           <option value="submit">PSA submit queue</option>
-          <option value="rescan_600">600 dpi rescan queue</option>
+          <option value="closer">Closer look</option>
           <option value="evaluate">Marked to evaluate</option>
           <option value="review">Needs a look</option>
           <option value="undecided">Possible duplicates</option>
@@ -1065,7 +1074,6 @@ const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error ca
 const TABS = ["scan", "cards", "sets", "tools"];
 const TRIAGE_OPTIONS = [
   { value: "evaluate", label: "Evaluate" },
-  { value: "rescan_600", label: "Rescan 600" },
   { value: "submit", label: "PSA Submit" },
   { value: "pass", label: "Pass" },
   { value: "", label: "Clear" }
@@ -1074,7 +1082,7 @@ const FILTER_CHIPS = [
   { key: "", label: "All", tone: "" },
   { key: "aside", label: "Set Aside", tone: "crimson" },
   { key: "submit", label: "PSA Submit", tone: "" },
-  { key: "rescan_600", label: "600 dpi Rescan", tone: "amber" },
+  { key: "closer", label: "Closer Look", tone: "amber" },
   { key: "review", label: "Needs Look", tone: "amber" },
   { key: "undecided", label: "Duplicates", tone: "amber" }
 ];
@@ -1192,7 +1200,11 @@ const watched = card => (card.alert || "").split("; ").filter(reason => reason &
 
 // the graded price that says most about a card without an ungraded one: the grade it is judged by, else its long shot
 const gradedPrice = card => (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
-const triageLabel = val => ({ evaluate: "Evaluate", rescan_600: "Rescan 600", submit: "PSA Submit", pass: "Pass" }[val] || "");
+const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA Submit", pass: "Pass" }[val] || "");
+// the cards to scan once more for a closer look: the server says which, and why (closer_look in app.py)
+const closerLook = card => !!card.closer_look;
+// what grading the card could earn: as it is judged when that is enough, else as its long shot
+const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
 const loadOf = card => card.batch + "|" + (card.scanned_at || "");
 const scannedAt = card => (card.scanned_at || "").slice(0, 10) === new Date().toLocaleDateString("sv")
   ? "today " + (card.scanned_at || "").slice(11, 16)
@@ -1205,7 +1217,7 @@ const gainScore = card => worthGrading(card) ? gain(card) : longShot(card) ? gai
 const FILTER_TESTS = {
   aside: toSetAside,
   submit: card => card.triage === "submit",
-  rescan_600: card => card.triage === "rescan_600",
+  closer: closerLook,
   evaluate: card => card.triage === "evaluate",
   pass: card => card.triage === "pass",
   review: needsLook,
@@ -1382,6 +1394,7 @@ function render() {
 
   renderFailedScans();
   renderAside();
+  renderCloser();
   renderLastLoad();
   $("welcome").hidden = cards.length > 0;
   renderSets();
@@ -1449,6 +1462,27 @@ function renderAside() {
   });
   if (cards.length > 80) rows.push(h("div", { className: "asideload" }, `and ${cards.length - 80} more: see "To set aside" under Cards`));
   $("asidelist").replaceChildren(...rows);
+}
+
+// The closer-look list: the cards that grading could pay for and whose scans have not shown enough, the one
+// that could earn most first, each with its box and its place in its stack so that it can be pulled
+function renderCloser() {
+  const cards = (state.cards || []).filter(closerLook).sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
+  $("closer").hidden = !cards.length;
+  $("closercount").textContent = cards.length + (cards.length === 1 ? " card" : " cards");
+  const ids = cards.map(card => card.card_id);
+  const rows = cards.slice(0, 60).map(card => h("div", { className: "asiderow" },
+    h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),
+    h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
+    h("div", {},
+      h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, ids); } }, (card.player || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
+      h("div", { className: "why" }, card.closer_look[0].toUpperCase() + card.closer_look.slice(1)),
+      h("small", {}, [`${card.batch}, stack scanned ${scannedAt(card)}`, [card.year, card.brand].filter(Boolean).join(" "),
+        card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
+    h("div", { className: "gain" }, "+" + moneyShort(couldEarn(card)),
+      h("small", {}, worthGrading(card) ? `as a PSA ${card.judged_grade}` : `only as a PSA ${card.long_grade}`))));
+  if (cards.length > 60) rows.push(h("div", { className: "asideload" }, `and ${cards.length - 60} more: see "Closer look" under Cards`));
+  $("closerlist").replaceChildren(...rows);
 }
 
 function renderLastLoad() {
@@ -1642,7 +1676,7 @@ function tile(card, listIds) {
 
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
-  else if (card.triage === "rescan_600") floatLeft = h("span", { className: "float-tag amber", title: "600 dpi Rescan Queue" }, "600 dpi");
+  else if (closerLook(card)) floatLeft = h("span", { className: "float-tag amber", title: "Closer look: " + card.closer_look }, "Look closer");
 
   // at most two badges: what most needs saying about the card, and what it is worth
   const badges = [];
@@ -1650,7 +1684,6 @@ function tile(card, listIds) {
   else if (card.triage === "submit") badges.push(h("span", { className: "badge emerald" }, "PSA Submit"));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
-  else if (card.triage === "rescan_600") badges.push(h("span", { className: "badge warn" }, "Rescan 600"));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));
   else if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "Needs look"));
   else if (watched(card)) badges.push(h("span", { className: "badge alert", title: watched(card) }, "Watchlist"));
@@ -2136,6 +2169,8 @@ function fillDetail(fields) {
     longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
     card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
+    closerLook(card) ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the other long edge first"
+      + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as ? sameNotice(card) : "");
 
@@ -2270,7 +2305,7 @@ function watchJob(job) {
   for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall"]) {
     if ($(id)) $(id).disabled = running;
   }
-  $("scan").disabled = running || !state.scanner;
+  $("scan").disabled = $("closerscan").disabled = running || !state.scanner;
   renderUnread();
   renderStale();
   clearTimeout(pollTimer);
@@ -2312,6 +2347,15 @@ $("scan").onclick = async () => {
   });
   if (started && wasSecond) { $("second").checked = false; updateScanMode(); }
 };
+// The cards of the closer-look list, through the feeder once more: at 600 dpi and as a second look, whatever
+// the options above say. The resolution that is remembered for scanning stacks is not touched
+$("closerscan").onclick = () => run("/api/scan", {
+  batch: $("batch").value,
+  resolution: 600,
+  device: $("device").value || undefined,
+  full_area: $("fullarea").checked,
+  second_look: true
+});
 $("import").onclick = async () => {
   store("batch", $("batch").value.trim());
   store("folder", $("folder").value.trim());

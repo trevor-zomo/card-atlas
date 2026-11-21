@@ -73,7 +73,9 @@ GRADES = tuple(range(1, 11))
 # ``kept_apart`` says "yes" of a card that you have taken out of its box, as the app said to (see ``set aside``)
 KEPT_APART_COLUMN = "kept_apart"
 TRIAGE_COLUMN = "triage"
-TRIAGE_VALUES = ("", "evaluate", "rescan_600", "submit", "pass")
+# what you decided about a card. (A card that is to be scanned once more is no longer marked by hand: the
+# closer-look list is worked out, see ``closer_look``)
+TRIAGE_VALUES = ("", "evaluate", "submit", "pass")
 CORNER_CROP_FRACTION = 0.22
 SUBMISSION_COLUMNS = [
     "card_id", "batch", "year", "brand", "card_number", "player", "scan_grade",
@@ -272,14 +274,59 @@ def ladder(row: dict, fee: float) -> list[dict]:
     return rungs
 
 
-def card_view(row: dict, settings: dict | None = None, places: dict | None = None) -> dict:
+def _dpi(row: dict) -> float:
+    """The resolution that a card was scanned at; 0 when the catalogue does not say."""
+    try:
+        return float(row.get("dpi") or 0)
+    except ValueError:
+        return 0.0
+
+
+def finest_scans(rows: list[dict]) -> dict[str, float]:
+    """For every card: the highest resolution (dpi) among its scans, those of a second look counted in."""
+    groups = same_card(rows)
+    return {row["card_id"]: max(_dpi(scan) for scan in groups.get(row["card_id"], [row])) for row in rows}
+
+
+def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
+    """Why a card is to be scanned once more for a closer look, in a few words; empty when it is not.
+
+    That is a card that grading could pay for (it is worth grading as it is judged, or as its
+    long shot: see ``card_view``), whose scans leave that grade open and have not shown enough
+    to rest it on: fewer than four corners of its front, or nothing at ``condition.FINE_DPI`` or
+    more. A second look at 600 dpi, with the other long edge first, shows the rest. The card is
+    off the list once its scans show all four corners at such a resolution, or rule the grade
+    out so that grading no longer pays. A rescan is no card of its own, and is never on it.
+    """
+    if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+        return ""
+    fee, min_gain = settings["fee"], settings["min_gain"]
+    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    if not any(earned is not None and earned >= min_gain for earned in (gain, long_gain)):
+        return ""
+    seen = (row.get("corners_seen") or "").strip()
+    reasons = []
+    if not seen.isdigit():
+        reasons.append("not measured yet")
+    elif int(seen) == 0:
+        reasons.append("no corner of the front seen")
+    elif int(seen) < len(condition.CORNERS):
+        reasons.append(f"{seen} of {len(condition.CORNERS)} front corners seen")
+    if finest_dpi < condition.FINE_DPI:
+        reasons.append(f"scanned at {finest_dpi:.0f} dpi only" if finest_dpi else "resolution of its scan not known")
+    return "; ".join(reasons)
+
+
+def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
+              finest: dict[str, float] | None = None) -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
     (see ``prices.judged_grade`` and ``prices.long_shot``), what grading it earns at the
     library's fee and whether that is enough (``worth_grading``, ``long_shot``), why it is to be
-    set aside (the reasons, with "; " between them), and its place in its feeder load. All of it
-    is worked out here, once: the page and the apps only show it.
+    set aside (the reasons, with "; " between them), why it is on the closer-look list
+    (``finest`` says how fine the scans of every card are: see ``finest_scans``), and its place
+    in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
@@ -303,8 +350,10 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["grading_note"] = prices.grading_note(row)
     view["ladder"] = ladder(row, fee)
     view["set_aside"] = "; ".join(set_aside(row, effective_settings))
+    view["closer_look"] = closer_look(row, effective_settings, (finest or {}).get(row.get("card_id"), _dpi(row)))
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
-    view.setdefault(TRIAGE_COLUMN, "")
+    # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
+    view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
     # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
     # that is counted)
     view.setdefault("corners_seen", "")
@@ -402,7 +451,7 @@ def clean_field(field: str, value: object) -> str:
     if field == TRIAGE_COLUMN:
         lowered = text.lower()
         if lowered not in TRIAGE_VALUES:
-            raise ApiError("triage: evaluate, rescan_600, submit, pass or nothing")
+            raise ApiError("triage: evaluate, submit, pass or nothing")
         return lowered
     # a team and a position are kept in one form, however they are typed ("Cubs", "Shortstop")
     if field == "team":
@@ -689,6 +738,7 @@ class CardApp:
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
         kept = [row for row in rows if row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN]
+        finest = finest_scans(rows)
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
         except sets.SetError:
@@ -700,7 +750,7 @@ class CardApp:
                         "last_import": ""}
         return {
             "library": str(self.library.resolve()),
-            "cards": [card_view(row, settings, places) for row in rows],
+            "cards": [card_view(row, settings, places, finest) for row in rows],
             "settings": settings,
             # whether the card reader answers, as it was last found (see ``reader_state``)
             "reader": self.reader_state(),
@@ -980,7 +1030,7 @@ class CardApp:
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def update_card(self, card_id: str, changes: dict) -> dict:
         unknown = set(changes) - set(EDITABLE_FIELDS)
@@ -1032,7 +1082,7 @@ class CardApp:
             # re-measure the card together with any rescans of it
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def swap_card(self, card_id: str) -> dict:
         """Make the back image of a card its front image and the other way round."""
@@ -1057,7 +1107,7 @@ class CardApp:
                 to_measure.update(scan["card_id"] for scan in group)
             measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def measure_card(self, card_id: str) -> dict:
         """Re-measure the centring and condition of one card (together with any rescans of it)."""
@@ -1069,7 +1119,7 @@ class CardApp:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows))
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
     def delete_card(self, card_id: str) -> dict:
         """Remove a card from the catalogue and delete its images."""

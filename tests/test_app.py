@@ -884,10 +884,19 @@ def test_optional_bearer_token_protects_lan_server(library):
 
 def test_triage_bulk_endpoint(server, library, monkeypatch):
     # clean_field validation for triage
-    for valid in ("", "evaluate", "rescan_600", "submit", "pass", "SUBMIT"):
+    for valid in ("", "evaluate", "submit", "pass", "SUBMIT"):
         assert app.clean_field("triage", valid) == valid.lower()
-    with pytest.raises(app.ApiError):
-        app.clean_field("triage", "invalid_stage")
+    # "rescan_600" is no mark any more: the closer-look list is worked out, not ticked off by hand
+    for gone in ("invalid_stage", "rescan_600"):
+        with pytest.raises(app.ApiError):
+            app.clean_field("triage", gone)
+    assert call(server + "/api/triage", {"card_ids": ["box01-0001"], "triage": "rescan_600"})[0] == 400
+    assert call(server + "/api/card/box01-0001", {"triage": "rescan_600"})[0] == 400
+    # ... and a card that bears it from before is sent without it
+    columns, rows = app.read_catalogue(library)
+    rows[2]["triage"] = "rescan_600"
+    app.write_catalogue(library, columns, rows)
+    assert [card["triage"] for card in call(server + "/api/state")[1]["cards"]] == ["", "", ""]
 
     status, state = call(server + "/api/state")
     assert status == 200 and state["cards"][0]["triage"] == ""
@@ -1119,3 +1128,55 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
                   "totals", "submission"):
         assert field in html, field
     assert "judged_price) - " not in html and "long_price) - " not in html
+
+
+def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(server, library, tmp_path):
+    """One list in place of the second-look box, the 600 dpi choice, the rescan mark and its queue."""
+    settings = app.DEFAULT_SETTINGS
+    card = {"card_id": "a", "year": "1981", "price_ungraded": "12.00", "price_psa9": "120.00", "dpi": "600",
+            "centering_worst": "55", "condition_grade": "9", "corners_seen": "2"}
+    assert app.closer_look(card, settings, 600) == "2 of 4 front corners seen"
+    assert app.closer_look(card | {"corners_seen": "0", "condition_grade": ""}, settings, 300) == (
+        "no corner of the front seen; scanned at 300 dpi only")
+    assert app.closer_look(card | {"corners_seen": ""}, settings, 600) == "not measured yet"
+    assert app.closer_look(card | {"corners_seen": "4"}, settings, 300) == "scanned at 300 dpi only"
+    # all four corners at 600 dpi: what the scans can say has been said
+    assert app.closer_look(card | {"corners_seen": "4"}, settings, 600) == ""
+    # the scans rule the grade out, so that grading no longer pays: no closer look is needed to know that
+    assert app.closer_look(card | {"condition_grade": "7"}, settings, 600) == ""
+    # a card that grading does not pay for is not worth the trouble, and a rescan is no card of its own
+    assert app.closer_look(card | {"price_psa9": "40.00"}, settings, 600) == ""
+    assert app.closer_look(card | {"duplicate": "rescan", "same_as": "b"}, settings, 600) == ""
+    # a long shot counts: a card of before 1980 that only pays as a 9
+    older = {"card_id": "c", "year": "1975", "price_ungraded": "2.00", "price_psa9": "150.00", "corners_seen": "2"}
+    assert app.closer_look(older, settings, 600) == "2 of 4 front corners seen"
+
+    columns, rows = app.read_catalogue(library)
+    common = dict(year="1981", brand="FLEER", price_ungraded="12.00", price_psa9="120.00", centering_worst="55",
+                  condition_grade="9")
+    rows[0].update(common, card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN", corners_seen="2",
+                   price_psa9="320.00")
+    rows[1].update(common, card_number="200", player="TOM SEAVER", card_code="1981-FLEER-200-SEAVER", corners_seen="4")
+    rows[2].update(common, card_number="6", player="STEVE CARLTON", card_code="1981-FLEER-6-CARLTON", corners_seen="4",
+                   price_psa9="30.00")
+    app.write_catalogue(library, columns, rows)
+    cards = call(server + "/api/state")[1]["cards"]
+    assert [card["closer_look"] for card in cards] == [
+        "2 of 4 front corners seen; scanned at 300 dpi only", "scanned at 300 dpi only", ""]
+    assert [card["grading_gain"] for card in cards] == ["283.00", "83.00", "-7.00"]
+
+    # Seaver went through once more at 600 dpi, as a second look that was joined to him: his list entry is gone
+    columns, rows = app.read_catalogue(library)
+    rows.append(rows[1] | {"card_id": "box01-0004", "position": "4", "dpi": "600", "duplicate": "rescan",
+                           "same_as": "box01-0002", "scanned_at": "2026-11-20T23:00:00"})
+    app.write_catalogue(library, columns, rows)
+    cards = call(server + "/api/state")[1]["cards"]
+    assert [card["closer_look"] for card in cards] == ["2 of 4 front corners seen; scanned at 300 dpi only", "", "", ""]
+    # a card that is changed is sent with what the list says of it
+    assert call(server + "/api/card/box01-0001", {"note": "pulled"})[1]["closer_look"].startswith("2 of 4")
+
+    # the page shows the list on the Scan tab, with one button that scans the feeder at 600 dpi as a second look
+    html = app.INDEX_FILE.read_text()
+    assert "rescan_600" not in html and 'id="closerscan"' in html and "closer_look" in html
+    assert "resolution: 600," in html and "second_look: true" in html
+    assert "the other long edge goes in first" in html
