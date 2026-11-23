@@ -175,3 +175,6 @@ apple/build/
 apple/.swiftpm/
 *.xcuserdata/
 *.xcworkspace/xcuserdata/
+
+# Xcode state of one user
+xcuserdata/

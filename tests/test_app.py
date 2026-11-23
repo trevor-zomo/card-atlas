@@ -61,11 +61,12 @@ def call(url, body=None, headers=None, method=None):
         return error.code, json.load(error)
 
 
-def wait_for_job(server):
-    for _ in range(200):
-        job = call(server + "/api/job")[1]
-        if job["state"] != "running":
-            return job
+def wait_for_job(server, lane=None):
+    """The job that ended last, once nothing is running in either lane; with a ``lane``, the job of that lane."""
+    for _ in range(400):
+        jobs = call(server + "/api/jobs")[1]
+        if not any(jobs[name] and jobs[name]["state"] == "running" for name in app.LANES):
+            return jobs[lane] if lane else call(server + "/api/job")[1]
         threading.Event().wait(0.05)
     raise AssertionError("the job did not finish")
 
@@ -151,8 +152,13 @@ def test_scan_adds_cards(server, library, monkeypatch):
     assert job["state"] == "failed" and "The card scanner was not found" in job["message"]
     monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
     assert call(server + "/api/scan", {"batch": "box01"})[0] == 200
-    job = wait_for_job(server)
+    job = wait_for_job(server, "scan")
     assert job["state"] == "done" and job["message"].startswith("1 card added to box01")
+    assert (job["lane"], job["kind"]) == ("scan", "scan")
+    # the cards are measured behind the scenes, in the other lane: the scan does not wait for that
+    measuring = call(server + "/api/jobs")[1]["work"]
+    assert (measuring["name"], measuring["state"], measuring["automatic"]) == ("Measure", "done", True)
+    assert measuring["message"] == "4 cards measured"      # the new one, and the three that never were
     _, rows = app.read_catalogue(library)
     assert len(rows) == 4 and rows[3]["centering_worst"]
 
@@ -378,11 +384,13 @@ def test_new_cards_are_read_priced_and_named_for_setting_aside(server, library, 
         make_card((90, 90, 90)).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
     # (an address or a model in the request is no longer looked at: the reader is the library's setting)
     assert call(server + "/api/import", {"batch": "box02", "folder": str(scans), "url": "http://localhost:1"})[0] == 200
-    job = wait_for_job(server)
+    job = wait_for_job(server, "work")
+    assert call(server + "/api/jobs")[1]["scan"]["message"] == "3 cards added to box02"
 
-    # one press: scanned, read (also the cards of box01 that were never read), held against the set (RYAM is
-    # Ryan), priced, and the card of value named by its place
-    assert job["state"] == "done" and job["message"].startswith("3 cards added to box02; 3 of 6 identified")
+    # one press: scanned; and behind the scenes read (also the cards of box01 that were never read), held
+    # against the set (RYAM is Ryan), priced, and the card of value named by its place
+    assert (job["name"], job["state"], job["automatic"]) == ("Label and score", "done", True)
+    assert job["message"].startswith("3 of 6 identified")
     assert job["problem"] == ""
     assert job["message"].endswith("1 to set aside") and "To set aside: card 2 of 3 Nolan Ryan #57" in job["log"]
     assert shown == [("1 card to set aside from box02", "card 2 of 3 Nolan Ryan #57")]
@@ -410,9 +418,11 @@ def test_a_scan_is_kept_when_the_cards_cannot_be_read_afterwards(server, library
     scans.mkdir()
     make_card((30, 90, 170)).save(scans / "card.jpg", dpi=(300, 300))
     call(server + "/api/import", {"batch": "box02", "folder": str(scans), "single_sided": True})
-    job = wait_for_job(server)
-    assert job["state"] == "done" and job["message"].startswith("1 card added to box02")
+    job = wait_for_job(server, "work")
+    scan = call(server + "/api/jobs")[1]["scan"]
+    assert scan["state"] == "done" and scan["message"].startswith("1 card added to box02") and not scan["problem"]
     # (the new card and the three of box01 that were never read)
+    assert job["state"] == "done"
     assert "4 cards could not be read yet, as the card readers did not answer" in job["message"]
     assert job["problem"] == "4 cards could not be read: the card readers did not answer"
     _, rows = app.read_catalogue(library)
@@ -514,10 +524,11 @@ def test_after_a_scan_the_unread_cards_of_every_box_are_read(server, library, tm
     scans.mkdir()
     make_card((30, 90, 170)).save(scans / "card.jpg", dpi=(300, 300))
     call(server + "/api/import", {"batch": "box02", "folder": str(scans), "single_sided": True})
-    job = wait_for_job(server)
+    job = wait_for_job(server, "work")
 
     assert job["state"] == "done" and job["problem"] == ""
-    assert job["message"].startswith("1 card added to box02") and "; 2 of 4 identified; " in job["message"]
+    assert call(server + "/api/jobs")[1]["scan"]["message"].startswith("1 card added to box02")
+    assert job["message"].startswith("2 of 4 identified; ")
     state = call(server + "/api/state")[1]
     ryan = state["cards"][0]
     assert (ryan["card_code"], ryan["price_ungraded"]) == ("1981-FLEER-57-RYAN", "12.00")   # of box01, read and priced
@@ -586,20 +597,21 @@ def test_a_second_look_is_joined_to_its_first_scan_and_measured_with_it(server, 
     # the same three cards go through once more, as a second look
     assert call(server + "/api/import", {"batch": "box01", "folder": str(tmp_path / "scans"), "second_look": True,
                                          "url": "http://localhost:1"})[0] == 200
-    job = wait_for_job(server)
+    job = wait_for_job(server, "work")
     assert job["state"] == "done", job
     assert "3 of 3 cards of the second look joined to their first scans and measured on both" in job["message"]
     assert "to set aside" not in job["message"].replace("none to set aside", "")      # a second scan is no further card
     rows = capture.read_catalogue(library / "cards.csv")[1]
     assert [(row["same_as"], row["duplicate"], row[duplicates.SECOND_LOOK_COLUMN]) for row in rows[3:]] == [
         ("box01-0001", "rescan", ""), ("box01-0002", "rescan", ""), ("box01-0003", "rescan", "")]
-    assert measured == [1, 1, 1, 2, 2, 2]         # the new scans by themselves, then each card on both its scans
+    # the first scans, which never were measured, and the new ones, each by itself; then each card on both its scans
+    assert measured == [1, 1, 1, 1, 1, 1, 2, 2, 2]
     state = call(server + "/api/state")[1]
     assert state["sets"][0]["have"] == 3 and state["sets"][0]["copies"] == 3            # still three cards
 
     # said to be another copy after all: each scan is measured by itself again
     call(server + "/api/duplicates", {"card_ids": ["box01-0004"], "duplicate": "copy"})
-    assert measured[6:] == [1, 1] and capture.read_catalogue(library / "cards.csv")[1][3]["duplicate"] == "copy"
+    assert measured[9:] == [1, 1] and capture.read_catalogue(library / "cards.csv")[1][3]["duplicate"] == "copy"
 
 
 def test_single_card_duplicate_toggle_remeasures_both_scans(server, library, tmp_path, monkeypatch):
@@ -753,7 +765,7 @@ def test_failed_scans_list_retry_and_delete(server, library):
 
     status, _ = call(server + "/api/failed_scans/retry", {"name": kept.name})
     assert status == 200
-    job = wait_for_job(server)
+    job = wait_for_job(server, "scan")
     assert job["state"] == "done" and "1 card added to box02" in job["message"]
     assert not kept.exists()
     assert call(server + "/api/failed_scans")[1] == []
@@ -851,8 +863,8 @@ def test_ping_and_upload_cards(server, library):
     back_b64 = _encode_card((85, 85, 85))
     status, _ = call(server + "/api/upload", {"batch": "ios01", "cards": [{"front": front_b64, "back": back_b64}]})
     assert status == 200
-    job = wait_for_job(server)
-    assert job["state"] == "done" and "1 card added to ios01" in job["message"]
+    job = wait_for_job(server, "scan")
+    assert job["state"] == "done" and "1 card added to ios01" in job["message"] and job["kind"] == "upload"
     _, rows = app.read_catalogue(library)
     uploaded = [row for row in rows if row["batch"] == "ios01"]
     assert len(uploaded) == 1 and uploaded[0]["front_file"] and uploaded[0]["back_file"]
@@ -860,7 +872,7 @@ def test_ping_and_upload_cards(server, library):
     # Single-sided upload (front only)
     status, _ = call(server + "/api/upload", {"batch": "ios01", "cards": [{"front": _encode_card((50, 120, 180))}]})
     assert status == 200
-    assert wait_for_job(server)["state"] == "done"
+    assert wait_for_job(server, "scan")["state"] == "done"
     _, rows = app.read_catalogue(library)
     assert len([row for row in rows if row["batch"] == "ios01"]) == 2
 
@@ -1237,14 +1249,14 @@ def test_an_upload_that_comes_again_under_its_name_is_not_added_twice(server, li
 
     status, started = call(server + "/api/upload", upload)
     assert status == 200 and started["upload_id"] == upload["upload_id"] and started["state"] == "running"
-    job = wait_for_job(server)
+    job = wait_for_job(server, "scan")
     assert job["state"] == "done" and job["number"] == started["number"] and len(cards_in("ios01")) == 1
 
     # the same upload once more (its answer was lost, say): it is in the library, and no job is started for it
     status, again = call(server + "/api/upload", upload)
     assert status == 200 and again["already_added"] is True and again["upload_id"] == upload["upload_id"]
     assert (again["batch"], again["cards"]) == ("ios01", 1) and again["message"].startswith("already added: 1 card")
-    assert "number" not in again and call(server + "/api/job")[1]["number"] == started["number"]
+    assert "number" not in again and call(server + "/api/jobs")[1]["scan"]["number"] == started["number"]
     assert len(cards_in("ios01")) == 1
     # it is remembered in the library's folder, so also by an app that was started again
     assert [known["id"] for known in app.known_uploads(library)] == [upload["upload_id"]]
@@ -1252,10 +1264,10 @@ def test_an_upload_that_comes_again_under_its_name_is_not_added_twice(server, li
 
     # another name is another upload, and one without a name is added every time, as before
     assert call(server + "/api/upload", upload | {"upload_id": "second"})[0] == 200
-    assert wait_for_job(server)["state"] == "done" and len(cards_in("ios01")) == 2
+    assert wait_for_job(server, "scan")["state"] == "done" and len(cards_in("ios01")) == 2
     for _ in range(2):
         assert call(server + "/api/upload", {"batch": "ios01", "cards": upload["cards"]})[0] == 200
-        assert wait_for_job(server)["state"] == "done"
+        assert wait_for_job(server, "scan")["state"] == "done"
     assert len(cards_in("ios01")) == 4
 
     # an upload that failed before its cards were in the library is not remembered: it can be sent again
@@ -1264,11 +1276,11 @@ def test_an_upload_that_comes_again_under_its_name_is_not_added_twice(server, li
     with monkeypatch.context() as patched:
         patched.setattr(capture, "import_folder", no_cards)
         assert call(server + "/api/upload", upload | {"upload_id": "third"})[0] == 200
-        assert wait_for_job(server)["state"] == "failed"
+        assert wait_for_job(server, "scan")["state"] == "failed"
     assert "third" not in [known["id"] for known in app.known_uploads(library)]
     status, retried = call(server + "/api/upload", upload | {"upload_id": "third"})
     assert status == 200 and "already_added" not in retried
-    assert wait_for_job(server)["state"] == "done" and len(cards_in("ios01")) == 5
+    assert wait_for_job(server, "scan")["state"] == "done" and len(cards_in("ios01")) == 5
 
 
 def test_an_upload_that_is_still_being_taken_in_answers_with_its_job(server, library, monkeypatch):
@@ -1291,7 +1303,7 @@ def test_an_upload_that_is_still_being_taken_in_answers_with_its_job(server, lib
         assert status == 409 and "still running" in refused["error"]
     finally:
         release.set()
-    assert wait_for_job(server)["state"] == "done"
+    assert wait_for_job(server, "scan")["state"] == "done"
     assert len([row for row in app.read_catalogue(library)[1] if row["batch"] == "ios02"]) == 1
     assert call(server + "/api/upload", upload)[1]["already_added"] is True
 
@@ -1305,3 +1317,183 @@ def test_only_the_latest_uploads_are_remembered(tmp_path, monkeypatch):
         ("upload-2", "box01", 3), ("upload-4", "box01", 5), ("upload-3", "box02", 9)]
     (tmp_path / app.UPLOADS_FILE).write_text("not json")
     assert app.known_uploads(tmp_path) == []
+
+
+# ---- two lanes: the scanner does not wait for the cards of the last stack to be read
+
+
+def _nothing_read(row, *args, **more):
+    return dict.fromkeys(identify.IDENTITY_COLUMNS, "") | {"identify_note": "nothing could be read"}, False, ""
+
+
+def _stack(tmp_path, name, color=(30, 90, 170)):
+    folder = tmp_path / name
+    folder.mkdir()
+    make_card(color).save(folder / "card.jpg", dpi=(300, 300))
+    return {"batch": "box02", "folder": str(folder), "single_sided": True}
+
+
+def _scan_lane_done(server):
+    for _ in range(200):
+        scan = call(server + "/api/jobs")[1]["scan"]
+        if scan["state"] != "running":
+            return scan
+        threading.Event().wait(0.05)
+    raise AssertionError("the scan did not finish")
+
+
+def test_the_next_stack_is_scanned_while_the_cards_of_the_last_are_read(server, library, tmp_path, monkeypatch):
+    reading, go_on = threading.Event(), threading.Event()
+
+    def read(row, *args, **more):
+        reading.set()
+        go_on.wait(10)
+        return _nothing_read(row)
+
+    monkeypatch.setattr(identify, "_identify_row", read)
+    monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
+    app.save_settings(library, {"auto": True})
+    try:
+        assert call(server + "/api/import", _stack(tmp_path, "first"))[0] == 200
+        assert reading.wait(5)                                   # the cards of the first stack are being read
+        jobs = call(server + "/api/jobs")[1]
+        assert jobs["scan"]["state"] == "done" and jobs["scan"]["message"].startswith("1 card added to box02")
+        assert (jobs["work"]["name"], jobs["work"]["state"], jobs["work"]["step"]) == ("Label and score", "running",
+                                                                                       "read")
+        assert (jobs["work"]["done"], jobs["work"]["total"], jobs["work"]["cancellable"]) == (0, 4, True)
+        assert jobs["queue"]["state"] == "running" and jobs["queue"]["step"] == "read"
+        # an app that knows of one job only is not told that one is running: it would hold its uploads back
+        assert call(server + "/api/job")[1]["name"] == "Import into box02"
+        assert call(server + "/api/state")[1]["job"]["state"] == "done"
+
+        # the scanner is free: the next stack goes through meanwhile, and a card can be put right by hand
+        assert call(server + "/api/import", _stack(tmp_path, "second", (150, 60, 30)))[0] == 200
+        assert _scan_lane_done(server)["message"].startswith("1 card added to box02")
+        assert call(server + "/api/card/box01-0001", {"note": "mine"})[0] == 200
+        queue = call(server + "/api/state")[1]["queue"]
+        assert queue["waiting"] == {"measure": 1, "read": 5, "grade": 5} and queue["cards"] == 5
+        # ... while a tool has to wait for the lane that the cards are read in, and there is no scan to stop
+        status, refused = call(server + "/api/prices", {})
+        assert status == 409 and refused["error"] == "'Label and score' is still running"
+        assert call(server + "/api/cancel", {"lane": "scan"})[0] == 400
+        assert call(server + "/api/cancel", {"lane": "elsewhere"})[0] == 400
+    finally:
+        go_on.set()
+    job = wait_for_job(server, "work")
+    # the same job went on to the second stack by itself: nothing waits to be measured or read
+    assert job["state"] == "done" and job["number"] == jobs["work"]["number"]
+    _, rows = app.read_catalogue(library)
+    assert len(rows) == 5 and all(row["corners_seen"] and row["identify_note"] for row in rows)
+    assert rows[0]["note"] == "mine"
+    queue = call(server + "/api/state")[1]["queue"]
+    assert (queue["waiting"]["measure"], queue["waiting"]["read"]) == (0, 0)
+    # (the AI grader of the tests does not answer: its cards wait for it, and that is said)
+    assert queue["state"] == "waiting" and queue["blocked"] == [
+        {"step": "grade", "reason": "the AI grader does not answer"}]
+
+
+def test_the_job_behind_the_scenes_can_be_stopped_and_a_stack_still_goes_through(server, library, tmp_path,
+                                                                                 monkeypatch):
+    reading, go_on = threading.Event(), threading.Event()
+
+    def read(row, *args, **more):
+        reading.set()
+        go_on.wait(10)
+        return _nothing_read(row)
+
+    monkeypatch.setattr(identify, "_identify_row", read)
+    monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
+    app.save_settings(library, {"auto": True})
+    try:
+        assert call(server + "/api/import", _stack(tmp_path, "first"))[0] == 200
+        assert reading.wait(5)
+        status, stopping = call(server + "/api/cancel", {"lane": "work"})
+        assert status == 200 and stopping["name"] == "Label and score"
+    finally:
+        go_on.set()
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done" and job["message"].startswith("Stopped: what was done is saved.")
+    # not set to go on by itself: a stack is measured and no more, and the cards wait until they are asked for
+    app.save_settings(library, {"auto": False})
+    assert call(server + "/api/import", _stack(tmp_path, "second"))[0] == 200
+    job = wait_for_job(server, "work")
+    assert (job["name"], job["message"]) == ("Measure", "1 card measured")
+    queue = call(server + "/api/state")[1]["queue"]
+    assert queue["state"] == "paused" and queue["auto"] is False and queue["waiting"]["read"] >= 1
+    # asked for by hand, everything that waits is done all the same
+    assert call(server + "/api/process", {})[0] == 200
+    job = wait_for_job(server, "work")
+    assert (job["name"], job["kind"], job["automatic"]) == ("Label and score", "pipeline", False)
+    assert call(server + "/api/state")[1]["queue"]["waiting"]["read"] == 0
+
+
+def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(library, monkeypatch):
+    monkeypatch.setattr(app, "PIPELINE_START_SECONDS", 0.05)
+    monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", 0.05)
+    answers, asked = threading.Event(), []
+
+    def check(url, model=identify.DEFAULT_MODEL, timeout=0.0):
+        asked.append(url)
+        return (True, "it answers") if answers.is_set() else (False, "gone")
+
+    monkeypatch.setattr(identify, "check_reader", check)
+    monkeypatch.setattr(identify, "_identify_row", _nothing_read)
+    app.save_settings(library, {"auto": True})
+    server = app.make_server(library, port=0, url=NO_READER)
+    card_app = server.card_app
+    try:
+        # started with cards that wait: they are measured, and the reader is asked now and then
+        for _ in range(100):
+            if len(asked) >= 3 and card_app.running(app.WORK_LANE) is None:
+                break
+            threading.Event().wait(0.05)
+        queue = card_app.queue_state()
+        assert queue["waiting"] == {"measure": 0, "read": 3, "grade": 3} and queue["state"] == "waiting"
+        assert {"step": "read", "reason": "the card reader does not answer"} in queue["blocked"]
+        assert queue["retry_in"] is not None
+        first = card_app.jobs[app.WORK_LANE]
+        assert first.automatic and first.problem.startswith("3 cards not read: the card reader does not answer")
+
+        answers.set()                                            # the reader is back: nobody has to press anything
+        for _ in range(100):
+            if not card_app.queue_state()["waiting"]["read"] and card_app.running(app.WORK_LANE) is None:
+                break
+            threading.Event().wait(0.05)
+        _, rows = app.read_catalogue(library)
+        assert all(row["identify_note"] for row in rows)
+        assert card_app.jobs[app.WORK_LANE].number != first.number
+    finally:
+        server.server_close()
+
+
+def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
+    sent = []
+
+    def grade(front, back=None, url="", timeout=0.0):
+        sent.append(front.name)
+        if "0002" in front.name:
+            raise grader.GraderError("AI grader failed (HTTP 500)")
+        return {"grade": 8, "expected_grade": 7.6, "model": "test-grader",
+                "probs": {str(g): (0.55 if g == 8 else 0.05) for g in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "fetch_health", lambda url, timeout=2.0: {"ok": True, "model": "test-grader"})
+    monkeypatch.setattr(grader, "grade_card_images", grade)
+    monkeypatch.setattr(identify, "_identify_row", _nothing_read)
+    monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
+    assert call(server + "/api/process", {})[0] == 200
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done" and job["message"].endswith("2 AI graded") and job["problem"] == ""
+    assert "box01-0002: AI grader failed (HTTP 500)" in job["log"]
+    cards = call(server + "/api/state")[1]["cards"]
+    assert [(card["ai_grade"], card["ai_expected"], card["ai_model"]) for card in cards] == [
+        ("8", "7.60", "test-grader"), ("", "", ""), ("8", "7.60", "test-grader")]
+    # the card that the grader failed waits for the next go; one whose image is gone is given up
+    assert call(server + "/api/state")[1]["queue"]["waiting"]["grade"] == 1
+    assert sent == ["box01-0001_front.jpg", "box01-0002_front.jpg", "box01-0003_front.jpg"]
+    assert call(server + "/api/grader?refresh=1")[1]["model"] == "test-grader"
+
+    # the button of Tools grades again, and says what could not be graded
+    assert call(server + "/api/ai_grade", {"redo": True})[0] == 200
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done" and job["message"] == "2 of 3 cards AI graded"
+    assert job["problem"] == "1 card could not be graded (box01-0002: AI grader failed (HTTP 500))"

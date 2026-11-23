@@ -34,3 +34,11 @@ def no_real_reader(monkeypatch):
         return
     monkeypatch.setattr(identify, "check_reader",
                         lambda url, model=identify.DEFAULT_MODEL, timeout=0.0: (True, f"{url} answers"))
+    # ... and nothing starts by itself behind a test's back: the cards that wait are worked through when cards
+    # come in, not after a while (a test that wants that says so itself)
+    try:
+        from card_grading import app
+    except ImportError:
+        return
+    monkeypatch.setattr(app, "PIPELINE_START_SECONDS", None)
+    monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", None)

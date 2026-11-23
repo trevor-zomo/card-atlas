@@ -107,6 +107,26 @@ MAX_FIELD_LENGTH = 200
 READER_CHECK_EVERY_SECONDS = 30.0
 
 JOB_LOG_LINES = 200
+# The app does two things at a time, each in a lane of its own. Cards come in through the scan lane: the
+# feeder, a folder of scans, an upload from the phone. Everything that is worked out about them afterwards
+# (they are measured, read, priced and graded) happens in the work lane, behind the scenes, so that the
+# next stack can go through the scanner meanwhile. The tools of the Tools view run in the work lane too
+SCAN_LANE, WORK_LANE = "scan", "work"
+LANES = (SCAN_LANE, WORK_LANE)
+# the job that works through the cards that wait (see ``CardApp._work_through``), by what it is called
+PIPELINE_JOB, MEASURE_JOB = "Label and score", "Measure"
+# the steps of that job, in their order
+STEP_MEASURE, STEP_READ, STEP_PRICE, STEP_GRADE = "measure", "read", "price", "grade"
+# Cards that wait for a model server that does not answer are tried again by themselves: this long after
+# the app was started, this long after a go that left cards waiting, and at most this long when go after
+# go gets nowhere (seconds). None: not by themselves (the tests)
+PIPELINE_START_SECONDS: float | None = 5.0
+PIPELINE_RETRY_SECONDS: float | None = 60.0
+PIPELINE_RETRY_MAX_SECONDS = 600.0
+# the grades of the AI grader are saved as they come, this many cards at a time; and the cards are no
+# longer sent to a grader that failed this many of them in a row
+GRADE_SAVE_EVERY = 10
+GRADE_MAX_FAILED_IN_A_ROW = 3
 # what the page sends is a few lines of JSON; image uploads from iOS/Mac may be larger
 MAX_REQUEST_BYTES = 1_000_000
 MAX_UPLOAD_BYTES = 50_000_000
@@ -680,16 +700,30 @@ def remember_upload(library: Path, upload_id: str, batch: str, cards: int) -> No
 
 
 class Job:
-    """A step that runs in the background, one at a time."""
+    """A step that runs in the background: one at a time in each lane (see ``SCAN_LANE``)."""
 
     _numbers = itertools.count(1)
 
-    def __init__(self, name: str, writes_catalogue: bool, upload_id: str = ""):
+    def __init__(self, name: str, writes_catalogue: bool, upload_id: str = "", lane: str = WORK_LANE,
+                 kind: str = "tool", automatic: bool = False):
         self.number = next(self._numbers)
         self.name = name
         self.writes_catalogue = writes_catalogue
         # the name that the phone gave the upload that this job takes in; empty for any other job
         self.upload_id = upload_id
+        self.lane = lane
+        # what the job is: "scan", "import" or "upload" in the scan lane; in the work lane "pipeline" (the
+        # cards that wait are worked through: see ``CardApp._work_through``) or "tool" (a tool of Tools)
+        self.kind = kind
+        # whether the app started it by itself, behind the scenes: nobody pressed a button for it
+        self.automatic = automatic
+        # how far the job is: the step that it is at (see ``STEP_MEASURE``), and how many of that step's
+        # cards are done. A job that does not count has no total
+        self.step = ""
+        self.done = self.total = 0
+        self.started_at = datetime.datetime.now().isoformat(timespec="seconds")
+        self.finished_at = ""
+        self.finished = 0.0   # when it ended, to tell which of two jobs ended last
         self.state = "running"
         self.message = ""
         # what went wrong in a job that went on all the same and finished (cards that could not be read,
@@ -710,10 +744,22 @@ class Job:
         """Note that a part of the job failed (see ``problem``)."""
         self.problem = "; ".join(filter(None, [self.problem, problem]))
 
+    def at(self, step: str, done: int = 0, total: int = 0) -> None:
+        """Note the step that the job is at, and how many of its cards are done."""
+        self.step, self.done, self.total = step, done, total
+
+    def ended(self, state: str, message: str) -> None:
+        self.message, self.state = message, state
+        self.finished = time.monotonic()
+        self.finished_at = datetime.datetime.now().isoformat(timespec="seconds")
+
     def as_dict(self) -> dict:
         return {"number": self.number, "name": self.name, "state": self.state, "message": self.message,
                 "problem": self.problem, "log": self.log[-JOB_LOG_LINES:],
                 "cancellable": (self.process is not None or self.stoppable) and self.state == "running",
+                "lane": self.lane, "kind": self.kind, "automatic": self.automatic,
+                "step": self.step, "done": self.done, "total": self.total,
+                "started_at": self.started_at, "finished_at": self.finished_at,
                 **({"upload_id": self.upload_id} if self.upload_id else {})}
 
 
@@ -765,7 +811,23 @@ class CardApp:
         self.library = library
         self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.grader_url = grader_url
-        self.job: Job | None = None
+        # the job of each lane: the one that is running there, or the last that did (see ``SCAN_LANE``)
+        self.jobs: dict[str, Job | None] = dict.fromkeys(LANES)
+        # The cards that wait to be measured, read, priced and graded are worked through in the work lane
+        # (see ``_work_through``). These say what is known of that between its goes:
+        self._pipeline_lock = threading.Lock()
+        # the cards that came in since the last go took them along, with the box of each: only they are
+        # named as cards to set aside
+        self._new_cards: dict[str, str] = {}
+        # when the cards that wait are tried again by themselves (``time.monotonic``), and how long the
+        # pause before that is: it grows while go after go gets nowhere
+        self._retry_at: float | None = None
+        self._retry_pause = PIPELINE_RETRY_SECONDS or 0.0
+        # the cards that a step could do nothing with since the app was started: they do not wait for it
+        self._gave_up: dict[str, set[str]] = {STEP_MEASURE: set(), STEP_GRADE: set()}
+        self._wake = threading.Event()
+        self._closed = threading.Event()
+        self._watcher: threading.Thread | None = None
         self.lock = LibraryLock(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
@@ -781,6 +843,25 @@ class CardApp:
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
         return load_settings(self.library, self.url, self.grader_url)
+
+    @property
+    def job(self) -> Job | None:
+        """The one job to show to an app that knows of one only: a running one, else the one that ended last.
+
+        Of two that are running it is the one of the scan lane: that is the one that was asked for.
+        What the app does by itself behind the scenes is not shown as running: such an app takes
+        a running job to mean that nothing else can be started (the phone would hold back its
+        uploads until the cards of the last one were read), and that is no longer so.
+        """
+        jobs = [job for job in (self.jobs[lane] for lane in LANES) if job is not None]
+        running = [job for job in jobs if job.state == "running" and not job.automatic]
+        ended = [job for job in jobs if job.state != "running"]
+        return running[0] if running else max(ended, key=lambda job: job.finished, default=None)
+
+    def running(self, lane: str) -> Job | None:
+        """The job that is running in a lane, if one is."""
+        job = self.jobs[lane]
+        return job if job is not None and job.state == "running" else None
 
     # ---- the card reader and AI grader servers
 
@@ -883,6 +964,10 @@ class CardApp:
             "price_db": db_stats,
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
             "guide_version": self.guide_version(),
+            # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
+            "jobs": self.jobs_view(),
+            "queue": self.queue_state(rows, settings),
+            # (for an app that knows of one job only)
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "failed_scans": list_failed_scans(self.library),
@@ -891,6 +976,68 @@ class CardApp:
                          "model": identify.DEFAULT_MODEL, "grader_url": self.grader_url,
                          "grader_model": grader.DEFAULT_GRADER_MODEL},
         }
+
+    def jobs_view(self) -> dict:
+        """The job of each lane as the apps get it: the one that is running there, or the last that did."""
+        return {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
+
+    def waiting(self, rows: list[dict]) -> dict[str, list[dict]]:
+        """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
+
+        A card that a step could do nothing with (an image that cannot be opened, say) does not
+        wait for it again until the app is started anew, or the step is run by hand.
+        """
+        gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
+        return {
+            STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
+                           and row["card_id"] not in gave_up_measuring],
+            STEP_READ: [row for row in rows if is_unread(row)],
+            STEP_GRADE: [row for row in rows if row.get("front_file")
+                         and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
+                         and not (row.get("ai_grade") and row.get("ai_probs"))
+                         and row["card_id"] not in gave_up_grading],
+        }
+
+    def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None) -> dict:
+        """How the cards that wait stand: how many wait for which step, and what becomes of them.
+
+        ``state`` says it in a word: "running" while they are worked through, "waiting" when a
+        model server that they need does not answer (``blocked`` says which, and ``retry_in`` in
+        how many seconds it is asked again), "paused" when the library is set not to go on by
+        itself, and "idle" when no card waits. While they are worked through, ``step`` is the
+        step that it is at, with how many of its cards are done.
+        """
+        if rows is None:
+            _, rows = read_catalogue(self.library)
+        settings = settings or self.settings()
+        waiting = self.waiting(rows)
+        counts = {step: len(cards) for step, cards in waiting.items()}
+        cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
+        blocked = []
+        reader, grader_now = self.reader_state(), self.grader_state()
+        if counts[STEP_READ] and reader["reachable"] is False:
+            blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
+        if counts[STEP_GRADE] and grader_now["reachable"] is False:
+            blocked.append({"step": STEP_GRADE, "reason": "the AI grader does not answer"})
+        job = self.running(WORK_LANE)
+        at_work = job is not None and job.kind == "pipeline"
+        with self._pipeline_lock:
+            retry_in = None if self._retry_at is None else max(0, round(self._retry_at - time.monotonic()))
+            new = len(self._new_cards)
+        # a step that is blocked leaves its cards waiting; the others are done as they come
+        open_steps = sum(counts[step] for step in counts if step not in {entry["step"] for entry in blocked})
+        if at_work:
+            state = "running"
+        elif not cards:
+            state = "idle"
+        elif not settings["auto"]:
+            state = "paused"
+        else:
+            state = "waiting" if blocked and not open_steps and not new else "queued"
+        return {"auto": bool(settings["auto"]), "state": state, "waiting": counts, "cards": cards,
+                "step": job.step if at_work else "", "done": job.done if at_work else 0,
+                "total": job.total if at_work else 0, "blocked": blocked,
+                "retry_in": retry_in if state in ("waiting", "queued") else None}
 
     def list_scanners(self) -> dict:
         """Installed status of SANE scanning and any connected SANE scanners."""
@@ -909,7 +1056,7 @@ class CardApp:
             "library": str(resolved),
             "host": socket.gethostname(),
             "cards": sum(1 for row in rows if row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN),
-            "scanner": shutil.which("scanimage") is not None,
+            "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "auth_required": auth_required,
         }
 
@@ -935,8 +1082,8 @@ class CardApp:
                         "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
                                    + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
                                    + (f" at {earlier['added_at']}" if earlier.get("added_at") else "")}
-            running = self.job
-            if running and running.state == "running" and running.upload_id == upload_id:
+            running = self.running(SCAN_LANE)
+            if running and running.upload_id == upload_id:
                 return running.as_dict()
         raw_cards = options.get("cards")
         if not isinstance(raw_cards, list) or not raw_cards:
@@ -987,18 +1134,21 @@ class CardApp:
                 rows = capture.import_folder(
                     folder, self.library, batch, single_sided=single_sided,
                     stop_event=job.stop,
-                    on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
+                    on_progress=lambda done, total, _: self._cropping(job, done, total))
             if upload_id and rows:
                 # the cards are in the library from here on, whatever becomes of reading and pricing them
                 with self.lock:
                     remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
-        return self.start(f"Upload into {batch}", work, upload_id=upload_id)
+            return self._added(rows, bool(options.get("second_look")))
+        return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
+                          lane=SCAN_LANE, kind="upload")
 
     def _require_idle_writer(self) -> None:
-        if self.job and self.job.state == "running" and self.job.writes_catalogue:
-            raise ApiError(f"Wait until '{self.job.name}' has finished: it is working on the catalogue",
-                           HTTPStatus.CONFLICT)
+        for lane in LANES:
+            job = self.running(lane)
+            if job is not None and job.writes_catalogue:
+                raise ApiError(f"Wait until '{job.name}' has finished: it is working on the catalogue",
+                               HTTPStatus.CONFLICT)
 
     def _check_sets(self) -> int:
         """Hold every card in the catalogue against its set checklist and watchlist. Returns rows updated."""
@@ -1340,29 +1490,39 @@ class CardApp:
 
     # ---- jobs
 
-    def start(self, name: str, work, writes_catalogue: bool = True, upload_id: str = "") -> dict:
-        """Run ``work(job)`` in the background. It returns the message that is shown when it is done."""
+    def start(self, name: str, work, writes_catalogue: bool = True, upload_id: str = "",
+              lane: str = WORK_LANE, kind: str = "tool", automatic: bool = False) -> dict:
+        """Run ``work(job)`` in the background, in a lane. It returns the message that is shown when it is done.
+
+        One job runs in a lane at a time: a scan does not wait for the cards of the last one to be
+        read, and the other way round.
+        """
         with self.lock:
-            if self.job and self.job.state == "running":
-                raise ApiError(f"'{self.job.name}' is still running", HTTPStatus.CONFLICT)
-            job = self.job = Job(name, writes_catalogue, upload_id)
+            running = self.running(lane)
+            if running is not None:
+                raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
+            job = self.jobs[lane] = Job(name, writes_catalogue, upload_id, lane, kind, automatic)
 
         def run() -> None:
             try:
-                job.message = work(job) or "Done"
-                job.state = "done"
+                job.ended("done", work(job) or "Done")
             except (capture.CaptureError, identify.IdentifyError, prices.PriceError, pricedb.PriceDbError,
-                    backup.BackupError, sets.SetError, ApiError) as error:
-                job.message, job.state = str(error), "failed"
+                    backup.BackupError, sets.SetError, grader.GraderError, ApiError) as error:
+                job.ended("failed", str(error))
             except Exception as error:   # shown in the app instead of ending the thread silently
                 job.say(traceback.format_exc())
-                job.message, job.state = f"{type(error).__name__}: {error}", "failed"
+                job.ended("failed", f"{type(error).__name__}: {error}")
+            if lane == WORK_LANE:
+                self._wake.set()   # the lane is free: cards that came in meanwhile are worked through now
 
         threading.Thread(target=run, daemon=True).start()
         return job.as_dict()
 
-    def cancel(self) -> dict:
-        job = self.job
+    def cancel(self, lane: str = "") -> dict:
+        """Stop the job that is running in a lane; without one, the job that the app shows (see ``job``)."""
+        if lane and lane not in LANES:
+            raise ApiError("lane: scan or work")
+        job = self.running(lane) if lane else (self.job or self.running(WORK_LANE))
         if not job or job.state != "running" or not (job.process is not None or job.stoppable):
             raise ApiError("Nothing is running that can be stopped")
         job.cancelled = True
@@ -1372,7 +1532,10 @@ class CardApp:
         return job.as_dict()
 
     def _added(self, rows: list[dict], second_look: bool = False) -> str:
-        """Measure the centring of cards that were just added, and say what was added.
+        """Say what was added, and have the new cards measured, read and priced behind the scenes.
+
+        That is no part of the scan: the scanner is free for the next stack as soon as the cards
+        of this one are in the library (see ``_work_through``).
 
         ``second_look`` says that the cards are in the library already and went through once more,
         the other way round: they are joined to their first scans once they are read (see
@@ -1380,23 +1543,252 @@ class CardApp:
         """
         if not rows:
             raise ApiError("No cards were scanned")
-        added = {row["card_id"] for row in rows}
         batch = rows[0]["batch"]   # as the library spells it, which may not be how it was typed
-        with self.lock:
-            columns, catalogue = read_catalogue(self.library)
-            new = [row for row in catalogue if row["card_id"] in added]
-            measure_centering(self.library, new, catalogue)
-            if second_look:
-                for row in new:
-                    row[duplicates.SECOND_LOOK_COLUMN] = duplicates.SECOND_LOOK_WAITING
-            write_catalogue(self.library, columns, catalogue)
+        if second_look:
+            added = {row["card_id"] for row in rows}
+            with self.lock:
+                columns, catalogue = read_catalogue(self.library)
+                for row in catalogue:
+                    if row["card_id"] in added:
+                        row[duplicates.SECOND_LOOK_COLUMN] = duplicates.SECOND_LOOK_WAITING
+                write_catalogue(self.library, columns, catalogue)
         to_review = sum(row["status"] == capture.STATUS_REVIEW for row in rows)
         look_alikes = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
         cut_off = sum(capture.is_cut_off(row) for row in rows)
+        with self._pipeline_lock:
+            self._new_cards |= {row["card_id"]: batch for row in rows}
+        self._go_on()
         return (f"{cards_of(len(rows))} added to {batch}"
                 + (f"; {to_review} to look at" if to_review else "")
                 + (f"; the scans of {cut_off} begin at the card's leading edge or after it" if cut_off else "")
                 + (f"; {look_alikes} look like a card that is already in the library" if look_alikes else ""))
+
+    # ---- the cards that wait: measured, read, priced and graded behind the scenes
+
+    def watch(self) -> None:
+        """Have the cards that wait worked through by themselves from here on (see ``_watch``)."""
+        if self._watcher is None:
+            if PIPELINE_START_SECONDS is not None:   # what was left waiting when the app was stopped
+                self._try_again_in(PIPELINE_START_SECONDS)
+            self._watcher = threading.Thread(target=self._watch, daemon=True)
+            self._watcher.start()
+
+    def close(self) -> None:
+        """End what ``watch`` started."""
+        self._closed.set()
+        self._wake.set()
+
+    def _watch(self) -> None:
+        """Start a go at the cards that wait whenever there is reason to: see ``_go_on``."""
+        while not self._closed.is_set():
+            with self._pipeline_lock:
+                pause = None if self._retry_at is None else max(0.0, self._retry_at - time.monotonic())
+            self._wake.wait(pause)
+            self._wake.clear()
+            if self._closed.is_set():
+                break
+            try:
+                self._go_on()
+            except Exception:   # noqa: BLE001 - the next go is tried all the same
+                traceback.print_exc()
+
+    def _try_again_in(self, seconds: float | None) -> None:
+        """Have the cards that wait tried again by themselves in so many seconds; with None, not at all."""
+        with self._pipeline_lock:
+            self._retry_at = None if seconds is None else time.monotonic() + seconds
+        self._wake.set()
+
+    def _go_on(self) -> None:
+        """Start working through the cards that wait, when there is reason to and the work lane is free.
+
+        There is reason to when cards have come in, and when it is time to try the cards again
+        that a model server left waiting (and that server answers now). While the lane is taken
+        nothing is started: its job ends by looking here again.
+        """
+        with self._pipeline_lock:
+            new = bool(self._new_cards)
+            due = self._retry_at is not None and time.monotonic() >= self._retry_at
+        if not (new or due) or self.running(WORK_LANE) is not None:
+            return
+        settings = self.settings()
+        if not new:
+            _, rows = read_catalogue(self.library)
+            waiting = self.waiting(rows)
+            if not settings["auto"] or not any(waiting.values()):
+                self._try_again_in(None)
+                return
+            if not (waiting[STEP_MEASURE]
+                    or (waiting[STEP_READ] and self.reader_state(refresh=True)["reachable"])
+                    or (waiting[STEP_GRADE] and self.grader_state(refresh=True)["reachable"])):
+                self._try_again_in(self._retry_pause)   # still gone: asked again later
+                return
+        try:
+            self.start(PIPELINE_JOB if settings["auto"] else MEASURE_JOB, self._work_through,
+                       writes_catalogue=False, kind="pipeline", automatic=True)
+        except ApiError:   # the lane was taken meanwhile
+            pass
+
+    def _work_through(self, job: Job) -> str:
+        """Work through the cards that wait, go after go, until no more have come in meanwhile.
+
+        A go measures the cards that are not measured; and when the library is set to go on by
+        itself it reads the unread ones, holds them against their sets, looks their prices up,
+        names the new ones to set aside and has the AI grader grade them (see ``_go``). Cards
+        that a model server left waiting are tried again later, by themselves.
+        """
+        job.stoppable = True
+        said: list[str] = []
+        while True:
+            with self._pipeline_lock:
+                new, self._new_cards = self._new_cards, {}
+                self._retry_at = None
+            _, rows = read_catalogue(self.library)
+            before = {step: len(cards) for step, cards in self.waiting(rows).items()}
+            auto = self.settings()["auto"]
+            said = self._go(job, new=new, everything=auto)
+            if said:
+                job.say("; ".join(said))
+            with self._pipeline_lock:
+                more = bool(self._new_cards)
+            if job.stop.is_set() or not more:
+                break
+        job.at("")
+        _, rows = read_catalogue(self.library)
+        left = {step: len(cards) for step, cards in self.waiting(rows).items()}
+        if job.stop.is_set():
+            self._retry_pause = PIPELINE_RETRY_SECONDS or 0.0
+        elif auto and PIPELINE_RETRY_SECONDS is not None and (left[STEP_READ] or left[STEP_GRADE]):
+            # cards still wait for a model server: tried again by themselves, at longer and longer
+            # pauses while nothing comes of it
+            got_on = any(left[step] < before[step] for step in left)
+            self._retry_pause = (PIPELINE_RETRY_SECONDS if got_on
+                                 else min(PIPELINE_RETRY_MAX_SECONDS, max(self._retry_pause, 1.0) * 2))
+            self._try_again_in(self._retry_pause)
+        else:
+            self._retry_pause = PIPELINE_RETRY_SECONDS or 0.0
+        stopped = "Stopped: what was done is saved. " if job.stop.is_set() else ""
+        return stopped + ("; ".join(said) or "Nothing to do")
+
+    def _go(self, job: Job, new: dict[str, str] | None = None, everything: bool = True,
+            batch: str | None = None, redo: bool = False) -> list[str]:
+        """One go at the cards that wait. Returns what there is to say.
+
+        ``new`` are the cards that just came in, with the box of each: only they are named as
+        cards to set aside. Without ``everything`` the cards are measured and no more. ``batch``
+        keeps the go to one box, and ``redo`` reads cards again that were read before.
+        """
+        measured = self._measure_waiting(job, batch)
+        said = []
+        if everything and not job.stop.is_set():
+            boxes = set((new or {}).values())
+            said.append(self._process(job, batch, redo, new=set(new) if new else None,
+                                      new_batch=next(iter(boxes)) if len(boxes) == 1 else None))
+            if not job.stop.is_set():
+                said += self._grade_waiting(job, batch)
+        said = [part for part in said if part]
+        # (the measuring is said when it is all that was done: what a card reads and sells for says more)
+        return said or ([f"{cards_of(measured)} measured"] if measured else [])
+
+    def _measure_waiting(self, job: Job, batch: str | None = None) -> int:
+        """Measure the centring and condition of the cards that have not been measured. Returns how many.
+
+        The measuring takes a while and is done on the catalogue as it was: what it finds is
+        added to the catalogue as it is by then.
+        """
+        _, rows = read_catalogue(self.library)
+        todo = [row for row in self.waiting(rows)[STEP_MEASURE] if batch is None or row["batch"] == batch]
+        if not todo:
+            return 0
+        job.at(STEP_MEASURE, 0, len(todo))
+        job.say(f"Measuring the centring and condition of {cards_of(len(todo))} ...")
+        done_count = 0
+
+        def on_progress(index: int, total: int) -> None:
+            nonlocal done_count
+            done_count = index
+            job.at(STEP_MEASURE, index, total)
+
+        measure_centering(self.library, todo, rows, stop=job.stop.is_set, on_progress=on_progress)
+        processed = todo[:done_count]
+        results = {row["card_id"]: {column: row.get(column, "") for column in MEASURE_COLUMNS} for row in processed}
+        # a card whose images cannot be opened is not tried go after go
+        self._gave_up[STEP_MEASURE] |= {row["card_id"] for row in processed if not row.get("corners_seen")}
+        with self.lock:
+            columns, rows = read_catalogue(self.library)
+            for row in rows:
+                row.update(results.get(row["card_id"], {}))
+            write_catalogue(self.library, columns, rows)
+        return len(processed)
+
+    def _grade_cards(self, job: Job, todo: list[dict], url: str) -> tuple[int, list[str]]:
+        """Have the AI grader grade cards, and save the grades as they come. Returns how many, and what failed.
+
+        The grades are added to the catalogue as it is by then, a few cards at a time: a run that
+        ends early keeps what it graded. A grader that fails card after card is not sent the rest.
+        """
+        total, graded, in_a_row = len(todo), 0, 0
+        pending: dict[str, dict] = {}
+        problems: list[str] = []
+
+        def save() -> None:
+            nonlocal pending
+            if pending:
+                with self.lock:
+                    columns, rows = read_catalogue(self.library)
+                    for row in rows:
+                        if (result := pending.get(row["card_id"])) is not None:
+                            grader.apply_grade_to_row(row, result)
+                    write_catalogue(self.library, columns, rows)
+                pending = {}
+
+        job.at(STEP_GRADE, 0, total)
+        try:
+            for index, row in enumerate(todo, start=1):
+                if job.stop.is_set():
+                    break
+                front = self.library / row["front_file"]
+                back = self.library / row["back_file"] if row.get("back_file") else None
+                try:
+                    pending[row["card_id"]] = grader.grade_card_images(
+                        front, back if back is not None and back.is_file() else None, url=url)
+                    graded, in_a_row = graded + 1, 0
+                except grader.GraderError as error:
+                    problems.append(f"{row['card_id']}: {error}")
+                    in_a_row += 1
+                    if not front.is_file():   # nothing to grade it on: it does not wait for the grader again
+                        self._gave_up[STEP_GRADE].add(row["card_id"])
+                job.at(STEP_GRADE, index, total)
+                if len(pending) >= GRADE_SAVE_EVERY:
+                    save()
+                    job.say(f"AI graded {index} of {total} ...")
+                if in_a_row >= GRADE_MAX_FAILED_IN_A_ROW:
+                    problems.append(f"the AI grader failed {in_a_row} cards in a row: the rest are left for later")
+                    break
+        finally:
+            save()
+        return graded, problems
+
+    def _grade_waiting(self, job: Job, batch: str | None = None) -> list[str]:
+        """Have the AI grader grade the cards that it has not graded. Returns what there is to say.
+
+        A grader that does not answer leaves the cards waiting for it, and that is no failure of
+        the job: its grades are an extra, and the cards are graded once it answers again.
+        """
+        _, rows = read_catalogue(self.library)
+        todo = [row for row in self.waiting(rows)[STEP_GRADE] if batch is None or row["batch"] == batch]
+        if not todo:
+            return []
+        state = self.grader_state(refresh=True)
+        if not state["reachable"]:
+            job.say(f"The AI grader does not answer ({state['detail']}): {cards_of(len(todo))} wait for it")
+            return []
+        job.say(f"AI grading {cards_of(len(todo))} ...")
+        graded, problems = self._grade_cards(job, todo, state["url"])
+        for problem in problems[-5:]:
+            job.say(problem)
+        if problems:
+            self.grader_state(refresh=True)   # so that the page says how the grader stands now
+        return [f"{graded} AI graded"] if graded else []
 
     def scan(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()
@@ -1419,6 +1811,7 @@ class CardApp:
                 if device is None:
                     raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
                                    "or USB, and press Scan feeder again.")
+            job.at("scan")
             job.say(f"Scanning the feeder at {resolution} dpi"
                     + (" (full area)" if scan_area is None else "") + " ...")
             rows = capture.scan_into_library(
@@ -1426,9 +1819,9 @@ class CardApp:
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop,
-                on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
-        return self.start(f"Scan into {batch}", work)
+                on_progress=lambda done, total, _: self._cropping(job, done, total))
+            return self._added(rows, bool(options.get("second_look")))
+        return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
 
     def import_folder(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()
@@ -1443,9 +1836,9 @@ class CardApp:
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop,
-                on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
-            return self._added(rows, bool(options.get("second_look"))) + self._then_process(job, rows)
-        return self.start(f"Import into {batch}", work)
+                on_progress=lambda done, total, _: self._cropping(job, done, total))
+            return self._added(rows, bool(options.get("second_look")))
+        return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def _failed_scan_folder(self, name: str) -> Path:
         cleaned = str(name or "").strip()
@@ -1487,12 +1880,12 @@ class CardApp:
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop,
-                on_progress=lambda done, total, _: job.say(f"Cropping {done} of {total} ..."))
+                on_progress=lambda done, total, _: self._cropping(job, done, total))
             summary = self._added(rows, bool(options.get("second_look")))
             shutil.rmtree(folder, ignore_errors=True)
             self._remove_failed_meta(folder.name)
-            return summary + self._then_process(job, rows)
-        return self.start(f"Retry {folder.name}", work)
+            return summary
+        return self.start(f"Retry {folder.name}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def delete_failed_scan(self, options: dict) -> dict:
         folder = self._failed_scan_folder(options.get("name") or "")
@@ -1500,17 +1893,12 @@ class CardApp:
         self._remove_failed_meta(folder.name)
         return {"deleted": folder.name}
 
-    def _then_process(self, job: Job, rows: list[dict]) -> str:
-        """What follows a scan when the library is set to go on by itself: the cards are read and priced.
-
-        Every card that has not been read is read, of whichever box: cards that a reader that was
-        gone left unread would otherwise wait until someone thought of them. Only the cards that
-        were just added are named as cards to set aside.
-        """
-        if not self.settings()["auto"]:
-            return ""
-        job.writes_catalogue = False   # the cards can be worked on from here on
-        return "; " + self._process(job, new={row["card_id"] for row in rows}, new_batch=rows[0]["batch"])
+    @staticmethod
+    def _cropping(job: Job, done: int, total: int) -> None:
+        """Note how far a scan is with cropping its pages to the cards."""
+        job.at("crop", done, total)
+        if done == total or done % 10 == 0:
+            job.say(f"Cropping {done} of {total} ...")
 
     def _read(self, job: Job, batch: str | None, redo: bool) -> list[str]:
         """Have the cards read that have not been (with ``redo``, all of them). Returns what there is to say.
@@ -1532,12 +1920,13 @@ class CardApp:
             job.went_wrong(f"{cards_of(len(to_read))} not read: the card reader does not answer ({reader['detail']})")
             return [f"{cards_of(len(to_read))} not read, as the card reader does not answer: read them once it does"]
         said = []
-        job.stoppable = True
+        stoppable, job.stoppable = job.stoppable, True
+        job.at(STEP_READ, 0, len(to_read))
         job.say(f"Reading {cards_of(len(to_read))} ...")
         wanted = {row["card_id"] for row in to_read}
         try:
             read, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
-                                                redo=redo, say=job.say, stop=job.stop.is_set)
+                                                redo=redo, say=self._reading(job), stop=job.stop.is_set)
             said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
             left = self._unread(wanted)
             if left and not job.stop.is_set():
@@ -1559,8 +1948,17 @@ class CardApp:
             said.append(f"{cards_of(left)} could not be read yet, as reading the cards stopped ({what}): "
                         "they are read the next time")
             job.went_wrong(f"{cards_of(left)} could not be read: reading the cards stopped with {what}")
-        job.stoppable = False
+        job.stoppable = stoppable
         return said
+
+    @staticmethod
+    def _reading(job: Job):
+        """What the reading of the cards says, kept for the job: its lines, and how many cards are read."""
+        def say(line: str) -> None:
+            job.say(line)
+            if (count := re.fullmatch(r"(\d+) of (\d+) cards read", line)):
+                job.at(STEP_READ, int(count.group(1)), int(count.group(2)))
+        return say
 
     def _process(self, job: Job, batch: str | None = None, redo: bool = False, new: set[str] | None = None,
                  new_batch: str | None = None) -> str:
@@ -1664,6 +2062,7 @@ class CardApp:
         changed = self._check_sets()
         if changed:
             said.append(f"{changed} checked against the list of their set")
+        job.at(STEP_PRICE)
         job.say("Looking the prices up ...")
         looked_up, found = prices.price_library(self.library, say=self._price_remarks(job))
         if looked_up:
@@ -1676,16 +2075,38 @@ class CardApp:
         return lambda line: job.say(line) if line.startswith("The price guide") else None
 
     def process(self, options: dict) -> dict:
-        """Everything that follows a scan, for the cards that are in the library already: of one box, or of all."""
+        """Everything that follows a scan, for the cards that are in the library already: of one box, or of all.
+
+        This is the go that a scan starts by itself (see ``_go``), started by hand: also when the
+        library is set not to go on by itself, and for cards that a step gave up on.
+        """
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
-        name = f"Read and price ({batch})" if batch else "Read and price"
-        return self.start(name, lambda job: self._process(job, batch, redo) or "Nothing to do",
-                          writes_catalogue=False)
+
+        def work(job: Job) -> str:
+            job.stoppable = True
+            for gave_up in self._gave_up.values():
+                gave_up.clear()
+            with self._pipeline_lock:   # the cards that came in are taken along by this go
+                new, self._new_cards = self._new_cards, {}
+            said = "; ".join(self._go(job, new=new or None, batch=batch, redo=redo))
+            job.at("")
+            stopped = "Stopped: what was done is saved. " if job.stop.is_set() else ""
+            return stopped + (said or "Nothing to do")
+        name = f"{PIPELINE_JOB} ({batch})" if batch else PIPELINE_JOB
+        return self.start(name, work, writes_catalogue=False, kind="pipeline")
 
     def change_settings(self, options: dict) -> dict:
         with self.lock:
-            return save_settings(self.library, options, self.url, self.grader_url)
+            before = self.settings()
+            settings = save_settings(self.library, options, self.url, self.grader_url)
+        # set to go on by itself, or given another model server: the cards that wait are tried now
+        if settings["auto"] and any(settings[name] != before[name] for name in ("auto", READER_URL, READER_MODEL,
+                                                                               GRADER_URL)):
+            self._retry_pause = PIPELINE_RETRY_SECONDS or 0.0
+            if PIPELINE_RETRY_SECONDS is not None:
+                self._try_again_in(0)
+        return settings
 
     def identify(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip() or None
@@ -1703,13 +2124,15 @@ class CardApp:
                     raise identify.IdentifyError(f"The card reader does not answer ({reader['detail']}): "
                                                  f"{cards_of(len(wanted))} not read")
             job.stoppable = True
+            job.at(STEP_READ, 0, len(wanted))
             job.say("Reading the cards ...")
             try:
                 rows, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
-                                                    redo, say=job.say, stop=job.stop.is_set)
+                                                    redo, say=self._reading(job), stop=job.stop.is_set)
             except identify.IdentifyError:
                 self.reader_state(refresh=True)   # so that the page says how the reader stands now
                 raise
+            job.at("")
             stopped = "Stopped: the cards that were read are saved. " if job.stop.is_set() else ""
             left = self._unread(wanted)
             if left and not stopped:
@@ -1757,10 +2180,12 @@ class CardApp:
             def on_progress(index: int, total: int) -> None:
                 nonlocal done_count
                 done_count = index
+                job.at(STEP_MEASURE, index, total)
                 if index == total or index % 25 == 0:
                     job.say(f"Measured {index} of {total} ...")
 
             measured = measure_centering(self.library, todo, rows, stop=job.stop.is_set, on_progress=on_progress)
+            job.at("")
             processed = todo[:done_count]
             results = {row["card_id"]: {column: row[column] for column in MEASURE_COLUMNS} for row in processed}
             stopped = "Stopped: " if job.stop.is_set() else ""
@@ -1784,59 +2209,36 @@ class CardApp:
         return self.start(name, work, writes_catalogue=False)
 
     def ai_grade_batch(self, options: dict) -> dict:
-        """Run the ConvNeXt-V2 AI grader across scoped cards in a background job."""
+        """Have the AI grader grade the cards of one box, or of all: those without a grade, or all with ``redo``."""
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
-        grader_url = self.settings()[GRADER_URL]
 
         def work(job: Job) -> str:
             job.stoppable = True
-            ok, detail = grader.check_grader(grader_url)
-            if not ok:
-                raise RuntimeError(f"AI grader does not answer: {detail}")
-            with self.lock:
-                _, rows = read_catalogue(self.library)
-                scoped = [
-                    row for row in rows
-                    if (batch is None or row["batch"] == batch)
-                    and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
-                    and row.get("front_file")
-                    and (self.library / row["front_file"]).is_file()
-                ]
-            todo = scoped if redo else [
-                row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))
-            ]
-            total = len(todo)
-            if not total:
-                return "All scanned cards already have an AI grade"
-            job.say(f"AI grading {cards_of(total)} ...")
-            results: dict[str, dict] = {}
-            problems: list[str] = []
-            for index, row in enumerate(todo, start=1):
-                if job.stop.is_set():
-                    break
-                front_path = self.library / row["front_file"]
-                back_rel = (row.get("back_file") or "").strip()
-                back_path = (self.library / back_rel) if back_rel and (self.library / back_rel).is_file() else None
-                try:
-                    results[row["card_id"]] = grader.grade_card_images(front_path, back_path, url=grader_url)
-                except grader.GraderError as error:
-                    problems.append(f"{row['card_id']}: {error}")
-                if index == total or index % 10 == 0:
-                    job.say(f"AI graded {index} of {total} ...")
-            if results:
-                with self.lock:
-                    columns, rows = read_catalogue(self.library)
-                    for row in rows:
-                        if (res := results.get(row["card_id"])) is not None:
-                            grader.apply_grade_to_row(row, res)
-                    write_catalogue(self.library, columns, rows)
+            state = self.grader_state(refresh=True)
+            if not state["reachable"]:
+                raise grader.GraderError(f"The AI grader does not answer ({state['detail']})")
+            _, rows = read_catalogue(self.library)
+            scoped = [row for row in rows
+                      if (batch is None or row["batch"] == batch)
+                      and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
+                      and row.get("front_file") and (self.library / row["front_file"]).is_file()]
+            todo = scoped if redo else [row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))]
+            if not todo:
+                return "Every scanned card has an AI grade already"
+            job.say(f"AI grading {cards_of(len(todo))} ...")
+            graded, problems = self._grade_cards(job, todo, state["url"])
+            job.at("")
+            for problem in problems[-5:]:
+                job.say(problem)
             if problems:
-                job.problem = f"{len(problems)} card(s) could not be graded ({problems[0]})"
-            stopped = "Stopped: " if job.stop.is_set() else ""
-            return f"{stopped}AI graded {len(results)} of {cards_of(total)}"
+                job.went_wrong(f"{cards_of(len(todo) - graded)} could not be graded ({problems[-1]})"
+                               if not job.stop.is_set() else "")
+                self.grader_state(refresh=True)
+            stopped = "Stopped: the grades so far are saved. " if job.stop.is_set() else ""
+            return f"{stopped}{graded} of {cards_of(len(todo))} AI graded"
 
-        name = f"AI Grade ({batch})" if batch else "AI Grade"
+        name = f"AI grade ({batch})" if batch else "AI grade"
         return self.start(name, work, writes_catalogue=False)
 
     def prices(self, options: dict) -> dict:
@@ -1976,7 +2378,7 @@ def make_handler(app: CardApp, check_host: bool = True,
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
-             "/api/cancel": lambda options: app.cancel(),
+             "/api/cancel": lambda options: app.cancel(str(options.get("lane") or "")),
              "/api/prices": app.prices, "/api/prices/import": app.import_prices_csv,
              "/api/prices/api": app.fetch_prices_api, "/api/duplicates": app.decide_duplicates,
              "/api/kept_apart": app.set_kept_apart, "/api/triage": app.set_triage,
@@ -2063,6 +2465,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.state())
                 elif url.path == "/api/job":
                     self._json(app.job.as_dict() if app.job else None)
+                elif url.path == "/api/jobs":
+                    # the job of each lane, and how the cards that wait stand
+                    self._json(app.jobs_view() | {"queue": app.queue_state()})
                 elif url.path == "/api/guide":
                     # the set lists and prices for the phone to keep (see ``offline``)
                     self._send(app.guide()[0], "application/json")
@@ -2153,11 +2558,17 @@ def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT
                 url: str = identify.DEFAULT_URL, token: str | None = None,
                 grader_url: str = grader.DEFAULT_GRADER_URL) -> ThreadingHTTPServer:
     library.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(
-        (host, port),
-        make_handler(CardApp(library, url, grader_url=grader_url), check_host=host in LOCAL_HOSTS, token=token),
-    )
+    card_app = CardApp(library, url, grader_url=grader_url)
+
+    class Server(ThreadingHTTPServer):
+        def server_close(self) -> None:
+            card_app.close()
+            super().server_close()
+
+    server = Server((host, port), make_handler(card_app, check_host=host in LOCAL_HOSTS, token=token))
     server.daemon_threads = True
+    server.card_app = card_app
+    card_app.watch()
     return server
 
 
