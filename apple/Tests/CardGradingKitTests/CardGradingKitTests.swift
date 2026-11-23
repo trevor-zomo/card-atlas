@@ -839,6 +839,58 @@ struct CardGradingKitTests {
         #expect(clearedImg == nil)
     }
 
+    @Test("Names as they are written: the catalogue's capitals become names, and what is stored is not touched")
+    func namesAsTheyAreWritten() throws {
+        // players, makers and teams
+        #expect(CardLogic.nice("JERRY MUMPHREY") == "Jerry Mumphrey")
+        #expect(CardLogic.nice("1981 FLEER") == "1981 Fleer")
+        #expect(CardLogic.nice("1975 TOPPS MINI") == "1975 Topps Mini")
+        #expect(CardLogic.nice("san diego padres") == "San Diego Padres")
+        #expect(CardLogic.nice("") == "")
+        // a word begins after a space, a hyphen, a slash, a full stop, a bracket, an ampersand and an apostrophe
+        #expect(CardLogic.nice("JOHN O'DONOGHUE") == "John O'Donoghue")
+        #expect(CardLogic.nice("J.R. RICHARD") == "J.R. Richard")
+        #expect(CardLogic.nice("CHECKLIST 133-264") == "Checklist 133-264")
+        #expect(CardLogic.nice("UPPER DECK/SP") == "Upper Deck/Sp")
+        #expect(CardLogic.nice("PITCHERS (A-L)") == "Pitchers (A-L)")
+        #expect(CardLogic.nice("BATTING & PITCHING LEADERS") == "Batting & Pitching Leaders")
+        #expect(CardLogic.nice("3RD BASE") == "3rd Base")
+        // Mc is followed by a capital; the s of a possessive is not the start of a word
+        #expect(CardLogic.nice("TUG MCGRAW") == "Tug McGraw")
+        #expect(CardLogic.nice("WILLIE MCCOVEY") == "Willie McCovey")
+        #expect(CardLogic.nice("REGGIE'S 400TH") == "Reggie's 400th")
+        #expect(CardLogic.nice("O'SULLIVAN") == "O'Sullivan")
+        // what is written in capitals stays in capitals
+        #expect(CardLogic.nice("KEN GRIFFEY II") == "Ken Griffey II")
+        #expect(CardLogic.nice("CAL RIPKEN III") == "Cal Ripken III")
+        #expect(CardLogic.nice("HENRY IV") == "Henry IV")
+        #expect(CardLogic.nice("AL MVP") == "Al MVP")
+        #expect(CardLogic.nice("RBI LEADERS") == "RBI Leaders")
+        #expect(CardLogic.nice("ERA LEADERS") == "ERA Leaders")
+        #expect(CardLogic.nice("POKEMON TCG") == "Pokemon TCG")
+        #expect(CardLogic.nice("PSA 10") == "PSA 10")
+        #expect(CardLogic.nice("TEAM USA") == "Team USA")
+        // (only as words of their own)
+        #expect(CardLogic.nice("ERASMO RAMIREZ") == "Erasmo Ramirez")
+        #expect(CardLogic.nice("IVAN DE JESUS") == "Ivan De Jesus")
+
+        // a card's title and the line under it are written so; the card itself keeps the capitals
+        let state = try JSONDecoder().decode(AppState.self, from: Data("""
+        {"library": "/tmp/my_cards", "cards": [
+          {"card_id": "box01-0001", "batch": "box01", "position": 1, "player": "TUG MCGRAW",
+           "year": "1981", "brand": "FLEER", "card_number": "657"},
+          {"card_id": "box01-0002", "batch": "box01", "position": 2}
+        ], "batches": ["box01"], "sets": []}
+        """.utf8))
+        let card = state.cards[0]
+        #expect(CardLogic.displayTitle(card) == "Tug McGraw")
+        #expect(CardLogic.displaySubtitle(card) == "1981 Fleer #657")
+        #expect(card.player == "TUG MCGRAW" && card.brand == "FLEER")
+        // a card that was not read is shown by its id, as it is
+        #expect(CardLogic.displayTitle(state.cards[1]) == "box01-0002")
+        #expect(CardLogic.displaySubtitle(state.cards[1]) == "box01-0002")
+    }
+
     @Test("URL normalization accepts bare host:port, LAN IPs, and HTTPS Tailscale URLs")
     func urlNormalization() {
         #expect(APIClient.normalizeURLString("192.168.1.42:8765/")?.absoluteString == "http://192.168.1.42:8765")
