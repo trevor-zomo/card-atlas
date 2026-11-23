@@ -1,5 +1,7 @@
 import Foundation
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     case home
@@ -166,8 +168,10 @@ public final class AppStore: ObservableObject {
         static let lookingThroughSet = "cardgrading.lookingThroughSet"
     }
 
+    public static let defaultNASServerURL = "http://192.168.4.226:8765"
+
     public init(
-        defaultServerURL: String = "http://127.0.0.1:8765",
+        defaultServerURL: String = AppStore.defaultNASServerURL,
         cache: OfflineCache = OfflineCache(),
         guideStore: OfflineGuideStore = OfflineGuideStore(),
         uploadQueue: UploadQueue = UploadQueue(),
@@ -178,7 +182,16 @@ public final class AppStore: ObservableObject {
         self.uploadQueue = uploadQueue
         self.defaults = userDefaults
         self.lookingThroughSet = userDefaults.string(forKey: Keys.lookingThroughSet) ?? ""
-        self.serverURLString = userDefaults.string(forKey: Keys.serverURL) ?? defaultServerURL
+        let storedURL = userDefaults.string(forKey: Keys.serverURL)
+        #if os(iOS)
+        if let storedURL, storedURL == "http://localhost:8765" || storedURL == "http://127.0.0.1:8765" {
+            self.serverURLString = defaultServerURL
+        } else {
+            self.serverURLString = storedURL ?? defaultServerURL
+        }
+        #else
+        self.serverURLString = storedURL ?? defaultServerURL
+        #endif
         self.authToken = userDefaults.string(forKey: Keys.authToken) ?? ""
         self.scanBatch = userDefaults.string(forKey: Keys.scanBatch) ?? ""
         let storedRes = userDefaults.integer(forKey: Keys.scanResolution)
@@ -186,6 +199,13 @@ public final class AppStore: ObservableObject {
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
         self.backupFolder = userDefaults.string(forKey: Keys.backupFolder) ?? ""
+    }
+
+    public var isRemoteServer: Bool {
+        guard let host = APIClient.normalizeURLString(serverURLString)?.host?.lowercased() else {
+            return false
+        }
+        return host != "127.0.0.1" && host != "localhost" && host != "::1"
     }
 
     public var client: APIClient? {
@@ -891,6 +911,21 @@ public final class AppStore: ObservableObject {
         guard !folder.isEmpty else { showToast("Choose a folder of scans first"); return }
         importFolder = folder
         let wasSecond = scanSecondLook
+
+        // When talking to a remote backend (e.g. NAS container), upload scans from a local Mac folder via /api/upload
+        let expandedPath = (folder as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if isRemoteServer, FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir), isDir.boolValue {
+            await uploadLocalScanFolder(
+                URL(fileURLWithPath: expandedPath),
+                batch: batch,
+                singleSided: scanSingleSided,
+                secondLook: wasSecond
+            )
+            if wasSecond { scanSecondLook = false }
+            return
+        }
+
         do {
             let started = try await client.startImportFolder(
                 batch: batch,
@@ -903,6 +938,84 @@ public final class AppStore: ObservableObject {
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    private func uploadLocalScanFolder(
+        _ folderURL: URL,
+        batch: String,
+        singleSided: Bool,
+        secondLook: Bool
+    ) async {
+        let allowedExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "heic"]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            showToast("Could not read folder \(folderURL.lastPathComponent)")
+            return
+        }
+        let imageURLs = entries
+            .filter { allowedExts.contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
+        guard !imageURLs.isEmpty else {
+            showToast("No JPEG/PNG/TIFF scan images found in \(folderURL.lastPathComponent)")
+            return
+        }
+
+        let jpegList: [Data] = imageURLs.compactMap { Self.jpegData(from: $0) }
+        guard !jpegList.isEmpty else {
+            showToast("Could not decode scan images in \(folderURL.lastPathComponent)")
+            return
+        }
+
+        var cards: [CapturedCard] = []
+        if singleSided {
+            cards = jpegList.map { CapturedCard(front: $0, back: nil) }
+        } else {
+            var idx = 0
+            while idx < jpegList.count {
+                let front = jpegList[idx]
+                let back = (idx + 1 < jpegList.count) ? jpegList[idx + 1] : nil
+                cards.append(CapturedCard(front: front, back: back))
+                idx += 2
+            }
+        }
+
+        let chunkSize = max(1, min(UploadQueue.mostCards, 20))
+        var queued = 0
+        for start in stride(from: 0, to: cards.count, by: chunkSize) {
+            let end = min(start + chunkSize, cards.count)
+            let ok = await keepCapture(
+                batch: batch,
+                cards: Array(cards[start ..< end]),
+                singleSided: singleSided,
+                secondLook: secondLook
+            )
+            if ok { queued += (end - start) }
+        }
+        if queued > 0 {
+            showToast("Uploading \(queued) card\(queued == 1 ? "" : "s") to NAS (\(batch))")
+        }
+    }
+
+    private static func jpegData(from url: URL) -> Data? {
+        let ext = url.pathExtension.lowercased()
+        if (ext == "jpg" || ext == "jpeg"), let raw = try? Data(contentsOf: url), !raw.isEmpty {
+            return raw
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     public func retryFailedScan(_ failed: FailedScan) async {

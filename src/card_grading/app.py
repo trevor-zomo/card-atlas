@@ -54,6 +54,7 @@ from card_grading import (
     capture,
     condition,
     duplicates,
+    grader,
     identify,
     offline,
     pricedb,
@@ -84,7 +85,7 @@ SUBMISSION_COLUMNS = [
     "judged_grade", "judged_price", "est_fee", "est_net_gain", "note",
 ]
 APP_COLUMNS = ["own_grade", "value", "rarity", "category", KEPT_APART_COLUMN, TRIAGE_COLUMN, *assess.CENTERING_COLUMNS,
-               *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN,
+               *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN, *grader.AI_GRADE_COLUMNS,
                *duplicates.DUPLICATE_COLUMNS, duplicates.SECOND_LOOK_COLUMN, *prices.PRICE_COLUMNS]
 # what can be changed by hand; a change to one of the code's parts gives the card a new code
 CODE_FIELDS = identify.CODE_FIELDS
@@ -99,6 +100,7 @@ DEFAULT_SETTINGS = {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": Tr
 # commas, share the work) and the model that it offers. Until they are set, they are the address that the
 # app was started with (``--url``) and ``identify.DEFAULT_MODEL``
 READER_URL, READER_MODEL = "reader_url", "reader_model"
+GRADER_URL = "grader_url"
 MAX_FIELD_LENGTH = 200
 # How old what is known of the card reader may be (seconds) before a look at the app's state has it asked
 # again. The state is asked for every few seconds, so it only ever hands out what was found last
@@ -156,24 +158,28 @@ def _stored_settings(library: Path) -> dict:
     return stored if isinstance(stored, dict) else {}
 
 
-def _reader_setting(name: str, value: object) -> str:
-    """An address or a model name of the card reader as it is kept. Raises ApiError when it is not valid."""
+def _endpoint_setting(name: str, value: object) -> str:
+    """Validate a server URL or model name setting as it is kept. Raises ApiError when invalid."""
     if not isinstance(value, str) or len(value) > 5 * MAX_FIELD_LENGTH:
         raise ApiError(f"{name}: a text is expected")
     if name == READER_MODEL:
         return " ".join(value.split())
     servers = identify._servers(value)
+    if name == GRADER_URL and len(servers) > 1:
+        raise ApiError(f"{name}: a single address starting with http:// or https:// is expected")
+    example = grader.DEFAULT_GRADER_URL if name == GRADER_URL else identify.DEFAULT_URL
     for server in servers:
-        if urllib.parse.urlsplit(server).scheme not in ("http", "https"):
-            raise ApiError(f"{name}: an address starts with http:// or https://, such as {identify.DEFAULT_URL} "
-                           "(several are separated by commas)")
+        parts = urllib.parse.urlsplit(server)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ApiError(f"{name}: an address starts with http:// or https://, such as {example}")
     return ",".join(servers)
 
 
-def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL) -> dict:
+def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL,
+                  grader_url: str = grader.DEFAULT_GRADER_URL) -> dict:
     """The settings of a library: what its ``settings.json`` says, and the defaults for the rest.
 
-    ``reader_url`` is the address of the card reader for a library that has none of its own.
+    ``reader_url`` and ``grader_url`` are used for a library that has none of its own.
     """
     stored = _stored_settings(library)
     loaded = dict(DEFAULT_SETTINGS)
@@ -184,28 +190,30 @@ def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL) -> dict
                 loaded[name] = value
         elif not isinstance(value, bool) and isinstance(value, (int, float)) and 0 <= value < 1e9:
             loaded[name] = float(value)
-    for name, default in ((READER_URL, reader_url), (READER_MODEL, identify.DEFAULT_MODEL)):
+    for name, default in ((READER_URL, reader_url), (READER_MODEL, identify.DEFAULT_MODEL), (GRADER_URL, grader_url)):
         loaded[name] = default
         if isinstance(stored.get(name), str):
             try:
-                loaded[name] = _reader_setting(name, stored[name]) or default
+                loaded[name] = _endpoint_setting(name, stored[name]) or default
             except ApiError:   # an address that is none: as if none was set
                 pass
     return loaded
 
 
-def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAULT_URL) -> dict:
+def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAULT_URL,
+                  grader_url: str = grader.DEFAULT_GRADER_URL) -> dict:
     """Change settings of a library. Returns all of them. Raises ApiError for a setting or value that is none.
 
-    An address or a model of the card reader that is given as nothing goes back to what the app
-    was started with: only what was set is kept in the file.
+    An address or a model that is given as nothing goes back to what the app was started with:
+    only what was set is kept in the file.
     """
-    settings = load_settings(library, reader_url)
-    reader = {name: value for name in (READER_URL, READER_MODEL)
-              if (value := _stored_settings(library).get(name)) and isinstance(value, str)}
+    settings = load_settings(library, reader_url, grader_url)
+    stored_raw = _stored_settings(library)
+    endpoints = {name: value for name in (READER_URL, READER_MODEL, GRADER_URL)
+                 if (value := stored_raw.get(name)) and isinstance(value, str)}
     for name, value in changes.items():
-        if name in (READER_URL, READER_MODEL):
-            reader[name] = _reader_setting(name, value)
+        if name in (READER_URL, READER_MODEL, GRADER_URL):
+            endpoints[name] = _endpoint_setting(name, value)
             continue
         default = DEFAULT_SETTINGS.get(name)
         if default is None:
@@ -217,11 +225,11 @@ def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAU
             raise ApiError(f"{name}: an amount such as 25")
         settings[name] = type(default)(value)
     kept = {name: settings[name] for name in DEFAULT_SETTINGS}
-    kept |= {name: value for name, value in reader.items() if value}
+    kept |= {name: value for name, value in endpoints.items() if value}
     temporary = library / (SETTINGS_FILE + ".tmp")
     temporary.write_text(json.dumps(kept, indent=2) + "\n")
     temporary.replace(library / SETTINGS_FILE)
-    return load_settings(library, reader_url)
+    return load_settings(library, reader_url, grader_url)
 
 
 def is_unread(row: dict) -> bool:
@@ -364,6 +372,13 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
     # that is counted)
     view.setdefault("corners_seen", "")
+    ai_probs = grader.parse_probs(row.get("ai_probs"))
+    view.setdefault("ai_grade", "")
+    view.setdefault("ai_expected", "")
+    view.setdefault("ai_probs", "")
+    view.setdefault("ai_model", "")
+    view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
+    view["ai_ev"] = grader.expected_grading_ev(ai_probs, row, fee)
     return view
 
 
@@ -602,7 +617,7 @@ def sides_changed(row: dict, read_again: bool) -> None:
     ``read_again`` also forgets what the model read on the card, so that it is read once more.
     """
     row.update(dict.fromkeys([duplicates.FINGERPRINT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN,
-                              *MEASURE_COLUMNS], ""))
+                              *MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS], ""))
     if read_again and (row.get("card_code") or row.get("identify_note")):
         row.update(dict.fromkeys([*identify.IDENTITY_COLUMNS, identify.ALERT_COLUMN], ""))
         prices.forget_prices(row)
@@ -702,21 +717,62 @@ class Job:
                 **({"upload_id": self.upload_id} if self.upload_id else {})}
 
 
+class _EndpointMonitor:
+    """Thread-safe cached health monitor for a remote HTTP server (card reader or AI grader)."""
+
+    def __init__(self, initial: dict) -> None:
+        self._template = dict(initial)
+        self._state = dict(initial)
+        self._key: tuple = ()
+        self._asked = 0.0
+        self._asking = False
+        self._lock = threading.Lock()
+
+    def snapshot(self, key: tuple, base: dict, probe_fn, *, refresh: bool = False) -> dict:
+        with self._lock:
+            if self._key != key:
+                self._key = key
+                self._state = dict(self._template) | base | {"reachable": None, "detail": "", "checked_at": ""}
+                self._asked = 0.0
+            stale = time.monotonic() - self._asked > READER_CHECK_EVERY_SECONDS
+            ask_behind = not refresh and not self._asking and (self._state["reachable"] is None or stale)
+            if ask_behind:
+                self._asking = True
+        if refresh:
+            self._run(key, probe_fn)
+        elif ask_behind:
+            threading.Thread(target=self._run, args=(key, probe_fn), daemon=True).start()
+        with self._lock:
+            return dict(self._state)
+
+    def _run(self, key: tuple, probe_fn) -> None:
+        try:
+            updates = probe_fn()
+        except Exception as error:   # noqa: BLE001 - whatever it is, the server was not found to answer
+            updates = {"reachable": False, "detail": f"{type(error).__name__}: {error}"}
+        with self._lock:
+            self._asking = False
+            if self._key == key:
+                self._state |= updates | {"checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
+                self._asked = time.monotonic()
+
+
 class CardApp:
     """The app's state: its library and the job that is running."""
 
-    def __init__(self, library: Path, url: str = identify.DEFAULT_URL):
+    def __init__(self, library: Path, url: str = identify.DEFAULT_URL,
+                 grader_url: str = grader.DEFAULT_GRADER_URL):
         self.library = library
         self.url = url   # the model server(s) that read the cards, until the library's settings name others
+        self.grader_url = grader_url
         self.job: Job | None = None
         self.lock = LibraryLock(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
-        # what was last found of the card reader (see ``reader_state``), when, and whether it is being asked
-        self._reader = {"url": "", "model": "", "reachable": None, "detail": "", "checked_at": ""}
-        self._reader_asked = 0.0
-        self._reader_asking = False
-        self._reader_lock = threading.Lock()
+        self._reader_monitor = _EndpointMonitor({"url": "", "model": ""})
+        self._grader_monitor = _EndpointMonitor({
+            "url": "", "model": grader.DEFAULT_GRADER_MODEL, "temperature": None, "epoch": None, "best_val_mae": None,
+        })
         # the set lists and prices as the phone keeps them (see ``guide``): what they were made from, the
         # answer and its version
         self._guide: tuple[tuple, bytes, str] | None = None
@@ -724,47 +780,50 @@ class CardApp:
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
-        return load_settings(self.library, self.url)
+        return load_settings(self.library, self.url, self.grader_url)
 
-    # ---- the card reader
+    # ---- the card reader and AI grader servers
 
     def reader_state(self, refresh: bool = False) -> dict:
-        """What is known of the card reader: its address and model, and whether it answers.
-
-        ``reachable`` is ``None`` until it has been asked. With ``refresh`` it is asked now, which
-        takes a moment (see ``identify.check_reader``). Otherwise this hands out what was found
-        last, and has the reader asked again behind the scenes when that is not recent: the app's
-        state is asked for every few seconds, and must not wait for a reader that is gone.
-        """
+        """What is known of the card reader: its address and model, and whether it answers."""
         settings = self.settings()
         url, model = settings[READER_URL], settings[READER_MODEL]
-        with self._reader_lock:
-            if (self._reader["url"], self._reader["model"]) != (url, model):   # another reader: nothing is known of it
-                self._reader = {"url": url, "model": model, "reachable": None, "detail": "", "checked_at": ""}
-                self._reader_asked = 0.0
-            stale = time.monotonic() - self._reader_asked > READER_CHECK_EVERY_SECONDS
-            ask_behind = not refresh and not self._reader_asking and (self._reader["reachable"] is None or stale)
-            if ask_behind:
-                self._reader_asking = True
-        if refresh:
-            self._ask_reader(url, model)
-        elif ask_behind:
-            threading.Thread(target=self._ask_reader, args=(url, model), daemon=True).start()
-        with self._reader_lock:
-            return dict(self._reader)
 
-    def _ask_reader(self, url: str, model: str) -> None:
-        """Ask the card reader whether it is there, and keep what it says."""
-        try:
+        def probe() -> dict:
             reachable, detail = identify.check_reader(url, model)
-        except Exception as error:   # noqa: BLE001 - whatever it is, the reader was not found to answer
-            reachable, detail = False, f"{type(error).__name__}: {error}"
-        with self._reader_lock:
-            self._reader_asking = False
-            if (self._reader["url"], self._reader["model"]) == (url, model):
-                self._reader |= {"reachable": reachable, "detail": detail,
-                                 "checked_at": datetime.datetime.now().isoformat(timespec="seconds")}
-                self._reader_asked = time.monotonic()
+            return {"reachable": reachable, "detail": detail}
+
+        return self._reader_monitor.snapshot((url, model), {"url": url, "model": model}, probe, refresh=refresh)
+
+    def grader_state(self, refresh: bool = False) -> dict:
+        """What is known of the ConvNeXt-V2 AI grader: its address, model metadata, and health."""
+        url = self.settings()[GRADER_URL]
+
+        def probe() -> dict:
+            try:
+                health = grader.fetch_health(url)
+            except grader.GraderError as error:
+                return {"reachable": False, "detail": str(error)}
+            model = str(health.get("model") or grader.DEFAULT_GRADER_MODEL)
+            device = str(health.get("device") or "gpu")
+            temp = health.get("temperature")
+            mae = health.get("best_val_mae")
+            extras = [device]
+            if temp is not None:
+                extras.append(f"T={temp}")
+            if mae is not None:
+                extras.append(f"val MAE {mae}")
+            return {
+                "reachable": True,
+                "model": model,
+                "detail": f"{model} on {url.rstrip('/')} ({', '.join(extras)})",
+                "temperature": temp,
+                "epoch": health.get("epoch"),
+                "best_val_mae": mae,
+            }
+
+        return self._grader_monitor.snapshot((url,), {"url": url, "model": grader.DEFAULT_GRADER_MODEL},
+                                             probe, refresh=refresh)
 
     # ---- what the phone keeps for when the Mac is out of reach
 
@@ -811,8 +870,9 @@ class CardApp:
             "library": str(self.library.resolve()),
             "cards": [card_view(row, settings, places, finest) for row in rows],
             "settings": settings,
-            # whether the card reader answers, as it was last found (see ``reader_state``)
+            # whether the card reader and AI grader answer, as last found
             "reader": self.reader_state(),
+            "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
             "submission": submission(kept, settings["fee"]),
@@ -828,7 +888,8 @@ class CardApp:
             "failed_scans": list_failed_scans(self.library),
             # what the app was started with: the reader's address and model are the library's settings now
             "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": self.url,
-                         "model": identify.DEFAULT_MODEL},
+                         "model": identify.DEFAULT_MODEL, "grader_url": self.grader_url,
+                         "grader_model": grader.DEFAULT_GRADER_MODEL},
         }
 
     def list_scanners(self) -> dict:
@@ -1204,6 +1265,35 @@ class CardApp:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
+            write_catalogue(self.library, columns, rows)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+    def ai_grade_card(self, card_id: str) -> dict:
+        """Run the ConvNeXt-V2 PSA 1-10 ordinal grader on one card and persist its prediction."""
+        with self.lock:
+            self._require_idle_writer()
+            _, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            front_rel = (row.get("front_file") or "").strip()
+            front_path = (self.library / front_rel) if front_rel else None
+            if front_path is None or not front_path.is_file():
+                raise ApiError("The card has no front image")
+            back_rel = (row.get("back_file") or "").strip()
+            back_path = (self.library / back_rel) if back_rel and (self.library / back_rel).is_file() else None
+            grader_url = self.settings()[GRADER_URL]
+        try:
+            result = grader.grade_card_images(front_path, back_path, url=grader_url)
+        except grader.GraderError as error:
+            raise ApiError(str(error), HTTPStatus.BAD_GATEWAY) from error
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            grader.apply_grade_to_row(row, result)
             write_catalogue(self.library, columns, rows)
             return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
 
@@ -1595,7 +1685,7 @@ class CardApp:
 
     def change_settings(self, options: dict) -> dict:
         with self.lock:
-            return save_settings(self.library, options, self.url)
+            return save_settings(self.library, options, self.url, self.grader_url)
 
     def identify(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip() or None
@@ -1691,6 +1781,62 @@ class CardApp:
                 message += f"; {same} the same as an earlier card"
             return message
         name = f"Assess ({batch})" if batch else "Assess"
+        return self.start(name, work, writes_catalogue=False)
+
+    def ai_grade_batch(self, options: dict) -> dict:
+        """Run the ConvNeXt-V2 AI grader across scoped cards in a background job."""
+        batch = str(options.get("batch") or "").strip() or None
+        redo = bool(options.get("redo"))
+        grader_url = self.settings()[GRADER_URL]
+
+        def work(job: Job) -> str:
+            job.stoppable = True
+            ok, detail = grader.check_grader(grader_url)
+            if not ok:
+                raise RuntimeError(f"AI grader does not answer: {detail}")
+            with self.lock:
+                _, rows = read_catalogue(self.library)
+                scoped = [
+                    row for row in rows
+                    if (batch is None or row["batch"] == batch)
+                    and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
+                    and row.get("front_file")
+                    and (self.library / row["front_file"]).is_file()
+                ]
+            todo = scoped if redo else [
+                row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))
+            ]
+            total = len(todo)
+            if not total:
+                return "All scanned cards already have an AI grade"
+            job.say(f"AI grading {cards_of(total)} ...")
+            results: dict[str, dict] = {}
+            problems: list[str] = []
+            for index, row in enumerate(todo, start=1):
+                if job.stop.is_set():
+                    break
+                front_path = self.library / row["front_file"]
+                back_rel = (row.get("back_file") or "").strip()
+                back_path = (self.library / back_rel) if back_rel and (self.library / back_rel).is_file() else None
+                try:
+                    results[row["card_id"]] = grader.grade_card_images(front_path, back_path, url=grader_url)
+                except grader.GraderError as error:
+                    problems.append(f"{row['card_id']}: {error}")
+                if index == total or index % 10 == 0:
+                    job.say(f"AI graded {index} of {total} ...")
+            if results:
+                with self.lock:
+                    columns, rows = read_catalogue(self.library)
+                    for row in rows:
+                        if (res := results.get(row["card_id"])) is not None:
+                            grader.apply_grade_to_row(row, res)
+                    write_catalogue(self.library, columns, rows)
+            if problems:
+                job.problem = f"{len(problems)} card(s) could not be graded ({problems[0]})"
+            stopped = "Stopped: " if job.stop.is_set() else ""
+            return f"{stopped}AI graded {len(results)} of {cards_of(total)}"
+
+        name = f"AI Grade ({batch})" if batch else "AI Grade"
         return self.start(name, work, writes_catalogue=False)
 
     def prices(self, options: dict) -> dict:
@@ -1829,7 +1975,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
-             "/api/identify": app.identify, "/api/assess": app.assess, "/api/cancel": lambda options: app.cancel(),
+             "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
+             "/api/cancel": lambda options: app.cancel(),
              "/api/prices": app.prices, "/api/prices/import": app.import_prices_csv,
              "/api/prices/api": app.fetch_prices_api, "/api/duplicates": app.decide_duplicates,
              "/api/kept_apart": app.set_kept_apart, "/api/triage": app.set_triage,
@@ -1923,6 +2070,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     # with ?refresh=1 the card reader is asked now; without, this is what was found last
                     asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
                     self._json(app.reader_state(refresh=asked not in ("", "0", "false", "no")))
+                elif url.path == "/api/grader":
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
+                    self._json(app.grader_state(refresh=asked not in ("", "0", "false", "no")))
                 elif url.path == "/api/scanners":
                     self._json(app.list_scanners())
                 elif url.path == "/api/failed_scans":
@@ -1966,11 +2116,13 @@ def make_handler(app: CardApp, check_host: bool = True,
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
-                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/delete)?", path)
+                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/delete)?", path)
                 if card and card.group(2) == "/swap":
                     self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/measure":
                     self._json(app.measure_card(urllib.parse.unquote(card.group(1))))
+                elif card and card.group(2) == "/ai_grade":
+                    self._json(app.ai_grade_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/delete":
                     self._json(app.delete_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/rotate":
@@ -1998,11 +2150,12 @@ def make_handler(app: CardApp, check_host: bool = True,
 
 
 def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
-                url: str = identify.DEFAULT_URL, token: str | None = None) -> ThreadingHTTPServer:
+                url: str = identify.DEFAULT_URL, token: str | None = None,
+                grader_url: str = grader.DEFAULT_GRADER_URL) -> ThreadingHTTPServer:
     library.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer(
         (host, port),
-        make_handler(CardApp(library, url), check_host=host in LOCAL_HOSTS, token=token),
+        make_handler(CardApp(library, url, grader_url=grader_url), check_host=host in LOCAL_HOSTS, token=token),
     )
     server.daemon_threads = True
     return server
@@ -2024,12 +2177,14 @@ def main(argv: list[str] | None = None) -> None:
                         help="Address of the model server that reads the cards, for a library whose settings name "
                              "none (Tools sets it); several, separated by commas, share the work "
                              "(default: %(default)s)")
+    parser.add_argument("--grader-url", default=grader.DEFAULT_GRADER_URL,
+                        help="Address of the ConvNeXt-V2 PSA grader server (Tools sets it; default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host
 
     try:
-        server = make_server(args.library, host, args.port, args.url, token=args.token)
+        server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url)
     except OSError as error:
         raise SystemExit(f"Could not listen on {host}:{args.port} ({error}). Is the app already running? "
                          "Otherwise choose another --port.") from error

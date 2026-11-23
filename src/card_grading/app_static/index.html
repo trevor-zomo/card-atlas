@@ -375,6 +375,8 @@ a { color: var(--accent); }
 /* no grade from the scan: said quietly, so that a grade stands out as one that was measured */
 .float-grade.none { background: rgba(20, 25, 32, .62); border-color: rgba(255, 255, 255, .16); color: rgba(255, 255, 255, .66); font-weight: 550; }
 .float-grade.mine { background: rgba(200, 138, 43, .92); border-color: rgba(255, 220, 145, .6); color: #161006; }
+.float-grade.ai { background: rgba(33, 74, 135, .90); border-color: rgba(132, 182, 255, .52); color: #eef5ff; }
+.float-grade.ai.top { background: rgba(31, 111, 84, .92); border-color: rgba(62, 207, 154, .6); color: #fff; }
 .float-tag {
   position: absolute; top: 8px; left: 8px;
   padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
@@ -676,6 +678,43 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
   border-color: rgba(255, 255, 255, .16);
 }
 
+/* ConvNeXt-V2 AI Grader probability distribution & EV */
+.ai-hero { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-bottom: 12px; }
+.ai-grade-badge {
+  display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+  min-width: 64px; padding: 7px 12px; border-radius: 12px;
+  background: var(--chip); border: 1px solid var(--line-strong); font-variant-numeric: tabular-nums;
+}
+.ai-grade-badge.top { background: var(--accent-soft); border-color: var(--accent-ring); color: var(--accent); }
+.ai-grade-badge .lbl { font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.ai-grade-badge.top .lbl { color: var(--accent); }
+.ai-grade-badge .val { font-size: 24px; font-weight: 800; line-height: 1.05; }
+.ai-summary { display: grid; gap: 3px; font-size: 12.5px; }
+.ai-summary .exp { font-weight: 700; font-size: 14px; font-variant-numeric: tabular-nums; }
+.ai-bars { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 5px; align-items: end; }
+.ai-col { display: flex; flex-direction: column; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; }
+.ai-pct { font-size: 10px; color: var(--muted); font-weight: 600; min-height: 13px; }
+.ai-col.modal .ai-pct { color: var(--accent); font-weight: 750; }
+.ai-track {
+  width: 100%; height: 64px; border-radius: 7px; background: var(--panel-2);
+  border: 1px solid var(--line); display: flex; align-items: flex-end; overflow: hidden;
+}
+.ai-fill { width: 100%; background: rgba(105, 135, 185, .55); border-radius: 5px 5px 0 0; transition: height .2s ease; }
+.ai-col.upside .ai-fill { background: var(--gold-solid); opacity: .78; }
+.ai-col.modal .ai-fill { background: var(--accent); opacity: 1; }
+.ai-g { font-size: 11px; font-weight: 700; color: var(--muted); }
+.ai-col.modal .ai-g { color: var(--accent); }
+.ai-ev {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);
+}
+@media (max-width: 560px) { .ai-ev { grid-template-columns: 1fr; } }
+.ai-ev-item { background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
+.ai-ev-item .k { font-size: 10.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.ai-ev-item .v { font-size: 14px; font-weight: 750; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.ai-ev-item .v.pos { color: var(--accent); }
+.ai-ev-item .v.neg { color: var(--alert); }
+
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }
   *, *::before, *::after { transition: none !important; }
@@ -819,6 +858,8 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           <option value="unread">Not read yet</option>
           <option value="unidentified">Not identified</option>
           <option value="top">Looks like a 9 or 10</option>
+          <option value="aigraded">Has AI grade</option>
+          <option value="unaigraded">Not AI graded</option>
           <option value="notmeasured">Not measured</option>
           <option value="worth">Worth grading</option>
           <option value="longshot">Pays only in a top grade</option>
@@ -838,6 +879,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           <option value="player">Player</option>
           <option value="year">Year</option>
           <option value="grade">Grade, highest first</option>
+          <option value="ai_grade">AI grade, highest first</option>
           <option value="centering_best">Centring, best first</option>
           <option value="centering">Centring, worst first</option>
         </select>
@@ -938,6 +980,23 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
         </div>
         <label class="check"><input type="checkbox" id="assessredo" checked> Re-measure cards that were already measured</label>
         <button class="wide" id="assess">Measure condition</button>
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+          <h3 style="margin:0 0 6px;font-size:14px">ConvNeXt-V2 AI Grader</h3>
+          <p style="margin:0 0 8px">Predicts calibrated PSA 1&ndash;10 grade probabilities and expected grading value from front, back, and 4 corner crops using Spark #2 GPU.</p>
+          <label class="check"><input type="checkbox" id="aigraderedo"> Re-grade cards that already have an AI grade</label>
+          <button class="primary wide" id="aigrade" type="button">AI Grade cards (ConvNeXt-V2)</button>
+          <div class="readerline" id="graderline">
+            <span class="dot" id="graderdot"></span>
+            <span class="text" id="gradertext"></span>
+            <button class="small" id="gradercheck" type="button">Check again</button>
+          </div>
+          <details class="more" id="gradersettings">
+            <summary>AI grader server</summary>
+            <p>HTTP inference server running the trained ConvNeXt-V2 6-view ordinal PSA 1&ndash;10 grader.</p>
+            <label for="graderurl">Server address</label>
+            <input type="text" id="graderurl" placeholder="http://192.168.4.213:8002" autocomplete="off" spellcheck="false">
+          </details>
+        </div>
       </section>
 
       <section class="panel">
@@ -988,6 +1047,8 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
     </div>
 
     <div class="icard" id="centering-panel"></div>
+
+    <div class="icard" id="ai-panel"></div>
 
     <div class="icard" id="ladder-panel"></div>
 
@@ -1115,6 +1176,8 @@ let pollTimer = null, pollErrors = 0, lastJob = null, dismissed = 0, openedFaile
 let asideBefore = null;
 let ticks = 0;
 let readerAsked = 0, readerAsking = false, readerShownDown = false;
+let graderAsked = 0, graderAsking = false, graderShownDown = false;
+let aiGradingCard = false;
 
 function showTab(name) {
   name = TABS.includes(name) ? name : "scan";
@@ -1124,6 +1187,7 @@ function showTab(name) {
   if (name === "scan" && state.scanner && !scannersLoaded) loadScanners(false);
   // what is known of the card reader is from the last look at it: look again when that was a while ago
   if ((name === "scan" || name === "tools") && state.reader && Date.now() - readerAsked > 30000) checkReader(false);
+  if (name === "tools" && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
   window.scrollTo(0, 0);
 }
 function showCards(filter, search = "", batch = "", sort, setFilter = null) {
@@ -1234,6 +1298,8 @@ const FILTER_TESTS = {
   undecided,
   rescans: isRescan,
   top: card => Number(card.scan_grade) >= 9,
+  aigraded: card => !!card.ai_grade,
+  unaigraded: card => !isRescan(card) && !card.ai_grade,
   notmeasured: card => !card.scan_grade,
   worth: worthGrading,
   longshot: longShot,
@@ -1246,13 +1312,44 @@ async function refresh() {
   const settings = state.settings || {};
   for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
-  for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
+  for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"], ["graderurl", "grader_url"]])
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
   $("auto").checked = !!settings.auto;
   $("notify").checked = !!settings.notify;
   render();
+  renderGrader();
   watchJob(state.job);
   if (state.reader && state.reader.reachable === null) checkReader(false);
+  if (state.grader && state.grader.reachable === null) checkGrader(false);
+}
+async function checkGrader(notifyUser) {
+  if (graderAsking) return;
+  graderAsking = true;
+  renderGrader();
+  try {
+    state.grader = await api("/api/grader?refresh=1");
+    graderAsked = Date.now();
+    if (notifyUser) toast(state.grader.reachable ? "The AI grader answers" : "The AI grader does not answer");
+  } catch (error) {
+    if (notifyUser) toast(error.message);
+  } finally {
+    graderAsking = false;
+    renderGrader();
+  }
+}
+function renderGrader() {
+  const g = state.grader || {};
+  const down = g.reachable === false, unknown = graderAsking || g.reachable == null;
+  const text = unknown ? "Checking the AI grader ..."
+    : down ? "AI grader does not answer: " + (g.detail || g.url || "")
+    : `AI grader ready: ${g.model || "convnext-v2-large-v2"}` + (g.temperature ? ` (T=${g.temperature}, val MAE ${g.best_val_mae ?? "?"})` : "");
+  $("graderline").className = "readerline" + (down && !unknown ? " down" : "");
+  $("graderdot").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
+  $("gradertext").textContent = text;
+  $("gradertext").title = [g.detail, g.checked_at && "checked " + g.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
+  $("gradercheck").disabled = graderAsking;
+  if (down && !unknown && !graderShownDown) $("gradersettings").open = true;
+  if (!unknown) graderShownDown = down;
 }
 // Ask the card reader whether it is there (the server asks; it takes a moment when the reader is gone)
 async function checkReader(notifyUser) {
@@ -1624,6 +1721,7 @@ function renderGrid() {
     },
     year: (a, b) => (a.year || "9999").localeCompare(b.year || "9999"),
     grade: (a, b) => grade(b) - grade(a),
+    ai_grade: (a, b) => Number(b.ai_expected || b.ai_grade || 0) - Number(a.ai_expected || a.ai_grade || 0),
     centering_best: (a, b) => {
       const ca = Number(a.centering_worst), cb = Number(b.centering_worst);
       if (!ca && !cb) return 0;
@@ -1675,9 +1773,15 @@ function renderGrid() {
 function tile(card, listIds) {
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
-    : card.scan_grade
-      ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
-      : h("span", { className: "float-grade none", title: notMeasured(card) }, "not measured");
+    : card.ai_grade
+      ? h("span", {
+          className: "float-grade ai" + (Number(card.ai_grade) >= 9 ? " top" : ""),
+          title: [`ConvNeXt-V2 AI Grade: PSA ${card.ai_grade} (E=${card.ai_expected || card.ai_grade})`,
+            card.scan_grade ? "Rule scan ceiling: " + estimate(card) : ""].filter(Boolean).join(" \u00b7 ")
+        }, `AI ${card.ai_grade}`)
+      : card.scan_grade
+        ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
+        : h("span", { className: "float-grade none", title: notMeasured(card) }, "not measured");
 
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
@@ -2057,6 +2161,78 @@ function renderCenteringBars(card) {
       : h("div", { className: "muted", style: "font-size:12.5px" }, "Centring has not been measured for this front scan yet."));
 }
 
+function renderAiPanel(card) {
+  const probs = card.ai_prob_map && Object.keys(card.ai_prob_map).length ? card.ai_prob_map : null;
+  const hasAi = !!card.ai_grade && !!probs;
+  const head = h("div", { className: "icard-head" },
+    h("div", {},
+      h("span", { className: "icard-title" }, "ConvNeXt-V2 AI Grade"),
+      card.ai_model ? h("span", { className: "muted", style: "font-size:11.5px;margin-left:8px" }, card.ai_model) : null),
+    h("button", {
+      id: "aigrade-card",
+      className: hasAi ? "small" : "small primary",
+      type: "button",
+      disabled: aiGradingCard || !card.front_file,
+      onclick: aiGradeCurrentCard
+    }, aiGradingCard ? "Grading ..." : hasAi ? "Re-run AI Grade" : "AI Grade"));
+
+  if (!hasAi) {
+    $("ai-panel").replaceChildren(
+      head,
+      h("div", { className: "muted", style: "font-size:12.5px" },
+        card.front_file
+          ? "Not AI-graded yet. Run ConvNeXt-V2 on Spark #2 to predict calibrated PSA 1\u201310 probabilities and grading EV."
+          : "This card has no front scan to grade."));
+    return;
+  }
+
+  const gInt = Number(card.ai_grade);
+  const expVal = card.ai_expected ? Number(card.ai_expected).toFixed(2) : gInt.toFixed(2);
+  const pModal = Number(probs[String(gInt)] || 0);
+  const pWithin1 = [gInt - 1, gInt, gInt + 1]
+    .filter(k => k >= 1 && k <= 10)
+    .reduce((acc, k) => acc + Number(probs[String(k)] || 0), 0);
+  const pVals = Array.from({ length: 10 }, (_, idx) => Number(probs[String(idx + 1)] || 0));
+  const maxP = Math.max(...pVals, 0.01);
+
+  const hero = h("div", { className: "ai-hero" },
+    h("div", { className: "ai-grade-badge" + (gInt >= 9 ? " top" : "") },
+      h("span", { className: "lbl" }, "PSA"),
+      h("span", { className: "val" }, String(gInt))),
+    h("div", { className: "ai-summary" },
+      h("div", { className: "exp" }, `Expected PSA ${expVal}`),
+      h("div", { className: "muted" },
+        `P(PSA ${gInt}) = ${Math.round(pModal * 100)}% \u00b7 P(\u00b11 grade) = ${Math.round(Math.min(1, pWithin1) * 100)}%`
+        + (card.scan_grade ? ` \u00b7 Scan limit: ${estimate(card)}` : ""))));
+
+  const bars = h("div", { className: "ai-bars" }, ...pVals.map((p, idx) => {
+    const g = idx + 1;
+    const pct = Math.round(p * 100);
+    const barH = p > 0 ? Math.max(4, Math.round((p / maxP) * 100)) : 0;
+    const cls = "ai-col" + (g === gInt ? " modal" : g >= 9 ? " upside" : "");
+    return h("div", { className: cls, title: `PSA ${g}: ${(p * 100).toFixed(1)}%` },
+      h("span", { className: "ai-pct" }, pct > 0 ? `${pct}%` : (p >= 0.003 ? "<1%" : "\u00b7")),
+      h("div", { className: "ai-track" }, h("div", { className: "ai-fill", style: `height:${barH}%` })),
+      h("span", { className: "ai-g" }, String(g)));
+  }));
+
+  const ev = card.ai_ev;
+  const evNode = ev ? h("div", { className: "ai-ev" },
+    h("div", { className: "ai-ev-item" },
+      h("div", { className: "k" }, "E[Graded Value]"),
+      h("div", { className: "v" }, money(ev.expected_value))),
+    h("div", { className: "ai-ev-item" },
+      h("div", { className: "k" }, `E[Net Gain] (${moneyShort(ev.fee)} fee)`),
+      h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
+        `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
+    h("div", { className: "ai-ev-item" },
+      h("div", { className: "k" }, "Odds (Profit / PSA 8+)"),
+      h("div", { className: "v" }, `${Math.round((ev.p_profitable || 0) * 100)}% / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
+    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "Add graded PSA 6\u201310 prices below to compute expected grading EV.");
+
+  $("ai-panel").replaceChildren(head, hero, bars, evNode);
+}
+
 function renderLadder(card) {
   // every rung comes from the server: the price, what grading earns there, which grade the card is judged by,
   // which is its long shot, and which grades its scans rule out
@@ -2142,6 +2318,7 @@ function fillDetail(fields) {
 
   renderLoupe(card);
   renderCenteringBars(card);
+  renderAiPanel(card);
   renderLadder(card);
 
   const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code && !isRescan(other)).length : 0;
@@ -2279,6 +2456,21 @@ async function remeasureCard() {
   } catch (error) { toast(error.message); }
   finally { $("remeasure").disabled = false; }
 }
+async function aiGradeCurrentCard() {
+  const cardId = selected;
+  if (!cardId || aiGradingCard) return;
+  aiGradingCard = true;
+  if ($("aigrade-card")) $("aigrade-card").disabled = true;
+  try {
+    const card = await api(`/api/card/${encodeURIComponent(cardId)}/ai_grade`, {});
+    replaceCard(card);
+    toast(`AI graded: PSA ${card.ai_grade} (E=${card.ai_expected})`);
+  } catch (error) { toast(error.message); }
+  finally {
+    aiGradingCard = false;
+    if (selected === cardId) fillDetail(false);
+  }
+}
 
 // ---- jobs ----
 function watchJob(job) {
@@ -2307,7 +2499,7 @@ function watchJob(job) {
     $("jobclose").style.display = job.state === "running" ? "none" : "inline-flex";
   }
   const running = !!job && job.state === "running";
-  for (const id of ["scan", "import", "identify", "process", "assess", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall", "remeasureall2"]) {
+  for (const id of ["scan", "import", "identify", "process", "assess", "aigrade", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall", "remeasureall2"]) {
     if ($(id)) $(id).disabled = running;
   }
   $("scan").disabled = $("closerscan").disabled = running || !state.scanner;
@@ -2384,7 +2576,10 @@ $("readercheck").onclick = $("readercheck2").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
 for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
+$("gradercheck").onclick = () => checkGrader(true);
+$("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
 $("assess").onclick = () => run("/api/assess", { batch: $("tbatch").value, redo: $("assessredo").checked });
+$("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value, redo: $("aigraderedo").checked });
 // every card, of every box: that is what brings the count of the notice to nothing
 $("remeasureall").onclick = $("remeasureall2").onclick = () => run("/api/assess", { redo: true });
 $("prices").onclick = () => run("/api/prices", { redo: $("priceredo").checked });

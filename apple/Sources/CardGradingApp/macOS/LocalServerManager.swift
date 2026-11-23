@@ -4,9 +4,24 @@ import CardGradingKit
 import Darwin
 import Foundation
 
-/// Launches and manages the local Python `card-grading-app` engine on macOS and advertises it via Bonjour (`_cardgrading._tcp.`).
+/// Manages the Card Grading backend connection on macOS: defaults to the always-on NAS container,
+/// with an optional local Python `card-grading-app` engine mode for direct USB scanner use.
 @MainActor
 public final class LocalServerManager: NSObject, ObservableObject {
+    public enum BackendMode: String, CaseIterable, Identifiable, Sendable {
+        case remote
+        case local
+
+        public var id: String { rawValue }
+
+        public var title: String {
+            switch self {
+            case .remote: "NAS / Remote"
+            case .local: "Local Mac"
+            }
+        }
+    }
+
     public enum Status: Equatable {
         case stopped
         case starting
@@ -21,8 +36,8 @@ public final class LocalServerManager: NSObject, ObservableObject {
         public var description: String {
             switch self {
             case .stopped: "Stopped"
-            case .starting: "Starting server..."
-            case .running(let ext): ext ? "Connected to running server" : "Running"
+            case .starting: "Connecting..."
+            case .running(let ext): ext ? "Connected to NAS" : "Local engine running"
             case .error(let msg): "Error: \(msg)"
             }
         }
@@ -32,6 +47,16 @@ public final class LocalServerManager: NSObject, ObservableObject {
     @Published public private(set) var logLines: [String] = []
     @Published public private(set) var lanURLs: [String] = []
     @Published public private(set) var bonjourPublished: Bool = false
+
+    @Published public var backendMode: BackendMode {
+        didSet { UserDefaults.standard.set(backendMode.rawValue, forKey: Keys.backendMode) }
+    }
+    @Published public var remoteServerURL: String {
+        didSet { UserDefaults.standard.set(remoteServerURL, forKey: Keys.remoteServerURL) }
+    }
+    @Published public var remoteToken: String {
+        didSet { UserDefaults.standard.set(remoteToken, forKey: Keys.remoteToken) }
+    }
 
     @Published public var libraryPath: String {
         didSet { UserDefaults.standard.set(libraryPath, forKey: Keys.libraryPath) }
@@ -58,6 +83,9 @@ public final class LocalServerManager: NSObject, ObservableObject {
     private var terminationObserver: NSObjectProtocol?
 
     private enum Keys {
+        static let backendMode = "cardgrading.mac.backendMode"
+        static let remoteServerURL = "cardgrading.mac.remoteServerURL"
+        static let remoteToken = "cardgrading.mac.remoteToken"
         static let libraryPath = "cardgrading.mac.libraryPath"
         static let executablePath = "cardgrading.mac.executablePath"
         static let port = "cardgrading.mac.port"
@@ -69,6 +97,11 @@ public final class LocalServerManager: NSObject, ObservableObject {
     public override init() {
         let defaults = UserDefaults.standard
         let repoRoot = Self.discoverRepoRoot()
+
+        let savedMode = defaults.string(forKey: Keys.backendMode).flatMap(BackendMode.init(rawValue:))
+        self.backendMode = savedMode ?? .remote
+        self.remoteServerURL = defaults.string(forKey: Keys.remoteServerURL) ?? AppStore.defaultNASServerURL
+        self.remoteToken = defaults.string(forKey: Keys.remoteToken) ?? ""
 
         self.libraryPath = defaults.string(forKey: Keys.libraryPath)
             ?? Self.defaultLibraryPath(repoRoot: repoRoot)
@@ -82,7 +115,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
             self.shareOnLAN = defaults.bool(forKey: Keys.shareOnLAN)
         }
         self.modelURLs = defaults.string(forKey: Keys.modelURLs)
-            ?? "http://localhost:8001,http://localhost:8002"
+            ?? "http://192.168.4.59:8001"
         self.lanToken = defaults.string(forKey: Keys.lanToken) ?? ""
         super.init()
 
@@ -106,6 +139,26 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
     public func ensureRunning(store: AppStore) async {
         lanURLs = Self.detectLANURLs(port: port)
+
+        if backendMode == .remote {
+            stop()
+            let target = remoteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveURL = target.isEmpty ? AppStore.defaultNASServerURL : target
+            store.serverURLString = effectiveURL
+            store.authToken = remoteToken
+            status = .starting
+            if let url = APIClient.normalizeURLString(effectiveURL),
+               let ping = try? await APIClient(baseURL: url, token: remoteToken).ping(),
+               ping.ok {
+                status = .running(external: true)
+                appendLog("Connected to NAS backend at \(effectiveURL) (\(ping.libraryName))")
+            } else {
+                status = .error("NAS backend unreachable at \(effectiveURL)")
+                appendLog("Could not reach remote backend at \(effectiveURL)")
+            }
+            return
+        }
+
         store.serverURLString = localURLString
         store.authToken = lanToken
 
@@ -120,6 +173,22 @@ public final class LocalServerManager: NSObject, ObservableObject {
         }
 
         await start(store: store)
+    }
+
+    public func connectRemote(url: String, token: String, store: AppStore) async -> Bool {
+        stop()
+        backendMode = .remote
+        remoteServerURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        remoteToken = token
+        await ensureRunning(store: store)
+        await store.refresh()
+        return store.connectionStatus.isOnline
+    }
+
+    public func switchMode(_ mode: BackendMode, store: AppStore) async {
+        backendMode = mode
+        await ensureRunning(store: store)
+        await store.refresh()
     }
 
     public func start(store: AppStore) async {

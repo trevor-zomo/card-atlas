@@ -11,7 +11,7 @@ from PIL import Image
 
 pytest.importorskip("cv2")
 
-from card_grading import app, capture, identify  # noqa: E402
+from card_grading import app, capture, grader, identify  # noqa: E402
 
 BORDER = (245, 245, 238)
 
@@ -334,7 +334,8 @@ def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server,
 
 def test_settings_are_kept_with_the_library(server, library):
     assert call(server + "/api/state")[1]["settings"] == app.DEFAULT_SETTINGS | {
-        "auto": False, "notify": False, "reader_url": NO_READER, "reader_model": "card-reader"}
+        "auto": False, "notify": False, "reader_url": NO_READER, "reader_model": "card-reader",
+        "grader_url": grader.DEFAULT_GRADER_URL}
     status, settings = call(server + "/api/settings", {"keep_value": 2, "auto": True})
     assert status == 200 and (settings["keep_value"], settings["auto"], settings["fee"]) == (2.0, True, 25.0)
     assert app.load_settings(library)["keep_value"] == 2.0
@@ -1011,11 +1012,13 @@ def test_the_scores_that_were_not_measured_are_gone(server, library):
     )
     app.write_catalogue(library, columns, rows)
     state = call(server + "/api/state")[1]
+    allowed_ai = set(grader.AI_GRADE_COLUMNS) | {"ai_prob_map", "ai_ev"}
     for card in state["cards"]:
-        gone = [field for field in card if field.startswith(("ev_", "ai_")) or field in (
+        gone = [field for field in card if (field.startswith(("ev_", "ai_")) and field not in allowed_ai) or field in (
             "opportunity_score", "opportunity_reason", "scarcity_tags", "variation_hint", "upside_grade",
             "upside_price", "has_surface_relief", "grade_probs")]
         assert not gone, gone
+        assert card["ai_grade"] == "" and card["ai_prob_map"] == {} and card["ai_ev"] is None
 
     card = "/api/card/box01-0001"
     for path in (card + "/ai_inspect", "/api/ai/status", "/api/embeddings/stats", card + "/similar",

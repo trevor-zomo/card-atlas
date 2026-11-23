@@ -24,6 +24,8 @@
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
@@ -34,7 +36,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Card Grading uses your camera to scan trading cards and run offline Card Show matching.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Card Grading finds your Mac on local Wi-Fi to sync cards, prices, set checklists, and trigger feeder scans.</string>
+	<string>Card Grading finds your NAS or Mac backend on local Wi-Fi to sync cards, prices, and set checklists.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Card Grading lets you pick existing card photos for library upload and offline Card Show scanning.</string>
 	<key>UIApplicationSceneManifest</key>

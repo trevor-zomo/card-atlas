@@ -30,6 +30,8 @@
 	<string>14.0</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
@@ -40,6 +42,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Card Grading advertises your library over local Wi-Fi so the iPhone and iPad app can connect automatically.</string>
+	<string>Card Grading connects to your NAS backend over local Wi-Fi or Tailscale and can optionally advertise a local server.</string>
 </dict>
 </plist>

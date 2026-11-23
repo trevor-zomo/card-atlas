@@ -2,7 +2,7 @@
 import CardGradingKit
 import SwiftUI
 
-/// Connects iOS to the Mac library via zero-config Bonjour Wi-Fi discovery or manual LAN/Tailscale URL,
+/// Connects iOS to the NAS container (or Mac) library via zero-config Bonjour Wi-Fi discovery or manual LAN/Tailscale URL,
 /// and manages the offline card-show cache.
 struct ConnectionSheet: View {
     @EnvironmentObject private var store: AppStore
@@ -23,7 +23,7 @@ struct ConnectionSheet: View {
                         Image(systemName: store.connectionStatus.isOnline ? "checkmark.circle.fill" : "wifi.slash")
                             .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(store.connectionStatus.isOnline ? "Connected to Mac" : "Offline Mode")
+                            Text(store.connectionStatus.isOnline ? "Connected to Server" : "Offline Mode")
                                 .font(.headline)
                             Text(store.serverURLString)
                                 .font(.caption.monospaced())
@@ -49,7 +49,7 @@ struct ConnectionSheet: View {
                     if discovery.servers.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Searching local Wi-Fi for your Mac...")
+                            Text("Searching local Wi-Fi for your NAS or Mac...")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
@@ -89,11 +89,11 @@ struct ConnectionSheet: View {
                             .font(.caption)
                     }
                 } footer: {
-                    Text("Open Card Grading on your Mac with \"Share with iPhone on Wi-Fi\" enabled to appear here automatically.")
+                    Text("Your NAS container advertises automatically on home Wi-Fi. Away from home, connect over Tailscale using the address below.")
                 }
 
-                Section("Manual / Tailscale Address") {
-                    TextField("http://192.168.1.25:8765", text: $manualURL)
+                Section("NAS / Tailscale Address") {
+                    TextField(AppStore.defaultNASServerURL, text: $manualURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -112,6 +112,14 @@ struct ConnectionSheet: View {
                         }
                     }
                     .disabled(testing || manualURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if manualURL != AppStore.defaultNASServerURL {
+                        Button("Use NAS Default (\(AppStore.defaultNASServerURL))") {
+                            manualURL = AppStore.defaultNASServerURL
+                            Task { await connectManual() }
+                        }
+                        .font(.caption)
+                    }
 
                     if let statusBanner {
                         Text(statusBanner)
@@ -167,7 +175,7 @@ struct ConnectionSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppColors.pageBackground)
-            .navigationTitle("Mac Connection")
+            .navigationTitle("Server Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

@@ -27,6 +27,14 @@ struct ToolsView: View {
     @State private var apiToken: String = ""
     @State private var apiOnlyMissing: Bool = true
     @State private var showServerLogs: Bool = false
+    #if os(macOS)
+    @StateObject private var macDiscovery = BonjourDiscovery()
+    @State private var remoteURLDraft: String = ""
+    @State private var remoteTokenDraft: String = ""
+    @State private var testingRemote: Bool = false
+    @State private var remoteStatusBanner: String?
+    @State private var remoteStatusIsError: Bool = false
+    #endif
 
     var body: some View {
         ScrollView {
@@ -52,7 +60,21 @@ struct ToolsView: View {
             .padding(16)
         }
         .background(AppColors.pageBackground)
-        .onAppear { syncThresholdFields() }
+        .onAppear {
+            syncThresholdFields()
+            #if os(macOS)
+            remoteURLDraft = server.remoteServerURL
+            remoteTokenDraft = server.remoteToken
+            if server.backendMode == .remote {
+                macDiscovery.start()
+            }
+            #endif
+        }
+        #if os(macOS)
+        .onDisappear {
+            macDiscovery.stop()
+        }
+        #endif
         .task(id: "\(store.connectionStatus.isOnline)|\(store.keptCards.count)|\(store.cacheStats.cachedImages)") {
             await store.refreshVisionIndexStats()
         }
@@ -525,103 +547,225 @@ struct ToolsView: View {
 
     #if os(macOS)
     private var macServerPanel: some View {
-        SectionCard(tint: server.status.isRunning ? AppColors.accent : AppColors.warn) {
+        let isHealthy = server.backendMode == .remote ? store.connectionStatus.isOnline : server.status.isRunning
+        return SectionCard(tint: isHealthy ? AppColors.accent : AppColors.warn) {
             HStack {
-                panelHeader(title: "Mac Engine & Wi-Fi", icon: "desktopcomputer", tint: server.status.isRunning ? AppColors.accent : AppColors.warn)
+                panelHeader(
+                    title: "Backend Server",
+                    icon: server.backendMode == .remote ? "server.rack" : "desktopcomputer",
+                    tint: isHealthy ? AppColors.accent : AppColors.warn
+                )
                 Spacer()
-                PillBadge(text: server.status.description, tone: server.status.isRunning ? .good : .warn, compact: true)
+                PillBadge(
+                    text: server.backendMode == .remote
+                        ? (store.connectionStatus.isOnline ? "NAS Connected" : "NAS Offline")
+                        : server.status.description,
+                    tone: isHealthy ? .good : .warn,
+                    compact: true
+                )
             }
 
-            Text("Runs the local Python/OpenCV/SANE scanning engine and advertises this Mac to your iPhone over Wi-Fi (Bonjour).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Picker("Backend Mode", selection: Binding(
+                get: { server.backendMode },
+                set: { newMode in
+                    if newMode == .remote {
+                        macDiscovery.start()
+                    } else {
+                        macDiscovery.stop()
+                    }
+                    Task { await server.switchMode(newMode, store: store) }
+                }
+            )) {
+                ForEach(LocalServerManager.BackendMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Card library folder").font(.caption).foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    TextField("~/Documents/CardLibrary", text: $server.libraryPath)
+            if server.backendMode == .remote {
+                Text("Connects to your always-on Card Grading container on the NAS. Works directly on home Wi-Fi and away via Tailscale.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("NAS / Tailscale URL").font(.caption).foregroundStyle(.secondary)
+                    TextField(AppStore.defaultNASServerURL, text: $remoteURLDraft)
                         .textFieldStyle(.roundedBorder)
-                    Button("Choose\u{2026}") {
-                        if let chosen = pickFolderMac(title: "Choose Card Library Folder") {
-                            server.libraryPath = chosen
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Optional access token").font(.caption).foregroundStyle(.secondary)
+                    SecureField("Leave blank if no token is set", text: $remoteTokenDraft)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 8) {
+                    Button(testingRemote ? "Connecting..." : "Test & Connect") {
+                        Task { await testAndConnectRemote() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.accent)
+                    .disabled(testingRemote || remoteURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let webURL = APIClient.normalizeURLString(store.serverURLString) {
+                        Button("Open Web UI") {
+                            NSWorkspace.shared.open(webURL)
                         }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                if let remoteStatusBanner {
+                    Text(remoteStatusBanner)
+                        .font(.caption)
+                        .foregroundStyle(remoteStatusIsError ? AppColors.alert : AppColors.accent)
+                }
+
+                if !macDiscovery.servers.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Discovered on Wi-Fi (Bonjour)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Rescan") { macDiscovery.start() }
+                                .font(.caption2)
+                                .buttonStyle(.plain)
+                                .foregroundStyle(AppColors.accent)
+                        }
+                        ForEach(macDiscovery.servers) { found in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(found.name).font(.caption.weight(.semibold))
+                                    Text(found.url.absoluteString)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Use") {
+                                    remoteURLDraft = found.url.absoluteString
+                                    Task { await testAndConnectRemote() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            } else {
+                Text("Runs the local Python/OpenCV/SANE scanning engine on this Mac (useful for direct USB Epson feeder scanning).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Card library folder").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("~/Documents/CardLibrary", text: $server.libraryPath)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Choose\u{2026}") {
+                            if let chosen = pickFolderMac(title: "Choose Card Library Folder") {
+                                server.libraryPath = chosen
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Backend command (card-grading-app)").font(.caption).foregroundStyle(.secondary)
+                    TextField(".venv/bin/card-grading-app", text: $server.executablePath)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Toggle("Share with iPhone on Wi-Fi (Bonjour + LAN)", isOn: $server.shareOnLAN)
+                    .font(.callout)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Optional LAN access token").font(.caption).foregroundStyle(.secondary)
+                    SecureField("Leave blank for open home Wi-Fi", text: $server.lanToken)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                if server.shareOnLAN && !server.lanURLs.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("iPhone Wi-Fi / Tailscale addresses")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(server.lanURLs, id: \.self) { addr in
+                            HStack {
+                                Text(addr).font(.caption.monospaced()).textSelection(.enabled)
+                                Spacer()
+                                Button("Copy") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(addr, forType: .string)
+                                    store.showToast("Copied \(addr)")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                HStack(spacing: 8) {
+                    Button("Restart Server") {
+                        Task { await server.restart(store: store) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.accent)
+
+                    Button("Stop Server") {
+                        server.stop()
                     }
                     .buttonStyle(.bordered)
+                    .disabled(!server.status.isRunning)
                 }
-            }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Backend command (card-grading-app)").font(.caption).foregroundStyle(.secondary)
-                TextField(".venv/bin/card-grading-app", text: $server.executablePath)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            Toggle("Share with iPhone on Wi-Fi (Bonjour + LAN)", isOn: $server.shareOnLAN)
-                .font(.callout)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Optional LAN access token").font(.caption).foregroundStyle(.secondary)
-                SecureField("Leave blank for open home Wi-Fi", text: $server.lanToken)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            if server.shareOnLAN && !server.lanURLs.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("iPhone Wi-Fi / Tailscale addresses")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    ForEach(server.lanURLs, id: \.self) { addr in
-                        HStack {
-                            Text(addr).font(.caption.monospaced()).textSelection(.enabled)
-                            Spacer()
-                            Button("Copy") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(addr, forType: .string)
-                                store.showToast("Copied \(addr)")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                if !server.logLines.isEmpty {
+                    DisclosureGroup("Server log (\(server.logLines.count) lines)", isExpanded: $showServerLogs) {
+                        ScrollView {
+                            Text(server.logLines.suffix(40).joined(separator: "\n"))
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .frame(maxHeight: 130)
                     }
+                    .font(.caption)
                 }
-                .padding(10)
-                .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+        }
+    }
 
-            HStack(spacing: 8) {
-                Button("Restart Server") {
-                    Task { await server.restart(store: store) }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.accent)
-
-                Button("Stop Server") {
-                    server.stop()
-                }
-                .buttonStyle(.bordered)
-                .disabled(!server.status.isRunning)
+    private func testAndConnectRemote() async {
+        testingRemote = true
+        remoteStatusBanner = nil
+        defer { testingRemote = false }
+        do {
+            let ping = try await store.testConnection(urlString: remoteURLDraft, token: remoteTokenDraft)
+            let ok = await server.connectRemote(url: remoteURLDraft, token: remoteTokenDraft, store: store)
+            if ok {
+                remoteStatusIsError = false
+                remoteStatusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
+            } else {
+                remoteStatusIsError = true
+                remoteStatusBanner = ping.authRequired ? "Enter the server's access token." : "Could not load library state."
             }
-
-            if !server.logLines.isEmpty {
-                DisclosureGroup("Server log (\(server.logLines.count) lines)", isExpanded: $showServerLogs) {
-                    ScrollView {
-                        Text(server.logLines.suffix(40).joined(separator: "\n"))
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 130)
-                }
-                .font(.caption)
-            }
+        } catch {
+            remoteStatusIsError = true
+            remoteStatusBanner = error.localizedDescription
         }
     }
     #else
     private var iosConnectionPanel: some View {
         SectionCard(tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn) {
             HStack {
-                panelHeader(title: "Mac & Offline Cache", icon: "wifi", tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                panelHeader(title: "Server & Offline Cache", icon: "server.rack", tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                 Spacer()
                 PillBadge(
                     text: store.connectionStatus.isOnline ? "Connected" : "Offline",
@@ -639,7 +783,7 @@ struct ToolsView: View {
             Button {
                 showConnectionSheet = true
             } label: {
-                Label("Manage Mac Connection & Offline Mode", systemImage: "wifi")
+                Label("Manage Server Connection & Offline Mode", systemImage: "server.rack")
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             }

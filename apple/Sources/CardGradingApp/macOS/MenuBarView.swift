@@ -29,17 +29,29 @@ struct MenuBarView: View {
             Divider()
 
             HStack {
-                Label(
-                    store.state.scanner ? "Scanner support active" : "scanimage not found",
-                    systemImage: store.state.scanner ? "scanner" : "exclamationmark.triangle"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                Spacer()
-                if server.bonjourPublished {
-                    Label("Wi-Fi On", systemImage: "wifi")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppColors.accent)
+                if server.backendMode == .remote {
+                    Label("NAS Container Backend", systemImage: "server.rack")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if store.connectionStatus.isOnline {
+                        Label("Connected", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AppColors.accent)
+                    }
+                } else {
+                    Label(
+                        store.state.scanner ? "Scanner support active" : "scanimage not found",
+                        systemImage: store.state.scanner ? "scanner" : "exclamationmark.triangle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    if server.bonjourPublished {
+                        Label("Wi-Fi On", systemImage: "wifi")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AppColors.accent)
+                    }
                 }
             }
 
@@ -121,7 +133,24 @@ struct MenuBarView: View {
                 .buttonStyle(.bordered)
             }
 
-            if let firstLAN = server.lanURLs.first, server.shareOnLAN {
+            if server.backendMode == .remote {
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("NAS Backend Address")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(store.serverURLString)
+                            .font(.caption.monospaced())
+                    }
+                    Spacer()
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(store.serverURLString, forType: .string)
+                    }
+                    .controlSize(.small)
+                }
+            } else if let firstLAN = server.lanURLs.first, server.shareOnLAN {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {

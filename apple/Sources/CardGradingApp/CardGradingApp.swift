@@ -15,11 +15,7 @@ struct CardGradingApp: App {
     #endif
 
     init() {
-        #if os(macOS)
-        _store = StateObject(wrappedValue: AppStore(defaultServerURL: "http://127.0.0.1:8765"))
-        #else
-        _store = StateObject(wrappedValue: AppStore(defaultServerURL: "http://localhost:8765"))
-        #endif
+        _store = StateObject(wrappedValue: AppStore(defaultServerURL: AppStore.defaultNASServerURL))
     }
 
     var body: some Scene {

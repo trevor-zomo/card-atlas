@@ -230,7 +230,11 @@ struct RootNavigationView: View {
                             .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
                             .lineLimit(1)
                     }
-                    if server.bonjourPublished {
+                    if server.backendMode == .remote {
+                        Label("NAS Backend", systemImage: "server.rack")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : .secondary)
+                    } else if server.bonjourPublished {
                         Label("iPhone Wi-Fi Ready", systemImage: "wifi")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(AppColors.accent)
@@ -380,14 +384,14 @@ struct RootNavigationView: View {
                             Circle()
                                 .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                                 .frame(width: 7, height: 7)
-                            Text(store.connectionStatus.isOnline ? "Mac" : "Offline")
+                            Text(store.connectionStatus.isOnline ? "NAS" : "Offline")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                         }
                         .padding(.horizontal, 2)
                     }
                     .tint(.primary)
-                    .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to Mac" : "Offline mode")
+                    .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to Server" : "Offline mode")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {

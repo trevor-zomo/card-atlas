@@ -1,0 +1,16 @@
+services:
+  card-grading:
+    build: .
+    image: card-grading-backend:latest
+    container_name: card-grading-backend
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - "${CARD_LIBRARY_DIR:-/mnt/data/card-grading/my_cards}:/data/my_cards"
+    environment:
+      CARD_LIBRARY_DIR: /data/my_cards
+      CARD_READER_URL: "${CARD_READER_URL:-http://192.168.4.59:8001}"
+      CARD_GRADER_URL: "${CARD_GRADER_URL:-http://192.168.4.213:8002}"
+      CARD_GRADING_APP_TOKEN: "${CARD_GRADING_APP_TOKEN:-}"
+      PRICECHARTING_TOKEN: "${PRICECHARTING_TOKEN:-}"

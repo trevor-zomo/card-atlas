@@ -1,0 +1,13 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+apple/
+my_cards/
+notebooks/
+readme_photos/
+testing_data_folder/
+tests/
+scripts/
