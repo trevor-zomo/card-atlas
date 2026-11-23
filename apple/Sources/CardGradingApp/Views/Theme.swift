@@ -648,44 +648,61 @@ struct ProgressRing: View {
 /// Simple wrapping horizontal layout for pill badges and tag chips (macOS 14+ / iOS 17+).
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
+    var rowSpacing: CGFloat? = nil
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
+    private var verticalSpacing: CGFloat { rowSpacing ?? spacing }
+
+    private struct PlacedItem {
+        let index: Int
+        let x: CGFloat
+        let y: CGFloat
+        let size: CGSize
+    }
+
+    private func arrange(maxWidth: CGFloat, subviews: Subviews) -> (items: [PlacedItem], size: CGSize) {
+        let itemProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+        var items: [PlacedItem] = []
+        items.reserveCapacity(subviews.count)
+
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var widestRow: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(itemProposal)
             if x > 0 && x + size.width > maxWidth {
                 widestRow = max(widestRow, x - spacing)
                 x = 0
-                y += rowHeight + spacing
+                y += rowHeight + verticalSpacing
                 rowHeight = 0
             }
+            items.append(PlacedItem(index: index, x: x, y: y, size: size))
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
         widestRow = max(widestRow, max(0, x - spacing))
-        return CGSize(width: min(maxWidth, widestRow), height: y + rowHeight)
+        return (items, CGSize(width: min(maxWidth, widestRow), height: y + rowHeight))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let arranged = arrange(maxWidth: maxWidth, subviews: subviews)
+        // Ceil prevents 2x/3x display-scale rounding from shrinking `bounds.width` below `widestRow`,
+        // which would otherwise cause `placeSubviews` to wrap onto an extra line outside our bounds.
+        return CGSize(width: min(maxWidth, ceil(arranged.size.width)), height: ceil(arranged.size.height))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
+        // Arrange in local 0...bounds.width coordinates with a sub-pixel epsilon so IEEE-754 drift
+        // from a non-zero `bounds.minX` never triggers a phantom wrap that `sizeThatFits` did not budget for.
+        let arranged = arrange(maxWidth: bounds.width + 0.5, subviews: subviews)
+        for item in arranged.items {
+            let clampedWidth = min(item.size.width, bounds.width)
+            subviews[item.index].place(
+                at: CGPoint(x: bounds.minX + item.x, y: bounds.minY + item.y),
+                proposal: ProposedViewSize(width: clampedWidth, height: item.size.height)
+            )
         }
     }
 }

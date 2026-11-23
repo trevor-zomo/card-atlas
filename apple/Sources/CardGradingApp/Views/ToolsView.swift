@@ -484,7 +484,7 @@ struct ToolsView: View {
                         .font(.note.weight(.medium))
                         .foregroundStyle(AppColors.muted)
                 } else {
-                    FlowLayout(spacing: 10) {
+                    FlowLayout(spacing: 10, rowSpacing: 4) {
                         Text(stood.text)
                             .font(.note.weight(.semibold).monospacedDigit())
                             .foregroundStyle(stood.waiting > 0 ? AppColors.warn : AppColors.ink)
