@@ -977,7 +977,7 @@ extension GuideMatcher {
                 && GuideSet.id(year: card.year, brand: card.brand) == candidate.setId
         }
         if !copies.isEmpty {
-            func grade(_ card: Card) -> Int { Int(card.ownGrade) ?? Int(card.scanGrade) ?? 0 }
+            func grade(_ card: Card) -> Int { CardLogic.primaryGrade(of: card) ?? 0 }
             let best = copies.max { a, b in
                 grade(a) != grade(b) ? grade(a) < grade(b) : a.cardId > b.cardId
             } ?? copies[0]

@@ -284,11 +284,39 @@ def scan_grade(row: dict) -> int | None:
     return None if centring is None or condition is None else min(centring, condition)
 
 
+def own_grade(row: dict) -> int | None:
+    """The owner's manual PSA grade override (1 to 10); ``None`` when not set."""
+    text = str(row.get("own_grade") or "").strip()
+    if text.isdigit():
+        value = int(text)
+        if 1 <= value <= 10:
+            return value
+    return None
+
+
+def ai_grade(row: dict) -> int | None:
+    """The AI grader's most likely PSA grade (1 to 10); ``None`` when not graded."""
+    text = str(row.get("ai_grade") or "").strip()
+    if text.isdigit():
+        value = int(text)
+        if 1 <= value <= 10:
+            return value
+    return None
+
+
+def primary_grade(row: dict) -> int | None:
+    """The card's single headline grade: owner override first, then AI grade, then scan ceiling."""
+    if (own := own_grade(row)) is not None:
+        return own
+    if (ai := ai_grade(row)) is not None:
+        return ai
+    return scan_grade(row)
+
+
 def ruled_out_above(row: dict) -> int:
     """The highest grade that what was measured on a card's scans leaves open: 10 when nothing was.
 
-    This is what a card's prices are judged by. It is not an estimate (see ``scan_grade``):
-    a centring that allows an 8 at most rules a 9 out, also on a card of which no corner was seen.
+    This is used as the fallback ceiling when a card has neither an owner grade nor an AI grade.
     """
     return min([grade for grade in (centring_grade(row), condition_grade(row)) if grade is not None], default=10)
 
@@ -296,12 +324,14 @@ def ruled_out_above(row: dict) -> int:
 def judged_grade(row: dict) -> tuple[int, float] | None:
     """The grade that grading a card is judged by, and the card's price in that grade.
 
-    It is the highest grade that the card has a price for among those that it can be expected to
-    reach: a PSA 9 at most, an 8 for a card of before 1980 (see ``max_judged_grade``), and less
-    when its scans rule that out (see ``scan_grade``). ``None`` when the card has no price for
-    such a grade.
+    Uses the owner's manual grade first, then the AI grader's predicted grade; when neither is
+    set yet, falls back to the scan ceiling (PSA 9 at most, or 8 before 1980, capped by what was
+    measured on its scans). Returns ``None`` when the guide has no price at or below that grade.
     """
-    reachable = min(max_judged_grade(row), ruled_out_above(row))
+    explicit = own_grade(row)
+    if explicit is None:
+        explicit = ai_grade(row)
+    reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
     for grade, column in GRADED_FIELDS.items():
         if grade <= reachable and _price(row, column) > 0:
             return grade, _price(row, column)
@@ -309,11 +339,21 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
 
 
 def long_shot(row: dict) -> tuple[int, float] | None:
-    """The grade above the one that a card is judged by that it may still reach, and its price in it.
+    """The grade one step above the one a card is judged by that it may still reach, and its price.
 
-    It is the lowest such grade that the card has a price for and that nothing seen on its scans
-    rules out: a PSA 10 for most cards, a 9 for one of before 1980. ``None`` when there is none.
+    With an owner or AI grade, this is the grade immediately above it (e.g. PSA 9 for an AI 8)
+    when priced. Without one, it is the lowest priced grade above ``max_judged_grade`` that the
+    scan ceiling still allows. ``None`` when there is none.
     """
+    explicit = own_grade(row)
+    if explicit is None:
+        explicit = ai_grade(row)
+    if explicit is not None:
+        next_grade = explicit + 1
+        column = GRADED_FIELDS.get(next_grade)
+        if column and _price(row, column) > 0:
+            return next_grade, _price(row, column)
+        return None
     allowed = ruled_out_above(row)
     for grade in sorted(GRADED_FIELDS):
         if max_judged_grade(row) < grade <= allowed and _price(row, GRADED_FIELDS[grade]) > 0:
@@ -342,6 +382,10 @@ def grading_note(row: dict) -> str:
         return ""
     if best_grade(row) is None:
         return "the guide has only an ungraded price for this card"
+    if (own := own_grade(row)) is not None:
+        return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
+    if (ai := ai_grade(row)) is not None:
+        return f"the AI grade is PSA {ai}, and the guide has no price for that grade or a lower one"
     highest, allowed = max_judged_grade(row), ruled_out_above(row)
     if allowed < highest and any(_price(row, GRADED_FIELDS[grade]) > 0 for grade in GRADED_FIELDS if grade <= highest):
         return f"its scans allow a PSA {allowed} at most, and the guide has no price for that grade or a lower one"
@@ -377,10 +421,10 @@ def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep
         reasons.append(f"sells for about ${worth:,.0f} as it is")
     gain = grading_gain(row, fee)
     if gain is not None and gain >= min_gain:
-        # without anything measured on its scans, the grade is only what its age allows
-        reasons.append(("could be " if scan_grade(row) is None else "")
+        graded = primary_grade(row) is not None
+        reasons.append(("could be " if not graded else "")
                        + f"worth grading: about ${gain:,.0f} after the fee as a PSA {judged_grade(row)[0]}"
-                       + (", but its scan says nothing of its condition" if scan_grade(row) is None else ""))
+                       + (", but its scan says nothing of its condition" if not graded else ""))
     if _price(row, "price_dearest") >= keep_value > 0 and _price(row, "price_dearest") > worth:
         reasons.append(f"a variation of this card sells for ${_price(row, 'price_dearest'):,.0f}: see which one it is")
     alerts = [part for part in (row.get("alert") or "").split("; ") if part]

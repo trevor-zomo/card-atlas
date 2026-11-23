@@ -32,7 +32,7 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
         case .review: "Needs a look"
         case .unread: "Not read yet"
         case .unidentified: "Not identified"
-        case .top: "Looks like a 9 or 10"
+        case .top: "PSA 9 or 10"
         case .worth: "Worth grading"
         case .longshot: "Pays only in a top grade"
         case .alert: "On the watchlist"
@@ -200,6 +200,20 @@ public enum CardLogic {
         "\(card.batch)|\(card.scannedAt)"
     }
 
+    /// The card's single headline PSA grade (1 to 10): owner override first, then AI grade, then scan fallback.
+    public static func primaryGrade(of card: Card) -> Int? {
+        if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
+            return own
+        }
+        if let ai = card.aiGradeNumber, (1 ... 10).contains(ai) {
+            return ai
+        }
+        if let scan = Int(card.scanGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(scan) {
+            return scan
+        }
+        return nil
+    }
+
     public static func scanEstimateLabel(_ card: Card) -> String? {
         guard let n = Int(card.scanGrade) else { return nil }
         return n >= 10 ? "looks 9\u{2013}10" : "looks \(n)"
@@ -355,7 +369,7 @@ public enum CardLogic {
             case .review: card.needsLook
             case .unread: card.unread
             case .unidentified: card.cardCode.isEmpty
-            case .top: (Int(card.scanGrade) ?? 0) >= 9
+            case .top: (primaryGrade(of: card) ?? 0) >= 9
             case .worth: card.worthGrading
             case .longshot: card.longShot
             case .alert: !watchedAlert(card).isEmpty
@@ -419,8 +433,19 @@ public enum CardLogic {
         case .year:
             result.sort { ($0.year.isEmpty ? "9999" : $0.year) < ($1.year.isEmpty ? "9999" : $1.year) }
         case .grade:
-            func g(_ c: Card) -> Int { Int(c.ownGrade) ?? Int(c.scanGrade) ?? 0 }
-            result.sort { g($0) > g($1) }
+            func rank(_ c: Card) -> (Int, Int, Double) {
+                if let own = Int(c.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
+                    return (own, 3, Double(own))
+                }
+                if let ai = c.aiGradeNumber, (1 ... 10).contains(ai) {
+                    return (ai, 2, c.aiExpectedGrade ?? Double(ai))
+                }
+                if let scan = Int(c.scanGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(scan) {
+                    return (scan, 1, Double(scan))
+                }
+                return (-1, 0, -1)
+            }
+            result.sort { rank($0) > rank($1) }
         case .aiGrade:
             // by the grade that the AI grader expects on average, which tells two cards of the
             // same most likely grade apart; cards that it has not graded come last

@@ -258,3 +258,63 @@ def test_why_nothing_is_said_of_grading_a_card_that_has_prices():
     assert prices.grading_note({"year": "1981", "price_ungraded": "2.00"}) == (
         "the guide has only an ungraded price for this card")
     assert prices.grading_note({"year": "1981"}) == ""                          # no prices: nothing to explain
+
+
+def test_unified_grade_hierarchy_drives_roi_and_ladder():
+    from card_grading import app
+
+    priced = {
+        "year": "1975",
+        "price_ungraded": "10.00",
+        "price_psa6": "25.00",
+        "price_psa7": "60.00",
+        "price_psa8": "150.00",
+        "price_psa9": "400.00",
+        "price_psa10": "1200.00",
+        "centering_worst": "66",     # OpenCV centring allows PSA 8 at most
+        "condition_grade": "8",      # scan_grade == 8
+    }
+
+    # Without own_grade or ai_grade: scan fallback still rules out PSA 9 and 10
+    assert prices.primary_grade(priced) == 8
+    assert prices.judged_grade(priced) == (8, 150.0)
+    assert prices.long_shot(priced) is None
+    fallback_rungs = {r["grade"]: r for r in app.ladder(priced, fee=25.0)}
+    assert fallback_rungs["8"]["mark"] == "judged" and fallback_rungs["8"]["ruled_out"] is False
+    assert fallback_rungs["9"]["ruled_out"] is True
+    assert fallback_rungs["10"]["ruled_out"] is True
+
+    # With ai_grade: AI drives headline grade, ROI, +1 long shot, and unblocks ladder rungs
+    ai_card = priced | {"ai_grade": "7", "centering_worst": "", "condition_grade": ""}
+    assert prices.primary_grade(ai_card) == 7
+    assert prices.judged_grade(ai_card) == (7, 60.0)
+    assert prices.grading_gain(ai_card, fee=25.0) == pytest.approx(25.0)
+    assert prices.long_shot(ai_card) == (8, 150.0)
+    assert prices.long_shot_gain(ai_card, fee=25.0) == pytest.approx(115.0)
+    # Even when AI-graded without OpenCV scan measurements, set_aside does not hedge about unmeasured scans
+    ai_worth = priced | {"ai_grade": "8", "centering_worst": "", "condition_grade": ""}
+    reasons = prices.set_aside_reasons(ai_worth, fee=25.0, min_gain=50.0, keep_value=5.0)
+    assert any("worth grading" in r and "PSA 8" in r and "says nothing" not in r for r in reasons)
+
+    # AI grade above OpenCV centring_grade is trusted directly, and ladder shows no contradictory ruled_out pills
+    ai_high = priced | {"ai_grade": "9"}
+    assert prices.primary_grade(ai_high) == 9
+    assert prices.judged_grade(ai_high) == (9, 400.0)
+    assert prices.long_shot(ai_high) == (10, 1200.0)
+    ai_rungs = {r["grade"]: r for r in app.ladder(ai_high, fee=25.0)}
+    assert ai_rungs["9"]["mark"] == "judged" and ai_rungs["9"]["ruled_out"] is False
+    assert ai_rungs["10"]["mark"] == "long" and ai_rungs["10"]["ruled_out"] is False
+
+    # Owner's own_grade overrides both ai_grade and scan_grade (including on pre-1980 cards)
+    own_card = ai_card | {"own_grade": "9"}
+    assert prices.primary_grade(own_card) == 9
+    assert prices.judged_grade(own_card) == (9, 400.0)
+    assert prices.long_shot(own_card) == (10, 1200.0)
+    assert prices.long_shot(ai_card | {"own_grade": "10"}) is None
+
+    # Grading notes explain missing guide prices in terms of own_grade or ai_grade
+    sparse = {"year": "1981", "price_ungraded": "2.00", "price_psa9": "40.00"}
+    assert prices.grading_note(sparse | {"ai_grade": "7"}) == (
+        "the AI grade is PSA 7, and the guide has no price for that grade or a lower one")
+    assert prices.grading_note(sparse | {"ai_grade": "7", "own_grade": "6"}) == (
+        "your grade is PSA 6, and the guide has no price for that grade or a lower one")

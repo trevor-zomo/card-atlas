@@ -7,18 +7,20 @@ struct CardTileView: View {
     let card: Card
     var compact: Bool = false
 
-    /// The grade on the picture, and by its colour whose it is: my own is gold, a top grade
-    /// from the scan is green, any other one is plain.
-    private var floatingPill: (text: String, tone: BadgeTone, quiet: Bool) {
+    /// The card's single headline grade: my own grade (gold), else AI grade (indigo; green for 9+),
+    /// else scan ceiling fallback only before AI grading has run.
+    private var floatingPill: (text: String, tone: BadgeTone, quiet: Bool)? {
         if !card.ownGrade.isEmpty {
-            return (card.ownGrade, .gold, false)
+            return ("My \(card.ownGrade)", .gold, false)
+        }
+        if let grade = card.aiGradeNumber {
+            return ("AI \(grade)", grade >= 9 ? .good : .accent, false)
         }
         if let n = Int(card.scanGrade) {
-            let text = n >= 10 ? "9\u{2013}10" : "\(n)"
-            return (text, n >= 9 ? .good : .neutral, false)
+            let text = n >= 10 ? "9\u{2013}10" : "~\(n)"
+            return (text, n >= 9 ? .good : .neutral, true)
         }
-        // No scan grade from the server: the card says so instead of showing nothing.
-        return (CardLogic.notMeasuredLabel, .neutral, true)
+        return nil
     }
 
     private var statusIndicator: (text: String, tone: BadgeTone)? {
@@ -42,15 +44,6 @@ struct CardTileView: View {
             return ("Watchlist", .alert)
         }
         return nil
-    }
-
-    @ViewBuilder
-    private var aiGradePill: some View {
-        if let grade = card.aiGradeNumber {
-            FloatingGradePill(text: "AI \(grade)", tone: .accent)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("AI grade \(grade)")
-        }
     }
 
     private var primaryPriceLabel: String? {
@@ -81,21 +74,9 @@ struct CardTileView: View {
             .aspectRatio(5.0 / 7.0, contentMode: .fit)
             .clipped()
             .overlay(alignment: .topTrailing) {
-                VStack(alignment: .trailing, spacing: 4) {
-                    FloatingGradePill(text: floatingPill.text, tone: floatingPill.tone, quiet: floatingPill.quiet)
-                    // (a small tile has no room for a pill in each corner: there it goes underneath)
-                    if compact {
-                        aiGradePill
-                    }
-                }
-                .padding(compact ? 6 : 8)
-            }
-            // what the AI grader makes of it, in the other corner: it is neither what the scans
-            // allow nor the owner's own grade
-            .overlay(alignment: .topLeading) {
-                if !compact {
-                    aiGradePill
-                        .padding(8)
+                if let pill = floatingPill {
+                    FloatingGradePill(text: pill.text, tone: pill.tone, quiet: pill.quiet)
+                        .padding(compact ? 6 : 8)
                 }
             }
 

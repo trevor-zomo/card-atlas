@@ -298,6 +298,7 @@ def ladder(row: dict, fee: float) -> list[dict]:
     measured on its scans does not allow.
     """
     judged, shot, allowed = prices.judged_grade(row), prices.long_shot(row), prices.ruled_out_above(row)
+    has_direct_grade = prices.own_grade(row) is not None or prices.ai_grade(row) is not None
     ungraded = prices._price(row, "price_ungraded")
     rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
     for grade in sorted(prices.GRADED_FIELDS):
@@ -305,7 +306,7 @@ def ladder(row: dict, fee: float) -> list[dict]:
         mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
         rungs.append({"grade": str(grade), "price": money(price or None),
                       "net": money(price - ungraded - fee) if price else "", "mark": mark,
-                      "ruled_out": grade > allowed})
+                      "ruled_out": False if has_direct_grade else grade > allowed})
     return rungs
 
 

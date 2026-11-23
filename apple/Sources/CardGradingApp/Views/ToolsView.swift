@@ -181,7 +181,7 @@ struct ToolsView: View {
     private static let steps: [PipelineStep] = [
         PipelineStep(
             id: "measure", number: 1, title: "Measure", icon: "ruler",
-            what: "Centring, corner wear and border marks, from the scans: the highest grade that they allow.",
+            what: "L/R and T/B centring ratios and corner crops, from the scans.",
             run: "Measure", redo: "Measure every card again"
         ),
         PipelineStep(

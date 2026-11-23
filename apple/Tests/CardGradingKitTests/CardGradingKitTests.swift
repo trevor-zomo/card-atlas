@@ -897,6 +897,29 @@ struct CardGradingKitTests {
         #expect(APIClient.normalizeURLString("https://my-mac.ts.net:8765")?.absoluteString == "https://my-mac.ts.net:8765")
         #expect(APIClient.normalizeURLString("   ") == nil)
     }
+
+    @Test("Unified headline grade prioritizes own grade, then AI grade, then scan fallback")
+    func unifiedPrimaryGradeFilterAndSort() {
+        let own9 = Card(cardId: "c1", scanGrade: "7", ownGrade: "9", aiGrade: "6", aiExpected: "6.2")
+        let ai9 = Card(cardId: "c2", scanGrade: "7", aiGrade: "9", aiExpected: "8.8")
+        let ai7Scan9 = Card(cardId: "c3", scanGrade: "9", aiGrade: "7", aiExpected: "7.1")
+        let scan9Only = Card(cardId: "c4", scanGrade: "9")
+        let ungraded = Card(cardId: "c5")
+
+        #expect(CardLogic.primaryGrade(of: own9) == 9)
+        #expect(CardLogic.primaryGrade(of: ai9) == 9)
+        #expect(CardLogic.primaryGrade(of: ai7Scan9) == 7)
+        #expect(CardLogic.primaryGrade(of: scan9Only) == 9)
+        #expect(CardLogic.primaryGrade(of: ungraded) == nil)
+        #expect(CardFilter.top.label == "PSA 9 or 10")
+
+        let deck = [ungraded, ai7Scan9, scan9Only, ai9, own9]
+        let top = CardLogic.filterAndSort(cards: deck, search: "", batch: "", filter: .top, sort: .grade, activeSet: nil)
+        #expect(top.map(\.cardId) == ["c1", "c2", "c4"])
+
+        let sorted = CardLogic.filterAndSort(cards: deck, search: "", batch: "", filter: .all, sort: .grade, activeSet: nil)
+        #expect(sorted.map(\.cardId) == ["c1", "c2", "c4", "c3", "c5"])
+    }
 }
 
 /// What the mock server was sent, by path.

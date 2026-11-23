@@ -1313,7 +1313,7 @@ public final class AppStore: ObservableObject {
 
     private static let refreshFields: Set<String> = [
         "year", "brand", "card_number", "player", "duplicate",
-        "value", "price_ungraded", "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10",
+        "own_grade", "value", "price_ungraded", "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10",
         "triage",
     ]
 

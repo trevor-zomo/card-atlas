@@ -858,8 +858,8 @@ public actor OnDeviceVisionEngine {
         if let top = topMatches.first, top.score >= 0.58 {
             let matchingCopies = copiesOf(card: top.card, in: keptCards)
             let bestCopy = matchingCopies.max { a, b in
-                let gradeA = Int(a.ownGrade) ?? Int(a.scanGrade) ?? 0
-                let gradeB = Int(b.ownGrade) ?? Int(b.scanGrade) ?? 0
+                let gradeA = CardLogic.primaryGrade(of: a) ?? 0
+                let gradeB = CardLogic.primaryGrade(of: b) ?? 0
                 if gradeA != gradeB { return gradeA < gradeB }
                 return a.cardId > b.cardId
             } ?? top.card

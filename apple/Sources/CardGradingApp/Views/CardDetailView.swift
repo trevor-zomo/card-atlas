@@ -328,15 +328,12 @@ struct CardDetailView: View {
                         )
                     }
                     if !card.ownGrade.isEmpty {
-                        PillBadge(text: "PSA \(card.ownGrade)", tone: .gold, compact: true)
+                        PillBadge(text: "My PSA \(card.ownGrade)", tone: .gold, compact: true, solid: true)
+                    } else if let grade = card.aiGradeNumber {
+                        PillBadge(text: "AI \(grade)", tone: grade >= 9 ? .good : .accent, compact: true, solid: true)
                     } else if let est = CardLogic.scanEstimateLabel(card) {
                         let n = Int(card.scanGrade) ?? 0
                         PillBadge(text: est.capitalized, tone: n >= 9 ? .good : .neutral, compact: true)
-                    } else {
-                        PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
-                    }
-                    if let grade = card.aiGradeNumber {
-                        PillBadge(text: "AI \(grade)", tone: .accent, compact: true, solid: true)
                     }
                 }
             }
@@ -868,11 +865,10 @@ struct CardDetailView: View {
                             compact: true
                         )
                     }
-                    if !card.centringGrade.isEmpty {
-                        let g = Int(card.centringGrade) ?? 0
+                    if let worst = Int(card.centeringWorst), worst >= 50, worst <= 99 {
                         PillBadge(
-                            text: "Allows PSA \(card.centringGrade)",
-                            tone: g >= 10 ? .good : (g >= 9 ? .gold : .warn),
+                            text: "\(worst)/\(100 - worst)",
+                            tone: worst <= 55 ? .good : (worst <= 65 ? .neutral : .warn),
                             compact: true
                         )
                     }
@@ -928,7 +924,9 @@ struct CardDetailView: View {
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
                     .padding(.top, 2)
-                Text("Scan assessment: \(CardLogic.scanAssessmentText(card))")
+                let notes = [CardLogic.cornersSeenText(card), card.conditionNote.isEmpty ? nil : card.conditionNote]
+                    .compactMap { $0 }
+                Text(notes.isEmpty ? "Physical border check from front scan" : "Scan notes: \(notes.joined(separator: " \u{00b7} "))")
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
             }
@@ -1201,7 +1199,7 @@ struct CardDetailView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text("Choose a grade from 1 to 10. It is used in place of the grade the scans allow.")
+                    Text("Choose a grade from 1 to 10 to override the AI grade after inspecting in hand.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }

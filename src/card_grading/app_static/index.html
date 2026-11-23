@@ -928,7 +928,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           <option value="kept">Kept apart</option>
           <option value="unread">Not read yet</option>
           <option value="unidentified">Not identified</option>
-          <option value="top">Looks like a 9 or 10</option>
+          <option value="top">PSA 9 or 10</option>
           <option value="aigraded">Has AI grade</option>
           <option value="unaigraded">Not AI graded</option>
           <option value="notmeasured">Not measured</option>
@@ -998,7 +998,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
             <span class="pnum">1</span>
             <div class="pbody">
               <h3>Measure</h3>
-              <p>The centring, corners and border marks of each card, the grade that its scan allows, and whether it looks like a card that is in the library already. Done on the server itself.</p>
+              <p>L/R and T/B centring ratios, corner crops, and duplicate check, from the scans. Done on the server itself.</p>
               <div class="pstat" id="pstat-measure"></div>
             </div>
             <div class="pact">
@@ -1428,7 +1428,7 @@ const FILTER_TESTS = {
   kept: card => card.kept_apart === "yes",
   undecided,
   rescans: isRescan,
-  top: card => Number(card.scan_grade) >= 9,
+  top: card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0) >= 9,
   aigraded: card => !!card.ai_grade,
   unaigraded: card => !isRescan(card) && !card.ai_grade,
   notmeasured: card => !card.scan_grade,
@@ -1822,7 +1822,9 @@ function renderGrid() {
       card.triage
     ].some(text => (text || "").toLowerCase().includes(word))));
 
-  const grade = card => Number(card.own_grade || card.scan_grade || 0);
+  const grade = card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0);
+  const gradeSource = card => card.own_grade ? 3 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
+  const gradeSub = card => card.own_grade ? Number(card.own_grade) : card.ai_grade ? Number(card.ai_expected || card.ai_grade) : Number(card.scan_grade || 0);
   const sorts = {
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
@@ -1834,7 +1836,7 @@ function renderGrid() {
       return a.player.localeCompare(b.player);
     },
     year: (a, b) => (a.year || "9999").localeCompare(b.year || "9999"),
-    grade: (a, b) => grade(b) - grade(a),
+    grade: (a, b) => (grade(b) - grade(a)) || (gradeSource(b) - gradeSource(a)) || (gradeSub(b) - gradeSub(a)),
     ai_grade: (a, b) => Number(b.ai_expected || b.ai_grade || 0) - Number(a.ai_expected || a.ai_grade || 0),
     centering_best: (a, b) => {
       const ca = Number(a.centering_worst), cb = Number(b.centering_worst);
@@ -1890,12 +1892,11 @@ function tile(card, listIds) {
     : card.ai_grade
       ? h("span", {
           className: "float-grade ai" + (Number(card.ai_grade) >= 9 ? " top" : ""),
-          title: [`AI grade: PSA ${card.ai_grade} (${card.ai_expected || card.ai_grade} expected)`,
-            card.scan_grade ? "the scan allows " + estimate(card) + " at most" : ""].filter(Boolean).join(" \u00b7 ")
+          title: `AI grade: PSA ${card.ai_grade} (${card.ai_expected || card.ai_grade} expected)`
         }, `AI ${card.ai_grade}`)
       : card.scan_grade
         ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
-        : h("span", { className: "float-grade none", title: notMeasured(card) }, "not measured");
+        : null;
 
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
@@ -2448,13 +2449,13 @@ function fillDetail(fields) {
   $("notices").replaceChildren(
     card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + card.set_aside + " ",
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
-    card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
+    (card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
         ? `Lower of centring (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
       + "Found: " + scanLimits(card) + (cornersSeen(card) ? " (" + cornersSeen(card) + ")" : "") + ". A scan cannot show surface gloss or fine scratches.")
       : h("div", { className: "notice warn" }, h("b", {}, "From the scan: not measured. "),
         notMeasured(card)[0].toUpperCase() + notMeasured(card).slice(1) + "."
-        + (cornersSeen(card) ? " " + cornersSeen(card)[0].toUpperCase() + cornersSeen(card).slice(1) + "." : "")),
+        + (cornersSeen(card) ? " " + cornersSeen(card)[0].toUpperCase() + cornersSeen(card).slice(1) + "." : ""))),
     watched(card) ? h("div", { className: "notice alert" }, "Watchlist: " + watched(card)) : "",
     card.identify_note ? h("div", { className: "notice warn" }, "Reading: " + card.identify_note, " ",
       h("button", { className: "small", onclick: () => { $("edit-details").open = true; $("f_player").focus(); } }, "Edit details")) : "",

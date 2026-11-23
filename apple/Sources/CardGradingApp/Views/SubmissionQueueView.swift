@@ -251,11 +251,11 @@ struct SubmissionQueueView: View {
 
                         HStack(spacing: 6) {
                             if !card.ownGrade.isEmpty {
-                                PillBadge(text: "PSA \(card.ownGrade)", tone: .gold, compact: true)
+                                PillBadge(text: "My PSA \(card.ownGrade)", tone: .gold, compact: true)
+                            } else if let grade = card.aiGradeNumber {
+                                PillBadge(text: "AI \(grade)", tone: grade >= 9 ? .good : .accent, compact: true)
                             } else if let est = CardLogic.scanEstimateLabel(card) {
                                 PillBadge(text: est.capitalized, tone: .neutral, compact: true)
-                            } else {
-                                PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                             }
 
                             if let g = netGain {
