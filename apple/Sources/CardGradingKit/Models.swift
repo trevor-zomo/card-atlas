@@ -77,6 +77,8 @@ public struct AppState: Codable, Sendable, Equatable {
     public var settings: LibrarySettings
     public var sets: [SetInventory]
     public var priceDb: PriceDbStats
+    /// The one job of a server from before the lanes (see `jobs`). A newer server still sends it,
+    /// for the apps that know of one job only: nothing here goes by it when `jobs` is there.
     public var job: JobStatus?
     public var scanner: Bool
     public var failedScans: [FailedScan]
@@ -85,6 +87,12 @@ public struct AppState: Codable, Sendable, Equatable {
     // What the server works out for the whole library. Each is `nil` (or 0) when the server
     // does not send it, which is how a server that has not been updated yet answers.
     public var reader: ReaderStatus?
+    /// The AI grader (the model server that estimates a PSA grade) as the server last saw it.
+    public var grader: GraderStatus?
+    /// The job of each lane: the one that is running there, or the last that did.
+    public var jobs: LaneJobs?
+    /// The cards that wait to be measured, read and graded behind the scenes, and what becomes of them.
+    public var queue: QueueStatus?
     public var totals: LibraryTotals?
     public var submission: SubmissionTotals?
     public var staleMeasurements: Int
@@ -105,7 +113,7 @@ public struct AppState: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case library, cards, settings, sets, job, scanner, defaults
-        case reader, totals, submission
+        case reader, grader, jobs, queue, totals, submission
         case priceDb = "price_db"
         case failedScans = "failed_scans"
         case staleMeasurements = "stale_measurements"
@@ -126,9 +134,15 @@ public struct AppState: Codable, Sendable, Equatable {
         totals: LibraryTotals? = nil,
         submission: SubmissionTotals? = nil,
         staleMeasurements: Int = 0,
-        guideVersion: String = ""
+        guideVersion: String = "",
+        grader: GraderStatus? = nil,
+        jobs: LaneJobs? = nil,
+        queue: QueueStatus? = nil
     ) {
         self.guideVersion = guideVersion
+        self.grader = grader
+        self.jobs = jobs
+        self.queue = queue
         self.library = library
         self.cards = cards
         self.settings = settings
@@ -156,6 +170,9 @@ public struct AppState: Codable, Sendable, Equatable {
         failedScans = (try? c.decode([FailedScan].self, forKey: .failedScans)) ?? []
         defaults = (try? c.decode(ServerDefaults.self, forKey: .defaults)) ?? .defaults
         reader = try? c.decodeIfPresent(ReaderStatus.self, forKey: .reader)
+        grader = try? c.decodeIfPresent(GraderStatus.self, forKey: .grader)
+        jobs = try? c.decodeIfPresent(LaneJobs.self, forKey: .jobs)
+        queue = try? c.decodeIfPresent(QueueStatus.self, forKey: .queue)
         totals = try? c.decodeIfPresent(LibraryTotals.self, forKey: .totals)
         submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)
         staleMeasurements = c.decodeFlexibleInt(.staleMeasurements) ?? 0
@@ -198,6 +215,59 @@ public struct ReaderStatus: Codable, Sendable, Equatable {
         reachable = try? c.decodeIfPresent(Bool.self, forKey: .reachable)
         detail = c.decodeFlexibleString(.detail)
         checkedAt = c.decodeFlexibleString(.checkedAt)
+    }
+}
+
+/// The AI grader (the model server that estimates a PSA grade from the scans) as the library's server last saw it.
+public struct GraderStatus: Codable, Sendable, Equatable {
+    public var url: String
+    public var model: String
+    /// `nil` until the server has checked the grader.
+    public var reachable: Bool?
+    public var detail: String
+    public var checkedAt: String
+    /// What the grader says of the model that it runs; `nil` when it does not say.
+    public var temperature: Double?
+    public var epoch: Int?
+    /// How far off the model was on the cards it was checked against, in grades (mean absolute error).
+    public var bestValMae: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case url, model, reachable, detail, temperature, epoch
+        case checkedAt = "checked_at"
+        case bestValMae = "best_val_mae"
+    }
+
+    public init(
+        url: String = "",
+        model: String = "",
+        reachable: Bool? = nil,
+        detail: String = "",
+        checkedAt: String = "",
+        temperature: Double? = nil,
+        epoch: Int? = nil,
+        bestValMae: Double? = nil
+    ) {
+        self.url = url
+        self.model = model
+        self.reachable = reachable
+        self.detail = detail
+        self.checkedAt = checkedAt
+        self.temperature = temperature
+        self.epoch = epoch
+        self.bestValMae = bestValMae
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = c.decodeFlexibleString(.url)
+        model = c.decodeFlexibleString(.model)
+        reachable = try? c.decodeIfPresent(Bool.self, forKey: .reachable)
+        detail = c.decodeFlexibleString(.detail)
+        checkedAt = c.decodeFlexibleString(.checkedAt)
+        temperature = c.decodeFlexibleDouble(.temperature)
+        epoch = c.decodeFlexibleInt(.epoch)
+        bestValMae = c.decodeFlexibleDouble(.bestValMae)
     }
 }
 
@@ -265,6 +335,8 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
     /// The card reader's address (one or more, comma separated) and its model name.
     public var readerURL: String
     public var readerModel: String
+    /// The AI grader's address; "" from a server that has none.
+    public var graderURL: String
 
     public static let defaults = LibrarySettings(
         fee: 25.0,
@@ -280,6 +352,7 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
         case keepValue = "keep_value"
         case readerURL = "reader_url"
         case readerModel = "reader_model"
+        case graderURL = "grader_url"
     }
 
     public init(
@@ -289,8 +362,10 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
         auto: Bool,
         notify: Bool,
         readerURL: String = "",
-        readerModel: String = ""
+        readerModel: String = "",
+        graderURL: String = ""
     ) {
+        self.graderURL = graderURL
         self.fee = fee
         self.minGain = minGain
         self.keepValue = keepValue
@@ -309,21 +384,50 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
         notify = (try? c.decode(Bool.self, forKey: .notify)) ?? true
         readerURL = c.decodeFlexibleString(.readerURL)
         readerModel = c.decodeFlexibleString(.readerModel)
+        graderURL = c.decodeFlexibleString(.graderURL)
     }
 }
 
 public struct ServerDefaults: Codable, Sendable, Equatable {
     public var resolution: Int
+    // What the server was started with: the addresses and model names that stand until the
+    // library's settings name others. "" from a server that does not say.
+    public var readerURL: String
+    public var readerModel: String
+    public var graderURL: String
+    public var graderModel: String
 
     public static let defaults = ServerDefaults(resolution: 300)
 
-    public init(resolution: Int) {
+    enum CodingKeys: String, CodingKey {
+        case resolution
+        case readerURL = "url"
+        case readerModel = "model"
+        case graderURL = "grader_url"
+        case graderModel = "grader_model"
+    }
+
+    public init(
+        resolution: Int,
+        readerURL: String = "",
+        readerModel: String = "",
+        graderURL: String = "",
+        graderModel: String = ""
+    ) {
         self.resolution = resolution
+        self.readerURL = readerURL
+        self.readerModel = readerModel
+        self.graderURL = graderURL
+        self.graderModel = graderModel
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         resolution = c.decodeFlexibleInt(.resolution) ?? 300
+        readerURL = c.decodeFlexibleString(.readerURL)
+        readerModel = c.decodeFlexibleString(.readerModel)
+        graderURL = c.decodeFlexibleString(.graderURL)
+        graderModel = c.decodeFlexibleString(.graderModel)
     }
 }
 
@@ -386,9 +490,31 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     /// The name of the upload that this job takes in (see `QueuedCapture.id`); "" for any other job.
     public var uploadId: String
 
+    // What a server with lanes says of the job besides. All of it is empty, false or 0 from a
+    // server from before the lanes, and from a snapshot that was kept of one.
+    /// "scan" or "work" (see `JobLane`).
+    public var lane: String
+    /// "scan", "import" or "upload" in the scan lane; "pipeline" (the cards that wait are worked
+    /// through) or "tool" (a tool of the Tools view) in the work lane.
+    public var kind: String
+    /// The server started it by itself, behind the scenes: nobody pressed a button for it.
+    public var automatic: Bool
+    /// The step that the job is at: "scan" then "crop" in the scan lane; "measure", "read", "price"
+    /// or "grade" in the work lane; "" when it does not say.
+    public var step: String
+    /// How many of that step's cards are done, and how many there are; a total of 0 is not counted.
+    public var done: Int
+    public var total: Int
+    public var startedAt: String
+    /// "" while the job runs.
+    public var finishedAt: String
+
     enum CodingKeys: String, CodingKey {
         case number, name, state, message, log, cancellable, problem
+        case lane, kind, automatic, step, done, total
         case uploadId = "upload_id"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
     }
 
     public var isRunning: Bool { state == "running" }
@@ -404,17 +530,26 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         (log.last ?? "").split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
     }
 
-    /// Parses `"X of Y"` progress from the newest job log line when available.
-    public var progressFraction: Double? {
+    /// The cards that wait are worked through: "Label and score", or "Measure" when the library does not go on by itself.
+    public var isPipeline: Bool { kind == "pipeline" }
+
+    /// How far a running job is: what the server counts (`done` of `total`), else the "X of Y"
+    /// of its newest log line, which is all that a server from before the lanes says.
+    public var counted: (done: Int, total: Int)? {
         guard isRunning else { return nil }
-        let line = latestLogLine
-        guard let match = line.firstMatch(of: /(\d+)\s+of\s+(\d+)/),
-              let done = Double(match.1),
-              let total = Double(match.2),
+        if total > 0 { return (min(max(0, done), total), total) }
+        guard let match = latestLogLine.firstMatch(of: /(\d+)\s+of\s+(\d+)/),
+              let done = Int(match.1),
+              let total = Int(match.2),
               total > 0 else {
             return nil
         }
-        return min(1.0, max(0.0, done / total))
+        return (min(max(0, done), total), total)
+    }
+
+    /// How far a running job is, from 0 to 1; `nil` when it does not count.
+    public var progressFraction: Double? {
+        counted.map { Double($0.done) / Double($0.total) }
     }
 
     public init(
@@ -425,7 +560,15 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         log: [String],
         cancellable: Bool,
         problem: String = "",
-        uploadId: String = ""
+        uploadId: String = "",
+        lane: String = "",
+        kind: String = "",
+        automatic: Bool = false,
+        step: String = "",
+        done: Int = 0,
+        total: Int = 0,
+        startedAt: String = "",
+        finishedAt: String = ""
     ) {
         self.number = number
         self.name = name
@@ -435,6 +578,14 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         self.cancellable = cancellable
         self.problem = problem
         self.uploadId = uploadId
+        self.lane = lane
+        self.kind = kind
+        self.automatic = automatic
+        self.step = step
+        self.done = done
+        self.total = total
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -447,6 +598,183 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         cancellable = (try? c.decode(Bool.self, forKey: .cancellable)) ?? false
         problem = c.decodeFlexibleString(.problem).trimmingCharacters(in: .whitespacesAndNewlines)
         uploadId = c.decodeFlexibleString(.uploadId)
+        lane = c.decodeFlexibleString(.lane)
+        kind = c.decodeFlexibleString(.kind)
+        automatic = c.decodeFlexibleBool(.automatic, default: false)
+        step = c.decodeFlexibleString(.step)
+        done = c.decodeFlexibleInt(.done) ?? 0
+        total = c.decodeFlexibleInt(.total) ?? 0
+        startedAt = c.decodeFlexibleString(.startedAt)
+        finishedAt = c.decodeFlexibleString(.finishedAt)
+    }
+}
+
+// MARK: - Lanes & the Cards That Wait
+
+/// The server does two things at a time, each in a lane of its own. Cards come in through the
+/// scan lane (the feeder, a folder of scans, an upload); what is worked out about them afterwards,
+/// and every tool of the Tools view, runs in the work lane. So the next stack can go through the
+/// scanner while the cards of the last one are still being read.
+public enum JobLane: String, CaseIterable, Sendable {
+    case scan
+    case work
+}
+
+/// The job of each lane: the one that is running there, or the last that did.
+public struct LaneJobs: Codable, Sendable, Equatable {
+    public var scan: JobStatus?
+    public var work: JobStatus?
+
+    public init(scan: JobStatus? = nil, work: JobStatus? = nil) {
+        self.scan = scan
+        self.work = work
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        scan = try? c.decodeIfPresent(JobStatus.self, forKey: .scan)
+        work = try? c.decodeIfPresent(JobStatus.self, forKey: .work)
+    }
+
+    public subscript(lane: JobLane) -> JobStatus? {
+        get { lane == .scan ? scan : work }
+        set {
+            if lane == .scan { scan = newValue } else { work = newValue }
+        }
+    }
+}
+
+/// How many cards wait for each step that is done behind the scenes.
+public struct QueueWaiting: Codable, Sendable, Equatable {
+    public var measure: Int
+    public var read: Int
+    public var grade: Int
+
+    public init(measure: Int = 0, read: Int = 0, grade: Int = 0) {
+        self.measure = measure
+        self.read = read
+        self.grade = grade
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        measure = c.decodeFlexibleInt(.measure) ?? 0
+        read = c.decodeFlexibleInt(.read) ?? 0
+        grade = c.decodeFlexibleInt(.grade) ?? 0
+    }
+}
+
+/// A step whose cards wait for a model server that does not answer.
+public struct QueueBlock: Codable, Sendable, Equatable {
+    /// "read" or "grade".
+    public var step: String
+    public var reason: String
+
+    public init(step: String, reason: String = "") {
+        self.step = step
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        step = c.decodeFlexibleString(.step)
+        reason = c.decodeFlexibleString(.reason)
+    }
+}
+
+/// How the cards that wait stand: how many wait for which step, and what becomes of them.
+public struct QueueStatus: Codable, Sendable, Equatable {
+    public enum State: String, Sendable {
+        /// The cards are being worked through now (`step`, `done` of `total`).
+        case running
+        /// Cards wait and will be worked through shortly.
+        case queued
+        /// Cards wait for a model server that does not answer (`blocked` says which).
+        case waiting
+        /// The library does not go on by itself (`auto` is off) and cards wait.
+        case paused
+        /// No card waits.
+        case idle
+    }
+
+    /// Whether the library labels and scores new cards by itself (the `auto` setting).
+    public var auto: Bool
+    /// The state as the server words it; see `state`.
+    public var stateName: String
+    public var waiting: QueueWaiting
+    /// How many cards wait for anything at all.
+    public var cards: Int
+    /// While they are worked through: "measure", "read", "price" or "grade", with how many of
+    /// that step's cards are done. A total of 0 is not counted.
+    public var step: String
+    public var done: Int
+    public var total: Int
+    public var blocked: [QueueBlock]
+    /// In how many seconds the server asks a model server again by itself; `nil` when it does not.
+    public var retryIn: Int?
+
+    /// A word that this app does not know yet counts as nothing waiting.
+    public var state: State { State(rawValue: stateName) ?? .idle }
+
+    enum CodingKeys: String, CodingKey {
+        case auto, waiting, cards, step, done, total, blocked
+        case stateName = "state"
+        case retryIn = "retry_in"
+    }
+
+    public init(
+        auto: Bool = true,
+        state: State = .idle,
+        waiting: QueueWaiting = QueueWaiting(),
+        cards: Int = 0,
+        step: String = "",
+        done: Int = 0,
+        total: Int = 0,
+        blocked: [QueueBlock] = [],
+        retryIn: Int? = nil
+    ) {
+        self.auto = auto
+        self.stateName = state.rawValue
+        self.waiting = waiting
+        self.cards = cards
+        self.step = step
+        self.done = done
+        self.total = total
+        self.blocked = blocked
+        self.retryIn = retryIn
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        auto = c.decodeFlexibleBool(.auto, default: true)
+        stateName = c.decodeFlexibleString(.stateName, default: State.idle.rawValue)
+        waiting = (try? c.decode(QueueWaiting.self, forKey: .waiting)) ?? QueueWaiting()
+        cards = c.decodeFlexibleInt(.cards) ?? 0
+        step = c.decodeFlexibleString(.step)
+        done = c.decodeFlexibleInt(.done) ?? 0
+        total = c.decodeFlexibleInt(.total) ?? 0
+        blocked = (try? c.decode([QueueBlock].self, forKey: .blocked)) ?? []
+        retryIn = c.decodeFlexibleInt(.retryIn)
+    }
+}
+
+/// What `/api/jobs` answers: the job of each lane and how the cards that wait stand, without the cards.
+public struct JobsSnapshot: Decodable, Sendable, Equatable {
+    public var jobs: LaneJobs
+    public var queue: QueueStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case queue
+    }
+
+    public init(jobs: LaneJobs = LaneJobs(), queue: QueueStatus? = nil) {
+        self.jobs = jobs
+        self.queue = queue
+    }
+
+    public init(from decoder: Decoder) throws {
+        jobs = try LaneJobs(from: decoder)
+        queue = try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(QueueStatus.self, forKey: .queue)
     }
 }
 
@@ -732,9 +1060,26 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var closerLook: String
     public var ladder: [LadderRow]
 
+    // What the AI grader makes of the card, from its scans. All of it is empty from a server
+    // without an AI grader, and for a card that it has not graded.
+    /// The PSA grade that it holds most likely, "1" to "10"; "" when the card is not graded.
+    public var aiGrade: String
+    /// The grade that it expects on average, to two decimals ("7.60").
+    public var aiExpected: String
+    public var aiModel: String
+    /// How likely it holds each grade, by the grade ("1" to "10"); empty when the card is not graded.
+    public var aiProbMap: [String: Double]
+    /// What sending the card in comes to by those likelihoods; `nil` without prices for graded cards.
+    public var aiEV: AIGradeValue?
+
     enum CodingKeys: String, CodingKey {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
         case value, rarity, category, triage, unread, worth, ladder
+        case aiGrade = "ai_grade"
+        case aiExpected = "ai_expected"
+        case aiModel = "ai_model"
+        case aiProbMap = "ai_prob_map"
+        case aiEV = "ai_ev"
         case cardId = "card_id"
         case frontFile = "front_file"
         case backFile = "back_file"
@@ -852,8 +1197,18 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         gradingNote: String = "",
         cornersSeen: String = "",
         closerLook: String = "",
-        ladder: [LadderRow] = []
+        ladder: [LadderRow] = [],
+        aiGrade: String = "",
+        aiExpected: String = "",
+        aiModel: String = "",
+        aiProbMap: [String: Double] = [:],
+        aiEV: AIGradeValue? = nil
     ) {
+        self.aiGrade = aiGrade
+        self.aiExpected = aiExpected
+        self.aiModel = aiModel
+        self.aiProbMap = aiProbMap
+        self.aiEV = aiEV
         self.cardId = cardId
         self.batch = batch
         self.position = position
@@ -992,6 +1347,70 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         cornersSeen = c.decodeFlexibleString(.cornersSeen)
         closerLook = c.decodeFlexibleString(.closerLook)
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
+        aiGrade = c.decodeFlexibleString(.aiGrade)
+        aiExpected = c.decodeFlexibleString(.aiExpected)
+        aiModel = c.decodeFlexibleString(.aiModel)
+        aiProbMap = (try? c.decode([String: Double].self, forKey: .aiProbMap)) ?? [:]
+        aiEV = try? c.decodeIfPresent(AIGradeValue.self, forKey: .aiEV)
+    }
+}
+
+/// What sending a card in for grading comes to by the AI grader's likelihoods, as the server works it out (dollars).
+public struct AIGradeValue: Codable, Sendable, Equatable {
+    /// What the graded card sells for on average over the grades it may get.
+    public var expectedValue: Double
+    /// That, less the fee and what the card sells for as it is.
+    public var expectedNet: Double
+    public var rawValue: Double
+    public var fee: Double
+    /// How likely a grade is in which grading pays (0 to 1).
+    public var pProfitable: Double
+    public var p8Plus: Double
+    public var p9Plus: Double
+    /// How much of the likelihood falls on grades that there is a price for.
+    public var pCovered: Double
+
+    enum CodingKeys: String, CodingKey {
+        case fee
+        case expectedValue = "expected_value"
+        case expectedNet = "expected_net"
+        case rawValue = "raw_value"
+        case pProfitable = "p_profitable"
+        case p8Plus = "p_8_plus"
+        case p9Plus = "p_9_plus"
+        case pCovered = "p_covered"
+    }
+
+    public init(
+        expectedValue: Double = 0,
+        expectedNet: Double = 0,
+        rawValue: Double = 0,
+        fee: Double = 0,
+        pProfitable: Double = 0,
+        p8Plus: Double = 0,
+        p9Plus: Double = 0,
+        pCovered: Double = 0
+    ) {
+        self.expectedValue = expectedValue
+        self.expectedNet = expectedNet
+        self.rawValue = rawValue
+        self.fee = fee
+        self.pProfitable = pProfitable
+        self.p8Plus = p8Plus
+        self.p9Plus = p9Plus
+        self.pCovered = pCovered
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        expectedValue = c.decodeFlexibleDouble(.expectedValue) ?? 0
+        expectedNet = c.decodeFlexibleDouble(.expectedNet) ?? 0
+        rawValue = c.decodeFlexibleDouble(.rawValue) ?? 0
+        fee = c.decodeFlexibleDouble(.fee) ?? 0
+        pProfitable = c.decodeFlexibleDouble(.pProfitable) ?? 0
+        p8Plus = c.decodeFlexibleDouble(.p8Plus) ?? 0
+        p9Plus = c.decodeFlexibleDouble(.p9Plus) ?? 0
+        pCovered = c.decodeFlexibleDouble(.pCovered) ?? 0
     }
 }
 

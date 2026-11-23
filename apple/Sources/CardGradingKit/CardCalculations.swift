@@ -420,4 +420,19 @@ public extension Card {
 
     /// What grading earns one grade higher, after the fee; `nil` when the server gives none.
     var longGainAmount: Double? { CardLogic.amount(longGain) }
+
+    /// The AI grader has graded the card.
+    var hasAIGrade: Bool { !aiGrade.isEmpty }
+
+    /// The grade that the AI grader holds most likely, 1 to 10; `nil` when it has not graded the card.
+    var aiGradeNumber: Int? { Int(aiGrade.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+    /// The grade that the AI grader expects on average; `nil` when it has not graded the card.
+    var aiExpectedGrade: Double? { CardLogic.amount(aiExpected) }
+
+    /// How likely the AI grader holds each grade from 1 to 10 (0 to 1), in that order; empty when it has not graded the card.
+    var aiProbabilities: [Double] {
+        guard !aiProbMap.isEmpty else { return [] }
+        return (1 ... 10).map { aiProbMap[String($0)] ?? 0 }
+    }
 }

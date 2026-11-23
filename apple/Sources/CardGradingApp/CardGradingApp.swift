@@ -57,7 +57,7 @@ struct CardGradingApp: App {
                 Divider()
                 Button("Scan Feeder Now") { Task { await store.startScan() } }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                    .disabled(!store.canScan)
                 Button("Refresh Library") { Task { await store.refresh() } }
                     .keyboardShortcut("r", modifiers: .command)
             }

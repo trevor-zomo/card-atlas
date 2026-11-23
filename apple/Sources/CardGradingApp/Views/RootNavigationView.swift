@@ -249,13 +249,7 @@ struct RootNavigationView: View {
                 if !store.connectionStatus.isOnline {
                     offlineBanner
                 }
-                if store.shouldShowJobBanner {
-                    JobBannerView()
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        .padding(.bottom, 4)
-                        .background(AppColors.pageBackground)
-                }
+                ActivityStripView(horizontalPadding: 16)
                 activeTabView
             }
             .navigationTitle(store.selectedTab.title)
@@ -365,12 +359,7 @@ struct RootNavigationView: View {
                 if !store.connectionStatus.isOnline {
                     offlineBanner
                 }
-                if store.shouldShowJobBanner {
-                    JobBannerView()
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(AppColors.pageBackground)
-                }
+                ActivityStripView(horizontalPadding: 12)
                 content()
             }
             .navigationTitle(tab.title)

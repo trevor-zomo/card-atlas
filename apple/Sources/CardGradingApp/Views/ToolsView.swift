@@ -299,7 +299,7 @@ struct ToolsView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(AppColors.accentProminent)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canRunTools)
 
             Button {
                 Task { await store.startIdentify(redo: identifyRedo) }
@@ -307,7 +307,7 @@ struct ToolsView: View {
                 Text("Only Read Cards").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canRunTools)
 
             Toggle("Re-read cards that were read before", isOn: $identifyRedo)
                 .font(.callout)
@@ -377,7 +377,7 @@ struct ToolsView: View {
                 Text("Refresh Library Prices").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canRunTools)
 
             Toggle("Overwrite manually entered prices", isOn: $priceRedo)
                 .font(.callout)
@@ -431,7 +431,7 @@ struct ToolsView: View {
                         Text("Import CSV into SQLite DB").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                    .disabled(!store.canRunTools)
 
                     Divider()
 
@@ -446,7 +446,7 @@ struct ToolsView: View {
                         Text("Fetch from PriceCharting API").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                    .disabled(!store.canRunTools)
                 }
                 .padding(.top, 6)
             }
@@ -502,7 +502,7 @@ struct ToolsView: View {
                 Text("Measure Condition").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canRunTools)
         }
     }
 
@@ -532,7 +532,7 @@ struct ToolsView: View {
                 Text("Back Up Library").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canRunTools)
 
             if !store.state.library.isEmpty {
                 Text("Library: \(store.state.library)")

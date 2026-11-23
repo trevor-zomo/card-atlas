@@ -1,6 +1,6 @@
 import Foundation
 
-// Captures that wait on the phone until the Mac can take them. A capture is kept here before
+// Captures that wait on the phone until the server can take them. A capture is kept here before
 // anything is sent, and leaves only when the server's job that took it in has finished without
 // failing. Every capture has a name of its own (its id), which the server remembers: one that is
 // sent again, because the answer to it was lost, is not added a second time.
@@ -256,7 +256,10 @@ public enum UploadAnswer: Sendable, Equatable {
 /// How the queue reaches the server. The app's is `APIClient`; the tests have their own.
 public protocol UploadTransport: Sendable {
     func upload(_ capture: QueuedCapture, items: [CardUploadItem]) async throws -> UploadAnswer
-    /// The job that the server is running or ran last; `nil` when it has run none.
+    /// The job that the server is running, or ran last, in the lane that cards come in through
+    /// (the feeder, a folder of scans, an upload); `nil` when it has run none there. What the
+    /// server does with the cards afterwards runs in another lane and is not this job: an upload
+    /// does not wait for the cards of the last one to be read.
     func currentJob() async throws -> JobStatus?
 }
 
@@ -264,9 +267,9 @@ public protocol UploadTransport: Sendable {
 public enum UploadQueueStop: Sendable, Equatable {
     /// Every capture that could be sent was sent.
     case finished
-    /// The Mac did not answer: what is left waits until it does.
+    /// The server did not answer: what is left waits until it does.
     case unreachable(String)
-    /// The Mac is working on something else: what is left waits until that is done.
+    /// The server is taking other cards in (a scan of the feeder, say): what is left waits until that is done.
     case busy(String)
 }
 
@@ -283,8 +286,8 @@ public enum UploadQueueRunner {
     ///
     /// A capture leaves the queue when its job finished without failing, or when the server says
     /// that it has its cards already. One whose job failed stays, with the reason; it is tried
-    /// again only with `retryFailed` (the owner pressed "Upload Now"). When the Mac does not
-    /// answer, or is busy with another job, the rest waits: nothing is marked as failed for that.
+    /// again only with `retryFailed` (the owner pressed "Upload Now"). When the server does not
+    /// answer, or is taking other cards in, the rest waits: nothing is marked as failed for that.
     public static func run(
         queue: UploadQueue,
         transport: any UploadTransport,
@@ -296,7 +299,8 @@ public enum UploadQueueRunner {
             if Task.isCancelled { return .finished }
             if !capture.failure.isEmpty && !retryFailed { continue }
 
-            // the server runs one job at a time: while another is running, this one waits its turn
+            // the server takes cards in one job at a time: while another is running in that lane,
+            // this one waits its turn
             let current: JobStatus?
             do {
                 current = try await transport.currentJob()
@@ -350,7 +354,7 @@ public enum UploadQueueRunner {
                     switch await waitForJob(started, transport: transport, pollEvery: pollEvery, report: report) {
                     case .ended(let finished):
                         if finished.isFailed {
-                            let reason = finished.message.isEmpty ? "The upload failed on the Mac." : finished.message
+                            let reason = finished.message.isEmpty ? "The upload failed on the server." : finished.message
                             await queue.setFailure(capture.id, reason)
                             await report(.failed(capture, reason))
                         } else {
@@ -359,12 +363,12 @@ public enum UploadQueueRunner {
                         }
                         break sending
                     case .lost:
-                        // The Mac went out of reach while it worked: the capture stays as it is.
+                        // The server went out of reach while it worked: the capture stays as it is.
                         // Sent again later, the server says whether its cards went in.
-                        return .unreachable("The Mac stopped answering while it took the cards in.")
+                        return .unreachable("The server stopped answering while it took the cards in.")
                     case .replaced:
                         if tries >= 2 {
-                            // the Mac keeps starting other jobs: this capture waits until it is quiet
+                            // the server keeps taking other cards in: this capture waits until it is quiet
                             return .busy("")
                         }
                         continue sending

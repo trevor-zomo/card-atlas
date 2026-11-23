@@ -28,9 +28,6 @@ struct ScanView: View {
                 if !store.waitingCaptures.isEmpty {
                     waitingCapturesCard
                 }
-                if store.unreadCount > 0 && !store.isJobRunning {
-                    unreadCardsNotice
-                }
                 if store.state.staleMeasurements > 0 {
                     staleMeasurementsNotice
                 }
@@ -217,7 +214,7 @@ struct ScanView: View {
                     .frame(maxWidth: .infinity)
                     .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     .foregroundStyle(
-                        (store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                        !store.canScan
                             ? Color.secondary
                             : AppColors.accent
                     )
@@ -227,7 +224,7 @@ struct ScanView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                .disabled(!store.canScan)
                 #else
                 Button {
                     Task { await store.startScan() }
@@ -237,7 +234,7 @@ struct ScanView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(
-                            (store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                            !store.canScan
                                 ? AppColors.accent.opacity(0.35)
                                 : AppColors.accent,
                             in: RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -245,7 +242,7 @@ struct ScanView: View {
                         .foregroundStyle(AppColors.onAccent)
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                .disabled(!store.canScan)
 
                 Button {
                     showCardShowScanner = true
@@ -405,7 +402,7 @@ struct ScanView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                        .disabled(!store.canTakeCardsIn)
                     }
                 }
                 .padding(.top, 10)
@@ -449,7 +446,7 @@ struct ScanView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canTakeCardsIn)
         }
         .padding(12)
         .background(
@@ -561,7 +558,7 @@ struct ScanView: View {
         }
     }
 
-    // MARK: - Card Reader & Unread Cards
+    // MARK: - Card Reader & Stale Measurements
 
     /// What the server last saw of the card reader, so a reader that is down shows before a stack goes in.
     @ViewBuilder
@@ -621,37 +618,6 @@ struct ScanView: View {
         }
     }
 
-    /// Cards that were scanned but never read, with the one button that reads them.
-    private var unreadCardsNotice: some View {
-        let count = store.unreadCount
-
-        return SectionCard(tint: AppColors.warn, padding: 14, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: "text.viewfinder")
-                    .font(.title3)
-                    .foregroundStyle(AppColors.warn)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(count) \(count == 1 ? "card" : "cards") not read yet")
-                        .font(.headline)
-                    Text("Scanned and saved, but without a name, a number or a price so far.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 6)
-
-                Button("Read Them Now") {
-                    Task { await store.readUnreadCards() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.accentProminent)
-                .controlSize(.small)
-                .disabled(!store.connectionStatus.isOnline)
-            }
-        }
-    }
-
     /// Cards whose condition was measured by rules the server has since replaced.
     private var staleMeasurementsNotice: some View {
         let count = store.state.staleMeasurements
@@ -678,7 +644,7 @@ struct ScanView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(AppColors.accentProminent)
                 .controlSize(.small)
-                .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                .disabled(!store.canRunTools)
             }
         }
     }
@@ -717,7 +683,7 @@ struct ScanView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(AppColors.accentProminent)
                     .controlSize(.small)
-                    .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                    .disabled(!store.canTakeCardsIn)
 
                     if confirmingDiscardId == item.id {
                         Button("Confirm", role: .destructive) {
@@ -870,7 +836,7 @@ struct ScanView: View {
         let allIds = cards.map(\.cardId)
         let shown = closerLookExpanded ? cards : Array(cards.prefix(Self.closerLookPreview))
         let box = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canScan = !store.isJobRunning && store.state.scanner && store.connectionStatus.isOnline
+        let canScan = store.canScan
 
         return SectionCard(tint: AppColors.gold) {
             HStack(spacing: 8) {

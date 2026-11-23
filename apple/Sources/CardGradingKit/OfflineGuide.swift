@@ -171,7 +171,7 @@ public enum GuideStoreError: LocalizedError, Sendable {
     case notAGuide
 
     public var errorDescription: String? {
-        "What the Mac sent is not a list of sets and prices."
+        "What the server sent is not a list of sets and prices."
     }
 }
 
