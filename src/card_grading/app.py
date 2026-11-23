@@ -832,6 +832,8 @@ class CardApp:
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
         self._reader_monitor = _EndpointMonitor({"url": "", "model": ""})
+        # the reader (its address and model) that was found to take questions and answer none
+        self._reader_silent: tuple[str, str] | None = None
         self._grader_monitor = _EndpointMonitor({
             "url": "", "model": grader.DEFAULT_GRADER_MODEL, "temperature": None, "epoch": None, "best_val_mae": None,
         })
@@ -872,6 +874,14 @@ class CardApp:
 
         def probe() -> dict:
             reachable, detail = identify.check_reader(url, model)
+            # A reader may say that it is there and answer no question (its model has stopped). Whoever
+            # wants to know now is told whether it answers one; and once it was found not to, it is asked
+            # a question every time, until it answers again
+            if reachable and (refresh or self._reader_silent == (url, model)):
+                answers, said = identify.check_reader_answers(url, model)
+                self._reader_silent = None if answers else (url, model)
+                if not answers:
+                    reachable, detail = False, said
             return {"reachable": reachable, "detail": detail}
 
         return self._reader_monitor.snapshot((url, model), {"url": url, "model": model}, probe, refresh=refresh)

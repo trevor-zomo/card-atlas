@@ -34,6 +34,8 @@ def no_real_reader(monkeypatch):
         return
     monkeypatch.setattr(identify, "check_reader",
                         lambda url, model=identify.DEFAULT_MODEL, timeout=0.0: (True, f"{url} answers"))
+    monkeypatch.setattr(identify, "check_reader_answers",
+                        lambda url, model=identify.DEFAULT_MODEL, timeout=0.0: (True, f"{url} answers"))
     # ... and nothing starts by itself behind a test's back: the cards that wait are worked through when cards
     # come in, not after a while (a test that wants that says so itself)
     try:

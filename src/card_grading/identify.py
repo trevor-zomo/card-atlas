@@ -67,7 +67,10 @@ READ_SCALE = 1.5
 # ... but not beyond this length of their longer side, about that of an enlarged card at 300 dpi: a card
 # that was scanned at 600 dpi would otherwise take more of the model's context than an 8k model has
 READ_MAX_SIDE = 1600
-REQUEST_TIMEOUT_SECONDS = 300
+# How long a server gets to answer a question. A question takes a few seconds, and three times that on a
+# server that is busy; one that has taken the question and says nothing for this long will not answer it
+# (a reader hung like that for twenty minutes while every card waited five minutes for it, twice)
+REQUEST_TIMEOUT_SECONDS = 90
 # How often every server is asked a question before the card is given up for this run, and the
 # pause before the servers are asked once more: a link to a server may drop for a moment
 ASK_ROUNDS = 2
@@ -80,6 +83,9 @@ MAX_UNREAD_IN_A_ROW = 8
 # How long a server gets to say that it is there, when it is asked before a run (see ``check_reader``).
 # A server that is gone would otherwise be found out by its questions, one timeout after another
 READER_CHECK_SECONDS = 2.0
+# ... and to answer a question of one word (see ``check_reader_answers``): a server may say that it is
+# there, list its model, and answer no question
+READER_ANSWER_SECONDS = 20.0
 
 # The columns that are added to the catalogue. ``read_by`` says "hand" of a card whose year, maker,
 # number or player you put right yourself: reading the cards again leaves such a card alone
@@ -207,6 +213,44 @@ def check_reader(url: str, model: str = DEFAULT_MODEL, timeout: float = READER_C
         return False, "no address of a card reader is set"
     with ThreadPoolExecutor(max_workers=len(servers)) as pool:
         found = list(pool.map(lambda server: _check_server(server, model, timeout), servers))
+    return any(answers for answers, _ in found), "; ".join(detail for _, detail in found)
+
+
+def _answers(server: str, model: str, timeout: float) -> tuple[bool, str]:
+    """Whether one model server answers a question, and what was found, in words."""
+    body = {"model": model, "temperature": 0, "max_tokens": 1, "messages": [{"role": "user", "content": "Say OK"}]}
+    request = urllib.request.Request(server + "/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            json.load(response)["choices"][0]
+    except urllib.error.HTTPError as error:
+        return False, f"{server} answers a question with an error ({error.code})"
+    except TimeoutError:
+        return False, (f"{server} says that it is there, and does not answer a question within "
+                       f"{timeout:.0f} seconds: its model may have stopped, and it may have to be started again")
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        reason = getattr(error, "reason", None) or error
+        if isinstance(reason, TimeoutError):
+            return False, (f"{server} says that it is there, and does not answer a question within "
+                           f"{timeout:.0f} seconds: its model may have stopped, and it may have to be started again")
+        return False, f"{server} does not answer a question ({getattr(reason, 'strerror', None) or reason})"
+    return True, f"{server} answers"
+
+
+def check_reader_answers(url: str, model: str = DEFAULT_MODEL,
+                         timeout: float = READER_ANSWER_SECONDS) -> tuple[bool, str]:
+    """Whether a model server of ``url`` answers a question, and what was found of every server, in words.
+
+    A server can say that it is there and offer its model (see ``check_reader``) while the model
+    behind it has stopped: it takes every question and answers none. This asks every server one
+    word, all at the same time. One server that answers is enough.
+    """
+    servers = _servers(url)
+    if not servers:
+        return False, "no address of a card reader is set"
+    with ThreadPoolExecutor(max_workers=len(servers)) as pool:
+        found = list(pool.map(lambda server: _answers(server, model, timeout), servers))
     return any(answers for answers, _ in found), "; ".join(detail for _, detail in found)
 
 

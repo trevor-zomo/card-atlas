@@ -1559,3 +1559,38 @@ def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(se
     # the grading stopped after the card that it was at, the new stack was read, and then the newest were graded
     assert read[-1] == "box02-0002" and sent[0] == "box02-0001_front.jpg" and sent[1] == "box02-0002_front.jpg"
     assert len(sent) == 5 and call(server + "/api/state")[1]["queue"]["state"] == "idle"
+
+
+def test_a_reader_that_takes_questions_and_answers_none_is_found_out(server, library, monkeypatch):
+    """The reader's model stopped: it said that it was there, and 124 cards waited twenty minutes for it."""
+    silent = "http://127.0.0.1:9 says that it is there, and does not answer a question within 20 seconds"
+    answers, asked = threading.Event(), []
+
+    def one_word(url, model=identify.DEFAULT_MODEL, timeout=0.0):
+        asked.append(url)
+        return (True, f"{url} answers") if answers.is_set() else (False, silent)
+
+    def never(*args, **more):
+        raise AssertionError("the cards are not sent to a reader that answers no question")
+
+    monkeypatch.setattr(identify, "check_reader_answers", one_word)
+    monkeypatch.setattr(identify, "identify_library", never)
+    assert call(server + "/api/process", {})[0] == 200
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done" and job["message"].startswith("3 cards not read, as the card reader does not answer")
+    assert job["problem"] == f"3 cards not read: the card reader does not answer ({silent})"
+    state = call(server + "/api/state")[1]
+    assert (state["reader"]["reachable"], state["reader"]["detail"]) == (False, silent)
+    assert {"step": "read", "reason": "the card reader does not answer"} in state["queue"]["blocked"]
+    # from here on it is asked a question whenever it is looked at, not only whether it is there
+    before = len(asked)
+    for _ in range(100):
+        if len(asked) > before:
+            break
+        monkeypatch.setattr(app, "READER_CHECK_EVERY_SECONDS", 0.0)
+        call(server + "/api/reader")
+        threading.Event().wait(0.02)
+    assert len(asked) > before and call(server + "/api/reader")[1]["reachable"] is False
+    answers.set()
+    status, reader = call(server + "/api/reader?refresh=1")
+    assert status == 200 and reader["reachable"] is True
