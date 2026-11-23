@@ -11,6 +11,8 @@ services:
     volumes:
       - "${CARD_LIBRARY_DIR:-/mnt/data/card-grading/my_cards}:/data/my_cards"
     environment:
+      # the time that the cards are stamped with when they are scanned: the owner's, not the server's UTC
+      TZ: "${TZ:-America/Los_Angeles}"
       CARD_LIBRARY_DIR: /data/my_cards
       CARD_READER_URL: "${CARD_READER_URL:-http://192.168.4.59:8001}"
       CARD_GRADER_URL: "${CARD_GRADER_URL:-http://192.168.4.213:8002}"
