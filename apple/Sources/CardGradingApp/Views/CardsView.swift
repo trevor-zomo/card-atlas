@@ -342,6 +342,7 @@ struct CardsView: View {
         case .player: "Player"
         case .year: "Year"
         case .grade: "Top Grade"
+        case .aiGrade: "AI Grade"
         case .centeringBest: "Best Centring"
         case .centeringWorst: "Worst Centring"
         }

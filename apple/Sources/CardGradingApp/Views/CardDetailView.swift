@@ -86,6 +86,7 @@ struct CardDetailView: View {
                             noticesAndWorkflowBanners(card)
                             cornerLoupeSection(card)
                             centeringGaugesSection(card)
+                            aiGradeSection(card)
                             valueLadderSection(card)
                             quickGradeSection(card)
                             metadataFooter(card)
@@ -318,6 +319,9 @@ struct CardDetailView: View {
                         PillBadge(text: est.capitalized, tone: n >= 9 ? .good : .neutral, compact: true)
                     } else {
                         PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
+                    }
+                    if let grade = card.aiGradeNumber {
+                        PillBadge(text: "AI \(grade)", tone: .info, systemImage: "rosette", compact: true)
                     }
                 }
             }
@@ -944,6 +948,119 @@ struct CardDetailView: View {
         }
     }
 
+    // MARK: - AI Grade
+
+    /// What the AI grader makes of the card: the grade that it holds most likely, how likely it
+    /// holds each grade, and what sending the card in comes to by those likelihoods.
+    private func aiGradeSection(_ card: Card) -> some View {
+        let grading = store.aiGradingCardIds.contains(card.cardId)
+        let noGrader = store.connectionStatus.isOnline && store.state.grader == nil
+        let canGrade = store.connectionStatus.isOnline && !noGrader && !card.frontFile.isEmpty
+
+        return SectionCard {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rosette")
+                            .foregroundStyle(AppColors.info)
+                        Text("AI grade")
+                            .font(.headline)
+                    }
+                    Text("What the AI grader makes of the scans. An estimate to go by, not a grade from PSA.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if grading {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button(grading ? "Grading\u{2026}" : (card.hasAIGrade ? "Grade again" : "Grade this card")) {
+                    Task { await store.aiGradeCard(card.cardId) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canGrade || grading)
+            }
+
+            if let grade = card.aiGradeNumber {
+                let probabilities = card.aiProbabilities
+
+                HStack(alignment: .center, spacing: 14) {
+                    Text("\(grade)")
+                        .font(.system(size: 40, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(AppColors.info)
+                        .frame(minWidth: 52)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(AppColors.info.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Most likely a PSA \(grade)")
+                            .font(.subheadline.weight(.semibold))
+                        if let expected = card.aiExpectedGrade {
+                            Text("\(String(format: "%.1f", expected)) on average, over the grades it may get")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let value = card.aiEV {
+                            FlowLayout(spacing: 6) {
+                                PillBadge(text: "\(percent(value.p8Plus)) an 8 or better", tone: .neutral, compact: true)
+                                PillBadge(text: "\(percent(value.p9Plus)) a 9 or better", tone: .neutral, compact: true)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+
+                if probabilities.count == 10 {
+                    AIGradeBars(probabilities: probabilities, likeliest: grade)
+                }
+
+                if let value = card.aiEV {
+                    NoticeBanner(
+                        text: "Sending it in comes to \(CollectorStyle.signedMoney(value.expectedNet)) on average: "
+                            + "\(CardLogic.formatMoney(value.expectedValue)) graded, less the \(CardLogic.formatMoney(value.fee)) fee "
+                            + "and \(CardLogic.formatMoney(value.rawValue)) as it is. Grading pays in \(percent(value.pProfitable)) of cases."
+                            + (value.pCovered < 0.995 ? " A grade without a price of its own is counted at the price of the grade below, or as the card sells for as it is." : ""),
+                        tone: value.expectedNet > 0 ? .good : .neutral,
+                        systemImage: "function"
+                    )
+                } else {
+                    Text("With prices for graded cards, what sending it in comes to on average is worked out here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !card.aiModel.isEmpty {
+                    Text("Graded by \(card.aiModel)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if noGrader {
+                Text("This server has no AI grader yet. It comes with its next update.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(card.frontFile.isEmpty
+                     ? "The card has no scan of its front to grade."
+                     : "Not graded yet. New cards are graded by themselves after a scan; this one can be graded now.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// A likelihood from 0 to 1 as a whole percentage.
+    private func percent(_ share: Double) -> String {
+        "\(Int((share * 100).rounded()))%"
+    }
+
     // MARK: - Value & ROI Ladder
 
     private func valueLadderSection(_ card: Card) -> some View {
@@ -1206,6 +1323,54 @@ struct CardDetailView: View {
         } else {
             dismiss()
         }
+    }
+}
+
+// MARK: - AI Grade Likelihoods
+
+/// How likely the AI grader holds each grade from 1 to 10, as ten bars with the likeliest marked.
+private struct AIGradeBars: View {
+    let probabilities: [Double]
+    let likeliest: Int
+
+    private let barHeight: CGFloat = 76
+
+    var body: some View {
+        let tallest = max(probabilities.max() ?? 0, 0.0001)
+
+        HStack(alignment: .bottom, spacing: 5) {
+            ForEach(Array(probabilities.enumerated()), id: \.offset) { index, share in
+                let grade = index + 1
+                let isLikeliest = grade == likeliest
+                VStack(spacing: 3) {
+                    // (a share too small to read as a bar gets no figure)
+                    Text(share >= 0.045 ? "\(Int((share * 100).rounded()))%" : " ")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? AppColors.info : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isLikeliest ? AppColors.info : AppColors.info.opacity(0.28))
+                        .frame(height: max(3, barHeight * share / tallest))
+                    Text("\(grade)")
+                        .font(.system(.caption2, design: .rounded).weight(isLikeliest ? .bold : .medium).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? Color.primary : Color.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: barHeight + 34, alignment: .bottom)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(AppColors.chipBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("How likely each PSA grade is")
+        .accessibilityValue(
+            probabilities.enumerated()
+                .filter { $0.element >= 0.045 }
+                .map { "PSA \($0.offset + 1): \(Int(($0.element * 100).rounded())) percent" }
+                .joined(separator: ", ")
+        )
     }
 }
 

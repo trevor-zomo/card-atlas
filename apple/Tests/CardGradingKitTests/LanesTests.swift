@@ -362,6 +362,29 @@ struct LanesTests {
         #expect(Activity.plain("Reading 40 cards ...") == "Reading 40 cards")
     }
 
+    @Test("Cards are filtered and sorted by their AI grade")
+    func aiGradeFiltersAndSort() {
+        let cards = [
+            Card(cardId: "a", aiGrade: "8", aiExpected: "7.60"),
+            Card(cardId: "b"),
+            Card(cardId: "c", aiGrade: "8", aiExpected: "8.20"),
+            Card(cardId: "d", aiGrade: "10", aiExpected: "9.40"),
+            Card(cardId: "e", duplicate: "rescan", aiGrade: "9", aiExpected: "9.00"),
+            Card(cardId: "f", aiGrade: "9"),
+        ]
+        func ids(_ filter: CardFilter, _ sort: CardSort = .scan) -> [String] {
+            CardLogic.filterAndSort(cards: cards, search: "", batch: "", filter: filter, sort: sort, activeSet: nil)
+                .map(\.cardId)
+        }
+        #expect(ids(.aiGraded) == ["a", "c", "d", "f"])   // a rescan is no card of its own
+        #expect(ids(.notAIGraded) == ["b"])
+        // by the grade that it expects on average, which tells two 8s apart; a grade without
+        // one counts as itself; the cards that it has not graded come last
+        #expect(ids(.all, .aiGrade) == ["d", "f", "c", "a", "b"])
+        #expect(CardFilter.aiGraded.label == "Has an AI grade" && CardFilter.notAIGraded.label == "Not AI graded")
+        #expect(CardSort.aiGrade.label == "AI grade, highest first")
+    }
+
     @Test("The client asks for both lanes, stops a lane, and reaches the AI grader; an older server is asked for its one job")
     func clientEndpoints() async throws {
         defer { LaneServer.handler = nil }

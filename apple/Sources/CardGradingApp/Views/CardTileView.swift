@@ -43,6 +43,14 @@ struct CardTileView: View {
         return nil
     }
 
+    @ViewBuilder
+    private var aiGradePill: some View {
+        if let grade = card.aiGradeNumber {
+            FloatingGradePill(text: "AI \(grade)", tone: .info, systemImage: "rosette")
+                .accessibilityLabel("AI grade \(grade)")
+        }
+    }
+
     private var primaryPriceLabel: String? {
         let w = card.worthAmount
         if w > 0 {
@@ -71,8 +79,22 @@ struct CardTileView: View {
             .aspectRatio(5.0 / 7.0, contentMode: .fit)
             .clipped()
             .overlay(alignment: .topTrailing) {
-                FloatingGradePill(text: floatingPill.text, tone: floatingPill.tone, systemImage: floatingPill.icon)
-                    .padding(compact ? 6 : 8)
+                VStack(alignment: .trailing, spacing: 4) {
+                    FloatingGradePill(text: floatingPill.text, tone: floatingPill.tone, systemImage: floatingPill.icon)
+                    // (a small tile has no room for a pill in each corner: there it goes underneath)
+                    if compact {
+                        aiGradePill
+                    }
+                }
+                .padding(compact ? 6 : 8)
+            }
+            // what the AI grader makes of it, in the other corner: it is neither what the scans
+            // allow nor the owner's own grade
+            .overlay(alignment: .topLeading) {
+                if !compact {
+                    aiGradePill
+                        .padding(8)
+                }
             }
 
             Rectangle()
