@@ -159,10 +159,48 @@ main { padding: 20px 22px 68px; }
 @media (max-width: 760px) { main { padding: 14px 14px 56px; } }
 .view[hidden] { display: none; }
 .column { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
-.toolscope { max-width: 1120px; margin: 0 auto 14px; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
-.toolscope label { margin: 0; font-size: 13px; color: var(--ink); font-weight: 600; }
-.toolscope select { width: auto; min-width: 190px; }
-.toolgrid { max-width: 1120px; margin: 0 auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; align-items: start; }
+/* ---- Tools: the steps that every card goes through, then what they are set by ---- */
+.toolwrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+.toolgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 16px; align-items: start; }
+.pipehead { display: flex; gap: 12px 20px; align-items: flex-start; flex-wrap: wrap; }
+.pipehead .grow { flex: 1; min-width: min(100%, 300px); }
+.pipehead p { margin-bottom: 0; max-width: 70ch; }
+.pipeopts { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; margin-top: 12px; }
+.pipeopts .scope { display: flex; align-items: center; gap: 8px; }
+.pipeopts label { margin: 0; }
+.pipeopts .scope label { font-size: 13px; color: var(--ink); font-weight: 600; white-space: nowrap; }
+.pipeopts select { width: auto; min-width: 180px; padding: 6px 10px; }
+.pipe { list-style: none; margin: 14px 0 0; padding: 0; display: grid; }
+.pstep {
+  display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 4px 14px; align-items: start;
+  padding: 14px 0; border-top: 1px solid var(--line); position: relative;
+}
+.pstep:last-child { padding-bottom: 2px; }
+.pnum {
+  width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12.5px; font-weight: 750; font-variant-numeric: tabular-nums;
+  background: var(--chip); border: 1px solid var(--line-strong); color: var(--muted);
+}
+.pstep.now .pnum { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+.pbody h3 { margin: 2px 0 0; font-size: 14px; font-weight: 700; letter-spacing: -.01em; }
+.panel .pbody p { margin: 2px 0 8px; max-width: 68ch; }
+.pstat { display: grid; gap: 7px; }
+.pline { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.pdone { font-weight: 600; }
+.pserver { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.pnow { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--accent); }
+.pact { display: grid; gap: 4px; justify-items: stretch; min-width: 168px; }
+.pact button { white-space: nowrap; }
+@media (max-width: 640px) {
+  .pstep { grid-template-columns: 30px minmax(0, 1fr); }
+  .pact { grid-column: 2; grid-template-columns: 1fr 1fr; gap: 8px; align-items: center; min-width: 0; }
+  .pipehead button { width: 100%; }
+}
+.server + .server { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.server .readerline { margin-top: 0; }
+.panel p.hint { margin: 4px 0 0; font-size: 11.5px; }
+.scanhint { margin: 0 0 2px; font-size: 12.5px; color: var(--muted); }
+label.check small { display: block; color: var(--muted); font-size: 12px; margin-top: 1px; }
 
 .panel {
   background: var(--panel); border: 1px solid var(--line);
@@ -223,29 +261,45 @@ details.more summary { cursor: pointer; color: var(--muted); font-weight: 550; u
 details.more summary:hover { color: var(--ink); }
 a { color: var(--accent); }
 
-/* ---- running job banner ---- */
-#job {
-  display: none; margin: 0 auto 16px; max-width: 1180px;
-  background: var(--panel); border: 1px solid var(--accent-ring);
-  box-shadow: var(--shadow); position: relative; overflow: hidden;
+/* ---- what the app is doing: the scanner, and the cards that wait behind the scenes ---- */
+#activity { max-width: 1180px; margin: 0 auto; display: grid; gap: 8px; }
+#activity:not(:empty) { margin-bottom: 16px; }
+@media (min-width: 921px) { #activity { position: sticky; top: 62px; z-index: 4; } }
+.lane {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 12px; align-items: start;
+  background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: 12px; padding: 11px 14px 11px 13px; box-shadow: var(--shadow);
 }
-#job::before {
-  content: ""; position: absolute; inset: 0 0 auto 0; height: 3px;
-  background: linear-gradient(90deg, var(--accent), var(--gold-solid));
+.lane > .spinner, .lane > .dot { margin-top: 3px; justify-self: center; }
+.lane > .dot { width: 9px; height: 9px; margin-top: 6px; }
+.lane.quiet { border-left-color: var(--accent-ring); box-shadow: var(--shadow-sm); }
+/* a job that finished, but could not do a part of what it was for; and cards that wait for something */
+.lane.warned { border-left-color: var(--warn); }
+.lane.failed { border-left-color: var(--alert); }
+.lane-body { min-width: 0; display: grid; gap: 5px; }
+.lane-kicker { font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.lane-text { font-size: 13.5px; font-weight: 550; overflow-wrap: anywhere; }
+.lane.quiet .lane-text { font-weight: 450; }
+.lane-sub { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.lane-sub.problem { color: var(--warn); font-weight: 600; }
+.lane-sub.wait { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.lane-sub.wait.warned span { color: var(--ink); }
+.lane-actions { display: flex; gap: 6px; align-items: center; }
+.lane-bar { height: 4px; border-radius: 99px; background: var(--chip); overflow: hidden; margin-top: 2px; }
+.lane-bar i { display: block; height: 100%; background: var(--accent); transition: width .35s ease; border-radius: 99px; }
+/* (how far it is cannot be counted: it only shows that it is at work) */
+.lane-bar.unknown i { width: 30%; animation: slide 1.5s ease-in-out infinite; }
+@keyframes slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(350%); } }
+.lane details.more { margin-top: 0; }
+.lane pre { margin: 6px 0 0; max-height: 180px; overflow: auto; font-size: 11.5px; color: var(--muted); white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.psteps { display: flex; flex-wrap: wrap; gap: 5px; }
+.pchip {
+  font-size: 11.5px; font-weight: 600; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--muted); background: var(--chip);
 }
-@media (min-width: 921px) { #job { position: sticky; top: 62px; z-index: 4; } }
-#job.failed { border-color: var(--alert-ring); }
-#job.failed::before { background: var(--alert); }
-/* a job that finished, but could not do a part of what it was for */
-#job.warned { border-color: var(--warn-ring); }
-#job.warned::before { background: var(--warn); }
-#jobproblem { display: none; margin-top: 8px; color: var(--warn); font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
-#job.warned #jobproblem { display: block; }
-#job .row { display: flex; gap: 10px; align-items: center; }
-#job .text { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13.5px; }
-#jobbar { height: 5px; border-radius: 99px; background: var(--chip); margin-top: 10px; overflow: hidden; display: none; }
-#jobbar i { display: block; height: 100%; background: var(--accent); transition: width .35s ease; border-radius: 99px; }
-#job pre { margin: 8px 0 0; max-height: 180px; overflow: auto; font-size: 11.5px; color: var(--muted); white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.pchip.done { color: var(--accent); border-color: var(--accent-ring); background: var(--accent-soft); }
+.pchip.now { color: var(--accent-ink); background: var(--accent); border-color: transparent; }
+.lane-actions button.close { padding: 2px 8px; font-size: 16px; line-height: 1.2; }
 .spinner { width: 15px; height: 15px; border: 2px solid var(--line-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -740,17 +794,7 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 </header>
 
 <main>
-  <section class="panel" id="job" aria-live="polite">
-    <div class="row">
-      <div class="spinner" id="jobspin"></div>
-      <div class="text"><b id="jobname"></b> <span id="jobmsg"></span></div>
-      <button id="jobcancel" class="small">Stop</button>
-      <button id="jobclose" class="small">Dismiss</button>
-    </div>
-    <div id="jobproblem"></div>
-    <div id="jobbar"><i></i></div>
-    <details class="more" id="jobdetails"><summary>What it did</summary><pre id="joblog"></pre></details>
-  </section>
+  <section id="activity" aria-live="polite"></section>
 
   <!-- SCAN TAB -->
   <div class="view" id="view-scan">
@@ -766,15 +810,16 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
           </div>
           <button class="primary big" id="scan">Scan feeder</button>
         </div>
+        <p class="scanhint" id="scanhint"></p>
         <div class="modebar" id="scanmode"></div>
         <div class="readerline" id="readerline">
           <span class="dot" id="readerdot"></span>
           <span class="text" id="readertext"></span>
           <button class="small" id="readercheck" type="button">Check again</button>
         </div>
-        <label class="check"><input type="checkbox" id="auto"> Then read and price the cards that are not read yet, and list the new ones to set aside</label>
-        <label class="check"><input type="checkbox" id="notify"> Notify me on this Mac when there are cards to set aside</label>
-        <div id="noscanner" class="notice warn" style="margin-top:10px" hidden>The scanner program (scanimage) was not found on this Mac, so the scanner cannot be driven from here. Import a folder of scans instead, under "More options".</div>
+        <label class="check"><input type="checkbox" id="auto"> <span>Label and score new cards automatically<small>They are measured, read, priced and AI graded behind the scenes, and the ones to set aside are listed below.</small></span></label>
+        <label class="check" id="notifyrow"><input type="checkbox" id="notify"> Notify me on the Mac when there are cards to set aside</label>
+        <div id="noscanner" class="notice warn" style="margin-top:10px" hidden>The server has no scanner program (SANE), so the feeder cannot be driven from here. Import a folder of scans instead, under "More options".</div>
         <details class="more" id="scanoptions">
           <summary>More options, and importing a folder of scans</summary>
           <div class="inlinepick">
@@ -799,11 +844,6 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
       <div class="notice warn row" id="stalenote" hidden>
         <span class="grow" id="staletext"></span>
         <button class="small primary" id="remeasureall" type="button">Measure them again</button>
-      </div>
-
-      <div class="notice warn row" id="unreadnote" hidden>
-        <span class="grow" id="unreadtext"></span>
-        <button class="small primary" id="readnow" type="button">Read them now</button>
       </div>
 
       <section class="panel" id="failedscans" hidden>
@@ -833,8 +873,8 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
         <h2>How it works</h2>
         <ol class="steps">
           <li><b>Load a stack</b> into the feeder and say which box it is from.</li>
-          <li><b>Press Scan feeder.</b> Both sides of every card are scanned, read, checked against its set and priced.</li>
-          <li><b>Pull the cards it lists.</b> Anything worth keeping apart shows here with its place in the stack.</li>
+          <li><b>Press Scan feeder.</b> Both sides of every card are scanned. As soon as the stack is through, the next one can go in.</li>
+          <li><b>Pull the cards it lists.</b> Behind the scenes every card is read, checked against its set, priced and graded. Anything worth keeping apart shows here with its place in its stack.</li>
         </ol>
       </section>
     </div>
@@ -902,114 +942,164 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 
   <!-- TOOLS TAB -->
   <div class="view" id="view-tools" hidden>
-    <section class="panel toolscope">
-      <label for="tbatch">Run tools on</label>
-      <select id="tbatch" aria-label="Box for tools"></select>
-      <span class="muted" style="font-size:12.5px">Applies to Read, Condition, and PriceCharting API below.</span>
-    </section>
-
-    <div class="toolgrid">
-      <section class="panel">
-        <h2>Read the cards</h2>
-        <p id="identifyinfo"></p>
-        <p>The vision model turns each card upright and reads player, year, maker and number off it. A scan does this automatically; use these for cards left unread.</p>
-        <button class="primary wide" id="process" title="Reads unread cards, checks every card against its set, looks up prices and lists cards to set aside">Read, check and price</button>
-        <button class="wide" id="identify">Only read the cards</button>
-        <label class="check"><input type="checkbox" id="redo"> Read cards again that were read before</label>
-        <div class="readerline" id="readerline2">
-          <span class="dot" id="readerdot2"></span>
-          <span class="text" id="readertext2"></span>
-          <button class="small" id="readercheck2" type="button">Check again</button>
-        </div>
-        <details class="more" id="readersettings">
-          <summary>Card reader</summary>
-          <p>The model server that reads the cards. It is kept with the library and used by every scan; several addresses, separated by commas, share the work.</p>
-          <label for="readerurl">Server address</label>
-          <input type="text" id="readerurl" placeholder="http://localhost:8001" autocomplete="off" spellcheck="false">
-          <label for="readermodel">Model name</label>
-          <input type="text" id="readermodel" placeholder="card-reader" autocomplete="off" spellcheck="false">
-        </details>
-      </section>
-
-      <section class="panel">
-        <h2>Prices and grading</h2>
-        <p id="priceinfo"></p>
-        <label for="keepvalue">Set a card aside when it sells for at least ($)</label>
-        <input type="number" id="keepvalue" value="5" min="0" step="1">
-        <label for="fee">Grading fee per card ($)</label>
-        <input type="number" id="fee" value="25" min="0" step="1">
-        <label for="mingain">Worth grading when it earns at least ($)</label>
-        <input type="number" id="mingain" value="50" min="0" step="5">
-        <button class="wide" id="prices">Look up prices again</button>
-        <label class="check"><input type="checkbox" id="priceredo"> Also replace prices I typed in myself</label>
-        <details class="more">
-          <summary>SportsCardsPro / PriceCharting CSV &amp; API</summary>
-          <p id="pricedbinfo"></p>
-          <label for="pricecsv">SportsCardsPro CSV file path or download URL</label>
-          <input type="text" id="pricecsv" placeholder="~/Downloads/price-guide.csv">
-          <div class="two-col">
-            <div><label for="priceyear">Year (optional filter/override)</label><input type="text" id="priceyear" placeholder="1975"></div>
-            <div><label for="pricebrand">Maker (optional)</label><input type="text" id="pricebrand" placeholder="Topps Mini"></div>
+    <div class="toolwrap">
+      <section class="panel" id="pipeline">
+        <div class="pipehead">
+          <div class="grow">
+            <h2>Label &amp; score</h2>
+            <p>What happens to every card after it is scanned. It runs by itself behind the scenes, so the next stack can go through the scanner meanwhile. Any step can also be run from here.</p>
           </div>
-          <label for="pricesport">Sport</label>
-          <select id="pricesport">
-            <option value="baseball">Baseball</option>
-            <option value="basketball">Basketball</option>
-            <option value="football">Football</option>
-            <option value="hockey">Hockey</option>
-            <option value="all">All sports</option>
-          </select>
-          <button class="wide" id="importcsv">Import CSV into SQLite database</button>
-          <label for="pctoken" style="margin-top:12px">PriceCharting / SportsCardsPro API token</label>
-          <input type="password" id="pctoken" autocomplete="off" placeholder="Uses PRICECHARTING_TOKEN if blank">
-          <label class="check"><input type="checkbox" id="pconlymissing" checked> Only cards missing prices or PSA 8</label>
-          <button class="wide" id="fetchapi">Fetch from PriceCharting API</button>
-        </details>
-        <details class="more">
-          <summary>How "worth grading" is judged</summary>
-          <p>A card is judged as a PSA 9 at most, an 8 for a card from before 1980, and lower when its centring, corners or border marks rule that out: a scan cannot tell a higher grade. It is worth grading when its price in that grade, less what it sells for as it is and the fee, is at least what you set. You can also type prices directly into any card.</p>
-        </details>
-      </section>
-
-      <section class="panel">
-        <h2>Condition</h2>
-        <p>Measures the centring, corners and border marks of every card, gives the grade the scan allows, and checks for duplicates. A scan does this automatically. A card of whose front no corner was seen gets no grade: it says "not measured".</p>
-        <div class="notice warn row" id="stalenote2" style="margin:0 0 10px" hidden>
+          <button class="primary" id="process" title="Measures, reads, prices and AI grades every card that waits, and lists the cards to set aside">Run everything now</button>
+        </div>
+        <div class="pipeopts">
+          <div class="scope">
+            <label for="tbatch">Cards of</label>
+            <select id="tbatch" aria-label="Box for tools"></select>
+          </div>
+          <label class="check"><input type="checkbox" id="auto2"> Run automatically after every scan</label>
+        </div>
+        <div class="notice warn row" id="stalenote2" style="margin:12px 0 0" hidden>
           <span class="grow" id="staletext2"></span>
           <button class="small primary" id="remeasureall2" type="button">Measure them again</button>
         </div>
-        <label class="check"><input type="checkbox" id="assessredo" checked> Re-measure cards that were already measured</label>
-        <button class="wide" id="assess">Measure condition</button>
-        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
-          <h3 style="margin:0 0 6px;font-size:14px">ConvNeXt-V2 AI Grader</h3>
-          <p style="margin:0 0 8px">Predicts calibrated PSA 1&ndash;10 grade probabilities and expected grading value from front, back, and 4 corner crops using Spark #2 GPU.</p>
-          <label class="check"><input type="checkbox" id="aigraderedo"> Re-grade cards that already have an AI grade</label>
-          <button class="primary wide" id="aigrade" type="button">AI Grade cards (ConvNeXt-V2)</button>
-          <div class="readerline" id="graderline">
-            <span class="dot" id="graderdot"></span>
-            <span class="text" id="gradertext"></span>
-            <button class="small" id="gradercheck" type="button">Check again</button>
-          </div>
-          <details class="more" id="gradersettings">
-            <summary>AI grader server</summary>
-            <p>HTTP inference server running the trained ConvNeXt-V2 6-view ordinal PSA 1&ndash;10 grader.</p>
-            <label for="graderurl">Server address</label>
-            <input type="text" id="graderurl" placeholder="http://192.168.4.213:8002" autocomplete="off" spellcheck="false">
-          </details>
-        </div>
+        <ol class="pipe">
+          <li class="pstep" id="pstep-measure">
+            <span class="pnum">1</span>
+            <div class="pbody">
+              <h3>Measure</h3>
+              <p>The centring, corners and border marks of each card, the grade that its scan allows, and whether it looks like a card that is in the library already. Done on the server itself.</p>
+              <div class="pstat" id="pstat-measure"></div>
+            </div>
+            <div class="pact">
+              <button id="assess" type="button">Measure waiting cards</button>
+              <button class="small ghost" id="assessall" type="button">Measure all again</button>
+            </div>
+          </li>
+          <li class="pstep" id="pstep-read">
+            <span class="pnum">2</span>
+            <div class="pbody">
+              <h3>Read</h3>
+              <p>The vision model turns each card upright and reads its player, year, maker and number off it.</p>
+              <div class="pstat" id="pstat-read"></div>
+            </div>
+            <div class="pact">
+              <button id="identify" type="button">Read waiting cards</button>
+              <button class="small ghost" id="identifyall" type="button">Read all again</button>
+            </div>
+          </li>
+          <li class="pstep" id="pstep-price">
+            <span class="pnum">3</span>
+            <div class="pbody">
+              <h3>Price</h3>
+              <p>Each card is held against the list of its set and looked up in the price guide: what it sells for as it is and graded, whether grading it pays, and whether to set it aside.</p>
+              <div class="pstat" id="pstat-price"></div>
+            </div>
+            <div class="pact">
+              <button id="prices" type="button">Look up prices</button>
+              <button class="small ghost" id="pricesall" type="button" title="Also replaces prices that you typed in yourself">Replace all prices</button>
+            </div>
+          </li>
+          <li class="pstep" id="pstep-grade">
+            <span class="pnum">4</span>
+            <div class="pbody">
+              <h3>AI grade</h3>
+              <p>The grading model looks at the front, the back and the four corners, and gives each card its odds of every PSA grade from 1 to 10.</p>
+              <div class="pstat" id="pstat-grade"></div>
+            </div>
+            <div class="pact">
+              <button id="aigrade" type="button">Grade waiting cards</button>
+              <button class="small ghost" id="aigradeall" type="button">Grade all again</button>
+            </div>
+          </li>
+        </ol>
       </section>
 
-      <section class="panel">
-        <h2>Backup</h2>
-        <p>Copies the library to another folder, such as an external disk. Only new and changed files are copied, and nothing is removed from the backup.</p>
-        <label for="backupto">Folder for the backup</label>
-        <input type="text" id="backupto" placeholder="/Volumes/Backup">
-        <button class="wide" id="backup">Back up library</button>
-        <p style="margin-top:12px">The library is in <span id="library"></span></p>
-      </section>
+      <div class="toolgrid">
+        <section class="panel" id="servers">
+          <h2>Model servers</h2>
+          <p>The two computers that read and grade the cards. Their addresses are kept with the library and used by every scan.</p>
+          <div class="server">
+            <div class="readerline" id="readerline2">
+              <span class="dot" id="readerdot2"></span>
+              <span class="text" id="readertext2"></span>
+              <button class="small" id="readercheck2" type="button">Check</button>
+            </div>
+            <label for="readerurl">Card reader address</label>
+            <input type="text" id="readerurl" placeholder="http://localhost:8001" autocomplete="off" spellcheck="false">
+            <p class="hint">Several addresses, separated by commas, share the work.</p>
+            <label for="readermodel">Model name</label>
+            <input type="text" id="readermodel" placeholder="card-reader" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="server">
+            <div class="readerline" id="graderline">
+              <span class="dot" id="graderdot"></span>
+              <span class="text" id="gradertext"></span>
+              <button class="small" id="gradercheck" type="button">Check</button>
+            </div>
+            <label for="graderurl">AI grader address</label>
+            <input type="text" id="graderurl" placeholder="http://192.168.4.213:8002" autocomplete="off" spellcheck="false">
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Grading rules</h2>
+          <p>What decides which cards are listed to set aside and which are worth sending in.</p>
+          <label for="keepvalue">Set a card aside when it sells for at least ($)</label>
+          <input type="number" id="keepvalue" value="5" min="0" step="1">
+          <label for="fee">Grading fee per card ($)</label>
+          <input type="number" id="fee" value="25" min="0" step="1">
+          <label for="mingain">Worth grading when it earns at least ($)</label>
+          <input type="number" id="mingain" value="50" min="0" step="5">
+          <details class="more">
+            <summary>How "worth grading" is judged</summary>
+            <p>A card is judged as a PSA 9 at most, an 8 for a card from before 1980, and lower when its centring, corners or border marks rule that out: a scan cannot tell a higher grade. It is worth grading when its price in that grade, less what it sells for as it is and the fee, is at least what you set. You can also type prices directly into any card.</p>
+          </details>
+        </section>
+
+        <section class="panel">
+          <h2>Price data</h2>
+          <p id="priceinfo"></p>
+          <details class="more">
+            <summary>Import a SportsCardsPro / PriceCharting CSV</summary>
+            <p id="pricedbinfo"></p>
+            <label for="pricecsv">CSV file path on the server, or download URL</label>
+            <input type="text" id="pricecsv" placeholder="~/Downloads/price-guide.csv">
+            <div class="two-col">
+              <div><label for="priceyear">Year (optional)</label><input type="text" id="priceyear" placeholder="1975"></div>
+              <div><label for="pricebrand">Maker (optional)</label><input type="text" id="pricebrand" placeholder="Topps Mini"></div>
+            </div>
+            <label for="pricesport">Sport</label>
+            <select id="pricesport">
+              <option value="baseball">Baseball</option>
+              <option value="basketball">Basketball</option>
+              <option value="football">Football</option>
+              <option value="hockey">Hockey</option>
+              <option value="all">All sports</option>
+            </select>
+            <button class="wide" id="importcsv">Import the CSV</button>
+          </details>
+          <details class="more">
+            <summary>Fetch from the PriceCharting API</summary>
+            <label for="pctoken">API token</label>
+            <input type="password" id="pctoken" autocomplete="off" placeholder="Uses PRICECHARTING_TOKEN if blank">
+            <label class="check"><input type="checkbox" id="pconlymissing" checked> Only cards missing prices or PSA 8</label>
+            <button class="wide" id="fetchapi">Fetch prices for the cards above</button>
+          </details>
+        </section>
+
+        <section class="panel">
+          <h2>Library</h2>
+          <p>The library is in <span id="library"></span></p>
+          <label for="backupto">Folder for a backup, on the server</label>
+          <input type="text" id="backupto" placeholder="/Volumes/Backup">
+          <button class="wide" id="backup">Back up the library</button>
+          <p class="hint" style="margin-top:8px">Only new and changed files are copied, and nothing is removed from the backup.</p>
+        </section>
+      </div>
     </div>
   </div>
 </main>
+
 
 <!-- CARD DRAWER -->
 <div id="shade"></div>
@@ -1172,16 +1262,20 @@ let overlayOn = false;
 let inspectCache = {};
 let turns = {};
 let scannersLoaded = false, detectedScanners = [];
-let pollTimer = null, pollErrors = 0, lastJob = null, dismissed = 0, openedFailedJob = 0, toastTimer = null;
+let pollTimer = null, pollErrors = 0, toastTimer = null;
+// the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
+let lanes = { scan: null, work: null }, queue = null, activityShown = "";
+const dismissedJobs = { scan: 0, work: 0 }, openLogs = { scan: false, work: false }, openedFailed = { scan: 0, work: 0 };
 let asideBefore = null;
 let ticks = 0;
-let readerAsked = 0, readerAsking = false, readerShownDown = false;
-let graderAsked = 0, graderAsking = false, graderShownDown = false;
+let readerAsked = 0, readerAsking = false;
+let graderAsked = 0, graderAsking = false;
 let aiGradingCard = false;
 
 function showTab(name) {
   name = TABS.includes(name) ? name : "scan";
   store("tab", name);
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
   for (const panel of document.querySelectorAll(".view")) panel.hidden = panel.id !== "view-" + name;
   for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
   if (name === "scan" && state.scanner && !scannersLoaded) loadScanners(false);
@@ -1314,11 +1408,13 @@ async function refresh() {
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
   for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"], ["graderurl", "grader_url"]])
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
-  $("auto").checked = !!settings.auto;
+  $("auto").checked = $("auto2").checked = !!settings.auto;
   $("notify").checked = !!settings.notify;
+  // (the server shows the notification, and only a Mac can)
+  $("notifyrow").hidden = !state.can_notify;
   render();
   renderGrader();
-  watchJob(state.job);
+  adopt({ scan: state.jobs.scan, work: state.jobs.work, queue: state.queue });
   if (state.reader && state.reader.reachable === null) checkReader(false);
   if (state.grader && state.grader.reachable === null) checkGrader(false);
 }
@@ -1340,16 +1436,15 @@ async function checkGrader(notifyUser) {
 function renderGrader() {
   const g = state.grader || {};
   const down = g.reachable === false, unknown = graderAsking || g.reachable == null;
-  const text = unknown ? "Checking the AI grader ..."
-    : down ? "AI grader does not answer: " + (g.detail || g.url || "")
-    : `AI grader ready: ${g.model || "convnext-v2-large-v2"}` + (g.temperature ? ` (T=${g.temperature}, val MAE ${g.best_val_mae ?? "?"})` : "");
+  const text = unknown ? "Checking the AI grader \u2026"
+    : down ? "The AI grader does not answer. Cards wait for it, and are graded once it does. " + (g.detail || g.url || "")
+    : `The AI grader answers: ${g.model || "convnext-v2-large-v2"}` + (g.best_val_mae != null ? `, off by ${Number(g.best_val_mae).toFixed(2)} of a grade on average in its tests` : "");
   $("graderline").className = "readerline" + (down && !unknown ? " down" : "");
   $("graderdot").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
   $("gradertext").textContent = text;
   $("gradertext").title = [g.detail, g.checked_at && "checked " + g.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
   $("gradercheck").disabled = graderAsking;
-  if (down && !unknown && !graderShownDown) $("gradersettings").open = true;
-  if (!unknown) graderShownDown = down;
+  renderPipeline();
 }
 // Ask the card reader whether it is there (the server asks; it takes a moment when the reader is gone)
 async function checkReader(notifyUser) {
@@ -1365,45 +1460,33 @@ async function checkReader(notifyUser) {
   } finally {
     readerAsking = false;
     renderReader();
-    renderUnread();
   }
 }
 function renderReader() {
   const reader = state.reader || {};
   const down = reader.reachable === false, unknown = readerAsking || reader.reachable == null;
-  const text = unknown ? "Checking the card reader ..."
-    : down ? "The card reader does not answer: scanned cards will not be read. " + (reader.detail || reader.url || "")
+  const text = unknown ? "Checking the card reader \u2026"
+    : down ? "The card reader does not answer. Scanned cards wait for it, and are read once it does."
     : "The card reader answers" + (reader.url ? ` (${reader.url})` : "");
   for (const suffix of ["", "2"]) {
     $("readerline" + suffix).className = "readerline" + (down && !unknown ? " down" : "");
     $("readerdot" + suffix).className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
-    $("readertext" + suffix).textContent = text;
+    // (why it does not answer is said where its address is set)
+    $("readertext" + suffix).textContent = text + (suffix && down && !unknown && reader.detail ? " " + reader.detail : "");
     $("readertext" + suffix).title = [reader.detail, reader.model && "model " + reader.model, reader.checked_at && "checked " + reader.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
     $("readercheck" + suffix).disabled = readerAsking;
   }
-  // the reader's address is brought out once when it is found not to answer: it may be the address that is wrong
-  if (down && !unknown && !readerShownDown) $("readersettings").open = true;
-  if (!unknown) readerShownDown = down;
+  renderPipeline();
 }
 // Cards that were measured before the corners of the front were counted: their grade may rest on what no scan showed
 function renderStale() {
   const stale = state.stale_measurements || 0;
-  const running = !!state.job && state.job.state === "running" || !!lastJob && lastJob.state === "running";
   const text = `${stale} ${stale === 1 ? "card was" : "cards were"} measured before the corners of the front were counted: `
     + "a grade of theirs may rest on corners that no scan showed.";
-  $("stalenote").hidden = !stale || running;
+  $("stalenote").hidden = !stale || busy("work");
   $("staletext").textContent = text;
   $("stalenote2").hidden = !stale;
   $("staletext2").textContent = text;
-}
-// The cards that were never read wait here until they are: a scan reads them along, and so does this button
-function renderUnread() {
-  const unread = (state.cards || []).filter(isUnread).length;
-  const running = !!state.job && state.job.state === "running" || !!lastJob && lastJob.state === "running";
-  $("unreadnote").hidden = !unread || running;
-  const down = state.reader && state.reader.reachable === false;
-  $("unreadtext").replaceChildren(h("b", {}, `${unread} ${unread === 1 ? "card" : "cards"} not read yet. `),
-    down ? "The card reader does not answer: they can be read once it does." : "They have no name, number or price until they are read.");
 }
 async function setting(name, value) {
   try { await api("/api/settings", { [name]: value }); await refresh(); return true; } catch (error) { toast(error.message); await refresh().catch(() => {}); return false; }
@@ -1478,18 +1561,12 @@ function render() {
   $("noscanner").hidden = !!state.scanner;
   updateScanMode();
   renderReader();
-  renderUnread();
   renderStale();
-  const unread = cards.filter(isUnread).length;
-  $("identifyinfo").textContent = !cards.length ? "No cards yet." : unread ? `${unread} ${unread === 1 ? "card has" : "cards have"} not been read yet.` : "Every card has been read.";
 
-  const known = kept.filter(card => card.year && card.brand && card.card_number).length;
-  const priced = kept.filter(hasPrices).length;
   const db = state.price_db || {};
-  $("priceinfo").textContent = (db.guide_rows
-    ? `Local SQLite price database: ${db.guide_rows.toLocaleString()} prices across ${db.sets} ${db.sets === 1 ? "set" : "sets"} (${(db.psa8_rows || 0).toLocaleString()} with PSA 8).`
-    : "Prices come from the library's own price database, and a scan looks them up by itself.")
-    + (known ? ` ${priced} of ${known} identified cards have prices.` : "");
+  $("priceinfo").textContent = db.guide_rows
+    ? `The library's price guide has ${db.guide_rows.toLocaleString()} prices across ${db.sets} ${db.sets === 1 ? "set" : "sets"} (${(db.psa8_rows || 0).toLocaleString()} with a PSA 8 price). Cards are looked up in it by themselves.`
+    : "The library has no price guide yet. Import one below, or add sets on the Sets tab.";
   $("pricedbinfo").textContent = (db.checklist_rows ? `Indexed ${db.checklist_rows.toLocaleString()} checklist cards in prices.db.` : "No sets indexed in prices.db yet.")
     + (db.last_import ? ` Last import: ${db.last_import}.` : "")
     + (db.has_token ? " PRICECHARTING_TOKEN is set in the environment." : "");
@@ -2472,58 +2549,229 @@ async function aiGradeCurrentCard() {
   }
 }
 
-// ---- jobs ----
-function watchJob(job) {
-  lastJob = job;
-  const visible = job && (job.state === "running" || job.number !== dismissed);
-  $("job").style.display = visible ? "block" : "none";
-  if (visible) {
-    // a job that finished, but could not do a part of what it was for, is a warning: never a success
-    const warned = job.state === "done" && !!job.problem;
-    $("job").className = "panel" + (job.state === "failed" ? " failed" : warned ? " warned" : "");
-    $("jobproblem").textContent = warned ? job.problem : "";
-    $("jobspin").style.display = job.state === "running" ? "block" : "none";
-    const running = job.state === "running", stepLine = job.log[job.log.length - 1] || "";
-    $("jobname").textContent = job.name + (running ? ":" : job.state === "failed" ? " failed:" : warned ? " finished with a problem:" : " is done:");
-    $("jobmsg").textContent = running ? (pollErrors >= 3 ? "Lost connection to server \u2014 retrying ..." : stepLine.split("\n")[0]) : job.message;
-    const progress = running && stepLine.match(/(\d+) of (\d+)/);
-    $("jobbar").style.display = progress ? "block" : "none";
-    if (progress) $("jobbar").firstElementChild.style.width = `${Math.min(100, 100 * progress[1] / Math.max(1, progress[2]))}%`;
-    $("joblog").textContent = job.log.slice(-40).join("\n");
-    $("jobdetails").style.display = job.log.length > 1 || job.state === "failed" || warned ? "block" : "none";
-    if (job.state === "failed" && openedFailedJob !== job.number) {
-      $("jobdetails").open = true;
-      openedFailedJob = job.number;
+// ---- what the app is doing ----
+// Two things at a time, each in its lane: the scanner brings cards in, and behind the scenes the cards
+// that wait are measured, read, priced and graded. A job of one lane does not hold up the other.
+const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
+const cardsOf = count => `${Number(count).toLocaleString()} ${count === 1 ? "card" : "cards"}`;
+const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the prices up", grade: "AI grading",
+  crop: "Cropping" };
+const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
+const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
+  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall", "remeasureall2"];
+
+// how far a job is: counted by the server, else read off its last line ("12 of 40")
+function progressOf(job) {
+  if (job.total > 0) return [job.done, job.total];
+  const found = (job.log[job.log.length - 1] || "").match(/(\d+) of (\d+)/);
+  return found ? [Number(found[1]), Number(found[2])] : null;
+}
+function stepLine(job) {
+  // (how many cards are in the feeder is not known: only how many have come out of it)
+  if (job.step === "scan") return job.done ? `${cardsOf(job.done)} through the feeder so far` : "Starting the feeder \u2026";
+  if (STEP_DOING[job.step]) return STEP_DOING[job.step] + (job.total > 0 ? ` ${job.done.toLocaleString()} of ${job.total.toLocaleString()}` : " …");
+  return (job.log[job.log.length - 1] || "Starting …").split("\n")[0];
+}
+// what waits, in words: "149 to read, 1,234 to AI grade"
+const waitingWords = waiting => [[waiting.measure, "to measure"], [waiting.read, "to read"], [waiting.grade, "to AI grade"]]
+  .filter(([count]) => count).map(([count, what]) => `${count.toLocaleString()} ${what}`).join(", ");
+// the cards that wait while nothing works on them: why, and the button that starts on them
+function waitingNote() {
+  const q = queue;
+  if (!q || !q.cards || busy("work")) return null;
+  if (q.state === "waiting") {
+    // which server each of them waits for: "172 cards wait for the card reader and 1,251 for the AI grader"
+    const server = { read: "the card reader", grade: "the AI grader" };
+    const held = q.blocked.map((entry, index) => `${index ? q.waiting[entry.step].toLocaleString() : cardsOf(q.waiting[entry.step]) + (q.waiting[entry.step] === 1 ? " waits" : " wait")} for ${server[entry.step] || entry.step}`);
+    const again = q.retry_in == null ? "" : q.retry_in > 90 ? ` Asked again in ${Math.round(q.retry_in / 60)} min.`
+      : q.retry_in > 3 ? ` Asked again in ${q.retry_in} s.` : " Asking again \u2026";
+    return { tone: "warned", text: held.join(" and ") + (held.length > 1 ? "; neither answers." : ", which does not answer.") + again, action: "Try now" };
+  }
+  const what = `${cardsOf(q.cards)} ${q.cards === 1 ? "waits" : "wait"}: ${waitingWords(q.waiting)}.`;
+  if (q.state === "paused") return { tone: "warned", text: `${what} Labelling and scoring automatically is switched off.`, action: "Run now" };
+  if (q.state === "queued") return { tone: "", text: what, action: "Run now" };
+  return null;
+}
+
+function laneRow(lane) {
+  const job = lanes[lane], running = busy(lane);
+  const note = lane === "work" ? waitingNote() : null;
+  // A go that ended by leaving cards unread has said no more than the line of the cards that wait says, and
+  // what it said of the reader may no longer be so: that line stands for it
+  const stoodFor = !!note && !!job && job.kind === "pipeline" && job.state === "done" && !!job.problem;
+  const show = !!job && !stoodFor && (running || job.number !== dismissedJobs[lane]);
+  if (!show && !note) return null;
+  const failed = show && job.state === "failed", warned = show && job.state === "done" && !!job.problem;
+  const tone = failed ? "failed" : warned || (!show && note.tone) ? "warned" : running ? "running" : "quiet";
+  const pipeline = show && job.kind === "pipeline";
+  const kicker = lane === "scan" ? "Scanner" : !show || pipeline ? "Label & score" : job.name;
+  const row = h("div", { className: "lane " + tone },
+    running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
+  const body = h("div", { className: "lane-body" }, h("div", { className: "lane-kicker" }, kicker));
+  const actions = h("div", { className: "lane-actions" });
+  row.append(body, actions);
+
+  if (show) {
+    const lost = pollErrors >= 3 ? "Lost the connection to the server — trying again …" : "";
+    const text = running ? lost || (lane === "scan" ? `${job.name}: ${stepLine(job)}` : stepLine(job))
+      : (failed ? "Failed: " : "") + job.message;
+    body.append(h("div", { className: "lane-text" }, text));
+    if (running && pipeline) {
+      // the steps of the go, with the one that it is at
+      const at = PIPE_STEPS.findIndex(([step]) => step === job.step);
+      body.append(h("div", { className: "psteps" }, ...PIPE_STEPS.map(([step, label], index) =>
+        h("span", { className: "pchip" + (index < at ? " done" : index === at ? " now" : "") },
+          index < at ? "✓ " : "", label))));
     }
-    $("jobcancel").style.display = job.cancellable ? "inline-flex" : "none";
-    $("jobclose").style.display = job.state === "running" ? "none" : "inline-flex";
+    if (warned) body.append(h("div", { className: "lane-sub problem" }, job.problem));
+    if (running) {
+      const progress = progressOf(job);
+      body.append(h("div", { className: "lane-bar" + (progress ? "" : " unknown") },
+        h("i", { style: progress ? `width:${Math.min(100, 100 * progress[0] / Math.max(1, progress[1]))}%` : "" })));
+      if (job.cancellable) actions.append(h("button", { className: "small", type: "button",
+        onclick: () => run("/api/cancel", { lane }) }, "Stop"));
+    } else {
+      actions.append(h("button", { className: "small ghost close", type: "button", title: "Dismiss", ariaLabel: "Dismiss",
+        onclick: () => { dismissedJobs[lane] = job.number; renderActivity(true); } }, "\u00d7"));
+    }
+    // (what a job did is of use when it went wrong: what it is doing, and what came of it, is said above)
+    if (failed || warned) {
+      if (failed && openedFailed[lane] !== job.number) { openedFailed[lane] = job.number; openLogs[lane] = true; }
+      const details = h("details", { className: "more", open: openLogs[lane] },
+        h("summary", {}, "What it did"), h("pre", {}, job.log.slice(-40).join("\n")));
+      details.addEventListener("toggle", () => { openLogs[lane] = details.open; });
+      body.append(details);
+    }
   }
-  const running = !!job && job.state === "running";
-  for (const id of ["scan", "import", "identify", "process", "assess", "aigrade", "prices", "importcsv", "fetchapi", "backup", "readnow", "remeasureall", "remeasureall2"]) {
-    if ($(id)) $(id).disabled = running;
+  if (note) {
+    body.append(h("div", { className: "lane-sub wait" + (note.tone ? " " + note.tone : "") },
+      h("span", {}, note.text),
+      h("button", { className: "small" + (note.tone ? " primary" : ""), type: "button", disabled: busy("work"),
+        onclick: () => run("/api/process", {}) }, note.action)));
   }
-  $("scan").disabled = $("closerscan").disabled = running || !state.scanner;
-  renderUnread();
+  return row;
+}
+
+// The strip is only drawn anew when what it shows has changed: an open log stays open, a selection stays
+function renderActivity(force) {
+  const shown = JSON.stringify([lanes, queue, dismissedJobs, pollErrors >= 3]);
+  if (!force && shown === activityShown) return;
+  activityShown = shown;
+  $("activity").replaceChildren(...["scan", "work"].map(laneRow).filter(Boolean));
+}
+
+// which buttons can be pressed: the scanner's while no stack is coming in, the tools' while no tool is at work
+function gate() {
+  const scanBusy = busy("scan"), workBusy = busy("work");
+  $("scan").disabled = $("closerscan").disabled = scanBusy || !state.scanner;
+  $("import").disabled = scanBusy;
+  for (const button of document.querySelectorAll("#failedlist button.primary")) button.disabled = scanBusy;
+  for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
+  $("scanhint").textContent = scanBusy ? "This stack is labelled and scored behind the scenes once it is in: no need to wait for that."
+    : workBusy && lanes.work.kind === "pipeline" ? "The last stack is still being labelled and scored. Load the next one and scan: it does not have to wait."
+    : "Cards are labelled and scored behind the scenes, so stacks can go through one after the other.";
   renderStale();
+  renderPipeline();
+}
+
+// Take in what the server says of its jobs and of the cards that wait. Returns whether the cards have to
+// be fetched anew: a job has ended or begun, or another number of cards waits
+function adopt(jobs) {
+  const mark = () => JSON.stringify([lanes.scan && [lanes.scan.number, lanes.scan.state],
+    lanes.work && [lanes.work.number, lanes.work.state], queue && queue.waiting]);
+  const before = mark();
+  lanes = { scan: jobs.scan || null, work: jobs.work || null };
+  queue = jobs.queue || queue;
+  renderActivity();
+  gate();
+  return mark() !== before;
+}
+// Asked every second while something runs, and every few seconds otherwise: the app also starts on the
+// cards by itself, and another device may be scanning
+async function tick() {
   clearTimeout(pollTimer);
-  if (running) pollTimer = setTimeout(async () => {
-    try {
-      const next = await api("/api/job");
-      pollErrors = 0;
-      next && next.state === "running" && ++ticks % 5 ? watchJob(next) : await refresh();
-    } catch {
-      pollErrors++;
-      watchJob(job);
-    }
-  }, 1000);
+  try {
+    const changed = adopt(await api("/api/jobs"));
+    pollErrors = 0;
+    if (changed || ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) await refresh();
+  } catch {
+    pollErrors++;
+    renderActivity();
+  }
+  pollTimer = setTimeout(tick, busy("scan") || busy("work") ? 1000 : 5000);
 }
 async function run(path, options) {
   try {
-    watchJob(await api(path, options));
+    const job = await api(path, options);
+    if (job && job.lane) lanes[job.lane] = job;
+    renderActivity();
+    gate();
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(tick, 500);
     return true;
   } catch (error) {
     toast(error.message);
     return false;
+  }
+}
+// a button that does a lot (every card of the library again) asks once more before it does
+function confirmed(button, action) {
+  const label = button.textContent;
+  button.onclick = () => {
+    if (button.dataset.confirm !== "1") {
+      button.dataset.confirm = "1";
+      button.textContent = "Press again to confirm";
+      setTimeout(() => { button.dataset.confirm = ""; button.textContent = label; }, 4000);
+      return;
+    }
+    button.dataset.confirm = "";
+    button.textContent = label;
+    action();
+  };
+}
+
+// ---- Tools: the steps that every card goes through, and how each stands ----
+function renderPipeline() {
+  const scope = $("tbatch").value;
+  const cards = (state.cards || []).filter(card => !scope || card.batch === scope);
+  const kept = cards.filter(card => !isRescan(card));
+  const count = number => number.toLocaleString();
+  const fronts = cards.filter(card => card.front_file);
+  const waits = {
+    measure: fronts.filter(card => !card.corners_seen).length,
+    read: cards.filter(isUnread).length,
+    grade: kept.filter(card => card.front_file && !card.ai_grade).length
+  };
+  const known = kept.filter(card => card.year && card.brand && card.card_number).length;
+  const priced = kept.filter(hasPrices).length;
+  const done = {
+    measure: `${count(fronts.length - waits.measure)} measured`,
+    read: `${count(cards.length - waits.read)} read`,
+    price: known ? `${count(priced)} of ${count(known)} identified cards have prices` : "No identified cards yet",
+    grade: `${count(kept.filter(card => card.ai_grade).length)} graded`
+  };
+  const reader = state.reader || {}, graderNow = state.grader || {};
+  const servers = {
+    read: reader.reachable == null ? null : reader.reachable ? ["emerald", "card reader answers"] : ["crimson", "card reader does not answer"],
+    grade: graderNow.reachable == null ? null : graderNow.reachable ? ["emerald", "AI grader answers"] : ["crimson", "AI grader does not answer"]
+  };
+  const job = busy("work") ? lanes.work : null;
+  for (const [step] of PIPE_STEPS) {
+    const now = !!job && job.step === step;
+    $("pstep-" + step).className = "pstep" + (now ? " now" : "");
+    const parts = [h("span", { className: "pdone" }, done[step])];
+    if (step in waits) parts.push(waits[step]
+      ? h("span", { className: "pill warn" }, h("b", {}, count(waits[step])), " waiting")
+      : h("span", { className: "pill good" }, "none waiting"));
+    if (servers[step]) parts.push(h("span", { className: "pserver" }, h("span", { className: "dot " + servers[step][0] }), servers[step][1]));
+    const stat = [h("div", { className: "pline" }, ...parts)];
+    if (now) {
+      const progress = progressOf(job);
+      stat.push(h("div", { className: "pnow" }, h("div", { className: "spinner" }), stepLine(job)),
+        h("div", { className: "lane-bar" + (progress ? "" : " unknown") },
+          h("i", { style: progress ? `width:${Math.min(100, 100 * progress[0] / Math.max(1, progress[1]))}%` : "" })));
+    }
+    $("pstat-" + step).replaceChildren(...stat);
   }
 }
 
@@ -2568,35 +2816,37 @@ $("import").onclick = async () => {
 $("refreshscanners").onclick = () => loadScanners(true);
 for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"])
   $(id).addEventListener("change", () => { if (id === "device") store("device", $("device").value); updateScanMode(); });
-$("identify").onclick = () => run("/api/identify", { redo: $("redo").checked, batch: $("tbatch").value });
-$("process").onclick = () => run("/api/process", { redo: $("redo").checked, batch: $("tbatch").value });
-// every card that was never read, of whichever box
-$("readnow").onclick = () => run("/api/process", {});
+$("process").onclick = () => run("/api/process", { batch: $("tbatch").value });
+$("identify").onclick = () => run("/api/identify", { batch: $("tbatch").value });
+confirmed($("identifyall"), () => run("/api/identify", { redo: true, batch: $("tbatch").value }));
+$("tbatch").addEventListener("change", renderPipeline);
 $("readercheck").onclick = $("readercheck2").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
 for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
 $("gradercheck").onclick = () => checkGrader(true);
 $("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
-$("assess").onclick = () => run("/api/assess", { batch: $("tbatch").value, redo: $("assessredo").checked });
-$("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value, redo: $("aigraderedo").checked });
+$("assess").onclick = () => run("/api/assess", { batch: $("tbatch").value });
+$("assessall").onclick = () => run("/api/assess", { batch: $("tbatch").value, redo: true });
+$("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value });
+confirmed($("aigradeall"), () => run("/api/ai_grade", { batch: $("tbatch").value, redo: true }));
 // every card, of every box: that is what brings the count of the notice to nothing
 $("remeasureall").onclick = $("remeasureall2").onclick = () => run("/api/assess", { redo: true });
-$("prices").onclick = () => run("/api/prices", { redo: $("priceredo").checked });
+$("prices").onclick = () => run("/api/prices", {});
+confirmed($("pricesall"), () => run("/api/prices", { redo: true }));
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });
 $("fetchapi").onclick = () => run("/api/prices/api", { token: $("pctoken").value, only_missing: $("pconlymissing").checked, redo: false, batch: $("tbatch").value });
 $("backup").onclick = () => { store("backupto", $("backupto").value.trim()); run("/api/backup", { folder: $("backupto").value }); };
 for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
   $(id).addEventListener("change", () => setting(name, Number($(id).value) || 0));
 for (const id of ["auto", "notify"]) $(id).addEventListener("change", () => setting(id, $(id).checked));
+$("auto2").addEventListener("change", () => setting("auto", $("auto2").checked));
 $("asidedone").onclick = () => keptApart(state.cards.filter(toSetAside), "yes");
 for (const button of document.querySelectorAll("#tabs button")) button.onclick = () => showTab(button.dataset.tab);
 $("missingclose").onclick = () => $("missing").close();
 $("lightboxclose").onclick = () => $("lightbox").close();
 $("lightbox").addEventListener("click", event => { if (event.target === $("lightbox")) $("lightbox").close(); });
 $("remeasure").onclick = remeasureCard;
-$("jobcancel").onclick = () => run("/api/cancel", {});
-$("jobclose").onclick = () => { dismissed = lastJob ? lastJob.number : 0; $("job").style.display = "none"; };
 
 for (const id of ["search", "fbatch", "filter", "sort"]) $(id).addEventListener("input", () => { shown = PAGE; renderGrid(); });
 $("more").onclick = () => { shown += PAGE; renderGrid(); };
@@ -2622,8 +2872,11 @@ refresh().then(() => {
   $("folder").value = remember("folder", "");
   $("resolution").value = remember("resolution", String(state.defaults.resolution || 300));
   updateScanMode();
-  showTab(remember("tab", "scan"));
-}).catch(error => toast(error.message));
+  // (a tab can be named in the address: /#tools)
+  showTab(TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : remember("tab", "scan"));
+  pollTimer = setTimeout(tick, 1000);
+}).catch(error => { toast(error.message); pollTimer = setTimeout(tick, 5000); });
+window.addEventListener("hashchange", () => { if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1)); });
 </script>
 </body>
 </html>
