@@ -12,133 +12,53 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 
+# The colours of the app (Theme.swift, and the page's :root): the raised surface of the dark, and
+# the accent as it is in the dark, as a fill and as a line
+GRAPHITE = (28, 28, 33)  # #1C1C21
+INDIGO = (88, 99, 242)  # #5863F2
+INDIGO_LINE = (148, 157, 255)  # #949DFF
+
+
 def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    """The mark of the app on a graphite tile: two cards that overlap, as in the header of the page.
 
-    # Rounded square forest-green tile on macOS; full-bleed square on iOS (iOS applies its own squircle mask)
-    pad = 0 if full_bleed else int(size * 0.04)
-    radius = 0 if full_bleed else int(size * 0.22)
-    draw.rounded_rectangle(
-        [pad, pad, size - pad, size - pad],
-        radius=radius,
-        fill=(25, 92, 69, 255),
-    )
+    It is flat: no sheen, no shadow, nothing but the two cards. It is drawn four times as large as
+    asked and scaled down, so that the tilted edges are smooth.
+    """
+    big = size * 4
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
 
-    # Subtle top sheen gradient band
-    overlay = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
-    for y in range(pad, size - pad):
-        t = (y - pad) / max(1, (size - 2 * pad))
-        alpha = int(max(0, (1.0 - t * 1.45) * 42))
-        if alpha > 0:
-            od.line([(pad, y), (size - pad, y)], fill=(255, 255, 255, alpha))
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([pad, pad, size - pad, size - pad], radius=radius, fill=255)
-    img.paste(Image.alpha_composite(img, overlay), (0, 0), mask)
-    draw = ImageDraw.Draw(img)
+    # A rounded tile on macOS; the whole square on iOS, which cuts its own corners
+    pad = 0 if full_bleed else int(big * 0.04)
+    radius = 0 if full_bleed else int(big * 0.22)
+    ImageDraw.Draw(img).rounded_rectangle([pad, pad, big - pad, big - pad], radius=radius, fill=GRAPHITE + (255,))
 
-    # Back tilted card silhouette for depth
-    card_w = int(size * 0.48)
-    card_h = int(card_w * 1.4)
-    cx, cy = size // 2, int(size * 0.51)
+    # The page draws the mark in a box of 26 units (the <svg> of .brand-mark in index.html). Here
+    # the box is two thirds of the tile, moved a little so that the two cards sit in its middle
+    unit = big * (0.64 if full_bleed else 0.70) / 26
+    left = big / 2 - 12.6 * unit
+    top = big / 2 - 13.6 * unit
 
-    back_card = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(back_card)
-    bx0 = cx - card_w // 2 - int(size * 0.05)
-    by0 = cy - card_h // 2 + int(size * 0.01)
-    bd.rounded_rectangle(
-        [bx0, by0, bx0 + card_w, by0 + card_h],
-        radius=int(size * 0.036),
-        fill=(228, 223, 212, 235),
-        outline=(18, 66, 49, 140),
-        width=max(2, size // 180),
-    )
-    back_card = back_card.rotate(8, resample=Image.Resampling.BICUBIC, center=(cx, cy))
-    img = Image.alpha_composite(img, back_card)
+    def card(x, y, width, height, corner, turn, centre, grow=0.0, fill=None, outline=None, line=0.0):
+        """A card of the mark on a layer of its own: a rounded rectangle, turned about its middle."""
+        layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).rounded_rectangle(
+            [left + (x - grow) * unit, top + (y - grow) * unit,
+             left + (x + width + grow) * unit, top + (y + height + grow) * unit],
+            radius=(corner + grow) * unit, fill=fill, outline=outline, width=max(1, round(line * unit)))
+        return layer.rotate(turn, resample=Image.Resampling.BICUBIC,
+                            center=(left + centre[0] * unit, top + centre[1] * unit))
 
-    # Front vintage trading card with clean white/cream border and inner picture frame
-    front_card = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    fd = ImageDraw.Draw(front_card)
-    fx0 = cx - card_w // 2 + int(size * 0.02)
-    fy0 = cy - card_h // 2 - int(size * 0.01)
-    fx1 = fx0 + card_w
-    fy1 = fy0 + card_h
-
-    # Soft drop shadow
-    shadow_off = int(size * 0.018)
-    fd.rounded_rectangle(
-        [fx0 + shadow_off, fy0 + shadow_off, fx1 + shadow_off, fy1 + shadow_off],
-        radius=int(size * 0.038),
-        fill=(0, 0, 0, 60),
-    )
-    # Card cream border
-    fd.rounded_rectangle(
-        [fx0, fy0, fx1, fy1],
-        radius=int(size * 0.038),
-        fill=(250, 248, 242, 255),
-        outline=(210, 204, 192, 255),
-        width=max(2, size // 200),
-    )
-
-    # Inner coloured photo frame (classic baseball card proportion)
-    bm = int(card_w * 0.095)
-    ix0, iy0, ix1, iy1 = fx0 + bm, fy0 + bm, fx1 - bm, fy1 - int(card_h * 0.16)
-    fd.rounded_rectangle(
-        [ix0, iy0, ix1, iy1],
-        radius=int(size * 0.018),
-        fill=(38, 122, 92, 255),
-    )
-
-    # Stylized diamond / baseball field motif inside card frame
-    mid_x = (ix0 + ix1) // 2
-    mid_y = (iy0 + iy1) // 2 + int(card_h * 0.04)
-    d_r = int((ix1 - ix0) * 0.30)
-    fd.polygon(
-        [(mid_x, mid_y - d_r), (mid_x + d_r, mid_y), (mid_x, mid_y + d_r), (mid_x - d_r, mid_y)],
-        fill=(232, 169, 76, 255),
-        outline=(250, 248, 242, 255),
-    )
-    # Centering crosshair ticks around frame
-    tick = int(size * 0.025)
-    tick_w = max(3, size // 140)
-    for tx, ty, dx, dy in [
-        (mid_x, iy0 - int(bm * 0.45), 0, tick),
-        (mid_x, iy1 + int(bm * 0.45), 0, -tick),
-        (ix0 - int(bm * 0.45), (iy0 + iy1) // 2, tick, 0),
-        (ix1 + int(bm * 0.45), (iy0 + iy1) // 2, -tick, 0),
-    ]:
-        fd.line([(tx, ty), (tx + dx, ty + dy)], fill=(180, 84, 10, 220), width=tick_w)
-
-    # Bottom nameplate bar on card
-    bar_y0 = iy1 + int(card_h * 0.042)
-    bar_h = int(card_h * 0.042)
-    fd.rounded_rectangle(
-        [ix0, bar_y0, ix0 + int((ix1 - ix0) * 0.65), bar_y0 + bar_h],
-        radius=bar_h // 2,
-        fill=(35, 42, 46, 190),
-    )
-
-    # Crisp "10" gem-mint gold seal badge in top-right corner of card
-    badge_r = int(size * 0.095)
-    bcx, bcy = fx1 - int(size * 0.02), fy0 + int(size * 0.05)
-    fd.ellipse(
-        [bcx - badge_r, bcy - badge_r, bcx + badge_r, bcy + badge_r],
-        fill=(182, 44, 52, 255),
-        outline=(250, 248, 242, 255),
-        width=max(4, size // 90),
-    )
-    # Star-like inner dot / check mark inside badge
-    s = int(badge_r * 0.44)
-    fd.line(
-        [(bcx - s, bcy + int(s * 0.08)), (bcx - int(s * 0.2), bcy + int(s * 0.72)), (bcx + s, bcy - int(s * 0.65))],
-        fill=(255, 255, 255, 255),
-        width=max(6, size // 55),
-        joint="curve",
-    )
-
-    img = Image.alpha_composite(img, front_card)
-    return img
+    # the card behind: only its outline, tilted to the left (a line of the page is half inside
+    # its rectangle and half outside; one drawn here is all inside, so the rectangle is grown by half the line)
+    img = Image.alpha_composite(img, card(3, 7.5, 12, 16, 2.6, 9, (9, 15.5), grow=0.9,
+                                          outline=INDIGO_LINE + (150,), line=1.8))
+    # the card in front: filled, tilted to the right, with a little of the tile round it so that
+    # the two cards stay apart at the size of a menu bar
+    img = Image.alpha_composite(img, card(10.5, 3.5, 12, 16, 2.6, -7, (16.5, 11.5), grow=1.0,
+                                          fill=GRAPHITE + (255,)))
+    img = Image.alpha_composite(img, card(10.5, 3.5, 12, 16, 2.6, -7, (16.5, 11.5), fill=INDIGO + (255,)))
+    return img.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def main() -> None:
@@ -154,7 +74,7 @@ def main() -> None:
     (assets / "Contents.json").write_text(json.dumps({"info": {"author": "xcode", "version": 1}}, indent=2) + "\n")
     # The accent colour is the app's (``AppColors.accent`` in Theme.swift), and is kept in the asset
     # catalogue as Xcode writes it. It is only written here when there is none: making the icons
-    # anew must not put an older green in its place
+    # anew must not put another colour in its place
     accent_file = accent_set / "Contents.json"
     if not accent_file.exists():
         accent_file.write_text(
@@ -164,7 +84,7 @@ def main() -> None:
                         {
                             "color": {
                                 "color-space": "srgb",
-                                "components": {"alpha": "1.000", "blue": "0.275", "green": "0.369", "red": "0.086"},
+                                "components": {"alpha": "1.000", "blue": "0.890", "green": "0.341", "red": "0.294"},
                             },
                             "idiom": "universal",
                         },
@@ -172,7 +92,7 @@ def main() -> None:
                             "appearances": [{"appearance": "luminosity", "value": "dark"}],
                             "color": {
                                 "color-space": "srgb",
-                                "components": {"alpha": "1.000", "blue": "0.608", "green": "0.824", "red": "0.227"},
+                                "components": {"alpha": "1.000", "blue": "1.000", "green": "0.616", "red": "0.580"},
                             },
                             "idiom": "universal",
                         },
@@ -188,7 +108,7 @@ def main() -> None:
 
     # Write iOS universal 1024x1024 (full-bleed opaque RGB for iOS App Store compliance)
     ios_master = draw_icon(1024, full_bleed=True)
-    ios_flat = Image.new("RGB", (1024, 1024), (25, 92, 69))
+    ios_flat = Image.new("RGB", (1024, 1024), GRAPHITE)
     ios_flat.paste(ios_master, (0, 0), ios_master)
     ios_flat.save(appiconset / "icon-ios-1024.png", "PNG")
 
