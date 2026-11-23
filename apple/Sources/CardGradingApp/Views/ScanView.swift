@@ -872,17 +872,22 @@ struct ScanView: View {
                         Button {
                             selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: allIds)
                         } label: {
+                            // (a phone has room for half a name beside the place, the picture and
+                            // the button: it goes on two lines there, whole)
                             Text(CardLogic.displayTitle(card) + (card.cardNumber.isEmpty ? "" : " #\(card.cardNumber)"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
-                                .lineLimit(1)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .buttonStyle(.plain)
 
                         Text(card.setAside)
                             .font(.caption)
                             .foregroundStyle(.primary)
-                            .lineLimit(2)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         let tail = [
                             [card.year, card.brand].filter { !$0.isEmpty }.joined(separator: " "),
@@ -1016,14 +1021,17 @@ struct ScanView: View {
                     Text(CardLogic.displayTitle(card) + (card.cardNumber.isEmpty ? "" : " #\(card.cardNumber)"))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
 
                 Text(card.closerLook)
                     .font(.caption)
                     .foregroundStyle(.primary)
-                    .lineLimit(3)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if !whereabouts.isEmpty {
                     Text(whereabouts)
