@@ -1645,9 +1645,14 @@ class CardApp:
                 new, self._new_cards = self._new_cards, {}
                 self._retry_at = None
             _, rows = read_catalogue(self.library)
-            before = {step: len(cards) for step, cards in self.waiting(rows).items()}
+            waiting = self.waiting(rows)
+            before = {step: len(cards) for step, cards in waiting.items()}
             auto = self.settings()["auto"]
-            said = self._go(job, new=new, everything=auto)
+            # The cards to set aside that are named are those of the stack that came in: that is the stack
+            # in hand. A go that starts by itself, with no stack, names the cards that are only read now,
+            # not the whole list again
+            said = self._go(job, everything=auto,
+                            new=new or {row["card_id"]: row["batch"] for row in waiting[STEP_READ]})
             if said:
                 job.say("; ".join(said))
             with self._pipeline_lock:
@@ -1675,15 +1680,16 @@ class CardApp:
             batch: str | None = None, redo: bool = False) -> list[str]:
         """One go at the cards that wait. Returns what there is to say.
 
-        ``new`` are the cards that just came in, with the box of each: only they are named as
-        cards to set aside. Without ``everything`` the cards are measured and no more. ``batch``
-        keeps the go to one box, and ``redo`` reads cards again that were read before.
+        ``new`` are the cards that are news, with the box of each: only they are named as cards
+        to set aside (without it, every card that is to be set aside is named). Without
+        ``everything`` the cards are measured and no more. ``batch`` keeps the go to one box, and
+        ``redo`` reads cards again that were read before.
         """
         measured = self._measure_waiting(job, batch)
         said = []
         if everything and not job.stop.is_set():
             boxes = set((new or {}).values())
-            said.append(self._process(job, batch, redo, new=set(new) if new else None,
+            said.append(self._process(job, batch, redo, new=None if new is None else set(new),
                                       new_batch=next(iter(boxes)) if len(boxes) == 1 else None))
             if not job.stop.is_set():
                 said += self._grade_waiting(job, batch)

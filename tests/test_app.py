@@ -1455,14 +1455,29 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
         first = card_app.jobs[app.WORK_LANE]
         assert first.automatic and first.problem.startswith("3 cards not read: the card reader does not answer")
 
+        # a card that was read long ago and is on the list of cards to set aside: no news
+        from card_grading import sets
+        sets.add_set(library, "1981", "Fleer", ["Nolan Ryan #57|12.00|50.00|363.64", "Dave Frost #275|9.00|7.46|42.11"])
+        card_app.update_card("box01-0001", {"player": "NOLAN RYAN", "year": "1981", "brand": "FLEER",
+                                            "card_number": "57"})
+        monkeypatch.setattr(identify, "_identify_row", lambda row, *args, **more: (
+            identify.identity({"player": "DAVE FROST"}, {"player": "DAVE FROST", "team": "A", "card_number": "275",
+                                                         "year": "1981", "brand": "FLEER"}), False, ""))
+        monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
         answers.set()                                            # the reader is back: nobody has to press anything
         for _ in range(100):
             if not card_app.queue_state()["waiting"]["read"] and card_app.running(app.WORK_LANE) is None:
                 break
             threading.Event().wait(0.05)
         _, rows = app.read_catalogue(library)
-        assert all(row["identify_note"] for row in rows)
-        assert card_app.jobs[app.WORK_LANE].number != first.number
+        assert [row["card_code"] for row in rows] == ["1981-FLEER-57-RYAN", "1981-FLEER-275-FROST",
+                                                      "1981-FLEER-275-FROST"]
+        second = card_app.jobs[app.WORK_LANE]
+        assert second.number != first.number
+        # the go that started by itself names the cards that it read as cards to set aside, not the whole list
+        assert second.message.endswith("2 to set aside")
+        assert [line for line in second.log if line.startswith("To set aside")] == [
+            "To set aside: card 2 of 3 Dave Frost #275, card 3 of 3 Dave Frost #275"]
     finally:
         server.server_close()
 
