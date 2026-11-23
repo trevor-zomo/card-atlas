@@ -2612,14 +2612,20 @@ function stepLine(job) {
 // what waits, in words: "149 to read, 1,234 to AI grade"
 const waitingWords = waiting => [[waiting.measure, "to measure"], [waiting.read, "to read"], [waiting.grade, "to AI grade"]]
   .filter(([count]) => count).map(([count, what]) => `${count.toLocaleString()} ${what}`).join(", ");
+// The cards that a model server keeps waiting: "172 cards wait for the card reader and 1,251 for the AI grader;
+// neither answers."
+function heldUp(q) {
+  const server = { read: "the card reader", grade: "the AI grader" };
+  const held = q.blocked.filter(entry => q.waiting[entry.step]).map((entry, index) =>
+    `${index ? q.waiting[entry.step].toLocaleString() : cardsOf(q.waiting[entry.step]) + (q.waiting[entry.step] === 1 ? " waits" : " wait")} for ${server[entry.step] || entry.step}`);
+  return held;
+}
 // the cards that wait while nothing works on them: why, and the button that starts on them
 function waitingNote() {
   const q = queue;
   if (!q || !q.cards || busy("work")) return null;
   if (q.state === "waiting") {
-    // which server each of them waits for: "172 cards wait for the card reader and 1,251 for the AI grader"
-    const server = { read: "the card reader", grade: "the AI grader" };
-    const held = q.blocked.map((entry, index) => `${index ? q.waiting[entry.step].toLocaleString() : cardsOf(q.waiting[entry.step]) + (q.waiting[entry.step] === 1 ? " waits" : " wait")} for ${server[entry.step] || entry.step}`);
+    const held = heldUp(q);
     const again = q.retry_in == null ? "" : q.retry_in > 90 ? ` Asked again in ${Math.round(q.retry_in / 60)} min.`
       : q.retry_in > 3 ? ` Asked again in ${q.retry_in} s.` : " Asking again \u2026";
     return { tone: "warned", text: held.join(" and ") + (held.length > 1 ? "; neither answers." : ", which does not answer.") + again, action: "Try now" };
@@ -2661,6 +2667,12 @@ function laneRow(lane) {
           index < at ? "✓ " : "", label))));
     }
     if (warned) body.append(h("div", { className: "lane-sub problem" }, job.problem));
+    // while the cards are worked through: what a server that does not answer keeps from being done
+    if (running && pipeline && queue && queue.blocked.length) {
+      const held = heldUp(queue);
+      if (held.length) body.append(h("div", { className: "lane-sub problem" },
+        held.join(" and ") + (held.length > 1 ? "; neither answers." : ", which does not answer.")));
+    }
     if (running) {
       const progress = progressOf(job);
       body.append(h("div", { className: "lane-bar" + (progress ? "" : " unknown") },
