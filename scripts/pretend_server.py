@@ -149,6 +149,7 @@ capture.find_scanner = lambda *_, **__: SCANNER if pretend().get("scanner", True
 capture.scan_pages = scan_pages
 app.notify = lambda title, text: None
 identify.check_reader = check_reader
+identify.check_reader_answers = check_reader   # (the pretend reader that is there also answers a question)
 identify._identify_row = identify_row
 identify.DEFAULT_WORKERS = 1
 grader.fetch_health = fetch_health
