@@ -12,8 +12,8 @@ struct CapturedCardPair: Identifiable {
 }
 
 /// Native iOS card capture sheet supporting VisionKit document scanning and Photos library selection.
-/// What is captured is kept on the device first and goes to the Mac server's `POST /api/upload`
-/// when the Mac can take it: at once when it is in reach, later when it is not.
+/// What is captured is kept on the device first and goes to the server's `POST /api/upload`
+/// when the server can take it: at once when it is in reach, later when it is not.
 struct CardCaptureSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -32,7 +32,7 @@ struct CardCaptureSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Destination Box") {
+                Section("Box the cards go into") {
                     TextField("Box name (e.g. box04)", text: $batch)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -48,10 +48,10 @@ struct CardCaptureSheet: View {
                         }
                     }
                     Toggle("Fronts only", isOn: $singleSided)
-                    Toggle("Second look (rescan of existing cards)", isOn: $secondLook)
+                    Toggle("Second look (cards already in the library)", isOn: $secondLook)
                 }
 
-                Section("Capture Cards") {
+                Section("Photograph the cards") {
                     if VNDocumentCameraViewController.isSupported {
                         Button {
                             showDocScanner = true
@@ -71,7 +71,7 @@ struct CardCaptureSheet: View {
                         maxSelectionCount: 20,
                         matching: .images
                     ) {
-                        Label("Add Card Photos from Library", systemImage: "photo.on.rectangle.angled")
+                        Label("Add photos from the photo library", systemImage: "photo.on.rectangle.angled")
                     }
                     .onChange(of: frontPickerItems) { _, items in
                         Task { await loadPickedFronts(items) }
@@ -137,7 +137,7 @@ struct CardCaptureSheet: View {
                 if !store.connectionStatus.isOnline {
                     Section {
                         Label(
-                            "The Mac is out of reach. These cards are kept on this device and upload by themselves when it is back.",
+                            "The server is out of reach. These cards are kept on this device and upload by themselves when it is back.",
                             systemImage: "tray.and.arrow.down"
                         )
                         .font(.callout)
@@ -155,7 +155,7 @@ struct CardCaptureSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppColors.pageBackground)
-            .navigationTitle("Scan on iPhone")
+            .navigationTitle("Scan with the camera")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -243,7 +243,7 @@ struct CardCaptureSheet: View {
             errorMessage = "Could not encode captured images."
             return
         }
-        // kept on the device before anything is sent: nothing is lost when the Mac does not answer
+        // kept on the device before anything is sent: nothing is lost when the server does not answer
         let kept = await store.keepCapture(
             batch: batch,
             cards: cards,

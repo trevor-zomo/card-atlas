@@ -28,7 +28,7 @@ struct SubmissionQueueView: View {
                 .padding(16)
             }
             .background(AppColors.pageBackground)
-            .navigationTitle("PSA Submission Queue")
+            .navigationTitle("To send to PSA")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -72,9 +72,9 @@ struct SubmissionQueueView: View {
         return SectionCard(tint: AppColors.accent) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("PSA Submission Summary")
+                    Text("What the submission comes to")
                         .font(.headline)
-                    Text("Estimated using \(CardLogic.formatMoney(store.state.settings.fee)) fee per card")
+                    Text("At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -91,22 +91,22 @@ struct SubmissionQueueView: View {
                     tint: .primary
                 )
                 summaryMetric(
-                    label: "Est. Fees",
+                    label: "Fees",
                     value: moneyText(s?.fees),
                     tint: .secondary
                 )
                 summaryMetric(
-                    label: "Raw Value",
+                    label: "As they are",
                     value: moneyText(s?.rawValue),
                     tint: .primary
                 )
                 summaryMetric(
-                    label: "Est. Graded",
+                    label: "Graded",
                     value: moneyText(s?.gradedValue),
                     tint: AppColors.gold
                 )
                 summaryMetric(
-                    label: "Est. Net Profit",
+                    label: "Net gain",
                     value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
                     tint: net.map { $0 >= 0 ? AppColors.accent : AppColors.alert } ?? .secondary
                 )
@@ -114,7 +114,7 @@ struct SubmissionQueueView: View {
 
             if exportFailed {
                 NoticeBanner(
-                    text: "The PSA CSV could not be exported. Check the connection to your Mac and try again.",
+                    text: "The PSA CSV could not be exported. Check the connection to the server and try again.",
                     tone: .warn
                 )
             }
@@ -191,11 +191,11 @@ struct SubmissionQueueView: View {
         if submissionCards.isEmpty {
             SectionCard {
                 ContentUnavailableView {
-                    Label("PSA Queue Is Empty", systemImage: "checkmark.seal")
+                    Label("Nothing to send to PSA yet", systemImage: "checkmark.seal")
                 } description: {
-                    Text("Open any card in Discover or Cards and tap PSA Submit to build your grading submission order.")
+                    Text("Open a card and choose Submit to put it on the list of cards to send in.")
                 } actions: {
-                    Button("Browse Worth Grading") {
+                    Button("Show the cards worth grading") {
                         store.showCards(filter: .worth, sort: .gradingGain)
                         dismiss()
                     }

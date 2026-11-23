@@ -30,7 +30,7 @@ struct MenuBarView: View {
 
             HStack {
                 if server.backendMode == .remote {
-                    Label("NAS Container Backend", systemImage: "server.rack")
+                    Label("Server on the network", systemImage: "server.rack")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -41,14 +41,14 @@ struct MenuBarView: View {
                     }
                 } else {
                     Label(
-                        store.state.scanner ? "Scanner support active" : "scanimage not found",
+                        store.state.scanner ? "This Mac can scan" : "No scanning software on this Mac",
                         systemImage: store.state.scanner ? "scanner" : "exclamationmark.triangle"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     Spacer()
                     if server.bonjourPublished {
-                        Label("Wi-Fi On", systemImage: "wifi")
+                        Label("iPhone can connect", systemImage: "wifi")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(AppColors.accent)
                     }
@@ -77,7 +77,7 @@ struct MenuBarView: View {
                     activateApp()
                 } label: {
                     HStack {
-                        Label("PSA Queue: \(store.submissionCount)", systemImage: "checkmark.seal.fill")
+                        Label("\(store.submissionCount) to send to PSA", systemImage: "checkmark.seal.fill")
                             .font(.caption.weight(.semibold))
                         Spacer()
                         if let net = store.submissionNet {
@@ -104,7 +104,7 @@ struct MenuBarView: View {
                 Button {
                     Task { await store.startScan() }
                 } label: {
-                    Label("Scan Feeder", systemImage: "scanner")
+                    Label("Scan feeder", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -114,7 +114,7 @@ struct MenuBarView: View {
                 Button {
                     activateApp()
                 } label: {
-                    Text("Open App")
+                    Text("Open the app")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -124,7 +124,7 @@ struct MenuBarView: View {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("NAS Backend Address")
+                        Text("Server address")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Text(store.serverURLString)
@@ -141,7 +141,7 @@ struct MenuBarView: View {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("iPhone Wi-Fi Address")
+                        Text("Address for the iPhone")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Text(firstLAN)

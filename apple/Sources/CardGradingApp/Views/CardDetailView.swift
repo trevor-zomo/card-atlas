@@ -97,10 +97,10 @@ struct CardDetailView: View {
                     }
                     .background(AppColors.pageBackground)
                 } else {
-                    ContentUnavailableView("Card Not Found", systemImage: "rectangle.slash")
+                    ContentUnavailableView("Card not found", systemImage: "rectangle.slash")
                 }
             }
-            .navigationTitle(card.map(CardLogic.displayTitle) ?? "Card Inspector")
+            .navigationTitle(card.map(CardLogic.displayTitle) ?? "Card")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -138,40 +138,40 @@ struct CardDetailView: View {
                         Button {
                             showEditSheet = true
                         } label: {
-                            Label("Edit Details", systemImage: "slider.horizontal.3")
+                            Label("Edit details", systemImage: "slider.horizontal.3")
                         }
                         .disabled(!store.connectionStatus.isOnline)
 
                         Menu {
                             if !card.frontFile.isEmpty {
-                                Section("Rotate Front") {
-                                    Button("Rotate Front 90\u{00b0} Left") {
+                                Section("Front") {
+                                    Button("Turn the front 90\u{00b0} left") {
                                         Task { await store.rotateCard(card.cardId, side: "front", degrees: 270) }
                                     }
-                                    Button("Rotate Front 90\u{00b0} Right") {
+                                    Button("Turn the front 90\u{00b0} right") {
                                         Task { await store.rotateCard(card.cardId, side: "front", degrees: 90) }
                                     }
-                                    Button("Rotate Front 180\u{00b0}") {
+                                    Button("Turn the front upside down") {
                                         Task { await store.rotateCard(card.cardId, side: "front", degrees: 180) }
                                     }
                                 }
                             }
                             if !card.backFile.isEmpty {
-                                Section("Rotate Back") {
-                                    Button("Rotate Back 90\u{00b0} Left") {
+                                Section("Back") {
+                                    Button("Turn the back 90\u{00b0} left") {
                                         Task { await store.rotateCard(card.cardId, side: "back", degrees: 270) }
                                     }
-                                    Button("Rotate Back 90\u{00b0} Right") {
+                                    Button("Turn the back 90\u{00b0} right") {
                                         Task { await store.rotateCard(card.cardId, side: "back", degrees: 90) }
                                     }
-                                    Button("Rotate Back 180\u{00b0}") {
+                                    Button("Turn the back upside down") {
                                         Task { await store.rotateCard(card.cardId, side: "back", degrees: 180) }
                                     }
                                 }
                             }
                             if !card.frontFile.isEmpty && !card.backFile.isEmpty {
                                 Divider()
-                                Button("Swap Front & Back") {
+                                Button("Swap front and back") {
                                     Task { await store.swapCard(card.cardId) }
                                 }
                             }
@@ -184,7 +184,7 @@ struct CardDetailView: View {
                                     isMeasuring = false
                                 }
                             } label: {
-                                Label(isMeasuring ? "Measuring..." : "Re-measure Condition", systemImage: "ruler")
+                                Label(isMeasuring ? "Measuring\u{2026}" : "Measure again", systemImage: "ruler")
                             }
                             .disabled(isMeasuring)
 
@@ -192,10 +192,10 @@ struct CardDetailView: View {
                             Button(role: .destructive) {
                                 confirmingDelete = true
                             } label: {
-                                Label("Delete Card", systemImage: "trash")
+                                Label("Delete the card", systemImage: "trash")
                             }
                         } label: {
-                            Label("More Actions", systemImage: "ellipsis.circle")
+                            Label("More", systemImage: "ellipsis.circle")
                         }
                         .disabled(!store.connectionStatus.isOnline)
                     }
@@ -260,7 +260,7 @@ struct CardDetailView: View {
                 titleVisibility: .visible
             ) {
                 if let card {
-                    Button("Delete Card", role: .destructive) {
+                    Button("Delete the card", role: .destructive) {
                         Task { await performDelete(card.cardId) }
                     }
                 }
@@ -356,7 +356,7 @@ struct CardDetailView: View {
                             .foregroundStyle(.white.opacity(0.6))
                     }
                     #else
-                    Text(hasBack ? "STUDIO VIEW \u{00b7} FRONT & BACK" : "STUDIO VIEW \u{00b7} FRONT")
+                    Text(hasBack ? "FRONT AND BACK" : "FRONT")
                         .font(.caption2.weight(.bold))
                         .tracking(0.8)
                         .foregroundStyle(.white.opacity(0.55))
@@ -648,7 +648,7 @@ struct CardDetailView: View {
                         Text(prefix + card.setAside)
                             .font(.callout)
                         Spacer()
-                        Button(card.keptApart == "yes" ? "Undo" : "Mark Pulled") {
+                        Button(card.keptApart == "yes" ? "Undo" : "Mark pulled") {
                             Task { await store.setKeptApart(cards: [card], value: card.keptApart == "yes" ? "" : "yes") }
                         }
                         .buttonStyle(.bordered)
@@ -744,7 +744,7 @@ struct CardDetailView: View {
         return SectionCard {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("4-Corner Loupe")
+                    Text("Corners, up close")
                         .font(.headline)
                     let stats = [
                         card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
@@ -768,7 +768,7 @@ struct CardDetailView: View {
                 }
 
                 if hasBack {
-                    Picker("Loupe Side", selection: $loupeSide) {
+                    Picker("Side", selection: $loupeSide) {
                         Text("Front").tag("front")
                         Text("Back").tag("back")
                     }
@@ -865,7 +865,7 @@ struct CardDetailView: View {
         return SectionCard {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Centring Gauges")
+                    Text("Centring")
                         .font(.headline)
                     Text("Border widths measured on the front scan")
                         .font(.caption)
@@ -1073,9 +1073,9 @@ struct CardDetailView: View {
         return SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Value & ROI Ladder")
+                    Text("What it sells for, grade by grade")
                         .font(.headline)
-                    Text("Net profit after raw value + \(CardLogic.formatMoney(store.state.settings.fee)) grading fee")
+                    Text("With what each grade earns after the \(CardLogic.formatMoney(store.state.settings.fee)) fee and the card\u{2019}s price as it is")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1083,7 +1083,7 @@ struct CardDetailView: View {
             }
 
             if rows.isEmpty {
-                Text("No pricing tiers available for this card yet. Edit Details to enter comps or run pricing from Tools.")
+                Text("No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -1103,11 +1103,11 @@ struct CardDetailView: View {
                 Divider()
                 HStack(spacing: 14) {
                     Link(destination: ebayURL) {
-                        Label("eBay Sold Comps", systemImage: "arrow.up.right.square")
+                        Label("Sold on eBay", systemImage: "arrow.up.right.square")
                             .font(.caption.weight(.medium))
                     }
                     Link(destination: psaURL) {
-                        Label("PSA Auction Prices", systemImage: "chart.line.uptrend.xyaxis")
+                        Label("PSA auction prices", systemImage: "chart.line.uptrend.xyaxis")
                             .font(.caption.weight(.medium))
                     }
                     Spacer()
@@ -1217,9 +1217,9 @@ struct CardDetailView: View {
         SectionCard {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("My PSA Estimate")
+                    Text("My own grade")
                         .font(.headline)
-                    Text("Tap a grade 1\u{2013}10 to override the scan estimate for ROI math")
+                    Text("Choose a grade from 1 to 10. It is used in place of the grade the scans allow.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1557,30 +1557,30 @@ private struct EditCardDetailsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Card Identity") {
+                Section("What the card is") {
                     TextField("Player", text: $player)
                     TextField("Year", text: $year)
-                    TextField("Card Number", text: $cardNumber)
-                    TextField("Maker / Brand", text: $brand)
+                    TextField("Card number", text: $cardNumber)
+                    TextField("Maker", text: $brand)
                     TextField("Team", text: $team)
                     TextField("Position", text: $playerPosition)
-                    Picker("Scan Status", selection: $status) {
+                    Picker("Scan", selection: $status) {
                         Text("OK").tag("ok")
                         Text("Needs a look").tag("needs_review")
                     }
                 }
 
-                Section("Market Pricing ($)") {
-                    priceRow("Raw / Ungraded", text: $priceUngraded)
+                Section("Prices ($)") {
+                    priceRow("Ungraded", text: $priceUngraded)
                     priceRow("PSA 6", text: $pricePsa6)
                     priceRow("PSA 7", text: $pricePsa7)
                     priceRow("PSA 8", text: $pricePsa8)
                     priceRow("PSA 9", text: $pricePsa9)
                     priceRow("PSA 10", text: $pricePsa10)
-                    priceRow("My Value", text: $value)
+                    priceRow("My own value", text: $value)
                 }
 
-                Section("Classification & Notes") {
+                Section("Labels and notes") {
                     HStack {
                         TextField("Rarity", text: $rarity)
                         Menu {
@@ -1612,7 +1612,7 @@ private struct EditCardDetailsSheet: View {
             #if os(macOS)
             .formStyle(.grouped)
             #endif
-            .navigationTitle("Edit Card Details")
+            .navigationTitle("Edit details")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

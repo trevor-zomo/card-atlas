@@ -306,7 +306,8 @@ struct LanesTests {
         let both = try queued(queue("waiting", read: 149, grade: 160, cards: 160, blocked: ["read", "grade"], retryIn: 240))
         row = Activity.labelAndScoreRow(job: work, queue: both)
         #expect(row?.title == "160 cards wait for the card reader and the AI grader \u{2014} they do not answer.")
-        #expect(row?.detail == "Asking again in 4 min. Last run: 149 cards not read: the card reader does not answer (connection refused).")
+        // what the last run said of it is not said again: it is in the row's log
+        #expect(row?.detail == "Asking again in 4 min." && row?.log == work.log)
         let one = try queued(queue("waiting", grade: 1, cards: 1, blocked: ["grade"], retryIn: 0))
         row = Activity.labelAndScoreRow(job: nil, queue: one)
         #expect(row?.title == "1 card waits for the AI grader \u{2014} it does not answer." && row?.detail == "Asking again now.")

@@ -19,9 +19,9 @@ struct CardsView: View {
     private var quickChips: [QuickChip] {
         [
             QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
-            QuickChip(filter: .aside, label: "Set Aside", icon: "tray.and.arrow.up", tone: .alert),
-            QuickChip(filter: .submitQueue, label: "PSA Submit", icon: "checkmark.seal", tone: .good),
-            QuickChip(filter: .review, label: "Needs Look", icon: "eye", tone: .warn),
+            QuickChip(filter: .aside, label: "Set aside", icon: "tray.and.arrow.up", tone: .alert),
+            QuickChip(filter: .submitQueue, label: "PSA queue", icon: "checkmark.seal", tone: .good),
+            QuickChip(filter: .review, label: "Needs a look", icon: "eye", tone: .warn),
             QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]
     }
@@ -159,76 +159,21 @@ struct CardsView: View {
                     .padding(.vertical, 1)
                 }
 
-                // Compact Box & Sort Pills + Count Summary
-                HStack(spacing: 8) {
-                    // Box pill menu
-                    Menu {
-                        Button {
-                            store.selectedCardBatch = ""
-                        } label: {
-                            if store.selectedCardBatch.isEmpty {
-                                Label("All Boxes", systemImage: "checkmark")
-                            } else {
-                                Text("All Boxes")
-                            }
-                        }
-                        Divider()
-                        ForEach(store.batches, id: \.self) { batch in
-                            let n = store.state.cards.filter { $0.batch == batch }.count
-                            Button {
-                                store.selectedCardBatch = batch
-                            } label: {
-                                if store.selectedCardBatch == batch {
-                                    Label("\(batch) (\(n))", systemImage: "checkmark")
-                                } else {
-                                    Text("\(batch) (\(n))")
-                                }
-                            }
-                        }
-                    } label: {
-                        controlPillLabel(
-                            icon: "shippingbox",
-                            text: store.selectedCardBatch.isEmpty ? "All Boxes" : store.selectedCardBatch,
-                            active: !store.selectedCardBatch.isEmpty
-                        )
+                // The box and the order, with how many cards that leaves. On a phone the count has
+                // no room beside them and goes underneath, whole
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        boxAndSortPills
+                        Spacer(minLength: 4)
+                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: filteredValue)
                     }
-                    #if os(macOS)
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    #endif
-
-                    // Sort pill menu
-                    Menu {
-                        ForEach(CardSort.allCases) { s in
-                            Button {
-                                store.selectedSort = s
-                            } label: {
-                                if store.selectedSort == s {
-                                    Label(s.label, systemImage: "checkmark")
-                                } else {
-                                    Text(s.label)
-                                }
-                            }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            boxAndSortPills
+                            Spacer(minLength: 0)
                         }
-                    } label: {
-                        controlPillLabel(
-                            icon: "arrow.up.arrow.down",
-                            text: shortSortLabel(store.selectedSort),
-                            active: store.selectedSort != .scan
-                        )
+                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: filteredValue)
                     }
-                    #if os(macOS)
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    #endif
-
-                    Spacer(minLength: 4)
-
-                    Text((filtered.count == totalPool ? "\(totalPool) \(unit)" : "\(filtered.count) of \(totalPool)")
-                         + (filteredValue > 0 ? " \u{00b7} \(CollectorStyle.compactMoney(filteredValue))" : ""))
-                        .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
 
                 if let activeSet = store.activeSetFilter {
@@ -259,18 +204,18 @@ struct CardsView: View {
 
             if filtered.isEmpty {
                 ContentUnavailableView {
-                    Label(store.state.cards.isEmpty ? "No Cards Yet" : "No Matching Cards", systemImage: "rectangle.grid.2x2")
+                    Label(store.state.cards.isEmpty ? "No cards yet" : "No cards match", systemImage: "rectangle.grid.2x2")
                 } description: {
                     Text(store.state.cards.isEmpty
-                        ? "Scan a stack from the Scan tab to start building your vintage library."
-                        : "Try clearing a quick filter or adjusting your search.")
+                        ? "Scan a stack to start the library."
+                        : "Clear a filter or change the search.")
                 } actions: {
                     if store.state.cards.isEmpty {
                         Button("Go to Scan") { store.selectedTab = .scan }
                             .buttonStyle(.borderedProminent)
                             .tint(AppColors.accentProminent)
                     } else {
-                        Button("Reset Filters") { store.showCards(filter: .all) }
+                        Button("Show all cards") { store.showCards(filter: .all) }
                             .buttonStyle(.bordered)
                     }
                 }
@@ -294,7 +239,7 @@ struct CardsView: View {
                     .padding(16)
 
                     if filtered.count > visibleLimit {
-                        Button("Load More (\(filtered.count - visibleLimit) remaining)") {
+                        Button("Show more (\((filtered.count - visibleLimit).formatted()) left)") {
                             visibleLimit += 180
                         }
                         .buttonStyle(.bordered)
@@ -311,6 +256,79 @@ struct CardsView: View {
         .onChange(of: store.selectedFilter) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
         .onChange(of: store.selectedCardBatch) { _, _ in visibleLimit = 180 }
         .onChange(of: store.selectedSort) { _, _ in visibleLimit = 180 }
+    }
+
+    private func countSummary(filtered: Int, pool: Int, unit: String, value: Double) -> some View {
+        Text((filtered == pool ? "\(pool.formatted()) \(unit)" : "\(filtered.formatted()) of \(pool.formatted())")
+             + (value > 0 ? " \u{00b7} \(CollectorStyle.compactMoney(value))" : ""))
+            .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var boxAndSortPills: some View {
+        // Box pill menu
+        Menu {
+            Button {
+                store.selectedCardBatch = ""
+            } label: {
+                if store.selectedCardBatch.isEmpty {
+                    Label("All boxes", systemImage: "checkmark")
+                } else {
+                    Text("All boxes")
+                }
+            }
+            Divider()
+            ForEach(store.batches, id: \.self) { batch in
+                let n = store.state.cards.filter { $0.batch == batch }.count
+                Button {
+                    store.selectedCardBatch = batch
+                } label: {
+                    if store.selectedCardBatch == batch {
+                        Label("\(batch) (\(n))", systemImage: "checkmark")
+                    } else {
+                        Text("\(batch) (\(n))")
+                    }
+                }
+            }
+        } label: {
+            controlPillLabel(
+                icon: "shippingbox",
+                text: store.selectedCardBatch.isEmpty ? "All boxes" : store.selectedCardBatch,
+                active: !store.selectedCardBatch.isEmpty
+            )
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        #endif
+
+        // Sort pill menu
+        Menu {
+            ForEach(CardSort.allCases) { s in
+                Button {
+                    store.selectedSort = s
+                } label: {
+                    if store.selectedSort == s {
+                        Label(s.label, systemImage: "checkmark")
+                    } else {
+                        Text(s.label)
+                    }
+                }
+            }
+        } label: {
+            controlPillLabel(
+                icon: "arrow.up.arrow.down",
+                text: shortSortLabel(store.selectedSort),
+                active: store.selectedSort != .scan
+            )
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        #endif
     }
 
     private func controlPillLabel(icon: String, text: String, active: Bool) -> some View {
@@ -335,16 +353,16 @@ struct CardsView: View {
 
     private func shortSortLabel(_ sort: CardSort) -> String {
         switch sort {
-        case .scan: "Scan Order"
+        case .scan: "Scan order"
         case .newest: "Newest"
-        case .value: "Highest Value"
-        case .gradingGain: "Grading Gain"
+        case .value: "Highest value"
+        case .gradingGain: "Grading gain"
         case .player: "Player"
         case .year: "Year"
-        case .grade: "Top Grade"
-        case .aiGrade: "AI Grade"
-        case .centeringBest: "Best Centring"
-        case .centeringWorst: "Worst Centring"
+        case .grade: "Top grade"
+        case .aiGrade: "AI grade"
+        case .centeringBest: "Best centring"
+        case .centeringWorst: "Worst centring"
         }
     }
 
@@ -372,11 +390,11 @@ struct CardsView: View {
                 Text("\(filtered.count) possible duplicate(s):")
                     .font(.caption.weight(.medium))
                 Spacer()
-                Button("All Rescans") { pendingBulkDecision = "rescan" }
+                Button("All rescans") { pendingBulkDecision = "rescan" }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!store.connectionStatus.isOnline)
-                Button("All Copies") { pendingBulkDecision = "copy" }
+                Button("All copies") { pendingBulkDecision = "copy" }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!store.connectionStatus.isOnline)

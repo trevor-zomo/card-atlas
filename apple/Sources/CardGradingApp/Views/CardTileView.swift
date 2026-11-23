@@ -47,6 +47,7 @@ struct CardTileView: View {
     private var aiGradePill: some View {
         if let grade = card.aiGradeNumber {
             FloatingGradePill(text: "AI \(grade)", tone: .info, systemImage: "rosette")
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel("AI grade \(grade)")
         }
     }

@@ -282,7 +282,9 @@ struct ToolsView: View {
                     scopePicker
                     Spacer(minLength: 12)
                     runEverything(blocked: blocked != nil)
+                        .fixedSize()
                 }
+                // (on a phone, and with large type, the button goes under the box and may wrap)
                 VStack(alignment: .leading, spacing: 10) {
                     scopePicker
                     runEverything(blocked: blocked != nil)
@@ -354,8 +356,8 @@ struct ToolsView: View {
             .labelsHidden()
             #if os(macOS)
             .frame(maxWidth: 220)
-            #endif
             .fixedSize()
+            #endif
         }
     }
 
@@ -379,7 +381,6 @@ struct ToolsView: View {
                 }
             }
         }
-        .fixedSize()
     }
 
     /// The menu beside a button, for the less usual way of running it.

@@ -56,30 +56,54 @@ extension JobLane {
 
 struct ActivityRowView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     let row: ActivityRow
 
     @State private var logExpanded: Bool = false
     @State private var openedLogOf: String = ""
 
+    /// On a phone, and with very large type, a row has no room for a wide button beside its
+    /// words: "Check now" and "Run now" go under them there. "Stop" and the cross are small
+    /// enough to stay where they are.
+    private var stacked: Bool {
+        sizeClass == .compact || typeSize.isAccessibilitySize
+    }
+
+    private var wideActions: [ActivityRow.Action] {
+        row.actions.filter { $0 == .checkNow || $0 == .runNow }
+    }
+
+    private var smallActions: [ActivityRow.Action] {
+        row.actions.filter { $0 == .stop || $0 == .dismiss }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // side by side where there is room; the buttons go under the text where there is not
-            // (a narrow phone, or large type)
-            ViewThatFits(in: .horizontal) {
+            if row.tone == .done {
+                // what went well is said in a line or two, and takes no more room than that
                 HStack(alignment: .center, spacing: 10) {
                     symbol
-                    words
-                    Spacer(minLength: 8)
-                    buttons
+                    (Text(row.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        + Text(row.detail.isEmpty ? "" : "   " + row.detail).font(.caption).foregroundStyle(.secondary))
+                        .lineLimit(typeSize.isAccessibilitySize ? 8 : (stacked ? 3 : 2))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("\(row.lane.title): \(row.title). \(row.detail)")
+                    Spacer(minLength: 4)
+                    buttons(row.actions)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 10) {
-                        symbol
+            } else {
+                HStack(alignment: stacked ? .top : .center, spacing: 10) {
+                    symbol
+                        .padding(.top, stacked ? 14 : 0)
+                    VStack(alignment: .leading, spacing: 8) {
                         words
-                        Spacer(minLength: 0)
+                        if stacked && !wideActions.isEmpty {
+                            buttons(wideActions)
+                        }
                     }
-                    buttons
-                        .padding(.leading, 30)
+                    Spacer(minLength: 4)
+                    buttons(stacked ? smallActions : row.actions)
                 }
             }
 
@@ -107,7 +131,7 @@ struct ActivityRowView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, row.tone == .done ? 7 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -167,12 +191,11 @@ struct ActivityRowView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(minWidth: 150, alignment: .leading)
     }
 
-    private var buttons: some View {
+    private func buttons(_ actions: [ActivityRow.Action]) -> some View {
         HStack(spacing: 6) {
-            ForEach(Array(row.actions.enumerated()), id: \.offset) { _, action in
+            ForEach(Array(actions.enumerated()), id: \.offset) { _, action in
                 switch action {
                 case .stop:
                     Button("Stop") {

@@ -82,7 +82,7 @@ struct RootNavigationView: View {
                     )
                 },
                 onUploadNewCard: { front, back in
-                    // the capture is kept on the device first, and goes to the Mac when it can take it
+                    // the capture is kept on the device first, and goes to the server when it can take it
                     let trimmed = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
                     return await store.keepCapture(
                         batch: trimmed.isEmpty ? "card-show" : trimmed,
@@ -127,7 +127,7 @@ struct RootNavigationView: View {
                     }
                 }
 
-                Section("Grading Queues") {
+                Section("Grading") {
                     Button {
                         showCardShowScanner = true
                     } label: {
@@ -157,7 +157,7 @@ struct RootNavigationView: View {
                             Image(systemName: "checkmark.seal.fill")
                                 .font(.caption)
                                 .foregroundStyle(AppColors.accent)
-                            Text("PSA Submission")
+                            Text("To send to PSA")
                                 .font(.callout)
                             Spacer()
                             if store.submissionCount > 0 {
@@ -177,39 +177,39 @@ struct RootNavigationView: View {
                     .buttonStyle(.plain)
                 }
 
-                Section("Needs Attention") {
+                Section("To look at") {
                     if !store.setAsideCards.isEmpty {
                         attentionButton(
                             count: store.setAsideCards.count,
-                            label: "Set Aside (Pull)",
+                            label: "Set aside",
                             color: AppColors.alert
                         ) { store.selectedTab = .scan }
                     }
                     if store.needsLookCount > 0 {
                         attentionButton(
                             count: store.needsLookCount,
-                            label: "Needs a Look",
+                            label: "Needs a look",
                             color: AppColors.warn
                         ) { store.showCards(filter: .review) }
                     }
                     if store.undecidedDuplicatesCount > 0 {
                         attentionButton(
                             count: store.undecidedDuplicatesCount,
-                            label: "Possible Duplicates",
+                            label: "Possible duplicates",
                             color: AppColors.warn
                         ) { store.showCards(filter: .undecided) }
                     }
                     if store.worthGradingCount > 0 {
                         attentionButton(
                             count: store.worthGradingCount,
-                            label: "Worth Grading",
+                            label: "Worth grading",
                             color: AppColors.accent
                         ) { store.showCards(filter: .worth) }
                     }
                     if store.unreadCount > 0 {
                         attentionButton(
                             count: store.unreadCount,
-                            label: "Unread Cards",
+                            label: "Not read yet",
                             color: .secondary
                         ) { store.showCards(filter: .unread) }
                     }
@@ -231,11 +231,11 @@ struct RootNavigationView: View {
                             .lineLimit(1)
                     }
                     if server.backendMode == .remote {
-                        Label("NAS Backend", systemImage: "server.rack")
+                        Label("Server on the network", systemImage: "server.rack")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : .secondary)
                     } else if server.bonjourPublished {
-                        Label("iPhone Wi-Fi Ready", systemImage: "wifi")
+                        Label("iPhone can connect", systemImage: "wifi")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(AppColors.accent)
                     }
@@ -260,7 +260,7 @@ struct RootNavigationView: View {
                             store.selectedTab = .scan
                         } label: {
                             PillBadge(
-                                text: "\(store.setAsideCards.count) Set Aside",
+                                text: "\(store.setAsideCards.count) to set aside",
                                 tone: .alert,
                                 systemImage: "tray.and.arrow.up.fill"
                             )
@@ -273,8 +273,8 @@ struct RootNavigationView: View {
                     } label: {
                         PillBadge(
                             text: store.submissionCount > 0
-                                ? "PSA Queue (\(store.submissionCount))"
-                                : "PSA Queue",
+                                ? "PSA queue (\(store.submissionCount))"
+                                : "PSA queue",
                             tone: store.submissionCount > 0 ? .good : .neutral,
                             systemImage: "checkmark.seal"
                         )
@@ -373,14 +373,14 @@ struct RootNavigationView: View {
                             Circle()
                                 .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                                 .frame(width: 7, height: 7)
-                            Text(store.connectionStatus.isOnline ? "NAS" : "Offline")
+                            Text(store.connectionStatus.isOnline ? "Connected" : "Offline")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                         }
                         .padding(.horizontal, 2)
                     }
                     .tint(.primary)
-                    .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to Server" : "Offline mode")
+                    .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to the server" : "Offline")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
@@ -396,7 +396,7 @@ struct RootNavigationView: View {
                         .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : .primary)
                     }
                     .tint(store.submissionCount > 0 ? AppColors.accent : .primary)
-                    .accessibilityLabel("PSA Submission Queue")
+                    .accessibilityLabel("PSA submission queue")
 
                     Button {
                         Task { await store.refresh() }
@@ -405,7 +405,7 @@ struct RootNavigationView: View {
                             .foregroundStyle(.primary)
                     }
                     .tint(.primary)
-                    .accessibilityLabel("Refresh Library")
+                    .accessibilityLabel("Refresh the library")
                 }
             }
         }
@@ -442,10 +442,10 @@ struct RootNavigationView: View {
             Image(systemName: "wifi.slash")
                 .foregroundStyle(AppColors.warn)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Offline \u{2014} viewing cached library")
+                Text("Offline \u{2014} this is the library as it was fetched last")
                     .font(.caption.weight(.semibold))
                 if let synced = store.lastSyncedAt {
-                    Text("Last synced \(synced.formatted(date: .abbreviated, time: .shortened))")
+                    Text("Fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

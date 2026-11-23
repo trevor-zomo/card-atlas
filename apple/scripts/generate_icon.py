@@ -152,32 +152,37 @@ def main() -> None:
     resources.mkdir(parents=True, exist_ok=True)
 
     (assets / "Contents.json").write_text(json.dumps({"info": {"author": "xcode", "version": 1}}, indent=2) + "\n")
-    (accent_set / "Contents.json").write_text(
-        json.dumps(
-            {
-                "colors": [
-                    {
-                        "color": {
-                            "color-space": "srgb",
-                            "components": {"alpha": "1.000", "blue": "0.329", "green": "0.435", "red": "0.122"},
+    # The accent colour is the app's (``AppColors.accent`` in Theme.swift), and is kept in the asset
+    # catalogue as Xcode writes it. It is only written here when there is none: making the icons
+    # anew must not put an older green in its place
+    accent_file = accent_set / "Contents.json"
+    if not accent_file.exists():
+        accent_file.write_text(
+            json.dumps(
+                {
+                    "colors": [
+                        {
+                            "color": {
+                                "color-space": "srgb",
+                                "components": {"alpha": "1.000", "blue": "0.275", "green": "0.369", "red": "0.086"},
+                            },
+                            "idiom": "universal",
                         },
-                        "idiom": "universal",
-                    },
-                    {
-                        "appearances": [{"appearance": "luminosity", "value": "dark"}],
-                        "color": {
-                            "color-space": "srgb",
-                            "components": {"alpha": "1.000", "blue": "0.573", "green": "0.722", "red": "0.310"},
+                        {
+                            "appearances": [{"appearance": "luminosity", "value": "dark"}],
+                            "color": {
+                                "color-space": "srgb",
+                                "components": {"alpha": "1.000", "blue": "0.608", "green": "0.824", "red": "0.227"},
+                            },
+                            "idiom": "universal",
                         },
-                        "idiom": "universal",
-                    },
-                ],
-                "info": {"author": "xcode", "version": 1},
-            },
-            indent=2,
+                    ],
+                    "info": {"author": "xcode", "version": 1},
+                },
+                indent=2,
+            )
+            + "\n"
         )
-        + "\n"
-    )
 
     master = draw_icon(1024, full_bleed=False)
 

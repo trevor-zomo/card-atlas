@@ -232,7 +232,6 @@ public enum Activity {
             return runningRow(job, queue: queue, disconnected: disconnected)
         }
         let finished = job.flatMap { dismissed.contains("job \($0.number) \($0.state)") ? nil : $0 }
-        let lastRun = finished.flatMap { $0.problem.isEmpty ? nil : "Last run: \($0.problem)." }
 
         if let finished, finished.isFailed {
             return ActivityRow(
@@ -251,17 +250,18 @@ public enum Activity {
                 let answer = queue.blocked.count > 1 ? "they do not answer" : "it does not answer"
                 let verb = queue.cards == 1 ? "waits" : "wait"
                 let again = queue.retryIn.map { $0 > 0 ? "Asking again in \(pause($0))." : "Asking again now." }
+                // (what the last run said of it is the same thing in more words: it is in the log)
                 return ActivityRow(
                     lane: .work, tone: .warn, systemImage: "exclamationmark.triangle.fill",
                     title: "\(cards(queue.cards)) \(verb) for \(servers) \u{2014} \(answer).",
-                    detail: [again, lastRun].compactMap { $0 }.joined(separator: " "),
+                    detail: again ?? "The scanner can go on meanwhile.",
                     actions: [.checkNow, .dismiss], log: finished?.log ?? [], signature: signature
                 )
             case .paused where !dismissed.contains(signature):
                 return ActivityRow(
                     lane: .work, tone: .quiet, systemImage: "pause.circle.fill",
                     title: "\(waitingPhrase(queue)). Automatic labelling is off.",
-                    detail: [breakdown.isEmpty ? nil : breakdown, lastRun].compactMap { $0 }.joined(separator: " \u{00b7} "),
+                    detail: breakdown,
                     actions: [.runNow, .dismiss], signature: signature
                 )
             case .queued where finished?.finishedWithProblem != true && !dismissed.contains(signature):

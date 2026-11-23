@@ -2,7 +2,7 @@ import CardGradingKit
 import ImageIO
 import SwiftUI
 
-/// The captures that are kept on the device until the Mac has taken them in: to look through,
+/// The captures that are kept on the device until the server has taken them in: to look through,
 /// to delete one, and to send them now.
 struct WaitingCapturesView: View {
     @EnvironmentObject private var store: AppStore
@@ -24,7 +24,7 @@ struct WaitingCapturesView: View {
                 .padding(16)
             }
             .background(AppColors.pageBackground)
-            .navigationTitle("Waiting to Upload")
+            .navigationTitle("Waiting to upload")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -33,7 +33,7 @@ struct WaitingCapturesView: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Upload Now") {
+                    Button("Upload now") {
                         store.uploadWaitingCaptures(retryFailed: true)
                     }
                     .disabled(store.waitingCaptures.isEmpty || store.isUploadingCaptures || !store.connectionStatus.isOnline)
@@ -50,16 +50,16 @@ struct WaitingCapturesView: View {
         let cards = store.waitingCardCount
         let text: String = {
             if captures == 0 {
-                return "Nothing is waiting: every capture is in the library on the Mac."
+                return "Nothing is waiting: every capture is in the library on the server."
             }
             let what = "\(captures) \(captures == 1 ? "capture" : "captures") with \(cards) \(cards == 1 ? "card" : "cards")"
             if store.isUploadingCaptures {
-                return "\(what). Uploading now, the oldest first: each capture leaves this list when the Mac has taken it in."
+                return "\(what). Uploading now, the oldest first: each capture leaves this list when the server has taken it in."
             }
             if !store.uploadNote.isEmpty {
                 return "\(what). \(store.uploadNote)"
             }
-            return "\(what), kept on this device until the Mac has taken them in."
+            return "\(what), kept on this device until the server has taken them in."
         }()
 
         return NoticeBanner(
