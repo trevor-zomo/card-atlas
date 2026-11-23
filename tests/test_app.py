@@ -1464,7 +1464,13 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
             identify.identity({"player": "DAVE FROST"}, {"player": "DAVE FROST", "team": "A", "card_number": "275",
                                                          "year": "1981", "brand": "FLEER"}), False, ""))
         monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
-        answers.set()                                            # the reader is back: nobody has to press anything
+        # the pauses have grown long by now; someone who asks the reader again does not have to wait them out
+        monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", 3600.0)
+        card_app._try_again_in(3600.0)
+        answers.set()                                            # the reader is back
+        address = f"http://127.0.0.1:{server.server_address[1]}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        assert call(address + "/api/reader?refresh=1")[1]["reachable"] is True
         for _ in range(100):
             if not card_app.queue_state()["waiting"]["read"] and card_app.running(app.WORK_LANE) is None:
                 break
@@ -1479,6 +1485,7 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
         assert [line for line in second.log if line.startswith("To set aside")] == [
             "To set aside: card 2 of 3 Dave Frost #275, card 3 of 3 Dave Frost #275"]
     finally:
+        server.shutdown()
         server.server_close()
 
 

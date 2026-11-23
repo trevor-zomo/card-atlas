@@ -1594,6 +1594,18 @@ class CardApp:
             except Exception:   # noqa: BLE001 - the next go is tried all the same
                 traceback.print_exc()
 
+    def asked_again(self, server: dict) -> dict:
+        """What was found of a model server that someone had asked again; returns it.
+
+        When it answers, the cards that wait for it are tried now: not when their pause is over.
+        """
+        with self._pipeline_lock:
+            pending = self._retry_at is not None
+        if server.get("reachable") and pending:
+            self._retry_pause = PIPELINE_RETRY_SECONDS or 0.0
+            self._try_again_in(0)
+        return server
+
     def _try_again_in(self, seconds: float | None) -> None:
         """Have the cards that wait tried again by themselves in so many seconds; with None, not at all."""
         with self._pipeline_lock:
@@ -2486,11 +2498,13 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._send(app.guide()[0], "application/json")
                 elif url.path == "/api/reader":
                     # with ?refresh=1 the card reader is asked now; without, this is what was found last
-                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
-                    self._json(app.reader_state(refresh=asked not in ("", "0", "false", "no")))
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
+                        "", "0", "false", "no")
+                    self._json(app.asked_again(app.reader_state(refresh=True)) if asked else app.reader_state())
                 elif url.path == "/api/grader":
-                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower()
-                    self._json(app.grader_state(refresh=asked not in ("", "0", "false", "no")))
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
+                        "", "0", "false", "no")
+                    self._json(app.asked_again(app.grader_state(refresh=True)) if asked else app.grader_state())
                 elif url.path == "/api/scanners":
                     self._json(app.list_scanners())
                 elif url.path == "/api/failed_scans":
