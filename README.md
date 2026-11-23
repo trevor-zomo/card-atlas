@@ -69,14 +69,34 @@ card-grading-app --library ./my_cards
 card-grading-app --library ./my_cards --lan --no_browser
 ```
 
-This opens the local web app at `http://localhost:8765`. `--lan` listens on `0.0.0.0`, `--token <secret>` asks for a bearer token, and `--url` names the model server that reads the cards for a library that has not set one of its own (see [Settings](#settings)).
+This opens the local web app at `http://localhost:8765`. `--lan` listens on `0.0.0.0`, `--token <secret>` asks for a bearer token, and `--url` and `--grader-url` name the model servers that read and grade the cards for a library that has not set its own (see [Settings](#settings)).
+
+### On a server (Docker)
+
+The app also runs as a container on a small server that is always on, with the library on its disk, so that the Mac, the phone and any browser work on the same cards:
+
+```bash
+./scripts/deploy_nas.sh          # packs the source, builds the image on the NAS and starts it (port 8765)
+```
+
+The image carries SANE, and the container is on the host's network (`docker-compose.yml`), so the server itself finds the card scanner on Wi-Fi and drives its feeder: **Scan feeder** works from whichever device has the app open. `CARD_GRADING_SCANNER_IP` names the scanner where it is not found by asking around.
+
+### Scanning does not wait for the models
+
+The app does two things at a time, each in a lane of its own:
+
+- **The scanner.** *Scan feeder*, a folder of scans and an upload from the phone bring cards in. That job ends as soon as the cards are cropped and in the library, and the next stack can go through at once.
+- **Label & score.** Behind the scenes, every card that waits is measured (centring, corners, borders), read by the vision model, held against its set, priced, listed when it is to be set aside, and graded by the AI grader. It starts by itself when cards come in, takes the stack that was scanned last first, and lets the AI grading (the slowest step) give way to a stack that comes in meanwhile.
+
+Cards that wait for a model server that does not answer are tried again by themselves (after a minute, then at growing pauses), also after the app was started again. The page and the apps say how many cards wait for what, and why. The tools of **Tools** run in the second lane too, one at a time.
 
 ### Web App Views
 
 The top bar shows how many cards the library holds and what they are worth (a rescan is no further card), and a pill for everything that needs doing: *set aside*, *PSA queue*, *needs look*, *duplicates?*, *unread*.
 
-- **Scan** — Pick a box and press **Scan feeder** (or import a folder under *More options*, where the scanner, the resolution, *Full scan area*, *Flip fronts*, *Second look* and *Fronts only* are). Under the button the page says whether the card reader answers, with **Check again**. A scan whose cards cannot be read still adds them, and its job ends as a warning that says how many cards were not read. Below:
-  - **N cards not read yet**, with **Read them now**, while cards are unread and no job runs. A scan also reads the unread cards of every other box.
+At the top of every view an activity strip says what the app is doing: a **Scanner** row (how many cards have left the feeder, then what was added) and a **Label & score** row (the step that the cards are at and how far, or how many cards wait and why, with **Try now** / **Run now**). Each row has its own **Stop**.
+
+- **Scan** — Pick a box and press **Scan feeder** (or import a folder under *More options*, where the scanner, the resolution, *Full scan area*, *Flip fronts*, *Second look* and *Fronts only* are). The button is only held back by another scan: the next stack can go in while the last one is being read. Under it the page says whether the card reader answers, with **Check again**, and **Label and score new cards automatically** switches the second lane's own start on and off. Below:
   - **Measure them again**, when cards were measured before the corners of the front were counted.
   - **Saved scans waiting to retry**: the pages of a load that was interrupted, so that the cards need not be fed again.
   - **Set aside**: the cards to pull from the stack, each with its place in it, and **All done**.
@@ -84,7 +104,7 @@ The top bar shows how many cards the library holds and what they are worth (a re
   - **Last stack**.
 - **Cards** — Search by player, `#card_number`, team, position, year, maker, category, rarity or note; filter by box, by set and by state (*To set aside*, *PSA submit queue*, *Closer look*, *Marked to evaluate*, *Needs a look*, *Possible duplicates*, *Kept apart*, *Not read yet*, *Not identified*, *Looks like a 9 or 10*, *Not measured*, *Worth grading*, *Pays only in a top grade*, *On the watchlist*, *Has prices*, *Passed*, *Rescans* and more); sort by scan order, newest stack, value, gain from grading, player, year, grade, or centring (best or worst first). With the *PSA submit queue* filter a bar adds up the cards that are marked to be sent in (fees, ungraded value, graded value as each card is judged, and what is left) and exports them as a CSV.
 - **Sets** — Set completion, extra copies, what the set is worth, card numbers that are not in the set, and the missing cards as a want list (copy or download CSV), with a filter into **Cards** for each.
-- **Tools** — Pick a box (or *All boxes*) at the top, then **Read the cards** (*Read, check and price*, *Only read the cards*, and the **Card reader**: its address, its model and whether it answers), **Prices and grading** (the three amounts of the settings, the price look-up, SportsCardsPro / PriceCharting CSV import and API), **Condition** (measure, or re-measure every card) and **Backup**.
+- **Tools** — **Label & score** lists the four steps that every card goes through, in their order: **Measure**, **Read**, **Price**, **AI grade**. Each says what it does, how many cards are done and how many wait, and whether the model server that it needs answers; each has a button that runs it on the waiting cards and one that does all cards again (pressed twice). **Run everything now** runs them all, on the box picked at the top or on all boxes. Below it: **Model servers** (the card reader and the AI grader: address, model, whether they answer), **Grading rules** (the three amounts of the settings), **Price data** (SportsCardsPro / PriceCharting CSV import and API) and **Library** (backup).
 
 Clicking a card opens its drawer: both sides (click for full resolution; turn by 90° or 180°, swap front and back), the **Centring** view that draws the measured borders on the front, **Triage** (*Evaluate*, *PSA Submit*, *Pass*), the four corners magnified with how many of the front's corners a scan showed, the centring balance against PSA's limits, the **Value & Profit Ladder**, the notices (set aside, what the scan says, what was read, worth grading or why nothing is said of it, closer look, prices), your own grade (keys `1`–`9`, `0` for 10, `←`/`→` to step), the card's details and prices to edit (a corrected identity is looked up in `prices.db` at once), re-measure, and delete.
 
@@ -137,8 +157,9 @@ vllm serve Qwen/Qwen2.5-VL-7B-Instruct --served-model-name card-reader --port 80
 
 - Automatically orients upright fronts and backs (learning feeder orientation from the first cards of a stack to reduce VLM calls), extracts player, team, position, year, maker, and card number, and builds a canonical `card_code` (e.g. `1981-FLEER-371-NICOSIA`).
 - Cross-checks identities against `checklist.csv` / `prices.db` to correct near-miss OCR spellings, distinguish team/checklist cards, and route `mini`-sized cards to `<MAKER> MINI` sets.
+- A card that the checklist cannot place by itself is held against the set of its stack. Older cards print no year and name the maker by its initials (`T.C.G.`), and a card of rookie stars, league leaders, a team or a checklist has no one player to find its set by. When four in five of the cards of its feeder load that have a code are of one set, such a card is that set's card of its number, provided that the set's list agrees with what was read.
 - Flags watchlist matches (`watchlist.csv`, seeded with notable players on first run). Manual edits in the web app set `read_by = hand` so future `--redo` runs preserve your corrections.
-- In the app, the reader's address and model are settings of the library (**Tools → Card reader**). Before a job reads, the reader is asked whether it is there (`/v1/models`, two seconds): when it is not, nothing is sent to it, the checking and pricing are done all the same, and the job says how many cards were left unread. They are read by the next scan, or with **Read them now**.
+- In the app, the reader's address and model are settings of the library (**Tools → Model servers**). Before a job reads, the reader is asked whether it is there (`/v1/models`, two seconds): when it is not, nothing is sent to it, the checking and pricing are done all the same, and the job says how many cards were left unread. They wait, and are read by themselves once the reader answers again.
 
 ## Condition & Centring Estimation
 
@@ -176,10 +197,11 @@ A library keeps its settings in `<library>/settings.json`; the app's **Scan** an
 | `fee` | `25` | What grading one card costs ($) |
 | `min_gain` | `50` | The least that grading has to earn for a card to be worth grading ($) |
 | `keep_value` | `5` | A card is set aside when it sells for at least this as it is ($) |
-| `auto` | `true` | After a scan, read the cards that are not read yet (of every box), check them against their sets and price them |
-| `notify` | `true` | Notify on this Mac when there are cards to set aside |
+| `auto` | `true` | Label and score cards by itself: read the cards that are not read yet (of every box), check them against their sets, price them and have the AI grader grade them. Without it a scan only measures its cards, and the rest waits for **Run everything now** |
+| `notify` | `true` | Notify on the Mac that runs the app when there are cards to set aside (a server that is no Mac cannot) |
 | `reader_url` | the app's `--url` (`http://localhost:8001`) | Address of the model server that reads the cards; several, separated by commas, share the work |
 | `reader_model` | `card-reader` | The model that the server offers |
+| `grader_url` | the app's `--grader-url` | Address of the AI grader (the ConvNeXt-V2 model that gives a card its odds of every PSA grade) |
 
 ## Catalogue Schema (`cards.csv`)
 
@@ -205,6 +227,15 @@ A library keeps its settings in `<library>/settings.json`; the app's **Scan** an
 ruff check src tests
 pytest
 ```
+
+To look at the app in every state without a scanner or a model server, and without touching a real library:
+
+```bash
+python scripts/pretend_server.py --clone /tmp/pretend_cards --port 8770   # a copy of ./my_cards, pretend scanner and models
+python scripts/page_shot.py "http://localhost:8770/#tools" tools.png --width 390 --full   # the page at phone width
+```
+
+`<clone>/pretend.json` switches the pretend card reader and AI grader on and off and sets how long a scan and a read take, while the app runs.
 
 ## Project Layout
 
