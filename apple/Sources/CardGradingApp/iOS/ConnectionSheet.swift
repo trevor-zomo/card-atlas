@@ -24,22 +24,22 @@ struct ConnectionSheet: View {
                             .foregroundStyle(store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(store.connectionStatus.isOnline ? "Connected to the server" : "Offline")
-                                .font(.headline)
+                                .font(.heading)
                             Text(store.serverURLString)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+                                .font(.note.monospaced())
+                                .foregroundStyle(AppColors.muted)
                         }
                         Spacer()
                         Button("Refresh") {
                             Task { await store.refresh() }
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.tonal)
                         .controlSize(.small)
                     }
                     if let synced = store.lastSyncedAt {
                         Text("Library fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
                     }
                 } header: {
                     Text("Status")
@@ -50,8 +50,8 @@ struct ConnectionSheet: View {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Looking for the server on the Wi-Fi\u{2026}")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+                                .font(.reading)
+                                .foregroundStyle(AppColors.muted)
                         }
                     } else {
                         ForEach(discovery.servers) { server in
@@ -62,11 +62,11 @@ struct ConnectionSheet: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(server.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
+                                            .font(.item.weight(.semibold))
+                                            .foregroundStyle(AppColors.ink)
                                         Text("\(server.url.absoluteString)" + (server.libraryName.isEmpty ? "" : " \u{00b7} \(server.libraryName)"))
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
+                                            .font(.note.monospaced())
+                                            .foregroundStyle(AppColors.muted)
                                     }
                                     Spacer()
                                     if store.serverURLString == server.url.absoluteString && store.connectionStatus.isOnline {
@@ -74,7 +74,7 @@ struct ConnectionSheet: View {
                                             .foregroundStyle(AppColors.good)
                                     } else {
                                         Text("Connect")
-                                            .font(.caption.weight(.semibold))
+                                            .font(.note.weight(.semibold))
                                             .foregroundStyle(AppColors.accent)
                                     }
                                 }
@@ -86,7 +86,7 @@ struct ConnectionSheet: View {
                         Text("Found on the Wi-Fi")
                         Spacer()
                         Button("Look again") { discovery.start() }
-                            .font(.caption)
+                            .font(.note)
                     }
                 } footer: {
                     Text("A server on the home Wi-Fi shows up here by itself. Away from home, connect over Tailscale with the address below.")
@@ -118,12 +118,12 @@ struct ConnectionSheet: View {
                             manualURL = AppStore.defaultNASServerURL
                             Task { await connectManual() }
                         }
-                        .font(.caption)
+                        .font(.note)
                     }
 
                     if let statusBanner {
                         Text(statusBanner)
-                            .font(.caption)
+                            .font(.note)
                             .foregroundStyle(statusIsError ? AppColors.alert : AppColors.good)
                     }
                 }
@@ -132,13 +132,13 @@ struct ConnectionSheet: View {
                     HStack {
                         Text("Cards kept on this device")
                         Spacer()
-                        Text("\(store.keptCards.count.formatted())").foregroundStyle(.secondary)
+                        Text("\(store.keptCards.count.formatted())").foregroundStyle(AppColors.muted)
                     }
                     HStack {
                         Text("Pictures kept on this device")
                         Spacer()
                         Text("\(store.cacheStats.cachedImages.formatted()) (\(store.cacheStats.formattedSize))")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColors.muted)
                     }
 
                     if let prog = store.prefetchProgress {
@@ -146,11 +146,11 @@ struct ConnectionSheet: View {
                             ProgressView(value: Double(prog.done), total: Double(max(1, prog.total)))
                             HStack {
                                 Text("Fetching pictures: \(prog.done.formatted()) of \(prog.total.formatted())")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(.note)
+                                    .foregroundStyle(AppColors.muted)
                                 Spacer()
                                 Button("Stop") { store.cancelPrefetch() }
-                                    .font(.caption)
+                                    .font(.note)
                             }
                         }
                     } else {

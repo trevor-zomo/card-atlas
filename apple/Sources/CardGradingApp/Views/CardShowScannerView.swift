@@ -98,10 +98,10 @@ struct CardShowScannerView: View {
                     if let quad = activeQuad, quad.count == 4 {
                         CardShowQuadShape(points: quad, size: geo.size)
                             .stroke(
-                                AppColors.accent,
+                                AppColors.stageAccent,
                                 style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round)
                             )
-                            .shadow(color: AppColors.accent.opacity(0.75), radius: 10)
+                            .shadow(color: AppColors.stageAccent.opacity(0.6), radius: 8)
                     } else {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(
@@ -178,21 +178,21 @@ struct CardShowScannerView: View {
                 VStack(spacing: 12) {
                     ZStack {
                         Circle()
-                            .fill(AppColors.accent.opacity(0.16))
+                            .fill(Color.white.opacity(0.10))
                             .frame(width: 68, height: 68)
                         Image(systemName: camera.permissionDenied ? "camera.badge.ellipsis" : "cpu.fill")
-                            .font(.system(size: 28, weight: .semibold))
-                            .foregroundStyle(AppColors.accent)
+                            .font(.title.weight(.semibold))
+                            .foregroundStyle(AppColors.stageAccent)
                     }
                     Text(camera.permissionDenied
                          ? "Camera Permission Required"
                          : "100% Offline Card-Show Scanner")
-                        .font(.title3.weight(.bold))
+                        .font(.sectionTitle)
                         .foregroundStyle(.white)
                     Text(camera.permissionDenied
                          ? "Enable camera access in Settings, or pick a card photo below to test on-device Vision matching."
                          : "Live camera unavailable on Simulator. Pick any card photo below to test Apple Neural Engine FeaturePrint & OCR matching.")
-                        .font(.callout)
+                        .font(.reading)
                         .foregroundStyle(.white.opacity(0.70))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
@@ -213,16 +213,12 @@ struct CardShowScannerView: View {
                         camera.toggleTorch()
                     } label: {
                         Image(systemName: camera.torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.item.weight(.semibold))
                             .foregroundStyle(camera.torchOn ? Color.black : Color.white)
-                            .frame(width: 34, height: 34)
-                            .background(
-                                camera.torchOn ? AppColors.gold : Color.black.opacity(0.68),
-                                in: Circle()
-                            )
-                            .overlay {
-                                Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
-                            }
+                            .frame(width: 36, height: 36)
+                            // (lit: the control turned round, white with a dark symbol)
+                            .background(camera.torchOn ? Color.white : Color.clear, in: Circle())
+                            .stageGlass(in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -235,31 +231,26 @@ struct CardShowScannerView: View {
 
             if needsIndexing && !isIndexingNow {
                 HStack(spacing: 8) {
-                    Image(systemName: "bolt.shield.fill")
-                        .font(.caption)
-                        .foregroundStyle(AppColors.gold)
+                    StatusDot(tone: .warn)
                     Text("\(indexStats.totalCachedCount - indexStats.indexedCount) cached cards not visually indexed yet")
-                        .font(.caption2.weight(.medium))
+                        .font(.fine.weight(.medium))
                         .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Index Offline Prints") {
                         Task { await runOfflineIndexing() }
                     }
-                    .font(.caption2.weight(.bold))
+                    .font(.fine.weight(.bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(AppColors.gold, in: Capsule())
+                    .background(Color.white, in: Capsule())
                     .foregroundStyle(.black)
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(AppColors.gold.opacity(0.45), lineWidth: 0.75)
-                }
+                .stageGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
     }
@@ -271,15 +262,11 @@ struct CardShowScannerView: View {
                     Image(systemName: "photo.on.rectangle")
                         .font(.title3)
                     Text("Photos")
-                        .font(.caption2.weight(.semibold))
+                        .font(.fine.weight(.semibold))
                 }
                 .foregroundStyle(.white)
-                .frame(width: 60, height: 54)
-                .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
-                }
+                .frame(width: 62, height: 56)
+                .stageGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
 
             Spacer()
@@ -289,11 +276,12 @@ struct CardShowScannerView: View {
                 Task { await captureAndAnalyzeFromCamera() }
             } label: {
                 ZStack {
+                    // (the shutter is white; it is the accent once a card is held in the frame)
                     Circle()
-                        .strokeBorder(camera.isCardLocked ? AppColors.good : Color.white, lineWidth: 4)
+                        .strokeBorder(camera.isCardLocked ? AppColors.stageAccent : Color.white, lineWidth: 4)
                         .frame(width: 72, height: 72)
                     Circle()
-                        .fill(isScanning ? AppColors.gold : (camera.isCardLocked ? AppColors.good : Color.white))
+                        .fill(isScanning ? Color.white : (camera.isCardLocked ? Color(hex: 0x5863F2) : Color.white))
                         .frame(width: 58, height: 58)
                     if isScanning {
                         ProgressView()
@@ -320,18 +308,15 @@ struct CardShowScannerView: View {
                     Image(systemName: autoScanEnabled ? "bolt.circle.fill" : "bolt.circle")
                         .font(.title3)
                     Text(autoScanEnabled ? "Auto On" : "Auto")
-                        .font(.caption2.weight(.semibold))
+                        .font(.fine.weight(.semibold))
                 }
                 .foregroundStyle(autoScanEnabled ? Color.black : Color.white)
-                .frame(width: 60, height: 54)
+                .frame(width: 62, height: 56)
                 .background(
-                    autoScanEnabled ? AppColors.accentProminent : Color.black.opacity(0.68),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    autoScanEnabled ? Color.white : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
-                }
+                .stageGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(!camera.cameraAvailable)
@@ -428,23 +413,23 @@ struct CardShowScannerView: View {
     }
 
     private var macHeaderBar: some View {
-        SectionCard(padding: 14, spacing: 10) {
+        SectionCard(spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(AppColors.accent.opacity(0.14))
+                        .fill(AppColors.accentSoft)
                         .frame(width: 44, height: 44)
-                    Image(systemName: "viewfinder.circle.fill")
+                    Image(systemName: "viewfinder")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(AppColors.accent)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Card-Show Offline Scanner")
-                        .font(.title3.weight(.bold))
+                        .font(.sectionTitle)
                     Text("100% on-device Apple Vision OCR + Neural Engine FeaturePrint matching against your cached library & set checklists.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
 
                 Spacer(minLength: 8)
@@ -458,8 +443,7 @@ struct CardShowScannerView: View {
                 } label: {
                     Label("Choose Card Image\u{2026}", systemImage: "photo.badge.magnifyingglass")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.accent)
+                .buttonStyle(.primary)
                 .disabled(isScanning)
 
                 if needsIndexing {
@@ -468,7 +452,7 @@ struct CardShowScannerView: View {
                     } label: {
                         Label("Index Offline Prints", systemImage: "cpu")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .disabled(isIndexingNow)
                 } else if indexStats.totalCachedCount > 0 {
                     Button {
@@ -476,7 +460,7 @@ struct CardShowScannerView: View {
                     } label: {
                         Label("Rebuild Prints", systemImage: "arrow.triangle.2.circlepath")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .disabled(isIndexingNow)
                 }
 
@@ -486,7 +470,7 @@ struct CardShowScannerView: View {
                     } label: {
                         Label("Test Cached Card", systemImage: "sparkles")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .disabled(isScanning)
                 }
 
@@ -498,8 +482,8 @@ struct CardShowScannerView: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text("Running Vision\u{2026}")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .font(.note.weight(.medium))
+                            .foregroundStyle(AppColors.muted)
                     }
                 }
             }
@@ -509,11 +493,11 @@ struct CardShowScannerView: View {
     private var macStageCard: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(AppColors.stageBackground)
+                .fill(isDropTargeted ? AppColors.accentSoft : AppColors.panelBackground)
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(
-                    isDropTargeted ? AppColors.accent : AppColors.stageBorder,
-                    style: StrokeStyle(lineWidth: isDropTargeted ? 2.5 : 1, dash: isDropTargeted ? [] : [8, 6])
+                    isDropTargeted ? AppColors.accent : AppColors.hairlineStrong,
+                    style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: isDropTargeted ? [] : [5, 4])
                 )
 
             if let data = lastScannedImageData, let img = NSImage(data: data) {
@@ -528,7 +512,7 @@ struct CardShowScannerView: View {
                                     GeometryReader { geo in
                                         MacQuadShape(points: quad, size: geo.size)
                                             .stroke(
-                                                AppColors.accent,
+                                                AppColors.stageAccent,
                                                 style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
                                             )
                                     }
@@ -539,40 +523,36 @@ struct CardShowScannerView: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("On-Device Vision Telemetry")
-                            .font(.headline)
-                            .foregroundStyle(.white)
+                            .font(.heading)
+                            .foregroundStyle(AppColors.ink)
 
                         if let result = scanResult {
                             FlowLayout(spacing: 6) {
-                                FloatingGradePill(
-                                    text: "\(result.processingMs) ms",
-                                    tone: .good,
-                                    systemImage: "bolt.fill"
-                                )
+                                PillBadge(text: "\(result.processingMs) ms", tone: .neutral, systemImage: "bolt.fill", compact: true)
                                 if !result.extractedYear.isEmpty {
-                                    FloatingGradePill(text: result.extractedYear, tone: .info)
+                                    PillBadge(text: result.extractedYear, tone: .neutral, compact: true)
                                 }
                                 if !result.extractedBrand.isEmpty {
-                                    FloatingGradePill(text: result.extractedBrand, tone: .gold)
+                                    PillBadge(text: result.extractedBrand, tone: .neutral, compact: true)
                                 }
                                 if !result.extractedCardNumber.isEmpty {
-                                    FloatingGradePill(text: "#\(result.extractedCardNumber)", tone: .good)
+                                    PillBadge(text: "#\(result.extractedCardNumber)", tone: .neutral, compact: true)
                                 }
                                 if result.detectedQuadNormalized != nil {
-                                    FloatingGradePill(text: "Card Quad Locked", tone: .good, systemImage: "viewfinder")
+                                    PillBadge(text: "Card Quad Locked", tone: .good, systemImage: "viewfinder", compact: true)
                                 }
                             }
 
                             if !result.extractedPlayer.isEmpty {
                                 Text("OCR Player: \(result.extractedPlayer)")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.92))
+                                    .font(.item.weight(.semibold))
+                                    .foregroundStyle(AppColors.ink)
                             }
 
                             if !result.recognizedLines.isEmpty {
                                 Text("Raw OCR: \(result.recognizedLines.prefix(6).joined(separator: " \u{00b7} "))")
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.62))
+                                    .font(.note)
+                                    .foregroundStyle(AppColors.muted)
                                     .lineLimit(3)
                             }
                         }
@@ -580,8 +560,8 @@ struct CardShowScannerView: View {
                         Spacer(minLength: 4)
 
                         Text("Drop another card photo here anytime to test instant offline lookup.")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.5))
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -589,14 +569,14 @@ struct CardShowScannerView: View {
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: isDropTargeted ? "viewfinder.circle.fill" : "photo.badge.arrow.down")
-                        .font(.system(size: 36, weight: .semibold))
-                        .foregroundStyle(isDropTargeted ? AppColors.accent : .white.opacity(0.65))
+                        .font(.largeTitle.weight(.medium))
+                        .foregroundStyle(isDropTargeted ? AppColors.accent : AppColors.muted)
                     Text(isDropTargeted ? "Drop card photo to scan offline" : "Drag & Drop Any Trading Card Photo")
-                        .font(.headline)
-                        .foregroundStyle(.white)
+                        .font(.heading)
+                        .foregroundStyle(AppColors.ink)
                     Text("Runs native Apple Vision OCR, quadrilateral detection, border centering preview, and Neural Engine FeaturePrint matching completely offline.")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 460)
                 }
@@ -683,32 +663,34 @@ struct CardShowScannerView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "books.vertical.fill")
-                    .font(.caption2)
+                    .font(.fine)
                 Text(sets.isEmpty
                     ? "No set lists on this device"
                     : (current.map { "Looking through \($0.title)" } ?? "Looking through: any set"))
-                    .font(.caption.weight(.semibold))
+                    .font(.note.weight(.semibold))
                     .lineLimit(1)
                 if !sets.isEmpty {
                     Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.bold))
+                        .font(.fine.weight(.bold))
+                        .imageScale(.small)
+                        .opacity(0.55)
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
             #if os(iOS)
             .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.68), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(
-                    current == nil ? Color.white.opacity(0.18) : AppColors.gold.opacity(0.7),
-                    lineWidth: 0.75
-                )
-            }
+            .stageGlass(in: Capsule())
+            #else
+            .foregroundStyle(AppColors.ink)
+            .background(AppColors.chipBackground, in: Capsule())
+            .contentShape(Capsule())
             #endif
         }
+        .buttonStyle(.plain)
         #if os(macOS)
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
         .fixedSize()
         #endif
         .disabled(sets.isEmpty)
@@ -729,12 +711,13 @@ struct CardShowScannerView: View {
             // the colour says "yours" or "missing" only of a card that the photo or the owner settled on
             let settled = match.confidence == .sure || match.confidence == .likely
                 || !match.answer.contains { $0.id == chosen.id }
-            let tint: Color = switch ownership {
-            case .owned where settled: AppColors.good
-            case .missing where settled: AppColors.gold
-            default: AppColors.info
+            // (green: a card that is yours; gold: one that a set of yours is missing)
+            let tone: BadgeTone? = switch ownership {
+            case .owned where settled: .good
+            case .missing where settled: .gold
+            default: nil
             }
-            SectionCard(tint: tint, padding: 15, spacing: 10) {
+            SectionCard(tone: tone, padding: 16, spacing: 10) {
                 GuideResultCard(
                     match: match,
                     chosenId: $chosenCandidateId,
@@ -758,8 +741,8 @@ struct CardShowScannerView: View {
     private func addToLibraryRow(primary: Bool) -> some View {
         if let keptNote {
             Label(keptNote, systemImage: "tray.and.arrow.down.fill")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(AppColors.accent)
+                .font(.note.weight(.medium))
+                .foregroundStyle(AppColors.good)
                 .fixedSize(horizontal: false, vertical: true)
         } else if let imageData = lastScannedImageData, let onUploadNewCard {
             Button {
@@ -782,23 +765,10 @@ struct CardShowScannerView: View {
                     Text(isUploadingNewCard
                         ? "Saving\u{2026}"
                         : (backPhotoData == nil ? "Add to Library" : "Add to Library (Front and Back)"))
-                        .font(.subheadline.weight(.semibold))
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(
-                    primary ? AppColors.accentProminent : AppColors.chipBackground,
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                )
-                .foregroundStyle(primary ? AppColors.onAccent : Color.primary)
-                .overlay {
-                    if !primary {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-                    }
-                }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(primary ? AppButtonStyle.primary : AppButtonStyle.tonal)
             .disabled(isUploadingNewCard)
         }
     }
@@ -839,31 +809,34 @@ struct CardShowScannerView: View {
     private var neuralIndexPill: some View {
         Group {
             if let progress = indexingProgress {
-                FloatingGradePill(
-                    text: "Indexing \(progress.done)/\(progress.total)",
-                    tone: .gold,
-                    systemImage: "cpu.fill"
-                )
+                indexPill("Indexing \(progress.done)/\(progress.total)", tone: .accent)
             } else if indexStats.indexedCount > 0 && !needsIndexing {
-                FloatingGradePill(
-                    text: "Offline Ready \u{00b7} \(indexStats.indexedCount) prints",
-                    tone: .good,
-                    systemImage: "cpu.fill"
-                )
+                indexPill("Offline Ready \u{00b7} \(indexStats.indexedCount) prints", tone: .good)
             } else if indexStats.totalCachedCount > 0 {
-                FloatingGradePill(
-                    text: "Offline \(indexStats.indexedCount)/\(indexStats.totalCachedCount) prints",
-                    tone: .warn,
-                    systemImage: "cpu"
-                )
+                indexPill("Offline \(indexStats.indexedCount)/\(indexStats.totalCachedCount) prints", tone: .warn)
             } else {
-                FloatingGradePill(
-                    text: "Offline OCR Ready",
-                    tone: .info,
-                    systemImage: "text.viewfinder"
-                )
+                indexPill("Offline OCR Ready", tone: .neutral)
             }
         }
+    }
+
+    /// How the offline index stands, as a dot and a few words: over the camera on the phone, in
+    /// the header on the Mac.
+    private func indexPill(_ text: String, tone: BadgeTone) -> some View {
+        #if os(iOS)
+        HStack(spacing: 6) {
+            StatusDot(tone: tone)
+            Text(text)
+                .font(.fine.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .stageGlass(in: Capsule())
+        #else
+        PillBadge(text: text, tone: tone, compact: true)
+        #endif
     }
 
     // MARK: - Instant Floating Collector HUD Card
@@ -878,13 +851,13 @@ struct CardShowScannerView: View {
             return topMatch?.card
         }()
 
-        let accentTint: Color = switch result.ownershipStatus {
-        case .owned: AppColors.good
-        case .missingFromSet: AppColors.gold
-        case .notInLibrary: AppColors.info
+        let tone: BadgeTone? = switch result.ownershipStatus {
+        case .owned: .good
+        case .missingFromSet: .gold
+        case .notInLibrary: nil
         }
 
-        return SectionCard(tint: accentTint, padding: 15, spacing: 12) {
+        return SectionCard(tone: tone, padding: 16, spacing: 12) {
             // Top Status Row
             HStack(alignment: .center, spacing: 8) {
                 ownershipBadge(result.ownershipStatus)
@@ -900,7 +873,7 @@ struct CardShowScannerView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppColors.muted)
                 }
                 .buttonStyle(.plain)
             }
@@ -926,8 +899,8 @@ struct CardShowScannerView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Text("Also similar:")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.fine.weight(.semibold))
+                            .foregroundStyle(AppColors.muted)
                         ForEach(result.matches.dropFirst().prefix(3)) { alt in
                             Button {
                                 onSelectOwnedCard?(alt.card)
@@ -951,13 +924,9 @@ struct CardShowScannerView: View {
                         onSelectOwnedCard(ownedCard)
                     } label: {
                         Label("Open Card", systemImage: "rectangle.portrait.and.arrow.right")
-                            .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(AppColors.accentProminent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .foregroundStyle(.white)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.primary)
                 }
 
                 addToLibraryRow(primary: resolvedOwnedCard == nil || onSelectOwnedCard == nil)
@@ -965,13 +934,13 @@ struct CardShowScannerView: View {
 
             if store.guideMatcher == nil {
                 Text("No set lists on this device: it only knows your own cards. Connect to the server once to fetch the lists (Tools).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let note = guideMatch?.note, !note.isEmpty {
                 Text(note)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -982,21 +951,21 @@ struct CardShowScannerView: View {
         switch status {
         case .owned(let count, _):
             PillBadge(
-                text: "OWNED (\(count) \(count == 1 ? "copy" : "copies"))",
+                text: "Owned (\(count) \(count == 1 ? "copy" : "copies"))",
                 tone: .good,
-                systemImage: "checkmark.seal.fill",
+                systemImage: "checkmark.circle.fill",
                 solid: true
             )
         case .missingFromSet:
             PillBadge(
-                text: "MISSING FROM SET!",
+                text: "Missing from set!",
                 tone: .gold,
                 systemImage: "star.fill",
                 solid: true
             )
         case .notInLibrary:
             PillBadge(
-                text: "NEW TO COLLECTION",
+                text: "New to collection",
                 tone: .neutral,
                 systemImage: "sparkles"
             )
@@ -1015,43 +984,38 @@ struct CardShowScannerView: View {
             HStack(alignment: .top, spacing: 12) {
                 if !card.frontFile.isEmpty {
                     ZStack {
-                        AppColors.stageBackground
+                        AppColors.raisedBackground
                         CachedCardImage(
                             relativePath: card.frontFile,
                             width: 120,
                             version: store.imageVersions[card.cardId] ?? 0,
-                            contentMode: .fit,
-                            darkStage: true
+                            contentMode: .fit
                         )
-                        .padding(2)
+                        .padding(3)
                     }
                     .frame(width: 56, height: 78)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(AppColors.stageBorder, lineWidth: 0.75)
-                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(CardLogic.displayTitle(card))
-                        .font(.headline)
+                        .font(.heading)
                         .lineLimit(1)
 
                     Text(CardLogic.displaySubtitle(card))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.item)
+                        .foregroundStyle(AppColors.muted)
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
                         PillBadge(
                             text: "\(Int((match.score * 100).rounded()))% match",
-                            tone: match.score >= 0.75 ? .good : .info,
+                            tone: match.score >= 0.75 ? .good : .neutral,
                             compact: true
                         )
                         Text(match.matchReason)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
                             .lineLimit(1)
                     }
                 }
@@ -1068,14 +1032,14 @@ struct CardShowScannerView: View {
                 hudMetricPill(
                     title: "PSA 9",
                     value: psa9Price > 0 ? CollectorStyle.compactMoney(psa9Price) : "\u{2014}",
-                    tint: psa9Price > 0 ? AppColors.accent : .secondary
+                    tint: psa9Price > 0 ? AppColors.ink : AppColors.muted
                 )
                 if let lr = storedLR {
                     let centeringText = storedTB.map { "\(lr) \u{00b7} \($0)" } ?? lr
                     hudMetricPill(
                         title: "Centering",
                         value: centeringText,
-                        tint: AppColors.info
+                        tint: AppColors.ink
                     )
                 }
             }
@@ -1091,28 +1055,28 @@ struct CardShowScannerView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             Text(result.extractedPlayer.isEmpty ? "Unidentified Card" : result.extractedPlayer)
-                .font(.headline)
+                .font(.heading)
 
             if !subtitle.isEmpty {
                 Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.item)
+                    .foregroundStyle(AppColors.muted)
             } else if !result.recognizedLines.isEmpty {
                 Text(result.recognizedLines.prefix(3).joined(separator: " \u{00b7} "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
                     .lineLimit(2)
             } else {
                 Text("No matching card in cached library. Align card clearly and rescan or add it to your library.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
             }
 
             if let lr = result.estimatedCenteringLR {
                 let tbPart = result.estimatedCenteringTB.map { " \u{00b7} T/B \($0)" } ?? ""
                 PillBadge(
                     text: "Live Centering: L/R \(lr)\(tbPart)",
-                    tone: .info,
+                    tone: .neutral,
                     systemImage: "ruler",
                     compact: true
                 )
@@ -1123,22 +1087,18 @@ struct CardShowScannerView: View {
     private func hudMetricPill(title: String, value: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
+                .font(.fine.weight(.medium))
+                .foregroundStyle(AppColors.muted)
             Text(value)
-                .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
+                .font(.item.weight(.bold).monospacedDigit())
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
+        .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: - Engine Execution Helpers

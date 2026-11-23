@@ -55,30 +55,29 @@ struct SetsView: View {
 
     private var setsSummaryStrip: some View {
         HStack(spacing: 12) {
-            summaryPill(title: "Sets", value: "\(store.state.sets.count)", tint: AppColors.accent)
-            summaryPill(title: "Unique Cards", value: totalUniqueCards.formatted(), tint: .primary)
-            summaryPill(title: "Est. Set Value", value: CollectorStyle.compactMoney(totalSetsValue), tint: AppColors.gold)
+            summaryPill(title: "Sets", value: "\(store.state.sets.count)")
+            summaryPill(title: "Unique Cards", value: totalUniqueCards.formatted())
+            summaryPill(title: "Est. Set Value", value: CollectorStyle.compactMoney(totalSetsValue))
         }
     }
 
-    private func summaryPill(title: String, value: String, tint: Color) -> some View {
+    private func summaryPill(title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
+                .font(.fine.weight(.medium))
+                .foregroundStyle(AppColors.muted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Text(value)
-                .font(.system(.headline, design: .rounded).weight(.bold).monospacedDigit())
-                .foregroundStyle(tint)
+                .font(.sectionTitle.monospacedDigit())
+                .foregroundStyle(AppColors.ink)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
+        .panelSurface(cornerRadius: 16)
     }
 
     private func setCard(_ set: SetInventory) -> some View {
@@ -90,33 +89,33 @@ struct SetsView: View {
             HStack(alignment: .center, spacing: 14) {
                 if set.cardsCount != nil {
                     ZStack {
-                        ProgressRing(progress: set.completionFraction, lineWidth: 5, tint: AppColors.accent)
+                        ProgressRing(progress: set.completionFraction, lineWidth: 5)
                             .frame(width: 52, height: 52)
                         Text("\(pct)%")
-                            .font(.system(.caption, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(.primary)
+                            .font(.note.weight(.bold).monospacedDigit())
+                            .foregroundStyle(AppColors.ink)
                     }
                 } else {
                     ZStack {
                         Circle()
-                            .fill(AppColors.accent.opacity(0.14))
+                            .fill(AppColors.chipBackground)
                             .frame(width: 52, height: 52)
-                        Image(systemName: "books.vertical.fill")
+                        Image(systemName: "books.vertical")
                             .font(.body)
-                            .foregroundStyle(AppColors.accent)
+                            .foregroundStyle(AppColors.muted)
                     }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(name)
-                            .font(.headline)
+                            .font(.heading)
                             .lineLimit(1)
                         Spacer(minLength: 8)
                         if set.value > 0 {
                             Text(CardLogic.formatMoney(set.value))
-                                .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
-                                .foregroundStyle(AppColors.accent)
+                                .font(.item.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(AppColors.ink)
                         }
                     }
 
@@ -128,14 +127,14 @@ struct SetsView: View {
                             !set.unknown.isEmpty ? "\(set.unknown.count) unindexed #" : nil,
                         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
                         Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
                     } else {
                         Text("\(set.have) unique \u{00b7} \(set.copies) total"
                              + (extra > 0 ? " (\(extra) extra)" : "")
                              + " \u{00b7} No checklist imported yet")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
                     }
                 }
             }
@@ -147,8 +146,7 @@ struct SetsView: View {
                     } label: {
                         Label("Missing (\(set.missing.count))", systemImage: "checklist")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.accentProminent)
+                    .buttonStyle(.primary)
                     .controlSize(.small)
                 }
 
@@ -160,7 +158,7 @@ struct SetsView: View {
                 } label: {
                     Label("Show the cards", systemImage: "rectangle.grid.2x2")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.tonal)
                 .controlSize(.small)
 
                 if !set.unknown.isEmpty {
@@ -176,7 +174,7 @@ struct SetsView: View {
                             )
                         )
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                 }
 
@@ -193,7 +191,7 @@ struct SetsView: View {
                             )
                         )
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                 }
             }
@@ -232,33 +230,26 @@ private struct MissingCardsSheet: View {
                 if !set.missing.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColors.muted)
                         TextField("Filter missing cards...", text: $search)
-                            .textFieldStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-                    }
+                    .fieldSurface()
                     .padding(12)
                 }
 
                 List {
                     if filtered.isEmpty {
                         Text(set.missing.isEmpty ? "Complete set! Zero missing cards." : "No missing card matches.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColors.muted)
                     } else {
                         ForEach(filtered) { card in
                             HStack(spacing: 10) {
                                 Text("#\(card.cardNumber)")
-                                    .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
-                                    .foregroundStyle(AppColors.accent)
+                                    .font(.item.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(AppColors.muted)
                                     .frame(width: 60, alignment: .leading)
-                                Text(CardLogic.written(card.player))
-                                    .font(.subheadline)
+                                Text(CardLogic.nice(card.player))
+                                    .font(.item)
                             }
                         }
                     }

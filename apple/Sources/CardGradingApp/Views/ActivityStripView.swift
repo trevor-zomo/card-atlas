@@ -13,7 +13,7 @@ struct ActivityStripView: View {
         TimelineView(.periodic(from: .now, by: store.queue?.retryIn == nil ? 3600 : 1)) { context in
             let rows = [store.scannerRow, store.labelAndScoreRow(at: context.date)].compactMap { $0 }
             if !rows.isEmpty {
-                VStack(spacing: 6) {
+                VStack(spacing: 8) {
                     ForEach(rows, id: \.lane) { row in
                         ActivityRowView(row: row)
                     }
@@ -29,14 +29,19 @@ struct ActivityStripView: View {
 }
 
 extension ActivityRow.Tone {
-    var tint: Color {
+    /// What the row's colour says: at work is the accent, done is green, waiting amber, failed red.
+    var badgeTone: BadgeTone {
         switch self {
-        case .working: AppColors.accent
-        case .done: AppColors.good
-        case .quiet: .secondary
-        case .warn: AppColors.warn
-        case .failed: AppColors.alert
+        case .working: .accent
+        case .done: .good
+        case .quiet: .neutral
+        case .warn: .warn
+        case .failed: .alert
         }
+    }
+
+    var tint: Color {
+        badgeTone.tint
     }
 
     /// Whether the row is one to notice: its card is tinted, where a quiet one is plain.
@@ -85,8 +90,8 @@ struct ActivityRowView: View {
                 // what went well is said in a line or two, and takes no more room than that
                 HStack(alignment: .center, spacing: 10) {
                     symbol
-                    (Text(row.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                        + Text(row.detail.isEmpty ? "" : "   " + row.detail).font(.caption).foregroundStyle(.secondary))
+                    (Text(row.title).font(.item.weight(.semibold)).foregroundStyle(AppColors.ink)
+                        + Text(row.detail.isEmpty ? "" : "   " + row.detail).font(.note).foregroundStyle(AppColors.muted))
                         .lineLimit(typeSize.isAccessibilitySize ? 8 : (stacked ? 3 : 2))
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel("\(row.lane.title): \(row.title). \(row.detail)")
@@ -109,8 +114,7 @@ struct ActivityRowView: View {
             }
 
             if let fraction = row.fraction {
-                ProgressView(value: fraction)
-                    .tint(AppColors.accent)
+                ThinProgressBar(fraction: fraction)
                     .padding(.leading, 30)
             }
 
@@ -118,34 +122,23 @@ struct ActivityRowView: View {
                 DisclosureGroup("What it said (\(row.log.count) \(row.log.count == 1 ? "line" : "lines"))", isExpanded: $logExpanded) {
                     ScrollView {
                         Text(row.log.suffix(40).joined(separator: "\n"))
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(.fine.monospaced())
+                            .foregroundStyle(AppColors.muted)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 140)
                     .padding(.top, 4)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.note)
+                .foregroundStyle(AppColors.muted)
                 .padding(.leading, 30)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, row.tone == .done ? 7 : 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, row.tone == .done ? 9 : 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(AppColors.panelBackground)
-            if row.tone.isLoud {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(row.tone.tint.opacity(0.09))
-            }
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(row.tone.isLoud ? row.tone.tint.opacity(0.30) : AppColors.hairline, lineWidth: 0.75)
-        }
+        .panelSurface(cornerRadius: 16, tone: row.tone.isLoud ? row.tone.badgeTone : nil)
         .accessibilityElement(children: .contain)
         .onAppear { openLogOfFailure() }
         .onChange(of: row.signature) { _, _ in openLogOfFailure() }
@@ -177,16 +170,16 @@ struct ActivityRowView: View {
     private var words: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(row.lane.title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(row.tone.isLoud ? row.tone.tint : .secondary)
+                .font(.fine.weight(.semibold))
+                .foregroundStyle(AppColors.muted)
             Text(row.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
+                .font(.item.weight(.semibold))
+                .foregroundStyle(AppColors.ink)
                 .fixedSize(horizontal: false, vertical: true)
             if !row.detail.isEmpty {
                 Text(row.detail)
-                    .font(.caption)
-                    .foregroundStyle(row.tone == .failed ? AnyShapeStyle(AppColors.alert) : AnyShapeStyle(.secondary))
+                    .font(.note)
+                    .foregroundStyle(row.tone == .failed ? AnyShapeStyle(AppColors.alert) : AnyShapeStyle(AppColors.muted))
                     .lineLimit(row.tone.isLoud ? 6 : 3)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -201,29 +194,27 @@ struct ActivityRowView: View {
                     Button("Stop") {
                         Task { await store.cancelJob(in: row.lane) }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                 case .checkNow:
                     let checking = store.isCheckingReader || store.isCheckingGrader
                     Button(checking ? "Checking\u{2026}" : "Check now") {
                         Task { await store.checkBlockedServers() }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.accentProminent)
+                    .buttonStyle(.primary)
                     .disabled(checking || !store.connectionStatus.isOnline)
                 case .runNow:
                     Button("Run now") {
                         Task { await store.labelAndScoreNow() }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.accentProminent)
+                    .buttonStyle(.primary)
                     .disabled(!store.canRunTools)
                 case .dismiss:
                     Button {
                         store.dismiss(row)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                            .font(.note.weight(.bold))
+                            .foregroundStyle(AppColors.muted)
                             .frame(width: 26, height: 26)
                             .background(AppColors.chipBackground, in: Circle())
                     }

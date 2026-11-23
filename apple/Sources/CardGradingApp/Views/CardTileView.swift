@@ -7,16 +7,18 @@ struct CardTileView: View {
     let card: Card
     var compact: Bool = false
 
-    private var floatingPill: (text: String, tone: BadgeTone, icon: String?) {
+    /// The grade on the picture, and by its colour whose it is: my own is gold, a top grade
+    /// from the scan is green, any other one is plain.
+    private var floatingPill: (text: String, tone: BadgeTone, quiet: Bool) {
         if !card.ownGrade.isEmpty {
-            return (card.ownGrade, .gold, nil)
+            return (card.ownGrade, .gold, false)
         }
         if let n = Int(card.scanGrade) {
             let text = n >= 10 ? "9\u{2013}10" : "\(n)"
-            return (text, n >= 9 ? .good : .neutral, nil)
+            return (text, n >= 9 ? .good : .neutral, false)
         }
         // No scan grade from the server: the card says so instead of showing nothing.
-        return (CardLogic.notMeasuredLabel, .neutral, nil)
+        return (CardLogic.notMeasuredLabel, .neutral, true)
     }
 
     private var statusIndicator: (text: String, tone: BadgeTone)? {
@@ -45,7 +47,7 @@ struct CardTileView: View {
     @ViewBuilder
     private var aiGradePill: some View {
         if let grade = card.aiGradeNumber {
-            FloatingGradePill(text: "AI \(grade)", tone: .info, systemImage: "rosette")
+            FloatingGradePill(text: "AI \(grade)", tone: .accent)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("AI grade \(grade)")
         }
@@ -61,7 +63,7 @@ struct CardTileView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // the card lies on the page's own surface, not in a dark box
+            // the card lies on the surface of the page, not in a dark box
             ZStack {
                 AppColors.raisedBackground
 
@@ -71,15 +73,16 @@ struct CardTileView: View {
                     version: store.imageVersions[card.cardId] ?? 0,
                     contentMode: .fit
                 )
-                .shadow(color: .black.opacity(0.22), radius: compact ? 4 : 6, x: 0, y: 3)
-                .padding(compact ? 7 : 11)
+                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                .shadow(color: .black.opacity(0.22), radius: compact ? 3 : 5, x: 0, y: compact ? 2 : 4)
+                .padding(compact ? 7 : 12)
             }
             .frame(maxWidth: .infinity)
             .aspectRatio(5.0 / 7.0, contentMode: .fit)
             .clipped()
             .overlay(alignment: .topTrailing) {
                 VStack(alignment: .trailing, spacing: 4) {
-                    FloatingGradePill(text: floatingPill.text, tone: floatingPill.tone, systemImage: floatingPill.icon)
+                    FloatingGradePill(text: floatingPill.text, tone: floatingPill.tone, quiet: floatingPill.quiet)
                     // (a small tile has no room for a pill in each corner: there it goes underneath)
                     if compact {
                         aiGradePill
@@ -96,30 +99,30 @@ struct CardTileView: View {
                 }
             }
 
-            // Crisp 2-line title + 1 clean bottom row
-            VStack(alignment: .leading, spacing: compact ? 3 : 5) {
-                VStack(alignment: .leading, spacing: 1) {
+            // the name and what the card is, then one row: what it is worth, and what most needs saying
+            VStack(alignment: .leading, spacing: compact ? 4 : 7) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(CardLogic.displayTitle(card))
-                        .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font((compact ? Font.note : Font.item).weight(.semibold))
+                        .foregroundStyle(AppColors.ink)
                         .lineLimit(1)
 
                     Text(CardLogic.displaySubtitle(card))
-                        .font(compact ? .caption2 : .caption)
-                        .foregroundStyle(.secondary)
+                        .font(compact ? .fine : .note)
+                        .foregroundStyle(AppColors.muted)
                         .lineLimit(1)
                 }
 
                 HStack(alignment: .center, spacing: 6) {
                     if let price = primaryPriceLabel {
                         Text(price)
-                            .font(.system(compact ? .caption2 : .caption, design: .rounded).weight(.bold).monospacedDigit())
-                            .foregroundStyle(.primary)
+                            .font((compact ? Font.fine : Font.note).weight(.bold).monospacedDigit())
+                            .foregroundStyle(AppColors.ink)
                             .lineLimit(1)
                     } else {
                         Text("\u{2014}")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
                     }
 
                     Spacer(minLength: 2)
@@ -129,15 +132,11 @@ struct CardTileView: View {
                     }
                 }
             }
-            .padding(compact ? 7 : 10)
+            .padding(.horizontal, compact ? 8 : 12)
+            .padding(.vertical, compact ? 8 : 11)
         }
-        .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
-        .shadow(color: Color.black.opacity(0.04), radius: 6, x: 0, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: compact ? 12 : 16, style: .continuous))
+        .panelSurface(cornerRadius: compact ? 12 : 16)
+        .contentShape(RoundedRectangle(cornerRadius: compact ? 12 : 16, style: .continuous))
     }
 }

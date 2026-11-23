@@ -13,16 +13,14 @@ struct MenuBarView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Card Grading")
-                        .font(.headline)
+                        .font(.heading)
                     Text("\(store.libraryCardCount.formatted()) cards"
                          + (store.libraryValue.map { " \u{00b7} \(CardLogic.formatMoney($0))" } ?? ""))
-                        .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.note.weight(.medium).monospacedDigit())
+                        .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                Circle()
-                    .fill(store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
-                    .frame(width: 9, height: 9)
+                StatusDot(tone: store.connectionStatus.isOnline ? .good : .warn, size: 9)
                     .help(server.status.description)
             }
 
@@ -31,12 +29,12 @@ struct MenuBarView: View {
             HStack {
                 if server.backendMode == .remote {
                     Label("Server on the network", systemImage: "server.rack")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                     Spacer()
                     if store.connectionStatus.isOnline {
                         Label("Connected", systemImage: "checkmark.circle.fill")
-                            .font(.caption2.weight(.semibold))
+                            .font(.fine.weight(.semibold))
                             .foregroundStyle(AppColors.good)
                     }
                 } else {
@@ -44,13 +42,13 @@ struct MenuBarView: View {
                         store.state.scanner ? "This Mac can scan" : "No scanning software on this Mac",
                         systemImage: store.state.scanner ? "scanner" : "exclamationmark.triangle"
                     )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
                     Spacer()
                     if server.bonjourPublished {
                         Label("iPhone can connect", systemImage: "wifi")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AppColors.accent)
+                            .font(.fine.weight(.semibold))
+                            .foregroundStyle(AppColors.good)
                     }
                 }
             }
@@ -64,11 +62,10 @@ struct MenuBarView: View {
                         Label("\(store.setAsideCards.count) to set aside", systemImage: "tray.and.arrow.up.fill")
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.caption)
+                            .font(.note)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.alert)
+                .buttonStyle(.primary(.alert))
             }
 
             if store.submissionCount > 0 {
@@ -77,20 +74,16 @@ struct MenuBarView: View {
                     activateApp()
                 } label: {
                     HStack {
-                        Label("\(store.submissionCount) to send to PSA", systemImage: "checkmark.seal.fill")
-                            .font(.caption.weight(.semibold))
+                        Label("\(store.submissionCount) to send to PSA", systemImage: "checkmark.seal")
                         Spacer()
                         if let net = store.submissionNet {
                             Text(CollectorStyle.signedMoney(net, compact: true))
-                                .font(.system(.caption2, design: .rounded).weight(.bold).monospacedDigit())
-                                .foregroundStyle(AppColors.good)
+                                .font(.fine.weight(.bold).monospacedDigit())
+                                .foregroundStyle(net >= 0 ? AppColors.good : AppColors.alert)
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(AppColors.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tonal)
             }
 
             // what the scanner and the work on the cards are doing: the rows of the window's strip, in short
@@ -107,8 +100,7 @@ struct MenuBarView: View {
                     Label("Scan feeder", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.accent)
+                .buttonStyle(.primary)
                 .disabled(!store.canScan)
 
                 Button {
@@ -117,24 +109,27 @@ struct MenuBarView: View {
                     Text("Open the app")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.tonal)
             }
+            // (two buttons share the width of the menu: at the small size both have room for their words)
+            .controlSize(.small)
 
             if server.backendMode == .remote {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Server address")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
                         Text(store.serverURLString)
-                            .font(.caption.monospaced())
+                            .font(.note.monospaced())
                     }
                     Spacer()
                     Button("Copy") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(store.serverURLString, forType: .string)
                     }
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                 }
             } else if let firstLAN = server.lanURLs.first, server.shareOnLAN {
@@ -142,16 +137,17 @@ struct MenuBarView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Address for the iPhone")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
                         Text(firstLAN)
-                            .font(.caption.monospaced())
+                            .font(.note.monospaced())
                     }
                     Spacer()
                     Button("Copy") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(firstLAN, forType: .string)
                     }
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                 }
             }
@@ -160,12 +156,14 @@ struct MenuBarView: View {
 
             HStack {
                 Button("Refresh") { Task { await store.refresh() } }
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                 Spacer()
                 Button("Quit") {
                     server.stop()
                     NSApplication.shared.terminate(nil)
                 }
+                .buttonStyle(.tonal)
                 .controlSize(.small)
             }
         }
@@ -180,38 +178,39 @@ struct MenuBarView: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: row.systemImage)
-                        .font(.caption)
+                        .font(.note)
                         .foregroundStyle(row.tone.tint)
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(row.lane.title)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.fine.weight(.semibold))
+                        .foregroundStyle(AppColors.muted)
                     Text(row.title)
-                        .font(.caption.weight(.semibold))
+                        .font(.note.weight(.semibold))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 if row.actions.contains(.stop) {
                     Button("Stop") { Task { await store.cancelJob(in: row.lane) } }
+                        .buttonStyle(.tonal)
                         .controlSize(.mini)
                 }
             }
             if let fraction = row.fraction {
-                ProgressView(value: fraction)
-                    .tint(AppColors.accent)
+                ThinProgressBar(fraction: fraction)
             } else if !row.detail.isEmpty {
                 Text(row.detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.fine)
+                    .foregroundStyle(AppColors.muted)
                     .lineLimit(2)
             }
         }
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .background(
-            row.tone.isLoud ? row.tone.tint.opacity(0.10) : AppColors.chipBackground,
-            in: RoundedRectangle(cornerRadius: 8)
+            row.tone.isLoud ? row.tone.badgeTone.soft : AppColors.chipBackground,
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
         )
     }
 

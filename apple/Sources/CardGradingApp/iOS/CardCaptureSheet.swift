@@ -41,14 +41,16 @@ struct CardCaptureSheet: View {
                             HStack(spacing: 8) {
                                 ForEach(store.batches, id: \.self) { existing in
                                     Button(existing) { batch = existing }
-                                        .buttonStyle(.bordered)
+                                        .buttonStyle(.tonal)
                                         .controlSize(.small)
                                 }
                             }
                         }
                     }
                     Toggle("Fronts only", isOn: $singleSided)
+                        .tint(AppColors.accentFill)
                     Toggle("Second look (cards already in the library)", isOn: $secondLook)
+                        .tint(AppColors.accentFill)
                 }
 
                 Section("Photograph the cards") {
@@ -62,7 +64,7 @@ struct CardCaptureSheet: View {
                                     : "Scan Front & Back with Camera",
                                 systemImage: "camera.viewfinder"
                             )
-                            .font(.headline)
+                            .font(.heading)
                         }
                     }
 
@@ -80,8 +82,8 @@ struct CardCaptureSheet: View {
                     Text(singleSided
                         ? "Each scanned page becomes one card front."
                         : "When using the camera scanner, scan front then back for each card (pairs are grouped automatically).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
 
                 if !pairs.isEmpty {
@@ -105,10 +107,10 @@ struct CardCaptureSheet: View {
                                         PhotosPicker(selection: $backPickerItem, matching: .images) {
                                             VStack(spacing: 3) {
                                                 Image(systemName: "plus")
-                                                Text("Back").font(.caption2)
+                                                Text("Back").font(.fine)
                                             }
                                             .frame(width: 48, height: 66)
-                                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 6))
+                                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                         }
                                         .simultaneousGesture(TapGesture().onEnded {
                                             pendingBackIndex = index
@@ -118,10 +120,10 @@ struct CardCaptureSheet: View {
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Card \(index + 1)")
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.item.weight(.semibold))
                                     Text(pair.back != nil && !singleSided ? "Front & Back ready" : "Front ready")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(.note)
+                                        .foregroundStyle(AppColors.muted)
                                 }
                                 Spacer()
                                 Button(role: .destructive) {
@@ -140,8 +142,8 @@ struct CardCaptureSheet: View {
                             "The server is out of reach. These cards are kept on this device and upload by themselves when it is back.",
                             systemImage: "tray.and.arrow.down"
                         )
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.reading)
+                        .foregroundStyle(AppColors.muted)
                     }
                 }
 
@@ -149,7 +151,7 @@ struct CardCaptureSheet: View {
                     Section {
                         Text(errorMessage)
                             .foregroundStyle(AppColors.alert)
-                            .font(.callout)
+                            .font(.reading)
                     }
                 }
             }

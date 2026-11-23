@@ -242,30 +242,33 @@ public enum CardLogic {
         return parts.joined(separator: "; ")
     }
 
-    /// A name as it is written: the catalogue keeps players, makers and teams in capitals
-    /// ("JOHN O'DONOGHUE", "TOPPS MINI"), which is how they are stored and edited, not how they
-    /// are shown. The web page shows them the same way (`nice` in `index.html`).
-    public static func written(_ name: String) -> String {
-        var result = ""
+    /// A name as it is written. The catalogue keeps players, makers and teams in capitals
+    /// ("JERRY MUMPHREY", "1981 FLEER"), and they are shown as "Jerry Mumphrey", "1981 Fleer"
+    /// wherever a card is listed or titled. It is only for showing: what is stored, searched and
+    /// edited stays as it is. The web page's `nice()` (in `app_static/index.html`) does the same.
+    public static func nice(_ text: String) -> String {
+        // every word begins with a capital: after a space, and after - / . ( & '
+        var written = ""
         var startsWord = true
-        for character in name.lowercased() {
-            result.append(startsWord ? Character(character.uppercased()) : character)
-            startsWord = " -/.(&'".contains(character)
+        for character in text.lowercased() {
+            written += startsWord && character.isLetter ? character.uppercased() : String(character)
+            startsWord = character.isWhitespace || "-/.(&'".contains(character)
         }
-        // "McRae", "John's" (not "John'S"), and what is said in capitals
-        result = result.replacing(/\bMc([a-z])/) { "Mc" + $0.1.uppercased() }
-        result = result.replacing(/'S\b/, with: "'s")
-        return result.replacing(/\b(Ii|Iii|Iv|Mvp|Rbi|Era|Tcg|Psa|Usa)\b/) { $0.1.uppercased() }
+        return written
+            .replacing(#/\bMc(\p{Ll})/#) { "Mc" + $0.1.uppercased() }
+            // (the s of "John's" is not the start of a word, the S of "O'Sullivan" is)
+            .replacing(#/'S\b/#, with: "'s")
+            .replacing(#/\b(Ii|Iii|Iv|Mvp|Rbi|Era|Tcg|Psa|Usa)\b/#) { $0.1.uppercased() }
     }
 
     public static func displayTitle(_ card: Card) -> String {
-        card.player.isEmpty ? card.cardId : written(card.player)
+        card.player.isEmpty ? card.cardId : nice(card.player)
     }
 
     public static func displaySubtitle(_ card: Card) -> String {
         let parts = [
             card.year.isEmpty ? nil : card.year,
-            card.brand.isEmpty ? nil : written(card.brand),
+            card.brand.isEmpty ? nil : nice(card.brand),
             card.cardNumber.isEmpty ? nil : "#\(card.cardNumber)",
         ].compactMap { $0 }
         return parts.isEmpty ? card.cardId : parts.joined(separator: " ")

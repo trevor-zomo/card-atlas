@@ -69,14 +69,14 @@ struct SubmissionQueueView: View {
         let s = store.state.submission
         let net = store.submissionNet
 
-        return SectionCard(tint: AppColors.accent) {
+        return SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("What the submission comes to")
-                        .font(.headline)
+                        .font(.heading)
                     Text("At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
                 if !submissionCards.isEmpty {
@@ -93,7 +93,7 @@ struct SubmissionQueueView: View {
                 summaryMetric(
                     label: "Fees",
                     value: moneyText(s?.fees),
-                    tint: .secondary
+                    tint: AppColors.muted
                 )
                 summaryMetric(
                     label: "As they are",
@@ -103,12 +103,13 @@ struct SubmissionQueueView: View {
                 summaryMetric(
                     label: "Graded",
                     value: moneyText(s?.gradedValue),
-                    tint: AppColors.gold
+                    tint: .primary
                 )
                 summaryMetric(
                     label: "Net gain",
                     value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
-                    tint: net.map { $0 >= 0 ? AppColors.good : AppColors.alert } ?? .secondary
+                    // (green is money earned, red money lost; nothing either way is plain)
+                    tint: net.map { $0 > 0.005 ? AppColors.good : ($0 < -0.005 ? AppColors.alert : AppColors.ink) } ?? AppColors.muted
                 )
             }
 
@@ -128,17 +129,18 @@ struct SubmissionQueueView: View {
     private func summaryMetric(label: String, value: String, tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
+                .font(.fine.weight(.semibold))
+                .foregroundStyle(AppColors.muted)
             Text(value)
-                .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
+                .font(.item.weight(.bold).monospacedDigit())
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
-        .padding(10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: - Export CSV Action
@@ -151,8 +153,7 @@ struct SubmissionQueueView: View {
         } label: {
             Label(isExporting ? "Exporting..." : "Export PSA CSV", systemImage: "square.and.arrow.up")
         }
-        .buttonStyle(.borderedProminent)
-        .tint(AppColors.accentProminent)
+        .buttonStyle(.primary)
         .controlSize(.small)
         .disabled(isExporting || submissionCards.isEmpty)
         #else
@@ -162,10 +163,9 @@ struct SubmissionQueueView: View {
                 Task { await loadCSV(notify: true) }
             } label: {
                 Label(isExporting ? "Exporting..." : "Export PSA CSV", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.semibold))
+                    .font(.note.weight(.semibold))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(AppColors.accentProminent)
+            .buttonStyle(.primary)
             .controlSize(.small)
             .disabled(isExporting || submissionCards.isEmpty)
         } else {
@@ -174,10 +174,9 @@ struct SubmissionQueueView: View {
                 preview: SharePreview("psa-submission.csv", image: Image(systemName: "doc.text"))
             ) {
                 Label("Export PSA CSV", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.semibold))
+                    .font(.note.weight(.semibold))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(AppColors.accentProminent)
+            .buttonStyle(.primary)
             .controlSize(.small)
         }
         #endif
@@ -199,8 +198,7 @@ struct SubmissionQueueView: View {
                         store.showCards(filter: .worth, sort: .gradingGain)
                         dismiss()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.accent)
+                    .buttonStyle(.primary)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 20)
@@ -228,39 +226,34 @@ struct SubmissionQueueView: View {
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
-                        AppColors.stageBackground
+                        AppColors.raisedBackground
                         CachedCardImage(
                             relativePath: card.frontFile,
                             width: 140,
                             version: store.imageVersions[card.cardId] ?? 0,
-                            contentMode: .fit,
-                            darkStage: true
+                            contentMode: .fit
                         )
                         .padding(3)
                     }
                     .frame(width: 48, height: 66)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(AppColors.stageBorder, lineWidth: 0.75)
-                    }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text(CardLogic.displayTitle(card))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .font(.item.weight(.semibold))
+                            .foregroundStyle(AppColors.ink)
                             .lineLimit(1)
 
                         Text(CardLogic.displaySubtitle(card))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
                             .lineLimit(1)
 
                         HStack(spacing: 6) {
                             if !card.ownGrade.isEmpty {
-                                PillBadge(text: "PSA \(card.ownGrade)", tone: .good, compact: true)
+                                PillBadge(text: "PSA \(card.ownGrade)", tone: .gold, compact: true)
                             } else if let est = CardLogic.scanEstimateLabel(card) {
-                                PillBadge(text: est.capitalized, tone: .info, compact: true)
+                                PillBadge(text: est.capitalized, tone: .neutral, compact: true)
                             } else {
                                 PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                             }
@@ -286,7 +279,7 @@ struct SubmissionQueueView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColors.muted)
             }
             .buttonStyle(.plain)
             .disabled(!store.connectionStatus.isOnline)
