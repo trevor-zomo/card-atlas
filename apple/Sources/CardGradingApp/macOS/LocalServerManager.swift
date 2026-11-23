@@ -16,8 +16,8 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
         public var title: String {
             switch self {
-            case .remote: "NAS / Remote"
-            case .local: "Local Mac"
+            case .remote: "A server on the network"
+            case .local: "This Mac"
             }
         }
     }
@@ -37,7 +37,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
             switch self {
             case .stopped: "Stopped"
             case .starting: "Connecting..."
-            case .running(let ext): ext ? "Connected to NAS" : "Local engine running"
+            case .running(let ext): ext ? "Connected" : "Running on this Mac"
             case .error(let msg): "Error: \(msg)"
             }
         }
@@ -198,7 +198,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
         let resolvedExec = resolveExecutable()
         guard let resolvedExec else {
-            let msg = "Could not find 'card-grading-app'. Set its path in Tools → Mac Server."
+            let msg = "Could not find 'card-grading-app'. Set its path in Tools, under This Mac."
             status = .error(msg)
             appendLog(msg)
             return
