@@ -1854,8 +1854,8 @@ function tile(card, listIds) {
     : card.ai_grade
       ? h("span", {
           className: "float-grade ai" + (Number(card.ai_grade) >= 9 ? " top" : ""),
-          title: [`ConvNeXt-V2 AI Grade: PSA ${card.ai_grade} (E=${card.ai_expected || card.ai_grade})`,
-            card.scan_grade ? "Rule scan ceiling: " + estimate(card) : ""].filter(Boolean).join(" \u00b7 ")
+          title: [`AI grade: PSA ${card.ai_grade} (${card.ai_expected || card.ai_grade} expected)`,
+            card.scan_grade ? "the scan allows " + estimate(card) + " at most" : ""].filter(Boolean).join(" \u00b7 ")
         }, `AI ${card.ai_grade}`)
       : card.scan_grade
         ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
@@ -2006,7 +2006,7 @@ function renderStageSwitcher(card) {
     const geom = inspectCache[inspectCacheKey(card)];
     rightBadge = h("span", { className: "stage-method muted-pill" }, geom && !geom.measured ? "Border not detected" : "Centring overlay");
   }
-  bar.replaceChildren(pills, rightBadge);
+  bar.replaceChildren(...[pills, rightBadge].filter(Boolean));   // (a null would be shown as the word)
 }
 
 function renderStage(card) {
@@ -2244,7 +2244,7 @@ function renderAiPanel(card) {
   const hasAi = !!card.ai_grade && !!probs;
   const head = h("div", { className: "icard-head" },
     h("div", {},
-      h("span", { className: "icard-title" }, "ConvNeXt-V2 AI Grade"),
+      h("span", { className: "icard-title" }, "AI grade"),
       card.ai_model ? h("span", { className: "muted", style: "font-size:11.5px;margin-left:8px" }, card.ai_model) : null),
     h("button", {
       id: "aigrade-card",
@@ -2252,14 +2252,14 @@ function renderAiPanel(card) {
       type: "button",
       disabled: aiGradingCard || !card.front_file,
       onclick: aiGradeCurrentCard
-    }, aiGradingCard ? "Grading ..." : hasAi ? "Re-run AI Grade" : "AI Grade"));
+    }, aiGradingCard ? "Grading \u2026" : hasAi ? "Grade again" : "Grade this card"));
 
   if (!hasAi) {
     $("ai-panel").replaceChildren(
       head,
       h("div", { className: "muted", style: "font-size:12.5px" },
         card.front_file
-          ? "Not AI-graded yet. Run ConvNeXt-V2 on Spark #2 to predict calibrated PSA 1\u201310 probabilities and grading EV."
+          ? "Not graded by the AI grader yet. It gives the card its odds of every PSA grade from 1 to 10; cards are graded by themselves after a scan, or with the button."
           : "This card has no front scan to grade."));
     return;
   }
@@ -2280,8 +2280,8 @@ function renderAiPanel(card) {
     h("div", { className: "ai-summary" },
       h("div", { className: "exp" }, `Expected PSA ${expVal}`),
       h("div", { className: "muted" },
-        `P(PSA ${gInt}) = ${Math.round(pModal * 100)}% \u00b7 P(\u00b11 grade) = ${Math.round(Math.min(1, pWithin1) * 100)}%`
-        + (card.scan_grade ? ` \u00b7 Scan limit: ${estimate(card)}` : ""))));
+        `${Math.round(pModal * 100)}% a PSA ${gInt} \u00b7 ${Math.round(Math.min(1, pWithin1) * 100)}% within one grade of it`
+        + (card.scan_grade ? ` \u00b7 the scan allows ${estimate(card)} at most` : ""))));
 
   const bars = h("div", { className: "ai-bars" }, ...pVals.map((p, idx) => {
     const g = idx + 1;
@@ -2297,16 +2297,16 @@ function renderAiPanel(card) {
   const ev = card.ai_ev;
   const evNode = ev ? h("div", { className: "ai-ev" },
     h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "E[Graded Value]"),
+      h("div", { className: "k" }, "Expected graded value"),
       h("div", { className: "v" }, money(ev.expected_value))),
     h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, `E[Net Gain] (${moneyShort(ev.fee)} fee)`),
+      h("div", { className: "k" }, `Expected gain after the ${moneyShort(ev.fee)} fee`),
       h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
         `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
     h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "Odds (Profit / PSA 8+)"),
+      h("div", { className: "k" }, "Chance of a profit / of a PSA 8 or better"),
       h("div", { className: "v" }, `${Math.round((ev.p_profitable || 0) * 100)}% / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
-    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "Add graded PSA 6\u201310 prices below to compute expected grading EV.");
+    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "With graded prices for this card (PSA 6 to 10, below), this also says what grading it is expected to earn.");
 
   $("ai-panel").replaceChildren(head, hero, bars, evNode);
 }
@@ -2542,7 +2542,7 @@ async function aiGradeCurrentCard() {
   try {
     const card = await api(`/api/card/${encodeURIComponent(cardId)}/ai_grade`, {});
     replaceCard(card);
-    toast(`AI graded: PSA ${card.ai_grade} (E=${card.ai_expected})`);
+    toast(`AI grade: PSA ${card.ai_grade} (${card.ai_expected} expected)`);
   } catch (error) { toast(error.message); }
   finally {
     aiGradingCard = false;
