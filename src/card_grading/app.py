@@ -1521,10 +1521,10 @@ class CardApp:
         return job.as_dict()
 
     def cancel(self, lane: str = "") -> dict:
-        """Stop the job that is running in a lane; without one, the job that the app shows (see ``job``)."""
+        """Stop the job that is running in a lane; without one, whatever is running (a scan before the rest)."""
         if lane and lane not in LANES:
             raise ApiError("lane: scan or work")
-        job = self.running(lane) if lane else (self.job or self.running(WORK_LANE))
+        job = self.running(lane) if lane else (self.running(SCAN_LANE) or self.running(WORK_LANE))
         if not job or job.state != "running" or not (job.process is not None or job.stoppable):
             raise ApiError("Nothing is running that can be stopped")
         job.cancelled = True

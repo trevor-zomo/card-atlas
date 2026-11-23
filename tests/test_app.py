@@ -1407,8 +1407,9 @@ def test_the_job_behind_the_scenes_can_be_stopped_and_a_stack_still_goes_through
     try:
         assert call(server + "/api/import", _stack(tmp_path, "first"))[0] == 200
         assert reading.wait(5)
-        status, stopping = call(server + "/api/cancel", {"lane": "work"})
-        assert status == 200 and stopping["name"] == "Label and score"
+        # (an app that knows of no lanes stops whatever is running: that is the job behind the scenes here)
+        status, stopping = call(server + "/api/cancel", {})
+        assert status == 200 and stopping["name"] == "Label and score" and stopping["lane"] == "work"
     finally:
         go_on.set()
     job = wait_for_job(server, "work")
