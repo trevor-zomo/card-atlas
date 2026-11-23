@@ -108,7 +108,7 @@ struct SubmissionQueueView: View {
                 summaryMetric(
                     label: "Net gain",
                     value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
-                    tint: net.map { $0 >= 0 ? AppColors.accent : AppColors.alert } ?? .secondary
+                    tint: net.map { $0 >= 0 ? AppColors.good : AppColors.alert } ?? .secondary
                 )
             }
 

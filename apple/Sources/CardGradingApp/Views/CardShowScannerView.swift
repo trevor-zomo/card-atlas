@@ -290,10 +290,10 @@ struct CardShowScannerView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .strokeBorder(camera.isCardLocked ? AppColors.accent : Color.white, lineWidth: 4)
+                        .strokeBorder(camera.isCardLocked ? AppColors.good : Color.white, lineWidth: 4)
                         .frame(width: 72, height: 72)
                     Circle()
-                        .fill(isScanning ? AppColors.gold : (camera.isCardLocked ? AppColors.accent : Color.white))
+                        .fill(isScanning ? AppColors.gold : (camera.isCardLocked ? AppColors.good : Color.white))
                         .frame(width: 58, height: 58)
                     if isScanning {
                         ProgressView()
@@ -325,7 +325,7 @@ struct CardShowScannerView: View {
                 .foregroundStyle(autoScanEnabled ? Color.black : Color.white)
                 .frame(width: 60, height: 54)
                 .background(
-                    autoScanEnabled ? AppColors.accent : Color.black.opacity(0.68),
+                    autoScanEnabled ? AppColors.accentProminent : Color.black.opacity(0.68),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
                 .overlay {
@@ -730,7 +730,7 @@ struct CardShowScannerView: View {
             let settled = match.confidence == .sure || match.confidence == .likely
                 || !match.answer.contains { $0.id == chosen.id }
             let tint: Color = switch ownership {
-            case .owned where settled: AppColors.accent
+            case .owned where settled: AppColors.good
             case .missing where settled: AppColors.gold
             default: AppColors.info
             }
@@ -787,7 +787,7 @@ struct CardShowScannerView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)
                 .background(
-                    primary ? AppColors.accent : AppColors.chipBackground,
+                    primary ? AppColors.accentProminent : AppColors.chipBackground,
                     in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                 )
                 .foregroundStyle(primary ? AppColors.onAccent : Color.primary)
@@ -879,7 +879,7 @@ struct CardShowScannerView: View {
         }()
 
         let accentTint: Color = switch result.ownershipStatus {
-        case .owned: AppColors.accent
+        case .owned: AppColors.good
         case .missingFromSet: AppColors.gold
         case .notInLibrary: AppColors.info
         }
@@ -954,7 +954,7 @@ struct CardShowScannerView: View {
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
-                            .background(AppColors.accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .background(AppColors.accentProminent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)

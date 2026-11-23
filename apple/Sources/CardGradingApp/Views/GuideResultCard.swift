@@ -52,7 +52,7 @@ struct GuideResultCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(chosen.card.player)
+                    Text(CardLogic.written(chosen.card.player))
                         .font(.headline)
                         .lineLimit(2)
                     Text("\(chosen.setTitle) \u{00b7} #\(chosen.card.number)")
@@ -264,9 +264,8 @@ struct GuideResultCard: View {
     private func otherCandidates(_ others: [GuideCandidate]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(match.confidence == .sure && !pickedByOwner ? "Other cards of this name" : "Or one of these: tap the right one")
-                .font(.caption2.weight(.bold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .textCase(.uppercase)
 
             ScrollView {
                 VStack(spacing: 4) {
@@ -292,7 +291,7 @@ struct GuideResultCard: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(candidate.card.player + " \u{00b7} " + priceLine(candidate.card))
+                Text(CardLogic.written(candidate.card.player) + " \u{00b7} " + priceLine(candidate.card))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

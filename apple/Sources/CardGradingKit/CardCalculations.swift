@@ -242,14 +242,30 @@ public enum CardLogic {
         return parts.joined(separator: "; ")
     }
 
+    /// A name as it is written: the catalogue keeps players, makers and teams in capitals
+    /// ("JOHN O'DONOGHUE", "TOPPS MINI"), which is how they are stored and edited, not how they
+    /// are shown. The web page shows them the same way (`nice` in `index.html`).
+    public static func written(_ name: String) -> String {
+        var result = ""
+        var startsWord = true
+        for character in name.lowercased() {
+            result.append(startsWord ? Character(character.uppercased()) : character)
+            startsWord = " -/.(&'".contains(character)
+        }
+        // "McRae", "John's" (not "John'S"), and what is said in capitals
+        result = result.replacing(/\bMc([a-z])/) { "Mc" + $0.1.uppercased() }
+        result = result.replacing(/'S\b/, with: "'s")
+        return result.replacing(/\b(Ii|Iii|Iv|Mvp|Rbi|Era|Tcg|Psa|Usa)\b/) { $0.1.uppercased() }
+    }
+
     public static func displayTitle(_ card: Card) -> String {
-        card.player.isEmpty ? card.cardId : card.player
+        card.player.isEmpty ? card.cardId : written(card.player)
     }
 
     public static func displaySubtitle(_ card: Card) -> String {
         let parts = [
             card.year.isEmpty ? nil : card.year,
-            card.brand.isEmpty ? nil : card.brand,
+            card.brand.isEmpty ? nil : written(card.brand),
             card.cardNumber.isEmpty ? nil : "#\(card.cardNumber)",
         ].compactMap { $0 }
         return parts.isEmpty ? card.cardId : parts.joined(separator: " ")

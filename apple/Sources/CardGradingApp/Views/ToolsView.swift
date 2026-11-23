@@ -431,7 +431,7 @@ struct ToolsView: View {
         HStack(alignment: .top, spacing: 12) {
             ZStack {
                 Circle()
-                    .fill(running ? AppColors.accent : AppColors.accent.opacity(0.13))
+                    .fill(running ? AppColors.accentProminent : AppColors.accent.opacity(0.13))
                     .frame(width: 28, height: 28)
                 Text("\(step.number)")
                     .font(.system(.subheadline, design: .rounded).weight(.bold))
@@ -1074,12 +1074,12 @@ struct ToolsView: View {
     #if os(macOS)
     private var macServerPanel: some View {
         let isHealthy = server.backendMode == .remote ? store.connectionStatus.isOnline : server.status.isRunning
-        return SectionCard(tint: isHealthy ? AppColors.accent : AppColors.warn) {
+        return SectionCard(tint: isHealthy ? AppColors.good : AppColors.warn) {
             HStack {
                 panelHeader(
                     title: "Server",
                     icon: server.backendMode == .remote ? "server.rack" : "desktopcomputer",
-                    tint: isHealthy ? AppColors.accent : AppColors.warn
+                    tint: isHealthy ? AppColors.good : AppColors.warn
                 )
                 Spacer()
                 PillBadge(
@@ -1146,7 +1146,7 @@ struct ToolsView: View {
                 if let remoteStatusBanner {
                     Text(remoteStatusBanner)
                         .font(.caption)
-                        .foregroundStyle(remoteStatusIsError ? AppColors.alert : AppColors.accent)
+                        .foregroundStyle(remoteStatusIsError ? AppColors.alert : AppColors.good)
                 }
 
                 if !macDiscovery.servers.isEmpty {
@@ -1291,9 +1291,9 @@ struct ToolsView: View {
     }
     #else
     private var iosConnectionPanel: some View {
-        SectionCard(tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn) {
+        SectionCard(tint: store.connectionStatus.isOnline ? AppColors.good : AppColors.warn) {
             HStack {
-                panelHeader(title: "Server", icon: "server.rack", tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                panelHeader(title: "Server", icon: "server.rack", tint: store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
                 Spacer()
                 PillBadge(
                     text: store.connectionStatus.isOnline ? "Connected" : "Out of reach",

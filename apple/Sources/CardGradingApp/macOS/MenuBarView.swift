@@ -21,7 +21,7 @@ struct MenuBarView: View {
                 }
                 Spacer()
                 Circle()
-                    .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                    .fill(store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
                     .frame(width: 9, height: 9)
                     .help(server.status.description)
             }
@@ -37,7 +37,7 @@ struct MenuBarView: View {
                     if store.connectionStatus.isOnline {
                         Label("Connected", systemImage: "checkmark.circle.fill")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AppColors.accent)
+                            .foregroundStyle(AppColors.good)
                     }
                 } else {
                     Label(
@@ -83,7 +83,7 @@ struct MenuBarView: View {
                         if let net = store.submissionNet {
                             Text(CollectorStyle.signedMoney(net, compact: true))
                                 .font(.system(.caption2, design: .rounded).weight(.bold).monospacedDigit())
-                                .foregroundStyle(AppColors.accent)
+                                .foregroundStyle(AppColors.good)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -184,9 +184,8 @@ struct MenuBarView: View {
                         .foregroundStyle(row.tone.tint)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(row.lane.title.uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .tracking(0.5)
+                    Text(row.lane.title)
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(row.title)
                         .font(.caption.weight(.semibold))

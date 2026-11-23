@@ -35,10 +35,9 @@ struct HomeView: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("ESTIMATED COLLECTION VALUE")
-                        .font(.system(size: 10, weight: .bold))
-                        .tracking(1.1)
-                        .foregroundStyle(Color.white.opacity(0.60))
+                    Text("Estimated collection value")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.white.opacity(0.62))
 
                     Text(totalValue.map(CardLogic.formatMoney) ?? "\u{2014}")
                         .font(.system(size: 34, weight: .bold, design: .rounded))
@@ -93,8 +92,9 @@ struct HomeView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
                             .frame(maxWidth: .infinity)
-                            .background(AppColors.heroEmerald, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .foregroundStyle(AppColors.heroEmeraldInk)
+                            .background(Color(red: 0.345, green: 0.388, blue: 0.949),
+                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
 
@@ -116,12 +116,8 @@ struct HomeView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity)
-                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .foregroundStyle(.white)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                        }
                     }
                     .buttonStyle(.plain)
                 }
@@ -133,11 +129,11 @@ struct HomeView: View {
                     HStack(spacing: 10) {
                         ZStack {
                             Circle()
-                                .fill(AppColors.heroGold.opacity(0.18))
+                                .fill(Color.white.opacity(0.14))
                                 .frame(width: 28, height: 28)
                             Image(systemName: "viewfinder")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(AppColors.heroGold)
+                                .foregroundStyle(.white)
                         }
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Card Show Mode")
@@ -153,50 +149,25 @@ struct HomeView: View {
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(AppColors.heroGold.opacity(0.90))
+                            .foregroundStyle(.white.opacity(0.6))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(AppColors.heroGold.opacity(0.32), lineWidth: 0.75)
-                    }
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            ZStack {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.067, green: 0.212, blue: 0.165),
-                        Color(red: 0.055, green: 0.114, blue: 0.106),
-                        Color(red: 0.055, green: 0.067, blue: 0.078),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [
-                        AppColors.heroEmerald.opacity(0.16),
-                        .clear,
-                    ],
-                    center: .topTrailing,
-                    startRadius: 8,
-                    endRadius: 240
-                )
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(Color(red: 0.075, green: 0.075, blue: 0.094))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
         }
-        .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
+        .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 5)
     }
 
     private func heroPill(icon: String, text: String, tint: Color) -> some View {

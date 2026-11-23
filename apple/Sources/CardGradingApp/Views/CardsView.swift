@@ -18,9 +18,9 @@ struct CardsView: View {
 
     private var quickChips: [QuickChip] {
         [
-            QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
+            QuickChip(filter: .all, label: "All", icon: nil, tone: .neutral),
             QuickChip(filter: .aside, label: "Set aside", icon: "tray.and.arrow.up", tone: .alert),
-            QuickChip(filter: .submitQueue, label: "PSA queue", icon: "checkmark.seal", tone: .good),
+            QuickChip(filter: .submitQueue, label: "PSA queue", icon: "checkmark.seal", tone: .neutral),
             QuickChip(filter: .review, label: "Needs a look", icon: "eye", tone: .warn),
             QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]
@@ -97,20 +97,19 @@ struct CardsView: View {
                                     Text(chip.label)
                                         .font(.caption.weight(.semibold))
                                 }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                // the chosen filter is the surface turned round; one that is about cards to
+                                // set aside or to look at keeps its colour
                                 .background(
-                                    selected ? chip.tone.tint : AppColors.panelBackground,
+                                    selected ? (chip.tone == .neutral ? Color.primary : chip.tone.solidFill)
+                                        : AppColors.chipBackground,
                                     in: Capsule()
                                 )
-                                .foregroundStyle(selected ? chip.tone.onTint : Color.primary)
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(
-                                            selected ? chip.tone.tint : AppColors.hairline,
-                                            lineWidth: 0.75
-                                        )
-                                }
+                                .foregroundStyle(
+                                    selected ? (chip.tone == .neutral ? AppColors.pageBackground : chip.tone.onTint)
+                                        : Color.primary
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -136,20 +135,13 @@ struct CardsView: View {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9, weight: .bold))
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
                             .background(
-                                isSecondarySelected ? AppColors.accent : AppColors.panelBackground,
+                                isSecondarySelected ? Color.primary : AppColors.chipBackground,
                                 in: Capsule()
                             )
-                            .foregroundStyle(isSecondarySelected ? AppColors.onAccent : Color.secondary)
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(
-                                        isSecondarySelected ? AppColors.accent : AppColors.hairline,
-                                        lineWidth: 0.75
-                                    )
-                            }
+                            .foregroundStyle(isSecondarySelected ? AppColors.pageBackground : Color.primary)
                         }
                         #if os(macOS)
                         .menuStyle(.borderlessButton)
@@ -346,9 +338,6 @@ struct CardsView: View {
         .padding(.vertical, 6)
         .background(active ? AppColors.accent.opacity(0.14) : AppColors.chipBackground, in: Capsule())
         .foregroundStyle(active ? AppColors.accent : Color.primary)
-        .overlay {
-            Capsule().strokeBorder(active ? AppColors.accent.opacity(0.26) : AppColors.hairline, lineWidth: 0.5)
-        }
     }
 
     private func shortSortLabel(_ sort: CardSort) -> String {

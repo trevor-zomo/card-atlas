@@ -31,7 +31,8 @@ struct ActivityStripView: View {
 extension ActivityRow.Tone {
     var tint: Color {
         switch self {
-        case .working, .done: AppColors.accent
+        case .working: AppColors.accent
+        case .done: AppColors.good
         case .quiet: .secondary
         case .warn: AppColors.warn
         case .failed: AppColors.alert
@@ -175,9 +176,8 @@ struct ActivityRowView: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(row.lane.title.uppercased())
-                .font(.caption2.weight(.bold))
-                .tracking(0.6)
+            Text(row.lane.title)
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(row.tone.isLoud ? row.tone.tint : .secondary)
             Text(row.title)
                 .font(.subheadline.weight(.semibold))

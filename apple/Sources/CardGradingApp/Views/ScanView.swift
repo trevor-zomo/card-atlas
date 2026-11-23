@@ -87,9 +87,8 @@ struct ScanView: View {
 
             // Box Selector cleanly stacked above primary Scan CTA
             VStack(alignment: .leading, spacing: 6) {
-                Text("BOX THE CARDS GO INTO")
-                    .font(.caption2.weight(.bold))
-                    .tracking(0.8)
+                Text("Box the cards go into")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 8) {
@@ -163,7 +162,7 @@ struct ScanView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .padding(.horizontal, 8)
-                        .background(AppColors.accent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .background(AppColors.accentProminent, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         .foregroundStyle(AppColors.onAccent)
                 }
                 .buttonStyle(.plain)
@@ -207,7 +206,7 @@ struct ScanView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(
-                            store.canScan ? AppColors.accent : AppColors.accent.opacity(0.35),
+                            store.canScan ? AppColors.accentProminent : AppColors.accentProminent.opacity(0.35),
                             in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                         )
                         .foregroundStyle(AppColors.onAccent)
@@ -421,29 +420,28 @@ struct ScanView: View {
         Button {
             showCardShowScanner = true
         } label: {
+            // (a second way in, beside the feeder: a tone of the surface, not a colour of its own)
             HStack(spacing: 8) {
                 Image(systemName: "viewfinder.circle.fill")
+                    .foregroundStyle(AppColors.accent)
                 Text("Card Show Mode")
                 Spacer(minLength: 0)
-                PillBadge(
-                    text: store.guideInfo.map { "\($0.cards.formatted()) cards listed" }
-                        ?? (store.visionIndexStats.indexedCount > 0
-                            ? "\(store.visionIndexStats.indexedCount) of your cards"
-                            : "Works offline"),
-                    tone: .gold,
-                    compact: true
-                )
+                Text(store.guideInfo.map { "\($0.cards.formatted()) cards listed" }
+                     ?? (store.visionIndexStats.indexedCount > 0
+                         ? "\(store.visionIndexStats.indexedCount) of your cards"
+                         : "Works offline"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.tertiary)
             }
             .font(.subheadline.weight(.semibold))
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.vertical, 12)
             .frame(maxWidth: .infinity)
-            .background(AppColors.gold.opacity(0.13), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .foregroundStyle(AppColors.gold)
-            .overlay {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(AppColors.gold.opacity(0.32), lineWidth: 0.75)
-            }
+            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .foregroundStyle(.primary)
         }
         .buttonStyle(.plain)
     }
@@ -834,9 +832,8 @@ struct ScanView: View {
                 if index == 0 || CardLogic.loadKey(card) != CardLogic.loadKey(cards[index - 1]) {
                     let size = card.loadSize ?? 0
                     Text("\(card.batch) \u{00b7} \(CardLogic.shortScannedAt(card.scannedAt)) \u{00b7} \(size) \(size == 1 ? "card" : "cards")")
-                        .font(.caption2.weight(.bold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
                         .padding(.top, 4)
                 }
                 Divider()
@@ -890,7 +887,7 @@ struct ScanView: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         let tail = [
-                            [card.year, card.brand].filter { !$0.isEmpty }.joined(separator: " "),
+                            [card.year, CardLogic.written(card.brand)].filter { !$0.isEmpty }.joined(separator: " "),
                             (card.loadSize ?? 0) > 1 && card.loadPlace != nil
                                 ? "\((card.loadSize ?? 0) - (card.loadPlace ?? 0) + 1) from end"
                                 : "",

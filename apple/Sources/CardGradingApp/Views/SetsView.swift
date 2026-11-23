@@ -257,7 +257,7 @@ private struct MissingCardsSheet: View {
                                     .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
                                     .foregroundStyle(AppColors.accent)
                                     .frame(width: 60, alignment: .leading)
-                                Text(card.player)
+                                Text(CardLogic.written(card.player))
                                     .font(.subheadline)
                             }
                         }

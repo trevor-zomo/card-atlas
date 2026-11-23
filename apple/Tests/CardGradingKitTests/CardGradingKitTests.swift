@@ -911,4 +911,18 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+
+    @Test("Names are shown as they are written, not as the catalogue keeps them")
+    func namesAsWritten() {
+        #expect(CardLogic.written("JERRY MUMPHREY") == "Jerry Mumphrey")
+        #expect(CardLogic.written("JOHN O'DONOGHUE") == "John O'Donoghue")
+        #expect(CardLogic.written("HAL MCRAE") == "Hal McRae")
+        #expect(CardLogic.written("TOPPS MINI") == "Topps Mini")
+        #expect(CardLogic.written("OAKLAND A'S") == "Oakland A's")
+        #expect(CardLogic.written("KEN GRIFFEY JR.") == "Ken Griffey Jr.")
+        #expect(CardLogic.written("AL KALINE") == "Al Kaline")
+        #expect(CardLogic.written("1970 NATIONAL LEAGUE RBI LEADERS") == "1970 National League RBI Leaders")
+        #expect(CardLogic.written("REDS 1970 ROOKIE STARS: DANNY BREEDEN / BERNIE CARBO") == "Reds 1970 Rookie Stars: Danny Breeden / Bernie Carbo")
+        #expect(CardLogic.written("") == "")
+    }
 }

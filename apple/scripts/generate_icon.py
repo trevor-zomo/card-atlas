@@ -16,13 +16,13 @@ def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Rounded square forest-green tile on macOS; full-bleed square on iOS (iOS applies its own squircle mask)
+    # Rounded square tile in the app's colour (indigo) on macOS; full-bleed square on iOS (iOS applies its own squircle mask)
     pad = 0 if full_bleed else int(size * 0.04)
     radius = 0 if full_bleed else int(size * 0.22)
     draw.rounded_rectangle(
         [pad, pad, size - pad, size - pad],
         radius=radius,
-        fill=(25, 92, 69, 255),
+        fill=(75, 87, 227, 255),
     )
 
     # Subtle top sheen gradient band
@@ -50,8 +50,8 @@ def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
     bd.rounded_rectangle(
         [bx0, by0, bx0 + card_w, by0 + card_h],
         radius=int(size * 0.036),
-        fill=(228, 223, 212, 235),
-        outline=(18, 66, 49, 140),
+        fill=(226, 229, 252, 235),
+        outline=(40, 48, 160, 140),
         width=max(2, size // 180),
     )
     back_card = back_card.rotate(8, resample=Image.Resampling.BICUBIC, center=(cx, cy))
@@ -76,8 +76,8 @@ def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
     fd.rounded_rectangle(
         [fx0, fy0, fx1, fy1],
         radius=int(size * 0.038),
-        fill=(250, 248, 242, 255),
-        outline=(210, 204, 192, 255),
+        fill=(255, 255, 255, 255),
+        outline=(214, 217, 235, 255),
         width=max(2, size // 200),
     )
 
@@ -87,7 +87,7 @@ def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
     fd.rounded_rectangle(
         [ix0, iy0, ix1, iy1],
         radius=int(size * 0.018),
-        fill=(38, 122, 92, 255),
+        fill=(105, 116, 242, 255),
     )
 
     # Stylized diamond / baseball field motif inside card frame
@@ -108,7 +108,7 @@ def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
         (ix0 - int(bm * 0.45), (iy0 + iy1) // 2, tick, 0),
         (ix1 + int(bm * 0.45), (iy0 + iy1) // 2, -tick, 0),
     ]:
-        fd.line([(tx, ty), (tx + dx, ty + dy)], fill=(180, 84, 10, 220), width=tick_w)
+        fd.line([(tx, ty), (tx + dx, ty + dy)], fill=(75, 87, 227, 220), width=tick_w)
 
     # Bottom nameplate bar on card
     bar_y0 = iy1 + int(card_h * 0.042)
@@ -124,7 +124,7 @@ def draw_icon(size: int = 1024, full_bleed: bool = False) -> Image.Image:
     bcx, bcy = fx1 - int(size * 0.02), fy0 + int(size * 0.05)
     fd.ellipse(
         [bcx - badge_r, bcy - badge_r, bcx + badge_r, bcy + badge_r],
-        fill=(182, 44, 52, 255),
+        fill=(15, 157, 104, 255),
         outline=(250, 248, 242, 255),
         width=max(4, size // 90),
     )

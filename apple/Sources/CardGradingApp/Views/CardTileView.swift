@@ -9,8 +9,7 @@ struct CardTileView: View {
 
     private var floatingPill: (text: String, tone: BadgeTone, icon: String?) {
         if !card.ownGrade.isEmpty {
-            let n = Int(card.ownGrade) ?? 0
-            return (card.ownGrade, n >= 9 ? .good : (n >= 7 ? .info : .warn), nil)
+            return (card.ownGrade, .gold, nil)
         }
         if let n = Int(card.scanGrade) {
             let text = n >= 10 ? "9\u{2013}10" : "\(n)"
@@ -62,19 +61,18 @@ struct CardTileView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Dark-framed studio card art
+            // the card lies on the page's own surface, not in a dark box
             ZStack {
-                AppColors.stageBackground
+                AppColors.raisedBackground
 
                 CachedCardImage(
                     relativePath: card.frontFile,
                     width: 360,
                     version: store.imageVersions[card.cardId] ?? 0,
-                    contentMode: .fit,
-                    darkStage: true
+                    contentMode: .fit
                 )
-                .shadow(color: .black.opacity(0.50), radius: compact ? 5 : 8, x: 0, y: 4)
-                .padding(compact ? 6 : 10)
+                .shadow(color: .black.opacity(0.22), radius: compact ? 4 : 6, x: 0, y: 3)
+                .padding(compact ? 7 : 11)
             }
             .frame(maxWidth: .infinity)
             .aspectRatio(5.0 / 7.0, contentMode: .fit)
@@ -97,10 +95,6 @@ struct CardTileView: View {
                         .padding(8)
                 }
             }
-
-            Rectangle()
-                .fill(AppColors.hairline)
-                .frame(height: 0.75)
 
             // Crisp 2-line title + 1 clean bottom row
             VStack(alignment: .leading, spacing: compact ? 3 : 5) {
@@ -137,13 +131,13 @@ struct CardTileView: View {
             }
             .padding(compact ? 7 : 10)
         }
-        .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous))
+        .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous)
+            RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous)
                 .strokeBorder(AppColors.hairline, lineWidth: 0.75)
         }
-        .shadow(color: Color.black.opacity(0.05), radius: 7, x: 0, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous))
+        .shadow(color: Color.black.opacity(0.04), radius: 6, x: 0, y: 2)
+        .contentShape(RoundedRectangle(cornerRadius: compact ? 13 : 16, style: .continuous))
     }
 }

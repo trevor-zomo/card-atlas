@@ -21,7 +21,7 @@ struct ConnectionSheet: View {
                 Section {
                     HStack {
                         Image(systemName: store.connectionStatus.isOnline ? "checkmark.circle.fill" : "wifi.slash")
-                            .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                            .foregroundStyle(store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(store.connectionStatus.isOnline ? "Connected to the server" : "Offline")
                                 .font(.headline)
@@ -71,7 +71,7 @@ struct ConnectionSheet: View {
                                     Spacer()
                                     if store.serverURLString == server.url.absoluteString && store.connectionStatus.isOnline {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(AppColors.accent)
+                                            .foregroundStyle(AppColors.good)
                                     } else {
                                         Text("Connect")
                                             .font(.caption.weight(.semibold))
@@ -124,7 +124,7 @@ struct ConnectionSheet: View {
                     if let statusBanner {
                         Text(statusBanner)
                             .font(.caption)
-                            .foregroundStyle(statusIsError ? AppColors.alert : AppColors.accent)
+                            .foregroundStyle(statusIsError ? AppColors.alert : AppColors.good)
                     }
                 }
 

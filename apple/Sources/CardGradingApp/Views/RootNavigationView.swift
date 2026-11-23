@@ -203,7 +203,7 @@ struct RootNavigationView: View {
                         attentionButton(
                             count: store.worthGradingCount,
                             label: "Worth grading",
-                            color: AppColors.accent
+                            color: AppColors.good
                         ) { store.showCards(filter: .worth) }
                     }
                     if store.unreadCount > 0 {
@@ -221,7 +221,7 @@ struct RootNavigationView: View {
                     Divider()
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                            .fill(store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
                             .frame(width: 8, height: 8)
                         Text(store.connectionStatus.isOnline
                             ? "\(store.libraryCardCount.formatted()) cards"
@@ -233,7 +233,7 @@ struct RootNavigationView: View {
                     if server.backendMode == .remote {
                         Label("Server on the network", systemImage: "server.rack")
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : .secondary)
+                            .foregroundStyle(store.connectionStatus.isOnline ? AppColors.good : .secondary)
                     } else if server.bonjourPublished {
                         Label("iPhone can connect", systemImage: "wifi")
                             .font(.caption2.weight(.medium))
@@ -371,7 +371,7 @@ struct RootNavigationView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                                .fill(store.connectionStatus.isOnline ? AppColors.good : AppColors.warn)
                                 .frame(width: 7, height: 7)
                             Text(store.connectionStatus.isOnline ? "Connected" : "Offline")
                                 .font(.subheadline.weight(.semibold))

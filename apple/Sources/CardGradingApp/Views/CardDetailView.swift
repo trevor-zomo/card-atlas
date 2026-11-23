@@ -279,7 +279,7 @@ struct CardDetailView: View {
         let worth = card.worthAmount
         let meta = [
             CardLogic.displaySubtitle(card),
-            card.team.isEmpty ? nil : card.team,
+            card.team.isEmpty ? nil : CardLogic.written(card.team),
             card.playerPosition.isEmpty ? nil : card.playerPosition,
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
 
@@ -350,15 +350,13 @@ struct CardDetailView: View {
                         .frame(maxWidth: 152)
                         .environment(\.colorScheme, .dark)
                     } else {
-                        Text("FRONT SCAN")
-                            .font(.caption2.weight(.bold))
-                            .tracking(0.8)
+                        Text("Front scan")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.6))
                     }
                     #else
-                    Text(hasBack ? "FRONT AND BACK" : "FRONT")
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.8)
+                    Text(hasBack ? "Front and back" : "Front")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.55))
                     #endif
 
@@ -463,14 +461,7 @@ struct CardDetailView: View {
             }
         }
         .padding(16)
-        .background(
-            LinearGradient(
-                colors: [AppColors.stageBackground, Color(red: 0.06, green: 0.07, blue: 0.09)],
-                startPoint: .top,
-                endPoint: .bottom
-            ),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+        .background(AppColors.stageBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(AppColors.stageBorder, lineWidth: 1)
@@ -557,9 +548,8 @@ struct CardDetailView: View {
             if !path.isEmpty { zoomedSide = side }
         }
         .overlay(alignment: .bottomLeading) {
-            Text(side.uppercased())
-                .font(.system(size: 9, weight: .bold))
-                .tracking(0.8)
+            Text(side.capitalized)
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.75))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
@@ -644,7 +634,7 @@ struct CardDetailView: View {
                     let prefix = card.keptApart == "yes" ? "Kept apart: " : "Set aside\(place.isEmpty ? "" : " (\(place))"): "
                     HStack(spacing: 10) {
                         Image(systemName: card.keptApart == "yes" ? "checkmark.circle.fill" : "tray.and.arrow.up.fill")
-                            .foregroundStyle(card.keptApart == "yes" ? AppColors.accent : AppColors.alert)
+                            .foregroundStyle(card.keptApart == "yes" ? AppColors.good : AppColors.alert)
                         Text(prefix + card.setAside)
                             .font(.callout)
                         Spacer()
@@ -657,12 +647,12 @@ struct CardDetailView: View {
                     }
                     .padding(12)
                     .background(
-                        (card.keptApart == "yes" ? AppColors.accent : AppColors.alert).opacity(0.10),
+                        (card.keptApart == "yes" ? AppColors.good : AppColors.alert).opacity(0.10),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder((card.keptApart == "yes" ? AppColors.accent : AppColors.alert).opacity(0.24), lineWidth: 0.75)
+                            .strokeBorder((card.keptApart == "yes" ? AppColors.good : AppColors.alert).opacity(0.24), lineWidth: 0.75)
                     }
                 }
 
@@ -859,7 +849,7 @@ struct CardDetailView: View {
         // The gauges only show the split; the grade the centring allows is the server's.
         let gaugeTint: Color = {
             guard let g = Int(card.centringGrade) else { return AppColors.info }
-            return g >= 10 ? AppColors.accent : (g >= 9 ? AppColors.gold : AppColors.warn)
+            return g >= 10 ? AppColors.good : (g >= 9 ? AppColors.gold : AppColors.warn)
         }()
 
         return SectionCard {
@@ -1181,11 +1171,11 @@ struct CardDetailView: View {
                     let isPositive = net >= 0
                     Text(CollectorStyle.signedMoney(net))
                         .font(.system(.caption, design: .rounded).weight(highlightColor != nil ? .bold : .semibold).monospacedDigit())
-                        .foregroundStyle(isPositive ? AppColors.accent : AppColors.alert)
+                        .foregroundStyle(isPositive ? AppColors.good : AppColors.alert)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(
-                            (isPositive ? AppColors.accent : AppColors.alert).opacity(highlightColor != nil ? 0.16 : 0.10),
+                            (isPositive ? AppColors.good : AppColors.alert).opacity(highlightColor != nil ? 0.16 : 0.10),
                             in: Capsule()
                         )
                         .frame(minWidth: 78, alignment: .trailing)
@@ -1246,7 +1236,7 @@ struct CardDetailView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(
-                                active ? AppColors.accent : AppColors.chipBackground,
+                                active ? AppColors.accentProminent : AppColors.chipBackground,
                                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                             )
                             .foregroundStyle(active ? AppColors.onAccent : Color.primary)
