@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -965,6 +966,9 @@ def _keep_page(library: Path, page: Path, name: str) -> None:
 
 
 FAILED_META_FILE = ".failed_scans_meta.json"
+# How many pages of a load are cropped at a time. Cropping is what a scan still has to do once the feeder
+# is empty, and it leaves the interpreter free for most of its work, so several pages go at once
+CROP_WORKERS = max(1, min(4, os.cpu_count() or 1))
 
 
 def _save_failed_meta(library: Path, folder_name: str, meta: dict) -> None:
@@ -1009,39 +1013,63 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     A batch that is typed with other capitals than an earlier one is that batch (see
     ``existing_batch``): the rows say which batch the cards went into.
     """
-    fallback_dpi = dpi
     check_batch_name(batch)
+    with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
+        return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
+                             Path(crops))
 
+
+def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
+               stop_event: threading.Event | None) -> tuple:
+    """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
+
+    Returns the file, a note on the scan, its resolution, how much the card looks like a front
+    (see ``picture_score``) and the card's size (see ``size_of``). For a page that cannot be read
+    the file is None, and in place of the resolution stands the page.
+
+    The cards are kept in files, not in memory: a load of two hundred cards at 600 dpi is
+    several gigabytes of pictures, more than a small server has.
+    """
+    if stop_event is not None and stop_event.is_set():
+        raise CaptureError("Import was stopped")
+    try:
+        with Image.open(source) as image:
+            dpi = scans.stated_dpi(image)
+            if not dpi and fallback_dpi:
+                dpi = fallback_dpi
+                image.info["dpi"] = (dpi, dpi)
+            card, note = isolate_card(image)
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        return None, f"the scan could not be read ({error})", source, None, ""
+    score, size = picture_score(card), size_of(card, dpi)
+    card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
+    return kept, note, dpi, score, size
+
+
+def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
+                  turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
+                  on_progress: Callable[[int, int, str], None] | None, crops: Path) -> list[dict]:
+    """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
-    loaded = []
     total = len(card_scans)
-    for idx, card_scan in enumerate(card_scans, start=1):
-        if stop_event is not None and stop_event.is_set():
-            raise CaptureError("Import was stopped")
-        sides = []
-        for source in (card_scan.front, card_scan.back):
-            if source is None:
-                sides.append(None)
-                continue
-            try:
-                with Image.open(source) as image:
-                    dpi = scans.stated_dpi(image)
-                    if not dpi and fallback_dpi:
-                        dpi = fallback_dpi
-                        image.info["dpi"] = (dpi, dpi)
-                    card, note = isolate_card(image)
-            except (OSError, ValueError, Image.DecompressionBombError) as error:
-                sides.append((None, f"the scan could not be read ({error})", source))
-                continue
-            sides.append((card, note, dpi))
-        loaded.append(sides)
-        if on_progress is not None:
-            on_progress(idx, total, "")
+    pages = [(index, side, source) for index, card_scan in enumerate(card_scans)
+             for side, source in enumerate((card_scan.front, card_scan.back))]
+    loaded: list[list] = [[None, None] for _ in card_scans]
+    pool = ThreadPoolExecutor(max_workers=CROP_WORKERS)
+    try:
+        cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
+            page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event), pages)
+        for (index, side, _), result in zip(pages, cropped, strict=True):
+            loaded[index][side] = result
+            if side == 1 and on_progress is not None:
+                on_progress(index + 1, total, "")
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
     # the cards may have been loaded face down: then the first image of a card is its back
     scores: list[tuple[float | None, float | None]] = [
-        (picture_score(sides[0][0]) if sides[0] is not None and sides[0][0] is not None else None,
-         picture_score(sides[1][0]) if sides[1] is not None and sides[1][0] is not None else None)
+        (sides[0][3] if sides[0] is not None and sides[0][0] is not None else None,
+         sides[1][3] if sides[1] is not None and sides[1][0] is not None else None)
         for sides in loaded
     ]
     margins = [s1 - s0 if s0 is not None and s1 is not None else None for s0, s1 in scores]
@@ -1066,20 +1094,21 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                 if scanned is None:
                     notes.append(f"no {side} image")
                     continue
-                card, note, dpi = scanned
-                if card is None:   # ``dpi`` is the page here
+                kept, note, dpi, _, size = scanned
+                if kept is None:   # ``dpi`` is the page here
                     notes.append(f"{side}: {note}")
                     _keep_page(library, dpi, f"{card_id}_{side}")
                     continue
-                if side in turned_sides and (not note or note == NOTE_CUT_OFF):
-                    card = card.rotate(180)
                 file_name = f"{card_id}_{side}.jpg"
-                card.save(image_dir / file_name, quality=95, **({"dpi": (dpi, dpi)} if dpi else {}))
+                with Image.open(kept) as card:
+                    if side in turned_sides and (not note or note == NOTE_CUT_OFF):
+                        card = card.rotate(180)
+                    card.save(image_dir / file_name, quality=95, **({"dpi": (dpi, dpi)} if dpi else {}))
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 if dpi and not row["dpi"]:
                     row["dpi"] = round(dpi)
                 if not note or note == NOTE_CUT_OFF:
-                    row[SIZE_COLUMN] = row[SIZE_COLUMN] or size_of(card, dpi)
+                    row[SIZE_COLUMN] = row[SIZE_COLUMN] or size
                 if note == NOTE_CUT_OFF:
                     cut_off = True
                 elif note:
