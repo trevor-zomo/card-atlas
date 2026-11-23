@@ -47,6 +47,31 @@ public enum ConnectionStatus: Equatable, Sendable {
     }
 }
 
+/// How the app chooses light or dark colours on this device.
+public enum AppAppearance: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
 @MainActor
 public final class AppStore: ObservableObject {
     // MARK: - Server & Offline State
@@ -127,6 +152,9 @@ public final class AppStore: ObservableObject {
     @Published public var backupFolder: String {
         didSet { defaults.set(backupFolder, forKey: Keys.backupFolder) }
     }
+    @Published public var appearance: AppAppearance {
+        didSet { defaults.set(appearance.rawValue, forKey: Keys.appearance) }
+    }
 
     // MARK: - On-Device Vision State
 
@@ -199,6 +227,7 @@ public final class AppStore: ObservableObject {
         static let importFolder = "cardgrading.importFolder"
         static let backupFolder = "cardgrading.backupFolder"
         static let lookingThroughSet = "cardgrading.lookingThroughSet"
+        static let appearance = "cardgrading.appearance"
     }
 
     public static let defaultNASServerURL = "http://192.168.4.226:8765"
@@ -234,6 +263,7 @@ public final class AppStore: ObservableObject {
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
         self.backupFolder = userDefaults.string(forKey: Keys.backupFolder) ?? ""
+        self.appearance = userDefaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init(rawValue:)) ?? .system
     }
 
     public var isRemoteServer: Bool {

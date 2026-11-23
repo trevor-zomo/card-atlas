@@ -42,19 +42,23 @@ struct RootNavigationView: View {
         .sheet(item: $selectedDetail) { ctx in
             CardDetailView(initialCardId: ctx.initialCardId, cardIds: ctx.cardIds)
                 .tint(AppColors.accent)
+                .preferredColorScheme(store.appearance.colorScheme)
         }
         .sheet(isPresented: $showSubmissionQueue) {
             SubmissionQueueView()
                 .tint(AppColors.accent)
+                .preferredColorScheme(store.appearance.colorScheme)
         }
         .sheet(isPresented: $showWaitingCaptures) {
             WaitingCapturesView()
                 .tint(AppColors.accent)
+                .preferredColorScheme(store.appearance.colorScheme)
         }
         #if os(iOS)
         .sheet(isPresented: $showConnectionSheet) {
             ConnectionSheet()
                 .tint(AppColors.accent)
+                .preferredColorScheme(store.appearance.colorScheme)
         }
         .fullScreenCover(isPresented: $showCardShowScanner) {
             cardShowScannerModal

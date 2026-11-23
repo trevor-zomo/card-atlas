@@ -3,6 +3,8 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 @main
@@ -25,6 +27,9 @@ struct CardGradingApp: App {
                 #if os(macOS)
                 .environmentObject(server)
                 #endif
+                .preferredColorScheme(store.appearance.colorScheme)
+                .onAppear { Self.applyAppearance(store.appearance) }
+                .onChange(of: store.appearance) { _, mode in Self.applyAppearance(mode) }
                 .task {
                     #if os(macOS)
                     await server.ensureRunning(store: store)
@@ -69,6 +74,7 @@ struct CardGradingApp: App {
             MenuBarView()
                 .environmentObject(store)
                 .environmentObject(server)
+                .preferredColorScheme(store.appearance.colorScheme)
         } label: {
             Label {
                 Text(store.setAsideCards.isEmpty ? "Cards" : "Cards (\(store.setAsideCards.count))")
@@ -77,6 +83,28 @@ struct CardGradingApp: App {
             }
         }
         .menuBarExtraStyle(.window)
+        #endif
+    }
+
+    @MainActor
+    private static func applyAppearance(_ appearance: AppAppearance) {
+        #if os(macOS)
+        NSApp?.appearance = switch appearance {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+        #else
+        let style: UIUserInterfaceStyle = switch appearance {
+        case .system: .unspecified
+        case .light: .light
+        case .dark: .dark
+        }
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for window in scene.windows {
+                window.overrideUserInterfaceStyle = style
+            }
+        }
         #endif
     }
 }

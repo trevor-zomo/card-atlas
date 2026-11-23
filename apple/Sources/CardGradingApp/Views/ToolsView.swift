@@ -55,8 +55,9 @@ struct ToolsView: View {
                     }
                 }
 
-                group(deviceGroupTitle, note: "How this device reaches the server, and what it keeps for when it cannot.") {
+                group(deviceGroupTitle, note: "How this device looks, how it reaches the server, and what it keeps for when it cannot.") {
                     panelGrid {
+                        appearancePanel
                         #if os(macOS)
                         macServerPanel
                         #else
@@ -1163,6 +1164,26 @@ struct ToolsView: View {
                 .buttonStyle(.tonal)
                 .disabled(visionStats.totalCachedCount == 0)
             }
+        }
+    }
+
+    // MARK: - Appearance
+
+    private var appearancePanel: some View {
+        SectionCard {
+            panelHeader(title: "Appearance", icon: "circle.lefthalf.filled")
+            Text("Choose light, dark, or match your \(store.deviceReaderName)\u{2019}s setting.")
+                .font(.note)
+                .foregroundStyle(AppColors.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Picker("Appearance", selection: $store.appearance) {
+                ForEach(AppAppearance.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
         }
     }
 

@@ -964,3 +964,29 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {}
 }
+
+@Suite("AppAppearance")
+struct AppAppearanceTests {
+    @Test("Appearance maps to ColorScheme and persists across AppStore instances")
+    @MainActor
+    func appearancePersistsInUserDefaults() {
+        #expect(AppAppearance.system.colorScheme == nil)
+        #expect(AppAppearance.light.colorScheme == .light)
+        #expect(AppAppearance.dark.colorScheme == .dark)
+
+        let suite = "com.cardgrading.tests.appearance.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = AppStore(userDefaults: defaults)
+        #expect(first.appearance == .system)
+        first.appearance = .dark
+
+        let second = AppStore(userDefaults: defaults)
+        #expect(second.appearance == .dark)
+        second.appearance = .light
+
+        let third = AppStore(userDefaults: defaults)
+        #expect(third.appearance == .light)
+    }
+}
