@@ -32,186 +32,113 @@ struct HomeView: View {
         let cardCount = store.libraryCardCount
         let queuedCount = store.submissionCount
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return SectionCard(spacing: 16) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("ESTIMATED COLLECTION VALUE")
-                        .font(.system(size: 10, weight: .bold))
-                        .tracking(1.1)
-                        .foregroundStyle(Color.white.opacity(0.60))
+                    Text("Estimated collection value")
+                        .font(.note.weight(.semibold))
+                        .foregroundStyle(AppColors.muted)
 
                     Text(totalValue.map(CardLogic.formatMoney) ?? "\u{2014}")
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .font(.largeTitle.weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(.white)
+                        .foregroundStyle(AppColors.ink)
                         .minimumScaleFactor(0.75)
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(store.connectionStatus.isOnline ? AppColors.heroEmerald : Color(red: 0.961, green: 0.647, blue: 0.259))
-                        .frame(width: 6.5, height: 6.5)
+                HStack(spacing: 6) {
+                    StatusDot(tone: store.connectionStatus.isOnline ? .good : .warn, size: 7)
                     Text(store.connectionStatus.isOnline ? "Live" : "Cached")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.88))
+                        .font(.fine.weight(.semibold))
+                        .foregroundStyle(AppColors.ink)
                 }
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color.white.opacity(0.09), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
-                }
+                .background(AppColors.chipBackground, in: Capsule())
             }
 
-            // Compact editorial metadata strip
+            // what the library holds, in a word each
             HStack(spacing: 8) {
-                heroPill(
-                    icon: "rectangle.stack.fill",
+                PillBadge(
                     text: "\(cardCount.formatted()) \(cardCount == 1 ? "card" : "cards")",
-                    tint: .white.opacity(0.82)
+                    tone: .neutral,
+                    systemImage: "rectangle.stack"
                 )
                 if queuedCount > 0 {
-                    heroPill(
-                        icon: "checkmark.seal.fill",
+                    PillBadge(
                         text: "\(queuedCount) to send to PSA",
-                        tint: AppColors.heroEmerald
+                        tone: .accent,
+                        systemImage: "checkmark.seal"
                     )
                 }
                 Spacer(minLength: 0)
             }
 
             VStack(spacing: 8) {
-                HStack(spacing: 9) {
+                HStack(spacing: 8) {
                     Button {
                         store.selectedTab = .scan
                     } label: {
                         Label("Scan a stack", systemImage: "scanner")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
                             .frame(maxWidth: .infinity)
-                            .background(AppColors.heroEmerald, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .foregroundStyle(AppColors.heroEmeraldInk)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.primary)
 
                     Button {
                         showSubmissionQueue = true
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "tray.full.fill")
+                            Image(systemName: "tray.full")
                             Text("PSA queue")
                             if queuedCount > 0 {
                                 Text("\(queuedCount)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.white.opacity(0.18), in: Capsule())
+                                    .font(.fine.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(AppColors.muted)
                             }
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
                         .frame(maxWidth: .infinity)
-                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(.white)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                        }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tonal)
                 }
 
-                // 100% Offline Neural Engine Card Show Mode CTA (crisp dark-glass surface, zero muddy tint)
+                // Card Show Mode names and prices a card on the device, with or without the server
                 Button {
                     showCardShowScanner = true
                 } label: {
                     HStack(spacing: 10) {
-                        ZStack {
-                            Circle()
-                                .fill(AppColors.heroGold.opacity(0.18))
-                                .frame(width: 28, height: 28)
-                            Image(systemName: "viewfinder")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(AppColors.heroGold)
-                        }
+                        Image(systemName: "viewfinder")
+                            .font(.item.weight(.semibold))
+                            .foregroundStyle(AppColors.accent)
+                            .frame(width: 30, height: 30)
+                            .background(AppColors.accentSoft, in: Circle())
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Card Show Mode")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .font(.item.weight(.semibold))
+                                .foregroundStyle(AppColors.ink)
                             Text(store.visionIndexStats.indexedCount > 0
                                  ? "Works offline \u{00b7} \(store.visionIndexStats.indexedCount.formatted()) of your cards ready"
                                  : "Names and prices a card, even offline")
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.68))
+                                .font(.note)
+                                .foregroundStyle(AppColors.muted)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(AppColors.heroGold.opacity(0.90))
+                            .font(.fine.weight(.semibold))
+                            .foregroundStyle(AppColors.muted)
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 9)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(AppColors.heroGold.opacity(0.32), lineWidth: 0.75)
-                    }
+                    .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            ZStack {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.067, green: 0.212, blue: 0.165),
-                        Color(red: 0.055, green: 0.114, blue: 0.106),
-                        Color(red: 0.055, green: 0.067, blue: 0.078),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [
-                        AppColors.heroEmerald.opacity(0.16),
-                        .clear,
-                    ],
-                    center: .topTrailing,
-                    startRadius: 8,
-                    endRadius: 240
-                )
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
-    }
-
-    private func heroPill(icon: String, text: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Color.white.opacity(0.09), in: Capsule())
     }
 
     // MARK: - Pro Grading Funnel Grid
@@ -231,7 +158,7 @@ struct HomeView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             Text("Grading")
-                .font(.title3.weight(.bold))
+                .font(.sectionTitle)
 
             LazyVGrid(columns: columns, spacing: 12) {
                 funnelTile(
@@ -282,41 +209,37 @@ struct HomeView: View {
                 HStack {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(tint.opacity(0.14))
+                            .fill(tint.opacity(0.12))
                             .frame(width: 34, height: 34)
                         Image(systemName: systemImage)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.item.weight(.semibold))
                             .foregroundStyle(tint)
                     }
                     Spacer()
                     Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                        .font(.fine.weight(.semibold))
+                        .foregroundStyle(AppColors.muted)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(value)
-                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .font(.title.weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(AppColors.ink)
                     Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(.item.weight(.semibold))
+                        .foregroundStyle(AppColors.ink)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .lineLimit(1)
                 }
             }
-            .padding(14)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-            }
-            .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 2)
+            .panelSurface(cornerRadius: 16)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -329,7 +252,7 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("Sets and boxes")
-                        .font(.title3.weight(.bold))
+                        .font(.sectionTitle)
                     Spacer()
                     if !store.state.sets.isEmpty {
                         Button {
@@ -338,9 +261,9 @@ struct HomeView: View {
                             HStack(spacing: 3) {
                                 Text("All sets")
                                 Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.fine.weight(.semibold))
                             }
-                            .font(.subheadline.weight(.medium))
+                            .font(.item.weight(.medium))
                             .foregroundStyle(AppColors.accent)
                         }
                         .buttonStyle(.plain)
@@ -372,22 +295,20 @@ struct HomeView: View {
                                     store.showCards(filter: .all, batch: batch)
                                 } label: {
                                     HStack(spacing: 6) {
-                                        Image(systemName: "shippingbox.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(AppColors.accent)
+                                        Image(systemName: "shippingbox")
+                                            .font(.fine)
+                                            .foregroundStyle(AppColors.muted)
                                         Text(batch)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.primary)
+                                            .font(.note.weight(.semibold))
+                                            .foregroundStyle(AppColors.ink)
                                         Text("\(count)")
-                                            .font(.caption2.weight(.semibold).monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                            .font(.fine.monospacedDigit())
+                                            .foregroundStyle(AppColors.muted)
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(AppColors.panelBackground, in: Capsule())
-                                    .overlay {
-                                        Capsule().strokeBorder(AppColors.hairline, lineWidth: 0.75)
-                                    }
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7)
+                                    .background(AppColors.chipBackground, in: Capsule())
+                                    .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -405,62 +326,58 @@ struct HomeView: View {
         return HStack(spacing: 14) {
             if set.cardsCount != nil {
                 ZStack {
-                    ProgressRing(progress: set.completionFraction, lineWidth: 4.5, tint: AppColors.accent)
+                    ProgressRing(progress: set.completionFraction, lineWidth: 4.5)
                         .frame(width: 44, height: 44)
                     Text("\(pct)%")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .font(.fine.weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(AppColors.ink)
                 }
             } else {
                 ZStack {
                     Circle()
-                        .fill(AppColors.accent.opacity(0.12))
+                        .fill(AppColors.chipBackground)
                         .frame(width: 44, height: 44)
-                    Image(systemName: "books.vertical.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(AppColors.accent)
+                    Image(systemName: "books.vertical")
+                        .font(.item)
+                        .foregroundStyle(AppColors.muted)
                 }
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(set.displayTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(.item.weight(.semibold))
+                    .foregroundStyle(AppColors.ink)
                     .lineLimit(1)
 
                 if let total = set.cardsCount {
                     Text("\(set.have) of \(total) cards \u{00b7} \(set.missing.count) missing")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .lineLimit(1)
                 } else {
                     Text("\(set.have) unique \u{00b7} \(set.copies) total")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .lineLimit(1)
                 }
 
                 if set.value > 0 {
                     Text(CollectorStyle.compactMoney(set.value))
-                        .font(.system(.caption, design: .rounded).weight(.bold).monospacedDigit())
-                        .foregroundStyle(AppColors.accent)
+                        .font(.note.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(AppColors.ink)
                 }
             }
 
             Spacer(minLength: 0)
 
             Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tertiary)
+                .font(.fine.weight(.semibold))
+                .foregroundStyle(AppColors.muted)
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
-        .shadow(color: Color.black.opacity(0.04), radius: 8, x: 0, y: 2)
+        .panelSurface(cornerRadius: 16)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }

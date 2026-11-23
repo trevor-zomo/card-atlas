@@ -126,12 +126,14 @@ struct CardDetailView: View {
                 ToolbarItemGroup(placement: .automatic) {
                     if !saveLabel.isEmpty {
                         Text(saveLabel)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .font(.note.weight(.medium))
+                            .foregroundStyle(AppColors.muted)
                     } else if let idx = currentIndex, cardIds.count > 1 {
                         Text("\(idx + 1) / \(cardIds.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.fine.monospacedDigit())
+                            .foregroundStyle(AppColors.muted)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
 
                     if let card {
@@ -279,7 +281,7 @@ struct CardDetailView: View {
         let worth = card.worthAmount
         let meta = [
             CardLogic.displaySubtitle(card),
-            card.team.isEmpty ? nil : card.team,
+            card.team.isEmpty ? nil : CardLogic.nice(card.team),
             card.playerPosition.isEmpty ? nil : card.playerPosition,
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
 
@@ -287,11 +289,11 @@ struct CardDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(CardLogic.displayTitle(card))
                     .font(.title2.weight(.bold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AppColors.ink)
                 if !meta.isEmpty {
                     Text(meta)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.item)
+                        .foregroundStyle(AppColors.muted)
                 }
             }
 
@@ -300,8 +302,8 @@ struct CardDetailView: View {
             VStack(alignment: .trailing, spacing: 5) {
                 if worth > 0 {
                     Text(CardLogic.formatMoney(worth))
-                        .font(.system(.title3, design: .rounded).weight(.bold).monospacedDigit())
-                        .foregroundStyle(.primary)
+                        .font(.sectionTitle.monospacedDigit())
+                        .foregroundStyle(AppColors.ink)
                 }
                 HStack(spacing: 6) {
                     if triage != .none {
@@ -313,7 +315,7 @@ struct CardDetailView: View {
                         )
                     }
                     if !card.ownGrade.isEmpty {
-                        PillBadge(text: "PSA \(card.ownGrade)", tone: .good, compact: true)
+                        PillBadge(text: "PSA \(card.ownGrade)", tone: .gold, compact: true)
                     } else if let est = CardLogic.scanEstimateLabel(card) {
                         let n = Int(card.scanGrade) ?? 0
                         PillBadge(text: est.capitalized, tone: n >= 9 ? .good : .neutral, compact: true)
@@ -321,7 +323,7 @@ struct CardDetailView: View {
                         PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                     }
                     if let grade = card.aiGradeNumber {
-                        PillBadge(text: "AI \(grade)", tone: .info, systemImage: "rosette", compact: true)
+                        PillBadge(text: "AI \(grade)", tone: .accent, compact: true, solid: true)
                     }
                 }
             }
@@ -350,16 +352,14 @@ struct CardDetailView: View {
                         .frame(maxWidth: 152)
                         .environment(\.colorScheme, .dark)
                     } else {
-                        Text("FRONT SCAN")
-                            .font(.caption2.weight(.bold))
-                            .tracking(0.8)
-                            .foregroundStyle(.white.opacity(0.6))
+                        Text("Front scan")
+                            .font(.note.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.64))
                     }
                     #else
-                    Text(hasBack ? "FRONT AND BACK" : "FRONT")
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.8)
-                        .foregroundStyle(.white.opacity(0.55))
+                    Text(hasBack ? "Front and back" : "Front")
+                        .font(.note.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.64))
                     #endif
 
                     Spacer(minLength: 6)
@@ -382,33 +382,24 @@ struct CardDetailView: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: mode.systemImage)
-                                        .font(.caption2.weight(.semibold))
+                                        .font(.fine.weight(.semibold))
                                     Text(mode.label)
-                                        .font(.caption.weight(.semibold))
+                                        .font(.note.weight(.semibold))
                                         .lineLimit(1)
                                 }
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
+                                // (the chosen one is the stage turned round: light, with dark words)
                                 .background(
-                                    isSelected
-                                        ? stageModeTint(mode).opacity(0.26)
-                                        : Color.white.opacity(0.08),
+                                    isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
                                     in: Capsule()
                                 )
                                 .foregroundStyle(
                                     isSelected
-                                        ? stageModeHighlight(mode)
-                                        : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.82))
+                                        ? AppColors.stageBackground
+                                        : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.74))
                                 )
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(
-                                            isSelected
-                                                ? stageModeTint(mode).opacity(0.65)
-                                                : Color.white.opacity(0.12),
-                                            lineWidth: 0.75
-                                        )
-                                }
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .disabled(isDisabled)
@@ -452,43 +443,21 @@ struct CardDetailView: View {
 
             HStack {
                 Label("Tap card to zoom full resolution", systemImage: "plus.magnifyingglass")
-                    .font(.caption2)
+                    .font(.fine)
                     .foregroundStyle(.white.opacity(0.5))
                 Spacer()
                 if !card.dpi.isEmpty {
                     Text("\(card.dpi) dpi")
-                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .font(.fine.monospacedDigit().weight(.medium))
                         .foregroundStyle(.white.opacity(0.55))
                 }
             }
         }
-        .padding(16)
-        .background(
-            LinearGradient(
-                colors: [AppColors.stageBackground, Color(red: 0.06, green: 0.07, blue: 0.09)],
-                startPoint: .top,
-                endPoint: .bottom
-            ),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+        .padding(18)
+        .background(AppColors.stageBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(AppColors.stageBorder, lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(0.18), radius: 16, x: 0, y: 6)
-    }
-
-    private func stageModeTint(_ mode: StageOverlayMode) -> Color {
-        switch mode {
-        case .card: Color.white
-        case .centering: Color(red: 0.243, green: 0.812, blue: 0.604)
-        }
-    }
-
-    private func stageModeHighlight(_ mode: StageOverlayMode) -> Color {
-        switch mode {
-        case .card: Color.white
-        case .centering: Color(red: 0.35, green: 0.90, blue: 0.69)
         }
     }
 
@@ -498,17 +467,19 @@ struct CardDetailView: View {
         let confSuffix = (geom.confidence > 0 && geom.confidence < 0.995)
             ? " \u{00b7} \(Int((geom.confidence * 100).rounded()))%"
             : ""
-        let tone: BadgeTone = switch geom.method.lowercased() {
-        case "universal_frame": .gold
-        case "reference_aligned": .good
-        default: .info
-        }
         let icon = switch geom.method.lowercased() {
         case "universal_frame": "square.dashed"
         case "reference_aligned": "checkmark.shield"
         default: "ruler"
         }
-        FloatingGradePill(text: methodLabel + confSuffix, tone: tone, systemImage: icon)
+        // (how the centring was measured, said quietly on the stage)
+        Label(methodLabel + confSuffix, systemImage: icon)
+            .font(.fine.weight(.semibold).monospacedDigit())
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .foregroundStyle(.white.opacity(0.88))
+            .background(Color.white.opacity(0.12), in: Capsule())
     }
 
     private func stageImagePanel(
@@ -547,8 +518,8 @@ struct CardDetailView: View {
                     )
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .shadow(color: .black.opacity(0.65), radius: 14, x: 0, y: 8)
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 8)
         }
         .frame(maxWidth: .infinity)
         .frame(height: maxHeight)
@@ -557,11 +528,10 @@ struct CardDetailView: View {
             if !path.isEmpty { zoomedSide = side }
         }
         .overlay(alignment: .bottomLeading) {
-            Text(side.uppercased())
-                .font(.system(size: 9, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(.white.opacity(0.75))
-                .padding(.horizontal, 7)
+            Text(side.capitalized)
+                .font(.fine.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Color.black.opacity(0.52), in: Capsule())
                 .padding(6)
@@ -578,8 +548,7 @@ struct CardDetailView: View {
             HStack(spacing: 8) {
                 ForEach(Array(statuses.enumerated()), id: \.offset) { _, status in
                     let isSelected = (currentTriage == status)
-                    let color = CollectorStyle.triageColor(status)
-                    let onColor = CollectorStyle.triageOnColor(status)
+                    let tone = CollectorStyle.triageTone(status)
 
                     Button {
                         let next: TriageStatus = isSelected ? .none : status
@@ -591,9 +560,9 @@ struct CardDetailView: View {
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: status.systemImage)
-                                .font(.subheadline.weight(.semibold))
+                                .font(.item.weight(.semibold))
                             Text(status.shortLabel)
-                                .font(.caption2.weight(.semibold))
+                                .font(.fine.weight(.semibold))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         }
@@ -601,14 +570,11 @@ struct CardDetailView: View {
                         .padding(.vertical, 9)
                         .padding(.horizontal, 4)
                         .background(
-                            isSelected ? color : color.opacity(0.11),
+                            isSelected ? tone.fill : AppColors.chipBackground,
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
-                        .foregroundStyle(isSelected ? onColor : (status == .pass ? Color.primary : color))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(isSelected ? color : color.opacity(0.24), lineWidth: 0.75)
-                        }
+                        .foregroundStyle(isSelected ? tone.onFill : AppColors.ink)
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(!store.connectionStatus.isOnline)
@@ -636,7 +602,7 @@ struct CardDetailView: View {
                     NoticeBanner(text: "Watchlist: \(alertText)", tone: .alert, systemImage: "bell.badge.fill")
                 }
                 if hasCloserLook {
-                    NoticeBanner(text: "Closer look: \(card.closerLook)", tone: .gold, systemImage: "scope")
+                    NoticeBanner(text: "Closer look: \(card.closerLook)", tone: .warn, systemImage: "scope")
                 }
 
                 if hasSetAside {
@@ -644,26 +610,23 @@ struct CardDetailView: View {
                     let prefix = card.keptApart == "yes" ? "Kept apart: " : "Set aside\(place.isEmpty ? "" : " (\(place))"): "
                     HStack(spacing: 10) {
                         Image(systemName: card.keptApart == "yes" ? "checkmark.circle.fill" : "tray.and.arrow.up.fill")
-                            .foregroundStyle(card.keptApart == "yes" ? AppColors.accent : AppColors.alert)
+                            .foregroundStyle(card.keptApart == "yes" ? AppColors.good : AppColors.alert)
                         Text(prefix + card.setAside)
-                            .font(.callout)
+                            .font(.reading)
                         Spacer()
                         Button(card.keptApart == "yes" ? "Undo" : "Mark pulled") {
                             Task { await store.setKeptApart(cards: [card], value: card.keptApart == "yes" ? "" : "yes") }
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.tonal)
                         .controlSize(.small)
                         .disabled(!store.connectionStatus.isOnline)
                     }
-                    .padding(12)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                     .background(
-                        (card.keptApart == "yes" ? AppColors.accent : AppColors.alert).opacity(0.10),
+                        card.keptApart == "yes" ? AppColors.goodSoft : AppColors.alertSoft,
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder((card.keptApart == "yes" ? AppColors.accent : AppColors.alert).opacity(0.24), lineWidth: 0.75)
-                    }
                 }
 
                 if hasDup {
@@ -687,50 +650,47 @@ struct CardDetailView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.on.doc.fill")
-                    .foregroundStyle(card.duplicate.isEmpty ? AppColors.warn : .secondary)
+                    .foregroundStyle(card.duplicate.isEmpty ? AppColors.warn : AppColors.muted)
 
                 if card.duplicate == "rescan" {
                     Text("Rescan of \(card.sameAs) (hidden from library)")
-                        .font(.callout)
+                        .font(.reading)
                     Spacer()
                     Button("Open") { openRelated(card.sameAs) }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                     Button("Undo") { saveField("duplicate", "") }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                         .disabled(!store.connectionStatus.isOnline)
                 } else if card.duplicate == "copy" {
                     Text("Another copy of \(card.sameAs)")
-                        .font(.callout)
+                        .font(.reading)
                     Spacer()
                     Button("Open") { openRelated(card.sameAs) }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                     Button("Undo") { saveField("duplicate", "") }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                         .disabled(!store.connectionStatus.isOnline)
                 } else {
                     Text("Possible duplicate of \(card.sameAs)")
-                        .font(.callout)
+                        .font(.reading)
                     Spacer()
                     Button("Open") { openRelated(card.sameAs) }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                     Button("Rescan") { saveField("duplicate", "rescan") }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                         .disabled(!store.connectionStatus.isOnline)
                     Button("Copy") { saveField("duplicate", "copy") }
-                        .buttonStyle(.bordered).controlSize(.small)
+                        .buttonStyle(.tonal).controlSize(.small)
                         .disabled(!store.connectionStatus.isOnline)
                 }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(
-            (card.duplicate.isEmpty ? AppColors.warn : Color.secondary).opacity(0.10),
+            card.duplicate.isEmpty ? AppColors.warnSoft : AppColors.raisedBackground,
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder((card.duplicate.isEmpty ? AppColors.warn : Color.secondary).opacity(0.22), lineWidth: 0.75)
-        }
     }
 
     // MARK: - 4-Corner Loupe Grid
@@ -745,14 +705,14 @@ struct CardDetailView: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Corners, up close")
-                        .font(.headline)
+                        .font(.heading)
                     let stats = [
                         card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
                         card.borderMarks.isEmpty ? nil : "Border marks \(card.borderMarks) mm",
                     ].compactMap { $0 }.joined(separator: " \u{00b7} ")
                     Text(stats.isEmpty ? "Tap any corner to magnify" : stats)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
 
                 Spacer()
@@ -773,6 +733,7 @@ struct CardDetailView: View {
                         Text("Back").tag("back")
                     }
                     .pickerStyle(.segmented)
+                    .labelsHidden()
                     .frame(width: 140)
                 }
             }
@@ -800,20 +761,13 @@ struct CardDetailView: View {
                         }
                         .aspectRatio(1.0, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(AppColors.stageBorder, lineWidth: 1)
-                        }
                         .overlay(alignment: cornerLabelAlignment(pos)) {
                             Text(pos.shortLabel)
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .font(.fine.weight(.bold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Color.black.opacity(0.68), in: Capsule())
-                                .overlay {
-                                    Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                                }
+                                .background(Color.black.opacity(0.66), in: Capsule())
                                 .padding(8)
                         }
                     }
@@ -858,25 +812,25 @@ struct CardDetailView: View {
         }()
         // The gauges only show the split; the grade the centring allows is the server's.
         let gaugeTint: Color = {
-            guard let g = Int(card.centringGrade) else { return AppColors.info }
-            return g >= 10 ? AppColors.accent : (g >= 9 ? AppColors.gold : AppColors.warn)
+            guard let g = Int(card.centringGrade) else { return AppColors.muted }
+            return g >= 10 ? AppColors.goodFill : (g >= 9 ? AppColors.goldFill : AppColors.warnFill)
         }()
 
         return SectionCard {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Centring")
-                        .font(.headline)
+                        .font(.heading)
                     Text("Border widths measured on the front scan")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
                 HStack(spacing: 6) {
                     if let geom = inspectGeometry, geom.measured, let label = geom.methodDisplayLabel, geom.method != "classic" {
                         PillBadge(
                             text: label,
-                            tone: geom.method == "universal_frame" ? .gold : .good,
+                            tone: .neutral,
                             systemImage: geom.method == "universal_frame" ? "square.dashed" : "checkmark.shield",
                             compact: true
                         )
@@ -895,8 +849,8 @@ struct CardDetailView: View {
             if lrSplit == nil && tbSplit == nil {
                 HStack {
                     Text("Centring has not been measured for this card yet.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.reading)
+                        .foregroundStyle(AppColors.muted)
                     Spacer()
                     Button("Measure") {
                         isMeasuring = true
@@ -906,7 +860,7 @@ struct CardDetailView: View {
                             isMeasuring = false
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                     .disabled(isMeasuring || !store.connectionStatus.isOnline)
                 }
@@ -938,12 +892,12 @@ struct CardDetailView: View {
             Divider()
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "waveform.path.ecg")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
                     .padding(.top, 2)
                 Text("Scan assessment: \(CardLogic.scanAssessmentText(card))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
             }
         }
     }
@@ -962,13 +916,13 @@ struct CardDetailView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Image(systemName: "rosette")
-                            .foregroundStyle(AppColors.info)
+                            .foregroundStyle(AppColors.accent)
                         Text("AI grade")
-                            .font(.headline)
+                            .font(.heading)
                     }
                     Text("What the AI grader makes of the scans. An estimate to go by, not a grade from PSA.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
@@ -979,7 +933,7 @@ struct CardDetailView: View {
                 Button(grading ? "Grading\u{2026}" : (card.hasAIGrade ? "Grade again" : "Grade this card")) {
                     Task { await store.aiGradeCard(card.cardId) }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.tonal)
                 .controlSize(.small)
                 .disabled(!canGrade || grading)
             }
@@ -989,20 +943,20 @@ struct CardDetailView: View {
 
                 HStack(alignment: .center, spacing: 14) {
                     Text("\(grade)")
-                        .font(.system(size: 40, weight: .bold, design: .rounded))
+                        .font(.largeTitle.weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(AppColors.info)
+                        .foregroundStyle(AppColors.accent)
                         .frame(minWidth: 52)
-                        .padding(.vertical, 4)
-                        .padding(.horizontal, 6)
-                        .background(AppColors.info.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 8)
+                        .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Most likely a PSA \(grade)")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.item.weight(.semibold))
                         if let expected = card.aiExpectedGrade {
                             Text("\(String(format: "%.1f", expected)) on average, over the grades it may get")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.note)
+                                .foregroundStyle(AppColors.muted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         if let value = card.aiEV {
@@ -1031,26 +985,26 @@ struct CardDetailView: View {
                     )
                 } else {
                     Text("With prices for graded cards, what sending it in comes to on average is worked out here.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !card.aiModel.isEmpty {
                     Text("Graded by \(card.aiModel)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.fine)
+                        .foregroundStyle(AppColors.muted)
                 }
             } else if noGrader {
                 Text("This server has no AI grader yet. It comes with its next update.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.reading)
+                    .foregroundStyle(AppColors.muted)
             } else {
                 Text(card.frontFile.isEmpty
                      ? "The card has no scan of its front to grade."
                      : "Not graded yet. New cards are graded by themselves after a scan; this one can be graded now.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.reading)
+                    .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1074,18 +1028,18 @@ struct CardDetailView: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("What it sells for, grade by grade")
-                        .font(.headline)
+                        .font(.heading)
                     Text("With what each grade earns after the \(CardLogic.formatMoney(store.state.settings.fee)) fee and the card\u{2019}s price as it is")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
             }
 
             if rows.isEmpty {
                 Text("No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.reading)
+                    .foregroundStyle(AppColors.muted)
             } else {
                 VStack(spacing: 6) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
@@ -1104,11 +1058,11 @@ struct CardDetailView: View {
                 HStack(spacing: 14) {
                     Link(destination: ebayURL) {
                         Label("Sold on eBay", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.medium))
+                            .font(.note.weight(.medium))
                     }
                     Link(destination: psaURL) {
                         Label("PSA auction prices", systemImage: "chart.line.uptrend.xyaxis")
-                            .font(.caption.weight(.medium))
+                            .font(.note.weight(.medium))
                     }
                     Spacer()
                 }
@@ -1117,8 +1071,8 @@ struct CardDetailView: View {
 
             if !card.priceProduct.isEmpty {
                 Text("Source: \(card.priceProduct.replacingOccurrences(of: "price guide: ", with: ""))")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.fine)
+                    .foregroundStyle(AppColors.muted)
             }
         }
     }
@@ -1144,9 +1098,10 @@ struct CardDetailView: View {
     }
 
     private func valueLadderRow(_ row: LadderRow) -> some View {
-        let highlightColor: Color? = {
-            if row.isJudged { return AppColors.accent }
-            if row.isLong { return AppColors.gold }
+        // (the grade that the card is judged at is the accent, the one it only pays in is gold)
+        let highlight: BadgeTone? = {
+            if row.isJudged { return .accent }
+            if row.isLong { return .gold }
             return nil
         }()
         let price = CardLogic.amount(row.price)
@@ -1155,12 +1110,12 @@ struct CardDetailView: View {
         return HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Text(row.label)
-                    .font(.system(.subheadline, design: .rounded).weight(highlightColor != nil ? .bold : .semibold))
-                    .foregroundStyle(row.ruledOut ? .secondary : .primary)
+                    .font(.item.weight(highlight != nil ? .bold : .semibold))
+                    .foregroundStyle(row.ruledOut ? AppColors.muted : AppColors.ink)
                     .frame(width: 62, alignment: .leading)
 
                 if row.isJudged {
-                    PillBadge(text: "Target", tone: .good, compact: true)
+                    PillBadge(text: "Target", tone: .accent, compact: true)
                 } else if row.isLong {
                     PillBadge(text: "Long shot", tone: .gold, compact: true)
                 }
@@ -1173,40 +1128,34 @@ struct CardDetailView: View {
             Spacer(minLength: 4)
 
             Text(price.map(CardLogic.formatMoney) ?? "\u{2014}")
-                .font(.system(.subheadline, design: .rounded).weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
+                .font(.item.weight(.semibold).monospacedDigit())
+                .foregroundStyle(row.ruledOut ? AppColors.muted : AppColors.ink)
 
             Group {
                 if let net {
                     let isPositive = net >= 0
                     Text(CollectorStyle.signedMoney(net))
-                        .font(.system(.caption, design: .rounded).weight(highlightColor != nil ? .bold : .semibold).monospacedDigit())
-                        .foregroundStyle(isPositive ? AppColors.accent : AppColors.alert)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            (isPositive ? AppColors.accent : AppColors.alert).opacity(highlightColor != nil ? 0.16 : 0.10),
-                            in: Capsule()
-                        )
+                        .font(.note.weight(highlight != nil ? .bold : .semibold).monospacedDigit())
+                        .foregroundStyle(isPositive ? AppColors.good : AppColors.alert)
                         .frame(minWidth: 78, alignment: .trailing)
                 } else {
                     Text(row.isRaw ? "Raw" : "\u{2014}")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .font(.fine.weight(.medium))
+                        .foregroundStyle(AppColors.muted)
                         .frame(minWidth: 78, alignment: .trailing)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(
-            highlightColor?.opacity(0.09) ?? AppColors.chipBackground.opacity(0.65),
-            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            highlight?.soft ?? AppColors.raisedBackground,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay {
-            if let highlightColor {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(highlightColor.opacity(0.28), lineWidth: 0.75)
+            if let highlight {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(highlight.ring, lineWidth: 1)
             }
         }
     }
@@ -1218,17 +1167,17 @@ struct CardDetailView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
-                        .font(.headline)
+                        .font(.heading)
                     Text("Choose a grade from 1 to 10. It is used in place of the grade the scans allow.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
                 if !card.ownGrade.isEmpty {
                     Button("Clear") {
                         saveField("own_grade", "")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.mini)
                     .disabled(!store.connectionStatus.isOnline)
                 }
@@ -1242,14 +1191,15 @@ struct CardDetailView: View {
                         saveField("own_grade", active ? "" : str)
                     } label: {
                         Text(str)
-                            .font(.system(.subheadline, design: .rounded).weight(active ? .bold : .semibold).monospacedDigit())
+                            .font(.item.weight(active ? .bold : .semibold).monospacedDigit())
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(
-                                active ? AppColors.accent : AppColors.chipBackground,
+                                active ? AppColors.accentFill : AppColors.chipBackground,
                                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                             )
-                            .foregroundStyle(active ? AppColors.onAccent : Color.primary)
+                            .foregroundStyle(active ? Color.white : AppColors.ink)
+                            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(!store.connectionStatus.isOnline)
@@ -1274,8 +1224,8 @@ struct CardDetailView: View {
         ].compactMap { $0 }
 
         return Text(parts.joined(separator: " \u{00b7} "))
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            .font(.fine)
+            .foregroundStyle(AppColors.muted)
             .textSelection(.enabled)
             .padding(.horizontal, 4)
     }
@@ -1345,24 +1295,26 @@ private struct AIGradeBars: View {
                 VStack(spacing: 3) {
                     // (a share too small to read as a bar gets no figure)
                     Text(share >= 0.045 ? "\(Int((share * 100).rounded()))%" : " ")
-                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(isLikeliest ? AppColors.info : Color.secondary)
+                        .font(.fine.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? AppColors.accent : AppColors.muted)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(isLikeliest ? AppColors.info : AppColors.info.opacity(0.28))
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isLikeliest
+                            ? AppColors.accentFill
+                            : (grade >= 9 ? AppColors.goldFill.opacity(0.78) : AppColors.hairlineStrong))
                         .frame(height: max(3, barHeight * share / tallest))
                     Text("\(grade)")
-                        .font(.system(.caption2, design: .rounded).weight(isLikeliest ? .bold : .medium).monospacedDigit())
-                        .foregroundStyle(isLikeliest ? Color.primary : Color.secondary)
+                        .font(.fine.weight(isLikeliest ? .bold : .medium).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? AppColors.accent : AppColors.muted)
                 }
                 .frame(maxWidth: .infinity)
             }
         }
         .frame(height: barHeight + 34, alignment: .bottom)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(AppColors.chipBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("How likely each PSA grade is")
         .accessibilityValue(
@@ -1392,7 +1344,8 @@ private struct CenteringOverlayShape: View {
             let y2 = max(y1, min(h, CGFloat(geometry.height - geometry.bottom) / imgH * h))
 
             let rect = CGRect(x: x1, y: y1, width: max(1, x2 - x1), height: max(1, y2 - y1))
-            let lineColor = Color(red: 0.28, green: 0.90, blue: 0.67)
+            // (the green of what is well, as it is in the dark: the lines are drawn on a scan, on the dark stage)
+            let lineColor = Color(hex: 0x40D69D)
 
             ZStack {
                 // Full-width & full-height subtle guide axes
@@ -1422,14 +1375,11 @@ private struct CenteringOverlayShape: View {
                 let bPct = max(0, 100 - tPct)
 
                 Text("L/R \(lPct)/\(rPct)  \u{00b7}  T/B \(tPct)/\(bPct)")
-                    .font(.system(size: 10, weight: .bold, design: .rounded).monospacedDigit())
+                    .font(.fine.weight(.bold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.76), in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(lineColor.opacity(0.65), lineWidth: 0.75)
-                    }
+                    .background(Color.black.opacity(0.72), in: Capsule())
                     .position(x: w / 2, y: max(16, min(h - 16, y1 + 18)))
             }
         }
@@ -1454,12 +1404,12 @@ private struct CenteringGaugeBar: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text(axisLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.note.weight(.semibold))
+                    .foregroundStyle(AppColors.muted)
                 Spacer()
                 Text("\(Int(firstPercent.rounded())) / \(Int(secondPercent.rounded()))")
-                    .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
-                    .foregroundStyle(.primary)
+                    .font(.item.weight(.bold).monospacedDigit())
+                    .foregroundStyle(AppColors.ink)
             }
 
             GeometryReader { proxy in
@@ -1475,7 +1425,7 @@ private struct CenteringGaugeBar: View {
 
                     // Center 50/50 hairline
                     Rectangle()
-                        .fill(Color.primary.opacity(0.25))
+                        .fill(AppColors.hairlineStrong)
                         .frame(width: 1, height: 14)
                         .offset(x: width * 0.5)
 
@@ -1484,9 +1434,8 @@ private struct CenteringGaugeBar: View {
                         .fill(tint)
                         .frame(width: 16, height: 16)
                         .overlay {
-                            Circle().strokeBorder(Color.white, lineWidth: 2)
+                            Circle().strokeBorder(AppColors.panelBackground, lineWidth: 2)
                         }
-                        .shadow(color: tint.opacity(0.45), radius: 4, y: 1)
                         .offset(x: max(0, min(width - 16, indicatorX - 8)))
                 }
                 .frame(height: 18)
@@ -1495,12 +1444,12 @@ private struct CenteringGaugeBar: View {
 
             HStack {
                 Text("\(leadingTag) \(Int(firstPercent.rounded()))%")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
                 Spacer()
                 Text("\(trailingTag) \(Int(secondPercent.rounded()))%")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
             }
         }
     }
@@ -1589,7 +1538,7 @@ private struct EditCardDetailsSheet: View {
                             }
                         } label: {
                             Image(systemName: "chevron.down.circle")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppColors.muted)
                         }
                     }
 
@@ -1601,7 +1550,7 @@ private struct EditCardDetailsSheet: View {
                             }
                         } label: {
                             Image(systemName: "chevron.down.circle")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppColors.muted)
                         }
                     }
 

@@ -23,15 +23,12 @@ struct RootNavigationView: View {
 
             if let toast = store.toastMessage {
                 Text(toast)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.white)
+                    .font(.reading.weight(.semibold))
+                    .foregroundStyle(AppColors.pageBackground)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.88), in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                    }
-                    .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+                    .background(AppColors.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
                     #if os(iOS)
                     .padding(.bottom, 92)
                     #else
@@ -41,6 +38,7 @@ struct RootNavigationView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
+        .tint(AppColors.accent)
         .sheet(item: $selectedDetail) { ctx in
             CardDetailView(initialCardId: ctx.initialCardId, cardIds: ctx.cardIds)
                 .tint(AppColors.accent)
@@ -132,19 +130,15 @@ struct RootNavigationView: View {
                         showCardShowScanner = true
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "viewfinder.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(AppColors.gold)
+                            Image(systemName: "viewfinder")
+                                .foregroundStyle(AppColors.accent)
+                                .frame(width: 20)
                             Text("Card Show Mode")
-                                .font(.callout)
                             Spacer()
                             if store.visionIndexStats.indexedCount > 0 {
                                 Text("\(store.visionIndexStats.indexedCount)")
-                                    .font(.caption2.monospacedDigit().weight(.bold))
-                                    .foregroundStyle(AppColors.gold)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(AppColors.gold.opacity(0.14), in: Capsule())
+                                    .font(.fine.monospacedDigit())
+                                    .foregroundStyle(AppColors.muted)
                             }
                         }
                     }
@@ -154,24 +148,14 @@ struct RootNavigationView: View {
                         showSubmissionQueue = true
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.caption)
+                            Image(systemName: "checkmark.seal")
                                 .foregroundStyle(AppColors.accent)
+                                .frame(width: 20)
                             Text("To send to PSA")
-                                .font(.callout)
                             Spacer()
-                            if store.submissionCount > 0 {
-                                Text("\(store.submissionCount)")
-                                    .font(.caption2.monospacedDigit().weight(.bold))
-                                    .foregroundStyle(AppColors.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(AppColors.accent.opacity(0.14), in: Capsule())
-                            } else {
-                                Text("0")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text("\(store.submissionCount)")
+                                .font(.fine.monospacedDigit().weight(store.submissionCount > 0 ? .semibold : .regular))
+                                .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : AppColors.muted)
                         }
                     }
                     .buttonStyle(.plain)
@@ -203,14 +187,14 @@ struct RootNavigationView: View {
                         attentionButton(
                             count: store.worthGradingCount,
                             label: "Worth grading",
-                            color: AppColors.accent
+                            color: AppColors.good
                         ) { store.showCards(filter: .worth) }
                     }
                     if store.unreadCount > 0 {
                         attentionButton(
                             count: store.unreadCount,
                             label: "Not read yet",
-                            color: .secondary
+                            color: AppColors.muted
                         ) { store.showCards(filter: .unread) }
                     }
                 }
@@ -220,24 +204,22 @@ struct RootNavigationView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Divider()
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
-                            .frame(width: 8, height: 8)
+                        StatusDot(tone: store.connectionStatus.isOnline ? .good : .warn)
                         Text(store.connectionStatus.isOnline
                             ? "\(store.libraryCardCount.formatted()) cards"
                                 + (store.libraryValue.map { " \u{00b7} \(CollectorStyle.compactMoney($0))" } ?? "")
                             : server.status.description)
-                            .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
+                            .font(.note.weight(.medium).monospacedDigit())
                             .lineLimit(1)
                     }
                     if server.backendMode == .remote {
                         Label("Server on the network", systemImage: "server.rack")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : .secondary)
+                            .font(.fine.weight(.medium))
+                            .foregroundStyle(AppColors.muted)
                     } else if server.bonjourPublished {
                         Label("iPhone can connect", systemImage: "wifi")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(AppColors.accent)
+                            .font(.fine.weight(.medium))
+                            .foregroundStyle(AppColors.muted)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -275,7 +257,7 @@ struct RootNavigationView: View {
                             text: store.submissionCount > 0
                                 ? "PSA queue (\(store.submissionCount))"
                                 : "PSA queue",
-                            tone: store.submissionCount > 0 ? .good : .neutral,
+                            tone: store.submissionCount > 0 ? .accent : .neutral,
                             systemImage: "checkmark.seal"
                         )
                     }
@@ -295,12 +277,13 @@ struct RootNavigationView: View {
     private func attentionButton(count: Int, label: String, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Circle().fill(color).frame(width: 7, height: 7)
-                Text(label).font(.callout)
+                Circle().fill(color).frame(width: 8, height: 8)
+                    .frame(width: 20)
+                Text(label)
                 Spacer()
                 Text("\(count)")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
             }
         }
         .buttonStyle(.plain)
@@ -370,11 +353,9 @@ struct RootNavigationView: View {
                         showConnectionSheet = true
                     } label: {
                         HStack(spacing: 5) {
-                            Circle()
-                                .fill(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
-                                .frame(width: 7, height: 7)
+                            StatusDot(tone: store.connectionStatus.isOnline ? .good : .warn)
                             Text(store.connectionStatus.isOnline ? "Connected" : "Offline")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.item.weight(.semibold))
                                 .foregroundStyle(.primary)
                         }
                         .padding(.horizontal, 2)
@@ -390,7 +371,7 @@ struct RootNavigationView: View {
                             Image(systemName: store.submissionCount > 0 ? "checkmark.seal.fill" : "checkmark.seal")
                             if store.submissionCount > 0 {
                                 Text("\(store.submissionCount)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .font(.fine.weight(.bold).monospacedDigit())
                             }
                         }
                         .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : .primary)
@@ -443,11 +424,11 @@ struct RootNavigationView: View {
                 .foregroundStyle(AppColors.warn)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Offline \u{2014} this is the library as it was fetched last")
-                    .font(.caption.weight(.semibold))
+                    .font(.note.weight(.semibold))
                 if let synced = store.lastSyncedAt {
                     Text("Fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.fine)
+                        .foregroundStyle(AppColors.muted)
                 }
                 if !store.waitingCaptures.isEmpty {
                     let captures = store.waitingCaptures.count
@@ -456,7 +437,7 @@ struct RootNavigationView: View {
                         showWaitingCaptures = true
                     } label: {
                         Text("\(captures) \(captures == 1 ? "capture" : "captures") (\(cards) \(cards == 1 ? "card" : "cards")) waiting to upload")
-                            .font(.caption2.weight(.semibold))
+                            .font(.fine.weight(.semibold))
                             .foregroundStyle(AppColors.warn)
                     }
                     .buttonStyle(.plain)
@@ -465,17 +446,17 @@ struct RootNavigationView: View {
             Spacer()
             #if os(iOS)
             Button("Connect") { showConnectionSheet = true }
-                .buttonStyle(.bordered)
+                .buttonStyle(.tonal)
                 .controlSize(.mini)
             #else
             Button("Retry") { Task { await server.ensureRunning(store: store); await store.refresh() } }
-                .buttonStyle(.bordered)
+                .buttonStyle(.tonal)
                 .controlSize(.mini)
             #endif
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(AppColors.warn.opacity(0.12))
+        .background(AppColors.warnSoft)
     }
 
     private func badgeCount(for tab: AppTab) -> Int {

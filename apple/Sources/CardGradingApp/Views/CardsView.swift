@@ -18,9 +18,10 @@ struct CardsView: View {
 
     private var quickChips: [QuickChip] {
         [
-            QuickChip(filter: .all, label: "All", icon: nil, tone: .good),
+            // (the chosen chip is the surface turned round; one that shows cards to act on is filled with their colour)
+            QuickChip(filter: .all, label: "All", icon: nil, tone: .neutral),
             QuickChip(filter: .aside, label: "Set aside", icon: "tray.and.arrow.up", tone: .alert),
-            QuickChip(filter: .submitQueue, label: "PSA queue", icon: "checkmark.seal", tone: .good),
+            QuickChip(filter: .submitQueue, label: "PSA queue", icon: "checkmark.seal", tone: .neutral),
             QuickChip(filter: .review, label: "Needs a look", icon: "eye", tone: .warn),
             QuickChip(filter: .undecided, label: "Duplicates", icon: "doc.on.doc", tone: .warn),
         ]
@@ -55,8 +56,8 @@ struct CardsView: View {
                 // Search Bar
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.item)
+                        .foregroundStyle(AppColors.muted)
                     TextField("Search player, #number, team, year, maker...", text: $store.searchText)
                         .textFieldStyle(.plain)
                         #if os(iOS)
@@ -68,18 +69,14 @@ struct CardsView: View {
                             store.searchText = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppColors.muted)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(AppColors.panelBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-                }
+                .panelSurface(cornerRadius: 12)
 
                 // Quick Filter Chips
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -89,28 +86,7 @@ struct CardsView: View {
                             Button {
                                 store.selectedFilter = chip.filter
                             } label: {
-                                HStack(spacing: 4) {
-                                    if let icon = chip.icon {
-                                        Image(systemName: icon)
-                                            .font(.caption2.weight(.semibold))
-                                    }
-                                    Text(chip.label)
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? chip.tone.tint : AppColors.panelBackground,
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(selected ? chip.tone.onTint : Color.primary)
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(
-                                            selected ? chip.tone.tint : AppColors.hairline,
-                                            lineWidth: 0.75
-                                        )
-                                }
+                                FilterChip(text: chip.label, systemImage: chip.icon, selected: selected, tone: chip.tone)
                             }
                             .buttonStyle(.plain)
                         }
@@ -130,29 +106,16 @@ struct CardsView: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 4) {
-                                Text(isSecondarySelected ? store.selectedFilter.label : "More")
-                                    .font(.caption.weight(.semibold))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .bold))
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(
-                                isSecondarySelected ? AppColors.accent : AppColors.panelBackground,
-                                in: Capsule()
+                            FilterChip(
+                                text: isSecondarySelected ? store.selectedFilter.label : "More",
+                                selected: isSecondarySelected,
+                                opensMenu: true
                             )
-                            .foregroundStyle(isSecondarySelected ? AppColors.onAccent : Color.secondary)
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(
-                                        isSecondarySelected ? AppColors.accent : AppColors.hairline,
-                                        lineWidth: 0.75
-                                    )
-                            }
                         }
+                        .buttonStyle(.plain)
                         #if os(macOS)
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .menuIndicator(.hidden)
                         .fixedSize()
                         #endif
                     }
@@ -178,12 +141,12 @@ struct CardsView: View {
 
                 if let activeSet = store.activeSetFilter {
                     HStack(spacing: 8) {
-                        PillBadge(text: "Set: \(activeSet.label)", tone: .good, systemImage: "books.vertical")
+                        PillBadge(text: "Set: \(activeSet.label)", tone: .accent, systemImage: "books.vertical")
                         Button {
                             store.activeSetFilter = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppColors.muted)
                         }
                         .buttonStyle(.plain)
                         .help("Clear set filter")
@@ -200,7 +163,7 @@ struct CardsView: View {
 
             Rectangle()
                 .fill(AppColors.hairline)
-                .frame(height: 0.75)
+                .frame(height: 1)
 
             if filtered.isEmpty {
                 ContentUnavailableView {
@@ -212,11 +175,10 @@ struct CardsView: View {
                 } actions: {
                     if store.state.cards.isEmpty {
                         Button("Go to Scan") { store.selectedTab = .scan }
-                            .buttonStyle(.borderedProminent)
-                            .tint(AppColors.accentProminent)
+                            .buttonStyle(.primary)
                     } else {
                         Button("Show all cards") { store.showCards(filter: .all) }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.tonal)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -224,7 +186,7 @@ struct CardsView: View {
             } else {
                 ScrollView {
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 158), spacing: 14)],
+                        columns: [GridItem(.adaptive(minimum: 160), spacing: 14)],
                         spacing: 14
                     ) {
                         ForEach(filtered.prefix(visibleLimit)) { card in
@@ -242,7 +204,7 @@ struct CardsView: View {
                         Button("Show more (\((filtered.count - visibleLimit).formatted()) left)") {
                             visibleLimit += 180
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.tonal)
                         .padding(.bottom, 24)
                     }
                 }
@@ -261,8 +223,8 @@ struct CardsView: View {
     private func countSummary(filtered: Int, pool: Int, unit: String, value: Double) -> some View {
         Text((filtered == pool ? "\(pool.formatted()) \(unit)" : "\(filtered.formatted()) of \(pool.formatted())")
              + (value > 0 ? " \u{00b7} \(CollectorStyle.compactMoney(value))" : ""))
-            .font(.system(.caption, design: .rounded).weight(.medium).monospacedDigit())
-            .foregroundStyle(.secondary)
+            .font(.note.monospacedDigit())
+            .foregroundStyle(AppColors.muted)
             .lineLimit(1)
             .fixedSize()
     }
@@ -300,8 +262,10 @@ struct CardsView: View {
                 active: !store.selectedCardBatch.isEmpty
             )
         }
+        .buttonStyle(.plain)
         #if os(macOS)
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
         .fixedSize()
         #endif
 
@@ -325,30 +289,32 @@ struct CardsView: View {
                 active: store.selectedSort != .scan
             )
         }
+        .buttonStyle(.plain)
         #if os(macOS)
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
         .fixedSize()
         #endif
     }
 
     private func controlPillLabel(icon: String, text: String, active: Bool) -> some View {
+        // (a menu that narrows or orders the list: plain while it is as it always is, the accent once it is not)
         HStack(spacing: 5) {
             Image(systemName: icon)
-                .font(.caption2.weight(.semibold))
+                .font(.fine.weight(.semibold))
             Text(text)
-                .font(.caption.weight(.medium))
+                .font(.note.weight(.semibold))
                 .lineLimit(1)
             Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .bold))
-                .opacity(0.6)
+                .font(.fine.weight(.bold))
+                .imageScale(.small)
+                .opacity(0.55)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(active ? AppColors.accent.opacity(0.14) : AppColors.chipBackground, in: Capsule())
-        .foregroundStyle(active ? AppColors.accent : Color.primary)
-        .overlay {
-            Capsule().strokeBorder(active ? AppColors.accent.opacity(0.26) : AppColors.hairline, lineWidth: 0.5)
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(active ? AppColors.accentSoft : AppColors.chipBackground, in: Capsule())
+        .foregroundStyle(active ? AppColors.accent : AppColors.ink)
+        .contentShape(Capsule())
     }
 
     private func shortSortLabel(_ sort: CardSort) -> String {
@@ -373,38 +339,34 @@ struct CardsView: View {
             if let decision = pendingBulkDecision {
                 let desc = decision == "rescan" ? "rescans (hidden)" : "other copies"
                 Text("Mark \(filtered.count) card(s) as \(desc)?")
-                    .font(.caption.weight(.medium))
+                    .font(.note.weight(.medium))
                 Spacer()
                 Button("Confirm") {
                     let ids = filtered.map(\.cardId)
                     pendingBulkDecision = nil
                     Task { await store.decideDuplicates(cardIds: ids, duplicate: decision) }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.accentProminent)
+                .buttonStyle(.primary)
                 .controlSize(.small)
                 Button("Cancel") { pendingBulkDecision = nil }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
             } else {
                 Text("\(filtered.count) possible duplicate(s):")
-                    .font(.caption.weight(.medium))
+                    .font(.note.weight(.medium))
                 Spacer()
                 Button("All rescans") { pendingBulkDecision = "rescan" }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                     .disabled(!store.connectionStatus.isOnline)
                 Button("All copies") { pendingBulkDecision = "copy" }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.tonal)
                     .controlSize(.small)
                     .disabled(!store.connectionStatus.isOnline)
             }
         }
-        .padding(11)
-        .background(AppColors.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(AppColors.warn.opacity(0.24), lineWidth: 0.75)
-        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(AppColors.warnSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }

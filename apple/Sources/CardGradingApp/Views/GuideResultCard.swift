@@ -45,23 +45,23 @@ struct GuideResultCard: View {
                     Button(action: onClose) {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title3)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppColors.muted)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Close")
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(chosen.card.player)
-                        .font(.headline)
+                    Text(CardLogic.nice(chosen.card.player))
+                        .font(.heading)
                         .lineLimit(2)
                     Text("\(chosen.setTitle) \u{00b7} #\(chosen.card.number)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.item)
+                        .foregroundStyle(AppColors.muted)
                     if !chosen.reasons.isEmpty {
                         Text(chosen.reasons.joined(separator: " \u{00b7} "))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
                             .lineLimit(2)
                     }
                 }
@@ -69,8 +69,8 @@ struct GuideResultCard: View {
                 priceStrip(chosen.card)
 
                 if !chosen.card.dearest.isEmpty, let amount = CardLogic.amount(chosen.card.dearest) {
-                    Text("These are the prices of the cheapest variation. \(chosen.card.dearestName) sells for \(CollectorStyle.compactMoney(amount)) raw: look which one this is.")
-                        .font(.caption)
+                    Text("These are the prices of the cheapest variation. \(CardLogic.nice(chosen.card.dearestName)) sells for \(CollectorStyle.compactMoney(amount)) raw: look which one this is.")
+                        .font(.note)
                         .foregroundStyle(AppColors.gold)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -79,8 +79,8 @@ struct GuideResultCard: View {
                     // the same card of the same year in the other size: always shown with it
                     VStack(alignment: .leading, spacing: 4) {
                         Text("The same card in the other size. A photo does not show which of the two this is:")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
                             .fixedSize(horizontal: false, vertical: true)
                         Button {
                             chosenId = twin.id
@@ -96,19 +96,19 @@ struct GuideResultCard: View {
                 if isWaitingForBack {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.triangle.2.circlepath.camera")
-                            .foregroundStyle(AppColors.info)
+                            .foregroundStyle(AppColors.accent)
                         Text("Turn the card over and photograph its back.")
-                            .font(.callout.weight(.medium))
+                            .font(.reading.weight(.medium))
                         Spacer(minLength: 4)
                         Button("Cancel", action: onCancelBack)
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.tonal)
                             .controlSize(.small)
                     }
                 } else if !match.note.isEmpty && !pickedByOwner && !(match.confidence == .sure && chosen.sizeTwin) {
                     // (a sure answer in two sizes has said so above)
                     Text(match.note)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -120,12 +120,9 @@ struct GuideResultCard: View {
                 if !hasBackPhoto && !isWaitingForBack && match.confidence != .sure {
                     Button(action: onAddBack) {
                         Label("Add a photo of the back", systemImage: "arrow.triangle.2.circlepath.camera")
-                            .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 3)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(AppColors.info)
+                    .buttonStyle(.tonal)
                 }
             }
         }
@@ -136,17 +133,17 @@ struct GuideResultCard: View {
     private var confidenceBadge: some View {
         Group {
             if pickedByOwner {
-                PillBadge(text: "YOUR PICK", tone: .info, systemImage: "hand.tap.fill", solid: true)
+                PillBadge(text: "Your pick", tone: .accent, systemImage: "hand.tap.fill", solid: true)
             } else {
                 switch match.confidence {
                 case .sure:
-                    PillBadge(text: "SURE", tone: .good, systemImage: "checkmark.seal.fill", solid: true)
+                    PillBadge(text: "Sure", tone: .good, systemImage: "checkmark.circle.fill", solid: true)
                 case .likely:
-                    PillBadge(text: "LIKELY", tone: .info, systemImage: "questionmark.circle.fill", solid: true)
+                    PillBadge(text: "Likely", tone: .accent, systemImage: "questionmark.circle.fill", solid: true)
                 case .unsure, .none:
                     let sets = Set(match.candidates.map(\.setId)).count
                     PillBadge(
-                        text: match.candidates.count == 1 ? "COULD BE" : "\(sets) SETS FIT",
+                        text: match.candidates.count == 1 ? "Could be" : "\(sets) sets fit",
                         tone: .warn,
                         systemImage: "rectangle.stack",
                         solid: true
@@ -160,9 +157,9 @@ struct GuideResultCard: View {
     private func ownershipBadge(_ ownership: GuideOwnership) -> some View {
         switch ownership {
         case .owned(let count, _):
-            PillBadge(text: count == 1 ? "YOU HAVE IT" : "YOU HAVE \(count)", tone: .good, systemImage: "checkmark")
+            PillBadge(text: count == 1 ? "You have it" : "You have \(count)", tone: .good, systemImage: "checkmark")
         case .missing:
-            PillBadge(text: "MISSING", tone: .gold, systemImage: "star.fill")
+            PillBadge(text: "Missing", tone: .gold, systemImage: "star.fill")
         case .notInLibrary:
             EmptyView()
         }
@@ -177,12 +174,12 @@ struct GuideResultCard: View {
             HStack(spacing: 8) {
                 Text((unsure ? "If it is this one, you" : "You")
                      + (count == 1 ? " have this card." : " have \(count) copies of this card."))
-                    .font(isFirm ? .callout.weight(.medium) : .caption)
-                    .foregroundStyle(isFirm ? Color.primary : Color.secondary)
+                    .font(isFirm ? .reading.weight(.medium) : .note)
+                    .foregroundStyle(isFirm ? AppColors.ink : AppColors.muted)
                 Spacer(minLength: 4)
                 if let onOpenCard, let card = store.card(withId: bestCardId) {
                     Button(count == 1 ? "Open it" : "Open the best") { onOpenCard(card) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.tonal)
                         .controlSize(.small)
                 }
             }
@@ -195,7 +192,7 @@ struct GuideResultCard: View {
                 )
             } else {
                 Text("If it is this one, it is on your missing list for \(setTitle).")
-                    .font(.caption)
+                    .font(.note)
                     .foregroundStyle(AppColors.gold)
             }
         case .notInLibrary:
@@ -204,8 +201,8 @@ struct GuideResultCard: View {
                 : (unsure
                     ? "If it is this one, it is not in your library, and on none of your missing lists."
                     : "Not in your library, and on none of your missing lists."))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.note)
+                .foregroundStyle(AppColors.muted)
         }
     }
 
@@ -222,22 +219,18 @@ struct GuideResultCard: View {
         let amount = CardLogic.amount(money)
         return VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
+                .font(.fine.weight(.medium))
+                .foregroundStyle(AppColors.muted)
             Text(amount.map(CollectorStyle.compactMoney) ?? "\u{2014}")
-                .font(.system(.subheadline, design: .rounded).weight(.bold).monospacedDigit())
-                .foregroundStyle(amount == nil ? Color.secondary : Color.primary)
+                .font(.item.weight(.bold).monospacedDigit())
+                .foregroundStyle(amount == nil ? AppColors.muted : AppColors.ink)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(AppColors.hairline, lineWidth: 0.75)
-        }
+        .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     /// The prices of a card in one line: "$1.07 raw, PSA 9 $31".
@@ -264,9 +257,8 @@ struct GuideResultCard: View {
     private func otherCandidates(_ others: [GuideCandidate]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(match.confidence == .sure && !pickedByOwner ? "Other cards of this name" : "Or one of these: tap the right one")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
+                .font(.note.weight(.semibold))
+                .foregroundStyle(AppColors.muted)
 
             ScrollView {
                 VStack(spacing: 4) {
@@ -289,12 +281,12 @@ struct GuideResultCard: View {
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(candidate.setTitle) #\(candidate.card.number)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(.note.weight(.semibold))
+                    .foregroundStyle(AppColors.ink)
                     .lineLimit(1)
-                Text(candidate.card.player + " \u{00b7} " + priceLine(candidate.card))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Text(CardLogic.nice(candidate.card.player) + " \u{00b7} " + priceLine(candidate.card))
+                    .font(.fine)
+                    .foregroundStyle(AppColors.muted)
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
@@ -307,12 +299,12 @@ struct GuideResultCard: View {
                 EmptyView()
             }
             Image(systemName: "chevron.right")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.tertiary)
+                .font(.fine.weight(.bold))
+                .foregroundStyle(AppColors.muted)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .contentShape(Rectangle())
     }
 }

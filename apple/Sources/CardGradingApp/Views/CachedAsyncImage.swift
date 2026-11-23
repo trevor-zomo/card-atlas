@@ -81,11 +81,11 @@ struct CachedCardImage: View {
             placeholderFill
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.caption)
-                    .foregroundStyle(darkStage ? Color.white.opacity(0.35) : Color.secondary.opacity(0.7))
+                    .font(.note)
+                    .foregroundStyle(darkStage ? Color.white.opacity(0.35) : AppColors.muted.opacity(0.7))
                 Text(label)
-                    .font(.caption2)
-                    .foregroundStyle(darkStage ? Color.white.opacity(0.45) : Color.secondary)
+                    .font(.fine)
+                    .foregroundStyle(darkStage ? Color.white.opacity(0.45) : AppColors.muted)
             }
         }
     }
@@ -133,10 +133,10 @@ struct CachedCornerImage: View {
                     AppColors.stageElevated
                     VStack(spacing: 4) {
                         Image(systemName: loadFailed ? "viewfinder.trianglebadge.exclamationmark" : "viewfinder")
-                            .font(.caption)
+                            .font(.note)
                             .foregroundStyle(.white.opacity(0.35))
                         Text("No crop")
-                            .font(.caption2)
+                            .font(.fine)
                             .foregroundStyle(.white.opacity(0.45))
                     }
                 }
