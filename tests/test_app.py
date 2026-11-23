@@ -1594,3 +1594,63 @@ def test_a_reader_that_takes_questions_and_answers_none_is_found_out(server, lib
     answers.set()
     status, reader = call(server + "/api/reader?refresh=1")
     assert status == 200 and reader["reachable"] is True
+
+
+def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server, library):
+    """On-device fallback reads save under the device name (never 'hand'), rotate, and keep hand edits."""
+    from PIL import Image
+
+    # Unread card: device_read fills code fields, marks read_by='iPhone', and keeps optional caveat note
+    card_id = "box01-0001"
+    front_path = library / "images/box01/box01-0001_front.jpg"
+    orig_size = Image.open(front_path).size
+
+    status, updated = call(server + f"/api/card/{card_id}/device_read", {
+        "year": "1975",
+        "brand": "Topps",
+        "card_number": "320",
+        "player": "Pete Rose",
+        "team": "Cincinnati Reds",
+        "player_position": "Outfield",
+        "identify_note": "Read on iPhone (likely) — check before grading",
+        "read_by": "iPhone",
+        "front_rotation": 90,
+    })
+    assert status == 200
+    assert updated["card_code"] == "1975-TOPPS-320-ROSE"
+    assert updated["read_by"] == "iPhone"
+    assert updated["unread"] is False
+    assert updated["identify_note"] == "Read on iPhone (likely) — check before grading"
+    assert Image.open(front_path).size == (orig_size[1], orig_size[0])
+
+    # 'read_by': 'hand' from a device is downgraded to 'device' so VLM redo can still re-read it
+    status, updated2 = call(server + "/api/card/box01-0002/device_read", {
+        "year": "1981",
+        "brand": "Fleer",
+        "card_number": "371",
+        "player": "Steve Nicosia",
+        "read_by": "hand",
+    })
+    assert status == 200
+    assert updated2["read_by"] == "device"
+    assert updated2["card_code"] == "1981-FLEER-371-NICOSIA"
+    assert updated2["identify_note"] == ""
+
+    # Manual human edit sets read_by='hand'; a subsequent device_read must not overwrite it
+    status, manual = call(server + "/api/card/box01-0003", {
+        "year": "1979",
+        "brand": "Topps",
+        "card_number": "116",
+        "player": "Ozzie Smith",
+    })
+    assert status == 200 and manual["read_by"] == "hand"
+    status, kept = call(server + "/api/card/box01-0003/device_read", {
+        "year": "1980",
+        "brand": "Topps",
+        "card_number": "999",
+        "player": "Wrong Name",
+        "read_by": "iPhone",
+    })
+    assert status == 200
+    assert kept["player"] == "OZZIE SMITH"
+    assert kept["read_by"] == "hand"

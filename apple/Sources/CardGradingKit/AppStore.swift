@@ -2,6 +2,9 @@ import Foundation
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import UIKit
+#endif
 
 public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     case home
@@ -69,6 +72,12 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var isCheckingGrader: Bool = false
     /// The cards that the AI grader is grading one by one right now, by their ids.
     @Published public private(set) var aiGradingCardIds: Set<String> = []
+    /// Whether this device (iPhone/iPad/Mac) is currently reading unread cards locally via Apple Vision.
+    @Published public private(set) var isReadingOnDevice: Bool = false
+    /// Live progress of an active on-device fallback reading batch.
+    @Published public private(set) var deviceReadProgress: (done: Int, total: Int, identified: Int, skipped: Int)?
+    /// Individual cards currently being read on-device from `CardDetailView`.
+    @Published public private(set) var deviceReadingCardIds: Set<String> = []
 
     // MARK: - Jobs: one lane for the scanner, one for everything else
 
@@ -177,6 +186,7 @@ public final class AppStore: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var visionIndexTask: Task<Void, Never>?
+    private var deviceReadTask: Task<Void, Never>?
     private var pollErrors: Int = 0
     private var pollTicks: Int = 0
 
@@ -285,9 +295,23 @@ public final class AppStore: ObservableObject {
         canTakeCardsIn && state.scanner
     }
 
+    /// Short human name for this device when used as an on-device fallback card reader.
+    public var deviceReaderName: String {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        #else
+        "Mac"
+        #endif
+    }
+
+    /// Whether this device can start an on-device Apple Vision fallback read right now.
+    public var canReadOnDevice: Bool {
+        connectionStatus.isOnline && !isWorkLaneBusy && !isReadingOnDevice
+    }
+
     /// A tool of the Tools view can be started: the server is in reach and the work lane is free.
     public var canRunTools: Bool {
-        connectionStatus.isOnline && !isWorkLaneBusy
+        connectionStatus.isOnline && !isWorkLaneBusy && !isReadingOnDevice
     }
 
     /// What the scanner is doing, or did last; `nil` when there is nothing to say.
@@ -298,13 +322,25 @@ public final class AppStore: ObservableObject {
     /// What is becoming of the cards behind the scenes (see `Activity.labelAndScoreRow`), with
     /// the seconds that the server named counted on to `now`.
     public func labelAndScoreRow(at now: Date = Date()) -> ActivityRow? {
+        if isReadingOnDevice, let progress = deviceReadProgress {
+            return Activity.deviceReadingRow(
+                done: progress.done,
+                total: progress.total,
+                identified: progress.identified,
+                deviceName: deviceReaderName
+            )
+        }
         var waiting = queue(at: now)
         if waiting == nil, unreadCount > 0 {
             // a server that does not say how its cards stand: the unread ones wait for a button
             waiting = QueueStatus(state: .queued, waiting: QueueWaiting(read: unreadCount), cards: unreadCount)
         }
         return Activity.labelAndScoreRow(
-            job: jobs.work, queue: waiting, dismissed: dismissedRows, disconnected: pollDisconnected
+            job: jobs.work,
+            queue: waiting,
+            dismissed: dismissedRows,
+            disconnected: pollDisconnected,
+            canReadOnDevice: canReadOnDevice && unreadCount > 0
         )
     }
 
@@ -1527,6 +1563,214 @@ public final class AppStore: ObservableObject {
     public func startIdentify(redo: Bool) async {
         let batch = toolsBatch
         await startTool("read cards") { try await $0.startIdentify(redo: redo, batch: batch) }
+    }
+
+    // MARK: - On-Device Fallback Card Reader (Apple Vision + GuideMatcher)
+
+    /// Reads unread cards directly on this iPhone, iPad, or Mac using Apple Vision OCR + cached set
+    /// checklists, saving each identified card back to the server so work can continue when the
+    /// remote VLM card reader is unavailable. Cards that cannot be read cleanly are left unread for
+    /// the server's VLM reader.
+    public func startDeviceRead(batch: String? = nil) {
+        guard let client else {
+            showToast("Offline \u{2014} connect to the server to read cards on \(deviceReaderName)")
+            return
+        }
+        guard !isReadingOnDevice else { return }
+        guard !isWorkLaneBusy else {
+            showToast("Wait for the current server job to finish first")
+            return
+        }
+
+        let scope = (batch ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targets = state.cards.filter { $0.unread && (scope.isEmpty || $0.batch == scope) }
+        guard !targets.isEmpty else {
+            showToast("No unread cards to read")
+            return
+        }
+
+        let deviceName = deviceReaderName
+        isReadingOnDevice = true
+        deviceReadProgress = (0, targets.count, 0, 0)
+
+        deviceReadTask?.cancel()
+        deviceReadTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isReadingOnDevice = false
+                self.deviceReadProgress = nil
+                self.deviceReadTask = nil
+            }
+
+            if self.guideMatcher == nil {
+                await self.fetchGuide(notify: false)
+            }
+
+            let matcher = self.guideMatcher
+            let engine = self.visionEngine
+            let cardsSnapshot = self.keptCards
+            let ownedSets = Self.ownedSetIds(from: cardsSnapshot)
+
+            var done = 0
+            var identified = 0
+            var skipped = 0
+
+            for card in targets {
+                if Task.isCancelled { break }
+                let frontData = await self.fetchScanBytesForReading(card.frontFile, client: client)
+                let backData = await self.fetchScanBytesForReading(card.backFile, client: client)
+                if Task.isCancelled { break }
+
+                let reading = await Task.detached(priority: .userInitiated) {
+                    await OnDeviceCardReader.readCard(
+                        frontData: frontData,
+                        backData: backData,
+                        matcher: matcher,
+                        visionEngine: engine,
+                        cards: cardsSnapshot,
+                        ownedSets: ownedSets,
+                        deviceName: deviceName
+                    )
+                }.value
+
+                if Task.isCancelled { break }
+
+                if reading.isIdentifiable {
+                    do {
+                        let updated = try await client.submitDeviceRead(card.cardId, reading: reading)
+                        await self.invalidateRotatedImages(card: updated, reading: reading)
+                        self.replaceCard(updated)
+                        identified += 1
+                    } catch {
+                        skipped += 1
+                    }
+                } else {
+                    skipped += 1
+                }
+
+                done += 1
+                self.deviceReadProgress = (done, targets.count, identified, skipped)
+            }
+
+            let wasCancelled = Task.isCancelled
+            await self.refresh()
+
+            if wasCancelled {
+                self.showToast("Stopped after reading \(identified) of \(done) cards on \(deviceName)")
+            } else if identified == targets.count {
+                self.showToast("Read \(Activity.cards(identified)) on \(deviceName)")
+            } else if identified > 0 {
+                self.showToast("Read \(identified) of \(targets.count) cards on \(deviceName) (\(skipped) left for the server)")
+            } else {
+                self.showToast("Could not read \(Activity.cards(targets.count)) on \(deviceName) \u{2014} left for the server")
+            }
+        }
+    }
+
+    /// Stops an active on-device fallback reading batch. Cards already read stay saved on the server.
+    public func cancelDeviceRead() {
+        deviceReadTask?.cancel()
+    }
+
+    /// Reads one card directly on this iPhone, iPad, or Mac and saves the result to the server.
+    @discardableResult
+    public func readCardOnDevice(_ cardId: String) async -> Bool {
+        guard let client else {
+            showToast("Offline \u{2014} connect to the server to read a card")
+            return false
+        }
+        guard let card = card(withId: cardId) else { return false }
+        guard !deviceReadingCardIds.contains(cardId) else { return false }
+        if card.readBy == "hand" {
+            showToast("This card was edited by hand \u{2014} edit details to change it")
+            return false
+        }
+
+        deviceReadingCardIds.insert(cardId)
+        defer { deviceReadingCardIds.remove(cardId) }
+
+        if guideMatcher == nil {
+            await fetchGuide(notify: false)
+        }
+
+        let deviceName = deviceReaderName
+        let matcher = guideMatcher
+        let engine = visionEngine
+        let cardsSnapshot = keptCards
+        let ownedSets = Self.ownedSetIds(from: cardsSnapshot)
+
+        let frontData = await fetchScanBytesForReading(card.frontFile, client: client)
+        let backData = await fetchScanBytesForReading(card.backFile, client: client)
+
+        let reading = await Task.detached(priority: .userInitiated) {
+            await OnDeviceCardReader.readCard(
+                frontData: frontData,
+                backData: backData,
+                matcher: matcher,
+                visionEngine: engine,
+                cards: cardsSnapshot,
+                ownedSets: ownedSets,
+                deviceName: deviceName
+            )
+        }.value
+
+        guard reading.isIdentifiable else {
+            showToast("Could not read this card on \(deviceName)")
+            return false
+        }
+
+        do {
+            let updated = try await client.submitDeviceRead(cardId, reading: reading)
+            await invalidateRotatedImages(card: updated, reading: reading)
+            replaceCard(updated)
+            await refresh()
+            let label = [updated.year, updated.brand, updated.cardNumber.isEmpty ? "" : "#\(updated.cardNumber)", updated.player]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            showToast("Read on \(deviceName): \(label)")
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    private func fetchScanBytesForReading(_ relativePath: String, client: APIClient) async -> Data? {
+        guard !relativePath.isEmpty else { return nil }
+        if let fetched = try? await client.fetchImageData(relativePath: relativePath, width: 1600).data,
+           !fetched.isEmpty {
+            return fetched
+        }
+        for width: Int? in [1600, 900, nil, 360] {
+            if let hit = await cache.cachedImage(relativePath: relativePath, width: width), !hit.data.isEmpty {
+                return hit.data
+            }
+        }
+        return nil
+    }
+
+    private func invalidateRotatedImages(card: Card, reading: DeviceCardReading) async {
+        var sides: [String] = []
+        if reading.frontRotationCW != 0 {
+            if !card.frontFile.isEmpty { await cache.invalidateImage(relativePath: card.frontFile) }
+            sides.append("front")
+        }
+        if reading.backRotationCW != 0 {
+            if !card.backFile.isEmpty { await cache.invalidateImage(relativePath: card.backFile) }
+            sides.append("back")
+        }
+        if !sides.isEmpty {
+            await invalidateCornerImages(cardId: card.cardId, sides: sides)
+            imageVersions[card.cardId, default: 0] += 1
+        }
+    }
+
+    private static func ownedSetIds(from cards: [Card]) -> Set<String> {
+        Set(cards.compactMap { card in
+            let year = card.year.trimmingCharacters(in: .whitespaces)
+            let brand = card.brand.trimmingCharacters(in: .whitespaces)
+            return (!year.isEmpty && !brand.isEmpty) ? GuideSet.id(year: year, brand: brand) : nil
+        })
     }
 
     public func startAssess(redo: Bool) async {

@@ -77,11 +77,11 @@ struct ActivityRowView: View {
     }
 
     private var wideActions: [ActivityRow.Action] {
-        row.actions.filter { $0 == .checkNow || $0 == .runNow }
+        row.actions.filter { $0 == .checkNow || $0 == .runNow || $0 == .readOnDevice }
     }
 
     private var smallActions: [ActivityRow.Action] {
-        row.actions.filter { $0 == .stop || $0 == .dismiss }
+        row.actions.filter { $0 == .stop || $0 == .stopDeviceRead || $0 == .dismiss }
     }
 
     var body: some View {
@@ -208,6 +208,17 @@ struct ActivityRowView: View {
                     }
                     .buttonStyle(.primary)
                     .disabled(!store.canRunTools)
+                case .readOnDevice:
+                    Button("Read on \(store.deviceReaderName)") {
+                        store.startDeviceRead()
+                    }
+                    .buttonStyle(.tonal)
+                    .disabled(!store.canReadOnDevice)
+                case .stopDeviceRead:
+                    Button("Stop") {
+                        store.cancelDeviceRead()
+                    }
+                    .buttonStyle(.tonal)
                 case .dismiss:
                     Button {
                         store.dismiss(row)

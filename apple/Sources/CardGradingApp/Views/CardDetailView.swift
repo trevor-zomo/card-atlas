@@ -190,6 +190,19 @@ struct CardDetailView: View {
                             }
                             .disabled(isMeasuring)
 
+                            if card.readBy != "hand" {
+                                let readingCard = store.deviceReadingCardIds.contains(card.cardId)
+                                Button {
+                                    Task { _ = await store.readCardOnDevice(card.cardId) }
+                                } label: {
+                                    Label(
+                                        readingCard ? "Reading on \(store.deviceReaderName)\u{2026}" : "Read on this \(store.deviceReaderName)",
+                                        systemImage: "text.viewfinder"
+                                    )
+                                }
+                                .disabled(readingCard)
+                            }
+
                             Divider()
                             Button(role: .destructive) {
                                 confirmingDelete = true
@@ -590,14 +603,34 @@ struct CardDetailView: View {
         let hasSetAside = !card.setAside.isEmpty
         let hasDup = !card.sameAs.isEmpty
         let hasIdentify = !card.identifyNote.isEmpty
+        let isUnread = card.unread && store.connectionStatus.isOnline
         let hasScanReview = card.status == "needs_review" && !card.note.isEmpty
         let hasPriceNote = !card.priceNote.isEmpty
         let alertText = CardLogic.watchedAlert(card)
 
         let hasCloserLook = !card.closerLook.isEmpty
 
-        if hasSetAside || hasDup || hasIdentify || hasScanReview || hasPriceNote || !alertText.isEmpty || hasCloserLook {
+        if hasSetAside || hasDup || hasIdentify || isUnread || hasScanReview || hasPriceNote || !alertText.isEmpty || hasCloserLook {
             VStack(alignment: .leading, spacing: 8) {
+                if isUnread {
+                    let readingCard = store.deviceReadingCardIds.contains(card.cardId)
+                    HStack(spacing: 10) {
+                        Image(systemName: "text.viewfinder")
+                            .foregroundStyle(AppColors.accent)
+                        Text("Not read yet.")
+                            .font(.reading)
+                        Spacer()
+                        Button(readingCard ? "Reading\u{2026}" : "Read on \(store.deviceReaderName)") {
+                            Task { _ = await store.readCardOnDevice(card.cardId) }
+                        }
+                        .buttonStyle(.tonal)
+                        .controlSize(.small)
+                        .disabled(readingCard)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
                 if !alertText.isEmpty {
                     NoticeBanner(text: "Watchlist: \(alertText)", tone: .alert, systemImage: "bell.badge.fill")
                 }

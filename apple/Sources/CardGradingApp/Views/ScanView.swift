@@ -636,9 +636,14 @@ struct ScanView: View {
             if let reader = store.state.reader, reader.reachable == false {
                 modelServerNotice(
                     title: "The card reader does not answer",
-                    note: "Cards scanned now are saved, and read once it answers again.",
+                    note: store.unreadCount > 0
+                        ? "Cards scanned now are saved. You can read them on this \(store.deviceReaderName) with Apple Vision meanwhile."
+                        : "Cards scanned now are saved, and read once it answers again.",
                     detail: reader.detail,
-                    checking: store.isCheckingReader
+                    checking: store.isCheckingReader,
+                    fallbackTitle: store.unreadCount > 0 ? (store.isReadingOnDevice ? "Reading\u{2026}" : "Read on \(store.deviceReaderName)") : nil,
+                    fallbackDisabled: !store.canReadOnDevice,
+                    fallback: { store.startDeviceRead() }
                 ) { await store.checkReader(notify: true) }
             }
             if let grader = store.state.grader, grader.reachable == false {
@@ -657,12 +662,16 @@ struct ScanView: View {
         note: String,
         detail: String,
         checking: Bool,
+        fallbackTitle: String? = nil,
+        fallbackDisabled: Bool = false,
+        fallback: (() -> Void)? = nil,
         check: @escaping () async -> Void
     ) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        let message = HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.item.weight(.semibold))
                 .foregroundStyle(AppColors.warn)
+                .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -679,8 +688,15 @@ struct ScanView: View {
                         .lineLimit(2)
                 }
             }
+        }
 
-            Spacer(minLength: 6)
+        let actionButtons = HStack(spacing: 6) {
+            if let fallbackTitle, let fallback {
+                Button(fallbackTitle, action: fallback)
+                    .buttonStyle(.primary)
+                    .controlSize(.small)
+                    .disabled(fallbackDisabled)
+            }
 
             Button(checking ? "Checking\u{2026}" : "Check") {
                 Task { await check() }
@@ -688,6 +704,20 @@ struct ScanView: View {
             .buttonStyle(.tonal)
             .controlSize(.small)
             .disabled(checking)
+        }
+        .fixedSize()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                message
+                Spacer(minLength: 6)
+                actionButtons
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                message
+                actionButtons
+                    .padding(.leading, 26)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)

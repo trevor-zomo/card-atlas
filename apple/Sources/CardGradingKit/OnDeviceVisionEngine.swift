@@ -496,6 +496,23 @@ public actor OnDeviceVisionEngine {
         )
     }
 
+    /// Computes FeaturePrint visual likeness against the owner's indexed cards for an already-upright image.
+    public func setLikeness(for cgImage: CGImage, cards: [Card]) -> [String: Double] {
+        loadFromDiskIfNeeded()
+        guard !entries.isEmpty,
+              let queryPrint = try? Self.computeFeaturePrint(from: cgImage) else {
+            return [:]
+        }
+        let validIds = Set(cards.filter { !CardLogic.isRescan($0) }.map(\.cardId))
+        var visualDistances: [String: Float] = [:]
+        for (cardId, entry) in entries where validIds.contains(cardId) {
+            if let distance = Self.printDistance(queryPrint, entry.observation) {
+                visualDistances[cardId] = distance
+            }
+        }
+        return Self.setLikeness(visualDistances: visualDistances, cards: cards)
+    }
+
     /// How much a photo looks like the owner's cards of each set, from how far its print is from
     /// the prints of those cards (see `GuideMatcher.likeness`). A card whose set is not known says nothing.
     public nonisolated static func setLikeness(visualDistances: [String: Float], cards: [Card]) -> [String: Double] {
@@ -923,7 +940,7 @@ public actor OnDeviceVisionEngine {
         return nil
     }
 
-    private nonisolated static func decodeUprightCGImage(from data: Data) -> CGImage? {
+    public nonisolated static func decodeUprightCGImage(from data: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return nil

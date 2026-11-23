@@ -217,6 +217,9 @@ struct ToolsView: View {
         if !store.connectionStatus.isOnline {
             return "Offline. Connect to the server to run these."
         }
+        if store.isReadingOnDevice {
+            return "Reading cards on this \(store.deviceReaderName). The steps can be started again when it is done."
+        }
         guard store.isWorkLaneBusy else { return nil }
         let running = [store.jobs.work, store.jobs.scan].compactMap { $0 }.first(where: \.isRunning)
         return "\u{201C}\(running?.name ?? "A job")\u{201D} is running. The steps can be started again when it is done."
@@ -404,19 +407,20 @@ struct ToolsView: View {
     }
 
     private func stepRow(_ step: PipelineStep, blocked: Bool) -> some View {
-        let running = runningStep == step.id
+        let runningOnDevice = step.id == "read" && store.isReadingOnDevice
+        let running = runningStep == step.id || runningOnDevice
         let stood = standing(of: step)
         let missing = step.id == "grade" && store.connectionStatus.isOnline && store.state.grader == nil
 
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .top, spacing: 12) {
-                stepWords(step, running: running, stood: stood, missing: missing)
+                stepWords(step, running: running, runningOnDevice: runningOnDevice, stood: stood, missing: missing)
                 Spacer(minLength: 12)
-                stepButtons(step, blocked: blocked || missing)
+                stepButtons(step, stood: stood, runningOnDevice: runningOnDevice, blocked: blocked || missing)
             }
             VStack(alignment: .leading, spacing: 10) {
-                stepWords(step, running: running, stood: stood, missing: missing)
-                stepButtons(step, blocked: blocked || missing)
+                stepWords(step, running: running, runningOnDevice: runningOnDevice, stood: stood, missing: missing)
+                stepButtons(step, stood: stood, runningOnDevice: runningOnDevice, blocked: blocked || missing)
                     .padding(.leading, 40)
             }
         }
@@ -425,6 +429,7 @@ struct ToolsView: View {
     private func stepWords(
         _ step: PipelineStep,
         running: Bool,
+        runningOnDevice: Bool,
         stood: (text: String, waiting: Int),
         missing: Bool
     ) -> some View {
@@ -452,7 +457,18 @@ struct ToolsView: View {
                     .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if running, let job = store.jobs.work {
+                if runningOnDevice, let progress = store.deviceReadProgress {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Reading \(min(progress.done, progress.total).formatted()) of \(progress.total.formatted()) on \(store.deviceReaderName)")
+                            .font(.note.weight(.semibold))
+                            .foregroundStyle(AppColors.accent)
+                    }
+                    if progress.total > 0 {
+                        ThinProgressBar(fraction: Double(progress.done) / Double(progress.total))
+                            .frame(maxWidth: 320)
+                    }
+                } else if running, let job = store.jobs.work {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text(Activity.stepText(step.id, done: job.done, total: job.total) ?? "Running")
@@ -485,21 +501,58 @@ struct ToolsView: View {
         .frame(minWidth: 230, alignment: .leading)
     }
 
-    private func stepButtons(_ step: PipelineStep, blocked: Bool) -> some View {
-        HStack(spacing: 6) {
-            Button(step.run) {
-                start(step, redo: false)
-            }
-            .buttonStyle(.tonal)
-            #if os(iOS)
-            // (four of them under one another: the small size keeps the steps from reading as a column of buttons)
-            .controlSize(.small)
-            #endif
-            .disabled(blocked)
+    private func stepButtons(
+        _ step: PipelineStep,
+        stood: (text: String, waiting: Int),
+        runningOnDevice: Bool,
+        blocked: Bool
+    ) -> some View {
+        let showDeviceFallback = step.id == "read"
+            && store.state.reader?.reachable == false
+            && stood.waiting > 0
+            && !runningOnDevice
 
-            moreMenu(blocked: blocked) {
-                Button(step.redo) {
-                    start(step, redo: true)
+        return HStack(spacing: 6) {
+            if runningOnDevice {
+                Button("Stop") {
+                    store.cancelDeviceRead()
+                }
+                .buttonStyle(.tonal)
+                #if os(iOS)
+                .controlSize(.small)
+                #endif
+            } else {
+                if showDeviceFallback {
+                    Button("Read on \(store.deviceReaderName)") {
+                        store.startDeviceRead(batch: store.toolsBatch)
+                    }
+                    .buttonStyle(.primary)
+                    #if os(iOS)
+                    .controlSize(.small)
+                    #endif
+                    .disabled(!store.canReadOnDevice)
+                }
+
+                Button(step.run) {
+                    start(step, redo: false)
+                }
+                .buttonStyle(.tonal)
+                #if os(iOS)
+                // (four of them under one another: the small size keeps the steps from reading as a column of buttons)
+                .controlSize(.small)
+                #endif
+                .disabled(blocked)
+
+                moreMenu(blocked: blocked) {
+                    if step.id == "read" {
+                        Button("Read unread cards on this \(store.deviceReaderName)") {
+                            store.startDeviceRead(batch: store.toolsBatch)
+                        }
+                        .disabled(stood.waiting == 0 || !store.canReadOnDevice)
+                    }
+                    Button(step.redo) {
+                        start(step, redo: true)
+                    }
                 }
             }
         }
@@ -557,6 +610,50 @@ struct ToolsView: View {
                     changed: readerChanged, checking: store.isCheckingReader,
                     save: saveReader, check: { Task { await store.checkReader(notify: true) } }
                 )
+
+                if reader?.reachable == false && store.unreadCount > 0 && store.connectionStatus.isOnline {
+                    let message = HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "text.viewfinder")
+                            .font(.item.weight(.semibold))
+                            .foregroundStyle(AppColors.accent)
+                            .padding(.top, 2)
+                        Text("Read \(Activity.cards(store.unreadCount)) on this \(store.deviceReaderName) with Apple Vision while the server is away.")
+                            .font(.note)
+                            .foregroundStyle(AppColors.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    let fallbackButton = Group {
+                        if store.isReadingOnDevice {
+                            Button("Stop") { store.cancelDeviceRead() }
+                                .buttonStyle(.tonal)
+                                .controlSize(.small)
+                        } else {
+                            Button("Read on \(store.deviceReaderName)") {
+                                store.startDeviceRead()
+                            }
+                            .buttonStyle(.primary)
+                            .controlSize(.small)
+                            .disabled(!store.canReadOnDevice)
+                        }
+                    }
+                    .fixedSize()
+
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 10) {
+                            message
+                            Spacer(minLength: 6)
+                            fallbackButton
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            message
+                            fallbackButton
+                                .padding(.leading, 26)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
             }
 
             Divider()

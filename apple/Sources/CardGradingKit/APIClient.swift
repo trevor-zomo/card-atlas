@@ -328,6 +328,47 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))", method: "POST", bodyDict: changes)
     }
 
+    /// Saves an on-device (iPhone/Mac) fallback read for one card. Falls back to `rotateCard` +
+    /// `updateCard` on an older server that does not have `/device_read` yet.
+    public func submitDeviceRead(_ cardId: String, reading: DeviceCardReading) async throws -> Card {
+        var payload: [String: Any] = [
+            "year": reading.year,
+            "brand": reading.brand,
+            "card_number": reading.cardNumber,
+            "player": reading.player,
+            "identify_note": reading.identifyNote,
+            "read_by": reading.readBy,
+        ]
+        if !reading.team.isEmpty { payload["team"] = reading.team }
+        if !reading.playerPosition.isEmpty { payload["player_position"] = reading.playerPosition }
+        if reading.frontRotationCW != 0 { payload["front_rotation"] = reading.frontRotationCW }
+        if reading.backRotationCW != 0 { payload["back_rotation"] = reading.backRotationCW }
+
+        do {
+            return try await sendJSON(
+                path: "/api/card/\(Self.encodedCardId(cardId))/device_read",
+                method: "POST",
+                bodyDict: payload
+            )
+        } catch APIError.httpError(404, _) {
+            if reading.frontRotationCW != 0 {
+                _ = try? await rotateCard(cardId, side: "front", degrees: reading.frontRotationCW)
+            }
+            if reading.backRotationCW != 0 {
+                _ = try? await rotateCard(cardId, side: "back", degrees: reading.backRotationCW)
+            }
+            var changes: [String: String] = [
+                "year": reading.year,
+                "brand": reading.brand,
+                "card_number": reading.cardNumber,
+                "player": reading.player,
+            ]
+            if !reading.team.isEmpty { changes["team"] = reading.team }
+            if !reading.playerPosition.isEmpty { changes["player_position"] = reading.playerPosition }
+            return try await updateCard(cardId, changes: changes)
+        }
+    }
+
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async throws -> Card {
         try await sendJSON(
             path: "/api/card/\(Self.encodedCardId(cardId))/rotate",

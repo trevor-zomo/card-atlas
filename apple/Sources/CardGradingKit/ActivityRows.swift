@@ -30,6 +30,10 @@ public struct ActivityRow: Equatable, Sendable {
         case checkNow
         /// Label and score the waiting cards now.
         case runNow
+        /// Read waiting unread cards on this iPhone/Mac using Apple Vision when the server reader is away.
+        case readOnDevice
+        /// Stop an in-progress on-device reading batch.
+        case stopDeviceRead
     }
 
     public var lane: JobLane
@@ -226,7 +230,8 @@ public enum Activity {
         job: JobStatus?,
         queue: QueueStatus?,
         dismissed: Set<String> = [],
-        disconnected: Bool = false
+        disconnected: Bool = false,
+        canReadOnDevice: Bool = false
     ) -> ActivityRow? {
         if let job, job.isRunning {
             return runningRow(job, queue: queue, disconnected: disconnected)
@@ -234,10 +239,16 @@ public enum Activity {
         let finished = job.flatMap { dismissed.contains("job \($0.number) \($0.state)") ? nil : $0 }
 
         if let finished, finished.isFailed {
+            let readerFailed = finished.name.hasPrefix("Identify")
+            var actions: [ActivityRow.Action] = []
+            if canReadOnDevice && readerFailed {
+                actions.append(.readOnDevice)
+            }
+            actions.append(.dismiss)
             return ActivityRow(
                 lane: .work, tone: .failed, systemImage: "exclamationmark.octagon.fill",
                 title: "\(finished.name) failed", detail: sentence(finished.message),
-                actions: [.dismiss], log: finished.log, signature: "job \(finished.number) \(finished.state)"
+                actions: actions, log: finished.log, signature: "job \(finished.number) \(finished.state)"
             )
         }
 
@@ -250,12 +261,18 @@ public enum Activity {
                 let answer = queue.blocked.count > 1 ? "they do not answer" : "it does not answer"
                 let verb = queue.cards == 1 ? "waits" : "wait"
                 let again = queue.retryIn.map { $0 > 0 ? "Asking again in \(pause($0))." : "Asking again now." }
+                let readBlocked = queue.blocked.contains { $0.step == "read" }
+                var actions: [ActivityRow.Action] = [.checkNow]
+                if canReadOnDevice && readBlocked {
+                    actions.append(.readOnDevice)
+                }
+                actions.append(.dismiss)
                 // (what the last run said of it is the same thing in more words: it is in the log)
                 return ActivityRow(
                     lane: .work, tone: .warn, systemImage: "exclamationmark.triangle.fill",
                     title: "\(cards(queue.cards)) \(verb) for \(servers) \u{2014} \(answer).",
                     detail: again ?? "The scanner can go on meanwhile.",
-                    actions: [.checkNow, .dismiss], log: finished?.log ?? [], signature: signature
+                    actions: actions, log: finished?.log ?? [], signature: signature
                 )
             case .paused where !dismissed.contains(signature):
                 return ActivityRow(
@@ -324,6 +341,39 @@ public enum Activity {
             detail: disconnected ? lostConnection : facts.joined(separator: " \u{00b7} "),
             fraction: job.progressFraction,
             actions: job.cancellable ? [.stop] : [], signature: "job \(job.number) \(job.state)"
+        )
+    }
+
+    /// Activity row shown while this iPhone/Mac is reading unread cards on-device via Apple Vision.
+    public static func deviceReadingRow(
+        done: Int,
+        total: Int,
+        identified: Int,
+        deviceName: String
+    ) -> ActivityRow {
+        let clampedDone = min(done, total)
+        let title = total > 0
+            ? "Reading \(clampedDone.formatted()) of \(total.formatted()) on \(deviceName)"
+            : "Reading cards on \(deviceName)"
+        let detail: String
+        if done == 0 {
+            detail = "Using Apple Vision fallback"
+        } else {
+            let left = max(0, clampedDone - identified)
+            detail = left > 0
+                ? "\(identified.formatted()) identified \u{00b7} \(left.formatted()) left for server"
+                : "\(identified.formatted()) identified"
+        }
+        let fraction = total > 0 ? min(1, max(0, Double(clampedDone) / Double(total))) : nil
+        return ActivityRow(
+            lane: .work,
+            tone: .working,
+            systemImage: "text.viewfinder",
+            title: title,
+            detail: detail,
+            fraction: fraction,
+            actions: [.stopDeviceRead],
+            signature: "device-read \(clampedDone)/\(total)"
         )
     }
 }

@@ -1369,6 +1369,113 @@ class CardApp:
                     prices.price_row(row, self.library)
         return self._edit(card_id, change, new_code=any(field in cleaned for field in CODE_FIELDS))
 
+    def device_read_card(self, card_id: str, reading: dict) -> dict:
+        """Save an on-device (iPhone/Mac) fallback read for one card.
+
+        Unlike ``update_card``, this marks ``read_by`` with the device name (never ``"hand"``),
+        preserves an optional ``identify_note`` for uncertain matches, never overwrites a card
+        already corrected by hand, and optionally turns scans upright in one atomic step.
+        """
+        allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by",
+                   "front_rotation", "back_rotation")
+        unknown = set(reading) - set(allowed)
+        if unknown or not reading:
+            raise ApiError(f"Cannot apply device read: {', '.join(sorted(unknown)) or 'nothing given'}")
+
+        cleaned: dict[str, str] = {}
+        for field in (*CODE_FIELDS, "team", "player_position"):
+            if field in reading:
+                cleaned[field] = clean_field(field, reading[field])
+
+        raw_note = reading.get("identify_note")
+        note = ""
+        if raw_note is not None:
+            if not isinstance(raw_note, str):
+                raise ApiError("identify_note: a text is expected")
+            note = " ".join(raw_note.split())
+            if len(note) > MAX_FIELD_LENGTH:
+                raise ApiError(f"identify_note: at most {MAX_FIELD_LENGTH} characters")
+
+        raw_by = reading.get("read_by")
+        if raw_by is None or raw_by == "":
+            read_by = "device"
+        elif not isinstance(raw_by, str):
+            raise ApiError("read_by: a text is expected")
+        else:
+            read_by = " ".join(raw_by.split())[:40] or "device"
+        if read_by.lower() == identify.BY_HAND:
+            read_by = "device"
+
+        rotations: dict[str, int] = {}
+        for side in ("front", "back"):
+            key = f"{side}_rotation"
+            if key in reading and reading[key] not in (None, "", 0, "0"):
+                try:
+                    deg = int(reading[key])
+                except (TypeError, ValueError) as error:
+                    raise ApiError(f"{key}: 0, 90, 180 or 270") from error
+                if deg not in (0, 90, 180, 270):
+                    raise ApiError(f"{key}: 0, 90, 180 or 270")
+                if deg:
+                    rotations[side] = deg
+
+        rotated = False
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
+                return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+            for side, deg in rotations.items():
+                rel = row.get(f"{side}_file") or ""
+                if not rel:
+                    continue
+                path = self.library / rel
+                if not path.is_file():
+                    continue
+                capture.keep_original(self.library, rel)
+                with Image.open(path) as image:
+                    dpi = image.info.get("dpi")
+                    turned = image.rotate(-deg, expand=True)
+                turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                rotated = True
+
+            before = same_card(rows)
+            old_code = row.get("card_code") or ""
+            row.update(cleaned)
+            row[identify.READ_BY_COLUMN] = read_by
+            tidied = identify.tidy(row)
+            if tidied:
+                row.update(tidied)
+            new_code = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
+            row["card_code"] = new_code
+            row["identify_note"] = note if note else ("" if new_code else "year, maker, card number or player is missing")
+            row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
+                                          if row.get("player") else "")
+            if new_code != old_code:
+                prices.forget_prices(row)
+                if new_code:
+                    prices.price_row(row, self.library)
+            duplicates.mark_same_codes(rows)
+            after = same_card(rows)
+            to_measure = {other["card_id"] for other in rows
+                          if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                          != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
+            if rotated:
+                to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
+            if to_measure:
+                measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+            write_catalogue(self.library, columns, rows)
+            if rotated:
+                with self._thumbnails_lock:
+                    self._thumbnails.clear()
+            result = card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+        self._wake.set()
+        return result
+
     def rotate_card(self, card_id: str, side: str, degrees: int) -> dict:
         """Turn an image of a card clockwise by a quarter, half or three-quarter turn."""
         if side not in ("front", "back") or degrees not in (90, 180, 270):
@@ -2558,13 +2665,15 @@ def make_handler(app: CardApp, check_host: bool = True,
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
-                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/delete)?", path)
+                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete)?", path)
                 if card and card.group(2) == "/swap":
                     self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/measure":
                     self._json(app.measure_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/ai_grade":
                     self._json(app.ai_grade_card(urllib.parse.unquote(card.group(1))))
+                elif card and card.group(2) == "/device_read":
+                    self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/delete":
                     self._json(app.delete_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/rotate":

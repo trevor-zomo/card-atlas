@@ -1,0 +1,358 @@
+import CoreGraphics
+import CoreText
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import CardGradingKit
+
+@Suite("OnDeviceCardReader")
+struct OnDeviceCardReaderTests {
+
+    // MARK: - Helpers
+
+    private static func makeGuide(includeMiniTwin: Bool = false) -> OfflineGuide {
+        var sets: [GuideSet] = [
+            GuideSet(
+                year: "1975",
+                brand: "Topps",
+                twin: includeMiniTwin ? "Topps Mini" : "",
+                cards: [
+                    GuideCard(number: "320", player: "PETE ROSE"),
+                    GuideCard(number: "223", player: "ROBIN YOUNT"),
+                    GuideCard(number: "500", player: "NOLAN RYAN"),
+                ]
+            ),
+            GuideSet(
+                year: "1981",
+                brand: "Fleer",
+                cards: [
+                    GuideCard(number: "371", player: "STEVE NICOSIA"),
+                ]
+            ),
+        ]
+        if includeMiniTwin {
+            sets.append(GuideSet(
+                year: "1975",
+                brand: "Topps Mini",
+                twin: "Topps",
+                cards: [
+                    GuideCard(number: "320", player: "PETE ROSE"),
+                ]
+            ))
+        }
+        return OfflineGuide(version: "test-1", sets: sets)
+    }
+
+    private static func makeRenderedCardPNG(lines: [String], storedRotatedCW degrees: Int) -> Data {
+        let w = 600
+        let h = 840
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 38, nil)
+        for (idx, line) in lines.enumerated() {
+            let attr = NSAttributedString(string: line, attributes: [
+                kCTFontAttributeName as NSAttributedString.Key: font,
+                kCTForegroundColorAttributeName as NSAttributedString.Key: CGColor(red: 0, green: 0, blue: 0, alpha: 1),
+            ])
+            let ctLine = CTLineCreateWithAttributedString(attr)
+            ctx.textPosition = CGPoint(x: 48, y: CGFloat(h - 140 - idx * 84))
+            CTLineDraw(ctLine, ctx)
+        }
+        let upright = ctx.makeImage()!
+        let output: CGImage
+        if degrees == 0 {
+            output = upright
+        } else {
+            let outW = (degrees == 90 || degrees == 270) ? h : w
+            let outH = (degrees == 90 || degrees == 270) ? w : h
+            let rctx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            rctx.translateBy(x: CGFloat(outW) / 2, y: CGFloat(outH) / 2)
+            rctx.rotate(by: -CGFloat(degrees) * .pi / 180.0)
+            rctx.draw(upright, in: CGRect(x: -CGFloat(w) / 2, y: -CGFloat(h) / 2, width: CGFloat(w), height: CGFloat(h)))
+            output = rctx.makeImage()!
+        }
+
+        let data = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, output, nil)
+        CGImageDestinationFinalize(dest)
+        return data as Data
+    }
+
+    // MARK: - Orientation Detection (Real Apple Vision OCR)
+
+    @Test("Detects exact clockwise fix rotation across 0, 90, 180, and 270 degree scans via Apple Vision")
+    func detectsAllFourOrientations() {
+        let lines = ["1975 TOPPS", "320 PETE ROSE", "CINCINNATI REDS", "OUTFIELD", "BATTING RECORD"]
+        for storedCW in [0, 90, 180, 270] {
+            let expectedFixCW = (360 - storedCW) % 360
+            let png = Self.makeRenderedCardPNG(lines: lines, storedRotatedCW: storedCW)
+            let (result, upright) = OnDeviceCardReader.detectUprightAndReadText(from: png)
+            #expect(result.rotationDegreesCW == expectedFixCW)
+            #expect(upright != nil)
+            let joined = result.lines.map(\.text).joined(separator: " ").uppercased()
+            #expect(joined.contains("PETE ROSE"))
+            #expect(joined.contains("320"))
+        }
+    }
+
+    // MARK: - Checklist & General OCR Interpretation
+
+    @Test("GuideMatcher sure match produces clean identification with no identify note")
+    func sureChecklistMatch() {
+        let matcher = GuideMatcher(guide: Self.makeGuide(includeMiniTwin: false))
+        let front = SideOCRResult(
+            lines: [
+                ReadLine("PETE ROSE", x: 0.15, y: 0.82, width: 0.55, height: 0.08),
+                ReadLine("REDS", x: 0.15, y: 0.72, width: 0.30, height: 0.06),
+                ReadLine("OUTFIELD", x: 0.55, y: 0.72, width: 0.30, height: 0.05),
+            ],
+            rotationDegreesCW: 0
+        )
+        let back = SideOCRResult(
+            lines: [
+                ReadLine("320", x: 0.05, y: 0.04, width: 0.14, height: 0.08),
+                ReadLine("PETE ROSE", x: 0.22, y: 0.05, width: 0.45, height: 0.06),
+                ReadLine("1974", x: 0.10, y: 0.50, width: 0.12, height: 0.03),
+                ReadLine("659", x: 0.25, y: 0.50, width: 0.09, height: 0.03),
+                ReadLine("185", x: 0.38, y: 0.50, width: 0.09, height: 0.03),
+                ReadLine("45", x: 0.50, y: 0.50, width: 0.07, height: 0.03),
+                ReadLine(".284", x: 0.65, y: 0.50, width: 0.11, height: 0.03),
+                ReadLine("© 1975 TOPPS CHEWING GUM, INC.", x: 0.10, y: 0.92, width: 0.75, height: 0.03),
+            ],
+            rotationDegreesCW: 180
+        )
+
+        let reading = OnDeviceCardReader.interpret(
+            front: front,
+            back: back,
+            matcher: matcher,
+            deviceName: "iPhone"
+        )
+        #expect(reading.confidence == .sure)
+        #expect(reading.isIdentifiable)
+        #expect(reading.year == "1975")
+        #expect(reading.brand == "Topps")
+        #expect(reading.cardNumber == "320")
+        #expect(reading.player == "PETE ROSE")
+        #expect(reading.team == "Reds")
+        #expect(reading.playerPosition == "Outfield")
+        #expect(reading.identifyNote.isEmpty)
+        #expect(reading.readBy == "iPhone")
+        #expect(reading.frontRotationCW == 0)
+        #expect(reading.backRotationCW == 180)
+    }
+
+    @Test("Size-twin checklist match (Topps vs Topps Mini) keeps caveat note and marks likely")
+    func sizeTwinAddsCaveatNote() {
+        let matcher = GuideMatcher(guide: Self.makeGuide(includeMiniTwin: true))
+        let back = SideOCRResult(
+            lines: [
+                ReadLine("320", x: 0.05, y: 0.04, width: 0.14, height: 0.08),
+                ReadLine("PETE ROSE", x: 0.22, y: 0.05, width: 0.45, height: 0.06),
+                ReadLine("1974", x: 0.10, y: 0.50, width: 0.12, height: 0.03),
+                ReadLine("659", x: 0.25, y: 0.50, width: 0.09, height: 0.03),
+                ReadLine("185", x: 0.38, y: 0.50, width: 0.09, height: 0.03),
+                ReadLine("45", x: 0.50, y: 0.50, width: 0.07, height: 0.03),
+                ReadLine(".284", x: 0.65, y: 0.50, width: 0.11, height: 0.03),
+                ReadLine("© 1975 TOPPS CHEWING GUM, INC.", x: 0.10, y: 0.92, width: 0.75, height: 0.03),
+            ]
+        )
+
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(),
+            back: back,
+            matcher: matcher,
+            deviceName: "iPhone"
+        )
+        #expect(reading.confidence == .likely)
+        #expect(reading.isIdentifiable)
+        #expect(reading.year == "1975")
+        #expect(reading.cardNumber == "320")
+        #expect(reading.identifyNote.contains("two sizes"))
+    }
+
+    @Test("Falls back to general OCR parsing for cards outside cached set lists")
+    func generalOCRFallbackOutsideGuide() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        let front = SideOCRResult(lines: [
+            ReadLine("KEN GRIFFEY JR"),
+            ReadLine("MARINERS"),
+            ReadLine("OUTFIELD"),
+        ])
+        let back = SideOCRResult(lines: [
+            ReadLine("#1"),
+            ReadLine("KEN GRIFFEY JR"),
+            ReadLine("© 1989 UPPER DECK COMPANY"),
+        ])
+
+        let reading = OnDeviceCardReader.interpret(
+            front: front,
+            back: back,
+            matcher: matcher,
+            deviceName: "iPhone"
+        )
+        #expect(reading.confidence == .ocrOnly)
+        #expect(reading.isIdentifiable)
+        #expect(reading.year == "1989")
+        #expect(reading.brand == "UPPER DECK")
+        #expect(reading.cardNumber == "1")
+        #expect(reading.player.uppercased().contains("GRIFFEY"))
+        #expect(reading.identifyNote.contains("not in set lists"))
+    }
+
+    @Test("Returns unreadable when required fields cannot be read, leaving the card for the server")
+    func unreadableLeavesCardUntouched() {
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: [ReadLine("BASEBALL")]),
+            back: SideOCRResult(),
+            matcher: GuideMatcher(guide: Self.makeGuide()),
+            deviceName: "iPhone"
+        )
+        #expect(reading.confidence == .unreadable)
+        #expect(!reading.isIdentifiable)
+    }
+
+    // MARK: - Activity Rows Integration
+
+    @Test("Blocked reader row offers readOnDevice action only when enabled")
+    func blockedReaderActivityRowIncludesFallback() {
+        let queue = QueueStatus(
+            auto: true,
+            state: .waiting,
+            waiting: QueueWaiting(measure: 0, read: 39, grade: 0),
+            cards: 39,
+            blocked: [QueueBlock(step: "read", reason: "the card reader does not answer")],
+            retryIn: 40
+        )
+
+        let withoutFallback = Activity.labelAndScoreRow(job: nil, queue: queue)
+        #expect(withoutFallback?.actions == [.checkNow, .dismiss])
+
+        let withFallback = Activity.labelAndScoreRow(job: nil, queue: queue, canReadOnDevice: true)
+        #expect(withFallback?.actions == [.checkNow, .readOnDevice, .dismiss])
+
+        let failedIdentify = JobStatus(
+            number: 3, name: "Identify", state: "failed",
+            message: "The card reader does not answer: 39 cards not read",
+            log: [], cancellable: false, lane: "work"
+        )
+        let failedRow = Activity.labelAndScoreRow(job: failedIdentify, queue: queue, canReadOnDevice: true)
+        #expect(failedRow?.actions == [.readOnDevice, .dismiss])
+
+        let active = Activity.deviceReadingRow(done: 12, total: 39, identified: 10, deviceName: "iPhone")
+        #expect(active.tone == .working)
+        #expect(active.title == "Reading 12 of 39 on iPhone")
+        #expect(active.detail == "10 identified \u{00b7} 2 left for server")
+        #expect(active.actions == [.stopDeviceRead])
+    }
+
+    // MARK: - APIClient submitDeviceRead & 404 Fallback
+
+    @Test("submitDeviceRead posts to /device_read and falls back to rotate + update on 404")
+    func submitDeviceReadAndFallback() async throws {
+        final class Recorded: @unchecked Sendable {
+            var paths: [String] = []
+            var payloads: [[String: Any]] = []
+            var return404ForDeviceRead = false
+        }
+        final class StubProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var recorded = Recorded()
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                Self.recorded.paths.append(path)
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        Self.recorded.payloads.append(obj)
+                    }
+                } else if let body = request.httpBody,
+                          let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    Self.recorded.payloads.append(obj)
+                }
+
+                let status: Int
+                let json: String
+                if Self.recorded.return404ForDeviceRead && path.hasSuffix("/device_read") {
+                    status = 404
+                    json = #"{"error":"Not found"}"#
+                } else {
+                    status = 200
+                    json = #"{"card_id":"box01-0001","batch":"box01","position":1,"year":"1975","brand":"Topps","card_number":"320","player":"PETE ROSE","card_code":"1975-TOPPS-320-ROSE","read_by":"iPhone","unread":false}"#
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration: cfg)
+        let api = APIClient(baseURL: URL(string: "http://example.local:8765")!, session: session)
+
+        let reading = DeviceCardReading(
+            confidence: .sure,
+            year: "1975",
+            brand: "Topps",
+            cardNumber: "320",
+            player: "PETE ROSE",
+            team: "Reds",
+            playerPosition: "Outfield",
+            identifyNote: "",
+            readBy: "iPhone",
+            frontRotationCW: 90,
+            backRotationCW: 0
+        )
+
+        // 1. Modern server: single POST to /api/card/box01-0001/device_read
+        StubProtocol.recorded = Recorded()
+        let saved = try await api.submitDeviceRead("box01-0001", reading: reading)
+        #expect(saved.cardCode == "1975-TOPPS-320-ROSE")
+        #expect(StubProtocol.recorded.paths == ["/api/card/box01-0001/device_read"])
+        #expect(StubProtocol.recorded.payloads.first?["front_rotation"] as? Int == 90)
+        #expect(StubProtocol.recorded.payloads.first?["read_by"] as? String == "iPhone")
+
+        // 2. Older server (404 on /device_read): falls back to /rotate + /api/card/box01-0001
+        StubProtocol.recorded = Recorded()
+        StubProtocol.recorded.return404ForDeviceRead = true
+        let fallbackSaved = try await api.submitDeviceRead("box01-0001", reading: reading)
+        #expect(fallbackSaved.cardCode == "1975-TOPPS-320-ROSE")
+        #expect(StubProtocol.recorded.paths == [
+            "/api/card/box01-0001/device_read",
+            "/api/card/box01-0001/rotate",
+            "/api/card/box01-0001",
+        ])
+    }
+}
