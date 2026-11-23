@@ -235,7 +235,8 @@ struct CardShowScannerView: View {
                     Text("\(indexStats.totalCachedCount - indexStats.indexedCount) cached cards not visually indexed yet")
                         .font(.fine.weight(.medium))
                         .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Index Offline Prints") {
                         Task { await runOfflineIndexing() }
