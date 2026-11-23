@@ -6,9 +6,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CARD_READER_URL=http://192.168.4.59:8001 \
     CARD_GRADER_URL=http://192.168.4.213:8002
 
+# libsane1 and sane-utils drive the card scanner over Wi-Fi (SANE's epsonds backend), so that the feeder
+# can be started from the app wherever the app runs
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libglib2.0-0 \
         libgomp1 \
+        libsane1 \
+        sane-utils \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

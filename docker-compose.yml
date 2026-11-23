@@ -4,8 +4,10 @@ services:
     image: card-grading-backend:latest
     container_name: card-grading-backend
     restart: unless-stopped
-    ports:
-      - "8765:8765"
+    # The app listens on port 8765 of the host itself. On the host's network it can find the card scanner
+    # on Wi-Fi by asking around (a broadcast, which does not leave a network of the container's own): the
+    # scanner's address changes when the router hands it another
+    network_mode: host
     volumes:
       - "${CARD_LIBRARY_DIR:-/mnt/data/card-grading/my_cards}:/data/my_cards"
     environment:
@@ -13,4 +15,6 @@ services:
       CARD_READER_URL: "${CARD_READER_URL:-http://192.168.4.59:8001}"
       CARD_GRADER_URL: "${CARD_GRADER_URL:-http://192.168.4.213:8002}"
       CARD_GRADING_APP_TOKEN: "${CARD_GRADING_APP_TOKEN:-}"
+      # the scanner's address, when it is not found by asking around (several: separated by commas)
+      CARD_GRADING_SCANNER_IP: "${CARD_GRADING_SCANNER_IP:-}"
       PRICECHARTING_TOKEN: "${PRICECHARTING_TOKEN:-}"
