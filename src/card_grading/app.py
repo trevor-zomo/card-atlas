@@ -971,6 +971,8 @@ class CardApp:
             "job": self.job.as_dict() if self.job else None,
             "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "failed_scans": list_failed_scans(self.library),
+            # whether this computer can show a notification of cards to set aside (see ``notify``)
+            "can_notify": sys.platform == "darwin" and shutil.which("osascript") is not None,
             # what the app was started with: the reader's address and model are the library's settings now
             "defaults": {"resolution": capture.DEFAULT_RESOLUTION, "url": self.url,
                          "model": identify.DEFAULT_MODEL, "grader_url": self.grader_url,
@@ -1720,11 +1722,12 @@ class CardApp:
             write_catalogue(self.library, columns, rows)
         return len(processed)
 
-    def _grade_cards(self, job: Job, todo: list[dict], url: str) -> tuple[int, list[str]]:
+    def _grade_cards(self, job: Job, todo: list[dict], url: str, give_way=lambda: False) -> tuple[int, list[str]]:
         """Have the AI grader grade cards, and save the grades as they come. Returns how many, and what failed.
 
         The grades are added to the catalogue as it is by then, a few cards at a time: a run that
         ends early keeps what it graded. A grader that fails card after card is not sent the rest.
+        ``give_way`` is asked before every card whether to leave the rest for later.
         """
         total, graded, in_a_row = len(todo), 0, 0
         pending: dict[str, dict] = {}
@@ -1744,7 +1747,7 @@ class CardApp:
         job.at(STEP_GRADE, 0, total)
         try:
             for index, row in enumerate(todo, start=1):
-                if job.stop.is_set():
+                if job.stop.is_set() or give_way():
                     break
                 front = self.library / row["front_file"]
                 back = self.library / row["back_file"] if row.get("back_file") else None
@@ -1773,17 +1776,22 @@ class CardApp:
 
         A grader that does not answer leaves the cards waiting for it, and that is no failure of
         the job: its grades are an extra, and the cards are graded once it answers again.
+
+        The grading takes the longest and matters the least, so it gives way: the cards of the
+        stack that was scanned last are graded first, and when another stack comes in meanwhile
+        the rest is left until that stack has been measured, read and priced.
         """
         _, rows = read_catalogue(self.library)
         todo = [row for row in self.waiting(rows)[STEP_GRADE] if batch is None or row["batch"] == batch]
         if not todo:
             return []
+        todo.sort(key=lambda row: row.get("scanned_at") or "", reverse=True)
         state = self.grader_state(refresh=True)
         if not state["reachable"]:
             job.say(f"The AI grader does not answer ({state['detail']}): {cards_of(len(todo))} wait for it")
             return []
         job.say(f"AI grading {cards_of(len(todo))} ...")
-        graded, problems = self._grade_cards(job, todo, state["url"])
+        graded, problems = self._grade_cards(job, todo, state["url"], give_way=lambda: bool(self._new_cards))
         for problem in problems[-5:]:
             job.say(problem)
         if problems:
@@ -1798,6 +1806,7 @@ class CardApp:
             raise ApiError(f"resolution: from 1 to {capture.MAX_FEEDER_RESOLUTION} dpi")
         chosen_device = str(options.get("device") or "").strip() or None
         scan_area = None if options.get("full_area") else capture.DEFAULT_SCAN_AREA_MM
+        sides = 1 if options.get("single_sided") else 2
 
         def work(job: Job) -> str:
             job.stoppable = True
@@ -1819,7 +1828,9 @@ class CardApp:
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop,
-                on_progress=lambda done, total, _: self._cropping(job, done, total))
+                on_progress=lambda done, total, _: self._cropping(job, done, total),
+                # how many cards have left the feeder so far (how many there are in it is not known)
+                on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
             return self._added(rows, bool(options.get("second_look")))
         return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
 
@@ -1918,15 +1929,19 @@ class CardApp:
         if not reader["reachable"]:
             job.say(f"The card reader does not answer: {reader['detail']}")
             job.went_wrong(f"{cards_of(len(to_read))} not read: the card reader does not answer ({reader['detail']})")
-            return [f"{cards_of(len(to_read))} not read, as the card reader does not answer: read them once it does"]
+            return [f"{cards_of(len(to_read))} not read, as the card reader does not answer: "
+                    "they are read once it does"]
         said = []
         stoppable, job.stoppable = job.stoppable, True
         job.at(STEP_READ, 0, len(to_read))
         job.say(f"Reading {cards_of(len(to_read))} ...")
         wanted = {row["card_id"] for row in to_read}
         try:
+            # (the stack that just went through first: its cards to set aside are the ones waited for)
             read, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
-                                                redo=redo, say=self._reading(job), stop=job.stop.is_set)
+                                                redo=redo, say=job.say, stop=job.stop.is_set,
+                                                progress=lambda done, total: job.at(STEP_READ, done, total),
+                                                newest_first=True)
             said.append(f"{sum(bool(row['card_code']) for row in read)} of {len(to_read)} identified")
             left = self._unread(wanted)
             if left and not job.stop.is_set():
@@ -1950,15 +1965,6 @@ class CardApp:
             job.went_wrong(f"{cards_of(left)} could not be read: reading the cards stopped with {what}")
         job.stoppable = stoppable
         return said
-
-    @staticmethod
-    def _reading(job: Job):
-        """What the reading of the cards says, kept for the job: its lines, and how many cards are read."""
-        def say(line: str) -> None:
-            job.say(line)
-            if (count := re.fullmatch(r"(\d+) of (\d+) cards read", line)):
-                job.at(STEP_READ, int(count.group(1)), int(count.group(2)))
-        return say
 
     def _process(self, job: Job, batch: str | None = None, redo: bool = False, new: set[str] | None = None,
                  new_batch: str | None = None) -> str:
@@ -2128,7 +2134,8 @@ class CardApp:
             job.say("Reading the cards ...")
             try:
                 rows, _ = identify.identify_library(self.library, settings[READER_URL], settings[READER_MODEL], batch,
-                                                    redo, say=self._reading(job), stop=job.stop.is_set)
+                                                    redo, say=job.say, stop=job.stop.is_set,
+                                                    progress=lambda done, total: job.at(STEP_READ, done, total))
             except identify.IdentifyError:
                 self.reader_state(refresh=True)   # so that the page says how the reader stands now
                 raise

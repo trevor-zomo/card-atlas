@@ -649,7 +649,9 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
 def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT_MODEL, batch: str | None = None,
                      redo: bool = False, workers: int | None = None,
                      back_rotation: int | None = None, turn_images: bool = True,
-                     say=lambda line: None, stop=lambda: False) -> tuple[list[dict], list[dict]]:
+                     say=lambda line: None, stop=lambda: False,
+                     progress=lambda done, total: None,
+                     newest_first: bool = False) -> tuple[list[dict], list[dict]]:
     """Identify the cards of a library and write the result to its catalogue.
 
     Returns the rows that were read, and the rows (of the batch, when one is given) that match the
@@ -667,8 +669,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     when the servers are gone, the run ends with an ``IdentifyError``. Anything else that goes wrong
     with a card ends the run as well, with that error, after what the other cards gave has been
     saved. ``say`` is told how far the
-    run is, and ``stop`` is asked now and then whether to end it. ``redo`` reads cards again,
-    but not those that you put right yourself.
+    run is, and ``stop`` is asked now and then whether to end it. ``progress`` is told after every
+    card how many of the cards have been through a reader. ``redo`` reads cards again,
+    but not those that you put right yourself. With ``newest_first`` the cards of the feeder load
+    that was scanned last are read first: those are the cards that someone is waiting for.
 
     The way that the cards lie is found in full for the first cards of every feeder load, and the
     others are only asked whether they lie as those do (see ``LOAD_SAMPLE`` and ``_identify_row``):
@@ -683,6 +687,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             if (batch is None or row["batch"] == batch)
             and (not (row.get("card_code") or row.get("identify_note"))
                  or (redo and row.get(READ_BY_COLUMN) != BY_HAND))]
+    if newest_first:   # (the cards of a load stay in their order)
+        todo.sort(key=lambda row: row.get("scanned_at") or "", reverse=True)
 
     def alert(row: dict) -> str:
         return alert_for(row, rules) if row.get("player") else ""
@@ -808,6 +814,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     in_a_row = 0
                 if result is not None or turned:
                     pending[card_id] = (result, turned)
+                progress(len(read) + len(unread), len(todo))
                 if len(pending) >= SAVE_EVERY:
                     save(pending)
                     pending = {}

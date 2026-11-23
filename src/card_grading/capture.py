@@ -556,12 +556,14 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                duplex: bool = True, driver_crop: bool = False, extra_options: tuple[str, ...] = (),
                scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM,
                on_process: Callable[[subprocess.Popen | None], None] | None = None,
-               stop_event: threading.Event | None = None) -> list[Path]:
+               stop_event: threading.Event | None = None,
+               on_pages: Callable[[int], None] | None = None) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
     height that is scanned; None scans the scanner's whole area. ``on_process`` and ``stop_event``
-    enable cooperative cancellation (used by the web app).
+    enable cooperative cancellation (used by the web app), and ``on_pages`` is told how many
+    pages the feeder has given so far, as they come.
     """
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
@@ -612,7 +614,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     try:
         with env_ctx as run_env:
             env_kwargs = {"env": run_env} if run_env is not None else {}
-            if on_process is None and stop_event is None:
+            if on_process is None and stop_event is None and on_pages is None:
                 result = subprocess.run(command, capture_output=True, text=True, check=False, **env_kwargs)
                 returncode, stderr = result.returncode, result.stderr or ""
             else:
@@ -622,7 +624,14 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                 if on_process is not None:
                     on_process(proc)
                 try:
+                    seen, looked = 0, 0.0
                     while proc.poll() is None:
+                        if on_pages is not None and time.monotonic() - looked >= 0.5:
+                            # (the page that is being written counts: its card has left the feeder)
+                            looked, pages_now = time.monotonic(), sum(1 for _ in folder.glob("page_*.tif"))
+                            if pages_now != seen:
+                                seen = pages_now
+                                on_pages(seen)
                         if stop_event is not None and stop_event.is_set():
                             proc.terminate()
                             try:
@@ -1128,7 +1137,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       flip: bool = False,
                       on_process: Callable[[subprocess.Popen | None], None] | None = None,
                       stop_event: threading.Event | None = None,
-                      on_progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
+                      on_progress: Callable[[int, int, str], None] | None = None,
+                      on_pages: Callable[[int], None] | None = None) -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -1145,7 +1155,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
         try:
             pages = scan_pages(temp_dir, resolution, device, duplex=not single_sided,
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
-                               on_process=on_process, stop_event=stop_event)
+                               on_process=on_process, stop_event=stop_event,
+                               **({"on_pages": on_pages} if on_pages is not None else {}))
         except Exception as error:
             partial = sorted(temp_dir.glob("page_*.tif"), key=_natural_key)
             if partial:

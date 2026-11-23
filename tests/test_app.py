@@ -1497,3 +1497,42 @@ def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library
     job = wait_for_job(server, "work")
     assert job["state"] == "done" and job["message"] == "2 of 3 cards AI graded"
     assert job["problem"] == "1 card could not be graded (box01-0002: AI grader failed (HTTP 500))"
+
+
+def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(server, library, tmp_path,
+                                                                             monkeypatch):
+    """The AI grader takes about a second a card: a stack must not wait for a thousand cards to be graded."""
+    grading, go_on, sent, read = threading.Event(), threading.Event(), [], []
+
+    def grade(front, back=None, url="", timeout=0.0):
+        sent.append(front.name)
+        grading.set()
+        go_on.wait(10)
+        return {"grade": 8, "expected_grade": 7.6, "model": "test-grader",
+                "probs": {str(g): (0.55 if g == 8 else 0.05) for g in range(1, 11)}}
+
+    def reading(row, *args, **more):
+        read.append(row["card_id"])
+        return _nothing_read(row)
+
+    monkeypatch.setattr(grader, "fetch_health", lambda url, timeout=2.0: {"ok": True, "model": "test-grader"})
+    monkeypatch.setattr(grader, "grade_card_images", grade)
+    monkeypatch.setattr(identify, "_identify_row", reading)
+    monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
+    app.save_settings(library, {"auto": True})
+    # (the cards of the library are of an earlier day: a stack is told from another by when it was scanned)
+    columns, rows = app.read_catalogue(library)
+    app.write_catalogue(library, columns, [row | {"scanned_at": "2026-01-01T09:00:00"} for row in rows])
+    try:
+        assert call(server + "/api/import", _stack(tmp_path, "first"))[0] == 200
+        assert grading.wait(5)                     # read and priced: the grader is at the first of four cards
+        assert read[0] == "box02-0001"             # the stack that just went through was read first
+        assert call(server + "/api/import", _stack(tmp_path, "second", (150, 60, 30)))[0] == 200
+        assert _scan_lane_done(server)["state"] == "done"
+    finally:
+        go_on.set()
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done"
+    # the grading stopped after the card that it was at, the new stack was read, and then the newest were graded
+    assert read[-1] == "box02-0002" and sent[0] == "box02-0001_front.jpg" and sent[1] == "box02-0002_front.jpg"
+    assert len(sent) == 5 and call(server + "/api/state")[1]["queue"]["state"] == "idle"
