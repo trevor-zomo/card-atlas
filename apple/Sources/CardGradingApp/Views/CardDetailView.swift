@@ -86,6 +86,7 @@ struct CardDetailView: View {
                             noticesAndWorkflowBanners(card)
                             cornerLoupeSection(card)
                             centeringGaugesSection(card)
+                            aiGradeSection(card)
                             valueLadderSection(card)
                             quickGradeSection(card)
                             metadataFooter(card)
@@ -96,10 +97,10 @@ struct CardDetailView: View {
                     }
                     .background(AppColors.pageBackground)
                 } else {
-                    ContentUnavailableView("Card Not Found", systemImage: "rectangle.slash")
+                    ContentUnavailableView("Card not found", systemImage: "rectangle.slash")
                 }
             }
-            .navigationTitle(card.map(CardLogic.displayTitle) ?? "Card Inspector")
+            .navigationTitle(card.map(CardLogic.displayTitle) ?? "Card")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -137,40 +138,40 @@ struct CardDetailView: View {
                         Button {
                             showEditSheet = true
                         } label: {
-                            Label("Edit Details", systemImage: "slider.horizontal.3")
+                            Label("Edit details", systemImage: "slider.horizontal.3")
                         }
                         .disabled(!store.connectionStatus.isOnline)
 
                         Menu {
                             if !card.frontFile.isEmpty {
-                                Section("Rotate Front") {
-                                    Button("Rotate Front 90\u{00b0} Left") {
+                                Section("Front") {
+                                    Button("Turn the front 90\u{00b0} left") {
                                         Task { await store.rotateCard(card.cardId, side: "front", degrees: 270) }
                                     }
-                                    Button("Rotate Front 90\u{00b0} Right") {
+                                    Button("Turn the front 90\u{00b0} right") {
                                         Task { await store.rotateCard(card.cardId, side: "front", degrees: 90) }
                                     }
-                                    Button("Rotate Front 180\u{00b0}") {
+                                    Button("Turn the front upside down") {
                                         Task { await store.rotateCard(card.cardId, side: "front", degrees: 180) }
                                     }
                                 }
                             }
                             if !card.backFile.isEmpty {
-                                Section("Rotate Back") {
-                                    Button("Rotate Back 90\u{00b0} Left") {
+                                Section("Back") {
+                                    Button("Turn the back 90\u{00b0} left") {
                                         Task { await store.rotateCard(card.cardId, side: "back", degrees: 270) }
                                     }
-                                    Button("Rotate Back 90\u{00b0} Right") {
+                                    Button("Turn the back 90\u{00b0} right") {
                                         Task { await store.rotateCard(card.cardId, side: "back", degrees: 90) }
                                     }
-                                    Button("Rotate Back 180\u{00b0}") {
+                                    Button("Turn the back upside down") {
                                         Task { await store.rotateCard(card.cardId, side: "back", degrees: 180) }
                                     }
                                 }
                             }
                             if !card.frontFile.isEmpty && !card.backFile.isEmpty {
                                 Divider()
-                                Button("Swap Front & Back") {
+                                Button("Swap front and back") {
                                     Task { await store.swapCard(card.cardId) }
                                 }
                             }
@@ -183,7 +184,7 @@ struct CardDetailView: View {
                                     isMeasuring = false
                                 }
                             } label: {
-                                Label(isMeasuring ? "Measuring..." : "Re-measure Condition", systemImage: "ruler")
+                                Label(isMeasuring ? "Measuring\u{2026}" : "Measure again", systemImage: "ruler")
                             }
                             .disabled(isMeasuring)
 
@@ -191,10 +192,10 @@ struct CardDetailView: View {
                             Button(role: .destructive) {
                                 confirmingDelete = true
                             } label: {
-                                Label("Delete Card", systemImage: "trash")
+                                Label("Delete the card", systemImage: "trash")
                             }
                         } label: {
-                            Label("More Actions", systemImage: "ellipsis.circle")
+                            Label("More", systemImage: "ellipsis.circle")
                         }
                         .disabled(!store.connectionStatus.isOnline)
                     }
@@ -259,7 +260,7 @@ struct CardDetailView: View {
                 titleVisibility: .visible
             ) {
                 if let card {
-                    Button("Delete Card", role: .destructive) {
+                    Button("Delete the card", role: .destructive) {
                         Task { await performDelete(card.cardId) }
                     }
                 }
@@ -319,6 +320,9 @@ struct CardDetailView: View {
                     } else {
                         PillBadge(text: CardLogic.notMeasuredLabel, tone: .neutral, compact: true)
                     }
+                    if let grade = card.aiGradeNumber {
+                        PillBadge(text: "AI \(grade)", tone: .info, systemImage: "rosette", compact: true)
+                    }
                 }
             }
         }
@@ -352,7 +356,7 @@ struct CardDetailView: View {
                             .foregroundStyle(.white.opacity(0.6))
                     }
                     #else
-                    Text(hasBack ? "STUDIO VIEW \u{00b7} FRONT & BACK" : "STUDIO VIEW \u{00b7} FRONT")
+                    Text(hasBack ? "FRONT AND BACK" : "FRONT")
                         .font(.caption2.weight(.bold))
                         .tracking(0.8)
                         .foregroundStyle(.white.opacity(0.55))
@@ -644,7 +648,7 @@ struct CardDetailView: View {
                         Text(prefix + card.setAside)
                             .font(.callout)
                         Spacer()
-                        Button(card.keptApart == "yes" ? "Undo" : "Mark Pulled") {
+                        Button(card.keptApart == "yes" ? "Undo" : "Mark pulled") {
                             Task { await store.setKeptApart(cards: [card], value: card.keptApart == "yes" ? "" : "yes") }
                         }
                         .buttonStyle(.bordered)
@@ -740,7 +744,7 @@ struct CardDetailView: View {
         return SectionCard {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("4-Corner Loupe")
+                    Text("Corners, up close")
                         .font(.headline)
                     let stats = [
                         card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
@@ -764,7 +768,7 @@ struct CardDetailView: View {
                 }
 
                 if hasBack {
-                    Picker("Loupe Side", selection: $loupeSide) {
+                    Picker("Side", selection: $loupeSide) {
                         Text("Front").tag("front")
                         Text("Back").tag("back")
                     }
@@ -861,7 +865,7 @@ struct CardDetailView: View {
         return SectionCard {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Centring Gauges")
+                    Text("Centring")
                         .font(.headline)
                     Text("Border widths measured on the front scan")
                         .font(.caption)
@@ -944,6 +948,119 @@ struct CardDetailView: View {
         }
     }
 
+    // MARK: - AI Grade
+
+    /// What the AI grader makes of the card: the grade that it holds most likely, how likely it
+    /// holds each grade, and what sending the card in comes to by those likelihoods.
+    private func aiGradeSection(_ card: Card) -> some View {
+        let grading = store.aiGradingCardIds.contains(card.cardId)
+        let noGrader = store.connectionStatus.isOnline && store.state.grader == nil
+        let canGrade = store.connectionStatus.isOnline && !noGrader && !card.frontFile.isEmpty
+
+        return SectionCard {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rosette")
+                            .foregroundStyle(AppColors.info)
+                        Text("AI grade")
+                            .font(.headline)
+                    }
+                    Text("What the AI grader makes of the scans. An estimate to go by, not a grade from PSA.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if grading {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button(grading ? "Grading\u{2026}" : (card.hasAIGrade ? "Grade again" : "Grade this card")) {
+                    Task { await store.aiGradeCard(card.cardId) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canGrade || grading)
+            }
+
+            if let grade = card.aiGradeNumber {
+                let probabilities = card.aiProbabilities
+
+                HStack(alignment: .center, spacing: 14) {
+                    Text("\(grade)")
+                        .font(.system(size: 40, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(AppColors.info)
+                        .frame(minWidth: 52)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(AppColors.info.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Most likely a PSA \(grade)")
+                            .font(.subheadline.weight(.semibold))
+                        if let expected = card.aiExpectedGrade {
+                            Text("\(String(format: "%.1f", expected)) on average, over the grades it may get")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let value = card.aiEV {
+                            FlowLayout(spacing: 6) {
+                                PillBadge(text: "\(percent(value.p8Plus)) an 8 or better", tone: .neutral, compact: true)
+                                PillBadge(text: "\(percent(value.p9Plus)) a 9 or better", tone: .neutral, compact: true)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+
+                if probabilities.count == 10 {
+                    AIGradeBars(probabilities: probabilities, likeliest: grade)
+                }
+
+                if let value = card.aiEV {
+                    NoticeBanner(
+                        text: "Sending it in comes to \(CollectorStyle.signedMoney(value.expectedNet)) on average: "
+                            + "\(CardLogic.formatMoney(value.expectedValue)) graded, less the \(CardLogic.formatMoney(value.fee)) fee "
+                            + "and \(CardLogic.formatMoney(value.rawValue)) as it is. Grading pays in \(percent(value.pProfitable)) of cases."
+                            + (value.pCovered < 0.995 ? " A grade without a price of its own is counted at the price of the grade below, or as the card sells for as it is." : ""),
+                        tone: value.expectedNet > 0 ? .good : .neutral,
+                        systemImage: "function"
+                    )
+                } else {
+                    Text("With prices for graded cards, what sending it in comes to on average is worked out here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !card.aiModel.isEmpty {
+                    Text("Graded by \(card.aiModel)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if noGrader {
+                Text("This server has no AI grader yet. It comes with its next update.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(card.frontFile.isEmpty
+                     ? "The card has no scan of its front to grade."
+                     : "Not graded yet. New cards are graded by themselves after a scan; this one can be graded now.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// A likelihood from 0 to 1 as a whole percentage.
+    private func percent(_ share: Double) -> String {
+        "\(Int((share * 100).rounded()))%"
+    }
+
     // MARK: - Value & ROI Ladder
 
     private func valueLadderSection(_ card: Card) -> some View {
@@ -956,9 +1073,9 @@ struct CardDetailView: View {
         return SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Value & ROI Ladder")
+                    Text("What it sells for, grade by grade")
                         .font(.headline)
-                    Text("Net profit after raw value + \(CardLogic.formatMoney(store.state.settings.fee)) grading fee")
+                    Text("With what each grade earns after the \(CardLogic.formatMoney(store.state.settings.fee)) fee and the card\u{2019}s price as it is")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -966,7 +1083,7 @@ struct CardDetailView: View {
             }
 
             if rows.isEmpty {
-                Text("No pricing tiers available for this card yet. Edit Details to enter comps or run pricing from Tools.")
+                Text("No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -986,11 +1103,11 @@ struct CardDetailView: View {
                 Divider()
                 HStack(spacing: 14) {
                     Link(destination: ebayURL) {
-                        Label("eBay Sold Comps", systemImage: "arrow.up.right.square")
+                        Label("Sold on eBay", systemImage: "arrow.up.right.square")
                             .font(.caption.weight(.medium))
                     }
                     Link(destination: psaURL) {
-                        Label("PSA Auction Prices", systemImage: "chart.line.uptrend.xyaxis")
+                        Label("PSA auction prices", systemImage: "chart.line.uptrend.xyaxis")
                             .font(.caption.weight(.medium))
                     }
                     Spacer()
@@ -1100,9 +1217,9 @@ struct CardDetailView: View {
         SectionCard {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("My PSA Estimate")
+                    Text("My own grade")
                         .font(.headline)
-                    Text("Tap a grade 1\u{2013}10 to override the scan estimate for ROI math")
+                    Text("Choose a grade from 1 to 10. It is used in place of the grade the scans allow.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1206,6 +1323,54 @@ struct CardDetailView: View {
         } else {
             dismiss()
         }
+    }
+}
+
+// MARK: - AI Grade Likelihoods
+
+/// How likely the AI grader holds each grade from 1 to 10, as ten bars with the likeliest marked.
+private struct AIGradeBars: View {
+    let probabilities: [Double]
+    let likeliest: Int
+
+    private let barHeight: CGFloat = 76
+
+    var body: some View {
+        let tallest = max(probabilities.max() ?? 0, 0.0001)
+
+        HStack(alignment: .bottom, spacing: 5) {
+            ForEach(Array(probabilities.enumerated()), id: \.offset) { index, share in
+                let grade = index + 1
+                let isLikeliest = grade == likeliest
+                VStack(spacing: 3) {
+                    // (a share too small to read as a bar gets no figure)
+                    Text(share >= 0.045 ? "\(Int((share * 100).rounded()))%" : " ")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? AppColors.info : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isLikeliest ? AppColors.info : AppColors.info.opacity(0.28))
+                        .frame(height: max(3, barHeight * share / tallest))
+                    Text("\(grade)")
+                        .font(.system(.caption2, design: .rounded).weight(isLikeliest ? .bold : .medium).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? Color.primary : Color.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: barHeight + 34, alignment: .bottom)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(AppColors.chipBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("How likely each PSA grade is")
+        .accessibilityValue(
+            probabilities.enumerated()
+                .filter { $0.element >= 0.045 }
+                .map { "PSA \($0.offset + 1): \(Int(($0.element * 100).rounded())) percent" }
+                .joined(separator: ", ")
+        )
     }
 }
 
@@ -1392,30 +1557,30 @@ private struct EditCardDetailsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Card Identity") {
+                Section("What the card is") {
                     TextField("Player", text: $player)
                     TextField("Year", text: $year)
-                    TextField("Card Number", text: $cardNumber)
-                    TextField("Maker / Brand", text: $brand)
+                    TextField("Card number", text: $cardNumber)
+                    TextField("Maker", text: $brand)
                     TextField("Team", text: $team)
                     TextField("Position", text: $playerPosition)
-                    Picker("Scan Status", selection: $status) {
+                    Picker("Scan", selection: $status) {
                         Text("OK").tag("ok")
                         Text("Needs a look").tag("needs_review")
                     }
                 }
 
-                Section("Market Pricing ($)") {
-                    priceRow("Raw / Ungraded", text: $priceUngraded)
+                Section("Prices ($)") {
+                    priceRow("Ungraded", text: $priceUngraded)
                     priceRow("PSA 6", text: $pricePsa6)
                     priceRow("PSA 7", text: $pricePsa7)
                     priceRow("PSA 8", text: $pricePsa8)
                     priceRow("PSA 9", text: $pricePsa9)
                     priceRow("PSA 10", text: $pricePsa10)
-                    priceRow("My Value", text: $value)
+                    priceRow("My own value", text: $value)
                 }
 
-                Section("Classification & Notes") {
+                Section("Labels and notes") {
                     HStack {
                         TextField("Rarity", text: $rarity)
                         Menu {
@@ -1447,7 +1612,7 @@ private struct EditCardDetailsSheet: View {
             #if os(macOS)
             .formStyle(.grouped)
             #endif
-            .navigationTitle("Edit Card Details")
+            .navigationTitle("Edit details")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

@@ -752,7 +752,7 @@ struct CardShowScannerView: View {
         }
     }
 
-    /// Keeps the photographed card to add it to the library: on the device first, and on the Mac
+    /// Keeps the photographed card to add it to the library: on the device first, and on the server
     /// as soon as it can take it.
     @ViewBuilder
     private func addToLibraryRow(primary: Bool) -> some View {
@@ -768,8 +768,8 @@ struct CardShowScannerView: View {
                     defer { isUploadingNewCard = false }
                     if await onUploadNewCard(imageData, backPhotoData) {
                         keptNote = store.connectionStatus.isOnline
-                            ? "Sent to your Mac to be added to the library."
-                            : "Kept on this device. It is added to the library when the Mac is in reach."
+                            ? "Sent to the server to be added to the library."
+                            : "Kept on this device. It is added to the library when the server is in reach."
                     }
                 }
             } label: {
@@ -964,7 +964,7 @@ struct CardShowScannerView: View {
             }
 
             if store.guideMatcher == nil {
-                Text("No set lists on this device: it only knows your own cards. Connect to your Mac once to fetch the lists (Tools).")
+                Text("No set lists on this device: it only knows your own cards. Connect to the server once to fetch the lists (Tools).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

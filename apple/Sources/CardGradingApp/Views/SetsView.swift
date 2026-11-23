@@ -25,9 +25,9 @@ struct SetsView: View {
                 if store.state.sets.isEmpty {
                     SectionCard {
                         ContentUnavailableView {
-                            Label("No Sets Tracked Yet", systemImage: "books.vertical")
+                            Label("No sets yet", systemImage: "books.vertical")
                         } description: {
-                            Text("Once cards are scanned and identified, your vintage sets appear here with completion rings, want lists, and extra copies.")
+                            Text("Once cards are scanned and read, their sets show up here: how complete each one is, which cards are missing, and which you have twice.")
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)
@@ -158,13 +158,13 @@ struct SetsView: View {
                         setFilter: ActiveSetFilter(year: set.year, brand: set.brand, name: name)
                     )
                 } label: {
-                    Label("Browse Cards", systemImage: "rectangle.grid.2x2")
+                    Label("Show the cards", systemImage: "rectangle.grid.2x2")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 if !set.unknown.isEmpty {
-                    Button("Check \(set.unknown.count) Unknown #") {
+                    Button("Check \(set.unknown.count) not on the list") {
                         store.showCards(
                             filter: .all,
                             setFilter: ActiveSetFilter(

@@ -23,21 +23,21 @@ struct ConnectionSheet: View {
                         Image(systemName: store.connectionStatus.isOnline ? "checkmark.circle.fill" : "wifi.slash")
                             .foregroundStyle(store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(store.connectionStatus.isOnline ? "Connected to Server" : "Offline Mode")
+                            Text(store.connectionStatus.isOnline ? "Connected to the server" : "Offline")
                                 .font(.headline)
                             Text(store.serverURLString)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Sync") {
+                        Button("Refresh") {
                             Task { await store.refresh() }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                     if let synced = store.lastSyncedAt {
-                        Text("Last synced \(synced.formatted(date: .abbreviated, time: .shortened))")
+                        Text("Library fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -49,7 +49,7 @@ struct ConnectionSheet: View {
                     if discovery.servers.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Searching local Wi-Fi for your NAS or Mac...")
+                            Text("Looking for the server on the Wi-Fi\u{2026}")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
@@ -83,21 +83,21 @@ struct ConnectionSheet: View {
                     }
                 } header: {
                     HStack {
-                        Text("Discovered on Wi-Fi (Bonjour)")
+                        Text("Found on the Wi-Fi")
                         Spacer()
-                        Button("Rescan") { discovery.start() }
+                        Button("Look again") { discovery.start() }
                             .font(.caption)
                     }
                 } footer: {
-                    Text("Your NAS container advertises automatically on home Wi-Fi. Away from home, connect over Tailscale using the address below.")
+                    Text("A server on the home Wi-Fi shows up here by itself. Away from home, connect over Tailscale with the address below.")
                 }
 
-                Section("NAS / Tailscale Address") {
+                Section("Server address") {
                     TextField(AppStore.defaultNASServerURL, text: $manualURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Access token (optional)", text: $manualToken)
+                    SecureField("Access token (if the server asks for one)", text: $manualToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button {
@@ -106,7 +106,7 @@ struct ConnectionSheet: View {
                         HStack {
                             Spacer()
                             if testing { ProgressView().padding(.trailing, 6) }
-                            Text(testing ? "Connecting..." : "Test & Connect")
+                            Text(testing ? "Connecting\u{2026}" : "Connect")
                                 .fontWeight(.semibold)
                             Spacer()
                         }
@@ -114,7 +114,7 @@ struct ConnectionSheet: View {
                     .disabled(testing || manualURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if manualURL != AppStore.defaultNASServerURL {
-                        Button("Use NAS Default (\(AppStore.defaultNASServerURL))") {
+                        Button("Use the NAS (\(AppStore.defaultNASServerURL))") {
                             manualURL = AppStore.defaultNASServerURL
                             Task { await connectManual() }
                         }
@@ -130,12 +130,12 @@ struct ConnectionSheet: View {
 
                 Section {
                     HStack {
-                        Text("Cached cards")
+                        Text("Cards kept on this device")
                         Spacer()
                         Text("\(store.keptCards.count.formatted())").foregroundStyle(.secondary)
                     }
                     HStack {
-                        Text("Saved thumbnails")
+                        Text("Pictures kept on this device")
                         Spacer()
                         Text("\(store.cacheStats.cachedImages.formatted()) (\(store.cacheStats.formattedSize))")
                             .foregroundStyle(.secondary)
@@ -145,11 +145,11 @@ struct ConnectionSheet: View {
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: Double(prog.done), total: Double(max(1, prog.total)))
                             HStack {
-                                Text("Downloading \(prog.done) of \(prog.total) thumbnails...")
+                                Text("Fetching pictures: \(prog.done.formatted()) of \(prog.total.formatted())")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Button("Cancel") { store.cancelPrefetch() }
+                                Button("Stop") { store.cancelPrefetch() }
                                     .font(.caption)
                             }
                         }
@@ -157,7 +157,7 @@ struct ConnectionSheet: View {
                         Button {
                             store.prefetchOfflineThumbnails()
                         } label: {
-                            Label("Download All Thumbnails for Card Show", systemImage: "arrow.down.circle")
+                            Label("Fetch a picture of every card", systemImage: "arrow.down.circle")
                         }
                         .disabled(!store.connectionStatus.isOnline || store.keptCards.isEmpty)
                     }
@@ -165,17 +165,17 @@ struct ConnectionSheet: View {
                     Button(role: .destructive) {
                         Task { await store.clearOfflineCache() }
                     } label: {
-                        Label("Clear Offline Cache", systemImage: "trash")
+                        Label("Remove what is kept on this device", systemImage: "trash")
                     }
                 } header: {
-                    Text("Offline Card-Show Mode")
+                    Text("For when the server is out of reach")
                 } footer: {
-                    Text("Your catalogue, set checklists, want lists, and prices are cached automatically on every sync. Download thumbnails before leaving Wi-Fi so card photos show offline too.")
+                    Text("The cards, the set lists and the prices are kept on this device every time the library is fetched. Fetch the pictures before leaving the Wi-Fi, so the cards show offline too.")
                 }
             }
             .scrollContentBackground(.hidden)
             .background(AppColors.pageBackground)
-            .navigationTitle("Server Connection")
+            .navigationTitle("Server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -205,7 +205,7 @@ struct ConnectionSheet: View {
                 statusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
             } else {
                 statusIsError = true
-                statusBanner = ping.authRequired ? "Enter the Mac's access token." : "Could not load library state."
+                statusBanner = ping.authRequired ? "Enter the server\u{2019}s access token." : "The server answered, but the library could not be loaded."
             }
         } catch {
             statusIsError = true

@@ -1,7 +1,7 @@
 import Foundation
 
 // The lists of the library's sets with their prices, as the server hands them out at /api/guide
-// and the phone keeps them for when the Mac is out of reach. Every price in here was worked out
+// and the phone keeps them for when the server is out of reach. Every price in here was worked out
 // by the server (the cheapest variation, the dearest one named, a freak grade 9 price left out):
 // the app only shows it.
 
@@ -171,7 +171,7 @@ public enum GuideStoreError: LocalizedError, Sendable {
     case notAGuide
 
     public var errorDescription: String? {
-        "What the Mac sent is not a list of sets and prices."
+        "What the server sent is not a list of sets and prices."
     }
 }
 

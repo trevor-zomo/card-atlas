@@ -66,8 +66,24 @@ public final class AppStore: ObservableObject {
     @Published public private(set) var scannersLoaded: Bool = false
     @Published public private(set) var isLoadingScanners: Bool = false
     @Published public private(set) var isCheckingReader: Bool = false
-    @Published public private(set) var job: JobStatus?
-    @Published public var dismissedJobNumber: Int = 0
+    @Published public private(set) var isCheckingGrader: Bool = false
+    /// The cards that the AI grader is grading one by one right now, by their ids.
+    @Published public private(set) var aiGradingCardIds: Set<String> = []
+
+    // MARK: - Jobs: one lane for the scanner, one for everything else
+
+    /// The job of each lane: the one that is running there, or the last that did.
+    @Published public private(set) var jobs: LaneJobs = LaneJobs()
+    /// The cards that wait to be measured, read and graded behind the scenes; `nil` from a server
+    /// that does not say.
+    @Published public private(set) var queue: QueueStatus?
+    /// When `queue` was asked for: the seconds that it names are counted on from then.
+    @Published public private(set) var queueAskedAt: Date = .distantPast
+    /// Whether the server runs a scan and the work on the cards side by side. A server from
+    /// before the lanes has one job for everything, and that one holds up both.
+    @Published public private(set) var hasLanes: Bool = false
+    /// The rows of the activity strip that the owner has put away (see `ActivityRow.signature`).
+    @Published public private(set) var dismissedRows: Set<String> = []
     @Published public private(set) var pollDisconnected: Bool = false
     @Published public var imageVersions: [String: Int] = [:]
 
@@ -123,9 +139,9 @@ public final class AppStore: ObservableObject {
         didSet { defaults.set(lookingThroughSet, forKey: Keys.lookingThroughSet) }
     }
 
-    // MARK: - Captures That Wait for the Mac
+    // MARK: - Captures That Wait for the Server
 
-    /// The captures that are kept on the device until the Mac has taken them in, the oldest first.
+    /// The captures that are kept on the device until the server has taken them in, the oldest first.
     @Published public private(set) var waitingCaptures: [QueuedCapture] = []
     @Published public private(set) var isUploadingCaptures: Bool = false
     /// The capture that is being sent right now.
@@ -142,15 +158,22 @@ public final class AppStore: ObservableObject {
     public let uploadQueue: UploadQueue
     public let visionEngine = OnDeviceVisionEngine()
     private let defaults: UserDefaults
+    /// The session that the server is asked through; `nil` for one of the app's own (the tests have theirs).
+    private let session: URLSession?
+    /// The client of the server that the app is set to, kept so that every request goes through
+    /// one session and its open connections: the jobs are asked for every second.
+    private var keptClient: (server: String, client: APIClient)?
     private var uploadTask: Task<Void, Never>?
     private var uploadRetryTask: Task<Void, Never>?
     private var didBootstrap: Bool = false
     private var lastRefreshAt: Date = .distantPast
-    /// How long until the next look whether the Mac can take the waiting captures (seconds).
+    /// How long until the next look whether the server can take the waiting captures (seconds).
     private var uploadRetryDelay: Double = AppStore.firstUploadRetry
     private static let firstUploadRetry: Double = 20
     private static let longestUploadRetry: Double = 90
     private var pollTask: Task<Void, Never>?
+    /// Which watch of the jobs is the one that counts: a newer one takes the place of an older.
+    private var pollGeneration: Int = 0
     private var toastTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var visionIndexTask: Task<Void, Never>?
@@ -175,8 +198,10 @@ public final class AppStore: ObservableObject {
         cache: OfflineCache = OfflineCache(),
         guideStore: OfflineGuideStore = OfflineGuideStore(),
         uploadQueue: UploadQueue = UploadQueue(),
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        session: URLSession? = nil
     ) {
+        self.session = session
         self.cache = cache
         self.guideStore = guideStore
         self.uploadQueue = uploadQueue
@@ -210,16 +235,105 @@ public final class AppStore: ObservableObject {
 
     public var client: APIClient? {
         guard let url = APIClient.normalizeURLString(serverURLString) else { return nil }
-        return APIClient(baseURL: url, token: authToken)
+        let server = "\(url.absoluteString)|\(authToken)"
+        if let keptClient, keptClient.server == server {
+            return keptClient.client
+        }
+        let made = APIClient(baseURL: url, token: authToken, session: session)
+        keptClient = (server, made)
+        return made
     }
 
-    public var isJobRunning: Bool {
-        job?.isRunning == true
+    /// What the server is called in a sentence: "this Mac" when the app runs its own engine
+    /// here, else "the server", which may be the NAS, a Mac or anything else that runs it.
+    public var serverName: String {
+        #if os(macOS)
+        return isRemoteServer ? "the server" : "this Mac"
+        #else
+        return "the server"
+        #endif
     }
 
-    public var shouldShowJobBanner: Bool {
-        guard let job else { return false }
-        return job.isRunning || job.number != dismissedJobNumber
+    private var isAnyJobRunning: Bool {
+        jobs.scan?.isRunning == true || jobs.work?.isRunning == true
+    }
+
+    /// Cards are coming in (the feeder, a folder of scans, an upload): nothing else can come in
+    /// until that is done. The cards of the last stack being read does not count.
+    public var isScanLaneBusy: Bool {
+        hasLanes ? jobs.scan?.isRunning == true : isAnyJobRunning
+    }
+
+    /// The cards are being labelled and scored, or a tool of the Tools view is running: no
+    /// other tool can be started until that is done. A scan does not count.
+    public var isWorkLaneBusy: Bool {
+        hasLanes ? jobs.work?.isRunning == true : isAnyJobRunning
+    }
+
+    public func isBusy(_ lane: JobLane) -> Bool {
+        lane == .scan ? isScanLaneBusy : isWorkLaneBusy
+    }
+
+    /// Cards can be taken in from a folder, an upload or a saved scan: the server is in reach and
+    /// nothing else is coming in.
+    public var canTakeCardsIn: Bool {
+        connectionStatus.isOnline && !isScanLaneBusy
+    }
+
+    /// The feeder can be started: cards can be taken in, and the server has a scanner.
+    public var canScan: Bool {
+        canTakeCardsIn && state.scanner
+    }
+
+    /// A tool of the Tools view can be started: the server is in reach and the work lane is free.
+    public var canRunTools: Bool {
+        connectionStatus.isOnline && !isWorkLaneBusy
+    }
+
+    /// What the scanner is doing, or did last; `nil` when there is nothing to say.
+    public var scannerRow: ActivityRow? {
+        Activity.scannerRow(job: jobs.scan, dismissed: dismissedRows, disconnected: pollDisconnected)
+    }
+
+    /// What is becoming of the cards behind the scenes (see `Activity.labelAndScoreRow`), with
+    /// the seconds that the server named counted on to `now`.
+    public func labelAndScoreRow(at now: Date = Date()) -> ActivityRow? {
+        var waiting = queue(at: now)
+        if waiting == nil, unreadCount > 0 {
+            // a server that does not say how its cards stand: the unread ones wait for a button
+            waiting = QueueStatus(state: .queued, waiting: QueueWaiting(read: unreadCount), cards: unreadCount)
+        }
+        return Activity.labelAndScoreRow(
+            job: jobs.work, queue: waiting, dismissed: dismissedRows, disconnected: pollDisconnected
+        )
+    }
+
+    /// The queue with its seconds counted on to `now`, to show a countdown between two looks at the server.
+    public func queue(at now: Date) -> QueueStatus? {
+        guard var counted = queue, let seconds = counted.retryIn else { return queue }
+        counted.retryIn = max(0, seconds - Int(max(0, now.timeIntervalSince(queueAskedAt))))
+        return counted
+    }
+
+    /// How many cards wait for a step that is done behind the scenes ("measure", "read",
+    /// "grade"): of one box, or of all without one. The whole library's count is the server's;
+    /// a box's is counted here from its cards, as is everything against a server that does not say.
+    public func waitingCount(step: String, batch: String = "") -> Int {
+        if batch.isEmpty, let waiting = queue?.waiting {
+            switch step {
+            case "measure": return waiting.measure
+            case "read": return waiting.read
+            case "grade": return waiting.grade
+            default: return 0
+            }
+        }
+        let cards = batch.isEmpty ? state.cards : state.cards.filter { $0.batch == batch }
+        switch step {
+        case "measure": return cards.filter { !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
+        case "read": return cards.filter(\.unread).count
+        case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.hasAIGrade }.count
+        default: return 0
+        }
     }
 
     // MARK: - Derived Views
@@ -376,7 +490,7 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    /// The app is in front again: look whether the Mac is in reach. A look that finds it brings
+    /// The app is in front again: look whether the server is in reach. A look that finds it brings
     /// the set lists up to date and sends the captures that were waiting (see `refresh`).
     public func cameToFront() async {
         guard didBootstrap, Date().timeIntervalSince(lastRefreshAt) > 5 else { return }
@@ -426,8 +540,8 @@ public final class AppStore: ObservableObject {
 
             await cache.saveSnapshot(fetched, serverURL: serverURLString)
             cacheStats = await cache.stats()
-            updateJob(fetched.job)
-            // the Mac is in reach: bring the set lists up to date, and send what was waiting for it
+            takeLanes(of: fetched)
+            // the server is in reach: bring the set lists up to date, and send what was waiting for it
             if !fetched.guideVersion.isEmpty, fetched.guideVersion != guideInfo?.version, !isFetchingGuide {
                 Task { await fetchGuide() }
             }
@@ -467,7 +581,7 @@ public final class AppStore: ObservableObject {
     /// Fetches the set lists and prices from the server and keeps them in place of the ones before.
     public func fetchGuide(notify: Bool = false) async {
         guard let client else {
-            if notify { showToast("Connect to your Mac first") }
+            if notify { showToast("Connect to the server first") }
             return
         }
         guard !isFetchingGuide else { return }
@@ -484,7 +598,7 @@ public final class AppStore: ObservableObject {
                 showToast("Set lists saved: \(saved.info.cards.formatted()) cards of \(saved.info.sets) sets")
             }
         } catch APIError.httpError(404, _) {
-            guideNote = "The server on this Mac does not send set lists yet. They come with its next update."
+            guideNote = "This server does not send set lists yet. They come with its next update."
             if notify { showToast(guideNote) }
         } catch {
             guideNote = "The set lists could not be fetched: \(error.localizedDescription)"
@@ -492,15 +606,15 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Captures That Wait for the Mac
+    // MARK: - Captures That Wait for the Server
 
-    private static let outOfReachNote = "The Mac is out of reach. Uploading starts by itself when it is back."
+    private static let outOfReachNote = "The server is out of reach. Uploading starts by itself when it is back."
 
     public var waitingCardCount: Int {
         waitingCaptures.reduce(0) { $0 + $1.cards.count }
     }
 
-    /// Captures that are to be sent as soon as the Mac can take them: those that did not fail.
+    /// Captures that are to be sent as soon as the server can take them: those that did not fail.
     private var hasCapturesToSend: Bool {
         waitingCaptures.contains { $0.failure.isEmpty }
     }
@@ -514,8 +628,8 @@ public final class AppStore: ObservableObject {
             : "\(failed) captures could not be uploaded. They are kept here."
     }
 
-    /// Keeps a capture on the device and uploads it as soon as the Mac can take it: at once when
-    /// it is in reach and idle. Returns whether the capture was kept.
+    /// Keeps a capture on the device and uploads it as soon as the server can take it: at once
+    /// when it is in reach and no other cards are coming in. Returns whether the capture was kept.
     public func keepCapture(
         batch: String,
         cards: [CapturedCard],
@@ -536,7 +650,7 @@ public final class AppStore: ObservableObject {
             uploadWaitingCaptures()
         } else {
             uploadNote = Self.outOfReachNote
-            showToast("Saved on this device. It uploads when the Mac is in reach.")
+            showToast("Saved on this device. It uploads when the server is in reach.")
             scheduleUploadRetry()
         }
         return true
@@ -547,9 +661,12 @@ public final class AppStore: ObservableObject {
     public func uploadWaitingCaptures(retryFailed: Bool = false) {
         guard uploadTask == nil, let client else { return }
         guard retryFailed ? !waitingCaptures.isEmpty : hasCapturesToSend else { return }
-        // the server runs one job at a time: while it runs another, its end brings the app back here
-        if let running = job, running.isRunning, !waitingCaptures.contains(where: { $0.id == running.uploadId }) {
-            uploadNote = "The Mac is busy with \u{201C}\(running.name)\u{201D}. Uploading starts when that is done."
+        // cards come in one job at a time: while another runs in that lane (a scan of the feeder,
+        // say), its end brings the app back here. The cards of the last stack being read in the
+        // other lane hold nothing up
+        if isScanLaneBusy, let running = [jobs.scan, jobs.work].compactMap({ $0 }).first(where: \.isRunning),
+           !waitingCaptures.contains(where: { $0.id == running.uploadId }) {
+            uploadNote = "The server is busy with \u{201C}\(running.name)\u{201D}. Uploading starts when that is done."
             return
         }
         uploadRetryTask?.cancel()
@@ -572,7 +689,7 @@ public final class AppStore: ObservableObject {
         case .sending(let capture):
             uploadingCaptureId = capture.id
         case .job(let status):
-            job = status   // the banner shows the upload's job as it shows any other
+            jobs.scan = status   // the scanner's row shows the upload's job as it shows any other
         case .added, .failed:
             uploadingCaptureId = ""
             waitingCaptures = await uploadQueue.captures()
@@ -594,14 +711,14 @@ public final class AppStore: ObservableObject {
             scheduleUploadRetry()
         case .busy(let what):
             uploadNote = what.isEmpty
-                ? "The Mac is busy. Uploading starts when it is done."
-                : "The Mac is busy (\(what)). Uploading starts when that is done."
+                ? "The server is busy. Uploading starts when it is done."
+                : "The server is busy (\(what)). Uploading starts when that is done."
             scheduleUploadRetry()
         }
     }
 
-    /// Looks again in a while whether the Mac can take the waiting captures: a look that finds it
-    /// in reach and idle sends them (see `refresh`), one that does not asks for the next look.
+    /// Looks again in a while whether the server can take the waiting captures: a look that finds
+    /// it in reach and free sends them (see `refresh`), one that does not asks for the next look.
     /// The looks come further apart while nothing changes, up to a minute and a half.
     private func scheduleUploadRetry() {
         guard uploadRetryTask == nil, hasCapturesToSend else { return }
@@ -738,7 +855,7 @@ public final class AppStore: ObservableObject {
     /// There is no CSV made on the device to fall back on: a failed export is said.
     public func exportSubmissionCSV(notify: Bool = true) async -> String? {
         guard let client else {
-            if notify { showToast("Offline — connect to your Mac to export CSV") }
+            if notify { showToast("Offline — connect to the server to export the CSV") }
             return nil
         }
         do {
@@ -751,7 +868,7 @@ public final class AppStore: ObservableObject {
 
     public func prefetchOfflineThumbnails() {
         guard let client else {
-            showToast("Connect to your Mac first")
+            showToast("Connect to the server first")
             return
         }
         prefetchTask?.cancel()
@@ -799,56 +916,138 @@ public final class AppStore: ObservableObject {
         showToast("Offline cache cleared")
     }
 
-    // MARK: - Job Polling
+    // MARK: - Watching the Jobs
 
-    public func updateJob(_ next: JobStatus?) {
-        job = next
-        pollTask?.cancel()
-        pollTask = nil
+    /// Which lane a job of a server from before the lanes is shown in: it says no lane itself.
+    private static func lane(ofOlder job: JobStatus) -> JobLane {
+        let comesIn = ["Scan into ", "Import into ", "Upload into ", "Retry "]
+        return comesIn.contains(where: job.name.hasPrefix) ? .scan : .work
+    }
 
-        guard let next, next.isRunning else {
-            pollDisconnected = false
-            pollErrors = 0
-            return
+    /// The lanes as an older server's one job fills them.
+    private static func lanes(ofOlder job: JobStatus?) -> LaneJobs {
+        var lanes = LaneJobs()
+        if let job { lanes[lane(ofOlder: job)] = job }
+        return lanes
+    }
+
+    /// Takes the jobs and the waiting cards from a state that was just fetched.
+    private func takeLanes(of fetched: AppState) {
+        if let lanes = fetched.jobs {
+            take(lanes, queue: fetched.queue, hasLanes: true)
+        } else {
+            take(Self.lanes(ofOlder: fetched.job), queue: fetched.queue, hasLanes: false)
         }
+    }
 
-        pollTask = Task {
+    private func take(_ lanes: LaneJobs, queue next: QueueStatus?, hasLanes lanesKnown: Bool) {
+        jobs = lanes
+        queue = next
+        queueAskedAt = Date()
+        hasLanes = lanesKnown
+        if !isAnyJobRunning {
+            pollDisconnected = false
+        }
+        watchJobs()
+    }
+
+    /// How long until the server is asked for its jobs again (seconds); `nil` when there is
+    /// nothing to watch. A running job is followed every second; cards that wait, every few
+    /// seconds; and a server with lanes is looked at now and then all the same, for what was
+    /// started elsewhere (the web page, another device) or by the server itself.
+    private var pollPause: Double? {
+        if isAnyJobRunning {
+            if pollErrors >= 3 { return 3 }
+            // the upload queue follows its own job: there is no need to ask twice as often
+            return isUploadingCaptures && jobs.work?.isRunning != true ? 3 : 1
+        }
+        guard connectionStatus.isOnline, hasLanes else { return nil }
+        switch queue?.state {
+        case .running?, .queued?, .waiting?: return 3
+        default: return 15
+        }
+    }
+
+    /// Follows the jobs from here on. With `now` the next look does not wait for the pause that
+    /// is running out: a job was just started or stopped.
+    private func watchJobs(now: Bool = false) {
+        if pollTask != nil && !now { return }
+        pollTask?.cancel()
+        pollGeneration += 1
+        let generation = pollGeneration
+        pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                if Task.isCancelled { break }
-                guard let client else { break }
-                do {
-                    let latest = try await client.fetchJob()
-                    pollErrors = 0
-                    pollDisconnected = false
-                    pollTicks += 1
-                    if let latest, latest.isRunning {
-                        job = latest
-                        if pollTicks % 5 == 0 {
-                            await refresh()
-                        }
-                    } else {
-                        await refresh()
-                        break
-                    }
-                } catch {
-                    pollErrors += 1
-                    if pollErrors >= 3 {
-                        pollDisconnected = true
-                    }
-                }
+                guard let pause = self?.pollPause else { break }
+                try? await Task.sleep(for: .seconds(pause))
+                if Task.isCancelled { return }
+                await self?.lookAtJobs()
+            }
+            if let self, self.pollGeneration == generation {
+                self.pollTask = nil
             }
         }
     }
 
-    public func dismissJob() {
-        if let job { dismissedJobNumber = job.number }
+    /// One look at the jobs: a few lines from the server, not the cards. The cards are fetched
+    /// when a job has ended, and every few looks while one runs, so that they fill in as they are read.
+    private func lookAtJobs() async {
+        guard let client else { return }
+        let before = jobs
+        do {
+            if let snapshot = try await client.fetchJobs() {
+                take(snapshot.jobs, queue: snapshot.queue, hasLanes: true)
+            } else {
+                take(Self.lanes(ofOlder: try await client.fetchJob()), queue: nil, hasLanes: false)
+            }
+            pollErrors = 0
+            pollDisconnected = false
+            pollTicks += 1
+            let ended = JobLane.allCases.contains { lane in
+                guard let job = jobs[lane], !job.isRunning else { return before[lane]?.isRunning == true }
+                // it ended since the last look, or ran from start to end between two looks
+                return before[lane]?.isRunning == true || before[lane]?.number != job.number
+            }
+            if ended || (isAnyJobRunning && pollTicks % 5 == 0) {
+                await refresh()
+            }
+        } catch {
+            pollErrors += 1
+            guard pollErrors >= 3 else { return }
+            if isAnyJobRunning {
+                pollDisconnected = true
+            } else {
+                await refresh()   // says that the server is out of reach, which ends the watch
+            }
+        }
     }
 
-    public func cancelJob() async {
+    /// Asks the server for its jobs and the waiting cards now, without the cards.
+    public func refreshJobs() async {
+        await lookAtJobs()
+    }
+
+    /// Notes a job that the server just started for this app, and follows it.
+    private func started(_ job: JobStatus, in lane: JobLane) {
+        jobs[JobLane(rawValue: job.lane) ?? lane] = job
+        watchJobs(now: true)
+    }
+
+    /// Puts a row of the activity strip away. It comes back when it has something else to say:
+    /// another job has ended, or more cards wait.
+    public func dismiss(_ row: ActivityRow) {
+        if dismissedRows.count > 40 {
+            dismissedRows.removeAll()   // what they were about is long gone
+        }
+        dismissedRows.insert(row.signature)
+    }
+
+    /// Stops the job that is running in a lane. What it has done so far is kept.
+    public func cancelJob(in lane: JobLane) async {
         guard let client else { return }
         do {
-            updateJob(try await client.cancelJob())
+            let stopping = try await client.cancelJob(lane: lane)
+            jobs[JobLane(rawValue: stopping.lane) ?? lane] = stopping
+            watchJobs(now: true)
         } catch {
             showToast(error.localizedDescription)
         }
@@ -872,7 +1071,7 @@ public final class AppStore: ObservableObject {
                 secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
-            updateJob(started)
+            self.started(started, in: .scan)
         } catch {
             showToast(error.localizedDescription)
         }
@@ -897,7 +1096,7 @@ public final class AppStore: ObservableObject {
                 singleSided: scanSingleSided,
                 secondLook: true
             )
-            updateJob(started)
+            self.started(started, in: .scan)
         } catch {
             showToast(error.localizedDescription)
         }
@@ -912,7 +1111,8 @@ public final class AppStore: ObservableObject {
         importFolder = folder
         let wasSecond = scanSecondLook
 
-        // When talking to a remote backend (e.g. NAS container), upload scans from a local Mac folder via /api/upload
+        // A server on another computer (the NAS container, say) cannot see a folder of this one:
+        // its scans are uploaded instead
         let expandedPath = (folder as NSString).expandingTildeInPath
         var isDir: ObjCBool = false
         if isRemoteServer, FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDir), isDir.boolValue {
@@ -934,7 +1134,7 @@ public final class AppStore: ObservableObject {
                 secondLook: wasSecond
             )
             if wasSecond { scanSecondLook = false }
-            updateJob(started)
+            self.started(started, in: .scan)
         } catch {
             showToast(error.localizedDescription)
         }
@@ -996,7 +1196,7 @@ public final class AppStore: ObservableObject {
             if ok { queued += (end - start) }
         }
         if queued > 0 {
-            showToast("Uploading \(queued) card\(queued == 1 ? "" : "s") to NAS (\(batch))")
+            showToast("Uploading \(queued) card\(queued == 1 ? "" : "s") to the server (\(batch))")
         }
     }
 
@@ -1026,7 +1226,7 @@ public final class AppStore: ObservableObject {
                 name: failed.name,
                 batch: batch
             )
-            updateJob(started)
+            self.started(started, in: .scan)
         } catch {
             showToast(error.localizedDescription)
         }
@@ -1052,7 +1252,7 @@ public final class AppStore: ObservableObject {
     ]
 
     public func updateCard(_ cardId: String, changes: [String: String]) async -> Bool {
-        guard let client else { showToast("Offline — connect to your Mac to edit"); return false }
+        guard let client else { showToast("Offline — connect to the server to edit"); return false }
         do {
             let updated = try await client.updateCard(cardId, changes: changes)
             replaceCard(updated)
@@ -1067,7 +1267,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
-        guard let client else { showToast("Offline — connect to your Mac to edit"); return }
+        guard let client else { showToast("Offline — connect to the server to edit"); return }
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees)
             let path = side == "front" ? updated.frontFile : updated.backFile
@@ -1084,7 +1284,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func swapCard(_ cardId: String) async {
-        guard let client else { showToast("Offline — connect to your Mac to edit"); return }
+        guard let client else { showToast("Offline — connect to the server to edit"); return }
         do {
             let updated = try await client.swapCard(cardId)
             if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: updated.frontFile) }
@@ -1098,7 +1298,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func measureCard(_ cardId: String) async {
-        guard let client else { showToast("Offline — connect to your Mac to measure"); return }
+        guard let client else { showToast("Offline — connect to the server to measure"); return }
         do {
             let updated = try await client.measureCard(cardId)
             replaceCard(updated)
@@ -1112,7 +1312,7 @@ public final class AppStore: ObservableObject {
     }
 
     public func deleteCard(_ cardId: String) async -> Bool {
-        guard let client else { showToast("Offline — connect to your Mac to delete"); return false }
+        guard let client else { showToast("Offline — connect to the server to delete"); return false }
         do {
             _ = try await client.deleteCard(cardId)
             showToast("Deleted \(cardId)")
@@ -1142,7 +1342,7 @@ public final class AppStore: ObservableObject {
     public func setTriage(cards: [Card], status: TriageStatus) async {
         guard !cards.isEmpty else { return }
         guard let client else {
-            showToast("Offline — connect to your Mac to update triage")
+            showToast("Offline — connect to the server to update triage")
             return
         }
         let ids = cards.map(\.cardId)
@@ -1172,10 +1372,10 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Settings & Tool Jobs
+    // MARK: - Settings
 
     public func updateSetting(_ key: String, value: Any) async {
-        guard let client else { showToast("Offline — connect to your Mac to change settings"); return }
+        guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings([key: value])
             await refresh()
@@ -1184,12 +1384,12 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Card Reader
+    // MARK: - Model Servers: the Card Reader and the AI Grader
 
     /// Saves the one card reader address and model name, which live in the server's settings,
     /// then has the server check the reader at its new address.
     public func saveReader(url: String, model: String) async {
-        guard let client else { showToast("Offline — connect to your Mac to change settings"); return }
+        guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings([
                 "reader_url": url.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1206,7 +1406,7 @@ public final class AppStore: ObservableObject {
     /// Has the server check its card reader now and takes its answer as the reader's state.
     public func checkReader(notify: Bool) async {
         guard let client else {
-            if notify { showToast("Offline — connect to your Mac to check the card reader") }
+            if notify { showToast("Offline — connect to the server to check the card reader") }
             return
         }
         isCheckingReader = true
@@ -1226,88 +1426,164 @@ public final class AppStore: ObservableObject {
         }
     }
 
-    /// Reads, checks and prices the cards that have not been read yet, in every box.
-    public func readUnreadCards() async {
-        guard let client else { showToast("Offline — connect to your Mac to read cards"); return }
+    /// Saves the AI grader's address, which lives in the server's settings like the reader's,
+    /// then has the server ask the grader at its new address.
+    public func saveGrader(url: String) async {
+        guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
-            updateJob(try await client.startProcessUnread())
+            _ = try await client.updateSettings(["grader_url": url.trimmingCharacters(in: .whitespacesAndNewlines)])
+            await refresh()
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        await checkGrader(notify: true)
+    }
+
+    /// Has the server ask its AI grader now and takes its answer as the grader's state.
+    public func checkGrader(notify: Bool) async {
+        guard let client else {
+            if notify { showToast("Offline — connect to the server to check the AI grader") }
+            return
+        }
+        isCheckingGrader = true
+        defer { isCheckingGrader = false }
+        do {
+            let grader = try await client.fetchGrader(refresh: true)
+            state.grader = grader
+            if notify {
+                switch grader.reachable {
+                case true?: showToast("The AI grader is answering")
+                case false?: showToast("The AI grader is not answering")
+                case nil: showToast("The AI grader has not been checked yet")
+                }
+            }
+        } catch APIError.httpError(404, _) {
+            if notify { showToast("This server has no AI grader yet. It comes with its next update.") }
+        } catch {
+            showToast("Could not check the AI grader: \(error.localizedDescription)")
+        }
+    }
+
+    /// The model servers that the waiting cards are held up by are asked now. When they answer
+    /// again the cards are labelled and scored at once: the server would otherwise wait until
+    /// it is time for its own next try.
+    public func checkBlockedServers() async {
+        guard client != nil else { showToast("Offline — connect to the server first"); return }
+        let blocked = Set(queue?.blocked.map(\.step) ?? [])
+        if blocked.contains("read") || blocked.isEmpty {
+            await checkReader(notify: false)
+        }
+        if blocked.contains("grade") {
+            await checkGrader(notify: false)
+        }
+        await refreshJobs()
+        guard let queue, !isWorkLaneBusy else { return }
+        switch queue.state {
+        case .waiting:
+            let name = Activity.blockedServers(queue)
+            showToast("\(name.prefix(1).uppercased() + name.dropFirst()) still \(queue.blocked.count > 1 ? "do" : "does") not answer")
+        case .queued, .paused:
+            await labelAndScoreNow(quiet: true)
+        case .running, .idle:
+            break
+        }
+    }
+
+    // MARK: - Label and Score, and the Tools
+
+    /// Labels and scores the cards that wait, in every box: they are measured, read, checked
+    /// against their sets, priced and AI graded. This is what the server does by itself after a
+    /// scan, started by hand.
+    public func labelAndScoreNow(quiet: Bool = false) async {
+        guard let client else { showToast("Offline — connect to the server to label and score cards"); return }
+        do {
+            started(try await client.startProcessUnread(), in: .work)
+        } catch APIError.httpError(409, let message) {
+            // the server got there first, or a tool is running: what waits is taken along after it
+            if !quiet { showToast(message) }
+            await refreshJobs()
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
-    public func startProcess(redo: Bool) async {
-        guard let client else { return }
+    /// Starts a tool of the Tools view, which runs in the work lane.
+    private func startTool(_ what: String, _ start: (APIClient) async throws -> JobStatus) async {
+        guard let client else { showToast("Offline — connect to the server to \(what)"); return }
         do {
-            updateJob(try await client.startProcess(redo: redo, batch: toolsBatch))
+            started(try await start(client), in: .work)
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    /// Labels and scores the cards of the chosen box (or of all): with `redo`, cards that were read before too.
+    public func startProcess(redo: Bool) async {
+        let batch = toolsBatch
+        await startTool("label and score cards") { try await $0.startProcess(redo: redo, batch: batch) }
     }
 
     public func startIdentify(redo: Bool) async {
-        guard let client else { return }
-        do {
-            updateJob(try await client.startIdentify(redo: redo, batch: toolsBatch))
-        } catch {
-            showToast(error.localizedDescription)
-        }
+        let batch = toolsBatch
+        await startTool("read cards") { try await $0.startIdentify(redo: redo, batch: batch) }
     }
 
     public func startAssess(redo: Bool) async {
-        guard let client else { return }
-        do {
-            updateJob(try await client.startAssess(batch: toolsBatch, redo: redo))
-        } catch {
-            showToast(error.localizedDescription)
-        }
+        let batch = toolsBatch
+        await startTool("measure cards") { try await $0.startAssess(batch: batch, redo: redo) }
     }
 
     /// Measures every card again by the server's current rules, from the scans it already holds.
     public func measureAgain() async {
-        guard let client else { showToast("Offline — connect to your Mac to measure"); return }
-        do {
-            updateJob(try await client.startAssess(batch: "", redo: true))
-        } catch {
-            showToast(error.localizedDescription)
-        }
+        await startTool("measure cards") { try await $0.startAssess(batch: "", redo: true) }
     }
 
     public func startPrices(redo: Bool) async {
-        guard let client else { return }
+        await startTool("look prices up") { try await $0.startPrices(redo: redo) }
+    }
+
+    /// Has the AI grader grade the cards of the chosen box (or of all) that it has not graded; with `redo`, all of them.
+    public func startAIGrade(redo: Bool) async {
+        let batch = toolsBatch
+        await startTool("AI grade cards") { try await $0.startAIGrade(batch: batch, redo: redo) }
+    }
+
+    /// Has the AI grader grade one card now. Returns whether it did.
+    @discardableResult
+    public func aiGradeCard(_ cardId: String) async -> Bool {
+        guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
+        guard !aiGradingCardIds.contains(cardId) else { return false }
+        aiGradingCardIds.insert(cardId)
+        defer { aiGradingCardIds.remove(cardId) }
         do {
-            updateJob(try await client.startPrices(redo: redo))
+            replaceCard(try await client.aiGradeCard(cardId))
+            return true
+        } catch APIError.httpError(404, _) {
+            showToast("This server has no AI grader yet. It comes with its next update.")
         } catch {
             showToast(error.localizedDescription)
         }
+        return false
     }
 
     public func startImportPricesCSV(source: String, year: String, brand: String, sport: String) async {
-        guard let client else { return }
-        do {
-            updateJob(try await client.startImportPricesCSV(source: source, year: year, brand: brand, sport: sport))
-        } catch {
-            showToast(error.localizedDescription)
+        await startTool("import prices") {
+            try await $0.startImportPricesCSV(source: source, year: year, brand: brand, sport: sport)
         }
     }
 
     public func startFetchPricesAPI(token: String, onlyMissing: Bool) async {
-        guard let client else { return }
-        do {
-            updateJob(try await client.startFetchPricesAPI(token: token, onlyMissing: onlyMissing, batch: toolsBatch))
-        } catch {
-            showToast(error.localizedDescription)
+        let batch = toolsBatch
+        await startTool("fetch prices") {
+            try await $0.startFetchPricesAPI(token: token, onlyMissing: onlyMissing, batch: batch)
         }
     }
 
     public func startBackup(folder: String) async {
-        guard let client else { return }
         backupFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            updateJob(try await client.startBackup(folder: backupFolder))
-        } catch {
-            showToast(error.localizedDescription)
-        }
+        let destination = backupFolder
+        await startTool("back the library up") { try await $0.startBackup(folder: destination) }
     }
 
     // MARK: - On-Device Vision Index (Card Show Mode)

@@ -70,13 +70,13 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 heroPill(
                     icon: "rectangle.stack.fill",
-                    text: "\(cardCount.formatted()) \(cardCount == 1 ? "Card" : "Cards")",
+                    text: "\(cardCount.formatted()) \(cardCount == 1 ? "card" : "cards")",
                     tint: .white.opacity(0.82)
                 )
                 if queuedCount > 0 {
                     heroPill(
                         icon: "checkmark.seal.fill",
-                        text: "\(queuedCount) Queued",
+                        text: "\(queuedCount) to send to PSA",
                         tint: AppColors.heroEmerald
                     )
                 }
@@ -88,7 +88,7 @@ struct HomeView: View {
                     Button {
                         store.selectedTab = .scan
                     } label: {
-                        Label("Scan Stack", systemImage: "scanner")
+                        Label("Scan a stack", systemImage: "scanner")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
@@ -103,7 +103,7 @@ struct HomeView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "tray.full.fill")
-                            Text("PSA Queue")
+                            Text("PSA queue")
                             if queuedCount > 0 {
                                 Text("\(queuedCount)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
@@ -144,8 +144,8 @@ struct HomeView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                             Text(store.visionIndexStats.indexedCount > 0
-                                 ? "Offline Neural Engine \u{00b7} \(store.visionIndexStats.indexedCount) prints ready"
-                                 : "Offline Vision OCR & want-list match")
+                                 ? "Works offline \u{00b7} \(store.visionIndexStats.indexedCount.formatted()) of your cards ready"
+                                 : "Names and prices a card, even offline")
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.68))
                                 .lineLimit(1)
@@ -230,14 +230,14 @@ struct HomeView: View {
         #endif
 
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Grading Funnel")
+            Text("Grading")
                 .font(.title3.weight(.bold))
 
             LazyVGrid(columns: columns, spacing: 12) {
                 funnelTile(
-                    title: "Set Aside (Pull)",
+                    title: "Set aside",
                     value: "\(store.setAsideCards.count)",
-                    subtitle: store.setAsideCards.isEmpty ? "All caught up" : "Pull from stack",
+                    subtitle: store.setAsideCards.isEmpty ? "Nothing to pull" : "Pull from the stack",
                     systemImage: "tray.and.arrow.up.fill",
                     tint: AppColors.alert
                 ) {
@@ -245,11 +245,11 @@ struct HomeView: View {
                 }
 
                 funnelTile(
-                    title: "PSA Submission Queue",
+                    title: "To send to PSA",
                     value: "\(queuedCount)",
                     subtitle: queuedCount > 0
                         ? (queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
-                        : "Queue grading picks",
+                        : "Nothing queued yet",
                     systemImage: "checkmark.seal.fill",
                     tint: AppColors.accent
                 ) {
@@ -257,7 +257,7 @@ struct HomeView: View {
                 }
 
                 funnelTile(
-                    title: "Closer Look",
+                    title: "Closer look",
                     value: "\(closerLookCount)",
                     subtitle: closerLookCount == 0 ? "Nothing to scan again" : "Scan again at 600 dpi",
                     systemImage: "scope",
@@ -328,7 +328,7 @@ struct HomeView: View {
         if !store.state.sets.isEmpty || !store.batches.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Sets & Boxes")
+                    Text("Sets and boxes")
                         .font(.title3.weight(.bold))
                     Spacer()
                     if !store.state.sets.isEmpty {
@@ -336,7 +336,7 @@ struct HomeView: View {
                             store.selectedTab = .sets
                         } label: {
                             HStack(spacing: 3) {
-                                Text("All Sets")
+                                Text("All sets")
                                 Image(systemName: "chevron.right")
                                     .font(.caption2.weight(.semibold))
                             }

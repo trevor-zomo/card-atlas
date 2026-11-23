@@ -17,6 +17,8 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
     case novalue = "novalue"
     case graded = "graded"
     case ungraded = "ungraded"
+    case aiGraded = "ai_graded"
+    case notAIGraded = "not_ai_graded"
     case rescans = "rescans"
 
     public var id: String { rawValue }
@@ -39,6 +41,8 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
         case .novalue: "No value of my own"
         case .graded: "Has a grade of my own"
         case .ungraded: "No grade of my own"
+        case .aiGraded: "Has an AI grade"
+        case .notAIGraded: "Not AI graded"
         case .rescans: "Rescans (hidden elsewhere)"
         }
     }
@@ -52,6 +56,7 @@ public enum CardSort: String, CaseIterable, Identifiable, Sendable {
     case player = "player"
     case year = "year"
     case grade = "grade"
+    case aiGrade = "ai_grade"
     case centeringBest = "centering_best"
     case centeringWorst = "centering"
 
@@ -66,6 +71,7 @@ public enum CardSort: String, CaseIterable, Identifiable, Sendable {
         case .player: "Player"
         case .year: "Year"
         case .grade: "Grade, highest first"
+        case .aiGrade: "AI grade, highest first"
         case .centeringBest: "Centring, best first"
         case .centeringWorst: "Centring, worst first"
         }
@@ -339,6 +345,8 @@ public enum CardLogic {
             case .novalue: card.value.isEmpty
             case .graded: !card.ownGrade.isEmpty
             case .ungraded: card.ownGrade.isEmpty
+            case .aiGraded: card.hasAIGrade
+            case .notAIGraded: !card.hasAIGrade
             case .rescans: isRescan(card)
             }
             guard matchesFilter else { return false }
@@ -394,6 +402,11 @@ public enum CardLogic {
         case .grade:
             func g(_ c: Card) -> Int { Int(c.ownGrade) ?? Int(c.scanGrade) ?? 0 }
             result.sort { g($0) > g($1) }
+        case .aiGrade:
+            // by the grade that the AI grader expects on average, which tells two cards of the
+            // same most likely grade apart; cards that it has not graded come last
+            func expected(_ c: Card) -> Double { c.aiExpectedGrade ?? c.aiGradeNumber.map(Double.init) ?? -1 }
+            result.sort { expected($0) > expected($1) }
         case .centeringBest:
             result.sort { a, b in
                 let ca = Int(a.centeringWorst) ?? 0
@@ -420,4 +433,19 @@ public extension Card {
 
     /// What grading earns one grade higher, after the fee; `nil` when the server gives none.
     var longGainAmount: Double? { CardLogic.amount(longGain) }
+
+    /// The AI grader has graded the card.
+    var hasAIGrade: Bool { !aiGrade.isEmpty }
+
+    /// The grade that the AI grader holds most likely, 1 to 10; `nil` when it has not graded the card.
+    var aiGradeNumber: Int? { Int(aiGrade.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+    /// The grade that the AI grader expects on average; `nil` when it has not graded the card.
+    var aiExpectedGrade: Double? { CardLogic.amount(aiExpected) }
+
+    /// How likely the AI grader holds each grade from 1 to 10 (0 to 1), in that order; empty when it has not graded the card.
+    var aiProbabilities: [Double] {
+        guard !aiProbMap.isEmpty else { return [] }
+        return (1 ... 10).map { aiProbMap[String($0)] ?? 0 }
+    }
 }

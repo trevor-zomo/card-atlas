@@ -1,0 +1,627 @@
+import Foundation
+import Testing
+@testable import CardGradingKit
+
+/// A server that answers by what the test says, and remembers what it was asked.
+private final class LaneServer: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((String, String, [String: Any]) -> (Int, String))?
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any])] = []
+
+    static func requests(to path: String) -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return asked.filter { $0.path == path }.map(\.body)
+    }
+
+    static func forget() {
+        lock.lock()
+        asked = []
+        lock.unlock()
+    }
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LaneServer.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        var data = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                data.append(buffer, count: read)
+            }
+            stream.close()
+        }
+        let body = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+        let method = request.httpMethod ?? "GET"
+        let path = request.url?.path ?? ""
+        Self.lock.lock()
+        Self.asked.append((method, path, body))
+        Self.lock.unlock()
+        let (status, answer) = Self.handler?(method, path, body) ?? (404, "{\"error\": \"Not found\"}")
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(answer.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+/// A job as the server sends it.
+private func job(
+    _ number: Int, _ name: String, lane: String, kind: String, state: String = "running", message: String = "",
+    problem: String = "", step: String = "", done: Int = 0, total: Int = 0, automatic: Bool = false,
+    log: [String] = [], uploadId: String? = nil
+) -> String {
+    let lines = log.map { "\"\($0)\"" }.joined(separator: ", ")
+    return """
+    {"number": \(number), "name": "\(name)", "state": "\(state)", "message": "\(message)", "problem": "\(problem)",
+     "log": [\(lines)], "cancellable": \(state == "running"), "lane": "\(lane)", "kind": "\(kind)",
+     "automatic": \(automatic), "step": "\(step)", "done": \(done), "total": \(total),
+     "started_at": "2026-11-22T10:00:00", "finished_at": "\(state == "running" ? "" : "2026-11-22T10:01:30")"
+     \(uploadId.map { ", \"upload_id\": \"\($0)\"" } ?? "")}
+    """
+}
+
+private func queue(
+    _ state: String, measure: Int = 0, read: Int = 0, grade: Int = 0, cards: Int, step: String = "", done: Int = 0,
+    total: Int = 0, blocked: [String] = [], retryIn: Int? = nil, auto: Bool = true
+) -> String {
+    let reasons = ["read": "the card reader does not answer", "grade": "the AI grader does not answer"]
+    let held = blocked.map { "{\"step\": \"\($0)\", \"reason\": \"\(reasons[$0] ?? "")\"}" }.joined(separator: ", ")
+    return """
+    {"auto": \(auto), "state": "\(state)", "waiting": {"measure": \(measure), "read": \(read), "grade": \(grade)},
+     "cards": \(cards), "step": "\(step)", "done": \(done), "total": \(total), "blocked": [\(held)],
+     "retry_in": \(retryIn.map(String.init) ?? "null")}
+    """
+}
+
+/// The state of a small library as the server sends it: with the jobs of its lanes, or as an older server does.
+private func state(jobs: String?, queue waiting: String?, legacy: String = "null", unread: Bool = true) -> String {
+        """
+        {"library": "/data/my_cards",
+         "cards": [{"card_id": "box03-0001", "batch": "box03", "position": 1, "front_file": "f.jpg", "unread": \(unread), "corners_seen": "4"},
+                   {"card_id": "box04-0001", "batch": "box04", "position": 1, "front_file": "g.jpg", "unread": false, "corners_seen": "",
+                    "ai_grade": "8", "ai_prob_map": {"8": 1.0}}],
+         "settings": {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": true, "notify": false},
+         \(jobs.map { "\"jobs\": \($0)," } ?? "") \(waiting.map { "\"queue\": \($0)," } ?? "")
+         "job": \(legacy), "scanner": true}
+        """
+    }
+
+@Suite("Lanes: the scanner does not wait for the cards to be read", .serialized)
+struct LanesTests {
+    @Test("Decodes the jobs of both lanes, the waiting cards, the AI grader and a card's AI grade")
+    func decoding() throws {
+        let json = """
+        {
+          "library": "/data/my_cards",
+          "cards": [
+            {"card_id": "box03-0001", "batch": "box03", "position": 1, "front_file": "images/box03/box03-0001_front.jpg",
+             "ai_grade": "8", "ai_expected": "7.60", "ai_model": "convnextv2-psa-ordinal", "ai_probs": "…",
+             "ai_prob_map": {"1": 0.0, "2": 0.0, "3": 0.01, "4": 0.02, "5": 0.05, "6": 0.12, "7": 0.25, "8": 0.4, "9": 0.13, "10": 0.02},
+             "ai_ev": {"expected_value": 61.5, "expected_net": 24.5, "raw_value": 12.0, "fee": 25.0,
+                       "p_profitable": 0.55, "p_8_plus": 0.55, "p_9_plus": 0.15, "p_covered": 0.92}},
+            {"card_id": "box03-0002", "batch": "box03", "position": 2, "ai_grade": "", "ai_expected": "",
+             "ai_model": "", "ai_prob_map": {}, "ai_ev": null}
+          ],
+          "settings": {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": true, "notify": false,
+                       "reader_url": "http://spark1:8001", "reader_model": "card-reader", "grader_url": "http://spark2:8010"},
+          "reader": {"url": "http://spark1:8001", "model": "card-reader", "reachable": false, "detail": "refused", "checked_at": ""},
+          "grader": {"url": "http://spark2:8010", "model": "convnextv2-psa-ordinal", "reachable": true,
+                     "detail": "convnextv2-psa-ordinal on http://spark2:8010 (cuda, T=1.31, val MAE 0.62)",
+                     "checked_at": "2026-11-22T10:00:00", "temperature": 1.31, "epoch": 14, "best_val_mae": 0.62},
+          "jobs": {
+            "scan": \(job(11, "Scan into box03", lane: "scan", kind: "scan", step: "crop", done: 34, total: 94,
+                          log: ["Scanning the feeder at 300 dpi ...", "Cropping 30 of 94 ..."])),
+            "work": \(job(10, "Label and score", lane: "work", kind: "pipeline", step: "read", done: 12, total: 166,
+                          automatic: true))
+          },
+          "queue": \(queue("running", read: 154, grade: 166, cards: 166, step: "read", done: 12, total: 166)),
+          "job": \(job(11, "Scan into box03", lane: "scan", kind: "scan", step: "crop", done: 34, total: 94)),
+          "scanner": true,
+          "defaults": {"resolution": 300, "url": "http://localhost:8001", "model": "card-reader",
+                       "grader_url": "http://localhost:8010", "grader_model": "convnextv2-psa-ordinal"}
+        }
+        """
+        let state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+
+        let scan = try #require(state.jobs?.scan)
+        #expect(scan.lane == "scan" && scan.kind == "scan" && scan.step == "crop" && !scan.automatic)
+        #expect(scan.startedAt == "2026-11-22T10:00:00" && scan.finishedAt == "")
+        // what the server counts goes before the "30 of 94" of the newest log line
+        #expect(scan.counted?.done == 34 && scan.counted?.total == 94)
+        #expect(abs((scan.progressFraction ?? 0) - 34.0 / 94.0) < 0.0001)
+        let work = try #require(state.jobs?.work)
+        #expect(work.isPipeline && work.automatic && work.step == "read" && work.lane == "work")
+        #expect(state.jobs?[.scan] == scan && state.jobs?[.work] == work)
+
+        let waiting = try #require(state.queue)
+        #expect(waiting.state == .running && waiting.auto && waiting.cards == 166)
+        #expect(waiting.waiting == QueueWaiting(measure: 0, read: 154, grade: 166))
+        #expect(waiting.step == "read" && waiting.done == 12 && waiting.total == 166)
+        #expect(waiting.blocked.isEmpty && waiting.retryIn == nil)
+
+        #expect(state.grader?.reachable == true && state.grader?.bestValMae == 0.62 && state.grader?.epoch == 14)
+        #expect(state.grader?.temperature == 1.31 && state.grader?.model == "convnextv2-psa-ordinal")
+        #expect(state.settings.graderURL == "http://spark2:8010")
+        #expect(state.defaults.graderURL == "http://localhost:8010" && state.defaults.graderModel == "convnextv2-psa-ordinal")
+        #expect(state.defaults.readerURL == "http://localhost:8001" && state.defaults.resolution == 300)
+
+        let graded = state.cards[0]
+        #expect(graded.hasAIGrade && graded.aiGradeNumber == 8 && graded.aiExpectedGrade == 7.6)
+        #expect(graded.aiModel == "convnextv2-psa-ordinal")
+        #expect(graded.aiProbabilities.count == 10 && graded.aiProbabilities[7] == 0.4 && graded.aiProbabilities[0] == 0)
+        #expect(graded.aiEV?.expectedNet == 24.5 && graded.aiEV?.p9Plus == 0.15 && graded.aiEV?.pCovered == 0.92)
+        let ungraded = state.cards[1]
+        #expect(!ungraded.hasAIGrade && ungraded.aiGradeNumber == nil && ungraded.aiProbabilities.isEmpty && ungraded.aiEV == nil)
+
+        // the snapshot that is kept for when the server is out of reach holds all of it
+        let copy = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state))
+        #expect(copy == state)
+
+        // a word for the queue that this app does not know yet, and a queue that waits
+        let later = try JSONDecoder().decode(QueueStatus.self, from: Data(queue("thinking", cards: 3).utf8))
+        #expect(later.state == .idle && later.stateName == "thinking")
+        let held = try JSONDecoder().decode(
+            QueueStatus.self, from: Data(queue("waiting", read: 149, cards: 149, blocked: ["read"], retryIn: 40).utf8)
+        )
+        #expect(held.state == .waiting && held.retryIn == 40)
+        #expect(held.blocked == [QueueBlock(step: "read", reason: "the card reader does not answer")])
+    }
+
+    @Test("An older server's state and an old snapshot decode without lanes, queue, grader or AI grades")
+    func olderServer() throws {
+        let json = """
+        {"library": "/tmp/my_cards", "cards": [{"card_id": "box01-0001", "batch": "box01", "position": 1}],
+         "settings": {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": true, "notify": false},
+         "job": {"number": 4, "name": "Identify", "state": "running", "message": "", "log": ["Reading 10 of 40 ..."], "cancellable": true},
+         "scanner": true, "defaults": {"resolution": 300}}
+        """
+        let state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+        #expect(state.jobs == nil && state.queue == nil && state.grader == nil)
+        #expect(state.settings.graderURL == "" && state.defaults.graderURL == "" && state.defaults.graderModel == "")
+        let old = try #require(state.job)
+        #expect(old.lane == "" && old.kind == "" && old.step == "" && old.total == 0 && !old.automatic && !old.isPipeline)
+        // all that such a server says of its progress is in its log
+        #expect(old.counted?.done == 10 && old.counted?.total == 40 && old.progressFraction == 0.25)
+        let card = state.cards[0]
+        #expect(card.aiGrade == "" && card.aiExpected == "" && card.aiProbMap.isEmpty && card.aiEV == nil && !card.hasAIGrade)
+
+        // /api/jobs: the two lanes and the queue, and nothing of the cards
+        let answer = "{\"scan\": null, \"work\": \(job(3, "Prices", lane: "work", kind: "tool")), \"queue\": \(queue("idle", cards: 0))}"
+        let snapshot = try JSONDecoder().decode(JobsSnapshot.self, from: Data(answer.utf8))
+        #expect(snapshot.jobs.scan == nil && snapshot.jobs.work?.name == "Prices" && snapshot.queue?.state == .idle)
+    }
+
+    @Test("The scanner's row: scanning, cropping with a count, done, failed, and put away")
+    func scannerRow() {
+        #expect(Activity.scannerRow(job: nil) == nil)
+
+        var scan = JobStatus(
+            number: 11, name: "Scan into box03", state: "running", message: "",
+            log: ["Looking for the card scanner ...", "Scanning the feeder at 300 dpi ..."], cancellable: true,
+            lane: "scan", kind: "scan", step: "scan"
+        )
+        var row = Activity.scannerRow(job: scan)
+        #expect(row?.tone == .working && row?.title == "Scanning into box03")
+        #expect(row?.detail == "Scanning the feeder at 300 dpi" && row?.fraction == nil && row?.actions == [.stop])
+
+        scan.step = "crop"
+        scan.done = 34
+        scan.total = 94
+        row = Activity.scannerRow(job: scan)
+        #expect(row?.title == "Cropping 34 of 94" && row?.detail == "Scan into box03")
+        #expect(abs((row?.fraction ?? 0) - 34.0 / 94.0) < 0.0001)
+        // the connection is lost: the row says so in place of the job's own line
+        #expect(Activity.scannerRow(job: scan, disconnected: true)?.detail.hasPrefix("Lost connection") == true)
+
+        scan.state = "done"
+        scan.cancellable = false
+        scan.message = "94 cards added to box03; 2 to look at; 1 look like a card that is already in the library"
+        row = Activity.scannerRow(job: scan)
+        #expect(row?.tone == .done && row?.title == "94 cards added to box03")
+        #expect(row?.detail == "2 to look at \u{00b7} 1 look like a card that is already in the library")
+        #expect(row?.actions == [.dismiss] && row?.fraction == nil)
+        // put away, it is gone until another job has something to say
+        #expect(Activity.scannerRow(job: scan, dismissed: [row!.signature]) == nil)
+        scan.number = 12
+        #expect(Activity.scannerRow(job: scan, dismissed: [row!.signature]) != nil)
+
+        scan.state = "failed"
+        scan.message = "The card scanner was not found. Switch it on, check that it is connected by Wi-Fi or USB, and press Scan feeder again."
+        row = Activity.scannerRow(job: scan)
+        #expect(row?.tone == .failed && row?.title == "Scan into box03 failed" && row?.detail == scan.message)
+        #expect(row?.log == scan.log && row?.actions == [.dismiss])
+
+        // other ways in say what they are doing by their names
+        let upload = JobStatus(number: 13, name: "Upload into card-show", state: "running", message: "", log: [],
+                               cancellable: true, lane: "scan", kind: "upload")
+        #expect(Activity.scannerRow(job: upload)?.title == "Uploading into card-show")
+        let retry = JobStatus(number: 14, name: "Retry box02-20261119-100000", state: "running", message: "", log: [],
+                              cancellable: false, lane: "scan", kind: "import")
+        #expect(Activity.scannerRow(job: retry)?.title == "Retrying box02-20261119-100000")
+        #expect(Activity.scannerRow(job: retry)?.actions.isEmpty == true)
+    }
+
+    @Test("The Label & score row: running, waiting for a server, paused, queued, and what ran last")
+    func labelAndScoreRow() throws {
+        let decoder = JSONDecoder()
+        func queued(_ json: String) throws -> QueueStatus { try decoder.decode(QueueStatus.self, from: Data(json.utf8)) }
+
+        #expect(Activity.labelAndScoreRow(job: nil, queue: nil) == nil)
+        #expect(Activity.labelAndScoreRow(job: nil, queue: try queued(queue("idle", cards: 0))) == nil)
+
+        // running: the step now, a bar, and how many cards still wait overall
+        var work = JobStatus(
+            number: 20, name: "Label and score", state: "running", message: "", log: ["Reading 166 cards ..."],
+            cancellable: true, lane: "work", kind: "pipeline", automatic: true, step: "read", done: 34, total: 166
+        )
+        var row = Activity.labelAndScoreRow(
+            job: work, queue: try queued(queue("running", read: 132, grade: 166, cards: 166, step: "read", done: 34, total: 166))
+        )
+        #expect(row?.tone == .working && row?.title == "Reading 34 of 166")
+        #expect(row?.detail == "Label and score \u{00b7} 166 cards still to go" && row?.actions == [.stop])
+        #expect(abs((row?.fraction ?? 0) - 34.0 / 166.0) < 0.0001)
+        work.step = "price"
+        work.done = 0
+        work.total = 0
+        work.log = ["Looking the prices up ..."]
+        row = Activity.labelAndScoreRow(job: work, queue: nil)
+        #expect(row?.title == "Checking sets and looking up prices" && row?.fraction == nil)
+        work.step = "grade"
+        work.done = 1200
+        work.total = 1245
+        #expect(Activity.labelAndScoreRow(job: work, queue: nil)?.title == "AI grading 1,200 of 1,245")
+        work.step = "measure"
+        #expect(Activity.labelAndScoreRow(job: work, queue: nil)?.title == "Measuring 1,200 of 1,245")
+
+        // a tool of the Tools view runs in the same lane: it is named, and the queue is not its business
+        let tool = JobStatus(number: 21, name: "Prices", state: "running", message: "", log: ["Looking the prices up ..."],
+                             cancellable: false, lane: "work", kind: "tool")
+        row = Activity.labelAndScoreRow(job: tool, queue: try queued(queue("queued", read: 5, cards: 5, retryIn: 3)))
+        #expect(row?.title == "Looking the prices up" && row?.detail == "Prices" && row?.actions.isEmpty == true)
+
+        // waiting: the reader does not answer
+        let waiting = try queued(queue("waiting", read: 149, cards: 149, blocked: ["read"], retryIn: 40))
+        row = Activity.labelAndScoreRow(job: nil, queue: waiting)
+        #expect(row?.tone == .warn)
+        #expect(row?.title == "149 cards wait for the card reader \u{2014} it does not answer.")
+        #expect(row?.detail == "Asking again in 40 s." && row?.actions == [.checkNow, .dismiss])
+        // both servers, a longer pause, and what the last run said
+        work.state = "done"
+        work.message = "149 cards not read, as the card reader does not answer: read them once it does"
+        work.problem = "149 cards not read: the card reader does not answer (connection refused)"
+        let both = try queued(queue("waiting", read: 149, grade: 160, cards: 160, blocked: ["read", "grade"], retryIn: 240))
+        row = Activity.labelAndScoreRow(job: work, queue: both)
+        #expect(row?.title == "160 cards wait for the card reader and the AI grader \u{2014} they do not answer.")
+        // what the last run said of it is not said again: it is in the row's log
+        #expect(row?.detail == "Asking again in 4 min." && row?.log == work.log)
+        let one = try queued(queue("waiting", grade: 1, cards: 1, blocked: ["grade"], retryIn: 0))
+        row = Activity.labelAndScoreRow(job: nil, queue: one)
+        #expect(row?.title == "1 card waits for the AI grader \u{2014} it does not answer." && row?.detail == "Asking again now.")
+        // put away, it stays away until more cards wait
+        let waitingRow = try #require(Activity.labelAndScoreRow(job: nil, queue: waiting))
+        #expect(Activity.labelAndScoreRow(job: nil, queue: waiting, dismissed: [waitingRow.signature]) == nil)
+        let more = try queued(queue("waiting", read: 243, cards: 243, blocked: ["read"], retryIn: 40))
+        #expect(Activity.labelAndScoreRow(job: nil, queue: more, dismissed: [waitingRow.signature])?.title.hasPrefix("243 cards") == true)
+
+        // paused: the library does not go on by itself
+        let paused = try queued(queue("paused", read: 149, cards: 149, auto: false))
+        row = Activity.labelAndScoreRow(job: nil, queue: paused)
+        #expect(row?.tone == .quiet && row?.title == "149 cards wait to be read. Automatic labelling is off.")
+        #expect(row?.detail == "" && row?.actions == [.runNow, .dismiss])
+        let mixed = try queued(queue("paused", read: 12, grade: 149, cards: 149, auto: false))
+        row = Activity.labelAndScoreRow(job: nil, queue: mixed)
+        #expect(row?.title == "149 cards wait to be labelled and scored. Automatic labelling is off.")
+        #expect(row?.detail == "12 to read \u{00b7} 149 to AI grade")
+
+        // queued: with a time the server goes on by itself; without one it waits for a button
+        row = Activity.labelAndScoreRow(job: nil, queue: try queued(queue("queued", measure: 8, read: 8, grade: 8, cards: 8, retryIn: 4)))
+        #expect(row?.tone == .quiet && row?.title == "8 cards queued" && row?.detail == "Label and score starts in 4 s")
+        #expect(row?.actions.isEmpty == true)
+        row = Activity.labelAndScoreRow(job: nil, queue: try queued(queue("queued", grade: 30, cards: 30)))
+        #expect(row?.title == "30 cards wait for an AI grade." && row?.actions == [.runNow, .dismiss])
+
+        // what ran last: a problem is a warning, a clean run one quiet line, a failure red with its log
+        let idle = try queued(queue("idle", cards: 0))
+        work.problem = "3 cards could not be read"
+        work.message = "91 of 94 identified; 3 cards could not be read yet: they are read the next time"
+        row = Activity.labelAndScoreRow(job: work, queue: idle)
+        #expect(row?.tone == .warn && row?.title == "Label and score finished with a problem")
+        #expect(row?.detail == "3 cards could not be read" && row?.actions == [.dismiss])
+        work.problem = ""
+        work.message = "94 of 94 identified; prices found for 80 of 94; 3 to set aside; 94 AI graded"
+        row = Activity.labelAndScoreRow(job: work, queue: idle)
+        #expect(row?.tone == .done && row?.title == "Label and score done")
+        #expect(row?.detail == "94 of 94 identified \u{00b7} prices found for 80 of 94 \u{00b7} 3 to set aside \u{00b7} 94 AI graded")
+        #expect(Activity.labelAndScoreRow(job: work, queue: idle, dismissed: [row!.signature]) == nil)
+        // the server looked by itself and found nothing to do: not worth a row
+        work.message = "Nothing to do"
+        #expect(Activity.labelAndScoreRow(job: work, queue: idle) == nil)
+        work.automatic = false
+        #expect(Activity.labelAndScoreRow(job: work, queue: idle)?.detail == "Nothing to do")
+        work.state = "failed"
+        work.message = "PriceDbError: the price database is locked"
+        work.log = ["Looking the prices up ...", "Traceback ..."]
+        row = Activity.labelAndScoreRow(job: work, queue: paused)
+        #expect(row?.tone == .failed && row?.title == "Label and score failed" && row?.log.count == 2)
+
+        #expect(Activity.pause(40) == "40 s" && Activity.pause(89) == "89 s" && Activity.pause(600) == "10 min")
+        #expect(Activity.cards(1) == "1 card" && Activity.cards(1245) == "1,245 cards")
+        #expect(Activity.plain("Reading 40 cards ...") == "Reading 40 cards")
+    }
+
+    @Test("Cards are filtered and sorted by their AI grade")
+    func aiGradeFiltersAndSort() {
+        let cards = [
+            Card(cardId: "a", aiGrade: "8", aiExpected: "7.60"),
+            Card(cardId: "b"),
+            Card(cardId: "c", aiGrade: "8", aiExpected: "8.20"),
+            Card(cardId: "d", aiGrade: "10", aiExpected: "9.40"),
+            Card(cardId: "e", duplicate: "rescan", aiGrade: "9", aiExpected: "9.00"),
+            Card(cardId: "f", aiGrade: "9"),
+        ]
+        func ids(_ filter: CardFilter, _ sort: CardSort = .scan) -> [String] {
+            CardLogic.filterAndSort(cards: cards, search: "", batch: "", filter: filter, sort: sort, activeSet: nil)
+                .map(\.cardId)
+        }
+        #expect(ids(.aiGraded) == ["a", "c", "d", "f"])   // a rescan is no card of its own
+        #expect(ids(.notAIGraded) == ["b"])
+        // by the grade that it expects on average, which tells two 8s apart; a grade without
+        // one counts as itself; the cards that it has not graded come last
+        #expect(ids(.all, .aiGrade) == ["d", "f", "c", "a", "b"])
+        #expect(CardFilter.aiGraded.label == "Has an AI grade" && CardFilter.notAIGraded.label == "Not AI graded")
+        #expect(CardSort.aiGrade.label == "AI grade, highest first")
+    }
+
+    @Test("The client asks for both lanes, stops a lane, and reaches the AI grader; an older server is asked for its one job")
+    func clientEndpoints() async throws {
+        defer { LaneServer.handler = nil }
+        LaneServer.forget()
+        let client = APIClient(baseURL: URL(string: "http://lanes.local:8765")!, session: LaneServer.session())
+        let labelling = job(20, "Label and score", lane: "work", kind: "pipeline", step: "read", done: 3, total: 9, automatic: true)
+
+        LaneServer.handler = { method, path, _ in
+            switch (method, path) {
+            case ("GET", "/api/jobs"):
+                return (200, "{\"scan\": null, \"work\": \(labelling), \"queue\": \(queue("running", read: 6, cards: 9, step: "read", done: 3, total: 9))}")
+            case ("POST", "/api/cancel"):
+                return (200, labelling)
+            case ("GET", "/api/grader"):
+                return (200, "{\"url\": \"http://spark2:8010\", \"model\": \"convnextv2\", \"reachable\": false, \"detail\": \"timed out\", \"checked_at\": \"\", \"temperature\": null, \"epoch\": null, \"best_val_mae\": null}")
+            case ("POST", "/api/ai_grade"):
+                return (200, job(21, "AI grade (box03)", lane: "work", kind: "tool"))
+            case ("POST", "/api/card/box03-0001/ai_grade"):
+                return (200, "{\"card_id\": \"box03-0001\", \"ai_grade\": \"9\", \"ai_expected\": \"8.71\", \"ai_prob_map\": {\"9\": 0.6, \"8\": 0.3, \"10\": 0.1}, \"ai_ev\": null}")
+            default:
+                return (404, "{\"error\": \"Not found\"}")
+            }
+        }
+        let lanes = try #require(try await client.fetchJobs())
+        #expect(lanes.jobs.scan == nil && lanes.jobs.work?.isPipeline == true && lanes.queue?.state == .running)
+        // the job that an upload waits for is the scan lane's: the cards being read do not hold it up
+        #expect(try await client.currentJob() == nil)
+
+        _ = try await client.cancelJob(lane: .work)
+        #expect(LaneServer.requests(to: "/api/cancel").last?["lane"] as? String == "work")
+        _ = try await client.cancelJob(lane: .scan)
+        #expect(LaneServer.requests(to: "/api/cancel").last?["lane"] as? String == "scan")
+
+        let grader = try await client.fetchGrader(refresh: true)
+        #expect(grader.reachable == false && grader.detail == "timed out" && grader.bestValMae == nil)
+        _ = try await client.startAIGrade(batch: "box03", redo: false)
+        #expect(LaneServer.requests(to: "/api/ai_grade").last?["batch"] as? String == "box03")
+        #expect(LaneServer.requests(to: "/api/ai_grade").last?["redo"] as? Bool == false)
+        _ = try await client.startAIGrade(batch: "", redo: true)
+        #expect(LaneServer.requests(to: "/api/ai_grade").last?["batch"] == nil)
+        #expect(LaneServer.requests(to: "/api/ai_grade").last?["redo"] as? Bool == true)
+        let card = try await client.aiGradeCard("box03-0001")
+        #expect(card.aiGradeNumber == 9 && card.aiExpectedGrade == 8.71 && card.aiProbabilities[8] == 0.6)
+
+        // a server from before the lanes does not know /api/jobs: its one job is asked for instead
+        LaneServer.handler = { method, path, _ in
+            switch (method, path) {
+            case ("GET", "/api/job"):
+                return (200, "{\"number\": 4, \"name\": \"Identify\", \"state\": \"running\", \"message\": \"\", \"log\": [], \"cancellable\": true}")
+            default:
+                return (404, "{\"error\": \"Not found\"}")
+            }
+        }
+        #expect(try await client.fetchJobs() == nil)
+        #expect(try await client.currentJob()?.name == "Identify")
+    }
+
+    @Test("The phone's captures upload while \"Label and score\" runs, and wait only for a scan")
+    func uploadsWhileTheCardsAreRead() async throws {
+        defer { LaneServer.handler = nil }
+        LaneServer.forget()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lanes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let waiting = UploadQueue(directory: folder)
+        let capture = try await waiting.add(
+            batch: "card-show", cards: [CapturedCard(front: Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9]))], singleSided: true,
+            secondLook: false
+        )[0]
+        let client = APIClient(baseURL: URL(string: "http://lanes.local:8765")!, session: LaneServer.session())
+
+        // the work lane is busy the whole time; the scan lane is free, then takes the upload in
+        let labelling = job(20, "Label and score", lane: "work", kind: "pipeline", step: "read", done: 3, total: 9, automatic: true)
+        let taking = Counter()
+        LaneServer.handler = { method, path, _ in
+            switch (method, path) {
+            case ("GET", "/api/jobs"):
+                let scan: String
+                switch taking.value {
+                case 0: scan = "null"
+                case 1:
+                    taking.add()
+                    scan = job(31, "Upload into card-show", lane: "scan", kind: "upload", uploadId: capture.id)
+                default:
+                    scan = job(31, "Upload into card-show", lane: "scan", kind: "upload", state: "done",
+                               message: "1 card added to card-show", uploadId: capture.id)
+                }
+                return (200, "{\"scan\": \(scan), \"work\": \(labelling), \"queue\": \(queue("running", read: 6, cards: 9))}")
+            case ("POST", "/api/upload"):
+                taking.add()
+                return (200, job(31, "Upload into card-show", lane: "scan", kind: "upload", uploadId: capture.id))
+            default:
+                return (404, "{\"error\": \"Not found\"}")
+            }
+        }
+        var stop = await UploadQueueRunner.run(queue: waiting, transport: client, retryFailed: false, pollEvery: .milliseconds(2))
+        #expect(stop == .finished)
+        #expect(await waiting.captures().isEmpty)
+        #expect(LaneServer.requests(to: "/api/upload").count == 1)
+        #expect(LaneServer.requests(to: "/api/upload").first?["upload_id"] as? String == capture.id)
+
+        // a scan of the feeder is in the same lane as an upload: that one is waited for
+        _ = try await waiting.add(
+            batch: "card-show", cards: [CapturedCard(front: Data([0xFF, 0xD8, 0x02, 0xFF, 0xD9]))], singleSided: true,
+            secondLook: false
+        )
+        LaneServer.forget()
+        LaneServer.handler = { method, path, _ in
+            (method, path) == ("GET", "/api/jobs")
+                ? (200, "{\"scan\": \(job(32, "Scan into box03", lane: "scan", kind: "scan", step: "scan")), \"work\": null, \"queue\": \(queue("idle", cards: 0))}")
+                : (404, "{\"error\": \"Not found\"}")
+        }
+        stop = await UploadQueueRunner.run(queue: waiting, transport: client, retryFailed: false, pollEvery: .milliseconds(2))
+        #expect(stop == .busy("Scan into box03"))
+        #expect(await waiting.captures().count == 1 && LaneServer.requests(to: "/api/upload").isEmpty)
+    }
+
+    @Test("The store: scanning is free while the cards are read, tools are not; an older server's one job holds up both")
+    @MainActor
+    func lanesInTheStore() async throws {
+        defer { LaneServer.handler = nil }
+        LaneServer.forget()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lanes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "LanesTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(
+            defaultServerURL: "http://lanes.local:8765",
+            cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+            guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+            uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+            userDefaults: defaults,
+            session: LaneServer.session()
+        )
+
+        let labelling = job(20, "Label and score", lane: "work", kind: "pipeline", step: "read", done: 3, total: 9, automatic: true)
+        let reading = queue("running", read: 6, grade: 9, cards: 9, step: "read", done: 3, total: 9)
+
+        // the cards of the last stack are being read: the scanner is free, the tools are not
+        LaneServer.handler = { method, path, _ in
+            switch (method, path) {
+            case ("GET", "/api/state"):
+                return (200, state(jobs: "{\"scan\": null, \"work\": \(labelling)}", queue: reading))
+            case ("GET", "/api/jobs"):
+                return (200, "{\"scan\": null, \"work\": \(labelling), \"queue\": \(reading)}")
+            case ("POST", "/api/scan"):
+                return (200, job(21, "Scan into box03", lane: "scan", kind: "scan"))
+            case ("POST", "/api/cancel"):
+                return (200, labelling)
+            default:
+                return (404, "{\"error\": \"Not found\"}")
+            }
+        }
+        await store.refresh()
+        #expect(store.connectionStatus.isOnline && store.hasLanes)
+        #expect(!store.isScanLaneBusy && store.isWorkLaneBusy)
+        #expect(store.canScan && store.canTakeCardsIn && !store.canRunTools)
+        #expect(store.scannerRow == nil)
+        #expect(store.labelAndScoreRow()?.title == "Reading 3 of 9")
+        // the whole library's counts are the server's; a box's are counted from its cards
+        #expect(store.waitingCount(step: "read") == 6 && store.waitingCount(step: "grade") == 9)
+        #expect(store.waitingCount(step: "read", batch: "box03") == 1 && store.waitingCount(step: "read", batch: "box04") == 0)
+        #expect(store.waitingCount(step: "measure", batch: "box04") == 1 && store.waitingCount(step: "grade", batch: "box04") == 0)
+        #expect(store.waitingCount(step: "grade", batch: "box03") == 1)
+
+        // the next stack goes in meanwhile: both lanes are busy then
+        store.scanBatch = "box03"
+        await store.startScan()
+        #expect(store.isScanLaneBusy && store.isWorkLaneBusy && !store.canScan)
+        #expect(store.scannerRow?.title == "Scanning into box03")
+        #expect(LaneServer.requests(to: "/api/scan").last?["batch"] as? String == "box03")
+        // stopping says which lane
+        await store.cancelJob(in: .work)
+        #expect(LaneServer.requests(to: "/api/cancel").last?["lane"] as? String == "work")
+
+        // cards wait for the reader: the seconds are counted on between two looks at the server
+        let held = queue("waiting", read: 6, cards: 6, blocked: ["read"], retryIn: 40)
+        LaneServer.handler = { method, path, _ in
+            (method, path) == ("GET", "/api/state")
+                ? (200, state(jobs: "{\"scan\": null, \"work\": null}", queue: held))
+                : (404, "{\"error\": \"Not found\"}")
+        }
+        await store.refresh()
+        #expect(!store.isScanLaneBusy && !store.isWorkLaneBusy && store.canRunTools)
+        #expect(store.queue?.retryIn == 40)
+        #expect(store.queue(at: store.queueAskedAt.addingTimeInterval(15))?.retryIn == 25)
+        #expect(store.queue(at: store.queueAskedAt.addingTimeInterval(90))?.retryIn == 0)
+        let row = try #require(store.labelAndScoreRow(at: store.queueAskedAt.addingTimeInterval(15)))
+        #expect(row.title == "6 cards wait for the card reader \u{2014} it does not answer." && row.detail == "Asking again in 25 s.")
+        store.dismiss(row)
+        #expect(store.labelAndScoreRow() == nil)
+
+        // a server from before the lanes: its one job holds up scanning and the tools alike
+        LaneServer.handler = { method, path, _ in
+            (method, path) == ("GET", "/api/state")
+                ? (200, state(jobs: nil, queue: nil, legacy: "{\"number\": 4, \"name\": \"Identify\", \"state\": \"running\", \"message\": \"\", \"log\": [\"Reading 10 of 40 ...\"], \"cancellable\": true}"))
+                : (404, "{\"error\": \"Not found\"}")
+        }
+        await store.refresh()
+        #expect(!store.hasLanes && store.isScanLaneBusy && store.isWorkLaneBusy && !store.canScan && !store.canRunTools)
+        #expect(store.scannerRow == nil && store.labelAndScoreRow()?.title == "Reading 10 of 40")
+        #expect(store.labelAndScoreRow()?.fraction == 0.25)
+        // ... and its scan is the scanner's row
+        LaneServer.handler = { method, path, _ in
+            (method, path) == ("GET", "/api/state")
+                ? (200, state(jobs: nil, queue: nil, legacy: "{\"number\": 5, \"name\": \"Scan into box03\", \"state\": \"running\", \"message\": \"\", \"log\": [], \"cancellable\": true}"))
+                : (404, "{\"error\": \"Not found\"}")
+        }
+        await store.refresh()
+        #expect(store.scannerRow?.title == "Scanning into box03" && store.isWorkLaneBusy)
+        // such a server does not say how its cards stand: the unread ones wait for a button
+        LaneServer.handler = { method, path, _ in
+            (method, path) == ("GET", "/api/state")
+                ? (200, state(jobs: nil, queue: nil))
+                : (404, "{\"error\": \"Not found\"}")
+        }
+        await store.refresh()
+        #expect(store.queue == nil && store.waitingCount(step: "read") == 1)
+        #expect(store.labelAndScoreRow()?.title == "1 card waits to be read." && store.labelAndScoreRow()?.actions == [.runNow, .dismiss])
+    }
+}
+
+/// A count that the mock server's answers go by.
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func add() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+}

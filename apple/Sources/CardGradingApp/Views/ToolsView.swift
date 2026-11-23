@@ -12,14 +12,12 @@ struct ToolsView: View {
     #endif
     @Binding var showConnectionSheet: Bool
 
-    @State private var identifyRedo: Bool = false
-    @State private var assessRedo: Bool = true
-    @State private var priceRedo: Bool = false
     @State private var keepValueText: String = "5"
     @State private var feeText: String = "25"
     @State private var minGainText: String = "50"
     @State private var readerURLText: String = ""
     @State private var readerModelText: String = ""
+    @State private var graderURLText: String = ""
     @State private var priceCSVSource: String = ""
     @State private var priceYear: String = ""
     @State private var priceBrand: String = ""
@@ -38,21 +36,35 @@ struct ToolsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                scopeBar
+            VStack(alignment: .leading, spacing: 24) {
+                group("Label & score", note: "What happens to every card after it is scanned.") {
+                    pipelinePanel
+                }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 16, alignment: .top)], spacing: 16) {
-                    setListsPanel
-                    cardShowIndexPanel
-                    readCardsPanel
-                    pricesPanel
-                    conditionPanel
-                    backupPanel
-                    #if os(macOS)
-                    macServerPanel
-                    #else
-                    iosConnectionPanel
-                    #endif
+                group("Set up", note: "The servers that read and grade the cards, and the rules a card is judged by.") {
+                    panelGrid {
+                        modelServersPanel
+                        gradingRulesPanel
+                    }
+                }
+
+                group("Data", note: "The prices the cards are held against, and a copy of the library.") {
+                    panelGrid {
+                        priceDataPanel
+                        libraryPanel
+                    }
+                }
+
+                group(deviceGroupTitle, note: "How this device reaches the server, and what it keeps for when it cannot.") {
+                    panelGrid {
+                        #if os(macOS)
+                        macServerPanel
+                        #else
+                        iosConnectionPanel
+                        #endif
+                        setListsPanel
+                        cardShowIndexPanel
+                    }
                 }
             }
             .frame(maxWidth: 1120)
@@ -61,7 +73,7 @@ struct ToolsView: View {
         }
         .background(AppColors.pageBackground)
         .onAppear {
-            syncThresholdFields()
+            syncSettingFields()
             #if os(macOS)
             remoteURLDraft = server.remoteServerURL
             remoteTokenDraft = server.remoteToken
@@ -78,34 +90,38 @@ struct ToolsView: View {
         .task(id: "\(store.connectionStatus.isOnline)|\(store.keptCards.count)|\(store.cacheStats.cachedImages)") {
             await store.refreshVisionIndexStats()
         }
-        .onChange(of: store.state.settings) { _, _ in syncThresholdFields() }
+        .onChange(of: store.state.settings) { _, _ in syncSettingFields() }
     }
 
-    private var scopeBar: some View {
-        SectionCard(padding: 14, spacing: 6) {
-            HStack(spacing: 12) {
-                Label("Run Tools On", systemImage: "shippingbox.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+    private var deviceGroupTitle: String {
+        #if os(macOS)
+        "This Mac"
+        #else
+        "This device"
+        #endif
+    }
 
-                Spacer(minLength: 8)
+    // MARK: - Layout
 
-                Picker("Box", selection: $store.toolsBatch) {
-                    Text("All Boxes").tag("")
-                    ForEach(store.batches, id: \.self) { batch in
-                        let n = store.state.cards.filter { $0.batch == batch }.count
-                        Text("\(batch) (\(n))").tag(batch)
-                    }
-                }
-                .labelsHidden()
-                #if os(macOS)
-                .frame(maxWidth: 200)
-                #endif
+    /// A group of panels under a heading that says what they are for.
+    private func group<Content: View>(_ title: String, note: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.title3.weight(.bold))
+                Text(note)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            content()
+        }
+    }
 
-            Text("Applies to Read, Condition & PriceCharting API")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    private func panelGrid<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        // two side by side in the Mac's window, one under the other on the phone
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 16, alignment: .top)], spacing: 16) {
+            content()
         }
     }
 
@@ -124,290 +140,663 @@ struct ToolsView: View {
         }
     }
 
-    // MARK: - Set Lists Kept on the Device
-
-    /// The set lists and prices that Card Show Mode names and prices a card by without the Mac.
-    private var setListsPanel: some View {
-        let info = store.guideInfo
-        let current = store.guideIsCurrent
-
-        return SectionCard(tint: AppColors.gold) {
-            HStack {
-                panelHeader(title: "Set Lists for Card Shows", icon: "list.bullet.rectangle.portrait.fill", tint: AppColors.gold)
-                Spacer()
-                if info != nil, let current {
-                    PillBadge(
-                        text: current ? "Up to date" : "The Mac has newer lists",
-                        tone: current ? .good : .warn,
-                        compact: true
-                    )
-                }
-            }
-
-            if let info {
-                Text("\(info.cards.formatted()) cards of \(info.sets) \(info.sets == 1 ? "set" : "sets") are kept on this device, with their prices.")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                Text("Fetched \(info.fetchedAt.formatted(date: .abbreviated, time: .shortened)). Card Show Mode names and prices a card of these sets without the Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("No set lists on this device yet.")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                Text("They are fetched from the Mac when it is in reach: every card of your sets with its number, name and prices, to name and price a card without the Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !store.guideNote.isEmpty {
-                NoticeBanner(text: store.guideNote, tone: .warn)
-            }
-
-            Button {
-                Task { await store.fetchGuide(notify: true) }
-            } label: {
-                Text(store.isFetchingGuide ? "Fetching\u{2026}" : (info == nil ? "Fetch Set Lists" : "Fetch Again"))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(store.isFetchingGuide || !store.connectionStatus.isOnline)
-        }
+    private func fieldLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
     }
 
-    // MARK: - Offline Neural Engine Prints for Card Show Mode
-
-    private var cardShowIndexPanel: some View {
-        let totalKept = store.keptCards.count
-        let visionStats = store.visionIndexStats
-
-        return SectionCard(tint: AppColors.info) {
-            panelHeader(title: "Card Show Index", icon: "square.stack.3d.up.fill", tint: AppColors.info)
-
-            // On-Device Apple Neural Engine FeaturePrints for Offline Card Shows
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Offline Neural Engine Prints")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    PillBadge(
-                        text: "\(visionStats.indexedCount) / \(visionStats.totalCachedCount) cached",
-                        tone: visionStats.indexedCount > 0 && visionStats.indexedCount >= visionStats.totalCachedCount
-                            ? .good
-                            : (visionStats.indexedCount > 0 ? .gold : .neutral),
-                        systemImage: "cpu.fill",
-                        compact: true
-                    )
-                }
-
-                Text("\(visionStats.indexedCount) of \(visionStats.totalCachedCount) cached thumbnails indexed on-device for 100% offline Card Show scanning.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if store.isIndexingVision, let prog = store.visionIndexProgress {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: Double(prog.done), total: Double(max(1, prog.total)))
-                            .tint(AppColors.gold)
-                        HStack {
-                            Text("Computing Apple Vision FeaturePrints\u{2026} \(prog.done) / \(prog.total)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Cancel") {
-                                store.cancelOfflineVisionIndexing()
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(AppColors.alert)
-                        }
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        store.indexOfflineVisionPrints()
-                    } label: {
-                        Label(
-                            store.isIndexingVision ? "Indexing Prints\u{2026}" : "Index for Offline Card Show",
-                            systemImage: "bolt.shield.fill"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 3)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.gold)
-                    .disabled(store.isIndexingVision || visionStats.totalCachedCount == 0)
-                }
-
-                if visionStats.totalCachedCount < totalKept && store.connectionStatus.isOnline {
-                    if let prefetch = store.prefetchProgress {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ProgressView(value: Double(prefetch.done), total: Double(max(1, prefetch.total)))
-                                .tint(AppColors.accent)
-                            Text("Downloading thumbnails \(prefetch.done) / \(prefetch.total)\u{2026}")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Button {
-                            store.prefetchOfflineThumbnails()
-                        } label: {
-                            Label("Download \(totalKept - visionStats.totalCachedCount) Thumbnails for Offline Use", systemImage: "arrow.down.circle")
-                                .font(.caption.weight(.medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            }
+    /// Whether a model server answers, as a dot with a few words.
+    private func serverStatus(_ name: String, reachable: Bool?) -> some View {
+        let (word, tone): (String, BadgeTone) = switch reachable {
+        case true?: ("\(name) answers", .good)
+        case false?: ("\(name) does not answer", .warn)
+        case nil: ("\(name) not checked yet", .neutral)
         }
-    }
-
-    // MARK: - Read Cards
-
-    private var readCardsPanel: some View {
-        let unread = store.unreadCount
-        let summary = store.state.cards.isEmpty
-            ? "No cards yet."
-            : (unread > 0 ? "\(unread) \(unread == 1 ? "card has" : "cards have") not been read yet." : "Every card has been read.")
-
-        return SectionCard {
-            HStack {
-                panelHeader(title: "Read & Identify", icon: "text.viewfinder", tint: AppColors.accent)
-                Spacer()
-                if unread > 0 {
-                    PillBadge(text: "\(unread) unread", tone: .warn, compact: true)
-                }
-            }
-
-            Text(summary)
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(tone == .neutral ? Color.secondary.opacity(0.6) : tone.tint)
+                .frame(width: 7, height: 7)
+            Text(word)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-            Text("The vision model orients each card upright and reads player, year, maker, and card number.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(tone == .neutral ? Color.secondary : tone.tint)
+        }
+        .accessibilityElement(children: .combine)
+    }
 
+    // MARK: - Label & Score: the Steps That Every Card Goes Through
+
+    /// One step of what is done to a card after it is scanned.
+    private struct PipelineStep: Identifiable {
+        let id: String
+        let number: Int
+        let title: String
+        let icon: String
+        let what: String
+        let run: String
+        let redo: String
+    }
+
+    private static let steps: [PipelineStep] = [
+        PipelineStep(
+            id: "measure", number: 1, title: "Measure", icon: "ruler",
+            what: "Centring, corner wear and border marks, from the scans: the highest grade that they allow.",
+            run: "Measure", redo: "Measure every card again"
+        ),
+        PipelineStep(
+            id: "read", number: 2, title: "Read", icon: "text.viewfinder",
+            what: "The card reader (a vision model) turns each card upright and reads player, year, maker and number.",
+            run: "Read", redo: "Read every card again"
+        ),
+        PipelineStep(
+            id: "price", number: 3, title: "Price", icon: "dollarsign.circle",
+            what: "Each card is checked against the list of its set, and its prices are looked up, raw and graded.",
+            run: "Price", redo: "Look up again, replacing prices typed in by hand"
+        ),
+        PipelineStep(
+            id: "grade", number: 4, title: "AI grade", icon: "rosette",
+            what: "The AI grader (a ConvNeXt model trained on PSA slabs) estimates a PSA grade from 1 to 10 for each card.",
+            run: "AI grade", redo: "Grade every card again"
+        ),
+    ]
+
+    /// The step that the running job of the work lane is at; `nil` when none runs or it says none.
+    private var runningStep: String? {
+        guard let job = store.jobs.work, job.isRunning else { return nil }
+        if !job.step.isEmpty { return job.step }
+        // a tool that names no step, and a server from before jobs named theirs
+        for (name, step) in [("Prices", "price"), ("Assess", "measure"), ("Identify", "read"), ("AI grade", "grade")]
+        where job.name.hasPrefix(name) {
+            return step
+        }
+        return nil
+    }
+
+    /// Why the steps cannot be started right now; `nil` when they can.
+    private var toolsBlockedReason: String? {
+        if !store.connectionStatus.isOnline {
+            return "Offline. Connect to the server to run these."
+        }
+        guard store.isWorkLaneBusy else { return nil }
+        let running = [store.jobs.work, store.jobs.scan].compactMap { $0 }.first(where: \.isRunning)
+        return "\u{201C}\(running?.name ?? "A job")\u{201D} is running. The steps can be started again when it is done."
+    }
+
+    private var scopedCards: [Card] {
+        store.toolsBatch.isEmpty ? store.state.cards : store.state.cards.filter { $0.batch == store.toolsBatch }
+    }
+
+    /// "1,096 done · 149 waiting": how a step stands for the cards of the chosen box.
+    private func standing(of step: PipelineStep) -> (text: String, waiting: Int) {
+        let cards = scopedCards
+        let kept = cards.filter { !CardLogic.isRescan($0) }
+        func counted(_ done: Int, _ word: String, waiting: Int) -> (String, Int) {
+            let parts = ["\(done.formatted()) \(word)", waiting > 0 ? "\(waiting.formatted()) waiting" : nil].compactMap { $0 }
+            return (parts.joined(separator: " \u{00b7} "), waiting)
+        }
+        switch step.id {
+        case "measure":
+            let stale = store.toolsBatch.isEmpty ? store.state.staleMeasurements : 0
+            let stood = counted(
+                cards.filter { !$0.cornersSeen.isEmpty }.count, "measured",
+                waiting: store.waitingCount(step: "measure", batch: store.toolsBatch)
+            )
+            return stale > 0 ? (stood.0 + " \u{00b7} \(stale.formatted()) by older rules", stood.1) : stood
+        case "read":
+            return counted(
+                cards.filter { !$0.unread }.count, "read",
+                waiting: store.waitingCount(step: "read", batch: store.toolsBatch)
+            )
+        case "price":
+            let known = kept.filter { !$0.year.isEmpty && !$0.brand.isEmpty && !$0.cardNumber.isEmpty }.count
+            let priced = kept.filter(CardLogic.hasAnyPrice).count
+            return ("\(priced.formatted()) of \(known.formatted()) identified cards have prices", 0)
+        default:
+            return counted(
+                kept.filter(\.hasAIGrade).count, "graded",
+                waiting: store.waitingCount(step: "grade", batch: store.toolsBatch)
+            )
+        }
+    }
+
+    private func start(_ step: PipelineStep, redo: Bool) {
+        Task {
+            switch step.id {
+            case "measure": await store.startAssess(redo: redo)
+            case "read": await store.startIdentify(redo: redo)
+            case "price": await store.startPrices(redo: redo)
+            default: await store.startAIGrade(redo: redo)
+            }
+        }
+    }
+
+    private var pipelinePanel: some View {
+        let blocked = toolsBlockedReason
+        let waiting = store.queue
+        let scope = store.toolsBatch.isEmpty ? "every box" : store.toolsBatch
+
+        return SectionCard(tint: AppColors.accent, spacing: 14) {
+            // which cards, and whether it happens by itself
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    scopePicker
+                    Spacer(minLength: 12)
+                    runEverything(blocked: blocked != nil)
+                        .fixedSize()
+                }
+                // (on a phone, and with large type, the button goes under the box and may wrap)
+                VStack(alignment: .leading, spacing: 10) {
+                    scopePicker
+                    runEverything(blocked: blocked != nil)
+                }
+            }
+
+            Toggle(isOn: Binding(
+                get: { store.state.settings.auto },
+                set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Label and score new cards automatically")
+                        .font(.callout.weight(.medium))
+                    Text(store.state.settings.auto
+                         ? "New cards go through the four steps by themselves after a scan, while the next stack goes in."
+                         : "Off: new cards are only measured. Run the steps here when you want them.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(!store.connectionStatus.isOnline)
+
+            if let blocked {
+                Label(blocked, systemImage: store.connectionStatus.isOnline ? "hourglass" : "wifi.slash")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AppColors.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let waiting, waiting.cards > 0 {
+                Label(
+                    Activity.waitingPhrase(waiting) + (Activity.waitingBreakdown(waiting.waiting).isEmpty
+                        ? "." : ": " + Activity.waitingBreakdown(waiting.waiting) + "."),
+                    systemImage: "clock"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Self.steps) { step in
+                    Divider()
+                    stepRow(step, blocked: blocked != nil)
+                        .padding(.vertical, 12)
+                }
+            }
+
+            Text("\u{201C}Run everything now\u{201D} and the steps work on \(scope). Price always checks the whole library.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var scopePicker: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "shippingbox.fill")
+                .font(.subheadline)
+                .foregroundStyle(AppColors.accent)
+            Text("Cards of")
+                .font(.subheadline.weight(.semibold))
+            Picker("Box", selection: $store.toolsBatch) {
+                Text("every box").tag("")
+                ForEach(store.batches, id: \.self) { batch in
+                    let n = store.state.cards.filter { $0.batch == batch }.count
+                    Text("\(batch) (\(n.formatted()))").tag(batch)
+                }
+            }
+            .labelsHidden()
+            #if os(macOS)
+            .frame(maxWidth: 220)
+            .fixedSize()
+            #endif
+        }
+    }
+
+    private func runEverything(blocked: Bool) -> some View {
+        HStack(spacing: 6) {
             Button {
-                Task { await store.startProcess(redo: identifyRedo) }
+                Task { await store.startProcess(redo: false) }
             } label: {
-                Text("Read, Check & Price")
+                Label("Run everything now", systemImage: "play.fill")
                     .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 3)
+                    .padding(.horizontal, 4)
             }
             .buttonStyle(.borderedProminent)
             .tint(AppColors.accentProminent)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(blocked)
 
-            Button {
-                Task { await store.startIdentify(redo: identifyRedo) }
-            } label: {
-                Text("Only Read Cards").frame(maxWidth: .infinity)
+            moreMenu(blocked: blocked) {
+                Button("Run everything, reading every card again") {
+                    Task { await store.startProcess(redo: true) }
+                }
+            }
+        }
+    }
+
+    /// The menu beside a button, for the less usual way of running it.
+    private func moreMenu<Items: View>(blocked: Bool, @ViewBuilder items: () -> Items) -> some View {
+        Menu {
+            items()
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.body)
+                .foregroundStyle(blocked ? Color.secondary.opacity(0.5) : AppColors.accent)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        #endif
+        .fixedSize()
+        .disabled(blocked)
+        .accessibilityLabel("More ways to run this")
+    }
+
+    private func stepRow(_ step: PipelineStep, blocked: Bool) -> some View {
+        let running = runningStep == step.id
+        let stood = standing(of: step)
+        let missing = step.id == "grade" && store.connectionStatus.isOnline && store.state.grader == nil
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 12) {
+                stepWords(step, running: running, stood: stood, missing: missing)
+                Spacer(minLength: 12)
+                stepButtons(step, blocked: blocked || missing)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                stepWords(step, running: running, stood: stood, missing: missing)
+                stepButtons(step, blocked: blocked || missing)
+                    .padding(.leading, 40)
+            }
+        }
+    }
+
+    private func stepWords(
+        _ step: PipelineStep,
+        running: Bool,
+        stood: (text: String, waiting: Int),
+        missing: Bool
+    ) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(running ? AppColors.accent : AppColors.accent.opacity(0.13))
+                    .frame(width: 28, height: 28)
+                Text("\(step.number)")
+                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                    .foregroundStyle(running ? AppColors.onAccent : AppColors.accent)
+            }
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: step.icon)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppColors.accent)
+                    Text(step.title)
+                        .font(.headline)
+                }
+                Text(step.what)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if running, let job = store.jobs.work {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(Activity.stepText(step.id, done: job.done, total: job.total) ?? "Running")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppColors.accent)
+                    }
+                    if let fraction = job.progressFraction {
+                        ProgressView(value: fraction)
+                            .tint(AppColors.accent)
+                            .frame(maxWidth: 320)
+                    }
+                } else if missing {
+                    Text("This server has no AI grader yet. It comes with its next update.")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    FlowLayout(spacing: 10) {
+                        Text(stood.text)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(stood.waiting > 0 ? AppColors.warn : Color.primary)
+                        if step.id == "read", store.connectionStatus.isOnline, let reader = store.state.reader {
+                            serverStatus("Card reader", reachable: reader.reachable)
+                        }
+                        if step.id == "grade", store.connectionStatus.isOnline, let grader = store.state.grader {
+                            serverStatus("AI grader", reachable: grader.reachable)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 230, alignment: .leading)
+    }
+
+    private func stepButtons(_ step: PipelineStep, blocked: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button(step.run) {
+                start(step, redo: false)
             }
             .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(blocked)
 
-            Toggle("Re-read cards that were read before", isOn: $identifyRedo)
-                .font(.callout)
+            moreMenu(blocked: blocked) {
+                Button(step.redo) {
+                    start(step, redo: true)
+                }
+            }
+        }
+        .fixedSize()
+    }
 
-            // The one card reader address: it is the library's setting on the Mac, not this device's.
-            DisclosureGroup("Card Reader") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Reader address").font(.caption).foregroundStyle(.secondary)
-                    TextField("http://localhost:8001,http://localhost:8002", text: $readerURLText)
+    // MARK: - Model Servers
+
+    /// The card reader and the AI grader: where they are, and whether they answer. Both are the
+    /// library's settings on the server, not this device's.
+    private var modelServersPanel: some View {
+        let settings = store.state.settings
+        let reader = store.state.reader
+        let grader = store.state.grader
+        let readerChanged = readerURLText.trimmingCharacters(in: .whitespaces) != settings.readerURL
+            || readerModelText.trimmingCharacters(in: .whitespaces) != settings.readerModel
+        let graderChanged = graderURLText.trimmingCharacters(in: .whitespaces) != settings.graderURL
+
+        return SectionCard {
+            panelHeader(title: "Model servers", icon: "cpu", tint: AppColors.info)
+
+            // the card reader
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Card reader")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 8)
+                    serverStatus("Reader", reachable: reader?.reachable)
+                }
+                Text("Reads player, year, maker and number from the scans.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                fieldLabel("Address")
+                TextField(store.state.defaults.readerURL.isEmpty ? "http://localhost:8001" : store.state.defaults.readerURL, text: $readerURLText)
+                    .textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    #endif
+                    .onSubmit { saveReader() }
+                fieldLabel("Model name")
+                TextField(store.state.defaults.readerModel.isEmpty ? "card-reader" : store.state.defaults.readerModel, text: $readerModelText)
+                    .textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
+                    .onSubmit { saveReader() }
+
+                serverFooter(
+                    detail: reader?.detail ?? "", checkedAt: reader?.checkedAt ?? "",
+                    note: "Several addresses, separated by commas, share the work.",
+                    changed: readerChanged, checking: store.isCheckingReader,
+                    save: saveReader, check: { Task { await store.checkReader(notify: true) } }
+                )
+            }
+
+            Divider()
+
+            // the AI grader
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("AI grader")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 8)
+                    if grader != nil || !store.connectionStatus.isOnline {
+                        serverStatus("Grader", reachable: grader?.reachable)
+                    }
+                }
+                if grader == nil && store.connectionStatus.isOnline {
+                    Text("This server has no AI grader yet. It comes with its next update.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Estimates a PSA grade from 1 to 10 for each card, from its scans.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    fieldLabel("Address")
+                    TextField(store.state.defaults.graderURL.isEmpty ? "http://localhost:8010" : store.state.defaults.graderURL, text: $graderURLText)
                         .textFieldStyle(.roundedBorder)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         #endif
-                    Text("Model name").font(.caption).foregroundStyle(.secondary)
-                    TextField("card-reader", text: $readerModelText)
+                        .onSubmit { saveGrader() }
+
+                    if let grader, grader.reachable == true {
+                        let facts = [
+                            grader.model.isEmpty ? nil : grader.model,
+                            grader.bestValMae.map { "off by \(String(format: "%.2f", $0)) of a grade on average, on cards it had not seen" },
+                            grader.epoch.map { "epoch \($0)" },
+                        ].compactMap { $0 }
+                        if !facts.isEmpty {
+                            Text(facts.joined(separator: " \u{00b7} "))
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    serverFooter(
+                        detail: grader?.reachable == true ? "" : (grader?.detail ?? ""), checkedAt: grader?.checkedAt ?? "",
+                        note: "",
+                        changed: graderChanged, checking: store.isCheckingGrader,
+                        save: saveGrader, check: { Task { await store.checkGrader(notify: true) } }
+                    )
+                }
+            }
+
+            Text("Both addresses are saved with the library on the server, for every device.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Under a model server's fields: what it last said, and the buttons that save and check it.
+    private func serverFooter(
+        detail: String,
+        checkedAt: String,
+        note: String,
+        changed: Bool,
+        checking: Bool,
+        save: @escaping () -> Void,
+        check: @escaping () -> Void
+    ) -> some View {
+        let checked = CardLogic.shortServerTime(checkedAt)
+        let said = detail.isEmpty || detail.hasSuffix(".") ? detail : detail + "."
+        let facts = [said, checked.isEmpty ? "" : "Checked \(checked).", note].filter { !$0.isEmpty }
+
+        return HStack(alignment: .center, spacing: 8) {
+            if !facts.isEmpty {
+                Text(facts.joined(separator: " "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            if changed {
+                Button("Save", action: save)
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.accentProminent)
+                    .controlSize(.small)
+                    .disabled(!store.connectionStatus.isOnline)
+            }
+            Button(checking ? "Checking\u{2026}" : "Check", action: check)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(checking || !store.connectionStatus.isOnline)
+        }
+    }
+
+    private func saveReader() {
+        Task { await store.saveReader(url: readerURLText, model: readerModelText) }
+    }
+
+    private func saveGrader() {
+        Task { await store.saveGrader(url: graderURLText) }
+    }
+
+    // MARK: - Grading Rules
+
+    private var gradingRulesPanel: some View {
+        SectionCard {
+            panelHeader(title: "Grading rules", icon: "scalemass", tint: AppColors.gold)
+
+            Text("A card is worth grading when what it sells for in the grade that its scans allow, less the fee and what it sells for as it is, comes to at least the least gain. One that only pays a grade higher is listed as a long shot.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ruleField(
+                "Grading fee per card", note: "What it costs to have one card graded.",
+                text: $feeText, key: "fee", saved: store.state.settings.fee
+            )
+            ruleField(
+                "Least gain to send a card in", note: "What grading has to earn after the fee.",
+                text: $minGainText, key: "min_gain", saved: store.state.settings.minGain
+            )
+            ruleField(
+                "Set a card aside from", note: "Cards that sell for this much or more are listed to be pulled from the stack.",
+                text: $keepValueText, key: "keep_value", saved: store.state.settings.keepValue
+            )
+        }
+    }
+
+    /// One figure of the rules, in dollars: it is saved when it is committed, or with its button.
+    private func ruleField(_ label: String, note: String, text: Binding<String>, key: String, saved: Double) -> some View {
+        let typed = Double(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        let changed = typed != saved
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.callout.weight(.medium))
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if changed {
+                Button("Save") { commitRule(key, text.wrappedValue) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.accentProminent)
+                    .controlSize(.small)
+                    .disabled(!store.connectionStatus.isOnline || typed == nil)
+            }
+            HStack(spacing: 3) {
+                Text("$")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                TextField(label, text: text)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 70)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                    .onSubmit { commitRule(key, text.wrappedValue) }
+                    .labelsHidden()
+            }
+        }
+    }
+
+    private func commitRule(_ key: String, _ raw: String) {
+        guard let number = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        Task { await store.updateSetting(key, value: max(0, number)) }
+    }
+
+    private func syncSettingFields() {
+        let s = store.state.settings
+        func plain(_ amount: Double) -> String {
+            amount.rounded() == amount ? String(Int(amount)) : String(amount)
+        }
+        keepValueText = plain(s.keepValue)
+        feeText = plain(s.fee)
+        minGainText = plain(s.minGain)
+        readerURLText = s.readerURL
+        readerModelText = s.readerModel
+        graderURLText = s.graderURL
+    }
+
+    // MARK: - Price Data
+
+    private var priceDataPanel: some View {
+        let db = store.state.priceDb
+        let blocked = !store.canRunTools
+
+        return SectionCard {
+            panelHeader(title: "Price data", icon: "tablecells", tint: AppColors.gold)
+
+            Text(db.guideRows > 0
+                 ? "\(db.guideRows.formatted()) prices of \(db.sets) \(db.sets == 1 ? "set" : "sets") are in the library\u{2019}s price database, \(db.psa8Rows.formatted()) of them with a PSA 8 price."
+                 : "The library\u{2019}s price database is empty. Import a price guide to price the cards.")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            let facts = [
+                db.checklistRows > 0 ? "\(db.checklistRows.formatted()) cards are on the set lists." : "",
+                db.lastImport.isEmpty ? "" : "Last import: \(db.lastImport).",
+            ].filter { !$0.isEmpty }
+            if !facts.isEmpty {
+                Text(facts.joined(separator: " "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            DisclosureGroup("Import a price guide (CSV)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("A CSV from SportsCardsPro or PriceCharting: a file on the server, or an address to download it from.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    fieldLabel("File or address")
+                    TextField("~/Downloads/price-guide.csv", text: $priceCSVSource)
                         .textFieldStyle(.roundedBorder)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         #endif
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("Saved with the library on the Mac. Separate several readers with commas.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Button(store.isCheckingReader ? "Checking..." : "Save") {
-                            Task { await store.saveReader(url: readerURLText, model: readerModelText) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!store.connectionStatus.isOnline || store.isCheckingReader)
-                    }
-                }
-                .padding(.top, 6)
-            }
-            .font(.callout)
-        }
-    }
-
-    // MARK: - Prices & Grading
-
-    private var pricesPanel: some View {
-        let known = store.keptCards.filter { !$0.year.isEmpty && !$0.brand.isEmpty && !$0.cardNumber.isEmpty }.count
-        let priced = store.keptCards.filter(CardLogic.hasAnyPrice).count
-        let db = store.state.priceDb
-        let priceInfo = (db.guideRows > 0
-            ? "Local SQLite price DB: \(db.guideRows.formatted()) prices across \(db.sets) \(db.sets == 1 ? "set" : "sets") (\(db.psa8Rows.formatted()) with PSA 8)."
-            : "Prices come from the library's local price database.")
-            + (known > 0 ? " \(priced) of \(known) identified cards have prices." : "")
-
-        return SectionCard {
-            panelHeader(title: "Prices & Grading Math", icon: "dollarsign.circle.fill", tint: AppColors.gold)
-
-            Text(priceInfo)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            thresholdField("Set aside threshold ($)", text: $keepValueText, settingKey: "keep_value")
-            thresholdField("PSA grading fee per card ($)", text: $feeText, settingKey: "fee")
-            thresholdField("Minimum net grading gain ($)", text: $minGainText, settingKey: "min_gain")
-
-            Button {
-                Task { await store.startPrices(redo: priceRedo) }
-            } label: {
-                Text("Refresh Library Prices").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
-
-            Toggle("Overwrite manually entered prices", isOn: $priceRedo)
-                .font(.callout)
-
-            DisclosureGroup("SportsCardsPro / PriceCharting CSV & API") {
-                VStack(alignment: .leading, spacing: 8) {
-                    let dbLine = (db.checklistRows > 0
-                        ? "Indexed \(db.checklistRows.formatted()) checklist cards in prices.db."
-                        : "No sets indexed in prices.db yet.")
-                        + (db.lastImport.isEmpty ? "" : " Last import: \(db.lastImport).")
-                        + (db.hasToken ? " PRICECHARTING_TOKEN is set." : "")
-                    Text(dbLine).font(.caption).foregroundStyle(.secondary)
-
-                    Text("CSV file path or download URL").font(.caption).foregroundStyle(.secondary)
-                    TextField("~/Downloads/price-guide.csv", text: $priceCSVSource)
-                        .textFieldStyle(.roundedBorder)
 
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Year (optional)").font(.caption).foregroundStyle(.secondary)
+                            fieldLabel("Year (optional)")
                             TextField("1975", text: $priceYear).textFieldStyle(.roundedBorder)
                         }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Maker (optional)").font(.caption).foregroundStyle(.secondary)
+                            fieldLabel("Maker (optional)")
                             TextField("Topps Mini", text: $priceBrand).textFieldStyle(.roundedBorder)
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Sport").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        fieldLabel("Sport")
                         Picker("Sport", selection: $priceSport) {
                             Text("Baseball").tag("baseball")
                             Text("Basketball").tag("basketball")
@@ -416,6 +805,8 @@ struct ToolsView: View {
                             Text("All sports").tag("all")
                         }
                         .labelsHidden()
+                        .fixedSize()
+                        Spacer(minLength: 0)
                     }
 
                     Button {
@@ -428,117 +819,252 @@ struct ToolsView: View {
                             )
                         }
                     } label: {
-                        Text("Import CSV into SQLite DB").frame(maxWidth: .infinity)
+                        Text("Import the price guide").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                    .disabled(blocked || priceCSVSource.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                .padding(.top, 8)
+            }
+            .font(.callout)
 
-                    Divider()
-
-                    Text("PriceCharting / SportsCardsPro API token").font(.caption).foregroundStyle(.secondary)
-                    SecureField("Uses PRICECHARTING_TOKEN if blank", text: $apiToken)
+            DisclosureGroup("Fetch prices from the PriceCharting API") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Asks PriceCharting (SportsCardsPro) for the cards of \(store.toolsBatch.isEmpty ? "every box" : store.toolsBatch), one by one. It needs a paid token."
+                         + (db.hasToken ? " The server has one set (PRICECHARTING_TOKEN)." : ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    fieldLabel("API token")
+                    SecureField(db.hasToken ? "Leave empty to use the server\u{2019}s" : "Your PriceCharting token", text: $apiToken)
                         .textFieldStyle(.roundedBorder)
-                    Toggle("Only cards missing prices or PSA 8", isOn: $apiOnlyMissing)
+                    Toggle("Only cards without prices or without a PSA 8 price", isOn: $apiOnlyMissing)
                         .font(.callout)
                     Button {
                         Task { await store.startFetchPricesAPI(token: apiToken, onlyMissing: apiOnlyMissing) }
                     } label: {
-                        Text("Fetch from PriceCharting API").frame(maxWidth: .infinity)
+                        Text("Fetch from the API").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+                    .disabled(blocked || (apiToken.isEmpty && !db.hasToken))
                 }
-                .padding(.top, 6)
+                .padding(.top, 8)
             }
             .font(.callout)
-        }
-    }
 
-    private func thresholdField(_ label: String, text: Binding<String>, settingKey: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 8) {
-                TextField(label, text: text)
-                    .textFieldStyle(.roundedBorder)
-                    #if os(iOS)
-                    .keyboardType(.decimalPad)
-                    #endif
-                    .onSubmit { commitThreshold(settingKey, text.wrappedValue) }
-                Button("Save") { commitThreshold(settingKey, text.wrappedValue) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!store.connectionStatus.isOnline)
+            if blocked, let reason = toolsBlockedReason {
+                Text(reason)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private func commitThreshold(_ key: String, _ raw: String) {
-        let num = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        Task { await store.updateSetting(key, value: max(0, num)) }
-    }
+    // MARK: - Library
 
-    private func syncThresholdFields() {
-        let s = store.state.settings
-        keepValueText = s.keepValue.rounded() == s.keepValue ? String(Int(s.keepValue)) : String(s.keepValue)
-        feeText = s.fee.rounded() == s.fee ? String(Int(s.fee)) : String(s.fee)
-        minGainText = s.minGain.rounded() == s.minGain ? String(Int(s.minGain)) : String(s.minGain)
-        readerURLText = s.readerURL
-        readerModelText = s.readerModel
-    }
-
-    // MARK: - Condition & Backup
-
-    private var conditionPanel: some View {
+    private var libraryPanel: some View {
         SectionCard {
-            panelHeader(title: "Condition & Centring", icon: "ruler.fill", tint: AppColors.info)
-            Text("Measures front centring ratios, corner wear, and border marks, computes scan-allowed PSA grades, and flags duplicates.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Toggle("Re-measure cards that were already measured", isOn: $assessRedo)
-                .font(.callout)
-            Button {
-                Task { await store.startAssess(redo: assessRedo) }
-            } label: {
-                Text("Measure Condition").frame(maxWidth: .infinity)
+            panelHeader(title: "Library", icon: "externaldrive.fill", tint: .secondary)
+
+            if !store.state.library.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    fieldLabel("Where it is, on the server")
+                    Text(store.state.library)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
-        }
-    }
-
-    private var backupPanel: some View {
-        SectionCard {
-            panelHeader(title: "Library Backup", icon: "externaldrive.fill", tint: .secondary)
-            Text("Incrementally mirrors your library folder to an external drive or archive directory.")
+            Text("\(store.libraryCardCount.formatted()) cards in \(store.batches.count) \(store.batches.count == 1 ? "box" : "boxes").")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            Divider()
+
+            Text("Back up")
+                .font(.subheadline.weight(.semibold))
+            Text("Copies the library (the scans, the catalogue, the price database) to a folder on the server, such as an external drive. Only what has changed is copied.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
                 TextField("/Volumes/Backup", text: $store.backupFolder)
                     .textFieldStyle(.roundedBorder)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
                 #if os(macOS)
-                Button("Choose\u{2026}") {
-                    if let folder = pickFolderMac(title: "Choose Backup Destination") {
-                        store.backupFolder = folder
+                if !store.isRemoteServer {
+                    Button("Choose\u{2026}") {
+                        if let folder = pickFolderMac(title: "Choose where the backup goes") {
+                            store.backupFolder = folder
+                        }
                     }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
                 #endif
             }
 
             Button {
                 Task { await store.startBackup(folder: store.backupFolder) }
             } label: {
-                Text("Back Up Library").frame(maxWidth: .infinity)
+                Text("Back up the library").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(store.isJobRunning || !store.connectionStatus.isOnline)
+            .disabled(!store.canRunTools || store.backupFolder.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+    }
 
-            if !store.state.library.isEmpty {
-                Text("Library: \(store.state.library)")
-                    .font(.caption2)
+    // MARK: - Set Lists Kept on the Device
+
+    /// The set lists and prices that Card Show Mode names and prices a card by without the server.
+    private var setListsPanel: some View {
+        let info = store.guideInfo
+        let current = store.guideIsCurrent
+
+        return SectionCard(tint: AppColors.gold) {
+            HStack {
+                panelHeader(title: "Set lists for card shows", icon: "list.bullet.rectangle.portrait.fill", tint: AppColors.gold)
+                Spacer()
+                if info != nil, let current {
+                    PillBadge(
+                        text: current ? "Up to date" : "The server has newer lists",
+                        tone: current ? .good : .warn,
+                        compact: true
+                    )
+                }
+            }
+
+            if let info {
+                Text("\(info.cards.formatted()) cards of \(info.sets) \(info.sets == 1 ? "set" : "sets") are kept on this device, with their prices.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Fetched \(info.fetchedAt.formatted(date: .abbreviated, time: .shortened)). With them Card Show Mode names and prices a card of these sets when the server is out of reach.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("No set lists on this device yet.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("They are fetched from the server when it is in reach: every card of your sets with its number, name and prices. With them Card Show Mode names and prices a card when the server is out of reach.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !store.guideNote.isEmpty {
+                NoticeBanner(text: store.guideNote, tone: .warn)
+            }
+
+            Button {
+                Task { await store.fetchGuide(notify: true) }
+            } label: {
+                Text(store.isFetchingGuide ? "Fetching\u{2026}" : (info == nil ? "Fetch the set lists" : "Fetch again"))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(store.isFetchingGuide || !store.connectionStatus.isOnline)
+        }
+    }
+
+    // MARK: - Your Own Cards, Kept on the Device for Card Show Mode
+
+    /// Small pictures of the owner's cards and a print of each to match a photographed card
+    /// against, so that Card Show Mode can say "you have this one" without the server.
+    private var cardShowIndexPanel: some View {
+        let totalKept = store.keptCards.count
+        let visionStats = store.visionIndexStats
+        let ready = visionStats.indexedCount > 0 && visionStats.indexedCount >= totalKept
+
+        return SectionCard(tint: AppColors.info) {
+            HStack {
+                panelHeader(title: "Your cards, offline", icon: "square.stack.3d.up.fill", tint: AppColors.info)
+                Spacer()
+                PillBadge(
+                    text: "\(visionStats.indexedCount.formatted()) of \(totalKept.formatted()) ready",
+                    tone: ready ? .good : (visionStats.indexedCount > 0 ? .gold : .neutral),
+                    compact: true
+                )
+            }
+
+            Text("Card Show Mode tells you whether you already own a card that you photograph. For that this device keeps a small picture of each of your cards, and a print of each picture to match against.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("\(visionStats.totalCachedCount.formatted()) of \(totalKept.formatted()) pictures are on this device, and \(visionStats.indexedCount.formatted()) have a print. All that is kept here of the library takes \(store.cacheStats.formattedSize).")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // first the pictures, from the server ...
+            if let prefetch = store.prefetchProgress {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: Double(prefetch.done), total: Double(max(1, prefetch.total)))
+                        .tint(AppColors.accent)
+                    HStack {
+                        Text("Fetching pictures: \(prefetch.done.formatted()) of \(prefetch.total.formatted())")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Stop") {
+                            store.cancelPrefetch()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(AppColors.alert)
+                    }
+                }
+            } else if visionStats.totalCachedCount < totalKept {
+                Button {
+                    store.prefetchOfflineThumbnails()
+                } label: {
+                    Label(
+                        "1. Fetch \((totalKept - visionStats.totalCachedCount).formatted()) pictures from the server",
+                        systemImage: "arrow.down.circle"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!store.connectionStatus.isOnline)
+            }
+
+            // ... then a print of each, made on this device
+            if store.isIndexingVision, let progress = store.visionIndexProgress {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: Double(progress.done), total: Double(max(1, progress.total)))
+                        .tint(AppColors.gold)
+                    HStack {
+                        Text("Making prints: \(progress.done.formatted()) of \(progress.total.formatted())")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Stop") {
+                            store.cancelOfflineVisionIndexing()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(AppColors.alert)
+                    }
+                }
+            } else {
+                Button {
+                    store.indexOfflineVisionPrints()
+                } label: {
+                    Label(
+                        visionStats.totalCachedCount < totalKept ? "2. Make the prints" : "Make the prints",
+                        systemImage: "bolt.shield.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(visionStats.totalCachedCount == 0)
             }
         }
     }
@@ -551,21 +1077,22 @@ struct ToolsView: View {
         return SectionCard(tint: isHealthy ? AppColors.accent : AppColors.warn) {
             HStack {
                 panelHeader(
-                    title: "Backend Server",
+                    title: "Server",
                     icon: server.backendMode == .remote ? "server.rack" : "desktopcomputer",
                     tint: isHealthy ? AppColors.accent : AppColors.warn
                 )
                 Spacer()
                 PillBadge(
                     text: server.backendMode == .remote
-                        ? (store.connectionStatus.isOnline ? "NAS Connected" : "NAS Offline")
+                        ? (store.connectionStatus.isOnline ? "Connected" : "Out of reach")
                         : server.status.description,
                     tone: isHealthy ? .good : .warn,
                     compact: true
                 )
             }
 
-            Picker("Backend Mode", selection: Binding(
+            fieldLabel("Where the library\u{2019}s server runs")
+            Picker("Where the server runs", selection: Binding(
                 get: { server.backendMode },
                 set: { newMode in
                     if newMode == .remote {
@@ -581,26 +1108,27 @@ struct ToolsView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
 
             if server.backendMode == .remote {
-                Text("Connects to your always-on Card Grading container on the NAS. Works directly on home Wi-Fi and away via Tailscale.")
+                Text("The library lives on a server that is always on, such as the Card Grading container on the NAS. It is reached on the home Wi-Fi, and away from home over Tailscale.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("NAS / Tailscale URL").font(.caption).foregroundStyle(.secondary)
+                    fieldLabel("Server address")
                     TextField(AppStore.defaultNASServerURL, text: $remoteURLDraft)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Optional access token").font(.caption).foregroundStyle(.secondary)
-                    SecureField("Leave blank if no token is set", text: $remoteTokenDraft)
+                    fieldLabel("Access token (if the server asks for one)")
+                    SecureField("None", text: $remoteTokenDraft)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 HStack(spacing: 8) {
-                    Button(testingRemote ? "Connecting..." : "Test & Connect") {
+                    Button(testingRemote ? "Connecting\u{2026}" : "Connect") {
                         Task { await testAndConnectRemote() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -608,7 +1136,7 @@ struct ToolsView: View {
                     .disabled(testingRemote || remoteURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if let webURL = APIClient.normalizeURLString(store.serverURLString) {
-                        Button("Open Web UI") {
+                        Button("Open the web page") {
                             NSWorkspace.shared.open(webURL)
                         }
                         .buttonStyle(.bordered)
@@ -624,11 +1152,11 @@ struct ToolsView: View {
                 if !macDiscovery.servers.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Discovered on Wi-Fi (Bonjour)")
+                            Text("Found on the Wi-Fi")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("Rescan") { macDiscovery.start() }
+                            Button("Look again") { macDiscovery.start() }
                                 .font(.caption2)
                                 .buttonStyle(.plain)
                                 .foregroundStyle(AppColors.accent)
@@ -655,17 +1183,17 @@ struct ToolsView: View {
                     .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             } else {
-                Text("Runs the local Python/OpenCV/SANE scanning engine on this Mac (useful for direct USB Epson feeder scanning).")
+                Text("This Mac runs the server itself, with the library in a folder here. Use it when the scanner is connected to this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Card library folder").font(.caption).foregroundStyle(.secondary)
+                    fieldLabel("Library folder")
                     HStack(spacing: 8) {
                         TextField("~/Documents/CardLibrary", text: $server.libraryPath)
                             .textFieldStyle(.roundedBorder)
                         Button("Choose\u{2026}") {
-                            if let chosen = pickFolderMac(title: "Choose Card Library Folder") {
+                            if let chosen = pickFolderMac(title: "Choose the library folder") {
                                 server.libraryPath = chosen
                             }
                         }
@@ -674,23 +1202,23 @@ struct ToolsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Backend command (card-grading-app)").font(.caption).foregroundStyle(.secondary)
+                    fieldLabel("Server program (card-grading-app)")
                     TextField(".venv/bin/card-grading-app", text: $server.executablePath)
                         .textFieldStyle(.roundedBorder)
                 }
 
-                Toggle("Share with iPhone on Wi-Fi (Bonjour + LAN)", isOn: $server.shareOnLAN)
+                Toggle("Let the iPhone reach it over Wi-Fi", isOn: $server.shareOnLAN)
                     .font(.callout)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Optional LAN access token").font(.caption).foregroundStyle(.secondary)
-                    SecureField("Leave blank for open home Wi-Fi", text: $server.lanToken)
+                    fieldLabel("Access token for other devices (optional)")
+                    SecureField("None: anyone on the Wi-Fi can open the library", text: $server.lanToken)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 if server.shareOnLAN && !server.lanURLs.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("iPhone Wi-Fi / Tailscale addresses")
+                        Text("Addresses for the iPhone")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(server.lanURLs, id: \.self) { addr in
@@ -712,13 +1240,13 @@ struct ToolsView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Restart Server") {
+                    Button("Restart the server") {
                         Task { await server.restart(store: store) }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AppColors.accent)
 
-                    Button("Stop Server") {
+                    Button("Stop") {
                         server.stop()
                     }
                     .buttonStyle(.bordered)
@@ -726,7 +1254,7 @@ struct ToolsView: View {
                 }
 
                 if !server.logLines.isEmpty {
-                    DisclosureGroup("Server log (\(server.logLines.count) lines)", isExpanded: $showServerLogs) {
+                    DisclosureGroup("What the server said (\(server.logLines.count) lines)", isExpanded: $showServerLogs) {
                         ScrollView {
                             Text(server.logLines.suffix(40).joined(separator: "\n"))
                                 .font(.system(.caption2, design: .monospaced))
@@ -754,7 +1282,7 @@ struct ToolsView: View {
                 remoteStatusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
             } else {
                 remoteStatusIsError = true
-                remoteStatusBanner = ping.authRequired ? "Enter the server's access token." : "Could not load library state."
+                remoteStatusBanner = ping.authRequired ? "Enter the server\u{2019}s access token." : "The server answered, but the library could not be loaded."
             }
         } catch {
             remoteStatusIsError = true
@@ -765,10 +1293,10 @@ struct ToolsView: View {
     private var iosConnectionPanel: some View {
         SectionCard(tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn) {
             HStack {
-                panelHeader(title: "Server & Offline Cache", icon: "server.rack", tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
+                panelHeader(title: "Server", icon: "server.rack", tint: store.connectionStatus.isOnline ? AppColors.accent : AppColors.warn)
                 Spacer()
                 PillBadge(
-                    text: store.connectionStatus.isOnline ? "Connected" : "Offline",
+                    text: store.connectionStatus.isOnline ? "Connected" : "Out of reach",
                     tone: store.connectionStatus.isOnline ? .good : .warn,
                     compact: true
                 )
@@ -776,14 +1304,17 @@ struct ToolsView: View {
             Text(store.serverURLString)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
-            Text("Cached thumbnails: \(store.cacheStats.cachedImages.formatted()) (\(store.cacheStats.formattedSize))")
+            Text(store.connectionStatus.isOnline
+                 ? "The library is read from this server. What was fetched last is kept on this device for when it is out of reach."
+                 : "The server is out of reach: this is the library as it was fetched last\(store.lastSyncedAt.map { ", \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "").")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Button {
                 showConnectionSheet = true
             } label: {
-                Label("Manage Server Connection & Offline Mode", systemImage: "server.rack")
+                Label("Change the server or the offline copy", systemImage: "server.rack")
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             }

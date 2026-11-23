@@ -30,7 +30,7 @@ struct MenuBarView: View {
 
             HStack {
                 if server.backendMode == .remote {
-                    Label("NAS Container Backend", systemImage: "server.rack")
+                    Label("Server on the network", systemImage: "server.rack")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -41,14 +41,14 @@ struct MenuBarView: View {
                     }
                 } else {
                     Label(
-                        store.state.scanner ? "Scanner support active" : "scanimage not found",
+                        store.state.scanner ? "This Mac can scan" : "No scanning software on this Mac",
                         systemImage: store.state.scanner ? "scanner" : "exclamationmark.triangle"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     Spacer()
                     if server.bonjourPublished {
-                        Label("Wi-Fi On", systemImage: "wifi")
+                        Label("iPhone can connect", systemImage: "wifi")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(AppColors.accent)
                     }
@@ -77,7 +77,7 @@ struct MenuBarView: View {
                     activateApp()
                 } label: {
                     HStack {
-                        Label("PSA Queue: \(store.submissionCount)", systemImage: "checkmark.seal.fill")
+                        Label("\(store.submissionCount) to send to PSA", systemImage: "checkmark.seal.fill")
                             .font(.caption.weight(.semibold))
                         Spacer()
                         if let net = store.submissionNet {
@@ -93,41 +93,28 @@ struct MenuBarView: View {
                 .buttonStyle(.plain)
             }
 
-            if let job = store.job, job.isRunning {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text(job.name).font(.caption.weight(.semibold))
-                        Spacer()
-                        if job.cancellable {
-                            Button("Stop") { Task { await store.cancelJob() } }
-                                .controlSize(.mini)
-                        }
-                    }
-                    Text(job.latestLogLine)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            // what the scanner and the work on the cards are doing: the rows of the window's strip, in short
+            ForEach([store.scannerRow, store.labelAndScoreRow()].compactMap { $0 }, id: \.lane) { row in
+                if row.tone == .working || row.tone.isLoud {
+                    activityRow(row)
                 }
-                .padding(8)
-                .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8))
             }
 
             HStack(spacing: 8) {
                 Button {
                     Task { await store.startScan() }
                 } label: {
-                    Label("Scan Feeder", systemImage: "scanner")
+                    Label("Scan feeder", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(AppColors.accent)
-                .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
+                .disabled(!store.canScan)
 
                 Button {
                     activateApp()
                 } label: {
-                    Text("Open App")
+                    Text("Open the app")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -137,7 +124,7 @@ struct MenuBarView: View {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("NAS Backend Address")
+                        Text("Server address")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Text(store.serverURLString)
@@ -154,7 +141,7 @@ struct MenuBarView: View {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("iPhone Wi-Fi Address")
+                        Text("Address for the iPhone")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Text(firstLAN)
@@ -184,6 +171,49 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 280)
+    }
+
+    private func activityRow(_ row: ActivityRow) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if row.tone == .working {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: row.systemImage)
+                        .font(.caption)
+                        .foregroundStyle(row.tone.tint)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.lane.title.uppercased())
+                        .font(.system(size: 9, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(.secondary)
+                    Text(row.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                if row.actions.contains(.stop) {
+                    Button("Stop") { Task { await store.cancelJob(in: row.lane) } }
+                        .controlSize(.mini)
+                }
+            }
+            if let fraction = row.fraction {
+                ProgressView(value: fraction)
+                    .tint(AppColors.accent)
+            } else if !row.detail.isEmpty {
+                Text(row.detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(8)
+        .background(
+            row.tone.isLoud ? row.tone.tint.opacity(0.10) : AppColors.chipBackground,
+            in: RoundedRectangle(cornerRadius: 8)
+        )
     }
 
     private func activateApp() {

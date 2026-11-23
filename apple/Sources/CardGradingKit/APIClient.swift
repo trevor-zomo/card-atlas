@@ -164,9 +164,28 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/state")
     }
 
+    /// The job of each lane and how the cards that wait stand: a few lines, without the cards.
+    /// `nil` from a server from before the lanes, which does not know the question (see `fetchJob`).
+    public func fetchJobs() async throws -> JobsSnapshot? {
+        do {
+            let snapshot: JobsSnapshot = try await sendJSON(path: "/api/jobs", timeout: 8)
+            return snapshot
+        } catch APIError.httpError(404, _) {
+            return nil
+        }
+    }
+
+    /// The one job of a server from before the lanes. A newer server answers this too, for the
+    /// apps that know of one job only: what the app goes by there is `fetchJobs`.
     public func fetchJob() async throws -> JobStatus? {
         let request = try makeRequest(path: "/api/job", timeout: 8)
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw APIError.networkError(error.localizedDescription)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Unexpected response")
         }
@@ -184,6 +203,15 @@ public struct APIClient: Sendable {
     public func fetchReader(refresh: Bool) async throws -> ReaderStatus {
         try await sendJSON(
             path: "/api/reader",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : [],
+            timeout: 30
+        )
+    }
+
+    /// The AI grader as the server sees it. With `refresh` the server asks it now.
+    public func fetchGrader(refresh: Bool) async throws -> GraderStatus {
+        try await sendJSON(
+            path: "/api/grader",
             query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : [],
             timeout: 30
         )
@@ -314,6 +342,11 @@ public struct APIClient: Sendable {
 
     public func measureCard(_ cardId: String) async throws -> Card {
         try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/measure", method: "POST")
+    }
+
+    /// Has the AI grader grade this one card now, and answers with the card as it is then.
+    public func aiGradeCard(_ cardId: String) async throws -> Card {
+        try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/ai_grade", method: "POST", timeout: 120)
     }
 
     public func deleteCard(_ cardId: String) async throws -> DeletedResponse {
@@ -514,6 +547,16 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/assess", method: "POST", bodyDict: payload)
     }
 
+    /// Has the AI grader grade the cards that it has not graded: of one box, or of every box
+    /// without one. With `redo` it grades every card again.
+    public func startAIGrade(batch: String, redo: Bool) async throws -> JobStatus {
+        var payload: [String: Any] = ["redo": redo]
+        if !batch.isEmpty {
+            payload["batch"] = batch
+        }
+        return try await sendJSON(path: "/api/ai_grade", method: "POST", bodyDict: payload)
+    }
+
     public func startPrices(redo: Bool) async throws -> JobStatus {
         try await sendJSON(path: "/api/prices", method: "POST", bodyDict: ["redo": redo])
     }
@@ -538,8 +581,9 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/backup", method: "POST", bodyDict: ["folder": folder])
     }
 
-    public func cancelJob() async throws -> JobStatus {
-        try await sendJSON(path: "/api/cancel", method: "POST")
+    /// Stops the job that is running in a lane. A server from before the lanes has one job, and stops that.
+    public func cancelJob(lane: JobLane) async throws -> JobStatus {
+        try await sendJSON(path: "/api/cancel", method: "POST", bodyDict: ["lane": lane.rawValue])
     }
 }
 
@@ -554,13 +598,13 @@ extension APIClient: UploadTransport {
         )
     }
 
+    /// The job of the scan lane: an upload comes in there, and waits only for what else does.
+    /// The cards of the last stack being read in the other lane do not hold it up.
     public func currentJob() async throws -> JobStatus? {
-        do {
-            return try await fetchJob()
-        } catch let error as APIError {
-            throw error
-        } catch {
-            throw APIError.networkError(error.localizedDescription)
+        if let lanes = try await fetchJobs() {
+            return lanes.jobs.scan
         }
+        // a server from before the lanes: its one job holds up everything
+        return try await fetchJob()
     }
 }

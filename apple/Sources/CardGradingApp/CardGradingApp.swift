@@ -32,7 +32,7 @@ struct CardGradingApp: App {
                     await store.bootstrap()
                 }
                 #if os(iOS)
-                // back in front (after a card show, say): the Mac may be in reach again
+                // back in front (after a card show, say): the server may be in reach again
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         Task { await store.cameToFront() }
@@ -55,10 +55,10 @@ struct CardGradingApp: App {
                 Button("Tools") { store.selectedTab = .tools }
                     .keyboardShortcut("5", modifiers: .command)
                 Divider()
-                Button("Scan Feeder Now") { Task { await store.startScan() } }
+                Button("Scan feeder now") { Task { await store.startScan() } }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(store.isJobRunning || !store.state.scanner || !store.connectionStatus.isOnline)
-                Button("Refresh Library") { Task { await store.refresh() } }
+                    .disabled(!store.canScan)
+                Button("Refresh the library") { Task { await store.refresh() } }
                     .keyboardShortcut("r", modifiers: .command)
             }
         }

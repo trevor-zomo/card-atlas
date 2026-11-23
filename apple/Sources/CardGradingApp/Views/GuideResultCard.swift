@@ -119,7 +119,7 @@ struct GuideResultCard: View {
 
                 if !hasBackPhoto && !isWaitingForBack && match.confidence != .sure {
                     Button(action: onAddBack) {
-                        Label("Add a Photo of the Back", systemImage: "arrow.triangle.2.circlepath.camera")
+                        Label("Add a photo of the back", systemImage: "arrow.triangle.2.circlepath.camera")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 3)
@@ -181,7 +181,7 @@ struct GuideResultCard: View {
                     .foregroundStyle(isFirm ? Color.primary : Color.secondary)
                 Spacer(minLength: 4)
                 if let onOpenCard, let card = store.card(withId: bestCardId) {
-                    Button(count == 1 ? "Open It" : "Open the Best") { onOpenCard(card) }
+                    Button(count == 1 ? "Open it" : "Open the best") { onOpenCard(card) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
