@@ -388,19 +388,67 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
                                                     row.get("card_number") or "", agreed)}
 
 
+# A stack of cards is mostly of one set. A feeder load is taken to be of a set of the checklist when at least
+# this share of its cards that have a code are of that set, and at least this many
+LOAD_SET_SHARE = 0.8
+LOAD_SET_MIN_CARDS = 5
+
+
+def _load(row: dict) -> tuple[str, str]:
+    """The feeder load of a card: its box, and when it was scanned."""
+    return row.get("batch") or "", row.get("scanned_at") or ""
+
+
+def load_sets(rows: list[dict], checklist: Checklist) -> dict[tuple[str, str], tuple[str, str]]:
+    """For every feeder load that is mostly of one set of the checklist: the year and the maker of that set."""
+    counted: dict[tuple[str, str], dict[tuple[str, str], int]] = {}
+    for row in rows:
+        if row.get("card_code") and prices._key(row)[:2] in checklist.sets:
+            of_load = counted.setdefault(_load(row), {})
+            of_set = (row.get("year") or "", row.get("brand") or "")
+            of_load[of_set] = of_load.get(of_set, 0) + 1
+    found = {}
+    for load, of_load in counted.items():
+        of_set, cards = max(of_load.items(), key=lambda item: item[1])
+        if cards >= LOAD_SET_MIN_CARDS and cards >= LOAD_SET_SHARE * sum(of_load.values()):
+            found[load] = of_set
+    return found
+
+
+def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tuple[str, str] | None) -> dict:
+    """What the list of the set of its feeder load says of a card that the checklist could not place by itself.
+
+    A card that shows no one player (rookie stars, league leaders, a team, a checklist) has no
+    name to find its set by, and older cards print no year and name the maker by its initials:
+    such a card gets no code, or the code of a set that there is none of. The stack that it went
+    through the scanner with says which set it is of. That is only taken when the list of that
+    set agrees with what was read (see ``check_identity``): a card of another set that strayed
+    into the stack keeps what was read of it.
+    """
+    now = row | result
+    if of_load is None or not now.get("card_number") or (now.get("card_code")
+                                                         and prices._key(now)[:2] in checklist.sets):
+        return result
+    year, brand = of_load
+    placed = check_identity(row | {"year": year, "brand": brand}, checklist)
+    return {"year": year, "brand": brand} | placed if placed.get("card_code") else result
+
+
 def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None) -> int:
     """Hold the cards of a catalogue against the lists of their sets (see ``check_identity``), and put their
     team and position in one form (see ``identify.tidy``). Returns how many changed.
 
     Cards that you put right yourself are left alone. ``rules`` are those of the watchlist: a
-    card that gets another name is held against them again.
+    card that gets another name is held against them again. A card that the checklist cannot
+    place by itself is held against the set of its feeder load (see ``_as_of_its_load``).
     """
     changed = 0
+    of_loads = load_sets(rows, checklist)
     for row in rows:
         if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
                                                                          or row.get("identify_note")):
             continue
-        result = check_identity(row, checklist)
+        result = _as_of_its_load(row, check_identity(row, checklist), checklist, of_loads.get(_load(row)))
         different = any((row.get(column) or "") != value for column, value in result.items())
         if different:
             if result.get("card_code") != (row.get("card_code") or ""):

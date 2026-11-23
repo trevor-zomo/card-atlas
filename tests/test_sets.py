@@ -249,3 +249,60 @@ def test_the_card_of_a_team_is_named_as_the_set_names_it(tmp_path):
     # a player of that team whose number was misread is not the team's card
     player = card("638", "RICK MONDAY", card_code="", team="Cubs")
     assert "the number or the name was misread" in sets.check_identity(player, checklist)["identify_note"]
+
+
+def test_a_card_that_names_no_one_player_is_of_the_set_of_its_stack(tmp_path):
+    """Of 252 cards of 1971 Topps, 29 got no code: rookie stars, league leaders, team cards and a checklist.
+
+    The set lists them under a title, the card names a player, the year is not printed, and the
+    maker is named as T.C.G.: nothing said which set they were of.
+    """
+    library = make_library(tmp_path, [card("1", "A")])
+    sets.add_set(library, "1971", "Topps", [
+        *(f"Player {number} #{number}|1.00||" for number in range(1, 9)),
+        "Cubs 1971 Rookie Stars #576|2.00||", "1970 National League Strikeout Leaders #72|5.00||",
+        "Cleveland Indians #584|3.00||", "Checklist #619|4.00||", "Moe Drabowsky #685|1.00||"])
+    sets.add_set(library, "1972", "Topps", ["Player 1 #1|1.00||", "Someone Else #576|1.00||"])
+    checklist = sets.load_checklist(library)
+
+    def of_1971(number, card_id, **more):
+        return {"card_id": card_id, "batch": "box03", "scanned_at": "2026-11-20T21:20:05", "year": "1971",
+                "brand": "TOPPS", "card_number": str(number), "player": f"PLAYER {number}",
+                "card_code": identify.card_code("1971", "TOPPS", str(number), f"PLAYER {number}"),
+                "identify_note": ""} | more
+
+    unplaced = {"year": "", "brand": "TCG", "card_code": "", "identify_note": "no year could be read"}
+    stack = [of_1971(number, f"box03-{number:04d}") for number in range(1, 7)]
+    rows = stack + [
+        of_1971(576, "box03-0013", player="ADRIAN GARRETT") | unplaced,                      # rookie stars
+        of_1971(72, "box03-0016", player="TOM SEAVER") | unplaced | {                        # a year off the back, and
+            "year": "1970", "card_code": "1970-TCG-72-SEAVER", "identify_note": "", "price_psa9": "9.00"},   # a code
+        of_1971(584, "box03-0047", player="") | unplaced | {"year": "1968"},                 # a team's card
+        of_1971(619, "box03-0020", player="") | unplaced,                                    # a checklist
+        of_1971(685, "box03-0087", player="BILL BUTLER") | unplaced,                         # another player's number
+        of_1971(576, "box03-0099", player="ADRIAN GARRETT") | unplaced | {"card_number": ""},   # no number read
+        of_1971(576, "box09-0001", player="ADRIAN GARRETT") | unplaced | {"batch": "box09"},   # of no such stack
+        of_1971(576, "box03-0100", player="ADRIAN GARRETT") | unplaced | {"read_by": identify.BY_HAND},
+    ]
+    assert sets.load_sets(rows, checklist) == {("box03", "2026-11-20T21:20:05"): ("1971", "TOPPS")}
+    assert sets.check_rows(rows, checklist) == 4
+    by_id = {row["card_id"]: row for row in rows}
+    assert [(by_id[card_id]["year"], by_id[card_id]["brand"], by_id[card_id]["card_code"], by_id[card_id][
+        "identify_note"]) for card_id in ("box03-0013", "box03-0016", "box03-0047", "box03-0020")] == [
+        ("1971", "TOPPS", "1971-TOPPS-576-STARS", ""), ("1971", "TOPPS", "1971-TOPPS-72-LEADERS", ""),
+        ("1971", "TOPPS", "1971-TOPPS-584-INDIANS", ""), ("1971", "TOPPS", "1971-TOPPS-619-CHECKLIST", "")]
+    assert by_id["box03-0016"]["price_psa9"] == ""          # the prices were of the card that it was taken for
+    # the set has another player under that number: the stack does not make the card that player's
+    assert (by_id["box03-0087"]["card_code"], by_id["box03-0087"]["brand"]) == ("", "TCG")
+    # no number, no stack that is of one set, or put right by hand: as they were
+    for card_id in ("box03-0099", "box09-0001", "box03-0100"):
+        assert (by_id[card_id]["card_code"], by_id[card_id]["year"], by_id[card_id]["brand"]) == ("", "", "TCG")
+    assert sets.check_rows(rows, checklist) == 0            # and it stays so
+
+    # a stack of two sets is of neither: three cards of 1972 among the six, and nothing is taken from the stack
+    mixed = [dict(row) for row in stack] + [
+        of_1971(1, f"box03-020{index}") | {"year": "1972", "card_code": identify.card_code("1972", "TOPPS", "1",
+                                                                                         "PLAYER 1")}
+        for index in range(3)] + [of_1971(576, "box03-0013", player="ADRIAN GARRETT") | unplaced]
+    assert sets.load_sets(mixed, checklist) == {} and sets.check_rows(mixed, checklist) == 0
+    assert (mixed[-1]["card_code"], mixed[-1]["brand"]) == ("", "TCG")
