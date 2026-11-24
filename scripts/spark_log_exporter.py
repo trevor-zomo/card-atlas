@@ -187,6 +187,90 @@ def read_container_logs(container: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def read_hwmon_thermals() -> dict[str, Any]:
+    """Read local chassis fan RPMs and peak SoC/ACPI temperature from sysfs hwmon."""
+    fans: list[int] = []
+    soc_temps: list[float] = []
+    hwmon_root = Path("/sys/class/hwmon")
+    if hwmon_root.is_dir():
+        for hdir in sorted(hwmon_root.glob("hwmon*")):
+            try:
+                name = (hdir / "name").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if name == "acpi_fan":
+                for fpath in sorted(hdir.glob("fan*_input")):
+                    val = _try_float(fpath.read_text(encoding="utf-8", errors="replace").strip()) if fpath.is_file() else None
+                    if val is not None:
+                        fans.append(int(round(val)))
+            elif name.startswith("acpitz"):
+                for tpath in sorted(hdir.glob("temp*_input")):
+                    try:
+                        raw = _try_float(tpath.read_text(encoding="utf-8", errors="replace").strip())
+                    except OSError:
+                        raw = None
+                    if raw is not None and raw > 0:
+                        soc_temps.append(round(raw / 1000.0, 1))
+    fan1 = fans[0] if len(fans) >= 1 else None
+    fan2 = fans[1] if len(fans) >= 2 else None
+    fan_avg = int(round(sum(fans) / len(fans))) if fans else None
+    return {
+        "fan1_rpm": fan1,
+        "fan2_rpm": fan2,
+        "fan_avg_rpm": fan_avg,
+        "soc_temp_c": max(soc_temps) if soc_temps else None,
+    }
+
+
+def read_gpu_telemetry() -> dict[str, Any]:
+    """Read fast GPU + fan + thermal telemetry without spawning docker."""
+    gpu_util = power_w = temp_c = clock_mhz = None
+    throttle_hex = ""
+    sw_thermal_throttle = False
+    hw_thermal_throttle = False
+    try:
+        smi = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,power.draw,temperature.gpu,clocks.gr,clocks_event_reasons.active",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        smi = None
+    if smi is not None and smi.returncode == 0 and smi.stdout.strip():
+        parts = [p.strip() for p in smi.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) >= 3:
+            gpu_util = _try_float(parts[0])
+            power_w = _try_float(parts[1])
+            temp_c = _try_float(parts[2])
+        if len(parts) >= 4:
+            clock_mhz = _try_float(parts[3])
+        if len(parts) >= 5:
+            throttle_hex = parts[4]
+            try:
+                mask = int(throttle_hex, 16) if throttle_hex.startswith("0x") else int(throttle_hex)
+                sw_thermal_throttle = bool(mask & 0x20)
+                hw_thermal_throttle = bool(mask & 0x40)
+            except ValueError:
+                pass
+
+    out: dict[str, Any] = {
+        "gpu_util": gpu_util,
+        "power_w": power_w,
+        "temp_c": temp_c,
+        "clock_mhz": clock_mhz,
+        "throttle_hex": throttle_hex,
+        "sw_thermal_throttle": sw_thermal_throttle,
+        "hw_thermal_throttle": hw_thermal_throttle,
+    }
+    out.update(read_hwmon_thermals())
+    return out
+
+
 def read_status(container: str) -> dict[str, Any]:
     ps = subprocess.run(
         ["docker", "ps", "-a", "--filter", f"name=^/{container}$", "--format", "{{.Status}}"],
@@ -195,27 +279,9 @@ def read_status(container: str) -> dict[str, Any]:
         timeout=10,
     )
     container_status = ps.stdout.strip() or "missing"
-
-    gpu_util = power_w = temp_c = None
-    smi = subprocess.run(
-        ["nvidia-smi", "--query-gpu=utilization.gpu,power.draw,temperature.gpu", "--format=csv,noheader,nounits"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if smi.returncode == 0 and smi.stdout.strip():
-        parts = [p.strip() for p in smi.stdout.strip().splitlines()[0].split(",")]
-        if len(parts) >= 3:
-            gpu_util = _try_float(parts[0])
-            power_w = _try_float(parts[1])
-            temp_c = _try_float(parts[2])
-
-    return {
-        "container_status": container_status,
-        "gpu_util": gpu_util,
-        "power_w": power_w,
-        "temp_c": temp_c,
-    }
+    data = read_gpu_telemetry()
+    data["container_status"] = container_status
+    return data
 
 
 class ExporterHandler(BaseHTTPRequestHandler):
@@ -245,10 +311,22 @@ class ExporterHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if path == "/telemetry":
+            body = json.dumps(read_gpu_telemetry()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/status":
             body = json.dumps(read_status(self.container)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

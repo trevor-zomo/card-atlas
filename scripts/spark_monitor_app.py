@@ -289,12 +289,50 @@ def _try_float(val: str) -> float | None:
         return None
 
 
+def _read_local_hwmon() -> dict[str, Any]:
+    """Read local chassis fan RPMs and peak SoC/ACPI temperature from sysfs hwmon."""
+    fans: list[int] = []
+    soc_temps: list[float] = []
+    hwmon_root = Path("/sys/class/hwmon")
+    if hwmon_root.is_dir():
+        for hdir in sorted(hwmon_root.glob("hwmon*")):
+            try:
+                name = (hdir / "name").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if name == "acpi_fan":
+                for fpath in sorted(hdir.glob("fan*_input")):
+                    try:
+                        val = _try_float(fpath.read_text(encoding="utf-8", errors="replace").strip())
+                    except OSError:
+                        val = None
+                    if val is not None:
+                        fans.append(int(round(val)))
+            elif name.startswith("acpitz"):
+                for tpath in sorted(hdir.glob("temp*_input")):
+                    try:
+                        raw = _try_float(tpath.read_text(encoding="utf-8", errors="replace").strip())
+                    except OSError:
+                        raw = None
+                    if raw is not None and raw > 0:
+                        soc_temps.append(round(raw / 1000.0, 1))
+    fan1 = fans[0] if len(fans) >= 1 else None
+    fan2 = fans[1] if len(fans) >= 2 else None
+    fan_avg = int(round(sum(fans) / len(fans))) if fans else None
+    return {
+        "fan1_rpm": fan1,
+        "fan2_rpm": fan2,
+        "fan_avg_rpm": fan_avg,
+        "soc_temp_c": max(soc_temps) if soc_temps else None,
+    }
+
+
 def _get_local_gpu() -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=utilization.gpu,power.draw,temperature.gpu,memory.used,memory.total",
+                "--query-gpu=utilization.gpu,power.draw,temperature.gpu,memory.used,memory.total,clocks.gr,clocks_event_reasons.active",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -305,16 +343,32 @@ def _get_local_gpu() -> dict[str, Any]:
         return {}
     if proc.returncode != 0 or not proc.stdout.strip():
         return {}
-    parts = proc.stdout.strip().splitlines()[0].split(",")
+    parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
     if len(parts) < 3:
         return {}
-    return {
+    throttle_hex = parts[6] if len(parts) > 6 else ""
+    sw_throttle = False
+    hw_throttle = False
+    if throttle_hex:
+        try:
+            mask = int(throttle_hex, 16) if throttle_hex.startswith("0x") else int(throttle_hex)
+            sw_throttle = bool(mask & 0x20)
+            hw_throttle = bool(mask & 0x40)
+        except ValueError:
+            pass
+    out: dict[str, Any] = {
         "gpu_util": _try_float(parts[0]),
         "power_w": _try_float(parts[1]),
         "temp_c": _try_float(parts[2]),
         "mem_used_mb": _try_float(parts[3]) if len(parts) > 3 else None,
         "mem_total_mb": _try_float(parts[4]) if len(parts) > 4 else None,
+        "clock_mhz": _try_float(parts[5]) if len(parts) > 5 else None,
+        "throttle_hex": throttle_hex,
+        "sw_thermal_throttle": sw_throttle,
+        "hw_thermal_throttle": hw_throttle,
     }
+    out.update(_read_local_hwmon())
+    return out
 
 
 def _get_docker_containers() -> list[dict[str, str]]:
@@ -576,6 +630,14 @@ def fetch_tensorboard_state(tb_urls: list[str], spark2_exporter_url: str) -> dic
                     "gpu_util": st.get("gpu_util"),
                     "power_w": st.get("power_w"),
                     "temp_c": st.get("temp_c"),
+                    "clock_mhz": st.get("clock_mhz"),
+                    "fan1_rpm": st.get("fan1_rpm"),
+                    "fan2_rpm": st.get("fan2_rpm"),
+                    "fan_avg_rpm": st.get("fan_avg_rpm"),
+                    "soc_temp_c": st.get("soc_temp_c"),
+                    "throttle_hex": st.get("throttle_hex") or "",
+                    "sw_thermal_throttle": bool(st.get("sw_thermal_throttle")),
+                    "hw_thermal_throttle": bool(st.get("hw_thermal_throttle")),
                     "container_status": st.get("container_status"),
                     "source": "exporter",
                 }
@@ -611,6 +673,34 @@ def fetch_tensorboard_state(tb_urls: list[str], spark2_exporter_url: str) -> dic
     }
 
 
+def _fetch_spark2_telemetry(spark2_exporter_url: str) -> dict[str, Any]:
+    """Fast live telemetry fetch from Spark #2 exporter (/telemetry with /status fallback)."""
+    if not spark2_exporter_url:
+        return {}
+    base = spark2_exporter_url.rstrip("/")
+    for endpoint in ("/telemetry", "/status"):
+        try:
+            st = _fetch_json(f"{base}{endpoint}", timeout=1.8)
+            if isinstance(st, dict):
+                return {
+                    "gpu_util": st.get("gpu_util"),
+                    "power_w": st.get("power_w"),
+                    "temp_c": st.get("temp_c"),
+                    "clock_mhz": st.get("clock_mhz"),
+                    "fan1_rpm": st.get("fan1_rpm"),
+                    "fan2_rpm": st.get("fan2_rpm"),
+                    "fan_avg_rpm": st.get("fan_avg_rpm"),
+                    "soc_temp_c": st.get("soc_temp_c"),
+                    "throttle_hex": st.get("throttle_hex") or "",
+                    "sw_thermal_throttle": bool(st.get("sw_thermal_throttle")),
+                    "hw_thermal_throttle": bool(st.get("hw_thermal_throttle")),
+                    "source": "exporter",
+                }
+        except (OSError, urllib.error.URLError, ValueError):
+            continue
+    return {}
+
+
 class MonitorState:
     """Thread-safe snapshot cache updated by a background daemon thread."""
 
@@ -621,11 +711,13 @@ class MonitorState:
         tb_urls: list[str],
         spark2_exporter: str,
         poll_seconds: int,
+        telemetry_seconds: float = 2.0,
     ) -> None:
         self.card_root = card_root
         self.tb_urls = tb_urls
         self.spark2_exporter = spark2_exporter
         self.poll_seconds = max(3, poll_seconds)
+        self.telemetry_seconds = max(1.0, float(telemetry_seconds))
 
         self._manifest_counter = IncrementalManifestCounter()
         self._line_cache: dict[str, tuple[int, int, int]] = {}
@@ -635,8 +727,88 @@ class MonitorState:
         self._snapshot: dict[str, Any] = {}
         self._snapshot_bytes: bytes = b"{}"
         self._gpu_history: deque[dict[str, Any]] = deque(maxlen=360)
+
+        self._telemetry_cond = threading.Condition()
+        self._live_history: deque[dict[str, Any]] = deque(maxlen=900)
+        self._live_seq = 0
+        self._live_snapshot: dict[str, Any] = {}
+        self._live_bytes: bytes = b"{}"
+        self._live_event_bytes: bytes = b"{}"
+
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="spark-monitor-poller", daemon=True)
+        self._telemetry_thread = threading.Thread(
+            target=self._telemetry_loop, name="spark-telemetry-stream", daemon=True
+        )
+
+    def sample_telemetry_once(self) -> dict[str, Any]:
+        """Sample Spark #1 local + Spark #2 exporter in parallel (~25 ms over QSFP)."""
+        now = time.time()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_get_local_gpu)
+            f2 = pool.submit(_fetch_spark2_telemetry, self.spark2_exporter)
+            s1 = f1.result()
+            s2 = f2.result()
+
+        point = {
+            "wall": round(now, 2),
+            "s1_temp": s1.get("temp_c"),
+            "s2_temp": s2.get("temp_c"),
+            "s1_power": s1.get("power_w"),
+            "s2_power": s2.get("power_w"),
+            "s1_clock": s1.get("clock_mhz"),
+            "s2_clock": s2.get("clock_mhz"),
+            "s1_fan": s1.get("fan_avg_rpm"),
+            "s2_fan": s2.get("fan_avg_rpm"),
+            "s1_fan1": s1.get("fan1_rpm"),
+            "s1_fan2": s1.get("fan2_rpm"),
+            "s2_fan1": s2.get("fan1_rpm"),
+            "s2_fan2": s2.get("fan2_rpm"),
+            "s1_soc": s1.get("soc_temp_c"),
+            "s2_soc": s2.get("soc_temp_c"),
+            "s1_util": s1.get("gpu_util"),
+            "s2_util": s2.get("gpu_util"),
+            "s1_throttle": bool(s1.get("sw_thermal_throttle") or s1.get("hw_thermal_throttle")),
+            "s2_throttle": bool(s2.get("sw_thermal_throttle") or s2.get("hw_thermal_throttle")),
+        }
+        with self._telemetry_cond:
+            self._live_history.append(point)
+            self._live_seq += 1
+            seq = self._live_seq
+            snap = {
+                "seq": seq,
+                "updated_at": round(now, 2),
+                "interval_s": self.telemetry_seconds,
+                "spark1": s1,
+                "spark2": s2,
+                "point": point,
+                "history": list(self._live_history),
+            }
+            event = {
+                "seq": seq,
+                "updated_at": round(now, 2),
+                "interval_s": self.telemetry_seconds,
+                "spark1": s1,
+                "spark2": s2,
+                "point": point,
+            }
+            self._live_snapshot = snap
+            self._live_bytes = json.dumps(snap, separators=(",", ":")).encode("utf-8")
+            self._live_event_bytes = json.dumps(event, separators=(",", ":")).encode("utf-8")
+            self._telemetry_cond.notify_all()
+        return snap
+
+    def get_telemetry_bytes(self) -> bytes:
+        with self._telemetry_cond:
+            return self._live_bytes
+
+    def wait_for_telemetry(self, last_seq: int, timeout: float = 15.0) -> tuple[int, bytes | None]:
+        with self._telemetry_cond:
+            if self._live_seq <= last_seq and not self._stop_event.is_set():
+                self._telemetry_cond.wait(timeout=timeout)
+            if self._live_seq > last_seq:
+                return self._live_seq, self._live_event_bytes
+            return last_seq, None
 
     def refresh_once(self) -> dict[str, Any]:
         """Collect all local + Spark #2 metrics into a fresh atomic JSON snapshot."""
@@ -660,6 +832,10 @@ class MonitorState:
                     "s2_temp": tb_state["spark2_gpu"].get("temp_c"),
                     "s1_power": local_state["spark1_gpu"].get("power_w"),
                     "s2_power": tb_state["spark2_gpu"].get("power_w"),
+                    "s1_clock": local_state["spark1_gpu"].get("clock_mhz"),
+                    "s2_clock": tb_state["spark2_gpu"].get("clock_mhz"),
+                    "s1_fan": local_state["spark1_gpu"].get("fan_avg_rpm"),
+                    "s2_fan": tb_state["spark2_gpu"].get("fan_avg_rpm"),
                     "s1_util": local_state["spark1_gpu"].get("gpu_util"),
                     "s2_util": tb_state["spark2_gpu"].get("gpu_util"),
                 }
@@ -766,11 +942,22 @@ class MonitorState:
         }
 
     def start(self) -> None:
+        self.sample_telemetry_once()
         self.refresh_once()
+        self._telemetry_thread.start()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._telemetry_cond:
+            self._telemetry_cond.notify_all()
+
+    def _telemetry_loop(self) -> None:
+        while not self._stop_event.wait(self.telemetry_seconds):
+            try:
+                self.sample_telemetry_once()
+            except Exception as err:
+                print(f"[telemetry error] {err}", flush=True)
 
     def _loop(self) -> None:
         while not self._stop_event.wait(self.poll_seconds):
@@ -1213,6 +1400,65 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     color: var(--muted-foreground);
     font-size: 12.5px;
   }
+  .live-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 820px) {
+    .live-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 480px) {
+    .live-strip { grid-template-columns: 1fr; }
+  }
+  .live-card {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) - 2px);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .live-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted-foreground);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-weight: 600;
+  }
+  .pair-vals {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 16px;
+    font-weight: 700;
+  }
+  .s1-col { color: var(--warning); }
+  .s2-col { color: var(--info); }
+  .live-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    flex-wrap: wrap;
+  }
+  .throt-ok {
+    color: var(--success);
+    font-weight: 600;
+  }
+  .throt-hot {
+    color: var(--danger);
+    font-weight: 700;
+  }
 </style>
 </head>
 <body>
@@ -1228,6 +1474,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     <div class="controls">
       <div class="tabs" id="nav-tabs">
         <button class="tab-btn active" data-tab="overview">Overview</button>
+        <button class="tab-btn" data-tab="thermals">Live Thermals</button>
         <button class="tab-btn" data-tab="training">Training</button>
         <button class="tab-btn" data-tab="h2h">Head-to-Head</button>
         <button class="tab-btn" data-tab="collectors">Collectors</button>
@@ -1258,11 +1505,17 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   let activeTab = localStorage.getItem("spark_mon_tab") || "overview";
   let selectedRun = localStorage.getItem("spark_mon_run") || "";
   function primaryRunName(runs) {
+    if (runs && runs.spark2_dinov2_v4_multisource) return "spark2_dinov2_v4_multisource";
     if (runs && runs.spark2_convnext_v3_multisource) return "spark2_convnext_v3_multisource";
     return "spark2_convnext_v2_multisource";
   }
   let poolMode = localStorage.getItem("spark_mon_pool") || "dual";
   let tempRange = localStorage.getItem("spark_mon_temp_range") || "ddp";
+  let liveWinSec = Number(localStorage.getItem("spark_mon_live_win") || "900");
+  let livePaused = false;
+  let liveTel = { seq: 0, updated_at: 0, interval_s: 2, spark1: {}, spark2: {}, history: [], connected: false };
+  let liveEventSource = null;
+  let liveFallbackTimer = null;
   let pollMs = Number(localStorage.getItem("spark_mon_poll") || "10") * 1000;
   let pollTimer = null;
 
@@ -1300,11 +1553,13 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   function fmtInt(v) {
     return v === null || v === undefined ? "—" : Number(v).toLocaleString();
   }
-  function fmtClock(wallSec) {
+  function fmtClock(wallSec, withSec) {
     const d = new Date(Number(wallSec) * 1000);
     const hh = String(d.getHours()).padStart(2, "0");
     const mm = String(d.getMinutes()).padStart(2, "0");
-    return hh + ":" + mm;
+    if (!withSec) return hh + ":" + mm;
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return hh + ":" + mm + ":" + ss;
   }
   function toWallPts(tbPts) {
     return (tbPts || [])
@@ -1519,8 +1774,10 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   }
 
   function renderTimeLineChart(svgEl, seriesList, opts) {
+    if (!svgEl) return;
+    svgEl.replaceChildren();
     const W = opts.width || 400, H = opts.height || 175;
-    const pad = { l: 38, r: 14, t: 14, b: 22 };
+    const pad = { l: opts.padLeft || 38, r: 14, t: 14, b: 22 };
     const cw = W - pad.l - pad.r, ch = H - pad.t - pad.b;
     const allPts = seriesList.flatMap(s => s.pts || []);
     if (!allPts.length) {
@@ -1549,6 +1806,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     const x = w => pad.l + ((w - wMin) / (wMax - wMin)) * cw;
     const y = v => pad.t + (1 - (v - yMin) / (yMax - yMin)) * ch;
     const unit = opts.yUnit || "";
+    const withSec = !!opts.showSeconds;
 
     for (let i = 0; i <= 4; i++) {
       const tv = yMin + (i / 4) * (yMax - yMin);
@@ -1576,7 +1834,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
           fill: "var(--muted-foreground)", "font-size": 9.5,
           "font-family": "var(--font-mono)",
         },
-        fmtClock(w)
+        fmtClock(w, withSec)
       ));
     });
 
@@ -1612,12 +1870,14 @@ def build_index_html(tensorboard_browser_url: str) -> str:
         "stroke-linejoin": "round", "stroke-linecap": "round",
       }));
       const rDot = pts.length > 50 ? 1.8 : 2.3;
+      const stride = pts.length > 90 ? Math.ceil(pts.length / 60) : 1;
       pts.forEach((p, idx) => {
         const isLast = idx === pts.length - 1;
+        if (!isLast && idx % stride !== 0) return;
         const c = el("circle", {
           cx: x(p.wall), cy: y(p.val), r: isLast ? 3.5 : rDot, fill: s.color,
         });
-        bindTip(c, `${s.label} · ${fmtClock(p.wall)}: ${p.val}${unit}`);
+        bindTip(c, `${s.label} · ${fmtClock(p.wall, withSec)}: ${p.val}${unit}`);
         svgEl.appendChild(c);
       });
     });
@@ -1626,12 +1886,14 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   function renderOverview(root) {
     const runs = snap.runs || {};
     const priName = primaryRunName(runs);
-    const priLabel = priName === "spark2_convnext_v3_multisource" ? "v3" : "v2";
+    const priLabel = priName === "spark2_dinov2_v4_multisource"
+      ? "v4"
+      : (priName === "spark2_convnext_v3_multisource" ? "v3" : "v2");
     const v2 = runs[priName] || {};
     const v1 = runs.spark2_convnext_v2_ordinal || {};
     const ds = snap.datasets || {};
     const pool = ds.pool || {};
-    const v2Splits = (ds[priLabel] || {}).splits || {};
+    const v2Splits = (ds[priLabel] || ds.v3 || {}).splits || {};
 
     const v2TestMae = lastPt(v2, "test/mae");
     const v2BestVal = bestPt(v2, "val/mae");
@@ -1671,7 +1933,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
 
     const pctLabel = pct ? pct.val.toFixed(1) + "%" : "Live";
     const etaLabel = eta ? " (~" + Math.round(eta.val) + "m ETA)" : "";
-    const epCount = priLabel === "v3" ? "10/10" : "12/12";
+    const epCount = priLabel === "v2" ? "12/12" : "10/10";
     const trainBadge = v2TestMae
       ? `<span class="badge"><span class="dot" style="background:var(--success)"></span>`
         + `${priLabel} DDP Training: ${epCount} Done (Test MAE ${fmtNum(v2TestMae.val, 3)})</span>`
@@ -1733,6 +1995,17 @@ def build_index_html(tensorboard_browser_url: str) -> str:
           <div class="kpi-sub">${((pool.total_dual_with_v1 || 0) / 1000).toFixed(1)}k dual-sided w/ v1</div>
           <span class="kpi-pill">${diskPill}</span>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Live Dual-Spark Telemetry (2s Stream)</div>
+            <div class="chart-sub" id="ov-live-sub">Connecting to 2s telemetry stream...</div>
+          </div>
+          <button class="btn" id="btn-open-thermals">Live Charts →</button>
+        </div>
+        <div class="live-strip" id="ov-live-strip"></div>
       </div>
 
       <div class="two-col-asym">
@@ -1847,6 +2120,16 @@ def build_index_html(tensorboard_browser_url: str) -> str:
         <div class="src-grid" id="ov-collectors"></div>
       </div>
     `;
+
+    document.getElementById("btn-open-thermals").addEventListener("click", () => {
+      activeTab = "thermals";
+      localStorage.setItem("spark_mon_tab", activeTab);
+      document.querySelectorAll("#nav-tabs .tab-btn").forEach(
+        b => b.classList.toggle("active", b.dataset.tab === activeTab)
+      );
+      render();
+    });
+    updateLiveTelemetryUI();
 
     const v1BestVal = bestPt(v1, "val/mae");
     renderMultiLineChart(
@@ -2786,15 +3069,386 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     `;
   }
 
+  function fmtDelta(a, b, unit, dec = 0) {
+    if (a === null || a === undefined || b === null || b === undefined) return "Δ —";
+    const d = Number(a) - Number(b);
+    const sign = d > 0 ? "+" : "";
+    return `Δ ${sign}${d.toFixed(dec)}${unit}`;
+  }
+
+  function throttleTag(gpu) {
+    if (!gpu) return "";
+    if (gpu.hw_thermal_throttle) return '<span class="throt-hot">HW THROTTLE</span>';
+    if (gpu.sw_thermal_throttle) return '<span class="throt-hot">SW THROTTLE</span>';
+    return '<span class="throt-ok">No throttle</span>';
+  }
+
+  function liveCardsMarkup(s1, s2) {
+    const f1a = s1.fan1_rpm !== null && s1.fan1_rpm !== undefined ? s1.fan1_rpm : "—";
+    const f1b = s1.fan2_rpm !== null && s1.fan2_rpm !== undefined ? s1.fan2_rpm : "—";
+    const f2a = s2.fan1_rpm !== null && s2.fan1_rpm !== undefined ? s2.fan1_rpm : "—";
+    const f2b = s2.fan2_rpm !== null && s2.fan2_rpm !== undefined ? s2.fan2_rpm : "—";
+    const totW = (s1.power_w != null && s2.power_w != null)
+      ? (Number(s1.power_w) + Number(s2.power_w)).toFixed(1) + "W total"
+      : "—";
+    return `
+      <div class="live-card">
+        <div class="live-card-head">
+          <span>GPU Temp</span>
+          <span>${fmtDelta(s1.temp_c, s2.temp_c, "°C", 0)}</span>
+        </div>
+        <div class="pair-vals">
+          <span class="s1-col">${s1.temp_c != null ? Number(s1.temp_c).toFixed(0) + "°C" : "—"}</span>
+          <span class="s2-col">${s2.temp_c != null ? Number(s2.temp_c).toFixed(0) + "°C" : "—"}</span>
+        </div>
+        <div class="live-meta">
+          <span>SoC ${s1.soc_temp_c ?? "—"}° / ${s2.soc_temp_c ?? "—"}°</span>
+          <span>S1 ${throttleTag(s1)}</span>
+        </div>
+      </div>
+      <div class="live-card">
+        <div class="live-card-head">
+          <span>GPU Power</span>
+          <span>${fmtDelta(s1.power_w, s2.power_w, "W", 1)}</span>
+        </div>
+        <div class="pair-vals">
+          <span class="s1-col">${s1.power_w != null ? Number(s1.power_w).toFixed(1) + "W" : "—"}</span>
+          <span class="s2-col">${s2.power_w != null ? Number(s2.power_w).toFixed(1) + "W" : "—"}</span>
+        </div>
+        <div class="live-meta">
+          <span>${totW}</span>
+          <span>Util ${s1.gpu_util ?? "—"}% / ${s2.gpu_util ?? "—"}%</span>
+        </div>
+      </div>
+      <div class="live-card">
+        <div class="live-card-head">
+          <span>GPU Clock</span>
+          <span>${fmtDelta(s1.clock_mhz, s2.clock_mhz, " MHz", 0)}</span>
+        </div>
+        <div class="pair-vals">
+          <span class="s1-col">${s1.clock_mhz != null ? Math.round(s1.clock_mhz) + " MHz" : "—"}</span>
+          <span class="s2-col">${s2.clock_mhz != null ? Math.round(s2.clock_mhz) + " MHz" : "—"}</span>
+        </div>
+        <div class="live-meta">
+          <span>Spark #1 (orange)</span>
+          <span>Spark #2 (blue)</span>
+        </div>
+      </div>
+      <div class="live-card">
+        <div class="live-card-head">
+          <span>Fan Speed</span>
+          <span>${fmtDelta(s1.fan_avg_rpm, s2.fan_avg_rpm, " RPM", 0)}</span>
+        </div>
+        <div class="pair-vals">
+          <span class="s1-col">${s1.fan_avg_rpm != null ? fmtInt(s1.fan_avg_rpm) + " RPM" : "—"}</span>
+          <span class="s2-col">${s2.fan_avg_rpm != null ? fmtInt(s2.fan_avg_rpm) + " RPM" : "—"}</span>
+        </div>
+        <div class="live-meta">
+          <span>S1 ${f1a}/${f1b}</span>
+          <span>S2 ${f2a}/${f2b}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderThermals(root) {
+    root.innerHTML = `
+      <div class="status-row">
+        <div class="badges">
+          <span class="badge" id="th-stream-badge">
+            <span class="dot pulse" id="th-stream-dot" style="background:var(--success)"></span>
+            <span id="th-stream-text">Connecting 2s stream...</span>
+          </span>
+          <span class="badge" id="th-sample-badge">0 samples</span>
+        </div>
+        <div class="controls">
+          <div class="tabs">
+            <button class="tab-btn ${liveWinSec === 300 ? "active" : ""}" data-win="300">5m</button>
+            <button class="tab-btn ${liveWinSec === 900 ? "active" : ""}" data-win="900">15m</button>
+            <button class="tab-btn ${liveWinSec === 1800 ? "active" : ""}" data-win="1800">30m</button>
+          </div>
+          <button class="btn" id="btn-live-pause">${livePaused ? "Resume" : "Pause"}</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="live-strip" id="th-live-strip"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">GPU Temperature (°C)</div>
+              <div class="chart-sub" id="th-temp-sub">Spark #1 vs Spark #2</div>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>Spark #1 (°C)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>Spark #2 (°C)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--danger)"></span>85°C watch</span>
+          </div>
+          <svg id="th-temp-svg" viewBox="0 0 420 180" style="height:180px;"></svg>
+        </div>
+
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">GPU Power Draw (W)</div>
+              <div class="chart-sub" id="th-power-sub">Spark #1 vs Spark #2</div>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>Spark #1 (W)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>Spark #2 (W)</span>
+          </div>
+          <svg id="th-power-svg" viewBox="0 0 420 180" style="height:180px;"></svg>
+        </div>
+
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">GPU Graphics Clock (MHz)</div>
+              <div class="chart-sub" id="th-clock-sub">Spark #1 vs Spark #2</div>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>Spark #1 (MHz)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>Spark #2 (MHz)</span>
+          </div>
+          <svg id="th-clock-svg" viewBox="0 0 420 180" style="height:180px;"></svg>
+        </div>
+
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Chassis Fan Speed (RPM)</div>
+              <div class="chart-sub" id="th-fan-sub">Average of dual blowers</div>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>Spark #1 (RPM)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>Spark #2 (RPM)</span>
+          </div>
+          <svg id="th-fan-svg" viewBox="0 0 420 180" style="height:180px;"></svg>
+        </div>
+      </div>
+    `;
+
+    root.querySelectorAll("[data-win]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        liveWinSec = Number(btn.dataset.win);
+        localStorage.setItem("spark_mon_live_win", String(liveWinSec));
+        root.querySelectorAll("[data-win]").forEach(b => b.classList.toggle("active", b === btn));
+        updateLiveTelemetryUI();
+      });
+    });
+    document.getElementById("btn-live-pause").addEventListener("click", () => {
+      livePaused = !livePaused;
+      document.getElementById("btn-live-pause").textContent = livePaused ? "Resume" : "Pause";
+      updateLiveTelemetryUI();
+    });
+    updateLiveTelemetryUI();
+  }
+
+  function updateLiveTelemetryUI() {
+    const s1 = (liveTel.spark1 && Object.keys(liveTel.spark1).length) ? liveTel.spark1 : ((snap && snap.spark1_gpu) || {});
+    const s2 = (liveTel.spark2 && Object.keys(liveTel.spark2).length) ? liveTel.spark2 : ((snap && snap.spark2_gpu) || {});
+    const cardsHtml = liveCardsMarkup(s1, s2);
+
+    const ovStrip = document.getElementById("ov-live-strip");
+    if (ovStrip) ovStrip.innerHTML = cardsHtml;
+    const ovSub = document.getElementById("ov-live-sub");
+    if (ovSub) {
+      const ts = liveTel.updated_at ? fmtClock(liveTel.updated_at, true) : "—";
+      ovSub.textContent = (liveTel.connected ? "Streaming every " + (liveTel.interval_s || 2) + "s" : "Polling")
+        + " · Last tick " + ts + " · " + (liveTel.history || []).length + " pts";
+    }
+
+    const thStrip = document.getElementById("th-live-strip");
+    if (!thStrip) return;
+    thStrip.innerHTML = cardsHtml;
+
+    const stText = document.getElementById("th-stream-text");
+    const stDot = document.getElementById("th-stream-dot");
+    const sampleBadge = document.getElementById("th-sample-badge");
+    const histAll = liveTel.history || [];
+    const cutoff = (liveTel.updated_at || (Date.now() / 1000)) - liveWinSec;
+    const hist = histAll.filter(p => p.wall >= cutoff);
+
+    if (stText) {
+      const ts = liveTel.updated_at ? fmtClock(liveTel.updated_at, true) : "—";
+      stText.textContent = livePaused
+        ? "Stream Paused · Last " + ts
+        : (liveTel.connected ? "LIVE 2s Stream · " + ts : "Polling 2s · " + ts);
+    }
+    if (stDot) {
+      stDot.style.background = livePaused ? "var(--warning)" : (liveTel.connected ? "var(--success)" : "var(--info)");
+    }
+    if (sampleBadge) {
+      sampleBadge.textContent = `${hist.length} samples (${Math.round(liveWinSec / 60)}m window)`;
+    }
+
+    const mkPts = field => hist
+      .filter(p => p[field] !== null && p[field] !== undefined)
+      .map(p => ({ wall: p.wall, val: Number(p[field]) }));
+
+    const t1 = mkPts("s1_temp"), t2 = mkPts("s2_temp");
+    const p1 = mkPts("s1_power"), p2 = mkPts("s2_power");
+    const c1 = mkPts("s1_clock"), c2 = mkPts("s2_clock");
+    const f1 = mkPts("s1_fan"), f2 = mkPts("s2_fan");
+
+    const pk = arr => arr.length ? Math.max(...arr.map(x => x.val)) : null;
+    const tempSub = document.getElementById("th-temp-sub");
+    if (tempSub) {
+      tempSub.textContent = `S1 ${s1.temp_c ?? "—"}°C (peak ${pk(t1) ?? "—"}°C) · S2 ${s2.temp_c ?? "—"}°C (peak ${pk(t2) ?? "—"}°C)`;
+    }
+    const powerSub = document.getElementById("th-power-sub");
+    if (powerSub) {
+      powerSub.textContent = `S1 ${s1.power_w != null ? Number(s1.power_w).toFixed(1) + "W" : "—"} · S2 ${s2.power_w != null ? Number(s2.power_w).toFixed(1) + "W" : "—"}`;
+    }
+    const clockSub = document.getElementById("th-clock-sub");
+    if (clockSub) {
+      clockSub.textContent = `S1 ${s1.clock_mhz != null ? Math.round(s1.clock_mhz) + " MHz" : "—"} · S2 ${s2.clock_mhz != null ? Math.round(s2.clock_mhz) + " MHz" : "—"}`;
+    }
+    const fanSub = document.getElementById("th-fan-sub");
+    if (fanSub) {
+      fanSub.textContent = `S1 ${s1.fan1_rpm ?? "—"}/${s1.fan2_rpm ?? "—"} RPM · S2 ${s2.fan1_rpm ?? "—"}/${s2.fan2_rpm ?? "—"} RPM`;
+    }
+
+    const allT = [...t1, ...t2].map(p => p.val);
+    renderTimeLineChart(
+      document.getElementById("th-temp-svg"),
+      [
+        { label: "Spark #1", color: "var(--warning)", pts: t1 },
+        { label: "Spark #2", color: "var(--info)", pts: t2 },
+      ],
+      {
+        width: 420, height: 180, padLeft: 42, showSeconds: true,
+        yMin: Math.min(35, ...(allT.length ? [Math.floor(Math.min(...allT) - 5)] : [35])),
+        yMax: Math.max(92, (allT.length ? Math.max(...allT) : 88) + 4),
+        yUnit: "°C", yDec: 0, refVal: 85, refLabel: "85°C watch", refColor: "var(--danger)",
+      }
+    );
+
+    const allP = [...p1, ...p2].map(p => p.val);
+    renderTimeLineChart(
+      document.getElementById("th-power-svg"),
+      [
+        { label: "Spark #1", color: "var(--warning)", pts: p1 },
+        { label: "Spark #2", color: "var(--info)", pts: p2 },
+      ],
+      {
+        width: 420, height: 180, padLeft: 42, showSeconds: true,
+        yMin: 0, yMax: Math.max(80, (allP.length ? Math.max(...allP) : 75) + 8),
+        yUnit: "W", yDec: 0,
+      }
+    );
+
+    const allC = [...c1, ...c2].map(p => p.val);
+    renderTimeLineChart(
+      document.getElementById("th-clock-svg"),
+      [
+        { label: "Spark #1", color: "var(--warning)", pts: c1 },
+        { label: "Spark #2", color: "var(--info)", pts: c2 },
+      ],
+      {
+        width: 420, height: 180, padLeft: 50, showSeconds: true,
+        yMin: allC.length ? Math.max(0, Math.floor((Math.min(...allC) - 100) / 100) * 100) : 1800,
+        yMax: allC.length ? Math.ceil((Math.max(...allC) + 100) / 100) * 100 : 2600,
+        yUnit: "", yDec: 0,
+      }
+    );
+
+    const allF = [...f1, ...f2].map(p => p.val);
+    renderTimeLineChart(
+      document.getElementById("th-fan-svg"),
+      [
+        { label: "Spark #1", color: "var(--warning)", pts: f1 },
+        { label: "Spark #2", color: "var(--info)", pts: f2 },
+      ],
+      {
+        width: 420, height: 180, padLeft: 50, showSeconds: true,
+        yMin: allF.length ? Math.max(0, Math.floor((Math.min(...allF) - 300) / 200) * 200) : 1600,
+        yMax: allF.length ? Math.max(3200, Math.ceil((Math.max(...allF) + 300) / 200) * 200) : 5000,
+        yUnit: "", yDec: 0,
+      }
+    );
+  }
+
+  function applyLiveInit(data) {
+    if (!data || typeof data !== "object") return;
+    liveTel.seq = data.seq || 0;
+    liveTel.updated_at = data.updated_at || (Date.now() / 1000);
+    liveTel.interval_s = data.interval_s || 2;
+    liveTel.spark1 = data.spark1 || {};
+    liveTel.spark2 = data.spark2 || {};
+    liveTel.history = Array.isArray(data.history) ? data.history.slice(-900) : [];
+    if (!livePaused) updateLiveTelemetryUI();
+  }
+
+  function applyLiveTick(data) {
+    if (!data || typeof data !== "object") return;
+    liveTel.seq = data.seq || liveTel.seq + 1;
+    liveTel.updated_at = data.updated_at || (Date.now() / 1000);
+    liveTel.interval_s = data.interval_s || liveTel.interval_s;
+    if (data.spark1) liveTel.spark1 = data.spark1;
+    if (data.spark2) liveTel.spark2 = data.spark2;
+    if (data.point) {
+      liveTel.history.push(data.point);
+      if (liveTel.history.length > 900) liveTel.history = liveTel.history.slice(-900);
+    }
+    if (!livePaused) updateLiveTelemetryUI();
+  }
+
+  async function pollTelemetryFallback() {
+    try {
+      const res = await fetch("/api/telemetry", { cache: "no-store" });
+      if (res.ok) applyLiveInit(await res.json());
+    } catch (_) {}
+  }
+
+  function startTelemetryStream() {
+    if (typeof EventSource === "undefined") {
+      pollTelemetryFallback();
+      liveFallbackTimer = setInterval(pollTelemetryFallback, 2000);
+      return;
+    }
+    try {
+      liveEventSource = new EventSource("/api/telemetry/stream");
+      liveEventSource.addEventListener("init", e => {
+        liveTel.connected = true;
+        if (liveFallbackTimer) { clearInterval(liveFallbackTimer); liveFallbackTimer = null; }
+        applyLiveInit(JSON.parse(e.data));
+      });
+      liveEventSource.addEventListener("tick", e => {
+        liveTel.connected = true;
+        applyLiveTick(JSON.parse(e.data));
+      });
+      liveEventSource.onerror = () => {
+        liveTel.connected = false;
+        if (!liveFallbackTimer) {
+          pollTelemetryFallback();
+          liveFallbackTimer = setInterval(pollTelemetryFallback, 2000);
+        }
+      };
+    } catch (_) {
+      pollTelemetryFallback();
+      liveFallbackTimer = setInterval(pollTelemetryFallback, 2000);
+    }
+  }
+
   function render() {
-    if (!snap) return;
+    if (!snap && activeTab !== "thermals") return;
     const root = document.getElementById("app");
     if (activeTab === "overview") renderOverview(root);
+    else if (activeTab === "thermals") renderThermals(root);
     else if (activeTab === "training") renderTraining(root);
     else if (activeTab === "h2h") renderH2H(root);
     else if (activeTab === "collectors") renderCollectors(root);
   }
 
+  startTelemetryStream();
   loadSnapshot(false);
   schedulePoll();
 })();
@@ -2843,6 +3497,35 @@ class MonitorHandler(BaseHTTPRequestHandler):
             body = self.state.get_snapshot_bytes(force_refresh=force)
             self._send(200, "application/json; charset=utf-8", body, "no-store")
             return
+        if route == "/api/telemetry":
+            body = self.state.get_telemetry_bytes()
+            self._send(200, "application/json; charset=utf-8", body, "no-store")
+            return
+        if route == "/api/telemetry/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                init_bytes = self.state.get_telemetry_bytes()
+                init_seq = int(json.loads(init_bytes).get("seq") or 0) if init_bytes else 0
+                self.wfile.write(b"event: init\ndata: " + init_bytes + b"\n\n")
+                self.wfile.flush()
+                seq = init_seq
+                while not self.state._stop_event.is_set():
+                    next_seq, payload = self.state.wait_for_telemetry(seq, timeout=15.0)
+                    if payload is not None:
+                        seq = next_seq
+                        self.wfile.write(b"event: tick\ndata: " + payload + b"\n\n")
+                        self.wfile.flush()
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
         if route == "/health":
             body = json.dumps(self.state.get_health()).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", body, "no-store")
@@ -2870,11 +3553,12 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=6007)
     parser.add_argument("--tensorboard-url", default="http://192.168.100.11:6006")
-    parser.add_argument("--tensorboard-fallback-url", default="http://192.168.4.213:6006")
-    parser.add_argument("--tensorboard-browser-url", default="http://192.168.4.213:6006")
+    parser.add_argument("--tensorboard-fallback-url", default="http://192.168.4.26:6006")
+    parser.add_argument("--tensorboard-browser-url", default="http://192.168.4.26:6006")
     parser.add_argument("--spark2-exporter", default="http://192.168.100.11:18765")
     parser.add_argument("--card-root", type=Path, default=Path.home() / "card-grading")
     parser.add_argument("--poll-seconds", type=int, default=10)
+    parser.add_argument("--telemetry-seconds", type=float, default=2.0)
     args = parser.parse_args()
 
     state = MonitorState(
@@ -2882,6 +3566,7 @@ def main() -> None:
         tb_urls=[args.tensorboard_url, args.tensorboard_fallback_url],
         spark2_exporter=args.spark2_exporter,
         poll_seconds=args.poll_seconds,
+        telemetry_seconds=args.telemetry_seconds,
     )
     state.start()
 
