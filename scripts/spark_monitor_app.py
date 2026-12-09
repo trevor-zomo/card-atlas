@@ -521,6 +521,11 @@ def collect_spark1_state(
         split: _count_lines_cached(card_root / f"datasets/all_sports_psa_v3/{split}.jsonl", line_cache)
         for split in ("train", "val", "test")
     }
+    v5_stats = manifest_counter.read(card_root / "datasets/all_sports_psa_v5/manifest.jsonl")
+    v5_splits = {
+        split: _count_lines_cached(card_root / f"datasets/all_sports_psa_v5/{split}.jsonl", line_cache)
+        for split in ("train", "val", "test")
+    }
 
     return {
         "tmux_sessions": sorted(tmux_sessions),
@@ -542,6 +547,12 @@ def collect_spark1_state(
                 "with_back": v3_stats["with_back"],
                 "grades": v3_stats["grades"],
                 "splits": v3_splits,
+            },
+            "v5": {
+                "total": v5_stats["total"],
+                "with_back": v5_stats["with_back"],
+                "grades": v5_stats["grades"],
+                "splits": v5_splits,
             },
             "pool": _compute_pool(collectors, v1_stats),
         },
@@ -1505,6 +1516,8 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   let activeTab = localStorage.getItem("spark_mon_tab") || "overview";
   let selectedRun = localStorage.getItem("spark_mon_run") || "";
   function primaryRunName(runs) {
+    if (runs && runs.spark2_dinov2_v5_multisource) return "spark2_dinov2_v5_multisource";
+    if (runs && runs.spark2_convnext_v5_multisource) return "spark2_convnext_v5_multisource";
     if (runs && runs.spark2_dinov2_v4_multisource) return "spark2_dinov2_v4_multisource";
     if (runs && runs.spark2_convnext_v3_multisource) return "spark2_convnext_v3_multisource";
     return "spark2_convnext_v2_multisource";
@@ -1886,14 +1899,19 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   function renderOverview(root) {
     const runs = snap.runs || {};
     const priName = primaryRunName(runs);
-    const priLabel = priName === "spark2_dinov2_v4_multisource"
-      ? "v4"
-      : (priName === "spark2_convnext_v3_multisource" ? "v3" : "v2");
+    const priLabel = priName === "spark2_dinov2_v5_multisource"
+      ? "v5-dinov2"
+      : (priName === "spark2_convnext_v5_multisource"
+        ? "v5"
+        : (priName === "spark2_dinov2_v4_multisource"
+          ? "v4"
+          : (priName === "spark2_convnext_v3_multisource" ? "v3" : "v2")));
     const v2 = runs[priName] || {};
     const v1 = runs.spark2_convnext_v2_ordinal || {};
     const ds = snap.datasets || {};
     const pool = ds.pool || {};
-    const v2Splits = (ds[priLabel] || ds.v3 || {}).splits || {};
+    const dsKey = priLabel.startsWith("v5") ? "v5" : priLabel;
+    const v2Splits = (ds[dsKey] || ds.v5 || ds.v3 || {}).splits || {};
 
     const v2TestMae = lastPt(v2, "test/mae");
     const v2BestVal = bestPt(v2, "val/mae");
