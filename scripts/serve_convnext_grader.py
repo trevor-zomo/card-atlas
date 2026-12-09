@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Inference HTTP server for the ConvNeXt-V2-Large 6-view ordinal PSA 1-10 card grader.
+"""Inference HTTP server for the ConvNeXt-V2 and Ensemble-v4 ordinal PSA 1-10 card graders.
 
-Designed to run on Spark #2 (`nvidia@192.168.100.11:8002`) inside Docker with GPU,
-reproducing the exact preprocessing and temperature-calibrated cumulative ordinal decoding
-from `scripts/train_convnext_ordinal_grader.py` and `scripts/build_v2_multisource_dataset.py`.
+Designed to run on Spark #2 (`nvidia@192.168.100.11:8002`) inside Docker with GPU.
+Supports both single-backbone ConvNeXt-V2 checkpoints (`--checkpoint`) and the full
+Stage-2 `ensemble_v4` pipeline (`--checkpoint` + `--dinov2-checkpoint` + `--fusion-model`),
+reproducing the exact preprocessing, TTA, CV feature extraction, and calibrated ordinal
+fusion from `scripts/eval_vision_and_vlm.py`, `scripts/train_multiview_ordinal_grader.py`,
+`scripts/extract_card_cv_features.py`, and `scripts/train_ensemble_fusion.py`.
 
 Endpoints:
   GET  /health -> {"ok": true, "model": ..., "backbone": ..., "temperature": ..., ...}
@@ -16,8 +19,10 @@ import argparse
 import base64
 import io
 import json
+import sys
 import threading
 import time
+from collections.abc import Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +38,8 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 CORNER_FRAC = 0.22
 MAX_BODY_BYTES = 32 * 1024 * 1024
+HFLIP_CORNER_ORDER = (1, 0, 3, 2)
+CONVNEXT_TTA_BRIGHTNESS = (0.95, 1.05)
 
 
 def normalize_portrait(im: Image.Image) -> tuple[Image.Image, bool]:
@@ -151,12 +158,100 @@ def _load_checkpoint(path: Path) -> dict[str, Any]:
         return torch.load(path, map_location="cpu", weights_only=False)
 
 
+def _strip_module_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
+    return {(k[len("module.") :] if k.startswith("module.") else k): v for k, v in state_dict.items()}
+
+
+def _brighten_norm_tensor(
+    x: torch.Tensor, factor: float, mean: Sequence[float], std: Sequence[float],
+) -> torch.Tensor:
+    shape = [1] * (x.dim() - 3) + [3, 1, 1]
+    m = torch.tensor(mean, dtype=x.dtype, device=x.device).view(shape)
+    s = torch.tensor(std, dtype=x.dtype, device=x.device).view(shape)
+    return (((x * s + m) * factor).clamp(0.0, 1.0) - m) / s
+
+
+def _convnext_tta_views(
+    front: torch.Tensor,
+    back: torch.Tensor,
+    corners: torch.Tensor,
+    mean: Sequence[float],
+    std: Sequence[float],
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    order = torch.tensor(HFLIP_CORNER_ORDER, device=corners.device)
+    views = [
+        (front, back, corners),
+        (front.flip(-1), back.flip(-1), corners.index_select(1, order).flip(-1)),
+    ]
+    for factor in CONVNEXT_TTA_BRIGHTNESS:
+        views.append(
+            (
+                _brighten_norm_tensor(front, factor, mean, std),
+                _brighten_norm_tensor(back, factor, mean, std),
+                _brighten_norm_tensor(corners, factor, mean, std),
+            )
+        )
+    return views
+
+
+def _format_grade_response(
+    probs_list: list[float],
+    expected_val: float,
+    *,
+    model_name: str,
+    backbone_name: str,
+    temperature: float,
+    front_rotated: bool,
+    back_rotated: bool,
+    has_back: bool,
+    latency_ms: float,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    pred_grade = max(1, min(10, round(expected_val)))
+    probs_dict = {str(g): round(p, 4) for g, p in enumerate(probs_list, start=1)}
+    cum_probs_dict = {}
+    running = 0.0
+    for g in range(10, 1, -1):
+        running += probs_list[g - 1]
+        cum_probs_dict[str(g)] = round(min(1.0, running), 4)
+    cum_probs_ordered = {str(g): cum_probs_dict[str(g)] for g in range(2, 11)}
+    lo = max(1, pred_grade - 1)
+    hi = min(10, pred_grade + 1)
+    within1 = sum(probs_list[g - 1] for g in range(lo, hi + 1))
+
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "backbone": backbone_name,
+        "temperature": round(temperature, 4),
+        "grade": pred_grade,
+        "expected_grade": round(expected_val, 3),
+        "probs": probs_dict,
+        "cum_probs": cum_probs_ordered,
+        "confidence": round(probs_list[pred_grade - 1], 4),
+        "within1_prob": round(min(1.0, within1), 4),
+        "front_rotated": front_rotated,
+        "back_rotated": back_rotated,
+        "has_back": has_back,
+        "latency_ms": round(latency_ms, 1),
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
 class GraderService:
     """Thread-safe GPU inference service wrapping MultiViewPsaOrdinalGrader."""
 
-    def __init__(self, checkpoint_path: Path, model_name: str, device_str: str = "auto") -> None:
+    def __init__(
+        self,
+        checkpoint_path: Path,
+        model_name: str,
+        device_str: str = "auto",
+        use_tta: bool = False,
+    ) -> None:
         ckpt = _load_checkpoint(checkpoint_path)
         self.model_name = model_name
+        self.use_tta = use_tta
         self.backbone_name = str(ckpt.get("backbone") or "facebook/convnextv2-large-22k-384")
         full_hw = ckpt.get("full_hw") or [512, 384]
         self.full_h, self.full_w = int(full_hw[0]), int(full_hw[1])
@@ -173,7 +268,7 @@ class GraderService:
             self.device = torch.device(device_str)
 
         model = MultiViewPsaOrdinalGrader(self.backbone_name)
-        model.load_state_dict(ckpt["state_dict"], strict=True)
+        model.load_state_dict(_strip_module_prefix(ckpt["state_dict"]), strict=True)
         model.to(self.device)
         model.eval()
         self.model = model
@@ -201,6 +296,7 @@ class GraderService:
             "best_val_mae": round(self.best_val_mae, 4),
             "full_hw": [self.full_h, self.full_w],
             "corner_size": self.corner_size,
+            "tta": self.use_tta,
         }
 
     def grade(self, front_b64: str, back_b64: str | None = None) -> dict[str, Any]:
@@ -231,46 +327,292 @@ class GraderService:
             front_dev = front_t.to(self.device, non_blocking=True)
             back_dev = back_t.to(self.device, non_blocking=True)
             corners_dev = corner_ts.to(self.device, non_blocking=True)
+            views = (
+                _convnext_tta_views(front_dev, back_dev, corners_dev, self.mean, self.std)
+                if self.use_tta
+                else [(front_dev, back_dev, corners_dev)]
+            )
             with torch.inference_mode():
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                    logits = self.model(front_dev, back_dev, corners_dev)
-            logits_cpu = logits.float().cpu()
+                view_logits = []
+                for f_v, b_v, c_v in views:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                        view_logits.append(self.model(f_v, b_v, c_v).float())
+                logits_cpu = torch.stack(view_logits, dim=0).mean(dim=0).cpu()
 
         probs_t, expected_t = logits_to_grade_probs(logits_cpu, temperature=self.temperature)
-        probs_list = [float(x) for x in probs_t[0].tolist()]
-        expected_val = float(expected_t[0].item())
-        pred_grade = max(1, min(10, round(expected_val)))
+        return _format_grade_response(
+            [float(x) for x in probs_t[0].tolist()],
+            float(expected_t[0].item()),
+            model_name=self.model_name,
+            backbone_name=self.backbone_name,
+            temperature=self.temperature,
+            front_rotated=front_rotated,
+            back_rotated=back_rotated,
+            has_back=has_back,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
 
-        probs_dict = {str(g): round(p, 4) for g, p in enumerate(probs_list, start=1)}
-        cum_probs_dict = {}
-        running = 0.0
-        for g in range(10, 1, -1):
-            running += probs_list[g - 1]
-            cum_probs_dict[str(g)] = round(min(1.0, running), 4)
-        cum_probs_ordered = {str(g): cum_probs_dict[str(g)] for g in range(2, 11)}
 
-        lo = max(1, pred_grade - 1)
-        hi = min(10, pred_grade + 1)
-        within1 = sum(probs_list[g - 1] for g in range(lo, hi + 1))
+class EnsembleGraderService:
+    """Thread-safe GPU inference service for ConvNeXt v3 + DINOv2 v4 + 23-feature CV fusion."""
 
+    def __init__(
+        self,
+        convnext_checkpoint: Path,
+        dinov2_checkpoint: Path,
+        fusion_model_path: Path,
+        model_name: str = "ensemble-v4",
+        device_str: str = "auto",
+        use_tta: bool = True,
+    ) -> None:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from extract_card_cv_features import extract_features
+        from train_ensemble_fusion import predict_fusion
+        from train_multiview_ordinal_grader import build_model_from_checkpoint, tta_variants
+
+        self._extract_features = extract_features
+        self._predict_fusion = predict_fusion
+        self._dino_tta_variants = tta_variants
+
+        if device_str == "auto":
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device_str)
+
+        self.model_name = model_name
+        self.use_tta = use_tta
+        self.fusion_model: dict[str, Any] = json.loads(fusion_model_path.read_text(encoding="utf-8"))
+        self.temperature = float(self.fusion_model.get("vision", {}).get("temperature", 1.0))
+
+        # 1. ConvNeXt-V2 member (convnext_v3)
+        cnx_ckpt = _load_checkpoint(convnext_checkpoint)
+        self.convnext_backbone = str(cnx_ckpt.get("backbone") or "facebook/convnextv2-large-22k-384")
+        cnx_hw = cnx_ckpt.get("full_hw") or [512, 384]
+        self.convnext_full_h, self.convnext_full_w = int(cnx_hw[0]), int(cnx_hw[1])
+        self.convnext_corner_size = int(cnx_ckpt.get("corner_size") or 256)
+        self.convnext_mean = tuple(float(x) for x in (cnx_ckpt.get("mean") or IMAGENET_MEAN))
+        self.convnext_std = tuple(float(x) for x in (cnx_ckpt.get("std") or IMAGENET_STD))
+        self.convnext_temp = float(cnx_ckpt.get("temperature") or 1.0)
+        self.convnext_epoch = int(cnx_ckpt.get("epoch") or 0)
+
+        self.convnext_model = MultiViewPsaOrdinalGrader(self.convnext_backbone)
+        self.convnext_model.load_state_dict(_strip_module_prefix(cnx_ckpt["state_dict"]), strict=True)
+        self.convnext_model.to(self.device)
+        self.convnext_model.eval()
+
+        # 2. DINOv2-Large multi-view member (dinov2_v4)
+        dino_ckpt = _load_checkpoint(dinov2_checkpoint)
+        self.dino_backbone = str(dino_ckpt.get("backbone") or "facebook/dinov2-large")
+        dino_sizes = dino_ckpt.get("sizes") or {}
+        dino_full = dino_sizes.get("full") or [512, 384]
+        dino_corner = dino_sizes.get("corner") or [384, 384]
+        self.dino_full_h, self.dino_full_w = int(dino_full[0]), int(dino_full[1])
+        self.dino_corner_h, self.dino_corner_w = int(dino_corner[0]), int(dino_corner[1])
+        self.dino_mean = tuple(float(x) for x in (dino_ckpt.get("mean") or IMAGENET_MEAN))
+        self.dino_std = tuple(float(x) for x in (dino_ckpt.get("std") or IMAGENET_STD))
+        self.dino_temp = float(dino_ckpt.get("temperature") or 1.0)
+        self.dino_epoch = int(dino_ckpt.get("epoch") or 0)
+
+        self.dino_model = build_model_from_checkpoint(dino_ckpt)
+        self.dino_model.load_state_dict(_strip_module_prefix(dino_ckpt["state_dict"]), strict=True)
+        self.dino_model.to(self.device)
+        self.dino_model.eval()
+
+        self.backbone_name = f"{self.convnext_backbone} + {self.dino_backbone} + cv_fusion"
+        self.epoch = max(self.convnext_epoch, self.dino_epoch)
+        self.best_val_mae = self._read_eval_mae(fusion_model_path, cnx_ckpt)
+        self._lock = threading.Lock()
+        self._warmup()
+
+    @staticmethod
+    def _read_eval_mae(fusion_model_path: Path, fallback_ckpt: dict[str, Any]) -> float:
+        for candidate in (
+            fusion_model_path.parent / "ensemble_v4_eval_report.json",
+            fusion_model_path.parent / "fusion_report.json",
+        ):
+            if not candidate.is_file():
+                continue
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                for key in ("mae_cont", "val_mae", "best_val_mae"):
+                    if isinstance(data.get(key), (int, float)):
+                        return float(data[key])
+                for block in ("overall", "test", "oof"):
+                    sub = data.get(block)
+                    if isinstance(sub, dict):
+                        for key in ("mae_cont", "fused_mae", "mae"):
+                            if isinstance(sub.get(key), (int, float)):
+                                return float(sub[key])
+            except Exception:
+                continue
+        return float(fallback_ckpt.get("best_val_mae") or 0.0)
+
+    def _warmup(self) -> None:
+        with torch.inference_mode():
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                _ = self.convnext_model(
+                    torch.zeros((1, 3, self.convnext_full_h, self.convnext_full_w), device=self.device),
+                    torch.zeros((1, 3, self.convnext_full_h, self.convnext_full_w), device=self.device),
+                    torch.zeros((1, 4, 3, self.convnext_corner_size, self.convnext_corner_size), device=self.device),
+                )
+                _ = self.dino_model(
+                    torch.zeros((1, 2, 3, self.dino_full_h, self.dino_full_w), device=self.device),
+                    torch.zeros((1, 4, 3, self.dino_corner_h, self.dino_corner_w), device=self.device),
+                )
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+
+    def health_payload(self) -> dict[str, Any]:
         return {
+            "ok": True,
             "model": self.model_name,
             "backbone": self.backbone_name,
+            "device": str(self.device),
             "temperature": round(self.temperature, 4),
-            "grade": pred_grade,
-            "expected_grade": round(expected_val, 3),
-            "probs": probs_dict,
-            "cum_probs": cum_probs_ordered,
-            "confidence": round(probs_list[pred_grade - 1], 4),
-            "within1_prob": round(min(1.0, within1), 4),
-            "front_rotated": front_rotated,
-            "back_rotated": back_rotated,
-            "has_back": has_back,
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "epoch": self.epoch,
+            "best_val_mae": round(self.best_val_mae, 4),
+            "full_hw": [self.convnext_full_h, self.convnext_full_w],
+            "corner_size": self.convnext_corner_size,
+            "tta": self.use_tta,
+            "ensemble": True,
+            "members": list(self.fusion_model.get("model_names") or ["convnext_v3", "dinov2_v4"]),
+            "use_cv_fusion": bool(self.fusion_model.get("use_cv_fusion", False)),
         }
 
+    def grade(self, front_b64: str, back_b64: str | None = None) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        front_raw = _decode_b64_image(front_b64)
+        front_portrait, front_rotated = normalize_portrait(front_raw)
 
-def make_handler(service: GraderService) -> type[BaseHTTPRequestHandler]:
+        has_back = bool(back_b64 and back_b64.strip())
+        if has_back:
+            back_raw = _decode_b64_image(back_b64 or "")
+            back_portrait, back_rotated = normalize_portrait(back_raw)
+        else:
+            back_portrait = Image.new("RGB", (self.convnext_full_w, self.convnext_full_h), (128, 128, 128))
+            back_rotated = False
+
+        # Prepare ConvNeXt inputs
+        cnx_corners = extract_corner_crops(front_portrait, frac=CORNER_FRAC, out_size=self.convnext_corner_size)
+        cnx_front = pil_to_norm_tensor(
+            front_portrait.resize((self.convnext_full_w, self.convnext_full_h), Image.Resampling.LANCZOS),
+            self.convnext_mean,
+            self.convnext_std,
+        ).unsqueeze(0)
+        cnx_back = pil_to_norm_tensor(
+            back_portrait.resize((self.convnext_full_w, self.convnext_full_h), Image.Resampling.LANCZOS),
+            self.convnext_mean,
+            self.convnext_std,
+        ).unsqueeze(0)
+        cnx_corner_ts = torch.stack(
+            [pil_to_norm_tensor(cnx_corners[k], self.convnext_mean, self.convnext_std) for k in ("tl", "tr", "bl", "br")],
+            dim=0,
+        ).unsqueeze(0)
+
+        # Prepare DINOv2 inputs
+        dino_corners = (
+            cnx_corners
+            if (self.dino_corner_h == self.convnext_corner_size and self.dino_corner_w == self.convnext_corner_size)
+            else extract_corner_crops(front_portrait, frac=CORNER_FRAC, out_size=self.dino_corner_h)
+        )
+        dino_front = pil_to_norm_tensor(
+            front_portrait.resize((self.dino_full_w, self.dino_full_h), Image.Resampling.LANCZOS),
+            self.dino_mean,
+            self.dino_std,
+        )
+        dino_back = pil_to_norm_tensor(
+            back_portrait.resize((self.dino_full_w, self.dino_full_h), Image.Resampling.LANCZOS),
+            self.dino_mean,
+            self.dino_std,
+        )
+        dino_full_t = torch.stack([dino_front, dino_back], dim=0).unsqueeze(0)
+        dino_corner_ts = torch.stack(
+            [pil_to_norm_tensor(dino_corners[k], self.dino_mean, self.dino_std) for k in ("tl", "tr", "bl", "br")],
+            dim=0,
+        ).unsqueeze(0)
+
+        # Extract 23 full-res CV features (matches extract_card_cv_features.py)
+        cv_feats: dict[str, float] | None = None
+        if self.fusion_model.get("use_cv_fusion"):
+            cv_feats = self._extract_features(
+                front_portrait,
+                back_portrait if has_back else None,
+                cnx_corners,
+                already_cropped=True,
+                back_already_cropped=True,
+            )
+
+        with self._lock:
+            # Run ConvNeXt v3
+            f_dev = cnx_front.to(self.device, non_blocking=True)
+            b_dev = cnx_back.to(self.device, non_blocking=True)
+            c_dev = cnx_corner_ts.to(self.device, non_blocking=True)
+            cnx_views = (
+                _convnext_tta_views(f_dev, b_dev, c_dev, self.convnext_mean, self.convnext_std)
+                if self.use_tta
+                else [(f_dev, b_dev, c_dev)]
+            )
+            with torch.inference_mode():
+                cnx_view_logits = []
+                for f_v, b_v, c_v in cnx_views:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                        cnx_view_logits.append(self.convnext_model(f_v, b_v, c_v).float())
+                cnx_logits_cpu = torch.stack(cnx_view_logits, dim=0).mean(dim=0).cpu()
+
+            # Run DINOv2 v4
+            df_dev = dino_full_t.to(self.device, non_blocking=True)
+            dc_dev = dino_corner_ts.to(self.device, non_blocking=True)
+            dino_views = self._dino_tta_variants(
+                df_dev, dc_dev, None, None, tta=self.use_tta, mean=self.dino_mean, std=self.dino_std,
+            )
+            with torch.inference_mode():
+                cum_sum = None
+                for f_v, c_v, e_v, em_v in dino_views:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+                        out = self.dino_model(f_v, c_v, e_v, em_v)
+                    cum = torch.sigmoid(out["logits"].float())
+                    cum_sum = cum if cum_sum is None else cum_sum + cum
+                cum_mean = (cum_sum / len(dino_views)).clamp(1e-6, 1.0 - 1e-6)
+                dino_logits_cpu = torch.logit(cum_mean).cpu()
+
+        cnx_probs_t, cnx_exp_t = logits_to_grade_probs(cnx_logits_cpu, temperature=self.convnext_temp)
+        dino_probs_t, dino_exp_t = logits_to_grade_probs(dino_logits_cpu, temperature=self.dino_temp)
+
+        cnx_probs_np = cnx_probs_t.numpy()
+        dino_probs_np = dino_probs_t.numpy()
+        member_names = list(self.fusion_model.get("model_names") or ["convnext_v3", "dinov2_v4"])
+        prob_map = {member_names[0]: cnx_probs_np, member_names[1]: dino_probs_np}
+
+        pred_arr, probs_arr = self._predict_fusion(
+            self.fusion_model,
+            prob_map,
+            [cv_feats] if self.fusion_model.get("use_cv_fusion") else None,
+        )
+        expected_val = float(pred_arr[0])
+        probs_list = [float(x) for x in probs_arr[0].tolist()]
+
+        return _format_grade_response(
+            probs_list,
+            expected_val,
+            model_name=self.model_name,
+            backbone_name=self.backbone_name,
+            temperature=self.temperature,
+            front_rotated=front_rotated,
+            back_rotated=back_rotated,
+            has_back=has_back,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            extra={
+                "members": {
+                    member_names[0]: round(float(cnx_exp_t[0].item()), 3),
+                    member_names[1]: round(float(dino_exp_t[0].item()), 3),
+                },
+            },
+        )
+
+
+def make_handler(service: GraderService | EnsembleGraderService) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -330,15 +672,50 @@ def make_handler(service: GraderService) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Serve ConvNeXt-V2 PSA 1-10 ordinal card grader over HTTP.")
+    parser = argparse.ArgumentParser(
+        description="Serve ConvNeXt-V2 or Ensemble-v4 PSA 1-10 ordinal card grader over HTTP."
+    )
     parser.add_argument("--checkpoint", type=Path, required=True, help="Path to best_convnext_ordinal.pt")
-    parser.add_argument("--model-name", default="convnext-v2-large-v2", help="Model name reported in responses")
+    parser.add_argument(
+        "--dinov2-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional path to DINOv2-Large best_multiview_ordinal.pt (enables ensemble mode)",
+    )
+    parser.add_argument(
+        "--fusion-model",
+        type=Path,
+        default=None,
+        help="Optional path to Stage-2 fusion_model.json (required with --dinov2-checkpoint)",
+    )
+    parser.add_argument("--model-name", default=None, help="Model name reported in responses")
+    parser.add_argument("--tta", action="store_true", help="Enable multi-view test-time augmentation")
+    parser.add_argument("--no-tta", action="store_true", help="Disable test-time augmentation in ensemble mode")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8002)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
-    service = GraderService(args.checkpoint, model_name=args.model_name, device_str=args.device)
+    if (args.dinov2_checkpoint is None) != (args.fusion_model is None):
+        parser.error("--dinov2-checkpoint and --fusion-model must be provided together")
+
+    service: GraderService | EnsembleGraderService
+    if args.dinov2_checkpoint is not None and args.fusion_model is not None:
+        service = EnsembleGraderService(
+            convnext_checkpoint=args.checkpoint,
+            dinov2_checkpoint=args.dinov2_checkpoint,
+            fusion_model_path=args.fusion_model,
+            model_name=args.model_name or "ensemble-v4",
+            device_str=args.device,
+            use_tta=not args.no_tta,
+        )
+    else:
+        service = GraderService(
+            args.checkpoint,
+            model_name=args.model_name or "convnext-v2-large-v2",
+            device_str=args.device,
+            use_tta=args.tta,
+        )
     print(json.dumps({"event": "ready", **service.health_payload()}), flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
     try:
