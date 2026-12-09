@@ -150,7 +150,8 @@ run_python() {
   esac
   on_node "$node" docker run --rm --pull never --name "card-v4-$stage" \
     --user "$uid:$uid" "${flags[@]}" --entrypoint python3 \
-    -e HF_HOME=/hf -e PYTHONUNBUFFERED=1 -e HOME=/tmp -e OPENBLAS_NUM_THREADS=2 \
+    -e HF_HOME=/hf -e PYTHONUNBUFFERED=1 -e HOME=/tmp -e USER=nvidia \
+    -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor -e OPENBLAS_NUM_THREADS=2 \
     -v "$root:/work" -v "$root/hf:/hf" -w /work "$image" "$@"
 }
 
@@ -273,6 +274,7 @@ create_rank() {
     --network host --gpus all --ipc=host --device /dev/infiniband --ulimit memlock=-1 \
     --user "$uid:$uid" --entrypoint torchrun \
     -e HF_HOME=/hf -e HF_HUB_OFFLINE=1 -e PYTHONUNBUFFERED=1 -e HOME=/tmp \
+    -e USER=nvidia -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor \
     -e TORCH_NCCL_ASYNC_ERROR_HANDLING=1 \
     -e NCCL_IB_DISABLE=0 -e NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1 -e NCCL_IB_GID_INDEX=3 \
     -e NCCL_SOCKET_IFNAME=enp1s0f1np1 -e GLOO_SOCKET_IFNAME=enp1s0f1np1 \
