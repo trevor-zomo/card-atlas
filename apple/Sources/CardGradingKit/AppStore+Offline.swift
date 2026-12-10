@@ -1,0 +1,582 @@
+import Foundation
+#if os(iOS)
+import UIKit
+#endif
+
+extension AppStore {
+    // MARK: - Set Lists Kept on the Device
+
+    /// `true` when the lists on the device are the server's, `false` when the server has others,
+    /// `nil` when the server does not say (offline, or a server that sends no lists).
+    public var guideIsCurrent: Bool? {
+        guard connectionStatus.isOnline, !state.guideVersion.isEmpty else { return nil }
+        return state.guideVersion == guideInfo?.version
+    }
+
+    func loadKeptGuide() async {
+        guard let kept = await guideStore.load() else { return }
+        guideInfo = kept.info
+        let guide = kept.guide
+        guideMatcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+    }
+
+    /// Fetches the set lists and prices from the server and keeps them in place of the ones before.
+    public func fetchGuide(notify: Bool = false) async {
+        guard let client else {
+            if notify { showToast("Connect to the server first") }
+            return
+        }
+        guard !isFetchingGuide else { return }
+        isFetchingGuide = true
+        defer { isFetchingGuide = false }
+        do {
+            let data = try await client.fetchGuideData()
+            let saved = try await guideStore.save(data, serverURL: serverURLString)
+            guideInfo = saved.info
+            let guide = saved.guide
+            guideMatcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+            guideNote = ""
+            if notify {
+                showToast("Set lists saved: \(saved.info.cards.formatted()) cards of \(saved.info.sets) sets")
+            }
+        } catch APIError.httpError(404, _) {
+            guideNote = "This server does not send set lists yet. They come with its next update."
+            if notify { showToast(guideNote) }
+        } catch {
+            guideNote = "The set lists could not be fetched: \(error.localizedDescription)"
+            if notify { showToast(guideNote) }
+        }
+    }
+
+    // MARK: - Captures That Wait for the Server
+
+    static let outOfReachNote = "The server is out of reach. Uploading starts by itself when it is back."
+
+    public var waitingCardCount: Int {
+        waitingCaptures.reduce(0) { $0 + $1.cards.count }
+    }
+
+    /// Captures that are to be sent as soon as the server can take them: those that did not fail.
+    var hasCapturesToSend: Bool {
+        waitingCaptures.contains { $0.failure.isEmpty }
+    }
+
+    /// What is said of the captures that stay because their upload failed; "" when none did.
+    var failedCapturesNote: String {
+        let failed = waitingCaptures.filter { !$0.failure.isEmpty }.count
+        if failed == 0 { return "" }
+        return failed == 1
+            ? "1 capture could not be uploaded. It is kept here."
+            : "\(failed) captures could not be uploaded. They are kept here."
+    }
+
+    /// Keeps a capture on the device and uploads it as soon as the server can take it: at once
+    /// when it is in reach and no other cards are coming in. Returns whether the capture was kept.
+    public func keepCapture(
+        batch: String,
+        cards: [CapturedCard],
+        singleSided: Bool,
+        secondLook: Bool
+    ) async -> Bool {
+        let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { showToast("Enter a box name first"); return false }
+        do {
+            try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided, secondLook: secondLook)
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+        scanBatch = trimmed
+        waitingCaptures = await uploadQueue.captures()
+        if connectionStatus.isOnline {
+            uploadWaitingCaptures()
+        } else {
+            uploadNote = Self.outOfReachNote
+            showToast("Saved on this device. It uploads when the server is in reach.")
+            scheduleUploadRetry()
+        }
+        return true
+    }
+
+    /// Sends the waiting captures, the oldest first and one job at a time. With `retryFailed`
+    /// (the owner pressed "Upload Now") the ones that failed before are tried again too.
+    public func uploadWaitingCaptures(retryFailed: Bool = false) {
+        guard uploadTask == nil, let client else { return }
+        guard retryFailed ? !waitingCaptures.isEmpty : hasCapturesToSend else { return }
+        // cards come in one job at a time: while another runs in that lane (a scan of the feeder,
+        // say), its end brings the app back here. The cards of the last stack being read in the
+        // other lane hold nothing up
+        if isScanLaneBusy, let running = [jobs.scan, jobs.work].compactMap({ $0 }).first(where: \.isRunning),
+           !waitingCaptures.contains(where: { $0.id == running.uploadId }) {
+            uploadNote = "The server is busy with \u{201C}\(running.name)\u{201D}. Uploading starts when that is done."
+            return
+        }
+        uploadRetryTask?.cancel()
+        uploadRetryTask = nil
+        isUploadingCaptures = true
+        uploadNote = ""
+        let queue = uploadQueue
+        uploadTask = Task { [weak self] in
+            let stop = await UploadQueueRunner.run(
+                queue: queue, transport: client, retryFailed: retryFailed
+            ) { [weak self] event in
+                await self?.uploadQueueReported(event)
+            }
+            await self?.uploadsStopped(stop)
+        }
+    }
+
+    private func uploadQueueReported(_ event: UploadQueueEvent) async {
+        switch event {
+        case .sending(let capture):
+            uploadingCaptureId = capture.id
+        case .job(let status):
+            jobs.scan = status   // the scanner's row shows the upload's job as it shows any other
+        case .added, .failed:
+            uploadingCaptureId = ""
+            waitingCaptures = await uploadQueue.captures()
+        }
+    }
+
+    private func uploadsStopped(_ stop: UploadQueueStop) async {
+        uploadTask = nil
+        isUploadingCaptures = false
+        uploadingCaptureId = ""
+        waitingCaptures = await uploadQueue.captures()
+        switch stop {
+        case .finished:
+            uploadNote = failedCapturesNote
+            await refresh()   // the cards that went in
+        case .unreachable(let reason):
+            connectionStatus = .offline(reason)
+            uploadNote = Self.outOfReachNote
+            scheduleUploadRetry()
+        case .busy(let what):
+            uploadNote = what.isEmpty
+                ? "The server is busy. Uploading starts when it is done."
+                : "The server is busy (\(what)). Uploading starts when that is done."
+            scheduleUploadRetry()
+        }
+    }
+
+    /// Looks again in a while whether the server can take the waiting captures: a look that finds
+    /// it in reach and free sends them (see `refresh`), one that does not asks for the next look.
+    /// The looks come further apart while nothing changes, up to a minute and a half.
+    func scheduleUploadRetry() {
+        guard uploadRetryTask == nil, hasCapturesToSend else { return }
+        let seconds = uploadRetryDelay
+        uploadRetryDelay = min(seconds * 1.5, Self.longestUploadRetry)
+        uploadRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self else { return }
+            self.uploadRetryTask = nil
+            guard self.uploadTask == nil, self.hasCapturesToSend else { return }
+            await self.refresh()
+        }
+    }
+
+    /// Removes a waiting capture from the device: its cards are not uploaded.
+    public func deleteWaitingCapture(_ capture: QueuedCapture) async {
+        guard capture.id != uploadingCaptureId else {
+            showToast("This capture is being uploaded right now")
+            return
+        }
+        await uploadQueue.remove(capture.id)
+        waitingCaptures = await uploadQueue.captures()
+        if waitingCaptures.isEmpty { uploadNote = "" }
+    }
+
+    /// A photo of a waiting capture, to show it.
+    public func waitingPhoto(of capture: QueuedCapture, file: String) async -> Data? {
+        await uploadQueue.photo(of: capture.id, file: file)
+    }
+
+    // MARK: - Image Loading & Offline Prefetch
+
+    public func loadImageData(relativePath: String, width: Int?, forceRefresh: Bool = false) async -> Data? {
+        guard !relativePath.isEmpty else { return nil }
+        let cached = await cache.cachedImage(relativePath: relativePath, width: width)
+        if !forceRefresh, let cached, !connectionStatus.isOnline {
+            return cached.data
+        }
+        if !forceRefresh, let cached, width != nil {
+            // Fast path: return cached thumbnail immediately, then silently revalidate ETag only if needed.
+            return cached.data
+        }
+        guard let client else { return cached?.data }
+        do {
+            let fetched = try await client.fetchImageData(
+                relativePath: relativePath,
+                width: width,
+                etag: forceRefresh ? nil : cached?.etag
+            )
+            if let data = fetched.data {
+                await cache.saveImage(data, etag: fetched.etag, relativePath: relativePath, width: width)
+                return data
+            }
+            return cached?.data
+        } catch {
+            return cached?.data
+        }
+    }
+
+    private static func cornerCacheKey(cardId: String, side: String, corner: CornerPosition) -> String {
+        "corner/\(cardId)/\(side)/\(corner.rawValue)"
+    }
+
+    func invalidateCornerImages(cardId: String, sides: [String]) async {
+        for side in sides {
+            for corner in CornerPosition.allCases {
+                let key = Self.cornerCacheKey(cardId: cardId, side: side, corner: corner)
+                await cache.invalidateImage(relativePath: key)
+            }
+        }
+    }
+
+    public func loadCornerImageData(
+        cardId: String,
+        side: String,
+        corner: CornerPosition,
+        forceRefresh: Bool = false
+    ) async -> Data? {
+        guard !cardId.isEmpty else { return nil }
+        let key = Self.cornerCacheKey(cardId: cardId, side: side, corner: corner)
+        let cached = await cache.cachedImage(relativePath: key, width: nil)
+        if !forceRefresh, let cached, !connectionStatus.isOnline {
+            return cached.data
+        }
+        guard let client else { return cached?.data }
+        do {
+            let fetched = try await client.fetchCornerImageData(
+                cardId: cardId,
+                side: side,
+                corner: corner,
+                etag: forceRefresh ? nil : cached?.etag
+            )
+            if let data = fetched.data {
+                await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: nil)
+                return data
+            }
+            return cached?.data
+        } catch {
+            return cached?.data
+        }
+    }
+
+    public func prefetchOfflineThumbnails() {
+        guard let client else {
+            showToast("Connect to the server first")
+            return
+        }
+        prefetchTask?.cancel()
+        let paths = keptCards.map(\.frontFile).filter { !$0.isEmpty }
+        guard !paths.isEmpty else {
+            showToast("No card images to download")
+            return
+        }
+        prefetchProgress = (0, paths.count)
+        prefetchTask = Task {
+            var done = 0
+            for path in paths {
+                if Task.isCancelled { break }
+                if await cache.cachedImage(relativePath: path, width: 360) == nil {
+                    if let res = try? await client.fetchImageData(relativePath: path, width: 360),
+                       let data = res.data {
+                        await cache.saveImage(data, etag: res.etag, relativePath: path, width: 360)
+                    }
+                }
+                done += 1
+                if done == paths.count || done % 10 == 0 {
+                    prefetchProgress = (done, paths.count)
+                }
+            }
+            cacheStats = await cache.stats()
+            await refreshVisionIndexStats()
+            let finished = !Task.isCancelled
+            prefetchProgress = nil
+            if finished {
+                showToast("Saved \(done) card thumbnails for offline browsing")
+            }
+        }
+    }
+
+    public func cancelPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetchProgress = nil
+    }
+
+    public func clearOfflineCache() async {
+        await cache.clearAll()
+        cacheStats = await cache.stats()
+        await refreshVisionIndexStats()
+        showToast("Offline cache cleared")
+    }
+
+    // MARK: - On-Device Fallback Card Reader (Apple Vision + GuideMatcher)
+
+    /// Short human name for this device when used as an on-device fallback card reader.
+    public var deviceReaderName: String {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        #else
+        "Mac"
+        #endif
+    }
+
+    /// Whether this device can start an on-device Apple Vision fallback read right now.
+    public var canReadOnDevice: Bool {
+        connectionStatus.isOnline && !isWorkLaneBusy && !isReadingOnDevice
+    }
+
+    /// Reads unread cards directly on this iPhone, iPad, or Mac using Apple Vision OCR + cached set
+    /// checklists, saving each identified card back to the server so work can continue when the
+    /// remote VLM card reader is unavailable. Cards that cannot be read cleanly are left unread for
+    /// the server's VLM reader.
+    public func startDeviceRead(batch: String? = nil) {
+        guard let client else {
+            showToast("Offline \u{2014} connect to the server to read cards on \(deviceReaderName)")
+            return
+        }
+        guard !isReadingOnDevice else { return }
+        guard !isWorkLaneBusy else {
+            showToast("Wait for the current server job to finish first")
+            return
+        }
+
+        let scope = (batch ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targets = state.cards.filter { $0.unread && (scope.isEmpty || $0.batch == scope) }
+        guard !targets.isEmpty else {
+            showToast("No unread cards to read")
+            return
+        }
+
+        let deviceName = deviceReaderName
+        isReadingOnDevice = true
+        deviceReadProgress = (0, targets.count, 0, 0)
+
+        deviceReadTask?.cancel()
+        deviceReadTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isReadingOnDevice = false
+                self.deviceReadProgress = nil
+                self.deviceReadTask = nil
+            }
+
+            if self.guideMatcher == nil {
+                await self.fetchGuide(notify: false)
+            }
+
+            let matcher = self.guideMatcher
+            let engine = self.visionEngine
+            let cardsSnapshot = self.keptCards
+            let ownedSets = Self.ownedSetIds(from: cardsSnapshot)
+
+            var done = 0
+            var identified = 0
+            var skipped = 0
+
+            for card in targets {
+                if Task.isCancelled { break }
+                let frontData = await self.fetchScanBytesForReading(card.frontFile, client: client)
+                let backData = await self.fetchScanBytesForReading(card.backFile, client: client)
+                if Task.isCancelled { break }
+
+                let reading = await Task.detached(priority: .userInitiated) {
+                    await OnDeviceCardReader.readCard(
+                        frontData: frontData,
+                        backData: backData,
+                        matcher: matcher,
+                        visionEngine: engine,
+                        cards: cardsSnapshot,
+                        ownedSets: ownedSets,
+                        deviceName: deviceName
+                    )
+                }.value
+
+                if Task.isCancelled { break }
+
+                if reading.isIdentifiable {
+                    do {
+                        let updated = try await client.submitDeviceRead(card.cardId, reading: reading)
+                        await self.invalidateRotatedImages(card: updated, reading: reading)
+                        self.replaceCard(updated)
+                        identified += 1
+                    } catch {
+                        skipped += 1
+                    }
+                } else {
+                    skipped += 1
+                }
+
+                done += 1
+                self.deviceReadProgress = (done, targets.count, identified, skipped)
+            }
+
+            let wasCancelled = Task.isCancelled
+            await self.refresh()
+
+            if wasCancelled {
+                self.showToast("Stopped after reading \(identified) of \(done) cards on \(deviceName)")
+            } else if identified == targets.count {
+                self.showToast("Read \(Activity.cards(identified)) on \(deviceName)")
+            } else if identified > 0 {
+                self.showToast("Read \(identified) of \(targets.count) cards on \(deviceName) (\(skipped) left for the server)")
+            } else {
+                self.showToast("Could not read \(Activity.cards(targets.count)) on \(deviceName) \u{2014} left for the server")
+            }
+        }
+    }
+
+    /// Stops an active on-device fallback reading batch. Cards already read stay saved on the server.
+    public func cancelDeviceRead() {
+        deviceReadTask?.cancel()
+    }
+
+    /// Reads one card directly on this iPhone, iPad, or Mac and saves the result to the server.
+    @discardableResult
+    public func readCardOnDevice(_ cardId: String) async -> Bool {
+        guard let client else {
+            showToast("Offline \u{2014} connect to the server to read a card")
+            return false
+        }
+        guard let card = card(withId: cardId) else { return false }
+        guard !deviceReadingCardIds.contains(cardId) else { return false }
+        if card.readBy == "hand" {
+            showToast("This card was edited by hand \u{2014} edit details to change it")
+            return false
+        }
+
+        deviceReadingCardIds.insert(cardId)
+        defer { deviceReadingCardIds.remove(cardId) }
+
+        if guideMatcher == nil {
+            await fetchGuide(notify: false)
+        }
+
+        let deviceName = deviceReaderName
+        let matcher = guideMatcher
+        let engine = visionEngine
+        let cardsSnapshot = keptCards
+        let ownedSets = Self.ownedSetIds(from: cardsSnapshot)
+
+        let frontData = await fetchScanBytesForReading(card.frontFile, client: client)
+        let backData = await fetchScanBytesForReading(card.backFile, client: client)
+
+        let reading = await Task.detached(priority: .userInitiated) {
+            await OnDeviceCardReader.readCard(
+                frontData: frontData,
+                backData: backData,
+                matcher: matcher,
+                visionEngine: engine,
+                cards: cardsSnapshot,
+                ownedSets: ownedSets,
+                deviceName: deviceName
+            )
+        }.value
+
+        guard reading.isIdentifiable else {
+            showToast("Could not read this card on \(deviceName)")
+            return false
+        }
+
+        do {
+            let updated = try await client.submitDeviceRead(cardId, reading: reading)
+            await invalidateRotatedImages(card: updated, reading: reading)
+            replaceCard(updated)
+            await refresh()
+            let label = [updated.year, updated.brand, updated.cardNumber.isEmpty ? "" : "#\(updated.cardNumber)", updated.player]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            showToast("Read on \(deviceName): \(label)")
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
+    }
+
+    private func fetchScanBytesForReading(_ relativePath: String, client: APIClient) async -> Data? {
+        guard !relativePath.isEmpty else { return nil }
+        if let fetched = try? await client.fetchImageData(relativePath: relativePath, width: 1600).data,
+           !fetched.isEmpty {
+            return fetched
+        }
+        for width: Int? in [1600, 900, nil, 360] {
+            if let hit = await cache.cachedImage(relativePath: relativePath, width: width), !hit.data.isEmpty {
+                return hit.data
+            }
+        }
+        return nil
+    }
+
+    private func invalidateRotatedImages(card: Card, reading: DeviceCardReading) async {
+        var sides: [String] = []
+        if reading.frontRotationCW != 0 {
+            if !card.frontFile.isEmpty { await cache.invalidateImage(relativePath: card.frontFile) }
+            sides.append("front")
+        }
+        if reading.backRotationCW != 0 {
+            if !card.backFile.isEmpty { await cache.invalidateImage(relativePath: card.backFile) }
+            sides.append("back")
+        }
+        if !sides.isEmpty {
+            await invalidateCornerImages(cardId: card.cardId, sides: sides)
+            imageVersions[card.cardId, default: 0] += 1
+        }
+    }
+
+    private static func ownedSetIds(from cards: [Card]) -> Set<String> {
+        Set(cards.compactMap { card in
+            let year = card.year.trimmingCharacters(in: .whitespaces)
+            let brand = card.brand.trimmingCharacters(in: .whitespaces)
+            return (!year.isEmpty && !brand.isEmpty) ? GuideSet.id(year: year, brand: brand) : nil
+        })
+    }
+
+    // MARK: - On-Device Vision Index (Card Show Mode)
+
+    public func refreshVisionIndexStats() async {
+        visionIndexStats = await visionEngine.stats(for: keptCards, cache: cache)
+    }
+
+    public func indexOfflineVisionPrints() {
+        visionIndexTask?.cancel()
+        let cardsSnapshot = keptCards
+        let cacheRef = cache
+        let engineRef = visionEngine
+
+        isIndexingVision = true
+        visionIndexProgress = (0, max(1, visionIndexStats.totalCachedCount))
+
+        let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
+            guard let store = self else { return }
+            Task { @MainActor in
+                store.visionIndexProgress = (done, total)
+            }
+        }
+
+        visionIndexTask = Task { [weak self] in
+            let stats = await engineRef.indexThumbnails(
+                for: cardsSnapshot, cache: cacheRef, progress: onProgress
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.visionIndexStats = stats
+            self.isIndexingVision = false
+            self.visionIndexProgress = nil
+            if stats.totalCachedCount == 0 {
+                self.showToast("Download offline thumbnails first to index Card Show prints")
+            } else {
+                self.showToast("Indexed \(stats.indexedCount) offline Neural Engine card prints")
+            }
+        }
+    }
+
+    public func cancelOfflineVisionIndexing() {
+        visionIndexTask?.cancel()
+        visionIndexTask = nil
+        isIndexingVision = false
+        visionIndexProgress = nil
+    }
+}

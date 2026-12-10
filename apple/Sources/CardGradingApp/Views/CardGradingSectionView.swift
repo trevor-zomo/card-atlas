@@ -1,0 +1,506 @@
+import CardGradingKit
+import SwiftUI
+
+// MARK: - Visual Centring Gauges
+
+struct CardCenteringSectionView: View {
+    @EnvironmentObject private var store: AppStore
+
+    let card: Card
+    let inspectGeometry: CardInspectGeometry?
+    let isMeasuring: Bool
+    let onMeasure: () -> Void
+
+    var body: some View {
+        let lrSplit: (Double, Double)? = {
+            if let s = CardLogic.parseCenteringSplit(card.centeringLeftRight) {
+                return (s.0 * 100.0, s.1 * 100.0)
+            }
+            if let g = inspectGeometry, g.measured {
+                let first = g.leftRatio <= 1.0 ? g.leftRatio * 100.0 : g.leftRatio
+                return (first, max(0, 100.0 - first))
+            }
+            return nil
+        }()
+        let tbSplit: (Double, Double)? = {
+            if let s = CardLogic.parseCenteringSplit(card.centeringTopBottom) {
+                return (s.0 * 100.0, s.1 * 100.0)
+            }
+            if let g = inspectGeometry, g.measured {
+                let first = g.topRatio <= 1.0 ? g.topRatio * 100.0 : g.topRatio
+                return (first, max(0, 100.0 - first))
+            }
+            return nil
+        }()
+        // The gauges only show the split; the grade the centring allows is the server's.
+        let gaugeTint: Color = {
+            guard let g = Int(card.centringGrade) else { return AppColors.muted }
+            return g >= 10 ? AppColors.goodFill : (g >= 9 ? AppColors.goldFill : AppColors.warnFill)
+        }()
+
+        SectionCard {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Centring")
+                        .font(.heading)
+                    Text("Border widths measured on the front scan")
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    if let geom = inspectGeometry, geom.measured, let label = geom.methodDisplayLabel, geom.method != "classic" {
+                        PillBadge(
+                            text: label,
+                            tone: .neutral,
+                            systemImage: geom.method == "universal_frame" ? "square.dashed" : "checkmark.shield",
+                            compact: true
+                        )
+                    }
+                    if let worst = Int(card.centeringWorst), worst >= 50, worst <= 99 {
+                        PillBadge(
+                            text: "\(worst)/\(100 - worst)",
+                            tone: worst <= 55 ? .good : (worst <= 65 ? .neutral : .warn),
+                            compact: true
+                        )
+                    }
+                }
+            }
+
+            if lrSplit == nil && tbSplit == nil {
+                HStack {
+                    Text("Centring has not been measured for this card yet.")
+                        .font(.reading)
+                        .foregroundStyle(AppColors.muted)
+                    Spacer()
+                    Button("Measure") {
+                        onMeasure()
+                    }
+                    .buttonStyle(.tonal)
+                    .controlSize(.small)
+                    .disabled(isMeasuring || !store.connectionStatus.isOnline)
+                }
+            } else {
+                VStack(spacing: 14) {
+                    if let lr = lrSplit {
+                        CenteringGaugeBar(
+                            axisLabel: "Left / Right",
+                            leadingTag: "L",
+                            trailingTag: "R",
+                            firstPercent: lr.0,
+                            secondPercent: lr.1,
+                            tint: gaugeTint
+                        )
+                    }
+                    if let tb = tbSplit {
+                        CenteringGaugeBar(
+                            axisLabel: "Top / Bottom",
+                            leadingTag: "T",
+                            trailingTag: "B",
+                            firstPercent: tb.0,
+                            secondPercent: tb.1,
+                            tint: gaugeTint
+                        )
+                    }
+                }
+            }
+
+            Divider()
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
+                    .padding(.top, 2)
+                let notes = [CardLogic.cornersSeenText(card), card.conditionNote.isEmpty ? nil : card.conditionNote]
+                    .compactMap { $0 }
+                Text(notes.isEmpty ? "Physical border check from front scan" : "Scan notes: \(notes.joined(separator: " \u{00b7} "))")
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
+            }
+        }
+    }
+}
+
+private struct CenteringGaugeBar: View {
+    let axisLabel: String
+    let leadingTag: String
+    let trailingTag: String
+    let firstPercent: Double
+    let secondPercent: Double
+    /// Follows the centring grade the server allows. The bar shows the split and judges nothing.
+    let tint: Color
+
+    var body: some View {
+        let clampedPos = min(0.95, max(0.05, firstPercent / 100.0))
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(axisLabel)
+                    .font(.note.weight(.semibold))
+                    .foregroundStyle(AppColors.muted)
+                Spacer()
+                Text("\(Int(firstPercent.rounded())) / \(Int(secondPercent.rounded()))")
+                    .font(.item.weight(.bold).monospacedDigit())
+                    .foregroundStyle(AppColors.ink)
+            }
+
+            GeometryReader { proxy in
+                let width = proxy.size.width
+                let trackHeight: CGFloat = 10
+                let indicatorX = width * clampedPos
+
+                ZStack(alignment: .leading) {
+                    // Full track
+                    Capsule()
+                        .fill(AppColors.chipBackground)
+                        .frame(height: trackHeight)
+
+                    // Center 50/50 hairline
+                    Rectangle()
+                        .fill(AppColors.hairlineStrong)
+                        .frame(width: 1, height: 14)
+                        .offset(x: width * 0.5)
+
+                    // Measured indicator knob
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 16, height: 16)
+                        .overlay {
+                            Circle().strokeBorder(AppColors.panelBackground, lineWidth: 2)
+                        }
+                        .offset(x: max(0, min(width - 16, indicatorX - 8)))
+                }
+                .frame(height: 18)
+            }
+            .frame(height: 18)
+
+            HStack {
+                Text("\(leadingTag) \(Int(firstPercent.rounded()))%")
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
+                Spacer()
+                Text("\(trailingTag) \(Int(secondPercent.rounded()))%")
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
+            }
+        }
+    }
+}
+
+// MARK: - AI Grade Section
+
+/// What the AI grader makes of the card: the grade that it holds most likely, how likely it
+/// holds each grade, and what sending the card in comes to by those likelihoods.
+struct CardAIGradeSectionView: View {
+    @EnvironmentObject private var store: AppStore
+
+    let card: Card
+
+    var body: some View {
+        let grading = store.aiGradingCardIds.contains(card.cardId)
+        let noGrader = store.connectionStatus.isOnline && store.state.grader == nil
+        let canGrade = store.connectionStatus.isOnline && !noGrader && !card.frontFile.isEmpty
+
+        SectionCard {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rosette")
+                            .foregroundStyle(AppColors.accent)
+                        Text("AI grade")
+                            .font(.heading)
+                    }
+                    Text("What the AI grader makes of the scans. An estimate to go by, not a grade from PSA.")
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if grading {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button(grading ? "Grading\u{2026}" : (card.hasAIGrade ? "Grade again" : "Grade this card")) {
+                    Task { await store.aiGradeCard(card.cardId) }
+                }
+                .buttonStyle(.tonal)
+                .controlSize(.small)
+                .disabled(!canGrade || grading)
+            }
+
+            if let grade = card.aiGradeNumber {
+                let probabilities = card.aiProbabilities
+
+                HStack(alignment: .center, spacing: 14) {
+                    Text("\(grade)")
+                        .font(.largeTitle.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(AppColors.accent)
+                        .frame(minWidth: 52)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 8)
+                        .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Most likely a PSA \(grade)")
+                            .font(.item.weight(.semibold))
+                        if let expected = card.aiExpectedGrade {
+                            Text("\(String(format: "%.1f", expected)) on average, over the grades it may get")
+                                .font(.note)
+                                .foregroundStyle(AppColors.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let value = card.aiEV {
+                            FlowLayout(spacing: 6) {
+                                PillBadge(text: "\(percent(value.p8Plus)) an 8 or better", tone: .neutral, compact: true)
+                                PillBadge(text: "\(percent(value.p9Plus)) a 9 or better", tone: .neutral, compact: true)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+
+                if probabilities.count == 10 {
+                    AIGradeBars(probabilities: probabilities, likeliest: grade)
+                }
+
+                if let value = card.aiEV {
+                    NoticeBanner(
+                        text: "Sending it in comes to \(CollectorStyle.signedMoney(value.expectedNet)) on average: "
+                            + "\(CardLogic.formatMoney(value.expectedValue)) graded, less the \(CardLogic.formatMoney(value.fee)) fee "
+                            + "and \(CardLogic.formatMoney(value.rawValue)) as it is. Grading pays in \(percent(value.pProfitable)) of cases."
+                            + (value.pCovered < 0.995 ? " A grade without a price of its own is counted at the price of the grade below, or as the card sells for as it is." : ""),
+                        tone: value.expectedNet > 0 ? .good : .neutral,
+                        systemImage: "function"
+                    )
+                } else {
+                    Text("With prices for graded cards, what sending it in comes to on average is worked out here.")
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !card.aiModel.isEmpty {
+                    Text("Graded by \(card.aiModel)")
+                        .font(.fine)
+                        .foregroundStyle(AppColors.muted)
+                }
+            } else if noGrader {
+                Text("This server has no AI grader yet. It comes with its next update.")
+                    .font(.reading)
+                    .foregroundStyle(AppColors.muted)
+            } else {
+                Text(card.frontFile.isEmpty
+                     ? "The card has no scan of its front to grade."
+                     : "Not graded yet. New cards are graded by themselves after a scan; this one can be graded now.")
+                    .font(.reading)
+                    .foregroundStyle(AppColors.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// A likelihood from 0 to 1 as a whole percentage.
+    private func percent(_ share: Double) -> String {
+        "\(Int((share * 100).rounded()))%"
+    }
+}
+
+/// How likely the AI grader holds each grade from 1 to 10, as ten bars with the likeliest marked.
+private struct AIGradeBars: View {
+    let probabilities: [Double]
+    let likeliest: Int
+
+    private let barHeight: CGFloat = 76
+
+    var body: some View {
+        let tallest = max(probabilities.max() ?? 0, 0.0001)
+
+        HStack(alignment: .bottom, spacing: 5) {
+            ForEach(Array(probabilities.enumerated()), id: \.offset) { index, share in
+                let grade = index + 1
+                let isLikeliest = grade == likeliest
+                VStack(spacing: 3) {
+                    // (a share too small to read as a bar gets no figure)
+                    Text(share >= 0.045 ? "\(Int((share * 100).rounded()))%" : " ")
+                        .font(.fine.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? AppColors.accent : AppColors.muted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isLikeliest
+                            ? AppColors.accentFill
+                            : (grade >= 9 ? AppColors.goldFill.opacity(0.78) : AppColors.hairlineStrong))
+                        .frame(height: max(3, barHeight * share / tallest))
+                    Text("\(grade)")
+                        .font(.fine.weight(isLikeliest ? .bold : .medium).monospacedDigit())
+                        .foregroundStyle(isLikeliest ? AppColors.accent : AppColors.muted)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: barHeight + 34, alignment: .bottom)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("How likely each PSA grade is")
+        .accessibilityValue(
+            probabilities.enumerated()
+                .filter { $0.element >= 0.045 }
+                .map { "PSA \($0.offset + 1): \(Int(($0.element * 100).rounded())) percent" }
+                .joined(separator: ", ")
+        )
+    }
+}
+
+// MARK: - Value & ROI Ladder
+
+struct CardValueLadderSectionView: View {
+    @EnvironmentObject private var store: AppStore
+
+    let card: Card
+
+    var body: some View {
+        // Every row, its price, its net and its marks come from the server as they are.
+        let rows = card.ladder
+        let query = [card.year, card.brand, card.cardNumber.isEmpty ? nil : "#\(card.cardNumber)", card.player]
+            .compactMap { ($0?.isEmpty == false) ? $0 : nil }
+            .joined(separator: " ")
+
+        SectionCard {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("What it sells for, grade by grade")
+                        .font(.heading)
+                    Text("With what each grade earns after the \(CardLogic.formatMoney(store.state.settings.fee)) fee and the card\u{2019}s price as it is")
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                }
+                Spacer()
+            }
+
+            if rows.isEmpty {
+                Text("No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
+                    .font(.reading)
+                    .foregroundStyle(AppColors.muted)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        valueLadderRow(row)
+                    }
+                }
+            }
+
+            gradingVerdict(card)
+
+            if !query.isEmpty,
+               let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+               let ebayURL = URL(string: "https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=\(encoded)"),
+               let psaURL = URL(string: "https://www.psacard.com/auctionprices/search?q=\(encoded)") {
+                Divider()
+                HStack(spacing: 14) {
+                    Link(destination: ebayURL) {
+                        Label("Sold on eBay", systemImage: "arrow.up.right.square")
+                            .font(.note.weight(.medium))
+                    }
+                    Link(destination: psaURL) {
+                        Label("PSA auction prices", systemImage: "chart.line.uptrend.xyaxis")
+                            .font(.note.weight(.medium))
+                    }
+                    Spacer()
+                }
+                .foregroundStyle(AppColors.accent)
+            }
+
+            if !card.priceProduct.isEmpty {
+                Text("Source: \(card.priceProduct.replacingOccurrences(of: "price guide: ", with: ""))")
+                    .font(.fine)
+                    .foregroundStyle(AppColors.muted)
+            }
+        }
+    }
+
+    /// What the server concludes about grading this card, in its own figures.
+    @ViewBuilder
+    private func gradingVerdict(_ card: Card) -> some View {
+        if card.worthGrading, let gain = card.gradingGainAmount {
+            NoticeBanner(
+                text: "Worth grading: \(CollectorStyle.signedMoney(gain)) after the fee"
+                    + (card.judgedGrade.isEmpty ? "" : " at PSA \(card.judgedGrade)"),
+                tone: .good
+            )
+        } else if card.longShot, let gain = card.longGainAmount {
+            NoticeBanner(
+                text: "Pays only in a top grade: \(CollectorStyle.signedMoney(gain)) after the fee"
+                    + (card.longGrade.isEmpty ? "" : " at PSA \(card.longGrade)"),
+                tone: .gold
+            )
+        } else if !card.gradingNote.isEmpty {
+            NoticeBanner(text: "Grading: \(card.gradingNote)", tone: .neutral)
+        }
+    }
+
+    private func valueLadderRow(_ row: LadderRow) -> some View {
+        // (the grade that the card is judged at is the accent, the one it only pays in is gold)
+        let highlight: BadgeTone? = {
+            if row.isJudged { return .accent }
+            if row.isLong { return .gold }
+            return nil
+        }()
+        let price = CardLogic.amount(row.price)
+        let net = CardLogic.amount(row.net)
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Text(row.label)
+                    .font(.item.weight(highlight != nil ? .bold : .semibold))
+                    .foregroundStyle(row.ruledOut ? AppColors.muted : AppColors.ink)
+                    .frame(width: 62, alignment: .leading)
+
+                if row.isJudged {
+                    PillBadge(text: "Target", tone: .accent, compact: true)
+                } else if row.isLong {
+                    PillBadge(text: "Long shot", tone: .gold, compact: true)
+                }
+
+                if row.ruledOut {
+                    PillBadge(text: "Ruled out", tone: .neutral, compact: true)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Text(price.map(CardLogic.formatMoney) ?? "\u{2014}")
+                .font(.item.weight(.semibold).monospacedDigit())
+                .foregroundStyle(row.ruledOut ? AppColors.muted : AppColors.ink)
+
+            Group {
+                if let net {
+                    let isPositive = net >= 0
+                    Text(CollectorStyle.signedMoney(net))
+                        .font(.note.weight(highlight != nil ? .bold : .semibold).monospacedDigit())
+                        .foregroundStyle(isPositive ? AppColors.good : AppColors.alert)
+                        .frame(minWidth: 78, alignment: .trailing)
+                } else {
+                    Text(row.isRaw ? "Raw" : "\u{2014}")
+                        .font(.fine.weight(.medium))
+                        .foregroundStyle(AppColors.muted)
+                        .frame(minWidth: 78, alignment: .trailing)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            highlight?.soft ?? AppColors.raisedBackground,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            if let highlight {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(highlight.ring, lineWidth: 1)
+            }
+        }
+    }
+}

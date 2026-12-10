@@ -1,0 +1,552 @@
+import CardGradingKit
+import SwiftUI
+
+// MARK: - Card Showcase Stage
+
+struct CardImageStageView: View {
+    @EnvironmentObject private var store: AppStore
+
+    let card: Card
+    let inspectGeometry: CardInspectGeometry?
+    @Binding var activeStageSide: String
+    @Binding var stageMode: StageOverlayMode
+    let onZoomSide: (String) -> Void
+
+    var body: some View {
+        let hasBack = !card.backFile.isEmpty
+        let hasMeasuredGeometry = inspectGeometry?.measured == true
+            && (inspectGeometry?.width ?? 0) > 0
+            && (inspectGeometry?.height ?? 0) > 0
+
+        VStack(spacing: 12) {
+            // Stage top control strip: Mode Picker + Method Badge + iOS Side Switch
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    #if os(iOS)
+                    if hasBack {
+                        Picker("Side", selection: $activeStageSide) {
+                            Text("Front").tag("front")
+                            Text("Back").tag("back")
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 152)
+                        .environment(\.colorScheme, .dark)
+                    } else {
+                        Text("Front scan")
+                            .font(.note.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.64))
+                    }
+                    #else
+                    Text(hasBack ? "Front and back" : "Front")
+                        .font(.note.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.64))
+                    #endif
+
+                    Spacer(minLength: 6)
+
+                    if stageMode == .centering, let geom = inspectGeometry, geom.measured {
+                        centeringMethodBadge(geom)
+                    }
+                }
+
+                // Stage Overlay Mode Picker
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(StageOverlayMode.allCases) { mode in
+                            let isSelected = (stageMode == mode)
+                            let isDisabled = (mode == .centering && !hasMeasuredGeometry)
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    stageMode = mode
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: mode.systemImage)
+                                        .font(.fine.weight(.semibold))
+                                    Text(mode.label)
+                                        .font(.note.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                // (the chosen one is the stage turned round: light, with dark words)
+                                .background(
+                                    isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(
+                                    isSelected
+                                        ? AppColors.stageBackground
+                                        : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.74))
+                                )
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isDisabled)
+                            .help(isDisabled ? "Centring border geometry not measured yet" : "Switch stage view to \(mode.label)")
+                        }
+                    }
+                }
+            }
+
+            // Stage artwork presentation
+            #if os(macOS)
+            HStack(alignment: .center, spacing: 16) {
+                stageImagePanel(
+                    side: "front",
+                    path: card.frontFile,
+                    geometry: stageMode == .centering ? inspectGeometry : nil,
+                    maxHeight: 380
+                )
+                if hasBack {
+                    stageImagePanel(
+                        side: "back",
+                        path: card.backFile,
+                        geometry: nil,
+                        maxHeight: 380
+                    )
+                }
+            }
+            #else
+            let shownSide = hasBack ? activeStageSide : "front"
+            let shownPath = shownSide == "front" ? card.frontFile : card.backFile
+            stageImagePanel(
+                side: shownSide,
+                path: shownPath,
+                geometry: (shownSide == "front" && stageMode == .centering) ? inspectGeometry : nil,
+                maxHeight: 390
+            )
+            #endif
+
+            HStack {
+                Label("Tap card to zoom full resolution", systemImage: "plus.magnifyingglass")
+                    .font(.fine)
+                    .foregroundStyle(.white.opacity(0.5))
+                Spacer()
+                if !card.dpi.isEmpty {
+                    Text("\(card.dpi) dpi")
+                        .font(.fine.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+        }
+        .padding(18)
+        .background(AppColors.stageBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(AppColors.stageBorder, lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func centeringMethodBadge(_ geom: CardInspectGeometry) -> some View {
+        let methodLabel = geom.methodDisplayLabel ?? "Measured"
+        let confSuffix = (geom.confidence > 0 && geom.confidence < 0.995)
+            ? " \u{00b7} \(Int((geom.confidence * 100).rounded()))%"
+            : ""
+        let icon = switch geom.method.lowercased() {
+        case "universal_frame": "square.dashed"
+        case "reference_aligned": "checkmark.shield"
+        default: "ruler"
+        }
+        // (how the centring was measured, said quietly on the stage)
+        Label(methodLabel + confSuffix, systemImage: icon)
+            .font(.fine.weight(.semibold).monospacedDigit())
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .foregroundStyle(.white.opacity(0.88))
+            .background(Color.white.opacity(0.12), in: Capsule())
+    }
+
+    private func stageImagePanel(
+        side: String,
+        path: String,
+        geometry: CardInspectGeometry?,
+        maxHeight: CGFloat
+    ) -> some View {
+        let ratio: CGFloat? = {
+            guard let g = geometry, g.measured, g.width > 0, g.height > 0 else { return nil }
+            return CGFloat(g.width) / CGFloat(g.height)
+        }()
+
+        return ZStack {
+            Group {
+                if let ratio, let g = geometry, g.measured {
+                    CachedCardImage(
+                        relativePath: path,
+                        width: 960,
+                        version: store.imageVersions[card.cardId] ?? 0,
+                        contentMode: .fit,
+                        darkStage: true
+                    )
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .overlay {
+                        CenteringOverlayShape(geometry: g)
+                    }
+                } else {
+                    CachedCardImage(
+                        relativePath: path,
+                        width: 960,
+                        version: store.imageVersions[card.cardId] ?? 0,
+                        contentMode: .fit,
+                        darkStage: true
+                    )
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 8)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: maxHeight)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !path.isEmpty { onZoomSide(side) }
+        }
+        .overlay(alignment: .bottomLeading) {
+            Text(side.capitalized)
+                .font(.fine.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.black.opacity(0.52), in: Capsule())
+                .padding(6)
+        }
+    }
+}
+
+// MARK: - 4-Corner Loupe Grid
+
+struct CardCornerLoupeSectionView: View {
+    @EnvironmentObject private var store: AppStore
+
+    let card: Card
+    @Binding var loupeSide: String
+    let onZoomCorner: (CornerPosition) -> Void
+
+    var body: some View {
+        let hasBack = !card.backFile.isEmpty
+        let effectiveSide = (loupeSide == "back" && hasBack) ? "back" : "front"
+        let corners: [CornerPosition] = [.tl, .tr, .bl, .br]
+        let version = store.imageVersions[card.cardId] ?? 0
+
+        SectionCard {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Corners, up close")
+                        .font(.heading)
+                    let stats = [
+                        card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
+                        card.borderMarks.isEmpty ? nil : "Border marks \(card.borderMarks) mm",
+                    ].compactMap { $0 }.joined(separator: " \u{00b7} ")
+                    Text(stats.isEmpty ? "Tap any corner to magnify" : stats)
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                }
+
+                Spacer()
+
+                // How much of the front's corners a scan showed, as the server counted them.
+                if let seenText = CardLogic.cornersSeenText(card) {
+                    PillBadge(
+                        text: seenText,
+                        tone: card.cornersSeen == "4" ? .good : .warn,
+                        systemImage: card.cornersSeen == "4" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        compact: true
+                    )
+                }
+
+                if hasBack {
+                    Picker("Side", selection: $loupeSide) {
+                        Text("Front").tag("front")
+                        Text("Back").tag("back")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 140)
+                }
+            }
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10),
+                ],
+                spacing: 10
+            ) {
+                ForEach(Array(corners.enumerated()), id: \.offset) { _, pos in
+                    Button {
+                        onZoomCorner(pos)
+                    } label: {
+                        ZStack {
+                            AppColors.stageBackground
+                            CachedCornerImage(
+                                cardId: card.cardId,
+                                side: effectiveSide,
+                                corner: pos,
+                                version: version,
+                                contentMode: .fill
+                            )
+                        }
+                        .aspectRatio(1.0, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(alignment: cornerLabelAlignment(pos)) {
+                            Text(pos.shortLabel)
+                                .font(.fine.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.66), in: Capsule())
+                                .padding(8)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Magnify \(pos.label)")
+                }
+            }
+        }
+    }
+
+    private func cornerLabelAlignment(_ pos: CornerPosition) -> Alignment {
+        switch pos {
+        case .tl: .topLeading
+        case .tr: .topTrailing
+        case .bl: .bottomLeading
+        case .br: .bottomTrailing
+        }
+    }
+}
+
+// MARK: - Centring Border Overlay View
+
+struct CenteringOverlayShape: View {
+    let geometry: CardInspectGeometry
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            let imgW = CGFloat(max(1, geometry.width))
+            let imgH = CGFloat(max(1, geometry.height))
+
+            let x1 = max(0, min(w, CGFloat(geometry.left) / imgW * w))
+            let x2 = max(x1, min(w, CGFloat(geometry.width - geometry.right) / imgW * w))
+            let y1 = max(0, min(h, CGFloat(geometry.top) / imgH * h))
+            let y2 = max(y1, min(h, CGFloat(geometry.height - geometry.bottom) / imgH * h))
+
+            let rect = CGRect(x: x1, y: y1, width: max(1, x2 - x1), height: max(1, y2 - y1))
+            // (the green of what is well, as it is in the dark: the lines are drawn on a scan, on the dark stage)
+            let lineColor = Color(hex: 0x40D69D)
+
+            ZStack {
+                // Full-width & full-height subtle guide axes
+                Path { path in
+                    path.move(to: CGPoint(x: x1, y: 0))
+                    path.addLine(to: CGPoint(x: x1, y: h))
+                    path.move(to: CGPoint(x: x2, y: 0))
+                    path.addLine(to: CGPoint(x: x2, y: h))
+                    path.move(to: CGPoint(x: 0, y: y1))
+                    path.addLine(to: CGPoint(x: w, y: y1))
+                    path.move(to: CGPoint(x: 0, y: y2))
+                    path.addLine(to: CGPoint(x: w, y: y2))
+                }
+                .stroke(lineColor.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+
+                // Inner artwork rectangle
+                Rectangle()
+                    .path(in: rect)
+                    .stroke(lineColor, lineWidth: 1.75)
+
+                // L/R and T/B ratio badge at top-center
+                let lRaw = geometry.leftRatio <= 1.0 ? geometry.leftRatio * 100.0 : geometry.leftRatio
+                let tRaw = geometry.topRatio <= 1.0 ? geometry.topRatio * 100.0 : geometry.topRatio
+                let lPct = Int(lRaw.rounded())
+                let rPct = max(0, 100 - lPct)
+                let tPct = Int(tRaw.rounded())
+                let bPct = max(0, 100 - tPct)
+
+                Text("L/R \(lPct)/\(rPct)  \u{00b7}  T/B \(tPct)/\(bPct)")
+                    .font(.fine.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .position(x: w / 2, y: max(16, min(h - 16, y1 + 18)))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Full-Resolution Lightbox & Corner Zoom Sheets
+
+struct ZoomTarget: Identifiable {
+    let side: String
+    var id: String { side }
+}
+
+struct CornerZoomTarget: Identifiable {
+    let corner: CornerPosition
+    var id: String { corner.shortLabel }
+}
+
+struct ZoomableImageSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let relativePath: String
+    let title: String
+    let version: Int
+    let geometry: CardInspectGeometry?
+    let initialShowOverlay: Bool
+
+    @State private var scale: CGFloat = 1.0
+    @State private var baseScale: CGFloat = 1.0
+    @State private var showOverlay: Bool
+
+    init(
+        relativePath: String,
+        title: String,
+        version: Int,
+        geometry: CardInspectGeometry?,
+        initialShowOverlay: Bool
+    ) {
+        self.relativePath = relativePath
+        self.title = title
+        self.version = version
+        self.geometry = geometry
+        self.initialShowOverlay = initialShowOverlay
+        _showOverlay = State(initialValue: initialShowOverlay)
+    }
+
+    var body: some View {
+        let hasGeom = geometry?.measured == true && (geometry?.width ?? 0) > 0 && (geometry?.height ?? 0) > 0
+
+        NavigationStack {
+            ScrollView([.horizontal, .vertical]) {
+                Group {
+                    if showOverlay, let g = geometry, hasGeom {
+                        CachedCardImage(
+                            relativePath: relativePath,
+                            width: nil,
+                            version: version,
+                            contentMode: .fit,
+                            darkStage: true
+                        )
+                        .aspectRatio(CGFloat(g.width) / CGFloat(g.height), contentMode: .fit)
+                        .overlay { CenteringOverlayShape(geometry: g) }
+                    } else {
+                        CachedCardImage(
+                            relativePath: relativePath,
+                            width: nil,
+                            version: version,
+                            contentMode: .fit,
+                            darkStage: true
+                        )
+                    }
+                }
+                .scaleEffect(scale)
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            scale = max(1.0, min(6.0, baseScale * value.magnification))
+                        }
+                        .onEnded { _ in
+                            baseScale = scale
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(duration: 0.25)) {
+                        scale = scale > 1.2 ? 1.0 : 2.5
+                        baseScale = scale
+                    }
+                }
+                .padding(24)
+            }
+            .background(AppColors.stageBackground)
+            .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItemGroup(placement: .automatic) {
+                    if hasGeom {
+                        Button {
+                            showOverlay.toggle()
+                        } label: {
+                            Image(systemName: showOverlay ? "viewfinder.circle.fill" : "viewfinder.circle")
+                        }
+                        .help("Toggle Centring Lines")
+                    }
+                    Button("100%") { withAnimation { scale = 1.0; baseScale = 1.0 } }
+                    Button("200%") { withAnimation { scale = 2.0; baseScale = 2.0 } }
+                    Button("400%") { withAnimation { scale = 4.0; baseScale = 4.0 } }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.escape, modifiers: [])
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 780, idealWidth: 960, minHeight: 740, idealHeight: 900)
+        #endif
+    }
+}
+
+struct CornerZoomSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let cardId: String
+    let title: String
+    let side: String
+    let corner: CornerPosition
+    let version: Int
+
+    @State private var scale: CGFloat = 1.0
+    @State private var baseScale: CGFloat = 1.0
+
+    var body: some View {
+        NavigationStack {
+            ScrollView([.horizontal, .vertical]) {
+                CachedCornerImage(
+                    cardId: cardId,
+                    side: side,
+                    corner: corner,
+                    version: version,
+                    contentMode: .fit
+                )
+                .frame(minWidth: 320, minHeight: 320)
+                .scaleEffect(scale)
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            scale = max(1.0, min(5.0, baseScale * value.magnification))
+                        }
+                        .onEnded { _ in
+                            baseScale = scale
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(duration: 0.25)) {
+                        scale = scale > 1.2 ? 1.0 : 2.5
+                        baseScale = scale
+                    }
+                }
+                .padding(24)
+            }
+            .background(AppColors.stageBackground)
+            .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.escape, modifiers: [])
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 540, idealWidth: 640, minHeight: 540, idealHeight: 640)
+        #endif
+    }
+}
