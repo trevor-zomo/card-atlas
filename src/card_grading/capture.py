@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import csv
 import datetime
 import json
 import os
@@ -44,6 +43,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
+from card_grading import catalogue as catalogue_store
 from card_grading import duplicates, sane_client, scans
 
 _REAL_SUBPROCESS_RUN = subprocess.run
@@ -714,33 +714,19 @@ def catalogue_lock(library: Path):
 def read_catalogue(path: Path) -> tuple[list[str], list[dict]]:
     """The columns and rows of a catalogue; both empty when there is none yet.
 
-    Cells beyond the last column, which a spreadsheet may leave behind, are dropped.
+    Backed by SQLite ``cards.db`` (WAL mode) with transparent auto-migration and external-edit
+    detection against ``cards.csv``. Cells beyond the last column, which a spreadsheet may leave
+    behind, are dropped.
     """
-    if not path.is_file():
-        return [], []
-    with open(path, newline="") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-    for row in rows:
-        row.pop(None, None)
-    return [column for column in reader.fieldnames or [] if column], rows
+    return catalogue_store.read_catalogue(path, lock_fn=catalogue_lock)
 
 
 def write_catalogue(path: Path, columns: list[str], rows: list[dict]) -> None:
-    """Replace a catalogue. It is written beside itself first, so that it is never half written.
+    """Replace a catalogue atomically in SQLite ``cards.db`` and ``cards.csv``.
 
     Columns that rows have and the catalogue does not yet are added to it.
     """
-    columns = list(dict.fromkeys([*columns, *(column for row in rows for column in row if column)]))
-    with catalogue_lock(path.parent):
-        temporary = path.with_suffix(".csv.tmp")
-        with open(temporary, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=columns, restval="", extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(rows)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, path)
+    catalogue_store.write_catalogue(path, columns, rows, lock_fn=catalogue_lock)
 
 
 def keep_original(library: Path, file: str) -> None:

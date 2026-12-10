@@ -16,6 +16,7 @@ import datetime
 import shutil
 from pathlib import Path
 
+from card_grading import catalogue as catalogue_store
 from card_grading import pricedb
 from card_grading.capture import CATALOGUE_FILE, LOCK_FILE, catalogue_lock
 
@@ -31,7 +32,7 @@ class BackupError(Exception):
 def back_up(library: Path, destination: Path) -> tuple[int, int]:
     """Bring the backup of a library in ``destination`` up to date. Returns the files copied and the files in all."""
     library, destination = library.resolve(), destination.expanduser().resolve()
-    if not (library / CATALOGUE_FILE).is_file():
+    if not (library / CATALOGUE_FILE).is_file() and not (library / catalogue_store.CATALOGUE_DB_FILE).is_file():
         raise BackupError(f"{library} has no catalogue: there is nothing to back up")
     if not destination.is_dir():
         raise BackupError(f"Not a folder: {destination}")
@@ -43,8 +44,10 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
     for source in sorted(library.rglob("*")):
         relative = source.relative_to(library)
         if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS
-                or source.name.endswith((".tmp", ".swap", *pricedb.DB_TRANSIENT_SUFFIXES))
-                or source.name == LOCK_FILE or relative in (Path(CATALOGUE_FILE), Path(pricedb.DB_FILE))):
+                or source.name.endswith((".tmp", ".swap", *pricedb.DB_TRANSIENT_SUFFIXES,
+                                         *catalogue_store.DB_TRANSIENT_SUFFIXES))
+                or source.name == LOCK_FILE
+                or relative in (Path(CATALOGUE_FILE), Path(catalogue_store.CATALOGUE_DB_FILE), Path(pricedb.DB_FILE))):
             continue
         total += 1
         copy = target / relative
@@ -74,7 +77,21 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             if db_needed:
                 pricedb.backup_database(db, db_copy)
                 copied += 1
+        cat_db = library / catalogue_store.CATALOGUE_DB_FILE
+        if cat_db.is_file():
+            cat_db_copy = target / catalogue_store.CATALOGUE_DB_FILE
+            cat_db_needed = True
+            if cat_db_copy.is_file():
+                ours, theirs = cat_db.stat(), cat_db_copy.stat()
+                wal = library / (catalogue_store.CATALOGUE_DB_FILE + "-wal")
+                latest = max(ours.st_mtime, wal.stat().st_mtime) if wal.is_file() else ours.st_mtime
+                if ours.st_size == theirs.st_size and latest <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
+                    cat_db_needed = False
+            if cat_db_needed:
+                catalogue_store.backup_database(cat_db, cat_db_copy)
         catalogue = library / CATALOGUE_FILE
+        if not catalogue.is_file() and cat_db.is_file():
+            catalogue_store.export_csv(library)
         total += 1
         copy = target / CATALOGUE_FILE
         copy_needed = True

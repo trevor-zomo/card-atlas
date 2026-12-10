@@ -1,0 +1,466 @@
+"""SQLite-backed card library catalogue with transparent ``cards.csv`` compatibility.
+
+Every library stores its canonical rows in ``<library>/cards.db`` (SQLite WAL mode with
+indexed lookup columns) while keeping ``<library>/cards.csv`` seamlessly in sync:
+
+- Reading an existing ``cards.csv`` auto-migrates into ``cards.db`` on first access.
+- If ``cards.csv`` is edited externally (e.g. in a spreadsheet or test), its ``(mtime_ns, size)``
+  signature change is detected automatically and re-imported into ``cards.db``.
+- Writing updates ``cards.db`` inside an atomic transaction and atomically mirrors ``cards.csv``
+  (unless ``CARD_GRADING_NO_CSV_SYNC=1`` is set for very large libraries, in which case CSV export
+  happens on demand via :func:`export_csv` and during backups).
+- Provides O(1) indexed helpers (:func:`count_cards`, :func:`get_card`, :func:`upsert_card`,
+  :func:`delete_card`) and safe online SQLite backups (:func:`backup_database`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import json
+import os
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+
+CATALOGUE_FILE = "cards.csv"
+CATALOGUE_DB_FILE = "cards.db"
+DB_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal")
+SCHEMA_VERSION = "1"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cards (
+    seq INTEGER PRIMARY KEY,
+    card_id TEXT NOT NULL DEFAULT '',
+    batch TEXT NOT NULL DEFAULT '',
+    player TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    brand TEXT NOT NULL DEFAULT '',
+    card_number TEXT NOT NULL DEFAULT '',
+    triage TEXT NOT NULL DEFAULT '',
+    kept_apart TEXT NOT NULL DEFAULT '',
+    ai_grade TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cards_card_id ON cards(card_id);
+CREATE INDEX IF NOT EXISTS idx_cards_batch ON cards(batch);
+CREATE INDEX IF NOT EXISTS idx_cards_player ON cards(player);
+CREATE INDEX IF NOT EXISTS idx_cards_triage ON cards(triage);
+"""
+
+
+def db_path_for(csv_path: Path) -> Path:
+    """Return the companion SQLite database path for a catalogue CSV path."""
+    path = Path(csv_path)
+    if path.name == CATALOGUE_FILE:
+        return path.with_name(CATALOGUE_DB_FILE)
+    return path.with_suffix(".db")
+
+
+def _csv_sync_enabled(sync_csv: bool | None) -> bool:
+    if sync_csv is not None:
+        return sync_csv
+    return os.environ.get("CARD_GRADING_NO_CSV_SYNC", "").strip().lower() not in ("1", "true", "yes")
+
+
+def _csv_signature(csv_path: Path) -> tuple[int, int] | None:
+    try:
+        st = csv_path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.executescript(_SCHEMA_SQL)
+    return conn
+
+
+def _read_csv_raw(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    if not csv_path.is_file():
+        return [], []
+    with open(csv_path, newline="") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    for row in rows:
+        row.pop(None, None)
+    columns = [column for column in (reader.fieldnames or []) if column]
+    return columns, rows
+
+
+def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict]) -> tuple[int, int]:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = csv_path.with_suffix(".csv.tmp")
+    with open(temporary, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, restval="", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, csv_path)
+    sig = _csv_signature(csv_path)
+    assert sig is not None
+    return sig
+
+
+def _normalize_row(row: dict, columns: list[str]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for col in columns:
+        val = row.get(col, "")
+        normalized[col] = "" if val is None else str(val)
+    return normalized
+
+
+def _row_tuple(seq: int, row: dict[str, str]) -> tuple:
+    return (
+        seq,
+        str(row.get("card_id") or ""),
+        str(row.get("batch") or ""),
+        str(row.get("player") or ""),
+        str(row.get("year") or ""),
+        str(row.get("brand") or ""),
+        str(row.get("card_number") or ""),
+        str(row.get("triage") or ""),
+        str(row.get("kept_apart") or ""),
+        str(row.get("ai_grade") or ""),
+        json.dumps(row, separators=(",", ":"), ensure_ascii=False),
+    )
+
+
+def _get_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    return {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
+
+
+def _replace_db_contents(
+    conn: sqlite3.Connection,
+    columns: list[str],
+    rows: list[dict],
+    csv_sig: tuple[int, int] | None,
+) -> None:
+    norm_rows = [_normalize_row(row, columns) for row in rows]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM cards")
+        conn.executemany(
+            """
+            INSERT INTO cards (
+                seq, card_id, batch, player, year, brand, card_number,
+                triage, kept_apart, ai_grade, data_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [_row_tuple(i, row) for i, row in enumerate(norm_rows)],
+        )
+        meta_items = [
+            ("schema_version", SCHEMA_VERSION),
+            ("columns_json", json.dumps(columns, ensure_ascii=False)),
+            ("csv_mtime_ns", "" if csv_sig is None else str(csv_sig[0])),
+            ("csv_size", "" if csv_sig is None else str(csv_sig[1])),
+        ]
+        conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta_items)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _db_matches_csv(meta: dict[str, str], csv_sig: tuple[int, int] | None) -> bool:
+    if "columns_json" not in meta:
+        return False
+    if csv_sig is None:
+        return True
+    return meta.get("csv_mtime_ns") == str(csv_sig[0]) and meta.get("csv_size") == str(csv_sig[1])
+
+
+def _read_db_rows(conn: sqlite3.Connection, meta: dict[str, str]) -> tuple[list[str], list[dict[str, str]]]:
+    columns = json.loads(meta.get("columns_json") or "[]")
+    rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+    return columns, rows
+
+
+def _ensure_db_synced(
+    csv_path: Path,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+) -> tuple[Path, bool]:
+    """Ensure ``cards.db`` exists and matches ``cards.csv``. Returns ``(db_path, ready)``."""
+    db_path = db_path_for(csv_path)
+    csv_sig = _csv_signature(csv_path)
+
+    if db_path.is_file():
+        try:
+            with contextlib.closing(_connect(db_path)) as conn:
+                meta = _get_meta(conn)
+                if _db_matches_csv(meta, csv_sig):
+                    return db_path, True
+        except sqlite3.Error:
+            pass
+
+    if csv_sig is None:
+        return db_path, db_path.is_file()
+
+    # Import external or freshly created CSV into SQLite under the library lock
+    ctx = lock_fn(csv_path.parent) if lock_fn is not None else contextlib.nullcontext()
+    with ctx:
+        csv_sig = _csv_signature(csv_path)
+        if csv_sig is None:
+            return db_path, db_path.is_file()
+        columns, rows = _read_csv_raw(csv_path)
+        try:
+            with contextlib.closing(_connect(db_path)) as conn:
+                _replace_db_contents(conn, columns, rows, csv_sig)
+            return db_path, True
+        except (OSError, sqlite3.Error):
+            return db_path, False
+
+
+def read_catalogue(
+    csv_path: Path,
+    *,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Read columns and rows from SQLite ``cards.db``, auto-migrating/re-importing ``cards.csv`` if needed."""
+    path = Path(csv_path)
+    db_path = db_path_for(path)
+    csv_sig = _csv_signature(path)
+
+    if db_path.is_file():
+        try:
+            with contextlib.closing(_connect(db_path)) as conn:
+                meta = _get_meta(conn)
+                if _db_matches_csv(meta, csv_sig):
+                    return _read_db_rows(conn, meta)
+        except sqlite3.Error:
+            pass
+
+    if csv_sig is None:
+        return [], []
+
+    columns, rows = _read_csv_raw(path)
+    # Best-effort migration into SQLite (won't fail on read-only directories)
+    ctx = lock_fn(path.parent) if lock_fn is not None else contextlib.nullcontext()
+    try:
+        with ctx:
+            latest_sig = _csv_signature(path)
+            if latest_sig == csv_sig:
+                with contextlib.closing(_connect(db_path)) as conn:
+                    _replace_db_contents(conn, columns, rows, csv_sig)
+    except (OSError, sqlite3.Error):
+        pass
+    return columns, rows
+
+
+def write_catalogue(
+    csv_path: Path,
+    columns: list[str],
+    rows: list[dict],
+    *,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+    sync_csv: bool | None = None,
+) -> None:
+    """Atomically write the catalogue to SQLite ``cards.db`` and (by default) mirror ``cards.csv``."""
+    path = Path(csv_path)
+    merged_columns = list(dict.fromkeys([*columns, *(column for row in rows for column in row if column)]))
+    do_csv = _csv_sync_enabled(sync_csv)
+    db_path = db_path_for(path)
+
+    ctx = lock_fn(path.parent) if lock_fn is not None else contextlib.nullcontext()
+    with ctx:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        csv_sig = _write_csv_atomic(path, merged_columns, rows) if do_csv else None
+        with contextlib.closing(_connect(db_path)) as conn:
+            _replace_db_contents(conn, merged_columns, rows, csv_sig)
+
+
+def export_csv(
+    library: Path,
+    *,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+) -> Path:
+    """Export the current SQLite catalogue to ``<library>/cards.csv`` and record its signature."""
+    csv_path = Path(library) / CATALOGUE_FILE
+    db_path = db_path_for(csv_path)
+    ctx = lock_fn(Path(library)) if lock_fn is not None else contextlib.nullcontext()
+    with ctx:
+        columns, rows = read_catalogue(csv_path)
+        sig = _write_csv_atomic(csv_path, columns, rows)
+        if db_path.is_file():
+            with contextlib.closing(_connect(db_path)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    [("csv_mtime_ns", str(sig[0])), ("csv_size", str(sig[1]))],
+                )
+                conn.execute("COMMIT")
+    return csv_path
+
+
+def count_cards(
+    library: Path,
+    *,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+) -> int:
+    """Return the total number of cards in ``library`` via O(1) SQLite ``COUNT(*)``."""
+    csv_path = Path(library) / CATALOGUE_FILE
+    db_path, ready = _ensure_db_synced(csv_path, lock_fn=lock_fn)
+    if ready and db_path.is_file():
+        with contextlib.closing(_connect(db_path)) as conn:
+            row = conn.execute("SELECT COUNT(*) FROM cards").fetchone()
+            return int(row[0]) if row else 0
+    return len(_read_csv_raw(csv_path)[1])
+
+
+def get_card(
+    library: Path,
+    card_id: str,
+    *,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+) -> dict[str, str] | None:
+    """Fetch a single card row by ``card_id`` using the SQLite ``card_id`` index."""
+    csv_path = Path(library) / CATALOGUE_FILE
+    db_path, ready = _ensure_db_synced(csv_path, lock_fn=lock_fn)
+    if ready and db_path.is_file():
+        with contextlib.closing(_connect(db_path)) as conn:
+            hit = conn.execute("SELECT data_json FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
+            return json.loads(hit[0]) if hit else None
+    for row in _read_csv_raw(csv_path)[1]:
+        if row.get("card_id") == card_id:
+            return row
+    return None
+
+
+def upsert_card(
+    library: Path,
+    row: dict,
+    *,
+    columns: list[str] | None = None,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+    sync_csv: bool | None = None,
+) -> dict[str, str]:
+    """Update an existing card row in place (by ``card_id``) or append a new one atomically."""
+    csv_path = Path(library) / CATALOGUE_FILE
+    db_path = db_path_for(csv_path)
+    do_csv = _csv_sync_enabled(sync_csv)
+    card_id = str(row.get("card_id") or "")
+
+    ctx = lock_fn(Path(library)) if lock_fn is not None else contextlib.nullcontext()
+    with ctx:
+        _ensure_db_synced(csv_path)
+        with contextlib.closing(_connect(db_path)) as conn:
+            meta = _get_meta(conn)
+            existing_cols: list[str] = json.loads(meta.get("columns_json") or "[]")
+            new_cols = list(dict.fromkeys([
+                *existing_cols,
+                *(columns or []),
+                *(col for col in row if col),
+            ]))
+            norm = _normalize_row(row, new_cols)
+            existing = conn.execute("SELECT seq FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if existing is not None:
+                    seq = int(existing[0])
+                    conn.execute(
+                        """
+                        UPDATE cards SET
+                            card_id=?, batch=?, player=?, year=?, brand=?, card_number=?,
+                            triage=?, kept_apart=?, ai_grade=?, data_json=?
+                        WHERE seq=?
+                        """,
+                        (*_row_tuple(seq, norm)[1:], seq),
+                    )
+                else:
+                    max_seq = conn.execute("SELECT COALESCE(MAX(seq), -1) FROM cards").fetchone()[0]
+                    seq = int(max_seq) + 1
+                    conn.execute(
+                        """
+                        INSERT INTO cards (
+                            seq, card_id, batch, player, year, brand, card_number,
+                            triage, kept_apart, ai_grade, data_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        _row_tuple(seq, norm),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    ("columns_json", json.dumps(new_cols, ensure_ascii=False)),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+            if do_csv:
+                all_rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+                sig = _write_csv_atomic(csv_path, new_cols, all_rows)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    [("csv_mtime_ns", str(sig[0])), ("csv_size", str(sig[1]))],
+                )
+                conn.execute("COMMIT")
+            return norm
+
+
+def delete_card(
+    library: Path,
+    card_id: str,
+    *,
+    lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
+    sync_csv: bool | None = None,
+) -> bool:
+    """Delete a card row by ``card_id``. Returns ``True`` if a row was removed."""
+    csv_path = Path(library) / CATALOGUE_FILE
+    db_path = db_path_for(csv_path)
+    do_csv = _csv_sync_enabled(sync_csv)
+
+    ctx = lock_fn(Path(library)) if lock_fn is not None else contextlib.nullcontext()
+    with ctx:
+        _ensure_db_synced(csv_path)
+        if not db_path.is_file():
+            return False
+        with contextlib.closing(_connect(db_path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM cards WHERE card_id = ?", (card_id,))
+                deleted = cur.rowcount > 0
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            if deleted and do_csv:
+                meta = _get_meta(conn)
+                cols = json.loads(meta.get("columns_json") or "[]")
+                all_rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+                sig = _write_csv_atomic(csv_path, cols, all_rows)
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    [("csv_mtime_ns", str(sig[0])), ("csv_size", str(sig[1]))],
+                )
+                conn.execute("COMMIT")
+            return deleted
+
+
+def backup_database(source: Path, destination: Path) -> None:
+    """Safely back up a live WAL SQLite catalogue database using SQLite's online backup API."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_suffix(".db.tmp")
+    if tmp.exists():
+        tmp.unlink()
+    try:
+        with contextlib.closing(sqlite3.connect(str(source), timeout=10.0)) as src_conn:
+            with contextlib.closing(sqlite3.connect(str(tmp))) as dst_conn:
+                src_conn.backup(dst_conn)
+        os.replace(tmp, destination)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
