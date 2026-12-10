@@ -787,9 +787,17 @@ class PipelineMixin:
         return self.start(name, work, writes_catalogue=False)
 
     def ai_grade_batch(self, options: dict) -> dict:
-        """Have the AI grader grade the cards of one box, or of all: those without a grade, or all with ``redo``."""
+        """Have the AI grader grade the cards of one box, specific ``card_ids``, or all."""
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
+        raw_ids = options.get("card_ids")
+        wanted_ids: set[str] | None = None
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise ApiError("card_ids: a non-empty list of card IDs")
+            wanted_ids = {str(cid).strip() for cid in raw_ids if str(cid).strip()}
+            if not wanted_ids:
+                raise ApiError("card_ids: a non-empty list of card IDs")
 
         def work(job: Job) -> str:
             job.stoppable = True
@@ -799,9 +807,14 @@ class PipelineMixin:
             _, rows = read_catalogue(self.library)
             scoped = [row for row in rows
                       if (batch is None or row["batch"] == batch)
+                      and (wanted_ids is None or row["card_id"] in wanted_ids)
                       and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
                       and row.get("front_file") and (self.library / row["front_file"]).is_file()]
-            todo = scoped if redo else [row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))]
+            todo = (
+                scoped
+                if (redo or wanted_ids is not None)
+                else [row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))]
+            )
             if not todo:
                 return "Every scanned card has an AI grade already"
             job.say(f"AI grading {cards_of(len(todo))} ...")
@@ -816,7 +829,11 @@ class PipelineMixin:
             stopped = "Stopped: the grades so far are saved. " if job.stop.is_set() else ""
             return f"{stopped}{graded} of {cards_of(len(todo))} AI graded"
 
-        name = f"AI grade ({batch})" if batch else "AI grade"
+        name = (
+            f"AI grade ({len(wanted_ids)} selected)"
+            if wanted_ids is not None
+            else (f"AI grade ({batch})" if batch else "AI grade")
+        )
         return self.start(name, work, writes_catalogue=False)
 
     def prices(self, options: dict) -> dict:

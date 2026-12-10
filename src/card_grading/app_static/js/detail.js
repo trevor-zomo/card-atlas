@@ -28,10 +28,31 @@ function step(by) {
   const nextId = list[index + by];
   if (index >= 0 && nextId) openDetail(nextId, list);
 }
+let lbZoom = 1, lbX = 0, lbY = 0, lbDragging = false, lbMoved = false, lbStartX = 0, lbStartY = 0;
+
+function applyLightboxTransform() {
+  const img = $("lightboximg");
+  const stage = $("lightboxstage");
+  const label = $("lb-zoom");
+  if (!img || !stage) return;
+  if (lbZoom <= 1) { lbZoom = 1; lbX = 0; lbY = 0; }
+  img.style.transform = `translate(${lbX}px, ${lbY}px) scale(${lbZoom})`;
+  stage.classList.toggle("zoomed", lbZoom > 1);
+  if (label) label.textContent = `${Math.round(lbZoom * 100)}%`;
+}
+
+function setLightboxZoom(next) {
+  lbZoom = Math.max(1, Math.min(6, Math.round(next * 4) / 4));
+  if (lbZoom <= 1) { lbX = 0; lbY = 0; }
+  applyLightboxTransform();
+}
+
 function openLightbox(src, caption) {
+  lbZoom = 1; lbX = 0; lbY = 0; lbDragging = false;
   $("lightboximg").src = src;
   $("lightboximg").alt = caption || "";
   $("lightboxcap").textContent = caption || "";
+  applyLightboxTransform();
   $("lightbox").showModal();
 }
 function resetDeleteButton() {
@@ -62,15 +83,21 @@ async function deleteSelected() {
   }
 }
 
-async function setTriage(cardId, value) {
+async function setTriage(cardId, value, fromDetail = false) {
   const card = (state.cards || []).find(c => c.card_id === cardId);
   const prev = card ? (card.triage || "") : "";
   if (card) { card.triage = value; render(); }
-  $("saved").textContent = "Saving ...";
+  if (selected === cardId) $("saved").textContent = "Saving ...";
   try {
     await api("/api/triage", { card_ids: [cardId], triage: value });
     if (selected === cardId) $("saved").textContent = value ? triageLabel(value) : "Cleared";
+    const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
     await refresh();
+    if (shouldAdvance) {
+      const list = detailList.length ? detailList : view.map(c => c.card_id);
+      const idx = list.indexOf(cardId);
+      if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list);
+    }
   } catch (error) {
     if (card) { card.triage = prev; render(); }
     if (selected === cardId) $("saved").textContent = "Not saved";
@@ -488,17 +515,19 @@ function fillDetail(fields) {
 
   // Quick Triage Bar
   const curTriage = card.triage || "";
+  if ($("autonext")) $("autonext").checked = autoNext;
   $("triagebar").replaceChildren(...TRIAGE_OPTIONS.map(opt => {
     const btn = h("button", {
       type: "button",
       className: "tbtn" + (opt.value ? " t-" + opt.value : ""),
       disabled: opt.value === "" && !curTriage,
-      onclick: () => setTriage(card.card_id, opt.value === curTriage && opt.value ? "" : opt.value)
+      onclick: () => setTriage(card.card_id, opt.value === curTriage && opt.value ? "" : opt.value, true)
     }, opt.label);
     btn.setAttribute("aria-pressed", String(opt.value !== "" && curTriage === opt.value));
     return btn;
   }));
 
+  const hasVisualDup = renderDuplicateCompare(card);
   renderLoupe(card);
   renderCenteringBars(card);
   renderAiPanel(card);
@@ -537,7 +566,7 @@ function fillDetail(fields) {
     closerLook(card) ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the other long edge first"
       + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
-    card.same_as ? sameNotice(card) : "");
+    card.same_as && !hasVisualDup ? sameNotice(card) : "");
 
   $("grades").replaceChildren(...Array.from({ length: 10 }, (_, i) => String(i + 1)).map(grade =>
     h("button", { type: "button", className: card.own_grade === grade ? "on" : "", onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
@@ -545,6 +574,53 @@ function fillDetail(fields) {
 
   for (const input of document.querySelectorAll("#detail [data-field]"))
     if (fields || document.activeElement !== input) input.value = card[input.dataset.field] || (input.dataset.field === "status" ? "ok" : "");
+}
+
+function renderDuplicateCompare(card) {
+  const panel = $("dup-compare");
+  if (!panel) return false;
+  if (!card.same_as) { panel.hidden = true; return false; }
+  const other = (state.cards || []).find(c => c.card_id === card.same_as);
+  if (!other) { panel.hidden = true; return false; }
+  panel.hidden = false;
+
+  const sideBox = (label, item) => h("div", { className: "dup-side" },
+    item.front_file
+      ? h("img", {
+          className: "dup-thumb", alt: label,
+          src: imageUrl(item, "front", 500),
+          title: "Click to inspect full resolution",
+          onclick: () => openLightbox(imageUrl(item, "front"), `${label}: ${nice(item.player) || item.card_id}`)
+        })
+      : h("div", { className: "dup-thumb" }, "No front scan"),
+    h("div", { className: "dup-meta" },
+      h("b", {}, `${label} (${item.card_id})`),
+      [item.batch, item.dpi && `${item.dpi} dpi`, item.ai_grade && `AI ${item.ai_grade}`, item.scanned_at && scannedAt(item)].filter(Boolean).join(" \u00b7 ")));
+
+  const statusText = card.duplicate === "rescan"
+    ? "Marked as rescan (hidden from library)"
+    : card.duplicate === "copy"
+      ? "Marked as 2nd copy (both kept)"
+      : "Possible duplicate — compare scans side-by-side";
+
+  const actions = card.duplicate
+    ? [
+        h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "" }) }, "Undo decision"),
+        h("button", { type: "button", className: "small ghost", onclick: () => openDetail(other.card_id) }, "Open matched card")
+      ]
+    : [
+        h("button", { type: "button", className: "small primary", onclick: () => save({ duplicate: "rescan" }) }, "Same cardboard (rescan)"),
+        h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "copy" }) }, "2nd copy (keep both)"),
+        h("button", { type: "button", className: "small ghost", onclick: () => openDetail(other.card_id) }, "Open matched card")
+      ];
+
+  panel.replaceChildren(
+    h("div", { className: "icard-head", style: "margin-bottom:0" },
+      h("span", { className: "icard-title" }, "Duplicate comparison"),
+      h("span", { className: "muted", style: "font-size:12px" }, statusText)),
+    h("div", { className: "dup-grid" }, sideBox("This card", card), sideBox("Matched card", other)),
+    h("div", { className: "dup-actions" }, ...actions));
+  return true;
 }
 
 function sameNotice(card) {

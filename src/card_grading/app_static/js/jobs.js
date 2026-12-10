@@ -304,9 +304,53 @@ for (const button of document.querySelectorAll("#tabs button")) button.onclick =
 $("missingclose").onclick = () => $("missing").close();
 $("lightboxclose").onclick = () => $("lightbox").close();
 $("lightbox").addEventListener("click", event => { if (event.target === $("lightbox")) $("lightbox").close(); });
+$("lb-in").onclick = () => setLightboxZoom(lbZoom + 0.5);
+$("lb-out").onclick = () => setLightboxZoom(lbZoom - 0.5);
+$("lb-fit").onclick = () => setLightboxZoom(1);
+$("lightboxstage").addEventListener("wheel", event => {
+  event.preventDefault();
+  setLightboxZoom(lbZoom + (event.deltaY < 0 ? 0.35 : -0.35));
+}, { passive: false });
+$("lightboxstage").addEventListener("pointerdown", event => {
+  if (event.button !== 0) return;
+  lbMoved = false;
+  if (lbZoom <= 1) return;
+  lbDragging = true;
+  lbStartX = event.clientX - lbX;
+  lbStartY = event.clientY - lbY;
+  $("lightboxstage").classList.add("dragging");
+  $("lightboxstage").setPointerCapture(event.pointerId);
+});
+$("lightboxstage").addEventListener("pointermove", event => {
+  if (!lbDragging) return;
+  lbMoved = true;
+  lbX = event.clientX - lbStartX;
+  lbY = event.clientY - lbStartY;
+  applyLightboxTransform();
+});
+$("lightboxstage").addEventListener("pointerup", event => {
+  if (lbDragging) {
+    lbDragging = false;
+    $("lightboxstage").classList.remove("dragging");
+    try { $("lightboxstage").releasePointerCapture(event.pointerId); } catch {}
+  }
+  if (!lbMoved) setLightboxZoom(lbZoom > 1 ? 1 : 2.5);
+});
 $("remeasure").onclick = remeasureCard;
 
-for (const id of ["search", "fbatch", "filter", "sort"]) $(id).addEventListener("input", () => { shown = PAGE; renderGrid(); });
+for (const btn of document.querySelectorAll("#viewmode button"))
+  btn.onclick = () => setDisplayMode(btn.dataset.mode);
+$("selecttoggle").onclick = () => toggleSelectMode();
+$("autonext").addEventListener("change", () => {
+  autoNext = $("autonext").checked;
+  store("autonext", autoNext ? "1" : "0");
+});
+
+$("search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { shown = PAGE; renderGrid(); }, 140);
+});
+for (const id of ["fbatch", "filter", "sort"]) $(id).addEventListener("input", () => { shown = PAGE; renderGrid(); });
 $("more").onclick = () => { shown += PAGE; renderGrid(); };
 $("close").onclick = $("shade").onclick = closeDetail;
 $("prev").onclick = () => step(-1);
@@ -315,14 +359,36 @@ for (const input of document.querySelectorAll("#detail [data-field]"))
   input.addEventListener("change", () => { const card = current(); if (card && (card[input.dataset.field] || "") !== input.value.trim()) save({ [input.dataset.field]: input.value }); });
 
 document.addEventListener("keydown", event => {
-  if ($("lightbox").open || $("missing").open) return;
+  if ($("lightbox").open) {
+    if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(lbZoom + 0.5); }
+    else if (event.key === "-") { event.preventDefault(); setLightboxZoom(lbZoom - 0.5); }
+    else if (event.key === "0") { event.preventDefault(); setLightboxZoom(1); }
+    return;
+  }
+  if ($("missing").open) return;
   if (!selected || event.metaKey || event.ctrlKey || event.altKey) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (event.key === "Escape") typing ? document.activeElement.blur() : closeDetail();
   else if (typing) return;
-  else if (event.key === "ArrowLeft") step(-1);
-  else if (event.key === "ArrowRight") step(1);
+  else if (event.key === "ArrowLeft" || event.key === "k") step(-1);
+  else if (event.key === "ArrowRight" || event.key === "j") step(1);
   else if (/^[0-9]$/.test(event.key)) save({ own_grade: event.key === "0" ? "10" : event.key });
+  else if (event.key === "s" || event.key === "e" || event.key === "p") {
+    const map = { s: "submit", e: "evaluate", p: "pass" };
+    const card = current();
+    if (!card) return;
+    const nextVal = card.triage === map[event.key] ? "" : map[event.key];
+    setTriage(card.card_id, nextVal, true);
+  } else if (event.key === "c") {
+    setStageMode(stageMode === "centering" ? "card" : "centering");
+  } else if (event.key === "f") {
+    const card = current();
+    if (card && card.front_file && card.back_file) {
+      loupeSide = loupeSide === "front" ? "back" : "front";
+      lastLoupeKey = "";
+      renderLoupe(card);
+    }
+  }
 });
 
 refresh().then(() => {
@@ -330,8 +396,9 @@ refresh().then(() => {
   $("folder").value = remember("folder", "");
   $("resolution").value = remember("resolution", String(state.defaults.resolution || 300));
   updateScanMode();
-  // (a tab can be named in the address: /#tools)
-  showTab(TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : remember("tab", "scan"));
+  // (a tab can be named in the address: /#tools; default to Home when cards exist)
+  const fallbackTab = (state.cards || []).length ? "home" : "scan";
+  showTab(TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : remember("tab", fallbackTab));
   pollTimer = setTimeout(tick, 1000);
 }).catch(error => { toast(error.message); pollTimer = setTimeout(tick, 5000); });
 window.addEventListener("hashchange", () => { if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1)); });

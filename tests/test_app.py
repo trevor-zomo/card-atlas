@@ -856,6 +856,7 @@ def test_static_assets_and_traversal_guard(server):
     for asset, mime in (
         ("/static/styles.css", "text/css"),
         ("/static/js/core.js", "application/javascript"),
+        ("/static/js/home.js", "application/javascript"),
         ("/static/js/views.js", "application/javascript"),
         ("/static/js/detail.js", "application/javascript"),
         ("/static/js/jobs.js", "application/javascript"),
@@ -1546,6 +1547,14 @@ def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library
     job = wait_for_job(server, "work")
     assert job["state"] == "done" and job["message"] == "2 of 3 cards AI graded"
     assert job["problem"] == "1 card could not be graded (box01-0002: AI grader failed (HTTP 500))"
+
+    # selected card_ids scopes AI grading to just those cards (and rejects empty lists)
+    assert call(server + "/api/ai_grade", {"card_ids": []})[0] == 400
+    sent.clear()
+    assert call(server + "/api/ai_grade", {"card_ids": ["box01-0001"]})[0] == 200
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done" and job["message"] == "1 of 1 card AI graded"
+    assert sent == ["box01-0001_front.jpg"]
 
 
 def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(server, library, tmp_path,

@@ -12,7 +12,7 @@ function svgEl(tag, attrs) {
 
 const RARITIES = ["Common", "Uncommon", "Rare", "Very rare", "One of a kind"];
 const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error card", "Duplicate"];
-const TABS = ["scan", "cards", "sets", "tools"];
+const TABS = ["home", "scan", "cards", "sets", "tools"];
 const TRIAGE_OPTIONS = [
   { value: "evaluate", label: "Evaluate" },
   { value: "submit", label: "PSA Submit" },
@@ -41,6 +41,12 @@ let detailList = [];
 let activeSet = null;
 let shown = PAGE;
 let selected = null;
+let displayMode = remember("viewmode", "grid") === "table" ? "table" : "grid";
+let selectMode = false;
+const selectedIds = new Set();
+let lastSelectedId = null;
+let autoNext = remember("autonext", "0") === "1";
+let searchTimer = null;
 let lastSidesKey = "";
 let lastLoupeKey = "";
 let loupeSide = "front";
@@ -60,15 +66,15 @@ let graderAsked = 0, graderAsking = false;
 let aiGradingCard = false;
 
 function showTab(name) {
-  name = TABS.includes(name) ? name : "scan";
+  name = TABS.includes(name) ? name : "home";
   store("tab", name);
   if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
   for (const panel of document.querySelectorAll(".view")) panel.hidden = panel.id !== "view-" + name;
   for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
   if (name === "scan" && state.scanner && !scannersLoaded) loadScanners(false);
   // what is known of the card reader is from the last look at it: look again when that was a while ago
-  if ((name === "scan" || name === "tools") && state.reader && Date.now() - readerAsked > 30000) checkReader(false);
-  if (name === "tools" && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
+  if ((name === "home" || name === "scan" || name === "tools") && state.reader && Date.now() - readerAsked > 30000) checkReader(false);
+  if ((name === "home" || name === "tools") && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
   window.scrollTo(0, 0);
 }
 function showCards(filter, search = "", batch = "", sort, setFilter = null) {
@@ -115,7 +121,7 @@ const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("
 const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${turns[card.card_id] || 0}`;
 const STAGE_MODES = [
   { key: "card", label: "Card" },
-  { key: "centering", label: "Centring" }
+  { key: "centering", label: "Centering" }
 ];
 
 // ---- card helpers ----
@@ -159,6 +165,7 @@ const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA Submit", pass: 
 const closerLook = card => !!card.closer_look;
 // what grading the card could earn: as it is judged when that is enough, else as its long shot
 const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
+const expectedNet = card => card.ai_ev && card.ai_ev.expected_net != null ? Number(card.ai_ev.expected_net) : gain(card);
 const loadOf = card => card.batch + "|" + (card.scanned_at || "");
 const scannedAt = card => (card.scanned_at || "").slice(0, 10) === new Date().toLocaleDateString("sv")
   ? "today " + (card.scanned_at || "").slice(11, 16)
@@ -238,6 +245,7 @@ function renderGrader() {
   $("gradertext").title = [g.detail, g.checked_at && "checked " + g.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
   $("gradercheck").disabled = graderAsking;
   renderPipeline();
+  if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
 }
 // Ask the card reader whether it is there (the server asks; it takes a moment when the reader is gone)
 async function checkReader(notifyUser) {
@@ -270,6 +278,7 @@ function renderReader() {
     $("readercheck" + suffix).disabled = readerAsking;
   }
   renderPipeline();
+  if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
 }
 // Cards that were measured before the corners of the front were counted: their grade may rest on what no scan showed
 function renderStale() {
