@@ -18,7 +18,7 @@ for arg in "$@"; do
 done
 
 echo "==> Packaging CardGrading backend source..."
-TMP_TAR="$(mktemp /tmp/card-grading-src.XXXXXX.tar.gz)"
+TMP_TAR="$(mktemp /tmp/card-grading-src.XXXXXX)"
 trap 'rm -f "$TMP_TAR"' EXIT
 tar -C "$REPO_DIR" \
   --exclude='__pycache__' \

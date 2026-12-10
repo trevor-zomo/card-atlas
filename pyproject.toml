@@ -38,7 +38,7 @@ card-grading-assess = "card_grading.assess:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-card_grading = ["app_static/*"]
+card_grading = ["app_static/*", "app_static/js/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
