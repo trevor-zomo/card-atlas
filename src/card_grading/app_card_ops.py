@@ -1,0 +1,544 @@
+"""Card image serving, inspection, single-card mutations, and bulk triage/duplicate actions."""
+
+from __future__ import annotations
+
+import csv
+import datetime
+import io
+from http import HTTPStatus
+from pathlib import Path
+
+from PIL import Image
+
+from card_grading import capture, duplicates, grader, identify, prices
+from card_grading.app_cards import (
+    CODE_FIELDS,
+    CORNER_CROP_FRACTION,
+    EDITABLE_FIELDS,
+    KEPT_APART_COLUMN,
+    SUBMISSION_COLUMNS,
+    TRIAGE_COLUMN,
+    card_view,
+    clean_field,
+    finest_scans,
+    load_places,
+    measure_centering,
+    same_card,
+    sides_changed,
+)
+from card_grading.app_settings import (
+    GRADER_URL,
+    MAX_FIELD_LENGTH,
+    THUMBNAIL_CACHE_SIZE,
+    ApiError,
+    _safe_card_id,
+    read_catalogue,
+    write_catalogue,
+)
+from card_grading.centering import Centering, scan_start
+from card_grading.centering import measure_centering as measure_centering_of
+
+
+class CardOpsMixin:
+    """Mixin for image serving, card inspection, and single/bulk card edits on ``CardApp``."""
+
+    def image(self, relative: str, width: int | None) -> tuple[bytes, str]:
+        """An image of the library (made ``width`` pixels wide at most), and a tag that changes when the file does."""
+        images = (self.library / "images").resolve()
+        path = (self.library / relative).resolve()
+        if not path.is_relative_to(images) or path.suffix.lower() != ".jpg" or not path.is_file():
+            raise ApiError("No such image", HTTPStatus.NOT_FOUND)
+        tag = f'"{path.stat().st_mtime_ns}-{width or 0}"'
+        if not width:
+            return path.read_bytes(), tag
+        key = (str(path), tag)
+        with self._thumbnails_lock:
+            cached = self._thumbnails.get(key)
+        if cached is not None:
+            return cached, tag
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            image.thumbnail((width, width * 3))
+            buffer = io.BytesIO()
+            image.save(buffer, "JPEG", quality=85)
+        data = buffer.getvalue()
+        with self._thumbnails_lock:
+            if len(self._thumbnails) >= THUMBNAIL_CACHE_SIZE:
+                self._thumbnails.clear()
+            self._thumbnails[key] = data
+        return data, tag
+
+    def corner_image(self, card_id: str, side: str, corner: str) -> tuple[bytes, str]:
+        """A crisp 22% square corner loupe crop from a card's full-res image, ETag-cached."""
+        if side not in ("front", "back"):
+            raise ApiError("side: front or back")
+        if corner not in ("tl", "tr", "bl", "br"):
+            raise ApiError("corner: tl, tr, bl or br")
+        _, rows = read_catalogue(self.library)
+        row = next((other for other in rows if other["card_id"] == card_id), None)
+        if row is None:
+            raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+        relative = row.get(f"{side}_file") or ""
+        if not relative:
+            raise ApiError(f"Card {card_id} has no {side} image", HTTPStatus.NOT_FOUND)
+        images = (self.library / "images").resolve()
+        path = (self.library / relative).resolve()
+        if not path.is_relative_to(images) or not path.is_file():
+            raise ApiError("No such image", HTTPStatus.NOT_FOUND)
+        tag = f'"{path.stat().st_mtime_ns}-corner-{corner}"'
+        key = (str(path), tag)
+        with self._thumbnails_lock:
+            cached = self._thumbnails.get(key)
+        if cached is not None:
+            return cached, tag
+        with Image.open(path) as image:
+            rgb = image.convert("RGB")
+            w, h = rgb.size
+            size = max(1, min(w, h, round(min(w, h) * CORNER_CROP_FRACTION)))
+            boxes = {
+                "tl": (0, 0, size, size),
+                "tr": (w - size, 0, w, size),
+                "bl": (0, h - size, size, h),
+                "br": (w - size, h - size, w, h),
+            }
+            crop = rgb.crop(boxes[corner])
+            buffer = io.BytesIO()
+            crop.save(buffer, "JPEG", quality=92)
+        data = buffer.getvalue()
+        with self._thumbnails_lock:
+            if len(self._thumbnails) >= THUMBNAIL_CACHE_SIZE:
+                self._thumbnails.clear()
+            self._thumbnails[key] = data
+        return data, tag
+
+    def _resolve_card_image(self, rows: list[dict], card_id: str, side: str) -> tuple[dict, Path]:
+        safe_id = _safe_card_id(card_id)
+        if side not in ("front", "back"):
+            raise ApiError("side: front or back")
+        row = next((other for other in rows if other["card_id"] == safe_id), None)
+        if row is None:
+            raise ApiError(f"No card {safe_id}", HTTPStatus.NOT_FOUND)
+        relative = row.get(f"{side}_file") or ""
+        if not relative:
+            raise ApiError(f"Card {safe_id} has no {side} image", HTTPStatus.NOT_FOUND)
+        images = (self.library / "images").resolve()
+        path = (self.library / relative).resolve()
+        if not path.is_relative_to(images) or not path.is_file():
+            raise ApiError("No such image", HTTPStatus.NOT_FOUND)
+        return row, path
+
+    def inspect_card(self, card_id: str) -> dict:
+        """Measure pixel border geometry and centering ratios on a card's front image."""
+        _, rows = read_catalogue(self.library)
+        row, path = self._resolve_card_image(rows, card_id, "front")
+        with Image.open(path) as front:
+            width, height = front.size
+            start = scan_start(front) if capture.is_cut_off(row) else ""
+            measured = measure_centering_of(front, start)
+            if measured is not None:
+                left_ratio = round(Centering._shares(measured.left, measured.right)[0], 1)
+                top_ratio = round(Centering._shares(*measured._ends())[0], 1)
+                return {
+                    "measured": True,
+                    "width": width,
+                    "height": height,
+                    "left": measured.left,
+                    "right": measured.right,
+                    "top": measured.top,
+                    "bottom": measured.bottom,
+                    "left_ratio": left_ratio,
+                    "top_ratio": top_ratio,
+                }
+        return {"measured": False, "width": width, "height": height}
+
+    def submission_csv(self) -> bytes:
+        """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
+        _, rows = read_catalogue(self.library)
+        fee = self.settings()["fee"]
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+                continue
+            if (row.get(TRIAGE_COLUMN) or "") != "submit":
+                continue
+            scanned = prices.scan_grade(row)
+            judged = prices.judged_grade(row)
+            gain = prices.grading_gain(row, fee)
+            writer.writerow({
+                "card_id": row.get("card_id", ""),
+                "batch": row.get("batch", ""),
+                "year": row.get("year", ""),
+                "brand": row.get("brand", ""),
+                "card_number": row.get("card_number", ""),
+                "player": row.get("player", ""),
+                "scan_grade": "" if scanned is None else str(scanned),
+                "centering_left_right": row.get("centering_left_right", ""),
+                "centering_top_bottom": row.get("centering_top_bottom", ""),
+                "price_ungraded": row.get("price_ungraded", ""),
+                "judged_grade": str(judged[0]) if judged else "",
+                "judged_price": f"{judged[1]:.2f}" if judged else "",
+                "est_fee": f"{fee:.2f}",
+                "est_net_gain": f"{gain:.2f}" if gain is not None else "",
+                "note": row.get("note", ""),
+            })
+        return output.getvalue().encode("utf-8")
+
+    # ---- changes to one card
+
+    def _edit(self, card_id: str, change, new_code: bool = False) -> dict:
+        """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
+
+        ``new_code`` says that the card's code may have changed, and with it which cards are the same.
+        """
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((row for row in rows if row["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            before = same_card(rows)
+            change(row)
+            if new_code:
+                duplicates.mark_same_codes(rows)
+            after = same_card(rows)
+            changed_groups = [other for other in rows
+                              if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                              != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
+            if changed_groups:
+                measure_centering(self.library, changed_groups, rows)
+            write_catalogue(self.library, columns, rows)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+    def update_card(self, card_id: str, changes: dict) -> dict:
+        unknown = set(changes) - set(EDITABLE_FIELDS)
+        if unknown or not changes:
+            raise ApiError(f"Cannot change: {', '.join(sorted(unknown)) or 'nothing given'}")
+        cleaned = {field: clean_field(field, value) for field, value in changes.items()}
+
+        def change(row: dict) -> None:
+            row.update(cleaned)
+            if any(field in cleaned for field in prices.PRICE_FIELDS):
+                # prices of your own are kept when the prices are looked up again
+                entered = any(row.get(field) for field in prices.PRICE_FIELDS)
+                row.update(price_product=prices.BY_HAND if entered else "", price_note="",
+                           priced_at=datetime.date.today().isoformat() if entered else "")
+            if any(field in cleaned for field in CODE_FIELDS):
+                # it is another card now: the prices that were looked up were of the card it was taken for
+                prices.forget_prices(row)
+                # ... and reading the cards again leaves alone what you put right
+                row[identify.READ_BY_COLUMN] = identify.BY_HAND
+                row["card_code"] = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
+                # the card has been looked at: what the model could not read no longer needs a look
+                row["identify_note"] = "" if row["card_code"] else "year, maker, card number or player is missing"
+                row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
+                                              if row.get("player") else "")
+                # Immediately look up the corrected card in the local price guide if present
+                if row["card_code"] and not any(field in cleaned for field in prices.PRICE_FIELDS):
+                    prices.price_row(row, self.library)
+        return self._edit(card_id, change, new_code=any(field in cleaned for field in CODE_FIELDS))
+
+    def device_read_card(self, card_id: str, reading: dict) -> dict:
+        """Save an on-device (iPhone/Mac) fallback read for one card.
+
+        Unlike ``update_card``, this marks ``read_by`` with the device name (never ``"hand"``),
+        preserves an optional ``identify_note`` for uncertain matches, never overwrites a card
+        already corrected by hand, and optionally turns scans upright in one atomic step.
+        """
+        allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by",
+                   "front_rotation", "back_rotation")
+        unknown = set(reading) - set(allowed)
+        if unknown or not reading:
+            raise ApiError(f"Cannot apply device read: {', '.join(sorted(unknown)) or 'nothing given'}")
+
+        cleaned: dict[str, str] = {}
+        for field in (*CODE_FIELDS, "team", "player_position"):
+            if field in reading:
+                cleaned[field] = clean_field(field, reading[field])
+
+        raw_note = reading.get("identify_note")
+        note = ""
+        if raw_note is not None:
+            if not isinstance(raw_note, str):
+                raise ApiError("identify_note: a text is expected")
+            note = " ".join(raw_note.split())
+            if len(note) > MAX_FIELD_LENGTH:
+                raise ApiError(f"identify_note: at most {MAX_FIELD_LENGTH} characters")
+
+        raw_by = reading.get("read_by")
+        if raw_by is None or raw_by == "":
+            read_by = "device"
+        elif not isinstance(raw_by, str):
+            raise ApiError("read_by: a text is expected")
+        else:
+            read_by = " ".join(raw_by.split())[:40] or "device"
+        if read_by.lower() == identify.BY_HAND:
+            read_by = "device"
+
+        rotations: dict[str, int] = {}
+        for side in ("front", "back"):
+            key = f"{side}_rotation"
+            if key in reading and reading[key] not in (None, "", 0, "0"):
+                try:
+                    deg = int(reading[key])
+                except (TypeError, ValueError) as error:
+                    raise ApiError(f"{key}: 0, 90, 180 or 270") from error
+                if deg not in (0, 90, 180, 270):
+                    raise ApiError(f"{key}: 0, 90, 180 or 270")
+                if deg:
+                    rotations[side] = deg
+
+        rotated = False
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
+                return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+            for side, deg in rotations.items():
+                rel = row.get(f"{side}_file") or ""
+                if not rel:
+                    continue
+                path = self.library / rel
+                if not path.is_file():
+                    continue
+                capture.keep_original(self.library, rel)
+                with Image.open(path) as image:
+                    dpi = image.info.get("dpi")
+                    turned = image.rotate(-deg, expand=True)
+                turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                rotated = True
+
+            before = same_card(rows)
+            old_code = row.get("card_code") or ""
+            row.update(cleaned)
+            row[identify.READ_BY_COLUMN] = read_by
+            tidied = identify.tidy(row)
+            if tidied:
+                row.update(tidied)
+            new_code = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
+            row["card_code"] = new_code
+            missing_msg = "year, maker, card number or player is missing"
+            row["identify_note"] = note if note else ("" if new_code else missing_msg)
+            row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
+                                          if row.get("player") else "")
+            if new_code != old_code:
+                prices.forget_prices(row)
+                if new_code:
+                    prices.price_row(row, self.library)
+            duplicates.mark_same_codes(rows)
+            after = same_card(rows)
+            to_measure = {other["card_id"] for other in rows
+                          if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                          != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
+            if rotated:
+                to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
+            if to_measure:
+                measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+            write_catalogue(self.library, columns, rows)
+            if rotated:
+                with self._thumbnails_lock:
+                    self._thumbnails.clear()
+            result = card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+        self._wake.set()
+        return result
+
+    def rotate_card(self, card_id: str, side: str, degrees: int) -> dict:
+        """Turn an image of a card clockwise by a quarter, half or three-quarter turn."""
+        if side not in ("front", "back") or degrees not in (90, 180, 270):
+            raise ApiError("side: front or back; degrees: 90, 180 or 270")
+
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((row for row in rows if row["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if not row.get(f"{side}_file"):
+                raise ApiError(f"The card has no {side} image")
+            capture.keep_original(self.library, row[f"{side}_file"])
+            path = self.library / row[f"{side}_file"]
+            with Image.open(path) as image:
+                dpi = image.info.get("dpi")
+                turned = image.rotate(-degrees, expand=True)
+            turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+            # re-measure the card together with any rescans of it
+            measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
+            write_catalogue(self.library, columns, rows)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+    def swap_card(self, card_id: str) -> dict:
+        """Make the back image of a card its front image and the other way round."""
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            try:
+                capture.swap_sides(self.library, row)
+            except capture.CaptureError as error:
+                raise ApiError(str(error)) from error
+            before = same_card(rows)
+            sides_changed(row, read_again=False)
+            row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
+            duplicates.mark_look_alikes(self.library, rows, again=True)
+            duplicates.mark_same_codes(rows)
+            after = same_card(rows)
+            to_measure = {row["card_id"]}
+            for group in (before.get(card_id, []), after.get(card_id, [])):
+                to_measure.update(scan["card_id"] for scan in group)
+            measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+            write_catalogue(self.library, columns, rows)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+    def measure_card(self, card_id: str) -> dict:
+        """Re-measure the centring and condition of one card (together with any rescans of it)."""
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
+            write_catalogue(self.library, columns, rows)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+    def ai_grade_card(self, card_id: str) -> dict:
+        """Run the ConvNeXt-V2 PSA 1-10 ordinal grader on one card and persist its prediction."""
+        with self.lock:
+            self._require_idle_writer()
+            _, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            front_rel = (row.get("front_file") or "").strip()
+            front_path = (self.library / front_rel) if front_rel else None
+            if front_path is None or not front_path.is_file():
+                raise ApiError("The card has no front image")
+            back_rel = (row.get("back_file") or "").strip()
+            back_path = (self.library / back_rel) if back_rel and (self.library / back_rel).is_file() else None
+            grader_url = self.settings()[GRADER_URL]
+        try:
+            result = grader.grade_card_images(front_path, back_path, url=grader_url)
+        except grader.GraderError as error:
+            raise ApiError(str(error), HTTPStatus.BAD_GATEWAY) from error
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            grader.apply_grade_to_row(row, result)
+            write_catalogue(self.library, columns, rows)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+
+    def delete_card(self, card_id: str) -> dict:
+        """Remove a card from the catalogue and delete its images."""
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            row = next((other for other in rows if other["card_id"] == card_id), None)
+            if row is None:
+                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            before = same_card(rows)
+            remaining = [other for other in rows if other["card_id"] != card_id]
+            for other in remaining:
+                if other.get(duplicates.SAME_AS_COLUMN) == card_id:
+                    other[duplicates.SAME_AS_COLUMN] = ""
+                    other[duplicates.DUPLICATE_COLUMN] = ""
+            duplicates.mark_same_codes(remaining)
+            after = same_card(remaining)
+            affected = [other for other in remaining
+                        if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                        != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
+            if affected:
+                measure_centering(self.library, affected, remaining)
+            write_catalogue(self.library, columns, remaining)
+            images_root = (self.library / "images").resolve()
+            originals_root = (self.library / capture.ORIGINALS_DIR).resolve()
+            for side in ("front_file", "back_file"):
+                rel = row.get(side) or ""
+                if not rel:
+                    continue
+                path = (self.library / rel).resolve()
+                if path.is_relative_to(images_root) and path.is_file():
+                    path.unlink(missing_ok=True)
+                try:
+                    orig = (self.library / capture.ORIGINALS_DIR / Path(rel).relative_to("images")).resolve()
+                except ValueError:
+                    orig = None
+                if orig is not None and orig.is_relative_to(originals_root) and orig.is_file():
+                    orig.unlink(missing_ok=True)
+            with self._thumbnails_lock:
+                self._thumbnails.clear()
+        return {"deleted": card_id}
+
+    # ---- jobs
+
+
+    def decide_duplicates(self, options: dict) -> dict:
+        """Say of several look-alikes at once that they are rescans, other copies, or undecided."""
+        decision = clean_field(duplicates.DUPLICATE_COLUMN, options.get("duplicate"))
+        wanted = options.get("card_ids")
+        if not isinstance(wanted, list) or not wanted:
+            raise ApiError("card_ids: the cards to decide")
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            changed = [row for row in rows if row["card_id"] in set(map(str, wanted))
+                       and row.get(duplicates.SAME_AS_COLUMN)]
+            # a rescan is measured together with the card that it is a scan of, and no longer when it is not one
+            together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
+            before = same_card(rows)
+            for row in changed:
+                row[duplicates.DUPLICATE_COLUMN] = decision
+            after = same_card(rows)
+            again = [row for row in rows if row["card_id"] in together
+                     and [other["card_id"] for other in before.get(row["card_id"], [])]
+                     != [other["card_id"] for other in after.get(row["card_id"], [])]]
+            measure_centering(self.library, again, rows)
+            write_catalogue(self.library, columns, rows)
+        return {"changed": len(changed)}
+
+    def set_kept_apart(self, options: dict) -> dict:
+        """Mark several cards at once as kept apart from their box (or clear that mark)."""
+        value = clean_field(KEPT_APART_COLUMN, options.get("kept_apart"))
+        wanted = options.get("card_ids")
+        if not isinstance(wanted, list) or not wanted:
+            raise ApiError("card_ids: the cards to update")
+        wanted_set = set(map(str, wanted))
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            changed = 0
+            for row in rows:
+                if row["card_id"] in wanted_set and (row.get(KEPT_APART_COLUMN) or "") != value:
+                    row[KEPT_APART_COLUMN] = value
+                    changed += 1
+            if changed:
+                write_catalogue(self.library, columns, rows)
+        return {"changed": changed}
+
+    def set_triage(self, options: dict) -> dict:
+        """Update the triage status of several cards at once (or clear it)."""
+        value = clean_field(TRIAGE_COLUMN, options.get("triage"))
+        wanted = options.get("card_ids")
+        if not isinstance(wanted, list) or not wanted:
+            raise ApiError("card_ids: the cards to update")
+        wanted_set = set(map(str, wanted))
+        with self.lock:
+            self._require_idle_writer()
+            columns, rows = read_catalogue(self.library)
+            changed = 0
+            for row in rows:
+                if row["card_id"] in wanted_set and (row.get(TRIAGE_COLUMN) or "") != value:
+                    row[TRIAGE_COLUMN] = value
+                    changed += 1
+            if changed:
+                write_catalogue(self.library, columns, rows)
+        return {"changed": changed}

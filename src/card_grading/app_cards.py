@@ -1,0 +1,408 @@
+"""Card presentation, ROI/grading calculations, field cleaning, and measurement helpers."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from PIL import Image
+
+from card_grading import assess, capture, condition, duplicates, grader, identify, prices, scans
+from card_grading.app_settings import (
+    DEFAULT_SETTINGS,
+    KEPT_APART_COLUMN,
+    MAX_FIELD_LENGTH,
+    TRIAGE_COLUMN,
+    ApiError,
+    _app_attr,
+)
+from card_grading.centering import Centering, combined, scan_start
+from card_grading.centering import measure_centering as measure_centering_of
+
+GRADES = tuple(range(1, 11))
+TRIAGE_VALUES = ("", "evaluate", "submit", "pass")
+CORNER_CROP_FRACTION = 0.22
+SUBMISSION_COLUMNS = [
+    "card_id", "batch", "year", "brand", "card_number", "player", "scan_grade",
+    "centering_left_right", "centering_top_bottom", "price_ungraded",
+    "judged_grade", "judged_price", "est_fee", "est_net_gain", "note",
+]
+CODE_FIELDS = identify.CODE_FIELDS
+EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
+                   "category", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN, *prices.PRICE_FIELDS)
+
+
+def is_unread(row: dict) -> bool:
+    """Whether a card has not been read yet: it has no code, and nothing says why it has none."""
+    return not (row.get("card_code") or row.get("identify_note"))
+
+
+def load_places(rows: list[dict]) -> dict[str, tuple[int, int]]:
+    """For every card: which card of its feeder load it is (the first that was scanned is 1), and the load's size."""
+    loads: dict[tuple[str, str], list[dict]] = {}
+    for row in rows:
+        loads.setdefault((row.get("batch") or "", row.get("scanned_at") or ""), []).append(row)
+    places = {}
+    for load in loads.values():
+        load.sort(key=lambda row: int(row["position"]) if str(row.get("position") or "").isdigit() else 0)
+        places |= {row["card_id"]: (place, len(load)) for place, row in enumerate(load, start=1)}
+    return places
+
+
+def set_aside(row: dict, settings: dict) -> list[str]:
+    """Why a card is to be kept apart from its box (see ``prices.set_aside_reasons``), by the library's settings."""
+    return prices.set_aside_reasons(row, settings["fee"], settings["min_gain"], settings["keep_value"])
+
+
+def money(amount: float | None) -> str:
+    """An amount as the page gets it: two decimals, and nothing when there is none."""
+    return "" if amount is None else f"{amount:.2f}"
+
+
+def worth(row: dict) -> float:
+    """What a card is worth as it is: the value that you gave it, else what it sells for ungraded."""
+    return prices._price(row, "value") or prices._price(row, "price_ungraded")
+
+
+def needs_look(row: dict) -> bool:
+    """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
+    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and bool(row.get("identify_note")))
+
+
+def ladder(row: dict, fee: float) -> list[dict]:
+    """What a card sells for ungraded and in every grade, as the page shows it, the lowest first.
+
+    ``net`` is what grading it earns in that grade: the price, less the ungraded price and the
+    fee. ``mark`` says which grade grading it is judged by and which is its long shot (see
+    ``prices.judged_grade`` and ``prices.long_shot``); ``ruled_out`` marks a grade that what was
+    measured on its scans does not allow.
+    """
+    judged, shot, allowed = prices.judged_grade(row), prices.long_shot(row), prices.ruled_out_above(row)
+    has_direct_grade = prices.own_grade(row) is not None or prices.ai_grade(row) is not None
+    ungraded = prices._price(row, "price_ungraded")
+    rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
+    for grade in sorted(prices.GRADED_FIELDS):
+        price = prices._price(row, prices.GRADED_FIELDS[grade])
+        mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
+        rungs.append({"grade": str(grade), "price": money(price or None),
+                      "net": money(price - ungraded - fee) if price else "", "mark": mark,
+                      "ruled_out": False if has_direct_grade else grade > allowed})
+    return rungs
+
+
+def _dpi(row: dict) -> float:
+    """The resolution that a card was scanned at; 0 when the catalogue does not say."""
+    try:
+        return float(row.get("dpi") or 0)
+    except ValueError:
+        return 0.0
+
+
+def finest_scans(rows: list[dict]) -> dict[str, float]:
+    """For every card: the highest resolution (dpi) among its scans, those of a second look counted in."""
+    groups = same_card(rows)
+    return {row["card_id"]: max(_dpi(scan) for scan in groups.get(row["card_id"], [row])) for row in rows}
+
+
+def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
+    """Why a card is to be scanned once more for a closer look, in a few words; empty when it is not.
+
+    That is a card that grading could pay for (it is worth grading as it is judged, or as its
+    long shot: see ``card_view``), whose scans leave that grade open and have not shown enough
+    to rest it on: fewer than four corners of its front, or nothing at ``condition.FINE_DPI`` or
+    more. A second look at 600 dpi, with the other long edge first, shows the rest. The card is
+    off the list once its scans show all four corners at such a resolution, or rule the grade
+    out so that grading no longer pays. A rescan is no card of its own, and is never on it.
+    """
+    if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+        return ""
+    fee, min_gain = settings["fee"], settings["min_gain"]
+    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    if not any(earned is not None and earned >= min_gain for earned in (gain, long_gain)):
+        return ""
+    seen = (row.get("corners_seen") or "").strip()
+    reasons = []
+    if not seen.isdigit():
+        reasons.append("not measured yet")
+    elif int(seen) == 0:
+        reasons.append("no corner of the front seen")
+    elif int(seen) < len(condition.CORNERS):
+        reasons.append(f"{seen} of {len(condition.CORNERS)} front corners seen")
+    if finest_dpi < condition.FINE_DPI:
+        reasons.append(f"scanned at {finest_dpi:.0f} dpi only" if finest_dpi else "resolution of its scan not known")
+    return "; ".join(reasons)
+
+
+def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
+              finest: dict[str, float] | None = None) -> dict:
+    """A card as the page gets it: its row, and what follows from it.
+
+    That is the grade that grading it is judged by and the higher grade that it may still reach
+    (see ``prices.judged_grade`` and ``prices.long_shot``), what grading it earns at the
+    library's fee and whether that is enough (``worth_grading``, ``long_shot``), why it is to be
+    set aside (the reasons, with "; " between them), why it is on the closer-look list
+    (``finest`` says how fine the scans of every card are: see ``finest_scans``), and its place
+    in its feeder load. All of it is worked out here, once: the page and the apps only show it.
+    """
+    # the fingerprints are only of use to the duplicate check
+    view = {column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
+    effective_settings = settings or DEFAULT_SETTINGS
+    fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
+    view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
+    view["worth"] = money(worth(row) or None)
+    judged, centring = prices.judged_grade(row), prices.centring_grade(row)
+    view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
+    view["centring_grade"] = "" if centring is None else str(centring)
+    # the highest grade that nothing seen on the scans rules out: by the centring, the corners and the border
+    scanned = prices.scan_grade(row)
+    view["scan_grade"] = "" if scanned is None else str(scanned)
+    shot = prices.long_shot(row)
+    view["long_grade"], view["long_price"] = (str(shot[0]), f"{shot[1]:.2f}") if shot else ("", "")
+    # what grading earns in the grade that the card is judged by, and in the higher one that it may reach
+    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
+    view["worth_grading"] = gain is not None and gain >= min_gain
+    view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
+    view["grading_note"] = prices.grading_note(row)
+    view["ladder"] = ladder(row, fee)
+    view["set_aside"] = "; ".join(set_aside(row, effective_settings))
+    view["closer_look"] = closer_look(row, effective_settings, (finest or {}).get(row.get("card_id"), _dpi(row)))
+    view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
+    # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
+    view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
+    # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
+    # that is counted)
+    view.setdefault("corners_seen", "")
+    ai_probs = grader.parse_probs(row.get("ai_probs"))
+    view.setdefault("ai_grade", "")
+    view.setdefault("ai_expected", "")
+    view.setdefault("ai_probs", "")
+    view.setdefault("ai_model", "")
+    view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
+    view["ai_ev"] = grader.expected_grading_ev(ai_probs, row, fee)
+    return view
+
+
+def submission(rows: list[dict], fee: float) -> dict:
+    """What the cards that are marked to be sent in for grading come to (``triage`` says "submit").
+
+    ``graded_value`` takes every card in the grade that grading it is judged by; a card without
+    a price for such a grade counts as what it sells for ungraded, so it only costs its fee.
+    ``net`` is what is left of that after the cards' ungraded prices and the fees.
+    """
+    cards = [row for row in rows if (row.get(TRIAGE_COLUMN) or "") == "submit"]
+    raw = sum(prices._price(row, "price_ungraded") for row in cards)
+    graded = sum(judged[1] if (judged := prices.judged_grade(row)) else prices._price(row, "price_ungraded")
+                 for row in cards)
+    return {"cards": len(cards), "fees": money(len(cards) * fee), "raw_value": money(raw),
+            "graded_value": money(graded), "net": money(graded - raw - len(cards) * fee)}
+
+
+def cards_of(number: int) -> str:
+    """ "1 card", "2 cards": how the app says how many cards something is about."""
+    return f"{number} card" if number == 1 else f"{number} cards"
+
+
+
+def clean_field(field: str, value: object) -> str:
+    """A value that was typed into the app, as the catalogue stores it. Raises ApiError when it is not valid."""
+    text = " ".join(str(value if value is not None else "").split())
+    if len(text) > MAX_FIELD_LENGTH:
+        raise ApiError(f"{field}: at most {MAX_FIELD_LENGTH} characters")
+    if not text:
+        if field == "status":
+            raise ApiError("status: ok or needs_review")
+        return ""
+    if field == "own_grade":
+        if not text.isdigit() or int(text) not in GRADES:
+            raise ApiError(f"own grade: a whole number from {GRADES[0]} to {GRADES[-1]}")
+        return str(int(text))
+    if field == "value" or field in prices.PRICE_FIELDS:
+        try:
+            amount = float(text.replace(",", "").lstrip("$"))
+        except ValueError:
+            amount = -1
+        if not 0 <= amount < 1e9:
+            raise ApiError(f"{field.replace('_', ' ')}: an amount such as 12.50")
+        return f"{amount:.2f}"
+    if field == "year" and not re.fullmatch(r"(18|19|20)\d\d", text):
+        raise ApiError("year: four digits, such as 1981")
+    if field == "status" and text not in (capture.STATUS_OK, capture.STATUS_REVIEW):
+        raise ApiError("status: ok or needs_review")
+    if field == duplicates.DUPLICATE_COLUMN and text not in (duplicates.RESCAN, duplicates.COPY):
+        raise ApiError("duplicate: rescan, copy or nothing")
+    if field == KEPT_APART_COLUMN and text != "yes":
+        raise ApiError("kept apart: yes or nothing")
+    if field == TRIAGE_COLUMN:
+        lowered = text.lower()
+        if lowered not in TRIAGE_VALUES:
+            raise ApiError("triage: evaluate, submit, pass or nothing")
+        return lowered
+    # a team and a position are kept in one form, however they are typed ("Cubs", "Shortstop")
+    if field == "team":
+        return identify.team_name(text)
+    if field == "player_position":
+        return identify.position_name(text) or text
+    return text.upper() if field in ("player", "brand", "card_number") else text
+
+
+# what is worked out from the images of a card about its condition, and the grade that all of it allows
+# (what the page shows as "looks 8": see ``prices.scan_grade``)
+MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN]
+
+
+def is_stale(row: dict) -> bool:
+    """Whether a card was measured before the corners of its front were counted (see ``condition.corners_seen``).
+
+    Its grade may then rest on corners that no scan showed: it is to be measured again.
+    """
+    return not row.get("corners_seen") and any(row.get(column) for column in MEASURE_COLUMNS)
+
+
+def _front_centring(front: Image.Image, cut_off: bool) -> Centering | None:
+    return measure_centering_of(front, scan_start(front) if cut_off else "")
+
+
+def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
+    """The centring and condition columns of a card, from its images. Empty when they cannot be opened.
+
+    A card whose scans may not show the edge that went into the scanner first (see
+    ``capture.NOTE_CUT_OFF``) is measured without that edge: its border is made up from the
+    others where the design is known, and its two corners are left out. ``rescans`` are other
+    scans of the same card: they are measured with it, so that what one scan does not show is
+    taken from another (see ``condition.assess_scans``).
+    """
+    dpi = float(row.get("dpi") or 0) or None
+    opened: list[Image.Image] = []
+    try:
+        card_scans, centrings = [], []
+        for scan in (row, *rescans):
+            cut_off = capture.is_cut_off(scan)
+            if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
+                if scan is row:
+                    return {}
+                continue
+            front = Image.open(library / scan["front_file"])
+            opened.append(front)
+            resolution = float(scan.get("dpi") or 0) or scans.stated_dpi(front) or 300.0
+            if scan is row and dpi is None:
+                dpi = resolution
+            back = None
+            if scan.get("back_file") and (library / scan["back_file"]).is_file():
+                back = Image.open(library / scan["back_file"])
+                opened.append(back)
+            centring = _front_centring(front, cut_off)
+            # (every scan's borders in the pixels of the card's own scan)
+            base_dpi = dpi or 300.0
+            centrings += [centring.scaled(base_dpi / resolution)] if centring else []
+            card_scans.append((front, back, cut_off, centring, resolution))
+        centring = combined(centrings)
+        columns = {} if centring is None else {
+            "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
+            "centering_worst": f"{centring.worst:.0f}"}
+        return columns | condition.assess_scans(card_scans, dpi or 300.0).columns()
+    except (OSError, ValueError):
+        return {}
+    finally:
+        for image in opened:
+            image.close()
+
+
+def same_card(rows: list[dict]) -> dict[str, list[dict]]:
+    """For every card that was scanned more than once: all its scans, by the id of each of them.
+
+    A scan that was said to be a rescan belongs to the card that it is a rescan of.
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        rescan = row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN and row.get(duplicates.SAME_AS_COLUMN)
+        groups.setdefault(row[duplicates.SAME_AS_COLUMN] if rescan else row["card_id"], []).append(row)
+    return {row["card_id"]: group for group in groups.values() if len(group) > 1 for row in group}
+
+
+def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | None = None,
+                      stop=None, on_progress=None) -> int:
+    """Fill in the centring and the condition of the rows from their images. Returns how many could be centred.
+
+    With the ``catalogue`` that the rows are of, a card that was scanned more than once is
+    measured on all its scans together (see ``same_card``).
+    """
+    groups = same_card(catalogue) if catalogue else {}
+    together: dict[tuple, dict] = {}   # what the scans of a card show together is the same for each of them
+    measured = 0
+    total = len(rows)
+    for index, row in enumerate(rows, start=1):
+        if stop is not None and stop():
+            break
+        row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
+        if row.get("front_file"):
+            others = tuple(other for other in groups.get(row["card_id"], []) if other["card_id"] != row["card_id"])
+            fn = _app_attr("measured_row", measured_row)
+            if others:
+                scan_ids = tuple(sorted(scan["card_id"] for scan in (row, *others)))
+                if scan_ids not in together:
+                    together[scan_ids] = fn(library, row, others)
+                row.update(together[scan_ids])
+            else:
+                row.update(fn(library, row))
+            row[prices.SCAN_GRADE_COLUMN] = str(prices.scan_grade(row) or "")
+            measured += bool(row["centering_worst"])
+        if on_progress is not None:
+            on_progress(index, total)
+    return measured
+
+
+def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
+    """How far apart the borders of two scans are (millimetres): of two scans of one card, hardly at all.
+
+    The borders that both scans show are compared, on the front and on the back: not the one at
+    which a scan began, when it may not show that edge. None when fewer than two can be compared.
+    """
+    found = []
+    for side in ("front", "back"):
+        seen = []
+        for scan in (row, earlier):
+            try:
+                with Image.open(library / scan[f"{side}_file"]) as image:
+                    start = scan_start(image) if capture.is_cut_off(scan) else ""
+                    seen.append((measure_centering_of(image, start), start, float(scan.get("dpi") or 0) or 300.0))
+            except (OSError, ValueError, KeyError):
+                seen.append((None, "", 300.0))
+        if all(centring is not None for centring, _, _ in seen):
+            (first, first_start, first_dpi), (second, second_start, second_dpi) = seen
+            found += [abs(getattr(first, name) / first_dpi - getattr(second, name) / second_dpi) * 25.4
+                      for name in ("left", "right", "top", "bottom") if name not in (first_start, second_start)]
+    return float(sum(found) / len(found)) if len(found) >= 2 else None
+
+
+def sides_changed(row: dict, read_again: bool) -> None:
+    """Forget what was worked out from the images of a card whose front and back have changed places.
+
+    ``read_again`` also forgets what the model read on the card, so that it is read once more.
+    """
+    row.update(dict.fromkeys([duplicates.FINGERPRINT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN,
+                              *MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS], ""))
+    if read_again and (row.get("card_code") or row.get("identify_note")):
+        row.update(dict.fromkeys([*identify.IDENTITY_COLUMNS, identify.ALERT_COLUMN], ""))
+        prices.forget_prices(row)
+
+
+def fix_sides(library: Path, rows: list[dict]) -> int:
+    """Put the cards whose images are the wrong way round right (see ``capture.fix_sides``). Returns how many.
+
+    Their centring is left to be measured again. When it fails halfway, the rows of the cards whose
+    images did change places are still put in order: what was worked out from those images is of
+    the wrong side.
+    """
+    swapped: list[dict] = []
+    try:
+        capture.fix_sides(library, rows, swapped)
+    finally:
+        for row in swapped:
+            sides_changed(row, read_again=True)
+    if swapped:
+        duplicates.mark_look_alikes(library, rows, again=True)
+        duplicates.mark_same_codes(rows)
+    return len(swapped)
+
+

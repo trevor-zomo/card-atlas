@@ -1,0 +1,309 @@
+"""HTTP request handler, static asset server, and CLI entrypoint for CardApp."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import re
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from card_grading import grader, identify
+from card_grading.app_settings import (
+    APP_TOKEN_ENV,
+    DEFAULT_PORT,
+    INDEX_FILE,
+    LOCAL_HOSTS,
+    MAX_REQUEST_BYTES,
+    MAX_UPLOAD_BYTES,
+    STATIC_DIR,
+    ApiError,
+    list_failed_scans,
+)
+
+if TYPE_CHECKING:
+    from card_grading.app import CardApp
+
+STATIC_MIME_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+}
+
+
+def _read_static_asset(relative: str) -> tuple[bytes, str]:
+    """Read a file under ``app_static/`` safely, rejecting traversal and unknown types."""
+    cleaned = urllib.parse.unquote(relative).lstrip("/")
+    if not cleaned or ".." in cleaned.split("/"):
+        raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+    root = STATIC_DIR.resolve()
+    candidate = (root / cleaned).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as error:
+        raise ApiError("Not found", HTTPStatus.NOT_FOUND) from error
+    if not candidate.is_file():
+        raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+    content_type = STATIC_MIME_TYPES.get(candidate.suffix.lower())
+    if not content_type:
+        raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+    return candidate.read_bytes(), content_type
+
+
+def make_handler(app: CardApp, check_host: bool = True,
+                 token: str | None = None) -> type[BaseHTTPRequestHandler]:
+    """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
+    posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+             "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
+             "/api/cancel": lambda options: app.cancel(str(options.get("lane") or "")),
+             "/api/prices": app.prices, "/api/prices/import": app.import_prices_csv,
+             "/api/prices/api": app.fetch_prices_api, "/api/duplicates": app.decide_duplicates,
+             "/api/kept_apart": app.set_kept_apart, "/api/triage": app.set_triage,
+             "/api/failed_scans/retry": app.retry_failed_scan,
+             "/api/failed_scans/delete": app.delete_failed_scan, "/api/backup": app.back_up,
+             "/api/process": app.process, "/api/settings": app.change_settings}
+    expected_token = (token or "").strip() or None
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):   # noqa: A002 - the name is BaseHTTPRequestHandler's
+            pass
+
+        def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK,
+                  headers: dict | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, data: object, status: HTTPStatus = HTTPStatus.OK) -> None:
+            self._send(json.dumps(data).encode(), "application/json", status)
+
+        def _send_jpeg_etag(self, body: bytes, tag: str) -> None:
+            if self.headers.get("If-None-Match") == tag:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.end_headers()
+            else:
+                self._send(body, "image/jpeg", headers={"ETag": tag})
+
+        def _allowed(self) -> bool:
+            """Whether the request is the app's own: a page of another site must not be able to use it."""
+            host = self.headers.get("Host", "").strip()
+            if host.startswith("["):
+                end = host.find("]")
+                if end < 0:
+                    return False
+                name = host[1:end].lower()
+            else:
+                name = host.rsplit(":", 1)[0].lower()
+            if check_host and name not in LOCAL_HOSTS:
+                return False
+            origin = self.headers.get("Origin")
+            return origin is None or urllib.parse.urlsplit(origin).netloc.lower() == host.lower()
+
+        def _authorized(self, url: urllib.parse.SplitResult) -> bool:
+            if not expected_token:
+                return True
+            if url.path in ("/", "/api/ping") or url.path.startswith("/static/"):
+                return True
+            header = self.headers.get("Authorization", "").strip()
+            if header.lower().startswith("bearer "):
+                candidate = header[7:].strip()
+            else:
+                candidate = urllib.parse.parse_qs(url.query).get("token", [""])[0].strip()
+            return bool(candidate) and hmac.compare_digest(candidate, expected_token)
+
+        def _handle(self, respond) -> None:
+            try:
+                if not self._allowed():
+                    raise ApiError("Not allowed from here", HTTPStatus.FORBIDDEN)
+                if not self._authorized(urllib.parse.urlsplit(self.path)):
+                    raise ApiError("Authorization required", HTTPStatus.UNAUTHORIZED)
+                respond()
+            except ApiError as error:
+                self._json({"error": str(error)}, error.status)
+            except (ValueError, TypeError, KeyError) as error:
+                self._json({"error": f"Bad request: {error}"}, HTTPStatus.BAD_REQUEST)
+            except OSError as error:   # a file of the library that is missing or cannot be written
+                self._json({"error": f"{type(error).__name__}: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_GET(self) -> None:   # noqa: N802 - the name is BaseHTTPRequestHandler's
+            url = urllib.parse.urlsplit(self.path)
+
+            def respond() -> None:
+                if url.path == "/":
+                    self._send(INDEX_FILE.read_bytes(), "text/html; charset=utf-8")
+                elif url.path.startswith("/static/"):
+                    body, ctype = _read_static_asset(url.path[len("/static/"):])
+                    self._send(body, ctype)
+                elif url.path == "/api/ping":
+                    self._json(app.ping(auth_required=expected_token is not None))
+                elif url.path == "/api/state":
+                    self._json(app.state())
+                elif url.path == "/api/job":
+                    self._json(app.job.as_dict() if app.job else None)
+                elif url.path == "/api/jobs":
+                    # the job of each lane, and how the cards that wait stand
+                    self._json(app.jobs_view() | {"queue": app.queue_state()})
+                elif url.path == "/api/guide":
+                    # the set lists and prices for the phone to keep (see ``offline``)
+                    self._send(app.guide()[0], "application/json")
+                elif url.path == "/api/reader":
+                    # with ?refresh=1 the card reader is asked now; without, this is what was found last
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
+                        "", "0", "false", "no")
+                    self._json(app.asked_again(app.reader_state(refresh=True)) if asked else app.reader_state())
+                elif url.path == "/api/grader":
+                    asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
+                        "", "0", "false", "no")
+                    self._json(app.asked_again(app.grader_state(refresh=True)) if asked else app.grader_state())
+                elif url.path == "/api/scanners":
+                    self._json(app.list_scanners())
+                elif url.path == "/api/failed_scans":
+                    self._json(list_failed_scans(app.library))
+                elif url.path == "/api/submission.csv":
+                    self._send(
+                        app.submission_csv(),
+                        "text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="psa-submission.csv"'},
+                    )
+                elif (inspect_match := re.fullmatch(r"/api/card/([^/]+)/inspect", url.path)):
+                    self._json(app.inspect_card(urllib.parse.unquote(inspect_match.group(1))))
+                elif (corner_match := re.fullmatch(r"/image/corner/([^/]+)/([^/]+)/([^/]+)", url.path)):
+                    body, tag = app.corner_image(
+                        urllib.parse.unquote(corner_match.group(1)),
+                        urllib.parse.unquote(corner_match.group(2)),
+                        urllib.parse.unquote(corner_match.group(3)),
+                    )
+                    self._send_jpeg_etag(body, tag)
+                elif url.path.startswith("/image/"):
+                    width_text = urllib.parse.parse_qs(url.query).get("w", [""])[0]
+                    width = None
+                    if width_text:
+                        parsed = int(width_text)
+                        if parsed <= 0:
+                            raise ApiError("w: a positive width")
+                        width = min(parsed, 2000)
+                    body, tag = app.image(urllib.parse.unquote(url.path[len("/image/"):]), width)
+                    self._send_jpeg_etag(body, tag)
+                else:
+                    raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+            self._handle(respond)
+
+        def do_POST(self) -> None:   # noqa: N802
+            def respond() -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                limit = MAX_UPLOAD_BYTES if path == "/api/upload" else MAX_REQUEST_BYTES
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= limit:
+                    raise ApiError("The request is too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ApiError("A JSON object is expected")
+                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete)?", path)
+                if card and card.group(2) == "/swap":
+                    self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
+                elif card and card.group(2) == "/measure":
+                    self._json(app.measure_card(urllib.parse.unquote(card.group(1))))
+                elif card and card.group(2) == "/ai_grade":
+                    self._json(app.ai_grade_card(urllib.parse.unquote(card.group(1))))
+                elif card and card.group(2) == "/device_read":
+                    self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body))
+                elif card and card.group(2) == "/delete":
+                    self._json(app.delete_card(urllib.parse.unquote(card.group(1))))
+                elif card and card.group(2) == "/rotate":
+                    self._json(app.rotate_card(urllib.parse.unquote(card.group(1)), body.get("side"),
+                                               int(body.get("degrees") or 0)))
+                elif card:
+                    self._json(app.update_card(urllib.parse.unquote(card.group(1)), body))
+                elif path in posts:
+                    self._json(posts[path](body))
+                else:
+                    raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+            self._handle(respond)
+
+        def do_DELETE(self) -> None:   # noqa: N802
+            def respond() -> None:
+                path = urllib.parse.urlsplit(self.path).path
+                card = re.fullmatch(r"/api/card/([^/]+)", path)
+                if card:
+                    self._json(app.delete_card(urllib.parse.unquote(card.group(1))))
+                else:
+                    raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+            self._handle(respond)
+
+    return Handler
+
+
+def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+                url: str = identify.DEFAULT_URL, token: str | None = None,
+                grader_url: str = grader.DEFAULT_GRADER_URL) -> ThreadingHTTPServer:
+    library.mkdir(parents=True, exist_ok=True)
+    from card_grading.app import CardApp
+    card_app = CardApp(library, url, grader_url=grader_url)
+
+    class Server(ThreadingHTTPServer):
+        def server_close(self) -> None:
+            card_app.close()
+            super().server_close()
+
+    server = Server((host, port), make_handler(card_app, check_host=host in LOCAL_HOSTS, token=token))
+    server.daemon_threads = True
+    server.card_app = card_app
+    card_app.watch()
+    return server
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="A local web app to scan, identify, assess and label a card library")
+    parser.add_argument("-l", "--library", type=Path, required=True,
+                        help="Folder of the card library (created when it does not exist)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to listen on (default: %(default)s)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Address to listen on (default: %(default)s, this computer only). Only open to a "
+                             "network that you trust")
+    parser.add_argument("--lan", action="store_true",
+                        help="Listen on all interfaces (0.0.0.0) so the iOS app can connect over local Wi-Fi")
+    parser.add_argument("--token", default=os.environ.get(APP_TOKEN_ENV),
+                        help=f"Optional bearer token to protect API access (or set {APP_TOKEN_ENV})")
+    parser.add_argument("--url", default=identify.DEFAULT_URL,
+                        help="Address of the model server that reads the cards, for a library whose settings name "
+                             "none (Tools sets it); several, separated by commas, share the work "
+                             "(default: %(default)s)")
+    parser.add_argument("--grader-url", default=grader.DEFAULT_GRADER_URL,
+                        help="Address of the ConvNeXt-V2 PSA grader server (Tools sets it; default: %(default)s)")
+    parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
+    args = parser.parse_args(argv)
+    host = "0.0.0.0" if args.lan else args.host
+
+    try:
+        server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url)
+    except OSError as error:
+        raise SystemExit(f"Could not listen on {host}:{args.port} ({error}). Is the app already running? "
+                         "Otherwise choose another --port.") from error
+    address = f"http://{'localhost' if host in LOCAL_HOSTS else host}:{server.server_address[1]}"
+    print(f"Card library {args.library} is open at {address} (Ctrl+C stops the app)", flush=True)
+    if not args.no_browser:
+        webbrowser.open(address)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

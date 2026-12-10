@@ -825,22 +825,48 @@ def test_assess_is_cancellable_and_supports_batch_scope(server, library, tmp_pat
     assert by_batch["box02"] and not by_batch["box01"]
 
 
+def _web_ui_source() -> str:
+    """All web UI assets (HTML, CSS, and split JS modules) concatenated for contract checks."""
+    root = app.STATIC_DIR
+    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*")) if p.is_file()]
+    return "\n".join(parts)
+
+
 def test_index_html_api_and_field_contract():
-    html = app.INDEX_FILE.read_text()
+    html = _web_ui_source()
     fields = set(re.findall(r'data-field="([^"]+)"', html))
     assert fields and fields <= set(app.EDITABLE_FIELDS)
     assert "/api/train" not in html
     assert "grade_estimate" not in html
     assert "tensorflow" not in html.lower()
-    # Every static /api/... endpoint referenced in index.html must be registered in app.py
+    # Every static /api/... endpoint referenced in the web UI must be registered in app*.py
     static_endpoints = set(re.findall(r'["\'](/api/[a-z_/]+)["\']', html))
-    app_source = (app.INDEX_FILE.parent.parent / "app.py").read_text()
+    app_source = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(app.INDEX_FILE.parent.parent.glob("app*.py"))
+    )
     for endpoint in static_endpoints:
-        assert endpoint in app_source, f"{endpoint} referenced in index.html but missing from app.py"
+        assert endpoint in app_source, f"{endpoint} referenced in web UI but missing from app*.py"
     # nothing of the grades and scores that were not measured is shown, nor asked for
     for gone in ("ai_inspect", "/api/ai/", "/api/embeddings", "surface_sweep", "surface_relief", "/image/heatmap",
                  "opportunity", "scarcity_tags", "variation_hint", "upside_grade", "ev_net", "grade_probs"):
         assert gone not in html, gone
+
+
+def test_static_assets_and_traversal_guard(server):
+    for asset, mime in (
+        ("/static/styles.css", "text/css"),
+        ("/static/js/core.js", "application/javascript"),
+        ("/static/js/views.js", "application/javascript"),
+        ("/static/js/detail.js", "application/javascript"),
+        ("/static/js/jobs.js", "application/javascript"),
+    ):
+        req = urllib.request.Request(server + asset)
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            assert mime in resp.headers.get("Content-Type", "")
+            assert len(resp.read()) > 100
+    assert call(server + "/static/../app.py")[0] == 404
+    assert call(server + "/static/does_not_exist.js")[0] == 404
 
 
 def _encode_card(color):
@@ -1138,7 +1164,7 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     assert (ryan["worth_grading"], ryan["long_shot"], ryan["grading_note"]) == (False, False, "")
 
     # the page asks the server for these, and no longer works them out itself
-    html = app.INDEX_FILE.read_text()
+    html = _web_ui_source()
     for field in ("worth_grading", "long_shot", "grading_gain", "long_gain", "grading_note", "needs_look", "ladder",
                   "totals", "submission"):
         assert field in html, field
@@ -1191,7 +1217,7 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert call(server + "/api/card/box01-0001", {"note": "pulled"})[1]["closer_look"].startswith("2 of 4")
 
     # the page shows the list on the Scan tab, with one button that scans the feeder at 600 dpi as a second look
-    html = app.INDEX_FILE.read_text()
+    html = _web_ui_source()
     assert "rescan_600" not in html and 'id="closerscan"' in html and "closer_look" in html
     assert "resolution: 600," in html and "second_look: true" in html
     assert "the other long edge goes in first" in html

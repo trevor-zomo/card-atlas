@@ -1,0 +1,337 @@
+const $ = id => document.getElementById(id);
+function h(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props || {});
+  for (const child of children.flat()) if (child != null && child !== false) node.append(child);
+  return node;
+}
+function svgEl(tag, attrs) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+  return node;
+}
+
+const RARITIES = ["Common", "Uncommon", "Rare", "Very rare", "One of a kind"];
+const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error card", "Duplicate"];
+const TABS = ["scan", "cards", "sets", "tools"];
+const TRIAGE_OPTIONS = [
+  { value: "evaluate", label: "Evaluate" },
+  { value: "submit", label: "PSA Submit" },
+  { value: "pass", label: "Pass" },
+  { value: "", label: "Clear" }
+];
+const FILTER_CHIPS = [
+  { key: "", label: "All", tone: "" },
+  { key: "aside", label: "Set Aside", tone: "crimson" },
+  { key: "submit", label: "PSA Submit", tone: "" },
+  { key: "closer", label: "Closer Look", tone: "amber" },
+  { key: "review", label: "Needs Look", tone: "amber" },
+  { key: "undecided", label: "Duplicates", tone: "amber" }
+];
+const CORNERS = [
+  ["tl", "TL", "Top Left"],
+  ["tr", "TR", "Top Right"],
+  ["bl", "BL", "Bottom Left"],
+  ["br", "BR", "Bottom Right"]
+];
+const PAGE = 300;
+
+let state = { cards: [], sets: [], failed_scans: [], defaults: {} };
+let view = [];
+let detailList = [];
+let activeSet = null;
+let shown = PAGE;
+let selected = null;
+let lastSidesKey = "";
+let lastLoupeKey = "";
+let loupeSide = "front";
+let stageMode = "card";
+let overlayOn = false;
+let inspectCache = {};
+let turns = {};
+let scannersLoaded = false, detectedScanners = [];
+let pollTimer = null, pollErrors = 0, toastTimer = null;
+// the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
+let lanes = { scan: null, work: null }, queue = null, activityShown = "";
+const dismissedJobs = { scan: 0, work: 0 }, openLogs = { scan: false, work: false }, openedFailed = { scan: 0, work: 0 };
+let asideBefore = null;
+let ticks = 0;
+let readerAsked = 0, readerAsking = false;
+let graderAsked = 0, graderAsking = false;
+let aiGradingCard = false;
+
+function showTab(name) {
+  name = TABS.includes(name) ? name : "scan";
+  store("tab", name);
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
+  for (const panel of document.querySelectorAll(".view")) panel.hidden = panel.id !== "view-" + name;
+  for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
+  if (name === "scan" && state.scanner && !scannersLoaded) loadScanners(false);
+  // what is known of the card reader is from the last look at it: look again when that was a while ago
+  if ((name === "scan" || name === "tools") && state.reader && Date.now() - readerAsked > 30000) checkReader(false);
+  if (name === "tools" && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
+  window.scrollTo(0, 0);
+}
+function showCards(filter, search = "", batch = "", sort, setFilter = null) {
+  $("filter").value = filter;
+  $("search").value = search;
+  $("fbatch").value = batch;
+  if (sort) $("sort").value = sort;
+  activeSet = setFilter;
+  shown = PAGE;
+  renderGrid();
+  showTab("cards");
+}
+
+async function api(path, body, method) {
+  const opts = method ? { method } : body === undefined ? {} :
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  if (method && body !== undefined) {
+    opts.headers = { "Content-Type": "application/json" };
+    opts.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, opts);
+  const data = await response.json().catch(() => ({ error: response.statusText }));
+  if (!response.ok) throw new Error(data && data.error || response.statusText);
+  return data;
+}
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").style.display = "none", 4500);
+}
+const remember = (key, fallback) => { try { return localStorage.getItem("cards." + key) ?? fallback; } catch { return fallback; } };
+const store = (key, value) => { try { localStorage.setItem("cards." + key, value); } catch {} };
+const money = amount => "$" + Number(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const moneyShort = amount => {
+  const n = Number(amount || 0);
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 100 || Number.isInteger(n)) return sign + "$" + Math.round(abs).toLocaleString();
+  return sign + "$" + abs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("/").map(encodeURIComponent).join("/") +
+  "?" + (width ? "w=" + width + "&" : "") + "t=" + (turns[card.card_id] || 0);
+const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${turns[card.card_id] || 0}`;
+const STAGE_MODES = [
+  { key: "card", label: "Card" },
+  { key: "centering", label: "Centring" }
+];
+
+// ---- card helpers ----
+const isRescan = card => card.duplicate === "rescan";
+const undecided = card => !!card.same_as && !card.duplicate;
+// What a card is worth, what grading it earns and whether that is enough are worked out by the server, once
+// (see card_view in app.py): the page only shows them. An amount comes as text, and as "" when there is none
+const amount = text => text === "" || text == null ? null : Number(text);
+const worth = card => amount(card.worth) || 0;
+const hasPrices = card => (card.ladder || []).some(rung => rung.price !== "");
+const gain = card => amount(card.grading_gain);
+const worthGrading = card => !!card.worth_grading;
+const gain10 = card => amount(card.long_gain);
+const longShot = card => !!card.long_shot;
+const isUnread = card => !!card.unread;
+const needsLook = card => !!card.needs_look;
+const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isRescan(card);
+const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
+// A name as it is written: the catalogue keeps players, makers and teams in capitals ("JOHN O'DONOGHUE")
+const nice = text => String(text || "").toLowerCase()
+  .replace(/(^|[\s\-\/.(&'])([a-z])/g, (all, before, letter) => before + letter.toUpperCase())
+  .replace(/\bMc([a-z])/g, (all, letter) => "Mc" + letter.toUpperCase())
+  .replace(/'S\b/g, "'s")
+  .replace(/\b(Ii|Iii|Iv|Mvp|Rbi|Era|Tcg|Psa|Usa)\b/g, word => word.toUpperCase());
+const estimate = card => Number(card.scan_grade) >= 10 ? "9\u201310" : "~" + card.scan_grade;
+// how many of the front's four corners a scan showed; nothing for a card that was not measured
+const cornersSeen = card => card.corners_seen === "" || card.corners_seen == null ? "" : `${card.corners_seen} of 4 front corners seen`;
+// why a card has no grade from its scan, in a few words
+const notMeasured = card => !card.centering_worst && !card.condition_note ? "not measured yet"
+  : [!card.centering_worst && "the centring of the front could not be measured", card.condition_note].filter(Boolean).join("; ");
+const allows = grade => Number(grade) >= 10 ? "a 10" : "a PSA " + grade;
+const scanLimits = card => [card.centring_grade && Number(card.centring_grade) < 10 && `centring ${card.centering_worst}/${100 - card.centering_worst}`,
+  card.condition_note].filter(Boolean).join("; ") || "nothing found on the scan";
+const WELL_KNOWN = "well-known player: check what this card sells for";
+const watched = card => (card.alert || "").split("; ").filter(reason => reason && (reason !== WELL_KNOWN || !card.price_product)).join("; ");
+
+// the graded price that says most about a card without an ungraded one: the grade it is judged by, else its long shot
+const gradedPrice = card => (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
+const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA Submit", pass: "Pass" }[val] || "");
+// the cards to scan once more for a closer look: the server says which, and why (closer_look in app.py)
+const closerLook = card => !!card.closer_look;
+// what grading the card could earn: as it is judged when that is enough, else as its long shot
+const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
+const loadOf = card => card.batch + "|" + (card.scanned_at || "");
+const scannedAt = card => (card.scanned_at || "").slice(0, 10) === new Date().toLocaleDateString("sv")
+  ? "today " + (card.scanned_at || "").slice(11, 16)
+  : (card.scanned_at || "").slice(0, 16).replace("T", " ");
+
+// for the order "gain from grading": the cards that are worth grading first, then the long shots, then the rest
+const gainTier = card => worthGrading(card) ? 3 : longShot(card) ? 2 : (gain(card) !== null || gain10(card) !== null) ? 1 : 0;
+const gainScore = card => worthGrading(card) ? gain(card) : longShot(card) ? gain10(card) : (gain(card) ?? gain10(card) ?? -1e9);
+
+const FILTER_TESTS = {
+  aside: toSetAside,
+  submit: card => card.triage === "submit",
+  closer: closerLook,
+  evaluate: card => card.triage === "evaluate",
+  pass: card => card.triage === "pass",
+  review: needsLook,
+  unread: isUnread,
+  unidentified: card => !card.card_code,
+  alert: card => !!watched(card),
+  ungraded: card => !card.own_grade,
+  graded: card => !!card.own_grade,
+  novalue: card => !card.value,
+  kept: card => card.kept_apart === "yes",
+  undecided,
+  rescans: isRescan,
+  top: card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0) >= 9,
+  aigraded: card => !!card.ai_grade,
+  unaigraded: card => !isRescan(card) && !card.ai_grade,
+  notmeasured: card => !card.scan_grade,
+  worth: worthGrading,
+  longshot: longShot,
+  priced: hasPrices
+};
+
+async function refresh() {
+  state = await api("/api/state");
+  pollErrors = 0;
+  const settings = state.settings || {};
+  for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
+    if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
+  for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"], ["graderurl", "grader_url"]])
+    if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
+  $("auto").checked = $("auto2").checked = !!settings.auto;
+  $("notify").checked = !!settings.notify;
+  // (the server shows the notification, and only a Mac can)
+  $("notifyrow").hidden = !state.can_notify;
+  render();
+  renderGrader();
+  adopt({ scan: state.jobs.scan, work: state.jobs.work, queue: state.queue });
+  if (state.reader && state.reader.reachable === null) checkReader(false);
+  if (state.grader && state.grader.reachable === null) checkGrader(false);
+}
+async function checkGrader(notifyUser) {
+  if (graderAsking) return;
+  graderAsking = true;
+  renderGrader();
+  try {
+    state.grader = await api("/api/grader?refresh=1");
+    graderAsked = Date.now();
+    if (notifyUser) toast(state.grader.reachable ? "The AI grader answers" : "The AI grader does not answer");
+  } catch (error) {
+    if (notifyUser) toast(error.message);
+  } finally {
+    graderAsking = false;
+    renderGrader();
+  }
+}
+function renderGrader() {
+  const g = state.grader || {};
+  const down = g.reachable === false, unknown = graderAsking || g.reachable == null;
+  const text = unknown ? "Checking the AI grader \u2026"
+    : down ? "The AI grader does not answer. Cards wait for it, and are graded once it does. " + (g.detail || g.url || "")
+    : `The AI grader answers: ${g.model || "convnext-v2-large-v2"}` + (g.best_val_mae != null ? `, off by ${Number(g.best_val_mae).toFixed(2)} of a grade on average in its tests` : "");
+  $("graderline").className = "readerline" + (down && !unknown ? " down" : "");
+  $("graderdot").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
+  $("gradertext").textContent = text;
+  $("gradertext").title = [g.detail, g.checked_at && "checked " + g.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
+  $("gradercheck").disabled = graderAsking;
+  renderPipeline();
+}
+// Ask the card reader whether it is there (the server asks; it takes a moment when the reader is gone)
+async function checkReader(notifyUser) {
+  if (readerAsking) return;
+  readerAsking = true;
+  renderReader();
+  try {
+    state.reader = await api("/api/reader?refresh=1");
+    readerAsked = Date.now();
+    if (notifyUser) toast(state.reader.reachable ? "The card reader answers" : "The card reader does not answer");
+  } catch (error) {
+    if (notifyUser) toast(error.message);
+  } finally {
+    readerAsking = false;
+    renderReader();
+  }
+}
+function renderReader() {
+  const reader = state.reader || {};
+  const down = reader.reachable === false, unknown = readerAsking || reader.reachable == null;
+  const text = unknown ? "Checking the card reader \u2026"
+    : down ? "The card reader does not answer. Scanned cards wait for it, and are read once it does."
+    : "The card reader answers" + (reader.url ? ` (${reader.url})` : "");
+  for (const suffix of ["", "2"]) {
+    $("readerline" + suffix).className = "readerline" + (down && !unknown ? " down" : "");
+    $("readerdot" + suffix).className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
+    // (why it does not answer is said where its address is set)
+    $("readertext" + suffix).textContent = text + (suffix && down && !unknown && reader.detail ? " " + reader.detail : "");
+    $("readertext" + suffix).title = [reader.detail, reader.model && "model " + reader.model, reader.checked_at && "checked " + reader.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
+    $("readercheck" + suffix).disabled = readerAsking;
+  }
+  renderPipeline();
+}
+// Cards that were measured before the corners of the front were counted: their grade may rest on what no scan showed
+function renderStale() {
+  const stale = state.stale_measurements || 0;
+  const text = `${stale} ${stale === 1 ? "card was" : "cards were"} measured before the corners of the front were counted: `
+    + "a grade of theirs may rest on corners that no scan showed.";
+  $("stalenote").hidden = !stale || busy("work");
+  $("staletext").textContent = text;
+  $("stalenote2").hidden = !stale;
+  $("staletext2").textContent = text;
+}
+async function setting(name, value) {
+  try { await api("/api/settings", { [name]: value }); await refresh(); return true; } catch (error) { toast(error.message); await refresh().catch(() => {}); return false; }
+}
+async function loadScanners(notifyUser) {
+  if (!state.scanner) return;
+  $("refreshscanners").disabled = true;
+  try {
+    const info = await api("/api/scanners");
+    detectedScanners = info.scanners || [];
+    scannersLoaded = true;
+    const prev = $("device").value || remember("device", "");
+    $("device").replaceChildren(
+      h("option", { value: "" }, "Auto (first Epson card scanner)"),
+      ...detectedScanners.map(item => h("option", { value: item.device },
+        item.label + (item.preferred ? " (card scanner)" : ""))));
+    $("device").value = detectedScanners.some(item => item.device === prev) ? prev : "";
+    updateScanMode();
+    if (notifyUser) toast(detectedScanners.length ? `Found ${detectedScanners.length} scanner${detectedScanners.length === 1 ? "" : "s"}` : "No scanners detected");
+  } catch (error) {
+    if (notifyUser) toast(error.message);
+  } finally {
+    $("refreshscanners").disabled = false;
+  }
+}
+function updateScanMode() {
+  const chips = [h("span", { className: "pill" }, `${$("resolution").value} dpi`)];
+  const chosenDevice = $("device").value;
+  if (chosenDevice) chips.push(h("span", { className: "pill" }, chosenDevice));
+  else if (scannersLoaded) {
+    const pref = detectedScanners.find(item => item.preferred);
+    chips.push(h("span", { className: "pill " + (pref ? "good" : "warn") }, pref ? "Card scanner ready" : "Card scanner not connected"));
+  }
+  if ($("second").checked) chips.push(h("span", { className: "pill warn" }, "Second look active"));
+  if ($("fullarea").checked) chips.push(h("span", { className: "pill" }, "Full scan area"));
+  if ($("single").checked) chips.push(h("span", { className: "pill" }, "Fronts only"));
+  if ($("flip").checked) chips.push(h("span", { className: "pill" }, "Flip fronts"));
+  $("scanmode").replaceChildren(...chips);
+}
+function beep() {
+  try {
+    const audio = new (window.AudioContext || window.webkitAudioContext)(), tone = audio.createOscillator(), volume = audio.createGain();
+    tone.frequency.value = 880; volume.gain.value = 0.08;
+    tone.onended = () => audio.close().catch(() => {});
+    tone.connect(volume).connect(audio.destination); tone.start(); tone.stop(audio.currentTime + 0.25);
+  } catch {}
+}
+
+function fillBatchSelect(id, batches, cards) {
+  const chosen = $(id).value;
+  $(id).replaceChildren(h("option", { value: "" }, "All boxes"),
+    ...batches.map(batch => h("option", { value: batch }, `${batch} (${cards.filter(card => card.batch === batch).length})`)));
+  $(id).value = batches.includes(chosen) ? chosen : "";
+}
+
