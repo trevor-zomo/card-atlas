@@ -1,0 +1,57 @@
+services:
+  card-grader:
+    image: ${GRADER_IMAGE:-morgans-voice:sparktts-unsloth-ngc}
+    container_name: card-grader
+    restart: unless-stopped
+    network_mode: host
+    ipc: host
+    environment:
+      HOME: /tmp
+      TMPDIR: /tmp
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
+      HF_HOME: /hf
+      HF_HUB_OFFLINE: "1"
+      USER: nvidia
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - "${CARD_GRADING_ROOT:-/home/nvidia/card-grading}:/work"
+      - "${CARD_GRADING_ROOT:-/home/nvidia/card-grading}/hf:/hf"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    entrypoint: ["python3"]
+    command:
+      - /work/scripts/serve_convnext_grader.py
+      - --checkpoint
+      - "${GRADER_CONVNEXT_CKPT:-/work/models/convnext_ordinal_grader_v3/best_convnext_ordinal.pt}"
+      - --dinov2-checkpoint
+      - "${GRADER_DINO_CKPT:-/work/models/dinov2_ordinal_grader_v4/best_multiview_ordinal.pt}"
+      - --fusion-model
+      - "${GRADER_FUSION_MODEL:-/work/models/ensemble_v4/fusion_model.json}"
+      - --model-name
+      - "${GRADER_MODEL_NAME:-ensemble-v4}"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "${GRADER_PORT:-8002}"
+
+  card-tensorboard:
+    image: ${TB_IMAGE:-nvcr.io/nvidia/pytorch:26.02-py3}
+    container_name: card-tensorboard
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - "${CARD_GRADING_ROOT:-/home/nvidia/card-grading}:/work"
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        python3 /work/scripts/tb_dual_spark_bridge.py
+        --logdir /work/tb_logs
+        --spark1 http://192.168.100.10:18765
+        --spark2 http://192.168.100.11:18765
+        --interval 15 &
+        exec tensorboard --logdir /work/tb_logs --bind_all --port 6006 --reload_interval 10

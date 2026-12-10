@@ -1,0 +1,31 @@
+services:
+  card-vlm:
+    image: ${VLM_IMAGE:-spark-bench-vllm:20261020}
+    container_name: card-vlm
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "${VLM_PORT:-8001}:8000"
+    environment:
+      HF_HOME: /hf
+    volumes:
+      - "${CARD_GRADING_ROOT:-/home/trevor-morgan/card-grading}/hf:/hf"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - vllm
+      - serve
+      - ${VLM_MODEL:-Qwen/Qwen2.5-VL-7B-Instruct}
+      - --served-model-name
+      - card-reader
+      - --max-model-len
+      - "${VLM_MAX_LEN:-16384}"
+      - --gpu-memory-utilization
+      - "${VLM_GPU_MEM_UTIL:-0.45}"
+      - --limit-mm-per-prompt
+      - '{"image": 8}'

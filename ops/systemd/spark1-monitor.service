@@ -1,0 +1,21 @@
+[Unit]
+Description=Dual-Spark Card Grading Monitor & Telemetry Web Dashboard
+After=network-online.target spark-exporter.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/card-grading/scripts/spark_monitor_app.py \
+  --host 0.0.0.0 \
+  --port 6007 \
+  --tensorboard-url http://192.168.100.11:6006 \
+  --tensorboard-fallback-url http://sparky2.local:6006 \
+  --tensorboard-browser-url http://sparky2.local:6006 \
+  --spark2-exporter http://192.168.100.11:18765
+Restart=always
+RestartSec=5
+StandardOutput=append:%h/card-grading/logs/spark_monitor.log
+StandardError=append:%h/card-grading/logs/spark_monitor.log
+
+[Install]
+WantedBy=default.target

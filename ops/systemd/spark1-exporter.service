@@ -1,0 +1,19 @@
+[Unit]
+Description=Spark #1 Read-Only GPU & Container Telemetry Exporter (200G QSFP)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/card-grading/scripts/spark_log_exporter.py \
+  --bind 192.168.100.10 \
+  --port 18765 \
+  --container convnext-grader-v5-ddp \
+  --card-root %h/card-grading
+Restart=always
+RestartSec=5
+StandardOutput=append:%h/card-grading/logs/spark_exporter.log
+StandardError=append:%h/card-grading/logs/spark_exporter.log
+
+[Install]
+WantedBy=default.target
