@@ -11,17 +11,34 @@ indexed lookup columns) while keeping ``<library>/cards.csv`` seamlessly in sync
   happens on demand via :func:`export_csv` and during backups).
 - Provides O(1) indexed helpers (:func:`count_cards`, :func:`get_card`, :func:`upsert_card`,
   :func:`delete_card`) and safe online SQLite backups (:func:`backup_database`).
+
+Which of the two files is believed:
+
+- ``cards.csv`` is there and is not the file that the database last saw (another size or time): it was
+  edited from outside, and is read into the database.
+- ``cards.csv`` is there and is the file that the database last saw: the database. With
+  ``CARD_GRADING_NO_CSV_SYNC=1`` that file is older than the database, and is known to be.
+- ``cards.csv`` is not there: the database. Removing ``cards.csv`` alone therefore does not empty a
+  library; remove ``cards.db`` as well (:func:`catalogue_exists` says whether either is there).
+
+When the database cannot be written, a library that mirrors ``cards.csv`` goes on from that file (a
+damaged database is set aside as ``cards.db.damaged-<time>`` and made anew). Where the database is the
+only copy, :class:`CatalogueError` is raised instead of losing a change or showing an empty library.
 """
 
 from __future__ import annotations
 
 import contextlib
 import csv
+import datetime
 import json
+import logging
 import os
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 CATALOGUE_FILE = "cards.csv"
 CATALOGUE_DB_FILE = "cards.db"
@@ -53,6 +70,18 @@ CREATE INDEX IF NOT EXISTS idx_cards_triage ON cards(triage);
 """
 
 
+class CatalogueError(OSError):
+    """The catalogue's database is the only copy and could not be read or written; the message says why.
+
+    An ``OSError``, as a catalogue file that cannot be written is: whatever handles those handles this.
+    """
+
+
+def catalogue_exists(library: Path) -> bool:
+    """Whether a library has a catalogue: ``cards.csv``, or ``cards.db`` alone (see the module's notes)."""
+    return (Path(library) / CATALOGUE_FILE).is_file() or (Path(library) / CATALOGUE_DB_FILE).is_file()
+
+
 def db_path_for(csv_path: Path) -> Path:
     """Return the companion SQLite database path for a catalogue CSV path."""
     path = Path(csv_path)
@@ -77,12 +106,68 @@ def _csv_signature(csv_path: Path) -> tuple[int, int] | None:
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA temp_store=MEMORY;")
-    conn.executescript(_SCHEMA_SQL)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.executescript(_SCHEMA_SQL)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _is_damaged(error: sqlite3.Error) -> bool:
+    """Whether a database error says that the file itself is no good, not that it is busy or cannot be reached."""
+    code = getattr(error, "sqlite_errorcode", None)   # (Python 3.11 and later)
+    if code is not None:
+        return code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+    return "malformed" in str(error) or "not a database" in str(error)
+
+
+def _set_aside(db_path: Path) -> None:
+    """Move a damaged database, and what belongs to it, out of the way under a name with the time."""
+    stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
+    for suffix in ("", *DB_TRANSIENT_SUFFIXES):
+        part = db_path.with_name(db_path.name + suffix)
+        if part.is_file():
+            os.replace(part, db_path.with_name(f"{db_path.name}.damaged-{stamp}{suffix}"))
+
+
+def _store_in_db(
+    db_path: Path,
+    columns: list[str],
+    rows: list[dict],
+    csv_sig: tuple[int, int] | None,
+    *,
+    csv_holds_them: bool,
+) -> None:
+    """Replace the database's rows. ``csv_holds_them``: ``cards.csv`` was just written with the same rows.
+
+    A damaged database is set aside and made anew. If the rows still cannot be stored and ``cards.csv``
+    holds them, that is left at a warning: the database no longer matches the file, so the next read
+    takes the file. Otherwise the database is the only copy, and the failure is raised.
+    """
+    try:
+        with contextlib.closing(_connect(db_path)) as conn:
+            _replace_db_contents(conn, columns, rows, csv_sig)
+        return
+    except (OSError, sqlite3.Error) as first:
+        error: Exception = first
+    if isinstance(error, sqlite3.Error) and _is_damaged(error):
+        try:
+            _set_aside(db_path)
+            with contextlib.closing(_connect(db_path)) as conn:
+                _replace_db_contents(conn, columns, rows, csv_sig)
+            log.warning("%s was damaged (%s): it was set aside and made anew", db_path, error)
+            return
+        except (OSError, sqlite3.Error) as second:
+            error = second
+    if not csv_holds_them:
+        raise CatalogueError(f"The catalogue database {db_path} could not be written: {error}") from error
+    log.warning("%s could not be written (%s): the cards are in %s, and are read from there",
+                db_path, error, CATALOGUE_FILE)
 
 
 def _read_csv_raw(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -237,8 +322,10 @@ def read_catalogue(
                 meta = _get_meta(conn)
                 if _db_matches_csv(meta, csv_sig):
                     return _read_db_rows(conn, meta)
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as error:
+            if csv_sig is None:
+                # the only copy: to say that there are no cards would have the next save write over them
+                raise CatalogueError(f"The catalogue database {db_path} could not be read: {error}") from error
 
     if csv_sig is None:
         return [], []
@@ -274,9 +361,11 @@ def write_catalogue(
     ctx = lock_fn(path.parent) if lock_fn is not None else contextlib.nullcontext()
     with ctx:
         path.parent.mkdir(parents=True, exist_ok=True)
-        csv_sig = _write_csv_atomic(path, merged_columns, rows) if do_csv else None
-        with contextlib.closing(_connect(db_path)) as conn:
-            _replace_db_contents(conn, merged_columns, rows, csv_sig)
+        # Without a CSV of its own to write, the database notes the ``cards.csv`` that lies there (if any):
+        # that file is then known to be older than the database, and only a change to it is taken for an
+        # edit from outside. Noting nothing would have the next read take the old file for such an edit
+        csv_sig = _write_csv_atomic(path, merged_columns, rows) if do_csv else _csv_signature(path)
+        _store_in_db(db_path, merged_columns, rows, csv_sig, csv_holds_them=do_csv)
 
 
 def export_csv(
@@ -311,10 +400,13 @@ def count_cards(
     csv_path = Path(library) / CATALOGUE_FILE
     db_path, ready = _ensure_db_synced(csv_path, lock_fn=lock_fn)
     if ready and db_path.is_file():
-        with contextlib.closing(_connect(db_path)) as conn:
-            row = conn.execute("SELECT COUNT(*) FROM cards").fetchone()
-            return int(row[0]) if row else 0
-    return len(_read_csv_raw(csv_path)[1])
+        try:
+            with contextlib.closing(_connect(db_path)) as conn:
+                row = conn.execute("SELECT COUNT(*) FROM cards").fetchone()
+                return int(row[0]) if row else 0
+        except sqlite3.Error:
+            pass
+    return len(read_catalogue(csv_path, lock_fn=lock_fn)[1])
 
 
 def get_card(
@@ -327,10 +419,13 @@ def get_card(
     csv_path = Path(library) / CATALOGUE_FILE
     db_path, ready = _ensure_db_synced(csv_path, lock_fn=lock_fn)
     if ready and db_path.is_file():
-        with contextlib.closing(_connect(db_path)) as conn:
-            hit = conn.execute("SELECT data_json FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
-            return json.loads(hit[0]) if hit else None
-    for row in _read_csv_raw(csv_path)[1]:
+        try:
+            with contextlib.closing(_connect(db_path)) as conn:
+                hit = conn.execute("SELECT data_json FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
+                return json.loads(hit[0]) if hit else None
+        except sqlite3.Error:
+            pass
+    for row in read_catalogue(csv_path, lock_fn=lock_fn)[1]:
         if row.get("card_id") == card_id:
             return row
     return None
@@ -344,7 +439,11 @@ def upsert_card(
     lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
     sync_csv: bool | None = None,
 ) -> dict[str, str]:
-    """Update an existing card row in place (by ``card_id``) or append a new one atomically."""
+    """Update an existing card row in place (by ``card_id``) or append a new one atomically.
+
+    A card that is there keeps the columns that ``row`` does not name. A column that the catalogue does
+    not have yet is added to it, empty for the other cards.
+    """
     csv_path = Path(library) / CATALOGUE_FILE
     db_path = db_path_for(csv_path)
     do_csv = _csv_sync_enabled(sync_csv)
@@ -361,10 +460,21 @@ def upsert_card(
                 *(columns or []),
                 *(col for col in row if col),
             ]))
-            norm = _normalize_row(row, new_cols)
-            existing = conn.execute("SELECT seq FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
+            existing = conn.execute(
+                "SELECT seq, data_json FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
+            named = {col: val for col, val in row.items() if col}
+            norm = _normalize_row({**json.loads(existing[1]), **named} if existing is not None else named, new_cols)
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if new_cols != existing_cols:
+                    # every row has every column: the rest of the app reads them without asking
+                    others = conn.execute("SELECT seq, data_json FROM cards").fetchall()
+                    conn.executemany(
+                        "UPDATE cards SET data_json=? WHERE seq=?",
+                        [(json.dumps(_normalize_row(json.loads(raw), new_cols), separators=(",", ":"),
+                                     ensure_ascii=False), seq)
+                         for seq, raw in others],
+                    )
                 if existing is not None:
                     seq = int(existing[0])
                     conn.execute(

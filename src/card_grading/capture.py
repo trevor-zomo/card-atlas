@@ -711,6 +711,11 @@ def catalogue_lock(library: Path):
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def catalogue_exists(library: Path) -> bool:
+    """Whether a library has a catalogue yet: ``cards.csv``, or the database ``cards.db`` alone."""
+    return catalogue_store.catalogue_exists(library)
+
+
 def read_catalogue(path: Path) -> tuple[list[str], list[dict]]:
     """The columns and rows of a catalogue; both empty when there is none yet.
 

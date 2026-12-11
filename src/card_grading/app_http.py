@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import sqlite3
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
@@ -136,7 +137,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 self._json({"error": str(error)}, error.status)
             except (ValueError, TypeError, KeyError) as error:
                 self._json({"error": f"Bad request: {error}"}, HTTPStatus.BAD_REQUEST)
-            except OSError as error:   # a file of the library that is missing or cannot be written
+            except (OSError, sqlite3.Error) as error:   # a file of the library that is missing or cannot be
+                # written, or one of its databases (the catalogue's, the prices') that is busy or damaged
                 self._json({"error": f"{type(error).__name__}: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_GET(self) -> None:   # noqa: N802 - the name is BaseHTTPRequestHandler's

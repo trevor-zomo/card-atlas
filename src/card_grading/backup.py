@@ -32,7 +32,7 @@ class BackupError(Exception):
 def back_up(library: Path, destination: Path) -> tuple[int, int]:
     """Bring the backup of a library in ``destination`` up to date. Returns the files copied and the files in all."""
     library, destination = library.resolve(), destination.expanduser().resolve()
-    if not (library / CATALOGUE_FILE).is_file() and not (library / catalogue_store.CATALOGUE_DB_FILE).is_file():
+    if not catalogue_store.catalogue_exists(library):
         raise BackupError(f"{library} has no catalogue: there is nothing to back up")
     if not destination.is_dir():
         raise BackupError(f"Not a folder: {destination}")

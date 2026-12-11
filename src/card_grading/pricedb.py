@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue, write_catalogue
+from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue, write_catalogue
 from card_grading.identify import _nearly_equal, _surname, _words
 
 DB_FILE = "prices.db"
@@ -1258,8 +1258,8 @@ def sync_from_api(
             f"Give a PriceCharting / SportsCardsPro API token, or set {TOKEN_VARIABLE} in the environment"
         )
     catalogue_path = library / CATALOGUE_FILE
-    if not catalogue_path.is_file():
-        raise PriceDbError(f"{catalogue_path} does not exist: scan or import cards first")
+    if not catalogue_exists(library):
+        raise PriceDbError(f"{library} has no catalogue: scan or import cards first")
 
     ensure_synced(library, sync_guide=True, sync_checklist=True)
     _, rows = read_catalogue(catalogue_path)

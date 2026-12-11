@@ -50,6 +50,7 @@ from PIL import Image
 from card_grading import assess, condition, duplicates
 from card_grading.capture import (
     CATALOGUE_FILE,
+    catalogue_exists,
     catalogue_lock,
     is_cut_off,
     keep_original,
@@ -723,8 +724,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     that takes about a third of the questions.
     """
     catalogue_path = library / CATALOGUE_FILE
-    if not catalogue_path.is_file():
-        raise IdentifyError(f"{catalogue_path} does not exist: scan or import cards first")
+    if not catalogue_exists(library):
+        raise IdentifyError(f"{library} has no catalogue: scan or import cards first")
     rules = load_watchlist(library)
     _, rows = read_catalogue(catalogue_path)
     todo = [row for row in rows

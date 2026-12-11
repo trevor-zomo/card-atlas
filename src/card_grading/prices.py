@@ -43,7 +43,7 @@ import re
 from pathlib import Path
 
 from card_grading import pricedb
-from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue, write_catalogue
+from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue, write_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words
 
 PRICE_FIELDS = pricedb.PRICE_FIELDS
@@ -466,8 +466,8 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None) -> t
     prices for.
     """
     catalogue_path = library / CATALOGUE_FILE
-    if not catalogue_path.is_file():
-        raise PriceError(f"{catalogue_path} does not exist: scan or import cards first")
+    if not catalogue_exists(library):
+        raise PriceError(f"{library} has no catalogue: scan or import cards first")
     if not (library / GUIDE_FILE).is_file() and not (library / pricedb.DB_FILE).is_file():
         load_guide(library)
     try:
