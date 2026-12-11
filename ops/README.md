@@ -21,6 +21,15 @@ bash ops/install_spark_services.sh
 bash ops/install_spark_services.sh --status
 ```
 
+- **Start at boot:** the Spark services are systemd *user* units, which start at boot only when
+  "lingering" is on for their user. The install turns it on where it is off and stops with the
+  command to run if it cannot; `--status` shows it for each Spark (`starts at boot (linger)  yes`).
+- **`--status` goes on past what is down:** a Spark that is off is reported and the rest is still
+  checked. A `.local` name that gets no answer is asked again at the machine's address (the ones
+  below; override with `SPARK1_ADDR`, `SPARK2_ADDR`, `APP_ADDR`).
+- **The catalogue:** `cards.db` holds the cards and `cards.csv` mirrors it. Removing `cards.csv`
+  alone does not empty a library (the cards come back from `cards.db`): remove both to start over.
+
 ## Promoting a New Grader Model (e.g. `ensemble-v5`)
 On Spark #2 (`~/card-grading/ops/`), set the new checkpoint paths in `.env` and run:
 ```bash
