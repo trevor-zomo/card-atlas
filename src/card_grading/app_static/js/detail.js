@@ -93,7 +93,8 @@ async function setTriage(cardId, value, fromDetail = false) {
     if (selected === cardId) $("saved").textContent = value ? triageLabel(value) : "Cleared";
     const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
     await refresh();
-    if (shouldAdvance) {
+    // (the card may have been closed or left while the answer was on its way: then there is nothing to move on from)
+    if (shouldAdvance && selected === cardId) {
       const list = detailList.length ? detailList : view.map(c => c.card_id);
       const idx = list.indexOf(cardId);
       if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list);
@@ -579,9 +580,9 @@ function fillDetail(fields) {
 function renderDuplicateCompare(card) {
   const panel = $("dup-compare");
   if (!panel) return false;
-  if (!card.same_as) { panel.hidden = true; return false; }
-  const other = (state.cards || []).find(c => c.card_id === card.same_as);
-  if (!other) { panel.hidden = true; return false; }
+  const other = card.same_as && (state.cards || []).find(c => c.card_id === card.same_as);
+  // (emptied as well as hidden: its buttons decide for the card that is open, whichever card they were made for)
+  if (!other) { panel.hidden = true; panel.replaceChildren(); return false; }
   panel.hidden = false;
 
   const sideBox = (label, item) => h("div", { className: "dup-side" },

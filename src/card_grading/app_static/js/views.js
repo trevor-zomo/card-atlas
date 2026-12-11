@@ -362,13 +362,24 @@ function renderGrid() {
       card.triage
     ].some(text => (text || "").toLowerCase().includes(word))));
 
+  // what is selected is always among the cards that the filter lists: Delete, triage and AI Grade act on
+  // the selection, and must not reach a card that another filter or search has taken out of sight
+  if (selectedIds.size) {
+    const listed = new Set(view.map(card => card.card_id));
+    for (const id of [...selectedIds]) if (!listed.has(id)) selectedIds.delete(id);
+    if (!listed.has(lastSelectedId)) lastSelectedId = null;
+  }
+
   const grade = card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0);
+  // (a card without an expected gain goes last)
+  const netOf = card => expectedNet(card) ?? -1e12;
   const gradeSource = card => card.own_grade ? 3 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
   const gradeSub = card => card.own_grade ? Number(card.own_grade) : card.ai_grade ? Number(card.ai_expected || card.ai_grade) : Number(card.scan_grade || 0);
   const sorts = {
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
     psa10: (a, b) => (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)),
+    net: (a, b) => netOf(b) - netOf(a),
     player: (a, b) => {
       if (!a.player && !b.player) return 0;
       if (!a.player) return 1;
@@ -390,9 +401,9 @@ function renderGrid() {
   if (sorts[$("sort").value]) view.sort(sorts[$("sort").value]);
 
   $("setchip").hidden = !activeSet;
-  if (activeSet) $("setchip").replaceChildren(
+  $("setchip").replaceChildren(...(activeSet ? [
     h("span", { className: "pill good" }, "Set: " + (activeSet.label || activeSet.name)),
-    h("button", { className: "small", onclick: () => { activeSet = null; renderGrid(); } }, "Clear set filter"));
+    h("button", { className: "small", onclick: () => { activeSet = null; renderGrid(); } }, "Clear set filter")] : []));
 
   const totalPool = (state.cards || []).filter(card => filter === "rescans" ? isRescan(card) : !isRescan(card)).length;
   const unit = filter === "rescans" ? (totalPool === 1 ? "rescan" : "rescans") : (totalPool === 1 ? "card" : "cards");
@@ -423,12 +434,15 @@ function renderGrid() {
   for (const btn of document.querySelectorAll("#viewmode button"))
     btn.setAttribute("aria-pressed", String(btn.dataset.mode === displayMode));
 
+  // (the view that is not shown is emptied too: its tiles or rows would go stale behind the other)
   if (displayMode === "table") {
     $("grid").hidden = true;
+    $("grid").replaceChildren();
     $("tablewrap").hidden = view.length === 0;
     renderTable(slice, viewIds);
   } else {
     $("tablewrap").hidden = true;
+    $("tablewrap").replaceChildren();
     $("grid").hidden = view.length === 0;
     $("grid").classList.toggle("selecting", selectMode || selectedIds.size > 0);
     $("grid").replaceChildren(...slice.map(card => tile(card, viewIds, true)));
@@ -468,7 +482,7 @@ function renderTable(slice, viewIds) {
       h("th", {}, sortHdr("Centering", "centering_best")),
       h("th", { className: "tbl-num" }, sortHdr("Raw", "value")),
       h("th", { className: "tbl-num" }, "PSA 9 / 10"),
-      h("th", { className: "tbl-num" }, sortHdr("Est. Net", "psa10")),
+      h("th", { className: "tbl-num" }, sortHdr("Est. Net", "net")),
       h("th", {}, "Triage")));
 
   const tbody = h("tbody", {}, ...slice.map(card => {

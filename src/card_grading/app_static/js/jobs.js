@@ -151,7 +151,13 @@ async function tick() {
   try {
     const changed = adopt(await api("/api/jobs"));
     pollErrors = 0;
-    if (changed || ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) await refresh();
+    if (awaitingState || changed || ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) await refresh();
+    if (awaitingState) {
+      // the first answer, late: what the page could not know when it opened, unless it was chosen meanwhile
+      awaitingState = false;
+      if (!remember("resolution", "")) { $("resolution").value = String(state.defaults.resolution || 300); updateScanMode(); }
+      if (!tabChosen && !remember("tab", "")) showTab(homeTab());
+    }
   } catch {
     pollErrors++;
     renderActivity();
@@ -391,14 +397,31 @@ document.addEventListener("keydown", event => {
   }
 });
 
-refresh().then(() => {
+// The page as it was left: what was typed on it
+function settle() {
   $("backupto").value = remember("backupto", "");
   $("folder").value = remember("folder", "");
   $("resolution").value = remember("resolution", String(state.defaults.resolution || 300));
   updateScanMode();
-  // (a tab can be named in the address: /#tools; default to Home when cards exist)
-  const fallbackTab = (state.cards || []).length ? "home" : "scan";
-  showTab(TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : remember("tab", fallbackTab));
+}
+// (a tab can be named in the address: /#tools), else the tab of last time
+const namedTab = () => TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : remember("tab", "");
+// where a page starts that names no tab: Home once there are cards
+const homeTab = () => (state.cards || []).length ? "home" : "scan";
+
+refresh().then(() => {
+  settle();
+  showTab(namedTab() || homeTab());
   pollTimer = setTimeout(tick, 1000);
-}).catch(error => { toast(error.message); pollTimer = setTimeout(tick, 5000); });
+}).catch(error => {
+  // The server did not answer. A tab is shown all the same (every one starts hidden): the page fills in
+  // and settles when the server answers again
+  toast(error.message);
+  awaitingState = true;
+  const tab = namedTab();
+  tabChosen = !!tab;
+  settle();
+  showTab(tab || "scan", false);
+  pollTimer = setTimeout(tick, 5000);
+});
 window.addEventListener("hashchange", () => { if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1)); });

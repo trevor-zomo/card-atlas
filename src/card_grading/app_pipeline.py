@@ -816,6 +816,10 @@ class PipelineMixin:
                 else [row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))]
             )
             if not todo:
+                # (of a selection every card is graded, graded already or not: none left means none can be)
+                if wanted_ids is not None:
+                    return ("None of the selected cards can be graded: "
+                            "a card needs the scan of its front, and a rescan is left out")
                 return "Every scanned card has an AI grade already"
             job.say(f"AI grading {cards_of(len(todo))} ...")
             graded, problems = self._grade_cards(job, todo, state["url"])

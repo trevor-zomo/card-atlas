@@ -176,7 +176,9 @@ button.pill.alert:hover, button.pill.warn:hover, button.pill.good:hover, button.
 /* ---- base layout & controls ---- */
 main { padding: 22px 24px 72px; }
 @media (max-width: 760px) { main { padding: 14px 14px 104px; } }
-.view[hidden] { display: none; }
+/* An element that is marked hidden is not shown, whatever its class says of its display (a grid or a flex
+   row would otherwise stay on the page) */
+[hidden] { display: none !important; }
 .column { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
 /* ---- Tools: the steps that every card goes through, then what they are set by ---- */
 .toolwrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
@@ -220,7 +222,6 @@ main { padding: 22px 24px 72px; }
 .panel p.hint { margin: 5px 0 0; font-size: 12.5px; }
 .scanhint { margin: 2px 0 4px; font-size: 13.5px; color: var(--muted); }
 label.check small { display: block; color: var(--muted); font-size: 13px; margin-top: 1px; }
-label.check[hidden] { display: none; }
 
 .panel {
   background: var(--panel); border: 1px solid var(--line);
@@ -330,7 +331,6 @@ a { color: var(--accent); }
 .readerline.down .text { color: var(--alert); font-weight: 600; }
 .notice.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .notice.row .grow { flex: 1; min-width: 0; }
-.notice.row[hidden] { display: none; }
 /* a small dot that says how something stands */
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; background: var(--muted); }
 .dot.gold { background: var(--gold-solid); }
@@ -892,7 +892,6 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
   padding: 10px 14px; border-radius: 14px;
   background: var(--panel); border: 1px solid var(--accent-ring); box-shadow: var(--shadow);
 }
-.selectbar[hidden] { display: none; }
 .selectbar-count { font-weight: 700; font-size: 13.5px; font-variant-numeric: tabular-nums; margin-right: 4px; }
 .selectbar-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 
@@ -921,7 +920,6 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
   background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
   overflow-x: auto; box-shadow: var(--shadow-sm);
 }
-.table-wrap[hidden] { display: none; }
 .cards-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .cards-table th {
   position: sticky; top: 0; background: var(--panel-2); color: var(--muted);

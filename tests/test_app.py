@@ -2,9 +2,12 @@ import base64
 import io
 import json
 import re
+import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -870,6 +873,39 @@ def test_static_assets_and_traversal_guard(server):
     assert call(server + "/static/does_not_exist.js")[0] == 404
 
 
+def _load_page(server, tmp_path, *flags):
+    """What comes of loading the page's scripts against the state of ``server`` (see page_harness.js)."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed: the page's scripts cannot be run")
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps(call(server + "/api/state")[1]))
+    done = subprocess.run(
+        [node, str(Path(__file__).with_name("page_harness.js")), str(app.INDEX_FILE.parent), str(state_file), *flags],
+        capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_the_page_loads_and_shows_the_cards(server, tmp_path):
+    report = _load_page(server, tmp_path)
+    assert report["errors"] == [], "\n".join(report["errors"])
+    assert report["scripts"][0] == "js/core.js" and len(report["scripts"]) == 5
+    # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
+    assert report["toast"] == ""
+    assert report["cards"] == 3 and report["tiles"] == 3
+    assert report["shown"] == ["home"]
+
+
+def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(server, tmp_path):
+    report = _load_page(server, tmp_path, "--fail-first")
+    assert report["errors"] == [], "\n".join(report["errors"])
+    assert report["toast"] == "Failed to fetch"
+    assert report["shown"] == ["scan"]          # (every tab starts hidden: one is shown all the same)
+    # ... and once the server answers, the page fills in and opens where it would have
+    assert report["cards"] == 3 and report["shownAfter"] == ["home"]
+
+
 def _encode_card(color):
     buf = io.BytesIO()
     make_card(color).save(buf, "JPEG", quality=92, dpi=(300, 300))
@@ -1555,6 +1591,13 @@ def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library
     job = wait_for_job(server, "work")
     assert job["state"] == "done" and job["message"] == "1 of 1 card AI graded"
     assert sent == ["box01-0001_front.jpg"]
+    # a selection of which nothing can be graded (here a card whose scan is gone) says so, not that all is graded
+    (library / app.read_catalogue(library)[1][2]["front_file"]).unlink()
+    sent.clear()
+    assert call(server + "/api/ai_grade", {"card_ids": ["box01-0003"]})[0] == 200
+    job = wait_for_job(server, "work")
+    assert job["state"] == "done" and job["message"].startswith("None of the selected cards can be graded")
+    assert sent == []
 
 
 def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(server, library, tmp_path,

@@ -9,8 +9,12 @@ function svgEl(tag, attrs) {
   for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
   return node;
 }
+// what the page keeps between visits (the tab, the view, what was typed). These are read while this file
+// loads, further down: they have to be defined before that
+const remember = (key, fallback) => { try { return localStorage.getItem("cards." + key) ?? fallback; } catch { return fallback; } };
+const store = (key, value) => { try { localStorage.setItem("cards." + key, value); } catch {} };
 
-const RARITIES = ["Common", "Uncommon", "Rare", "Very rare", "One of a kind"];
+const RARITIES =["Common", "Uncommon", "Rare", "Very rare", "One of a kind"];
 const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error card", "Duplicate"];
 const TABS = ["home", "scan", "cards", "sets", "tools"];
 const TRIAGE_OPTIONS = [
@@ -56,6 +60,8 @@ let inspectCache = {};
 let turns = {};
 let scannersLoaded = false, detectedScanners = [];
 let pollTimer = null, pollErrors = 0, toastTimer = null;
+// the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
+let awaitingState = false, tabChosen = true;
 // the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
 let lanes = { scan: null, work: null }, queue = null, activityShown = "";
 const dismissedJobs = { scan: 0, work: 0 }, openLogs = { scan: false, work: false }, openedFailed = { scan: 0, work: 0 };
@@ -65,9 +71,10 @@ let readerAsked = 0, readerAsking = false;
 let graderAsked = 0, graderAsking = false;
 let aiGradingCard = false;
 
-function showTab(name) {
+// ``keep`` is false for a tab that nobody chose: the one that is shown while the server does not answer
+function showTab(name, keep = true) {
   name = TABS.includes(name) ? name : "home";
-  store("tab", name);
+  if (keep) store("tab", name);
   if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
   for (const panel of document.querySelectorAll(".view")) panel.hidden = panel.id !== "view-" + name;
   for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
@@ -106,9 +113,7 @@ function toast(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").style.display = "none", 4500);
 }
-const remember = (key, fallback) => { try { return localStorage.getItem("cards." + key) ?? fallback; } catch { return fallback; } };
-const store = (key, value) => { try { localStorage.setItem("cards." + key, value); } catch {} };
-const money = amount => "$" + Number(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money =amount => "$" + Number(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const moneyShort = amount => {
   const n = Number(amount || 0);
   const abs = Math.abs(n);
