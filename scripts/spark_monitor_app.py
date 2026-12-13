@@ -3231,8 +3231,10 @@ def build_index_html(tensorboard_browser_url: str) -> str:
             </div>
           </div>
           <div class="legend">
-            <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>Spark #1 (MHz)</span>
-            <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>Spark #2 (MHz)</span>
+            <span class="legend-item"><span class="swatch"
+              style="background:var(--warning)"></span>Spark #1 (MHz)</span>
+            <span class="legend-item"><span class="swatch"
+              style="background:var(--info)"></span>Spark #2 (MHz)</span>
           </div>
           <svg id="th-clock-svg" viewBox="0 0 420 180" style="height:180px;"></svg>
         </div>
@@ -3245,8 +3247,10 @@ def build_index_html(tensorboard_browser_url: str) -> str:
             </div>
           </div>
           <div class="legend">
-            <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>Spark #1 (RPM)</span>
-            <span class="legend-item"><span class="swatch" style="background:var(--info)"></span>Spark #2 (RPM)</span>
+            <span class="legend-item"><span class="swatch"
+              style="background:var(--warning)"></span>Spark #1 (RPM)</span>
+            <span class="legend-item"><span class="swatch"
+              style="background:var(--info)"></span>Spark #2 (RPM)</span>
           </div>
           <svg id="th-fan-svg" viewBox="0 0 420 180" style="height:180px;"></svg>
         </div>
@@ -3270,8 +3274,10 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   }
 
   function updateLiveTelemetryUI() {
-    const s1 = (liveTel.spark1 && Object.keys(liveTel.spark1).length) ? liveTel.spark1 : ((snap && snap.spark1_gpu) || {});
-    const s2 = (liveTel.spark2 && Object.keys(liveTel.spark2).length) ? liveTel.spark2 : ((snap && snap.spark2_gpu) || {});
+    const s1 = (liveTel.spark1 && Object.keys(liveTel.spark1).length)
+      ? liveTel.spark1 : ((snap && snap.spark1_gpu) || {});
+    const s2 = (liveTel.spark2 && Object.keys(liveTel.spark2).length)
+      ? liveTel.spark2 : ((snap && snap.spark2_gpu) || {});
     const cardsHtml = liveCardsMarkup(s1, s2);
 
     const ovStrip = document.getElementById("ov-live-strip");
@@ -3319,19 +3325,23 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     const pk = arr => arr.length ? Math.max(...arr.map(x => x.val)) : null;
     const tempSub = document.getElementById("th-temp-sub");
     if (tempSub) {
-      tempSub.textContent = `S1 ${s1.temp_c ?? "—"}°C (peak ${pk(t1) ?? "—"}°C) · S2 ${s2.temp_c ?? "—"}°C (peak ${pk(t2) ?? "—"}°C)`;
+      tempSub.textContent = `S1 ${s1.temp_c ?? "—"}°C (peak ${pk(t1) ?? "—"}°C)`
+        + ` · S2 ${s2.temp_c ?? "—"}°C (peak ${pk(t2) ?? "—"}°C)`;
     }
     const powerSub = document.getElementById("th-power-sub");
     if (powerSub) {
-      powerSub.textContent = `S1 ${s1.power_w != null ? Number(s1.power_w).toFixed(1) + "W" : "—"} · S2 ${s2.power_w != null ? Number(s2.power_w).toFixed(1) + "W" : "—"}`;
+      powerSub.textContent = `S1 ${s1.power_w != null ? Number(s1.power_w).toFixed(1) + "W" : "—"}`
+        + ` · S2 ${s2.power_w != null ? Number(s2.power_w).toFixed(1) + "W" : "—"}`;
     }
     const clockSub = document.getElementById("th-clock-sub");
     if (clockSub) {
-      clockSub.textContent = `S1 ${s1.clock_mhz != null ? Math.round(s1.clock_mhz) + " MHz" : "—"} · S2 ${s2.clock_mhz != null ? Math.round(s2.clock_mhz) + " MHz" : "—"}`;
+      clockSub.textContent = `S1 ${s1.clock_mhz != null ? Math.round(s1.clock_mhz) + " MHz" : "—"}`
+        + ` · S2 ${s2.clock_mhz != null ? Math.round(s2.clock_mhz) + " MHz" : "—"}`;
     }
     const fanSub = document.getElementById("th-fan-sub");
     if (fanSub) {
-      fanSub.textContent = `S1 ${s1.fan1_rpm ?? "—"}/${s1.fan2_rpm ?? "—"} RPM · S2 ${s2.fan1_rpm ?? "—"}/${s2.fan2_rpm ?? "—"} RPM`;
+      fanSub.textContent = `S1 ${s1.fan1_rpm ?? "—"}/${s1.fan2_rpm ?? "—"} RPM`
+        + ` · S2 ${s2.fan1_rpm ?? "—"}/${s2.fan2_rpm ?? "—"} RPM`;
     }
 
     const allT = [...t1, ...t2].map(p => p.val);

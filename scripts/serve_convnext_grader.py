@@ -507,7 +507,10 @@ class EnsembleGraderService:
             self.convnext_std,
         ).unsqueeze(0)
         cnx_corner_ts = torch.stack(
-            [pil_to_norm_tensor(cnx_corners[k], self.convnext_mean, self.convnext_std) for k in ("tl", "tr", "bl", "br")],
+            [
+                pil_to_norm_tensor(cnx_corners[k], self.convnext_mean, self.convnext_std)
+                for k in ("tl", "tr", "bl", "br")
+            ],
             dim=0,
         ).unsqueeze(0)
 

@@ -404,5 +404,3 @@ def fix_sides(library: Path, rows: list[dict]) -> int:
         duplicates.mark_look_alikes(library, rows, again=True)
         duplicates.mark_same_codes(rows)
     return len(swapped)
-
-

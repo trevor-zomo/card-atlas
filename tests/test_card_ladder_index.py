@@ -240,7 +240,9 @@ def test_distinct_subsets_never_collide() -> None:
         cli.CardRecord("a5", "rea", 5, "1996 Topps #138 Kobe Bryant PSA 5", "", "/a5.jpg", None, False, 1000),
         cli.CardRecord("c10", "cc", 10, "1996 Topps Chrome #138 Kobe Bryant PSA 10", "2", "/c10.jpg", None, True, 1000),
         cli.CardRecord("c6", "fc", 6, "1996-97 Topps Chrome #138 Kobe Bryant PSA 6", "3", "/c6.jpg", None, False, 1000),
-        cli.CardRecord("r9", "cc", 9, "1996 Topps Chrome #138 Kobe Bryant Refractor PSA 9", "4", "/r9.jpg", None, True, 1000),
+        cli.CardRecord(
+            "r9", "cc", 9, "1996 Topps Chrome #138 Kobe Bryant Refractor PSA 9", "4", "/r9.jpg", None, True, 1000
+        ),
     ]
     ladders, pairs, _ = cli.build_ladders_and_pairs(records)
     keys = {ld["card_key"] for ld in ladders}
@@ -327,12 +329,20 @@ def test_missing_back_file_sets_back_path_none(tmp_path: Path) -> None:
 
 def test_deduplicate_by_psa_cert_prefers_resolution_then_back() -> None:
     # Same cert across cc & fc: higher resolution wins
-    c_low = cli.CardRecord("c1", "cc", 9, "1986 Fleer #57 Michael Jordan", "01234567", "/a.jpg", "/ab.jpg", True, 1000 * 1500)
-    c_high = cli.CardRecord("f1", "fc", 9, "1986 Fleer #57 Michael Jordan", "1234567", "/b.jpg", None, False, 2000 * 3000)
+    c_low = cli.CardRecord(
+        "c1", "cc", 9, "1986 Fleer #57 Michael Jordan", "01234567", "/a.jpg", "/ab.jpg", True, 1000 * 1500
+    )
+    c_high = cli.CardRecord(
+        "f1", "fc", 9, "1986 Fleer #57 Michael Jordan", "1234567", "/b.jpg", None, False, 2000 * 3000
+    )
 
     # Same cert & same resolution: front+back wins over front-only
-    c_noback = cli.CardRecord("f2", "fc", 7, "1986 Fleer #57 Michael Jordan", "9999999", "/c.jpg", None, False, 1500 * 2000)
-    c_withback = cli.CardRecord("c2", "cc", 7, "1986 Fleer #57 Michael Jordan", "9999999", "/d.jpg", "/db.jpg", True, 1500 * 2000)
+    c_noback = cli.CardRecord(
+        "f2", "fc", 7, "1986 Fleer #57 Michael Jordan", "9999999", "/c.jpg", None, False, 1500 * 2000
+    )
+    c_withback = cli.CardRecord(
+        "c2", "cc", 7, "1986 Fleer #57 Michael Jordan", "9999999", "/d.jpg", "/db.jpg", True, 1500 * 2000
+    )
 
     # Certless cards from auction houses must NOT be deduped against each other
     c_nocert1 = cli.CardRecord("r1", "rea", 4, "1986 Fleer #57 Michael Jordan", "", "/e.jpg", None, False, 1200 * 1600)
@@ -358,10 +368,22 @@ def test_anchor_selection_and_pair_generation_with_steps_and_caps() -> None:
         cli.CardRecord("m10_low", "cs", 10, "1952 Topps #311 Mickey Mantle", "", "/m10l.jpg", None, False, 800 * 1200)
     )
     records.append(
-        cli.CardRecord("m10_best", "cc", 10, "1952 Topps #311 Mickey Mantle", "50001", "/m10b.jpg", "/m10b_back.jpg", True, 2400 * 3600)
+        cli.CardRecord(
+            "m10_best",
+            "cc",
+            10,
+            "1952 Topps #311 Mickey Mantle",
+            "50001",
+            "/m10b.jpg",
+            "/m10b_back.jpg",
+            True,
+            2400 * 3600,
+        )
     )
     records.append(
-        cli.CardRecord("m10_noback", "fc", 10, "1952 Topps #311 Mickey Mantle", "50002", "/m10n.jpg", None, False, 2400 * 3600)
+        cli.CardRecord(
+            "m10_noback", "fc", 10, "1952 Topps #311 Mickey Mantle", "50002", "/m10n.jpg", None, False, 2400 * 3600
+        )
     )
     for g in range(1, 10):
         for k in range(4):
@@ -935,11 +957,21 @@ def test_anchor_prefers_unwatermarked_over_hs_at_same_grade() -> None:
 def test_anchor_source_priority_tiebreak_order() -> None:
     # Identical grade, resolution, and back availability -> fc > cc > rea > cs > hs
     candidates = [
-        cli.CardRecord("id_hs", "hs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/hs.jpg", "/b.jpg", False, 2000 * 3000),
-        cli.CardRecord("id_cs", "cs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/cs.jpg", "/b.jpg", False, 2000 * 3000),
-        cli.CardRecord("id_rea", "rea", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/rea.jpg", "/b.jpg", False, 2000 * 3000),
-        cli.CardRecord("id_cc", "cc", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/cc.jpg", "/b.jpg", True, 2000 * 3000),
-        cli.CardRecord("id_fc", "fc", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/fc.jpg", "/b.jpg", False, 2000 * 3000),
+        cli.CardRecord(
+            "id_hs", "hs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/hs.jpg", "/b.jpg", False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "id_cs", "cs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/cs.jpg", "/b.jpg", False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "id_rea", "rea", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/rea.jpg", "/b.jpg", False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "id_cc", "cc", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/cc.jpg", "/b.jpg", True, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "id_fc", "fc", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/fc.jpg", "/b.jpg", False, 2000 * 3000
+        ),
     ]
     ordered = sorted(candidates, key=cli.anchor_rank_key)
     assert [c.source for c in ordered] == ["fc", "cc", "rea", "cs", "hs"]
@@ -948,9 +980,23 @@ def test_anchor_source_priority_tiebreak_order() -> None:
 def test_anchor_prefers_unwatermarked_within_one_grade_when_top_is_hs_only() -> None:
     # Top grade is hs-only PSA 10; unwatermarked PSA 9 (>= 8, within 1 grade) should be chosen
     records_10_9 = [
-        cli.CardRecord("hs_10", "hs", 10, "1955 Topps #164 Roberto Clemente PSA 10", "", "/hs10.jpg", "/hs10_b.jpg", False, 3000 * 4500),
-        cli.CardRecord("rea_9", "rea", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/rea9.jpg", None, False, 1500 * 2200),
-        cli.CardRecord("rea_4", "rea", 4, "1955 Topps #164 Roberto Clemente PSA 4", "", "/rea4.jpg", None, False, 1500 * 2200),
+        cli.CardRecord(
+            "hs_10",
+            "hs",
+            10,
+            "1955 Topps #164 Roberto Clemente PSA 10",
+            "",
+            "/hs10.jpg",
+            "/hs10_b.jpg",
+            False,
+            3000 * 4500,
+        ),
+        cli.CardRecord(
+            "rea_9", "rea", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/rea9.jpg", None, False, 1500 * 2200
+        ),
+        cli.CardRecord(
+            "rea_4", "rea", 4, "1955 Topps #164 Roberto Clemente PSA 4", "", "/rea4.jpg", None, False, 1500 * 2200
+        ),
     ]
     ladders, pairs, _ = cli.build_ladders_and_pairs(records_10_9)
     assert len(ladders) == 1
@@ -960,9 +1006,15 @@ def test_anchor_prefers_unwatermarked_within_one_grade_when_top_is_hs_only() -> 
 
     # Top grade is hs-only PSA 9; unwatermarked PSA 8 (>= 8, within 1 grade) should be chosen
     records_9_8 = [
-        cli.CardRecord("hs_9", "hs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/hs9.jpg", None, False, 3000 * 4500),
-        cli.CardRecord("cc_8", "cc", 8, "1955 Topps #164 Roberto Clemente PSA 8", "", "/cc8.jpg", None, True, 1800 * 2600),
-        cli.CardRecord("rea_3", "rea", 3, "1955 Topps #164 Roberto Clemente PSA 3", "", "/rea3.jpg", None, False, 1500 * 2200),
+        cli.CardRecord(
+            "hs_9", "hs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/hs9.jpg", None, False, 3000 * 4500
+        ),
+        cli.CardRecord(
+            "cc_8", "cc", 8, "1955 Topps #164 Roberto Clemente PSA 8", "", "/cc8.jpg", None, True, 1800 * 2600
+        ),
+        cli.CardRecord(
+            "rea_3", "rea", 3, "1955 Topps #164 Roberto Clemente PSA 3", "", "/rea3.jpg", None, False, 1500 * 2200
+        ),
     ]
     ladders2, _, _ = cli.build_ladders_and_pairs(records_9_8)
     assert len(ladders2) == 1
@@ -972,26 +1024,42 @@ def test_anchor_prefers_unwatermarked_within_one_grade_when_top_is_hs_only() -> 
 def test_anchor_falls_back_to_hs_when_no_eligible_unwatermarked_copy() -> None:
     # hs PSA 10 vs unwatermarked PSA 8 (2 grades away, not within 1 grade) -> keep hs PSA 10
     records_gap2 = [
-        cli.CardRecord("hs_10", "hs", 10, "1955 Topps #164 Roberto Clemente PSA 10", "", "/hs10.jpg", None, False, 2000 * 3000),
-        cli.CardRecord("fc_8", "fc", 8, "1955 Topps #164 Roberto Clemente PSA 8", "", "/fc8.jpg", None, False, 2000 * 3000),
-        cli.CardRecord("rea_4", "rea", 4, "1955 Topps #164 Roberto Clemente PSA 4", "", "/rea4.jpg", None, False, 1500 * 2200),
+        cli.CardRecord(
+            "hs_10", "hs", 10, "1955 Topps #164 Roberto Clemente PSA 10", "", "/hs10.jpg", None, False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "fc_8", "fc", 8, "1955 Topps #164 Roberto Clemente PSA 8", "", "/fc8.jpg", None, False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "rea_4", "rea", 4, "1955 Topps #164 Roberto Clemente PSA 4", "", "/rea4.jpg", None, False, 1500 * 2200
+        ),
     ]
     ladders_gap2, _, _ = cli.build_ladders_and_pairs(records_gap2)
     assert ladders_gap2[0]["anchor"]["id"] == "hs_10"
 
     # hs PSA 8 vs unwatermarked PSA 7 (< 8) -> keep hs PSA 8
     records_below8 = [
-        cli.CardRecord("hs_8", "hs", 8, "1955 Topps #164 Roberto Clemente PSA 8", "", "/hs8.jpg", None, False, 2000 * 3000),
-        cli.CardRecord("fc_7", "fc", 7, "1955 Topps #164 Roberto Clemente PSA 7", "", "/fc7.jpg", None, False, 2000 * 3000),
-        cli.CardRecord("rea_3", "rea", 3, "1955 Topps #164 Roberto Clemente PSA 3", "", "/rea3.jpg", None, False, 1500 * 2200),
+        cli.CardRecord(
+            "hs_8", "hs", 8, "1955 Topps #164 Roberto Clemente PSA 8", "", "/hs8.jpg", None, False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "fc_7", "fc", 7, "1955 Topps #164 Roberto Clemente PSA 7", "", "/fc7.jpg", None, False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "rea_3", "rea", 3, "1955 Topps #164 Roberto Clemente PSA 3", "", "/rea3.jpg", None, False, 1500 * 2200
+        ),
     ]
     ladders_below8, _, _ = cli.build_ladders_and_pairs(records_below8)
     assert ladders_below8[0]["anchor"]["id"] == "hs_8"
 
     # hs-only top & lower grades -> keep hs PSA 9
     records_hs_only = [
-        cli.CardRecord("hs_9", "hs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/hs9.jpg", None, False, 2000 * 3000),
-        cli.CardRecord("hs_4", "hs", 4, "1955 Topps #164 Roberto Clemente PSA 4", "", "/hs4.jpg", None, False, 2000 * 3000),
+        cli.CardRecord(
+            "hs_9", "hs", 9, "1955 Topps #164 Roberto Clemente PSA 9", "", "/hs9.jpg", None, False, 2000 * 3000
+        ),
+        cli.CardRecord(
+            "hs_4", "hs", 4, "1955 Topps #164 Roberto Clemente PSA 4", "", "/hs4.jpg", None, False, 2000 * 3000
+        ),
     ]
     ladders_hs_only, _, _ = cli.build_ladders_and_pairs(records_hs_only)
     assert ladders_hs_only[0]["anchor"]["id"] == "hs_9"

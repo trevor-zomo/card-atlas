@@ -219,12 +219,16 @@ def build_comparison_prompt(record: dict[str, Any]) -> str:
         f'  "target_grade": {target_grade},\n'
         f'  "ref_grade": {ref_grade},\n'
         f'  "grade_delta": {grade_delta},\n'
-        '  "subgrades_est": {"corners": <1.0-10.0>, "edges": <1.0-10.0>, "surface": <1.0-10.0>, "centering": <1.0-10.0>},\n'
+        '  "subgrades_est": {"corners": <1.0-10.0>, "edges": <1.0-10.0>, '
+        '"surface": <1.0-10.0>, "centering": <1.0-10.0>},\n'
         '  "defects_vs_ref": [\n'
-        '    {"area": "corners|edges|surface|centering", "severity": "minor|moderate|severe", "location": "<region>", "description": "<specific visible wear>"}\n'
+        '    {"area": "corners|edges|surface|centering", "severity": "minor|moderate|severe", '
+        '"location": "<region>", "description": "<specific visible wear>"}\n'
         "  ],\n"
-        '  "comparative_rationale": "<2-3 concise sentences explaining the concrete physical wear separating the target card from the reference>",\n'
-        '  "single_card_summary": "<1-2 sentences describing the target card\'s condition standalone without mentioning a reference card>"\n'
+        '  "comparative_rationale": "<2-3 concise sentences explaining the '
+        'concrete physical wear separating the target card from the reference>",\n'
+        '  "single_card_summary": "<1-2 sentences describing the target card\'s condition '
+        'standalone without mentioning a reference card>"\n'
         "}"
     )
 

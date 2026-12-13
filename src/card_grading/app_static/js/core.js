@@ -350,4 +350,3 @@ function fillBatchSelect(id, batches, cards) {
     ...batches.map(batch => h("option", { value: batch }, `${batch} (${cards.filter(card => card.batch === batch).length})`)));
   $(id).value = batches.includes(chosen) ? chosen : "";
 }
-

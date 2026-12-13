@@ -200,7 +200,11 @@ def read_hwmon_thermals() -> dict[str, Any]:
                 continue
             if name == "acpi_fan":
                 for fpath in sorted(hdir.glob("fan*_input")):
-                    val = _try_float(fpath.read_text(encoding="utf-8", errors="replace").strip()) if fpath.is_file() else None
+                    val = (
+                        _try_float(fpath.read_text(encoding="utf-8", errors="replace").strip())
+                        if fpath.is_file()
+                        else None
+                    )
                     if val is not None:
                         fans.append(int(round(val)))
             elif name.startswith("acpitz"):

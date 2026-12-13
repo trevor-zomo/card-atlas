@@ -11,7 +11,6 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-
 # The colours of the app (Theme.swift, and the page's :root): the raised surface of the dark, and
 # the accent as it is in the dark, as a fill and as a line
 GRAPHITE = (28, 28, 33)  # #1C1C21

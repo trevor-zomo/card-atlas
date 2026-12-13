@@ -1130,8 +1130,10 @@ def render_comparison_sheet(
         draw,
         (
             f"Corners: {c['mean_wear']:.2f} (TL:{c['tl']:.2f} TR:{c['tr']:.2f} BL:{c['bl']:.2f} BR:{c['br']:.2f})  |  "
-            f"Edges: {e['mean_wear']:.2f} (T:{e['top']:.2f} B:{e['bottom']:.2f} L:{e['left']:.2f} R:{e['right']:.2f})  |  "
-            f"SSIM: {s['interior_ssim']:.3f}  Crease: {s['crease_peak']:.2f}  Defect: {s['defect_area_pct']:.1f}% ({s['worst_quadrant'].upper()})  |  "
+            f"Edges: {e['mean_wear']:.2f} (T:{e['top']:.2f} B:{e['bottom']:.2f} "
+            f"L:{e['left']:.2f} R:{e['right']:.2f})  |  "
+            f"SSIM: {s['interior_ssim']:.3f}  Crease: {s['crease_peak']:.2f}  "
+            f"Defect: {s['defect_area_pct']:.1f}% ({s['worst_quadrant'].upper()})  |  "
             f"Ctr T:{ctr['target_lr']}/{ctr['target_tb']} R:{ctr['ref_lr']}/{ctr['ref_tb']}"
         ),
         f_meta,
@@ -1142,7 +1144,10 @@ def render_comparison_sheet(
     heat_im = _defect_colormap_overlay(tgt_u8, defect_map)
     panels = [
         (f"REF  (PSA {ref_grade})", Image.fromarray(ref_u8)),
-        (f"TARGET ALIGNED  (PSA {tgt_grade}, dx={metrics['shift_dx']:+.1f}, dy={metrics['shift_dy']:+.1f})", Image.fromarray(tgt_u8)),
+        (
+            f"TARGET ALIGNED  (PSA {tgt_grade}, dx={metrics['shift_dx']:+.1f}, dy={metrics['shift_dy']:+.1f})",
+            Image.fromarray(tgt_u8),
+        ),
         (f"DEFECT DIFF HEATMAP  (worst: {s['worst_quadrant'].upper()})", heat_im),
     ]
 
@@ -1150,7 +1155,9 @@ def render_comparison_sheet(
     y_img = header_h + sub_h
     for idx, (label, pim) in enumerate(panels):
         x = pad + idx * (panel_w + pad)
-        draw.text((x, y_sub + 4), _truncate_text_to_width(draw, label, f_sub, panel_w), fill=(220, 224, 232), font=f_sub)
+        draw.text(
+            (x, y_sub + 4), _truncate_text_to_width(draw, label, f_sub, panel_w), fill=(220, 224, 232), font=f_sub
+        )
         canvas.paste(pim, (x, y_img))
         draw.rectangle([x - 1, y_img - 1, x + panel_w, y_img + panel_h], outline=(64, 68, 82), width=1)
 
@@ -1203,7 +1210,10 @@ def render_corners_sheet(
         draw,
         prefix="4-Corner Loupes  |  ",
         middle=str(pair.get("pair_id", "")),
-        suffix=f"  |  REF PSA {ref_grade} (left) vs TARGET PSA {tgt_grade} (right)  |  Mean wear: {c_scores['mean_wear']:.2f}",
+        suffix=(
+            f"  |  REF PSA {ref_grade} (left) vs TARGET PSA {tgt_grade} (right)  |  "
+            f"Mean wear: {c_scores['mean_wear']:.2f}"
+        ),
         font=f_title,
         max_width=total_w - 2 * pad,
     )

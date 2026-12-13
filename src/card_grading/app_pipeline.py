@@ -934,5 +934,3 @@ class PipelineMixin:
             copied, total = backup.back_up(self.library, Path(folder))
             return f"Backup is up to date: {copied} of {total} file(s) copied to {folder}"
         return self.start("Backup", work, writes_catalogue=False)
-
-

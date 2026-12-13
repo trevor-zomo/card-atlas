@@ -362,5 +362,3 @@ def _check_batch(batch: str) -> None:
         capture.check_batch_name(batch)
     except capture.CaptureError as error:
         raise ApiError(str(error)) from error
-
-

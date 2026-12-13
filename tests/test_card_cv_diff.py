@@ -77,14 +77,18 @@ def make_mint_card(
     draw.ellipse([x0 + 28, y0 + 28, x0 + 128, y0 + 128], fill=(190, 45, 45), outline=(250, 235, 190), width=4)
     draw.rectangle([x0 + 58, y0 + 58, x0 + 98, y0 + 98], fill=(245, 220, 120))
     # Top-right pennant & stripes
-    draw.polygon([(x1 - 140, y0 + 40), (x1 - 28, y0 + 75), (x1 - 140, y0 + 115)], fill=(30, 65, 140), outline=(245, 245, 245))
+    draw.polygon(
+        [(x1 - 140, y0 + 40), (x1 - 28, y0 + 75), (x1 - 140, y0 + 115)], fill=(30, 65, 140), outline=(245, 245, 245)
+    )
     for k in range(4):
         yy_s = y0 + 140 + k * 24
         draw.line([(x1 - 150, yy_s), (x1 - 28, yy_s)], fill=(235, 225, 195), width=4)
     # Center player silhouette (head + cap + jersey stripes)
     draw.ellipse([cx - 65, cy - 175, cx + 65, cy - 45], fill=(220, 175, 138), outline=(45, 32, 24), width=3)
     draw.pieslice([cx - 70, cy - 190, cx + 70, cy - 95], 180, 360, fill=(25, 55, 120), outline=(240, 240, 240), width=3)
-    draw.rounded_rectangle([cx - 120, cy - 40, cx + 120, cy + 200], radius=24, fill=(238, 236, 228), outline=(35, 45, 70), width=4)
+    draw.rounded_rectangle(
+        [cx - 120, cy - 40, cx + 120, cy + 200], radius=24, fill=(238, 236, 228), outline=(35, 45, 70), width=4
+    )
     for sx in range(cx - 95, cx + 100, 28):
         draw.line([(sx, cy - 35), (sx, cy + 195)], fill=(30, 55, 125), width=5)
     # Bottom-left & bottom-right nameplate banner
@@ -601,7 +605,8 @@ def test_header_truncation_prevents_badge_overlap_and_right_clip() -> None:
     cases = [
         (
             "pair_001_long_title",
-            "1956 Topps #135 Mickey Mantle Gray Back New York Yankees Hall of Fame Vintage Baseball Card Extremely Long Auction Listing Title That Would Otherwise Collide With The Right Alignment Status Badge",
+            "1956 Topps #135 Mickey Mantle Gray Back New York Yankees Hall of Fame Vintage Baseball Card "
+            "Extremely Long Auction Listing Title That Would Otherwise Collide With The Right Alignment Status Badge",
         ),
         (
             "pair_" + "very_long_identifier_" * 14,
