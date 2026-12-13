@@ -78,3 +78,20 @@ def test_flip_writes_mirrored_copies_once(tmp_path):
     with Image.open(image_path.parent / names[1]) as flipped:
         assert flipped.getpixel((0, 1))[0] < 50   # left is now dark
         assert flipped.getpixel((7, 1))[0] > 200  # right is now white
+
+
+def test_incremental_duplicates_and_conflicts(tmp_path):
+    first = tmp_path / "card1_PSA8.jpg"
+    save_image(first)
+    data.split_into_train_test(tmp_path, 1, 1)
+    saved = tmp_path / "train/8" / first.name
+    previous = saved.read_bytes()
+    save_image(tmp_path / "other_PSA8.jpg")
+    save_image(tmp_path / "card1_PSA8_flipped.jpg", (70, 120, 50))
+    assert data.split_into_train_test(tmp_path, 1, 0) == 1
+    assert (saved.parent / "card1_PSA8_flipped.jpg").exists()
+    assert not (tmp_path / "test").exists()
+    save_image(first, (200, 50, 10))
+    with pytest.raises(FileExistsError):
+        data.split_into_train_test(tmp_path, 1, 1)
+    assert first.exists() and saved.read_bytes() == previous

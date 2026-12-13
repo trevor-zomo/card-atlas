@@ -33,7 +33,7 @@ from tensorflow import keras
 from tensorflow.keras import layers
 from tensorflow.keras.applications.resnet50 import ResNet50, preprocess_input
 
-from card_grading.data import CLASS_NAMES, GRADES, is_image, split_into_train_test
+from card_grading.data import CLASS_NAMES, FLIPPED_SUFFIX, GRADES, is_image, original_key, split_into_train_test
 
 # Default (height, width): the cropped cards are portrait, 400 px wide
 IMAGE_SIZE = (600, 400)
@@ -115,6 +115,24 @@ def split_validation(grades: np.ndarray, fraction: float, seed: int) -> np.ndarr
         indices = np.flatnonzero(grades == grade)
         mask[rng.choice(indices, int(round(len(indices) * fraction)), replace=False)] = True
     return mask
+
+
+def split_originals(paths: list[str], grades: np.ndarray, fraction: float, seed: int):
+    """Assign originals first. Include precomputed flips only for training groups."""
+    keys = [original_key(Path(path)) for path in paths]
+    groups = {}
+    for key, grade in zip(keys, grades, strict=True):
+        if groups.setdefault(key, grade) != grade:
+            raise ValueError(f"Conflicting grades for {key}")
+    rng = np.random.default_rng(seed)
+    held = set()
+    for grade in np.unique(grades):
+        names = [key for key, value in groups.items() if value == grade]
+        n = min(len(names) - 1, max(int(fraction > 0), round(len(names) * fraction)))
+        held.update(rng.choice(names, n, replace=False))
+    val = np.array([key in held and not Path(p).stem.lower().endswith(FLIPPED_SUFFIX)
+                    for p, key in zip(paths, keys, strict=True)], dtype=bool)
+    return np.array([key not in held for key in keys], dtype=bool), val
 
 
 def ordinal_targets(grades: np.ndarray, sigma: float) -> np.ndarray:
@@ -276,13 +294,13 @@ class TrainingRun:
         paths, grades = list_images(args.base_path / "train")
         if not paths:
             raise SystemExit(f"No training images found in {args.base_path / 'train'}")
-        held_out = split_validation(grades, args.val_fraction, args.seed)
-        train_paths = [path for path, is_val in zip(paths, held_out, strict=True) if not is_val]
+        fitting, held_out = split_originals(paths, grades, args.val_fraction, args.seed)
+        train_paths = [path for path, fit in zip(paths, fitting, strict=True) if fit]
         val_paths = [path for path, is_val in zip(paths, held_out, strict=True) if is_val]
         if not val_paths:
             raise SystemExit("The validation set is empty: use more training images or a larger --val_fraction")
         self.val_grades = grades[held_out]
-        self.train_ds = make_dataset(train_paths, grades[~held_out], image_size, args.batch_size,
+        self.train_ds = make_dataset(train_paths, grades[fitting], image_size, args.batch_size,
                                      label_sigma=args.label_sigma, training=True, augment=args.augment)
         self.val_ds = make_dataset(val_paths, self.val_grades, image_size, args.batch_size)
         test_paths, self.test_grades = list_images(args.base_path / "test")

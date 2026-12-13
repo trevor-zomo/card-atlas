@@ -1750,8 +1750,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                 best_temp = 1.0 if args.selection_only else float(resume_ckpt.get("temperature", 1.0))
                 if args.start_epoch is None:
                     start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
-            elif is_main:
-                raise FileNotFoundError(f"Resume checkpoint not found on rank 0: {args.resume}")
+            elif is_main or args.v7_schedule:
+                raise FileNotFoundError(f"Resume checkpoint not found on rank {rank}: {args.resume}")
 
         if is_distributed:
             t = torch.tensor([start_epoch], dtype=torch.long, device=device)
@@ -1815,6 +1815,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
         autocast_on = device.type == "cuda"
         best_path = args.output_dir / "best_multiview_ordinal.pt"
         last_path = args.output_dir / "last_multiview_ordinal.pt"
+
+        if is_main and args.resume is not None:
+            from v7.training import restore_legacy_best, restore_run
+
+            if args.v7_schedule:
+                restore_run(args.resume, resume_ckpt, args.output_dir, "multiview", start_epoch)
+            else:
+                restore_legacy_best(args.resume, resume_ckpt, args.output_dir, "multiview")
 
         for epoch in range(start_epoch, args.epochs + 1):
             train_sampler.set_epoch(epoch)
@@ -1954,8 +1962,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                     tb_writer.flush()
 
                 val_mae = float(val_m.get("mae_cont", float("inf")))
-                if val_mae < best_mae or not best_path.is_file():
-                    best_mae = min(best_mae, val_mae)
+                if val_mae < best_mae:
+                    best_mae = val_mae
                     best_temp = temp
                     save_checkpoint(
                         {
@@ -1987,8 +1995,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
         if is_main and not args.selection_only:
             assert val_loader is not None and test_loader is not None
             ckpt_path = best_path
-            if not ckpt_path.is_file() and args.resume is not None and args.resume.is_file():
-                ckpt_path = args.resume
             best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             raw_model.load_state_dict(strip_module_prefix(best_ckpt["state_dict"]))
             print(f"\nBest checkpoint: epoch {best_ckpt['epoch']} ({ckpt_path.name})", flush=True)

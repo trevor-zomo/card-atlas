@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,18 +92,83 @@ def check_grader(url: str = DEFAULT_GRADER_URL, timeout: float = 2.0) -> tuple[b
     return True, f"{model} on {url.rstrip('/')} ({', '.join(extras)})"
 
 
+def image_revision(library: Path, row: dict) -> tuple:
+    """Identify both paths and versions, including an absent side or replacement at the same path."""
+    def version(key):
+        name = row.get(key) or ""
+        if not name:
+            return None
+        try:
+            stat = (library / name).stat()
+        except FileNotFoundError:
+            return name, None
+        return name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    return row.get("scanned_at"), version("front_file"), version("back_file")
+
+
+def _release_views(front: Path, back: Path | None) -> dict:
+    """Match the release renderer. Extract four native-resolution corners before limiting full views."""
+    import cv2
+    import numpy as np
+
+    def encode(pixels):
+        ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 93])
+        if not ok:
+            raise GraderError("Could not encode a grade view")
+        return base64.b64encode(image).decode("ascii")
+
+    payload = {}
+    try:
+        for side, path in (("front", front), ("back", back)):
+            if path is None:
+                continue
+            with Image.open(path) as im:
+                pixels = np.asarray(grading_view(ImageOps.exif_transpose(im).convert("RGB")))[:, :, ::-1]
+            h, w = pixels.shape[:2]
+            if side == "front":
+                edge = max(1, round(min(h, w) * 0.22))
+                corners = {}
+                for key in ("tl", "tr", "bl", "br"):
+                    x, y = (0 if key[1] == "l" else w - edge), (0 if key[0] == "t" else h - edge)
+                    crop = pixels[y:y + edge, x:x + edge]
+                    corners[key] = encode(cv2.resize(crop, (320, 320), interpolation=cv2.INTER_LANCZOS4))
+                payload["corners_b64"] = corners
+            scale = MAX_SEND_SIDE / max(w, h)
+            if scale < 1:
+                pixels = cv2.resize(pixels, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            payload[side + "_b64"] = encode(pixels)
+    except (OSError, cv2.error, ValueError) as error:
+        raise GraderError(f"Could not prepare v7 grade views: {error}") from error
+    return payload
+
+
+def grade_for_model(front: Path, back: Path | None, state: dict) -> dict:
+    options = {"release_views": True} if state.get("validation_parity") else {}
+    answer = grade_card_images(front, back, url=state["url"], **options)
+    if state.get("reachable") and state.get("model") and state["model"] != answer.get("model"):
+        raise GraderError("The grading model changed during inference. Refresh and grade again.")
+    return answer
+
+
 def grade_card_images(
     front_path: Path,
     back_path: Path | None = None,
     url: str = DEFAULT_GRADER_URL,
     timeout: float = DEFAULT_TIMEOUT,
+    *,
+    release_views: bool = False,
 ) -> dict:
     """Send front (and optional back) images to `/grade` and return calibrated PSA 1-10 predictions."""
     if not front_path.is_file():
         raise GraderError(f"Front scan missing: {front_path}")
-    payload: dict[str, str] = {"front_b64": _encode_side(front_path)}
-    if back_path is not None and back_path.is_file():
-        payload["back_b64"] = _encode_side(back_path)
+    has_back = back_path is not None and back_path.is_file()
+    if release_views:
+        payload = _release_views(front_path, back_path if has_back else None)
+    else:
+        payload = {"front_b64": _encode_side(front_path)}
+        if has_back:
+            payload["back_b64"] = _encode_side(back_path)
 
     grade_url = _endpoint_url(url, "/grade")
     body = json.dumps(payload).encode("utf-8")
@@ -130,20 +196,30 @@ def grade_card_images(
     if not isinstance(data, dict) or "grade" not in data or "expected_grade" not in data or "probs" not in data:
         raise GraderError("AI grader returned an incomplete response")
 
-    raw_probs = data.get("probs")
-    if not isinstance(raw_probs, dict):
-        raise GraderError("AI grader returned invalid probability distribution")
-    probs = {str(g): round(float(raw_probs.get(str(g), 0.0)), 4) for g in range(1, 11)}
-
-    grade = max(1, min(10, int(data["grade"])))
-    expected_grade = round(float(data["expected_grade"]), 3)
+    values = parse_probs(data["probs"])
+    if not values:
+        raise GraderError("AI grader returned an invalid probability distribution")
+    probs = {str(g): p for g, p in values.items()}
+    try:
+        expected_grade = float(data["expected_grade"])
+        grade = int(data["grade"])
+        confidence = float(data.get("confidence", values.get(grade, 0)))
+        within = float(data.get("within1_prob", 0))
+        # The service rounds probabilities to four decimals and the expectation to three.
+        if (not 1 <= expected_grade <= 10 or float(data["grade"]) != grade or not 1 <= grade <= 10
+                or abs(grade - expected_grade) > 0.5005
+                or abs(sum(g * p for g, p in values.items()) - expected_grade) > 0.0033
+                or not 0 <= confidence <= 1 or not 0 <= within <= 1):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError) as error:
+        raise GraderError("AI grader returned inconsistent grade or probability fields") from error
     return {
         "grade": grade,
         "expected_grade": expected_grade,
         "probs": probs,
         "cum_probs": data.get("cum_probs") if isinstance(data.get("cum_probs"), dict) else {},
-        "confidence": float(data.get("confidence", probs[str(grade)])),
-        "within1_prob": float(data.get("within1_prob", 0.0)),
+        "confidence": confidence,
+        "within1_prob": within,
         "model": str(data.get("model") or DEFAULT_GRADER_MODEL),
         "temperature": data.get("temperature"),
         "latency_ms": data.get("latency_ms"),
@@ -159,7 +235,7 @@ def parse_probs(raw: str | dict | None) -> dict[int, float]:
         parsed = json.loads(raw) if isinstance(raw, str) else raw
     except (ValueError, TypeError):
         return {}
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or len(parsed) != 10:
         return {}
     out: dict[int, float] = {}
     for g in range(1, 11):
@@ -168,12 +244,12 @@ def parse_probs(raw: str | dict | None) -> dict[int, float]:
             continue
         try:
             fval = float(val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return {}
-        if fval < 0:
+        if not math.isfinite(fval) or not 0 <= fval <= 1 or isinstance(val, bool):
             return {}
         out[g] = round(fval, 4)
-    return out if len(out) == 10 else {}
+    return out if len(out) == 10 and abs(sum(out.values()) - 1) <= 0.000501 else {}
 
 
 def format_probs(probs: dict[int | str, float]) -> str:
@@ -215,7 +291,7 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
 
     # Build monotonic conservative fallback downward: if PSA 8 exists and PSA 6 doesn't, keep <= known price
     ev_graded = 0.0
-    p_covered = 0.0
+    p_covered = p_profitable = 0.0
     for g in range(1, 11):
         p = float(probs.get(g, 0.0))
         if p <= 0:
@@ -230,14 +306,10 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
             lower = [graded_prices[k] for k in range(6, g) if graded_prices.get(k, 0) > 0]
             val_g = lower[-1] if lower else raw_val
         ev_graded += p * val_g
+        if val_g > fee + baseline:
+            p_profitable += p
 
     net_vs_raw = ev_graded - fee - baseline
-    # Probability of ending in a grade whose net profit over baseline + fee is positive
-    p_profitable = sum(
-        float(probs.get(g, 0.0))
-        for g, col in prices.GRADED_FIELDS.items()
-        if graded_prices[g] > 0 and (graded_prices[g] - fee - baseline) > 0
-    )
     p_8_plus = sum(float(probs.get(g, 0.0)) for g in (8, 9, 10))
     p_9_plus = sum(float(probs.get(g, 0.0)) for g in (9, 10))
     return {

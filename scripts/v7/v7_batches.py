@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 
 from .v7_sampler import draw
 
@@ -57,33 +57,71 @@ class TrainingBatches:
         options.sort(key=lambda p: self.records[p[1]]["grade"] - self.records[p[0]]["grade"])
         budget = min(round(len(indices) * self.pair_ratio / 2), sum(k // 2 for k in sizes))
         counts = Counter(indices)
+        # Reserve cross-source comparisons in matched directions *after* sampling.
+        # The two DINO trials run this same planner, including the zero-loss control.
         selected = []
+        waiting = defaultdict(list)
+        neighbours = defaultdict(set)
         for a, b in options:
-            if len(selected) >= budget:
-                break
-            if counts[a] and counts[b]:
-                counts[a] -= 1
-                counts[b] -= 1
-                selected.append((a, b))
-        # Spread matches across ranks and batches. Never increase an item's multiplicity.
-        rng.shuffle(selected)
-        batches = [[] for _ in sizes]
-        order = list(range(n))
-        for _ in range(max(sizes) // 2):
-            if not selected:
-                break
-            rng.shuffle(order)
+            neighbours[a].add(b)
+            neighbours[b].add(a)
+            if not counts[a] or not counts[b] or len(selected) >= budget:
+                continue
+            x, y = self.records[a], self.records[b]
+            lo, hi = x.get("source"), y.get("source")
+            if lo != hi:
+                if len(selected) + 2 > budget:
+                    continue
+                key = (lo, hi, x["grade"], y["grade"])
+                reverse = waiting[hi, lo, x["grade"], y["grade"]]
+                while reverse and not all(counts[i] for i in reverse[-1]):
+                    reverse.pop()
+                if not reverse:
+                    waiting[key].append((a, b))
+                    continue
+                c, d = reverse.pop()
+                counts[c] -= 1
+                counts[d] -= 1
+                selected.append((c, d))
+            counts[a] -= 1
+            counts[b] -= 1
+            selected.append((a, b))
+
+        # Additional eligible neighbours in one batch would enter the loss as well.
+        # Refuse them when packing a second pair or a single into an occupied batch.
+        def fits(item, batch):
+            return item not in batch and neighbours.get(item, set()).isdisjoint(batch)
+
+        for _ in range(12):
+            pending = selected.copy()
+            rng.shuffle(pending)
+            batches = [[] for _ in sizes]
+            order = list(range(n))
+            for _ in range(max(sizes) // 2):
+                rng.shuffle(order)
+                for j in order:
+                    if not pending:
+                        break
+                    if len(batches[j]) + 2 <= sizes[j] and all(fits(x, batches[j]) for x in pending[-1]):
+                        batches[j].extend(pending.pop())
+            if pending:
+                continue
+            singles = list(counts.elements())
+            rng.shuffle(singles)
             for j in order:
-                if selected and len(batches[j]) + 2 <= sizes[j]:
-                    batches[j].extend(selected.pop())
-        singles = list(counts.elements())
-        rng.shuffle(singles)
-        for k, batch in zip(sizes, batches, strict=True):
-            batch.extend(singles.pop() for _ in range(k - len(batch)))
-            rng.shuffle(batch)
-        if selected or singles:
-            raise RuntimeError("unconsumed training draws")
-        return batches
+                batch = batches[j]
+                while len(batch) < sizes[j]:
+                    # Draw from the tail, looking farther only for a collision.
+                    pos = next((k for k in range(len(singles) - 1, -1, -1) if fits(singles[k], batch)), None)
+                    if pos is None:
+                        break
+                    batch.append(singles.pop(pos))
+                if len(batch) != sizes[j]:
+                    break
+                rng.shuffle(batch)
+            if not singles and all(len(b) == k for b, k in zip(batches, sizes, strict=True)):
+                return batches
+        raise ValueError("Cannot pack the v7 draws without unintended comparisons or within-batch repeats")
 
     def __iter__(self):
         return iter(self.global_batches()[self.rank :: self.world])

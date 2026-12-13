@@ -593,8 +593,10 @@ function renderAiPanel(card) {
       h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
         `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
     h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "Chance of a profit / of a PSA 8 or better"),
-      h("div", { className: "v" }, `${Math.round((ev.p_profitable || 0) * 100)}% / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
+      h("div", { className: "k" }, "Estimated profit chance / PSA 8 or better"),
+      h("div", { className: "muted" }, `Exact price coverage ${Math.round(ev.p_covered * 100)}%` +
+        (ev.p_covered < .9995 ? ". Missing grades use lower-grade or raw prices." : "")),
+      h("div", { className: "v" }, `${ev.p_covered >= .9995 ? Math.round(ev.p_profitable * 100) + "%" : "Unknown"} / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
     : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "With graded prices for this card (PSA 6 to 10, below), this also says what grading it is expected to earn.");
 
   $("ai-panel").replaceChildren(head, hero, bars, evNode);

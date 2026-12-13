@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // Captures that wait on the phone until the server can take them. A capture is kept here before
 // anything is sent, and leaves only when the server's job that took it in has finished without
@@ -107,6 +109,45 @@ public actor UploadQueue {
 
     /// The cards of one capture in as many parts as the server needs them in: each no larger than one upload.
     static func parts(of cards: [CapturedCard], singleSided: Bool) -> [[CapturedCard]] {
+        var ready: [CapturedCard] = []
+        for card in cards {
+            let back = singleSided ? nil : card.back
+            if requestBytes(of: card.front) + requestBytes(of: back) + 32 <= mostRequestBytes {
+                ready.append(card)
+                continue
+            }
+            // Build a smaller transport copy only. A failure leaves the originals on disk.
+            guard let front = reducedJPEG(card.front) else { return [] }
+            let reducedBack = back.flatMap(reducedJPEG)
+            guard back == nil || reducedBack != nil,
+                  requestBytes(of: front) + requestBytes(of: reducedBack) + 32 <= mostRequestBytes else { return [] }
+            ready.append(CapturedCard(front: front, back: reducedBack))
+        }
+        return storageParts(of: ready, singleSided: singleSided)
+    }
+
+    private static func reducedJPEG(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        for edge in [4096, 3072, 2048] {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: edge
+            ]
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil)
+            else { return nil }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+            if CGImageDestinationFinalize(destination), requestBytes(of: output as Data) < mostRequestBytes / 2 - 64 {
+                return output as Data
+            }
+        }
+        return nil
+    }
+
+    // Never discard a large original. Keep it in its own capture and resize when preparing the request.
+    private static func storageParts(of cards: [CapturedCard], singleSided: Bool) -> [[CapturedCard]] {
         var parts: [[CapturedCard]] = []
         var part: [CapturedCard] = []
         var size = 0
@@ -163,7 +204,7 @@ public actor UploadQueue {
         var kept: [QueuedCapture] = []
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            for (position, part) in Self.parts(of: cards, singleSided: singleSided).enumerated() {
+            for (position, part) in Self.storageParts(of: cards, singleSided: singleSided).enumerated() {
                 let id = UUID().uuidString
                 let saving = folder.appendingPathComponent(id + Self.unfinished, isDirectory: true)
                 try FileManager.default.createDirectory(at: saving, withIntermediateDirectories: true)
@@ -229,7 +270,7 @@ public actor UploadQueue {
 
     /// The cards of a capture as they are uploaded; `nil` when a photo of it is no longer there.
     public func uploadItems(for capture: QueuedCapture) -> [CardUploadItem]? {
-        var items: [CardUploadItem] = []
+        var originals: [CapturedCard] = []
         for card in capture.cards {
             guard let front = photo(of: capture.id, file: card.front) else { return nil }
             var back: Data?
@@ -237,9 +278,11 @@ public actor UploadQueue {
                 guard let photo = photo(of: capture.id, file: file) else { return nil }
                 back = photo
             }
-            items.append(CardUploadItem(frontJPEG: front, backJPEG: back))
+            originals.append(CapturedCard(front: front, back: back))
         }
-        return items.isEmpty ? nil : items
+        let ready = Self.parts(of: originals, singleSided: capture.singleSided)
+        guard ready.count == 1, ready[0].count == capture.cards.count else { return nil }
+        return ready[0].map { CardUploadItem(frontJPEG: $0.front, backJPEG: $0.back) }
     }
 }
 
@@ -312,7 +355,9 @@ public enum UploadQueueRunner {
             }
 
             guard let items = await queue.uploadItems(for: capture) else {
-                let reason = "Its photos are no longer on this device."
+                let reason = capture.bytes * 4 / 3 > UploadQueue.mostRequestBytes
+                    ? "Retake the card at a smaller size. The original is still queued."
+                    : "Its photos are no longer on this device."
                 await queue.setFailure(capture.id, reason)
                 await report(.failed(capture, reason))
                 continue
@@ -350,10 +395,16 @@ public enum UploadQueueRunner {
                     await report(.added(capture, message))
                     break sending
                 case .started(let started):
+                    guard started.uploadId == capture.id else {
+                        let reason = "The server did not confirm this upload ID. Check the library before retrying."
+                        await queue.setFailure(capture.id, reason)
+                        await report(.failed(capture, reason))
+                        break sending
+                    }
                     await report(.job(started))
                     switch await waitForJob(started, transport: transport, pollEvery: pollEvery, report: report) {
                     case .ended(let finished):
-                        if finished.isFailed {
+                        if finished.state != "done" || finished.uploadId != capture.id {
                             let reason = finished.message.isEmpty ? "The upload failed on the server." : finished.message
                             await queue.setFailure(capture.id, reason)
                             await report(.failed(capture, reason))
@@ -399,7 +450,8 @@ public enum UploadQueueRunner {
         while !Task.isCancelled {
             try? await Task.sleep(for: pollEvery)
             do {
-                guard let latest = try await transport.currentJob(), latest.number == started.number else {
+                guard let latest = try await transport.currentJob(), latest.number == started.number,
+                      latest.uploadId == started.uploadId else {
                     return .replaced
                 }
                 misses = 0

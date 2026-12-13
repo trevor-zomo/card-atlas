@@ -321,6 +321,17 @@ def _ridge_score(gray: np.ndarray) -> float:
     return best / 255
 
 
+def feature_validity(values: dict[str, float]) -> dict[str, bool]:
+    """Use the same missing-measurement policy for dataset extraction and live grading."""
+    valid = dict.fromkeys(values, True)
+    for side in ("front", "back"):
+        ok = bool(values[side + "_centering_conf"] >= CENTERING_MIN_CONFIDENCE)
+        for name in ("lr_ratio", "tb_ratio", "max_offcenter"):
+            valid[side + "_" + name] = ok
+        valid["psa_centering_cap_" + side] = ok
+    return valid
+
+
 def extract_features(
     front: Image.Image,
     back: Image.Image | None = None,
@@ -383,6 +394,18 @@ def extract_features(
         aspect_ratio_err=abs(min(w, h) / max(w, h) - CARD_RATIO),
     )
     return {key: float(values[key]) for key in FEATURE_NAMES}
+
+
+# The release's second centering pass requires original auction crop geometry.
+# The deployable model can use only the views that a live scanner can also supply.
+V7_FEATURE_METHOD = "six-view-pixels-v1"
+
+
+def v7_features(front, back, corners):
+    values = extract_features(front, back, corners, already_cropped=True)
+    if not all(np.isfinite(v) for v in values.values()):
+        raise ValueError("Non-finite v7 image measurement")
+    return {"features": values, "feature_validity": feature_validity(values)}
 
 
 def _manifest_rows(paths: list[Path]) -> Iterator[dict[str, Any]]:

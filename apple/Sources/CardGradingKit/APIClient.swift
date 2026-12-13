@@ -123,7 +123,12 @@ public struct APIClient: Sendable {
         body: Body,
         timeout: TimeInterval? = nil
     ) async throws -> T {
-        let encoded = try JSONEncoder().encode(body)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let encoded = try encoder.encode(body)
+        if path == "/api/upload", encoded.count > 50_000_000 {
+            throw APIError.httpError(413, "Upload is too large. Retake at a smaller size. The original is still queued.")
+        }
         return try await execute(makeRequest(path: path, method: method, body: encoded, timeout: timeout))
     }
 
@@ -486,16 +491,19 @@ public struct APIClient: Sendable {
         }
         struct Answer: Decodable {
             let alreadyAdded: Bool
+            let receiptID: String?
             let message: String
             let job: JobStatus?
 
             enum CodingKeys: String, CodingKey {
                 case message
                 case alreadyAdded = "already_added"
+                case receiptID = "upload_id"
             }
 
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
+                receiptID = try c.decodeIfPresent(String.self, forKey: .receiptID)
                 alreadyAdded = (try? c.decodeIfPresent(Bool.self, forKey: .alreadyAdded)) ?? false
                 message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? ""
                 job = alreadyAdded ? nil : try? JobStatus(from: decoder)
@@ -513,6 +521,9 @@ public struct APIClient: Sendable {
             timeout: 120
         )
         if answer.alreadyAdded {
+            guard !uploadId.isEmpty, answer.receiptID == uploadId else {
+                throw APIError.decodeError("The server returned a receipt for a different upload.")
+            }
             return .alreadyAdded(answer.message.isEmpty ? "already added" : answer.message)
         }
         guard let job = answer.job, job.number > 0 else {

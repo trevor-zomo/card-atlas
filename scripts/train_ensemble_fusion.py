@@ -63,6 +63,11 @@ def _load_npz(path: Path) -> Predictions:
     return Predictions(ids, grades, sources, sports, _normalize_probs(probs, n))
 
 
+def expected_grades(probs: np.ndarray) -> np.ndarray:
+    """Contract over ten grades directly, including on small Apple Accelerate batches."""
+    return np.einsum("...g,g->...", probs, GRADES)
+
+
 def _normalize_probs(probs: np.ndarray, n: int) -> np.ndarray:
     probs = np.asarray(probs, dtype=np.float64)
     if probs.shape != (n, 10) or not np.isfinite(probs).all() or (probs < 0).any():
@@ -189,8 +194,8 @@ def _fit_vision(probs: np.ndarray, y: np.ndarray) -> dict[str, Any]:
         common = cdf.mean(axis=0)
         design = cdf - common
         deviation = target - common
-        gram = design @ design.T / len(target)
-        linear = design @ deviation / len(target)
+        gram = np.einsum("ik,jk->ij", design, design) / len(target)
+        linear = np.einsum("ij,j->i", design, deviation) / len(target)
         weights = _simplex_weights(gram, linear)
         difference = weights @ design - deviation
         loss = float(np.mean(difference ** 2))
@@ -214,7 +219,7 @@ def _blend(probs: np.ndarray, vision: dict[str, Any]) -> np.ndarray:
 def _residual_inputs(probs: np.ndarray, cv: CVData, names: tuple[str, ...]) -> np.ndarray:
     values = cv.values.copy()
     index = {name: i for i, name in enumerate(names)}
-    expected = probs @ GRADES
+    expected = expected_grades(probs)
     extras = [expected, probs.max(axis=1), np.sqrt(np.sum(probs * (GRADES - expected[:, None]) ** 2, axis=1))]
     for side in ("front", "back"):
         conf = np.clip(values[:, index[f"{side}_centering_conf"]], 0, 1)
@@ -249,7 +254,7 @@ def _fit_residuals(
         return dict.fromkeys(alphas)
     mask = cv.present
     data = _residual_inputs(probs, cv, names)[mask]
-    target = (y - probs @ GRADES)[mask]
+    target = (y - expected_grades(probs))[mask]
     # Fit imputation on this training fold only, including interactions derived from missing caps.
     observed = np.isfinite(data)
     counts = np.maximum(1, observed.sum(axis=0))
@@ -267,12 +272,15 @@ def _fit_residuals(
         coeff = np.zeros(design.shape[1])
         for _ in range(12):
             weighted = (design.T * weights) / len(target)
-            new = np.linalg.solve(weighted @ design + alpha * penalty, weighted @ target)
+            gram = np.einsum("ik,kj->ij", weighted, design)
+            new = np.linalg.solve(gram + alpha * penalty, np.einsum("ij,j->i", weighted, target))
+            if not np.isfinite(new).all():
+                raise ValueError("Non-finite residual coefficients")
             if np.max(np.abs(new - coeff)) <= 1e-7:
                 coeff = new
                 break
             coeff = new
-            weights = 1.0 / np.maximum(1.0, np.abs(target - design @ coeff))
+            weights = 1.0 / np.maximum(1.0, np.abs(target - np.einsum("ij,j->i", design, coeff)))
         models[alpha] = {
             "alpha": alpha, "center": center.tolist(), "scale": scale.tolist(),
             "intercept": float(coeff[0]), "coefficients": coeff[1:].tolist(),
@@ -283,20 +291,20 @@ def _fit_residuals(
 def _residual_prediction(
     probs: np.ndarray, cv: CVData, names: tuple[str, ...], model: dict[str, Any] | None,
 ) -> np.ndarray:
-    predicted = probs @ GRADES
+    predicted = expected_grades(probs)
     mask = cv.present
     if model and mask.any():
         data = _residual_inputs(probs, cv, names)[mask]
         centered = np.where(np.isfinite(data), data - model["center"], 0)
         scaled = np.clip(centered / model["scale"], -8, 8)
-        predicted[mask] += model["intercept"] + scaled @ model["coefficients"]
+        predicted[mask] += model["intercept"] + np.einsum("ij,j->i", scaled, model["coefficients"])
     return np.clip(predicted, 1, 10)
 
 
 def _shift_distribution(probs: np.ndarray, expected: np.ndarray) -> np.ndarray:
     """Translate probability mass along the ordinal grade scale to match the corrected mean."""
     result = probs.copy()
-    adjusted = np.abs(expected - probs @ GRADES) > 1e-12
+    adjusted = np.abs(expected - expected_grades(probs)) > 1e-12
     if not adjusted.any():
         return result
     selected = probs[adjusted]
@@ -335,8 +343,14 @@ def predict_fusion(
     n = len(np.atleast_2d(model_probs[names[0]]))
     stacked = np.stack([_normalize_probs(np.atleast_2d(model_probs[name]), n) for name in names])
     probs = _blend(stacked, model["vision"])
+    if model.get("requires_feature_validity") and model["use_cv_fusion"]:
+        if cv_features is None or any(row is None or "feature_validity" not in row for row in cv_features):
+            raise ValueError("This model requires a feature validity mask")
+        for row in cv_features:
+            if not set(model["cv_feature_names"]).issubset(_feature_values(row)):
+                raise ValueError("Missing required CV feature")
     if not model["use_cv_fusion"] or cv_features is None:
-        return probs @ GRADES, probs
+        return expected_grades(probs), probs
     if len(cv_features) != n:
         raise ValueError("CV features must be aligned with the model probability rows")
     feature_names = tuple(model["cv_feature_names"])
@@ -392,7 +406,7 @@ def _fit_with_oof(
         fit_cv = CVData(cv.values[train], cv.present[train])
         score_cv = CVData(cv.values[holdout], cv.present[holdout])
         if len(train) < 3 or fit_cv.present.sum() < 2:
-            fused[holdout] = candidate_preds[:, holdout] = base @ GRADES
+            fused[holdout] = candidate_preds[:, holdout] = expected_grades(base)
             fold_alphas.append(None)
             continue
         meta_probs, alpha = _inner_oof(probs[:, train], fit_cv, y[train], names, folds, seed + k + 1)
@@ -403,7 +417,7 @@ def _fit_with_oof(
         fold_alphas.append(alpha)
 
     alpha = _choose_alpha(candidate_preds, y)
-    baseline_mae = float(np.abs(oof @ GRADES - y).mean())
+    baseline_mae = float(np.abs(expected_grades(oof) - y).mean())
     fused_mae = float(np.abs(fused - y).mean())
     residual = _fit_residuals(oof, cv, y, names, (alpha,))[alpha] if any(a is not None for a in fold_alphas) else None
     model = {
@@ -453,7 +467,7 @@ def _compare(
     y: np.ndarray, sources: np.ndarray, baseline: np.ndarray, fused: np.ndarray,
 ) -> dict[str, Any]:
     return {
-        "vision_only": _metrics(y, sources, baseline @ GRADES, baseline),
+        "vision_only": _metrics(y, sources, expected_grades(baseline), baseline),
         "vision_plus_cv": _metrics(y, sources, fused, _shift_distribution(baseline, fused)),
     }
 
@@ -552,8 +566,8 @@ def train_fusion(
     }
     audit = {
         "selected_variant": selected,
-        "val": _audit(val, val_fused if model["use_cv_fusion"] else val_base @ GRADES, features),
-        "test": _audit(test, test_fused if model["use_cv_fusion"] else test_base @ GRADES, features),
+        "val": _audit(val, val_fused if model["use_cv_fusion"] else expected_grades(val_base), features),
+        "test": _audit(test, test_fused if model["use_cv_fusion"] else expected_grades(test_base), features),
     }
     output_dir.mkdir(parents=True, exist_ok=True)
     for filename, payload in (

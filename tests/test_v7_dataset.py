@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import sys
 from collections import Counter
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path[:0] = [str(SCRIPTS / "v7"), str(SCRIPTS / "v6"), str(SCRIPTS)]
 import train_multiview_ordinal_grader as multiview  # noqa: E402
 import v7_match as match  # noqa: E402
 import v7_sampler as sampler  # noqa: E402
+from v7.prepare_run import prepare  # noqa: E402
 from v7.v7_batches import TrainingBatches  # noqa: E402
 from v7_guard import rail  # noqa: E402
 from v7_inventory import assign, outside_scope  # noqa: E402
@@ -178,3 +180,36 @@ def test_reflective_rail_is_distinct_from_printed_interior_rule():
     image[20:24] = 15
     image[20:24, 30:-30] = 222
     assert rail(image)[0] == 0
+
+
+def test_packed_comparisons_balance_each_source_and_grade_direction():
+    rows = [record(i, 9 + i % 2, ("fc", "cc", "cc", "fc")[i % 4]) for i in range(32)]
+    pairs = [(i, i + 1) for i in range(0, 30, 2)]
+    control = TrainingBatches(rows, 4, 2, 0, pairs=pairs, pair_ratio=1.0)
+    ranking = TrainingBatches(rows, 4, 2, 0, pairs=pairs, pair_ratio=1.0)
+    for epoch in range(1, 9):
+        control.set_epoch(epoch)
+        ranking.set_epoch(epoch)
+        batches = control.global_batches()
+        assert batches == ranking.global_batches() and all(len(b) == len(set(b)) for b in batches)
+        counts = Counter((rows[a]["source"], rows[b]["source"]) for batch in batches
+                         for a, b in pairs if a in batch and b in batch)
+        assert counts["fc", "cc"] == counts["cc", "fc"] > 0
+
+
+def test_run_snapshot_is_complete_and_never_overwrites_existing_run(tmp_path):
+    run = tmp_path / "staged"
+    prepare(run)
+    files = set()
+    for name in ("training", "report"):
+        for line in (run / f"{name}.sha256").read_text().splitlines():
+            digest, path = line.split("  ")
+            assert digest == hashlib.sha256((run / path).read_bytes()).hexdigest()
+            files.add(path)
+    assert {"scripts/v7/check_batches.py", "scripts/v7/training.py", "scripts/queue_v7_training_pipeline.sh",
+            "scripts/train_multiview_ordinal_grader.py", "scripts/train_convnext_ordinal_grader.py",
+            "scripts/eval_vision_and_vlm.py", "report/finish_v7.sh", "report/train_ensemble_fusion.py",
+            "report/finalize.py", "report/extract_card_cv_features.py"} <= files
+    assert files == {p.relative_to(run).as_posix() for p in run.rglob("*") if p.is_file() and p.suffix != ".sha256"}
+    with pytest.raises(FileExistsError):
+        prepare(run)

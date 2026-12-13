@@ -7,11 +7,14 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import time
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -76,7 +79,22 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/process": app.process, "/api/settings": app.change_settings}
     expected_token = (token or "").strip() or None
 
+    session_key = secrets.token_bytes(32)
+    session_seconds = 8 * 60 * 60
+
     class Handler(BaseHTTPRequestHandler):
+        def _signature(self, expires: str) -> str:
+            scope = f"{self.headers.get('Host', '')}|{expires}".encode()
+            return hmac.digest(session_key, scope, "sha256").hex()
+
+        def _session_valid(self) -> bool:
+            try:
+                cookie = SimpleCookie(self.headers.get("Cookie", ""))["cards_session"].value
+                expires, signature = cookie.split(".", 1)
+                return int(expires) > time.time() and hmac.compare_digest(signature, self._signature(expires))
+            except (CookieError, KeyError, TypeError, ValueError):
+                return False
+
         def log_message(self, format, *args):   # noqa: A002 - the name is BaseHTTPRequestHandler's
             pass
 
@@ -137,11 +155,15 @@ def make_handler(app: CardApp, check_host: bool = True,
             if url.path in ("/", "/api/ping") or url.path.startswith("/static/"):
                 return True
             header = self.headers.get("Authorization", "").strip()
+            if not header and url.path != "/api/session" and self._session_valid():
+                return True
             if header.lower().startswith("bearer "):
                 candidate = header[7:].strip()
             else:
+                if url.path == "/api/session":
+                    return False
                 candidate = urllib.parse.parse_qs(url.query).get("token", [""])[0].strip()
-            return bool(candidate) and hmac.compare_digest(candidate, expected_token)
+            return bool(candidate) and hmac.compare_digest(candidate.encode(), expected_token.encode())
 
         def _handle(self, respond) -> None:
             try:
@@ -240,7 +262,14 @@ def make_handler(app: CardApp, check_host: bool = True,
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
                 card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete)?", path)
-                if card and card.group(2) == "/swap":
+                if path == "/api/session":
+                    expires = str(int(time.time()) + session_seconds)
+                    cookie = (f"cards_session={expires}.{self._signature(expires)}; Path=/; "
+                              f"Max-Age={session_seconds}; HttpOnly; SameSite=Strict")
+                    if self.headers.get("Origin", "").startswith("https://"):
+                        cookie += "; Secure"
+                    self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
+                elif card and card.group(2) == "/swap":
                     self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/measure":
                     self._json(app.measure_card(urllib.parse.unquote(card.group(1))))

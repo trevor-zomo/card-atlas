@@ -384,6 +384,8 @@ class EnsembleGraderService:
         self.model_name = model_name
         self.use_tta = use_tta
         self.fusion_model: dict[str, Any] = json.loads(fusion_model_path.read_text(encoding="utf-8"))
+        if {"convnext", "dino_control", "dino_pairs"} & set(self.fusion_model.get("model_names", [])):
+            raise ValueError("Load a frozen v7 decision with --v7-run and --validation-dir")
         self.temperature = float(self.fusion_model.get("vision", {}).get("temperature", 1.0))
 
         # 1. ConvNeXt-V2 member (convnext_v3)
@@ -586,7 +588,16 @@ class EnsembleGraderService:
         cnx_probs_np = cnx_probs_t.numpy()
         dino_probs_np = dino_probs_t.numpy()
         member_names = list(self.fusion_model.get("model_names") or ["convnext_v3", "dinov2_v4"])
-        prob_map = {member_names[0]: cnx_probs_np, member_names[1]: dino_probs_np}
+        if len(member_names) == 1:
+            dino_only = member_names[0].startswith("dino")
+            prob_map = {member_names[0]: dino_probs_np if dino_only else cnx_probs_np}
+        elif len(member_names) == 2:
+            prob_map = dict(zip(member_names, (cnx_probs_np, dino_probs_np), strict=True))
+        else:
+            raise ValueError("Unsupported member list")
+        if cv_feats is not None and self.fusion_model.get("requires_feature_validity"):
+            from extract_card_cv_features import feature_validity
+            cv_feats = {"features": cv_feats, "feature_validity": feature_validity(cv_feats)}
 
         pred_arr, probs_arr = self._predict_fusion(
             self.fusion_model,
@@ -607,10 +618,7 @@ class EnsembleGraderService:
             has_back=has_back,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             extra={
-                "members": {
-                    member_names[0]: round(float(cnx_exp_t[0].item()), 3),
-                    member_names[1]: round(float(dino_exp_t[0].item()), 3),
-                },
+                "members": {k: round(float(np.dot(v[0], np.arange(1, 11))), 3) for k, v in prob_map.items()},
             },
         )
 
@@ -665,7 +673,8 @@ def make_handler(service: GraderService | EnsembleGraderService) -> type[BaseHTT
                 self._send_json({"error": "'back_b64' must be a base64 string when provided"}, HTTPStatus.BAD_REQUEST)
                 return
             try:
-                result = service.grade(body["front_b64"], back_b64)
+                extras = {"corners_b64": body["corners_b64"]} if "corners_b64" in body else {}
+                result = service.grade(body["front_b64"], back_b64, **extras)
             except Exception as exc:
                 self._send_json({"error": f"Failed to grade image: {exc}"}, HTTPStatus.BAD_REQUEST)
                 return
@@ -678,7 +687,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Serve ConvNeXt-V2 or Ensemble-v4 PSA 1-10 ordinal card grader over HTTP."
     )
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Path to best_convnext_ordinal.pt")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint", type=Path, help="Legacy ConvNeXt checkpoint")
+    source.add_argument("--v7-run", type=Path, help="Frozen v7 run including final/fit and checkpoint hashes")
+    parser.add_argument("--validation-dir", type=Path, help="Released v7 validation views for the startup parity check")
     parser.add_argument(
         "--dinov2-checkpoint",
         type=Path,
@@ -703,7 +715,13 @@ def main() -> None:
         parser.error("--dinov2-checkpoint and --fusion-model must be provided together")
 
     service: GraderService | EnsembleGraderService
-    if args.dinov2_checkpoint is not None and args.fusion_model is not None:
+    if args.v7_run is not None:
+        from v7.serving import FrozenGrader
+
+        if args.validation_dir is None or args.tta or args.fusion_model is not None:
+            parser.error("v7 requires --validation-dir and its own locked inference settings")
+        service = FrozenGrader(args.v7_run, args.validation_dir, args.device, args.model_name)
+    elif args.dinov2_checkpoint is not None and args.fusion_model is not None:
         service = EnsembleGraderService(
             convnext_checkpoint=args.checkpoint,
             dinov2_checkpoint=args.dinov2_checkpoint,

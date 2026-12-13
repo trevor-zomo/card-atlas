@@ -27,6 +27,7 @@ from card_grading.app_cards import (
 from card_grading.app_settings import (
     GRADE_MAX_FAILED_IN_A_ROW,
     GRADE_SAVE_EVERY,
+    GRADER_URL,
     LANES,
     MEASURE_JOB,
     PIPELINE_JOB,
@@ -304,7 +305,7 @@ class PipelineMixin:
             write_catalogue(self.library, columns, rows)
         return len(processed)
 
-    def _grade_cards(self, job: Job, todo: list[dict], url: str, give_way=lambda: False) -> tuple[int, list[str]]:
+    def _grade_cards(self, job: Job, todo: list[dict], state: dict, give_way=lambda: False) -> tuple[int, list[str]]:
         """Have the AI grader grade cards, and save the grades as they come. Returns how many, and what failed.
 
         The grades are added to the catalogue as it is by then, a few cards at a time: a run that
@@ -312,19 +313,29 @@ class PipelineMixin:
         ``give_way`` is asked before every card whether to leave the rest for later.
         """
         total, graded, in_a_row = len(todo), 0, 0
-        pending: dict[str, dict] = {}
+        pending: dict[str, tuple] = {}
         problems: list[str] = []
 
         def save() -> None:
-            nonlocal pending
-            if pending:
-                with self.lock:
-                    columns, rows = read_catalogue(self.library)
-                    for row in rows:
-                        if (result := pending.get(row["card_id"])) is not None:
-                            grader.apply_grade_to_row(row, result)
+            nonlocal graded
+            if not pending:
+                return
+            with self.lock:
+                columns, rows = read_catalogue(self.library)
+                current = {row["card_id"]: row for row in rows}
+                same_grader = self.settings()[GRADER_URL] == state["url"]
+                accepted = 0
+                for key, (revision, result) in pending.items():
+                    row = current.get(key)
+                    if not row or not same_grader or grader.image_revision(self.library, row) != revision:
+                        problems.append(f"{key}: images or grader changed, discarded stale grade")
+                        continue
+                    grader.apply_grade_to_row(row, result)
+                    accepted += 1
+                if accepted:
                     write_catalogue(self.library, columns, rows)
-                pending = {}
+                graded += accepted
+                pending.clear()
 
         job.at(STEP_GRADE, 0, total)
         try:
@@ -334,9 +345,11 @@ class PipelineMixin:
                 front = self.library / row["front_file"]
                 back = self.library / row["back_file"] if row.get("back_file") else None
                 try:
-                    pending[row["card_id"]] = grader.grade_card_images(
-                        front, back if back is not None and back.is_file() else None, url=url)
-                    graded, in_a_row = graded + 1, 0
+                    revision = grader.image_revision(self.library, row)
+                    result = grader.grade_for_model(
+                        front, back if back is not None and back.is_file() else None, state)
+                    pending[row["card_id"]] = revision, result
+                    in_a_row = 0
                 except grader.GraderError as error:
                     problems.append(f"{row['card_id']}: {error}")
                     in_a_row += 1
@@ -373,7 +386,7 @@ class PipelineMixin:
             job.say(f"The AI grader does not answer ({state['detail']}): {cards_of(len(todo))} wait for it")
             return []
         job.say(f"AI grading {cards_of(len(todo))} ...")
-        graded, problems = self._grade_cards(job, todo, state["url"], give_way=lambda: bool(self._new_cards))
+        graded, problems = self._grade_cards(job, todo, state, give_way=lambda: bool(self._new_cards))
         for problem in problems[-5:]:
             job.say(problem)
         if problems:
@@ -854,7 +867,7 @@ class PipelineMixin:
                             "a card needs the scan of its front, and a rescan is left out")
                 return "Every scanned card has an AI grade already"
             job.say(f"AI grading {cards_of(len(todo))} ...")
-            graded, problems = self._grade_cards(job, todo, state["url"])
+            graded, problems = self._grade_cards(job, todo, state)
             job.at("")
             for problem in problems[-5:]:
                 job.say(problem)

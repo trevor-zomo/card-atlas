@@ -115,3 +115,11 @@ def test_defaults():
     args = training.parse_arguments(["--base_path", "data"])
     assert args.augment and args.dense_units == [] and args.unfreeze_after is None
     assert not training.parse_arguments(["--base_path", "data", "--no-augment"]).augment
+
+
+def test_validation_never_includes_a_training_variant():
+    paths = [f"card{n}_PSA8{suffix}.jpg" for n in range(5) for suffix in ("", "_flipped")]
+    train, val = training.split_originals(paths, np.full(10, 8), 0.1, 42)
+    assert val.sum() == 1 and train.sum() == 8
+    i = np.flatnonzero(val)[0]
+    assert i % 2 == 0 and not train[i] and not train[i + 1]

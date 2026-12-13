@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS upload_receipts (
+    upload_id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL,
+    card_ids TEXT NOT NULL,
+    added_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cards (
     seq INTEGER PRIMARY KEY,
     card_id TEXT NOT NULL DEFAULT '',
@@ -230,10 +236,16 @@ def _replace_db_contents(
     columns: list[str],
     rows: list[dict],
     csv_sig: tuple[int, int] | None,
+    *,
+    receipt: tuple[str, str, list[str], str] | None = None,
 ) -> None:
     norm_rows = [_normalize_row(row, columns) for row in rows]
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if receipt is not None:
+            upload_id, batch, ids, added_at = receipt
+            conn.execute("INSERT INTO upload_receipts VALUES (?, ?, ?, ?)",
+                         (upload_id, batch, json.dumps(ids), added_at))
         conn.execute("DELETE FROM cards")
         conn.executemany(
             """
@@ -271,39 +283,53 @@ def _read_db_rows(conn: sqlite3.Connection, meta: dict[str, str]) -> tuple[list[
     return columns, rows
 
 
+def _checked_meta(db: Path) -> dict[str, str] | None:
+    """Retry a transient read once. An unavailable DB is never evidence of a CSV edit."""
+    if not db.is_file():
+        return None
+    for attempt in range(2):
+        try:
+            with contextlib.closing(_connect(db)) as conn:
+                return _get_meta(conn)
+        except sqlite3.Error as error:
+            if _is_damaged(error) and _csv_sync_enabled(None):
+                return None  # legacy recovery from a mirrored CSV only
+            if attempt or _is_damaged(error):
+                raise CatalogueError(f"The catalogue database {db} could not be read: {error}") from error
+    raise AssertionError("unreachable")
+
+
 def _ensure_db_synced(
     csv_path: Path,
     lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
 ) -> tuple[Path, bool]:
-    """Ensure ``cards.db`` exists and matches ``cards.csv``. Returns ``(db_path, ready)``."""
-    db_path = db_path_for(csv_path)
-    csv_sig = _csv_signature(csv_path)
-
-    if db_path.is_file():
-        try:
-            with contextlib.closing(_connect(db_path)) as conn:
-                meta = _get_meta(conn)
-                if _db_matches_csv(meta, csv_sig):
-                    return db_path, True
-        except sqlite3.Error:
-            pass
-
-    if csv_sig is None:
-        return db_path, db_path.is_file()
-
-    # Import external or freshly created CSV into SQLite under the library lock
-    ctx = lock_fn(csv_path.parent) if lock_fn is not None else contextlib.nullcontext()
-    with ctx:
-        csv_sig = _csv_signature(csv_path)
-        if csv_sig is None:
-            return db_path, db_path.is_file()
+    """Import a new or externally edited CSV only after checking the current DB under the lock."""
+    db = db_path_for(csv_path)
+    sig = _csv_signature(csv_path)
+    meta = _checked_meta(db)
+    if meta is not None and _db_matches_csv(meta, sig):
+        return db, True
+    if sig is None and not db.is_file():
+        return db, False
+    with lock_fn(csv_path.parent) if lock_fn else contextlib.nullcontext():
+        sig = _csv_signature(csv_path)
+        meta = _checked_meta(db)
+        if meta is not None and _db_matches_csv(meta, sig):
+            return db, True
+        if sig is None:
+            if db.is_file():
+                raise CatalogueError(f"The catalogue database {db} could not be read")
+            return db, False
         columns, rows = _read_csv_raw(csv_path)
+        if _csv_signature(csv_path) != sig:
+            raise CatalogueError("The catalogue changed during import. Retry the read.")
         try:
-            with contextlib.closing(_connect(db_path)) as conn:
-                _replace_db_contents(conn, columns, rows, csv_sig)
-            return db_path, True
+            with contextlib.closing(_connect(db)) as conn:
+                _replace_db_contents(conn, columns, rows, sig)
+            return db, True
         except (OSError, sqlite3.Error):
-            return db_path, False
+            # A proven external edit or the first migration may be on a read-only disk.
+            return db, False
 
 
 def read_catalogue(
@@ -311,37 +337,40 @@ def read_catalogue(
     *,
     lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
-    """Read columns and rows from SQLite ``cards.db``, auto-migrating/re-importing ``cards.csv`` if needed."""
+    """Use a consistent SQLite snapshot and fall back only for a confirmed CSV import."""
     path = Path(csv_path)
-    db_path = db_path_for(path)
-    csv_sig = _csv_signature(path)
-
-    if db_path.is_file():
-        try:
-            with contextlib.closing(_connect(db_path)) as conn:
-                meta = _get_meta(conn)
-                if _db_matches_csv(meta, csv_sig):
-                    return _read_db_rows(conn, meta)
-        except sqlite3.Error as error:
-            if csv_sig is None:
-                # the only copy: to say that there are no cards would have the next save write over them
-                raise CatalogueError(f"The catalogue database {db_path} could not be read: {error}") from error
-
-    if csv_sig is None:
-        return [], []
-
-    columns, rows = _read_csv_raw(path)
-    # Best-effort migration into SQLite (won't fail on read-only directories)
-    ctx = lock_fn(path.parent) if lock_fn is not None else contextlib.nullcontext()
+    db, ready = _ensure_db_synced(path, lock_fn)
+    if not ready:
+        return _read_csv_raw(path)
     try:
-        with ctx:
-            latest_sig = _csv_signature(path)
-            if latest_sig == csv_sig:
-                with contextlib.closing(_connect(db_path)) as conn:
-                    _replace_db_contents(conn, columns, rows, csv_sig)
-    except (OSError, sqlite3.Error):
-        pass
-    return columns, rows
+        with contextlib.closing(_connect(db)) as conn:
+            conn.execute("BEGIN")
+            return _read_db_rows(conn, _get_meta(conn))
+    except sqlite3.Error as error:
+        raise CatalogueError(f"The catalogue database {db} could not be read: {error}") from error
+
+
+def upload_receipt(library: Path, upload_id: str) -> dict | None:
+    db = library / CATALOGUE_DB_FILE
+    if not upload_id or not db.is_file():
+        return None
+    with contextlib.closing(_connect(db)) as conn:
+        row = conn.execute("SELECT batch, card_ids, added_at FROM upload_receipts WHERE upload_id=?",
+                           (upload_id,)).fetchone()
+    if row is None:
+        return None
+    ids = json.loads(row[1])
+    return dict(id=upload_id, batch=row[0], cards=len(ids), card_ids=ids, added_at=row[2])
+
+
+def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: str, added: list[dict]) -> None:
+    """Caller holds the library lock. Publish the CSV mirror only after the receipt and rows commit."""
+    columns = list(dict.fromkeys([*columns, *(k for row in rows for k in row if k)]))
+    receipt = (upload_id, added[0]["batch"], [row["card_id"] for row in added], added[0]["scanned_at"])
+    with contextlib.closing(_connect(db_path_for(path))) as conn:
+        _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt)
+    if _csv_sync_enabled(None):
+        export_csv(path.parent)
 
 
 def write_catalogue(

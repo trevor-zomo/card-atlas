@@ -1007,7 +1007,7 @@ def _load_failed_meta(library: Path, folder: Path) -> dict:
 def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: float | None = None,
                  turned_sides: tuple[str, ...] = (), odd_pages: bool = False,
                  stop_event: threading.Event | None = None,
-                 on_progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
+                 on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "") -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1024,7 +1024,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     check_batch_name(batch)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
-                             Path(crops))
+                             Path(crops), upload_id)
 
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
@@ -1056,7 +1056,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
 
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
-                  on_progress: Callable[[int, int, str], None] | None, crops: Path) -> list[dict]:
+                  on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "") -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
@@ -1086,6 +1086,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     with catalogue_lock(library):
         catalogue_path = library / CATALOGUE_FILE
         columns, existing = read_catalogue(catalogue_path)
+        if upload_id and catalogue_store.upload_receipt(library, upload_id):
+            return []
         batch = existing_batch(library, batch, existing)
         position = _next_position(library, batch, existing)
         image_dir = library / "images" / batch
@@ -1137,13 +1139,16 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         columns = columns or list(CATALOGUE_COLUMNS)
         columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN,
                                           *duplicates.DUPLICATE_COLUMNS) if column not in columns]
-        write_catalogue(catalogue_path, columns, catalogue)
+        if upload_id and rows:
+            catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows)
+        else:
+            write_catalogue(catalogue_path, columns, catalogue)
     return rows
 
 
 def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = False,
                   stop_event: threading.Event | None = None,
-                  on_progress: Callable[[int, int, str], None] | None = None) -> list[dict]:
+                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "") -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
     paths = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in scans.SCAN_SUFFIXES]
@@ -1164,7 +1169,7 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                 for stem in stems for suffix in (BACK_SUFFIX, ENHANCED_SUFFIX))
     return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
-                        stop_event=stop_event, on_progress=on_progress)
+                        stop_event=stop_event, on_progress=on_progress, upload_id=upload_id)
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,

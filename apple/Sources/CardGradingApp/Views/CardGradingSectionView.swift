@@ -268,8 +268,9 @@ struct CardAIGradeSectionView: View {
                     NoticeBanner(
                         text: "Sending it in comes to \(CollectorStyle.signedMoney(value.expectedNet)) on average: "
                             + "\(CardLogic.formatMoney(value.expectedValue)) graded, less the \(CardLogic.formatMoney(value.fee)) fee "
-                            + "and \(CardLogic.formatMoney(value.rawValue)) as it is. Grading pays in \(percent(value.pProfitable)) of cases."
-                            + (value.pCovered < 0.995 ? " A grade without a price of its own is counted at the price of the grade below, or as the card sells for as it is." : ""),
+                            + "and \(CardLogic.formatMoney(value.rawValue)) as it is. Exact prices cover \(percent(value.pCovered)) of outcomes."
+                            + (value.profitChance.map { " Estimated chance of profit is \(percent($0))." }
+                                ?? " Profit chance is unknown. The average uses the nearest lower grade with a price, or the raw price."),
                         tone: value.expectedNet > 0 ? .good : .neutral,
                         systemImage: "function"
                     )

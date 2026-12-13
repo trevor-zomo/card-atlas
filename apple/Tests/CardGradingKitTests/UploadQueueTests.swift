@@ -424,6 +424,14 @@ struct UploadAnswerTests {
         #expect(try await client().upload(capture, items: items)
                 == .alreadyAdded("already added: 1 card went into box04 at 2026-11-21T10:15:00"))
 
+        for invalidReceipt in [
+            #"{"already_added":true}"#,
+            #"{"already_added":true,"upload_id":"different-capture"}"#
+        ] {
+            Answers.answer = (200, invalidReceipt)
+            await #expect(throws: APIError.self) { try await client().upload(capture, items: items) }
+        }
+
         // a server from before uploads had names answers with a job that names none
         Answers.answer = (200, "{\"number\": 8, \"name\": \"Upload into box04\", \"state\": \"running\", \"log\": []}")
         guard case .started(let unnamed) = try await client().upload(capture, items: items) else {

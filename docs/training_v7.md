@@ -1,20 +1,44 @@
 # V7 training on the two DGX Sparks
 
-**TL;DR:** Run `v7-20261212-2058` started on December 12, 2026 at 8:59 p.m. Pacific. Both Sparks train one model at a time. ConvNeXt V2 Large goes first, followed by DINOv2 Large without ranking and DINOv2 Large with matched pairs. A separate process calibrates and evaluates the frozen choices.
+**TL;DR:** Both Sparks train ConvNeXt V2 Large first, then run the DINOv2 control and ranking trials on identical batches. Each launch uses a fresh run ID and the same verified code on both hosts. Check the queue and [TensorBoard](http://sparky2.local:6006/#scalars) for live progress.
 
-## Live run
+## Run history and status
 
-[TensorBoard](http://sparky2.local:6006/#scalars) tracks the three stages under `v7-20261212-2058`. Each stage writes an event after the first optimizer update and then every 25 updates. Checkpoints and validation metrics appear after each complete epoch. A falling training loss alone cannot establish grading quality.
+Run `v7-20261212-2058` stopped on December 12, 2026 at 9:55 p.m. Pacific. The last logged ConvNeXt step was 1,100 of 3,768 in epoch one. Neither DINOv2 trial started. That run has no restartable checkpoint. Both hosts retain its code and logs under `~/card-grading/runs/v7-20261212-2058`.
 
-The [queue](../scripts/queue_v7_training_pipeline.sh) runs inside tmux on Spark 1. It waits for both containers to exit successfully and checks that eight validation epochs and 30,144 updates were recorded before starting the next model. It survives closing the Mac client. A host reboot or a failed rank may require recovery. The queue does not overwrite an existing run or silently start a replacement.
-
-From the Mac, read the queue and the latest metrics with this command.
+Spark 1 supervises the queue. Spark 2 is rank zero. To inspect the latest launched queue without starting any work, run the following from the Mac. Check the container status along with the last logged step. A stopped run retains its metrics.
 
 ```sh
-ssh sparky1 'cd ~/card-grading && bash runs/v7-20261212-2058/scripts/queue_v7_training_pipeline.sh v7-20261212-2058 status'
+ssh sparky1 'cd ~/card-grading && set -- runs/v7-*/queue.log
+  for log do test -f "$log" && latest=$log; done
+  dir=${latest:?No v7 queue log found}
+  dir=${dir%/*}
+  echo "${dir##*/}"
+  bash "$dir/scripts/queue_v7_training_pipeline.sh" "${dir##*/}" status'
 ```
 
-Both hosts keep a run-specific code snapshot in `~/card-grading/runs/v7-20261212-2058`. The original release and the archived `build/v7/training` copies remain intact. Spark 2 is rank zero. Its `convnext`, `dino_control` and `dino_pairs` directories receive the metric streams, the best weights and the last restartable checkpoints. The supervisor log is `queue.log` on Spark 1. The report directory on Spark 2 is `final` under this run. No production grading service is switched automatically.
+## Staging a fresh run
+
+Build a new [local snapshot](../scripts/v7/prepare_run.py) from the project root. The command refuses to overwrite an existing directory. It copies only source files. It does not connect to the Sparks.
+
+```sh
+run="v7-$(date +%Y%m%d-%H%M)"
+bundle="logs/$run"
+python scripts/v7/prepare_run.py "$bundle"
+(cd "$bundle" && shasum -a 256 -c training.sha256 report.sha256)
+```
+
+When scheduling a new run, copy the complete snapshot to fresh directories on both hosts. The following commands stage the files and run preflight checks. They leave the queue stopped.
+
+```sh
+for host in sparky1 sparky2; do
+  ssh "$host" "mkdir -m 700 card-grading/runs/$run" || exit 1
+  rsync -a "$bundle/" "${host}:card-grading/runs/$run/" || exit 1
+done
+ssh sparky1 "bash card-grading/runs/$run/scripts/queue_v7_training_pipeline.sh $run preflight"
+```
+
+After reviewing available memory and the preflight results, the separate launch command is `ssh sparky1 "tmux new-session -d -s $run bash card-grading/runs/$run/scripts/queue_v7_training_pipeline.sh $run queue"`. The [queue](../scripts/queue_v7_training_pipeline.sh) compares the two hosts' manifests and replays the training batches before starting either GPU. It writes `matched-batches.json` and `queue.log` on Spark 1. Each stage must complete eight validation epochs and 30,144 updates with verified winning weights. Spark 2 writes the metrics, checkpoints and final report. The queue leaves production grading unchanged.
 
 ## Time budget
 
@@ -58,7 +82,7 @@ All rows in this table hold the nominal effective batch at 16. DINOv2 used four 
 
 1. Check the services, available host memory, free pages, swap activity and CUDA free memory. On the first attempt, CUDA reported only about 1.3 GiB immediately free on Spark 1 and 2.0 GiB on Spark 2. ConvNeXt failed moving its weights to Spark 1 before the first batch. Linux counted cached data in available memory. Advising Linux that clean pages from the v7 training JPEGs could be released restored over 43 GiB free on both hosts. No files were removed. The successful probes used this headroom. Recheck after large file scans.
 2. Use the run-specific code verified by `training.sha256` on both hosts and `report.sha256` on Spark 2. The queue pins the measured Docker image by content ID. It uses the offline weights in `~/card-grading/hf` and read-only dataset mounts. The older v5 queue targets a different release.
-3. Both trainers include `--selection_only`. It keeps temperature at 1 and skips test loading and scoring. The evaluator restores saved DINOv2 view dimensions. Only the paired trial receives the pair manifest. No calibration or test manifest is mounted in a training job.
+3. Both trainers include `--selection_only`. It keeps temperature at 1 and skips test loading and scoring. The evaluator restores saved DINOv2 view dimensions. Both DINOv2 trials receive the same training pair manifest. No calibration or test manifest is mounted in a training job.
 4. For the tested network use one process per host, Spark 2 as rank 0, Spark 1 as rank 1, local GPU 0 on each, world size 2 and the same free rendezvous port. Both containers used host networking, the InfiniBand devices, unlimited locked memory, 8 GiB shared memory, and one thread each for OpenMP and OpenBLAS. Both used the following settings.
 
 ```sh
@@ -72,6 +96,8 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 HF_HOME=/hf
 ## Training sequence
 
 Use separate fresh runs initialized from the cached public backbones. Avoid starting from the earlier task-specific weights because of the historical exposure documented in the v5 audit. A prior grader's last checkpoint can restore a completed schedule and its optimizer. Reserve `--resume` for a restart of the same experiment. Ensure the same last checkpoint is available on both hosts before resuming. Rank zero writes it, and the trainers restore optimizer state only if every rank has it.
+
+For a v7 restart, copy the matching `best_*_ordinal.pt` alongside the last checkpoint on rank zero. The last checkpoint embeds the committed metric history, best epoch, validation MAE and SHA-256 of the best file. Recovery checks the hash and saved values, restores the winning file and rewrites the event stream to the committed step. Preserve any `.previous` copy during recovery from an interrupted save. The queue itself only launches fresh stages. Older checkpoints from outside v7 lack the embedded validation history and file hash. Both trainers require the matching best file when continuing an older run with a prior score. They check its backbone, epoch and MAE and preserve it in the new directory.
 
 The queue uses these trainer settings, with a separate `/out` mount for each stage. The primary rank also writes to `/tb`.
 
@@ -87,22 +113,40 @@ The queue uses these trainer settings, with a separate `/out` mount for each sta
 --backbone facebook/dinov2-large --v7_schedule --selection_only --views base \
 --epochs 8 --batch_size 4 --grad_accum 2 --workers 4 --log_every 25 \
 --full_h 504 --full_w 378 --corner_size 322 --eval_batch_size 8 \
---backbone_lr 2e-5 --head_lr 3e-4 --phone_aug --pair_ratio 0 --pair_weight 0
+--backbone_lr 2e-5 --head_lr 3e-4 --phone_aug --pair_ratio 0.25 --pair_weight 0 --pair_margin 0.5
 ```
 
 Both trainers reject non-finite gradient norms and publish v7 checkpoints by atomic replacement. They use CUDA BF16 autocast, AdamW, gradient clipping at 1.0, an 8% warmup and cosine decay to 5% of peak. Use the default training seed 42. The v7 draw schedule has its own seed 7227. Across all eight schedules the two shards each receive 30,141 draws per epoch. Each rank has 7,536 microbatches, with three slightly smaller batches. This gives 3,768 optimizer updates per epoch, 30,144 over eight epochs and no partial accumulation window. The 482,256 draws cover all 60,282 training IDs. They include repeats. Use no extra sampler.
 
 For a single Spark, four cards with four accumulation steps give the same nominal batch. The 15,071 microbatches leave three in the final update. Both trainers now divide by the actual number of microbatches in that last window. The recommended two-rank settings avoid this issue.
 
-The DINOv2 ranking comparison keeps the control setup and changes the output directory and pair options. Use `--pair_ratio 0.25 --pair_weight 0.30 --pair_margin 0.5` for the packaged full index. The lower-reuse alternative adds `--pair_index /release/same_card_pairs_core_train.jsonl`. The requested ratio is a ceiling on scheduled pair placement. The actual full index yielded 4,755–4,926 in-batch comparisons per epoch. With four cards per GPU about 32% of batches had a comparison. With eight that rose to about 64%. The loss averages comparisons within each batch, so changing batch size changes ranking strength even at a fixed global batch. Hold it constant.
+Both DINOv2 trials use the same packed batches, pair index, augmentation settings and seed. Change only the output paths and `--pair_weight`, from 0 for the control to 0.30 for ranking. The ratio of 0.25 limits pair placement. Preserve the four-card microbatch size because ranking loss is averaged within a batch.
+
+The [eight-epoch replay](../scripts/v7/check_batches.py) checks every in-batch comparison against the training index, verifies draw counts and fails on any directional difference for a given source pair and grade pair within an epoch. On the unchanged release it counted 37,675 comparisons, 14,090 distinct pairs and 15,305 participating cards. The most frequently used pair appeared eight times and the most frequently compared card appeared 28 times. Matching directions reduced total comparisons from 38,713. For PSA 9/10, Collector Crypt and Fanatics Collect now contribute 53 comparisons in each direction, previously 158 and 53. These figures measure exposure. Accuracy still requires validation.
+
+```sh
+PYTHONPATH=scripts python scripts/v7/check_batches.py logs/dataset_build_v7/all_sports_psa_v7
+```
 
 ## Selection and final evaluation
 
 1. Choose the best uncalibrated checkpoint for each trial by continuous mean absolute grade error on the 5,652 validation cards. Compare the two DINOv2 checkpoints on the same validation IDs and retain the one with lower raw MAE for the ensemble. Use the control on a tie. No test-time augmentation is used.
 2. The [finalization script](../scripts/v7/finish_v7.sh) exports validation and calibration predictions for all three checkpoints. The [fitter](../scripts/v7/finalize.py) uses only the 3,768 calibration rows to fit temperatures, nonnegative blend weights and the optional residual correction. Nested five-fold cross-validation estimates the contribution of image-derived measurements. The residual qualifies only if it improves out-of-fold MAE. The prior v5 audit documents why historical scores are unsuitable for a direct comparison.
-3. Discard quality diagnostics for blur, exposure, pixel dimensions and aspect ratio. Keep 19 candidate measurements from the 23-field feature vector. A false validity flag becomes a missing value. After feature transformation, impute each missing value and derived interaction at its fitting fold's mean, which contributes zero to the standardized linear prediction. A row with no usable measurements falls back to the image model. The mask audit covered all 60,282 training rows. It found 54,678 with at least one unmeasured centering value.
+3. For the optional image-feature correction, verify each input JPEG against its manifest hash. Compute measurements directly from the six images using the same [extractor](../scripts/extract_card_cv_features.py) as serving. Project validation and calibration separately. Only project test images after the decision is frozen. The release's archival feature table includes a second centering pass that uses geometry from the original auction frame. A live scan lacks that information. In a check of 16 validation cards per source, the archival and image-only centering flags differed on 19 fronts and three backs. The corrected offline and serving paths matched on all 1,472 measurements and validity flags, including the 1,216 fields eligible for prediction.
+   Discard blur, exposure, pixel dimensions and aspect ratio. The residual has 19 candidate measurements. Mark invalid measurements as missing. After transformation, impute missing values and derived interactions at each fitting fold's mean. They contribute zero to the standardized linear prediction. A row with no usable measurements falls back to the image model.
 4. Choose the final predictor by validation MAE among ConvNeXt, the winning DINOv2, their probability blend and the eligible residual correction. The comparison reports retain both DINOv2 trials. Save `final/fit/decision.json`, `final/fit/selected_model.json` and hashes of these files and the three best checkpoints. Only then can the test phase begin.
 5. Export one set of predictions per frozen checkpoint for the 5,652 test rows. The scoring process receives a read-only decision and cannot refit it. The full comparison in `final/test/test_report.json` includes grade, source, sport, era, design familiarity and a subset without known prior fit exposure. The selected predictor also has a Markdown report and a prediction archive. The queue leaves the live grader in place.
+
+## Verify a frozen winner before deployment
+
+Once a new run has completed, use a separate loopback port for a local serving check with the cached backbones. Supply the complete run and the release validation views.
+
+```sh
+HF_HUB_OFFLINE=1 python scripts/serve_convnext_grader.py --v7-run "$RUN_DIR" \
+  --validation-dir "$RELEASE_DIR" --host 127.0.0.1 --port 18002
+```
+
+The service checks the frozen decision, the declared image-feature method, the selected configuration and required checkpoint hashes. It reproduces the stored validation probability vectors with an absolute tolerance of 0.0005 per class before accepting requests. It uses the selected members, temperatures and feature validity masks with test-time augmentation disabled. On failure, inspect the run artifacts and preprocessing before switching service traffic. The app sends all four corners cropped from the full-resolution front. Older clients that omit them get corners derived from their transmitted front.
 
 ## Pre-launch benchmark record
 

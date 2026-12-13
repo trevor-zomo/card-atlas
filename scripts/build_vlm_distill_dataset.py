@@ -641,7 +641,7 @@ def pair_from_rationale_record(rec: dict[str, Any]) -> dict[str, Any]:
 def assign_split(rec_split: Any, issue_key: str, fallback_key: str, val_frac: float) -> str | None:
     """Keep the ladder's card-grouped split; hash the card identity when a record has none."""
     split = str(rec_split or "").strip().lower()
-    if split == "test":
+    if split and split not in ("train", "val"):
         return None
     if split in ("train", "val"):
         return split
@@ -691,10 +691,18 @@ def run(
     held = HeldOut()
     held_paths = list(heldout or [])
     if dataset_dir is not None:
-        held_paths += [dataset_dir / n for n in ("val.jsonl", "test.jsonl") if (dataset_dir / n).exists()]
+        for split_name in ("val", "calibration", "test"):
+            manifest = dataset_dir / f"{split_name}.jsonl"
+            if manifest.is_file():
+                held_paths.append(manifest)
     for p in dict.fromkeys(held_paths):
         held.load(p)
     dataset_index = load_dataset_index(dataset_dir)
+    four_way = dataset_dir is not None and ((dataset_dir / "calibration.jsonl").exists() or any(
+        r.get("dataset_version") in {"v6", "v7"} for _, r in dataset_index.values()))
+    if four_way and dataset_index and not all((dataset_dir / f"{k}.jsonl").is_file()
+                                             for k in ("val", "calibration", "test")):
+        raise ValueError("A four-way release requires all held-out manifests")
     cv_over = load_cv_overrides(list(cv_diffs or []))
 
     filtered: Counter[str] = Counter()
@@ -777,6 +785,18 @@ def run(
         if hits:
             filtered["heldout_overlap"] += 1
             return
+        if four_way:
+            ids = {str(s.get("id") or "") for s in slabs} | set(ex["card_id"].split("|"))
+            for key in ids:
+                if key not in dataset_index or dataset_index[key][1].get("split") != "train":
+                    filtered["unverified_training_membership"] += 1
+                    return
+            for slab in slabs:
+                record = dataset_index[str(slab["id"])][1]
+                if (normalize_cert(slab.get("psa_cert")) and
+                        normalize_cert(slab["psa_cert"]) != normalize_cert(record.get("psa_cert"))):
+                    filtered["certificate_mismatch"] += 1
+                    return
         if check_images:
             missing = [p for p in ex["images"] if not Path(p).exists()]
             if missing:
@@ -970,13 +990,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pairwise", type=Path, default=None, help=f"Path to {LORA_PAIRWISE_FILENAME}")
     parser.add_argument("--cv-diffs", type=Path, nargs="*", default=[], help="cv_diffs.jsonl / cv_diff_summary.jsonl")
     parser.add_argument(
-        "--heldout", type=Path, nargs="*", default=[], help="Held-out manifests (val.jsonl, test.jsonl)"
+        "--heldout", type=Path, nargs="*", default=[], help="Additional held-out manifests"
     )
     parser.add_argument(
         "--dataset-dir",
         type=Path,
         default=None,
-        help="Grader dataset dir: its val/test.jsonl are held out, its train.jsonl supplies six-view crops",
+        help="Grader dataset dir: its val/calibration/test.jsonl are held out, its train.jsonl supplies six-view crops",
     )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--val-frac", type=float, default=0.05, help="Val share for records without a split")

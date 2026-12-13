@@ -84,7 +84,7 @@ def _start_fake_grader(state: _FakeGraderState):
                 "backbone": "facebook/convnextv2-large-22k-384",
                 "temperature": 2.35,
                 "grade": 8,
-                "expected_grade": 7.912,
+                "expected_grade": 7.878,
                 "probs": probs,
                 "cum_probs": {"2": 0.998, "8": 0.720, "9": 0.300, "10": 0.050},
                 "confidence": 0.420,
@@ -159,7 +159,7 @@ def test_grader_client_transport_downscaling_and_errors(tmp_path):
 
         result = grader.grade_card_images(front, back, url=url)
         assert result["grade"] == 8
-        assert result["expected_grade"] == 7.912
+        assert result["expected_grade"] == 7.878
         assert result["has_back"] is True
         # Sent images preserved uncropped aspect ratio and stayed within MAX_SEND_SIDE
         req = state.requests[-1]
@@ -224,7 +224,7 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path):
         status, graded = _call(base + "/api/card/box01-0001/ai_grade", {})
         assert status == 200
         assert graded["ai_grade"] == "8"
-        assert graded["ai_expected"] == "7.91"
+        assert graded["ai_expected"] == "7.88"
         assert graded["ai_prob_map"]["8"] == pytest.approx(0.42)
         assert graded["ai_ev"] is not None
         assert graded["ai_ev"]["expected_net"] > 40.0
@@ -258,3 +258,28 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path):
         web.server_close()
         gserver.shutdown()
         gserver.server_close()
+
+
+def test_profit_uses_the_same_fallback_as_expected_value():
+    probs = {g: float(g == 9) for g in range(1, 11)}
+    ev = grader.expected_grading_ev(probs, {"price_ungraded": "10", "price_psa8": "100"}, fee=20)
+    assert ev["expected_net"] == 70 and ev["p_profitable"] == 1 and ev["p_covered"] == 0
+
+
+@pytest.mark.parametrize("value", [0, 1, float("nan"), float("inf"), -0.1])
+def test_invalid_probability_mass_is_rejected(value):
+    assert grader.parse_probs({str(g): value for g in range(1, 11)}) == {}
+
+
+def test_release_views_use_native_corners_and_reject_changed_model(tmp_path, monkeypatch):
+    front = tmp_path / "front.jpg"
+    _make_scan(front, size=(2400, 1800))
+    views = grader._release_views(front, None)
+    assert set(views["corners_b64"]) == {"tl", "tr", "bl", "br"}
+    assert "back_b64" not in views
+    for encoded in views["corners_b64"].values():
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as im:
+            assert im.size == (320, 320)
+    monkeypatch.setattr(grader, "grade_card_images", lambda *a, **kw: {"model": "later"})
+    with pytest.raises(grader.GraderError, match="model changed"):
+        grader.grade_for_model(front, None, {"url": "http://localhost", "model": "old", "reachable": True})

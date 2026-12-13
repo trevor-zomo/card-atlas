@@ -48,13 +48,13 @@ predict() {
 }
 
 (cd "$dir"; checkpoints > "$final/models.sha256")
-(cd "$data"; grep -E '  (val|calibration|cv_features_v7)\.jsonl$' SHA256SUMS | sha256sum -c -)
+(cd "$data"; grep -E '  (val|calibration)\.jsonl$' SHA256SUMS | sha256sum -c -)
 mkdir "$final/fit"
 fit=(-v "$data/val.jsonl:/release/val.jsonl:ro" -v "$data/calibration.jsonl:/release/calibration.jsonl:ro"
      -v "$final/fit:/out")
-# Only the projection process receives the mixed feature index. The fitter receives
-# separate per-split files without certificates, grades, source or quality diagnostics.
-docker run "${common[@]}" "${fit[@]}" -v "$data/cv_features_v7.jsonl:/release/cv_features_v7.jsonl:ro" \
+# Only the projection process and model evaluators see the card images. Recompute condition
+# measurements from the six views so the fit needs no auction-specific crop metadata.
+docker run "${common[@]}" "${fit[@]}" -v "$data/cards:/release/cards:ro" \
   "$image" /report/finalize.py prepare-fit
 predict val "$final/fit"
 predict calibration "$final/fit"
@@ -63,10 +63,10 @@ docker run "${common[@]}" "${fit[@]}" "$image" /report/finalize.py fit
 (cd "$dir"; sha256sum -c "$final/models.sha256")
 (cd "$final/fit"; sha256sum decision.json selected_model.json > "$final/decision.sha256")
 echo "Validation choice, calibration and model hashes frozen. Starting final scoring."
-(cd "$data"; grep -E '  (test|cv_features_v7)\.jsonl$' SHA256SUMS | sha256sum -c -)
+(cd "$data"; grep -E '  test\.jsonl$' SHA256SUMS | sha256sum -c -)
 mkdir "$final/test"
 test_args=(-v "$data/test.jsonl:/release/test.jsonl:ro" -v "$final/test:/out")
-docker run "${common[@]}" "${test_args[@]}" -v "$data/cv_features_v7.jsonl:/release/cv_features_v7.jsonl:ro" \
+docker run "${common[@]}" "${test_args[@]}" -v "$data/cards:/release/cards:ro" \
   "$image" /report/finalize.py prepare-test
 predict test "$final/test"
 (cd "$final/fit"; sha256sum -c "$final/decision.sha256")

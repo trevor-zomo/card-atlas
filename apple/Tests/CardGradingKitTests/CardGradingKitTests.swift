@@ -1013,3 +1013,16 @@ struct AppAppearanceTests {
         #expect(third.appearance == .light)
     }
 }
+
+@Test func missingGradePricesDoNotShowAFalseProbability() throws {
+    let decoder = JSONDecoder()
+    let noPrices = try decoder.decode(Card.self, from: Data(#"{"card_id":"empty"}"#.utf8))
+    #expect(noPrices.aiEV == nil)
+    let partial = try decoder.decode(Card.self, from: Data("""
+    {"card_id":"partial","ai_ev":{"p_profitable":1.0,"expected_net":70,"p_covered":0.0}}
+    """.utf8))
+    #expect(partial.aiEV?.expectedNet == 70)
+    #expect(partial.aiEV?.profitChance == nil)
+    #expect(AIGradeValue(pProfitable: 0.8, pCovered: 0.7).profitChance == nil)
+    #expect(AIGradeValue(pProfitable: 0.8, pCovered: 1).profitChance == 0.8)
+}

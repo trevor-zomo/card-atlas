@@ -19,12 +19,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-scan = []
+scan = ["zxing-cpp>=2.2"]
+train = ["tensorflow>=2.16"]
+scrape = ["requests>=2.31", "beautifulsoup4>=4.12", "pandas>=2", "lxml>=5"]
+vision = ["torch>=2.4", "transformers==4.56.2", "scipy>=1.11", "tensorboard>=2.16"]
 notebooks = ["pandas>=2.0", "matplotlib>=3.8", "seaborn>=0.13", "jupyter"]
-dev = ["pytest>=8.0", "ruff>=0.6"]
-all = ["card-grading[notebooks,dev]"]
+dev = ["pytest>=8.0", "ruff>=0.6", "requests>=2.31", "pyyaml>=6"]
+all = ["card-grading[notebooks,dev,scan,train,scrape,vision]"]
 
 [project.scripts]
+card-grading-train = "card_grading.training:main"
+card-grading-scrape = "card_grading.scraping:main"
+card-grading-flip = "card_grading.augmentation:main"
 card-grading-scan = "card_grading.capture:main"
 card-grading-identify = "card_grading.identify:main"
 card-grading-app = "card_grading.app:main"

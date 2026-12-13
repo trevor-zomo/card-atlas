@@ -60,6 +60,28 @@ def normalize_portrait(im: Image.Image) -> tuple[Image.Image, bool]:
     return im, False
 
 
+def encode_six_views(front, back, corners, full_hw, corner_size, mean, std):
+    """Normalize a six-view sample identically during evaluation and serving."""
+    full_h, full_w = full_hw
+    front_resized = front.resize((full_w, full_h), Image.Resampling.LANCZOS)
+    back_resized = back.resize((full_w, full_h), Image.Resampling.LANCZOS)
+    front_t = pil_to_norm_tensor(front_resized, mean, std)
+    back_t = pil_to_norm_tensor(back_resized, mean, std)
+    corner_ts = torch.stack(
+        [
+            pil_to_norm_tensor(
+                corners[k].resize((corner_size, corner_size), Image.Resampling.LANCZOS),
+                mean,
+                std,
+            )
+            for k in ("tl", "tr", "bl", "br")
+        ],
+        dim=0,
+    )  # (4, 3, C, C)
+
+    return front_t, back_t, corner_ts
+
+
 class SixViewPsaDataset(Dataset):
     """Loads [front, back, tl, tr, bl, br] with strictly grade-preserving augmentations."""
 
@@ -144,22 +166,9 @@ class SixViewPsaDataset(Dataset):
             back = jitter(back)
             corners = {k: jitter(v) for k, v in corners.items()}
 
-        front_resized = front.resize((self.full_w, self.full_h), Image.Resampling.LANCZOS)
-        back_resized = back.resize((self.full_w, self.full_h), Image.Resampling.LANCZOS)
-        front_t = pil_to_norm_tensor(front_resized, self.mean, self.std)
-        back_t = pil_to_norm_tensor(back_resized, self.mean, self.std)
-        corner_ts = torch.stack(
-            [
-                pil_to_norm_tensor(
-                    corners[k].resize((self.corner_size, self.corner_size), Image.Resampling.LANCZOS),
-                    self.mean,
-                    self.std,
-                )
-                for k in ("tl", "tr", "bl", "br")
-            ],
-            dim=0,
-        )  # (4, 3, C, C)
-
+        front_t, back_t, corner_ts = encode_six_views(
+            front, back, corners, (self.full_h, self.full_w), self.corner_size, self.mean, self.std
+        )
         source = rec.get("source")
         return {
             "front": front_t,
@@ -703,8 +712,8 @@ def main() -> None:
                     best_temp = 1.0 if args.selection_only else float(resume_ckpt.get("temperature", 1.0))
                     if args.start_epoch is None:
                         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
-            elif is_main_process:
-                raise FileNotFoundError(f"Resume checkpoint not found on rank 0: {args.resume}")
+            elif is_main_process or args.v7_schedule:
+                raise FileNotFoundError(f"Resume checkpoint not found on rank {rank}: {args.resume}")
 
         if is_distributed:
             start_epoch_t = torch.tensor([start_epoch], dtype=torch.long, device=device)
@@ -794,6 +803,14 @@ def main() -> None:
         elif start_epoch > 1:
             opt_step = compute_resume_step(start_epoch, steps_per_epoch)
             advance_scheduler_to_step(scheduler, opt_step)
+
+        if is_main_process and args.resume is not None:
+            from v7.training import restore_legacy_best, restore_run
+
+            if args.v7_schedule:
+                restore_run(args.resume, resume_ckpt, args.output_dir, "convnext", start_epoch)
+            else:
+                restore_legacy_best(args.resume, resume_ckpt, args.output_dir, "convnext")
 
         for epoch in range(start_epoch, args.epochs + 1):
             if args.v7_schedule or isinstance(train_sampler, DistributedWeightedSampler):
@@ -969,8 +986,6 @@ def main() -> None:
             assert test_loader is not None
             print("\nLoading best calibrated checkpoint for held-out test evaluation...", flush=True)
             best_ckpt_path = args.output_dir / "best_convnext_ordinal.pt"
-            if not best_ckpt_path.is_file() and args.resume is not None and args.resume.is_file():
-                best_ckpt_path = args.resume
             best_ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=True)
             raw_model.load_state_dict(strip_module_prefix(best_ckpt["state_dict"]))
             test_m, _, _ = evaluate(

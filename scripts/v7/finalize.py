@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import eval_vision_and_vlm as evaluation
+import extract_card_cv_features as features
 import numpy as np
 import train_ensemble_fusion as fusion
+from PIL import Image
 
 MODELS = ("convnext", "dino_control", "dino_pairs")
 COUNTS = {"val": 5652, "calibration": 3768, "test": 5652}
@@ -32,31 +36,32 @@ def manifest(data, split):
     return {r["id"]: r for r in rows}
 
 
-def subset_features(data, output, splits):
-    """Filter the mixed feature index by ID before mounting features in either job."""
-    ids = {split: set(manifest(data, split)) for split in splits}
-    owners = {key: split for split, keys in ids.items() for key in keys}
-    if len(owners) != sum(map(len, ids.values())):
+def measured_views(data, row):
+    """Reproduce the serving inputs without using auction geometry, labels or source information."""
+    views = {}
+    for name in ("front", "back", *features.CORNER_NAMES):
+        raw = (data / row["paths"][name]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row["image_hashes"][name]:
+            raise ValueError(f"Image checksum mismatch for {row['id']} {name}")
+        with Image.open(io.BytesIO(raw)) as im:
+            views[name] = im.convert("RGB")
+    return features.v7_features(views.pop("front"), views.pop("back"), views)
+
+
+def subset_features(data, output, splits, workers=1):
+    """Compute only the requested splits. Fitting and scoring receive isolated feature tables."""
+    groups = {split: manifest(data, split) for split in splits}
+    if len(set().union(*groups.values())) != sum(map(len, groups.values())):
         raise ValueError("Overlapping split IDs")
-    selected = {split: {} for split in splits}
-    with (data / "cv_features_v7.jsonl").open() as stream:
-        for line in stream:
-            row = json.loads(line)
-            key = row["id"]
-            if key not in owners:
-                continue
-            split = owners[key]
-            if key in selected[split] or set(row["features"]) != set(fusion.CV_DEFAULTS):
-                raise ValueError(f"Invalid features for {split}")
-            values = fusion._feature_values(row)
-            if "feature_validity" not in row:
-                raise ValueError("The v7 validity mask is required")
-            # Keep missing measurements as null. Never pass a grade, title, source or path to the residual model.
-            selected[split][key] = {k: values[k] for k in FEATURES}
-    for split in splits:
-        if ids[split] != selected[split].keys():
-            raise ValueError(f"Missing features for {split}")
-        fusion._write_json(output / f"{split}_features.json", selected[split])
+
+    def project(row):
+        values = fusion._feature_values(measured_views(data, row))
+        return {k: values[k] for k in FEATURES}
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for split, rows in groups.items():
+            projected = dict(zip(rows, pool.map(project, rows.values()), strict=True))
+            fusion._write_json(output / f"{split}_features.json", projected)
 
 
 def load_split(data, output, split):
@@ -76,11 +81,13 @@ def load_split(data, output, split):
     cv = [features[key] for key in predictions.ids]
     if any(row.keys() != set(FEATURES) for row in cv):
         raise ValueError("Invalid feature columns")
-    return predictions, ordered, cv
+    # The projected files encode invalid values as null. Restore explicit flags at the prediction boundary.
+    projected = [{"features": r, "feature_validity": {k: v is not None for k, v in r.items()}} for r in cv]
+    return predictions, ordered, projected
 
 
 def mae(split, probs):
-    return float(np.abs(probs @ fusion.GRADES - split.grades).mean())
+    return float(np.abs(fusion.expected_grades(probs) - split.grades).mean())
 
 
 def calibrate(cal, cv, dino):
@@ -113,7 +120,7 @@ def report(split, rows, probs, tag):
     result = evaluation.compute_report(
         split.grades.tolist(), probs.tolist(), sources=split.sources.tolist(), sports=split.sports.tolist(), tag=tag
     )
-    errors = np.abs(probs @ fusion.GRADES - split.grades).tolist()
+    errors = np.abs(fusion.expected_grades(probs) - split.grades).tolist()
     result["per_era_mae"] = evaluation.group_mae([r["era"] for r in rows], errors)
     if tag == "test":
         result["by_design"] = evaluation.group_mae([r["test_cohort"] for r in rows], errors)
@@ -145,6 +152,9 @@ def fit(data: Path, output: Path):
     selected = min(choices, key=lambda name: mae(val, preds[name]))
     decision = {
         "selected": selected,
+        "serving": {"tta": False, "member_temperature": 1.0, "views": "v7",
+                    "feature_method": features.V7_FEATURE_METHOD},
+        "validation_reference": {str(key): p.tolist() for key, p in zip(val.ids[:8], preds[selected][:8], strict=True)},
         "dino": dino,
         "models": models,
         "raw_validation_mae": raw,
@@ -161,6 +171,8 @@ def fit(data: Path, output: Path):
 def score(data: Path, output: Path, decision_path: Path):
     """Score all predeclared comparisons once. No parameters or choices change here."""
     decision = json.loads(decision_path.read_text())
+    if decision["serving"]["feature_method"] != features.V7_FEATURE_METHOD:
+        raise ValueError("Scoring requires the frozen feature extractor")
     if (output / "test_report.json").exists():
         raise FileExistsError("Test scoring already complete")
     test, rows, cv = load_split(data, output, "test")
@@ -176,7 +188,7 @@ def score(data: Path, output: Path, decision_path: Path):
         ids=test.ids,
         grades=test.grades,
         probs=probs[selected],
-        pred_cont=probs[selected] @ fusion.GRADES,
+        pred_cont=fusion.expected_grades(probs[selected]),
     )
     fusion._write_json(output / "test_report.json", {"selected": selected, "results": results})
     print(f"Final test MAE for frozen choice {selected} = {results[selected]['mae_cont']}", flush=True)
@@ -195,7 +207,7 @@ def main():
         score(args.data, args.output, args.decision)
     else:
         splits = ("val", "calibration") if args.phase == "prepare-fit" else ("test",)
-        subset_features(args.data, args.output, splits)
+        subset_features(args.data, args.output, splits, workers=4)
 
 
 if __name__ == "__main__":

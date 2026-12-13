@@ -25,8 +25,12 @@ peer() {
     -o StrictHostKeyChecking=yes -i "$HOME/.ssh/sparky2_ed25519" -o IdentitiesOnly=yes nvidia@192.168.100.11 "$command"
 }
 
+snapshot_id() {
+  (cd "$dir"; sha256sum training.sha256 report.sha256 | sha256sum | cut -d ' ' -f1)
+}
+
 preflight() {
-  (cd "$dir"; sha256sum --check --quiet training.sha256)
+  (cd "$dir"; sha256sum --check --quiet training.sha256 report.sha256)
   (cd "$data"
     printf '%s  SHA256SUMS\n' "$release" | sha256sum -c --quiet -
     grep -E '  (train|val|same_card_pairs_train)\.jsonl$' SHA256SUMS | sha256sum --check --quiet -
@@ -57,7 +61,7 @@ create_rank() {
       args=(--backbone facebook/dinov2-large --views base --full_h 504 --full_w 378 --corner_size 322
             --eval_batch_size 8 --backbone_lr 2e-5 --phone_aug)
       if [[ $stage == dino_control ]]; then
-        args+=(--pair_ratio 0 --pair_weight 0)
+        args+=(--pair_ratio 0.25 --pair_weight 0 --pair_margin 0.5)
       else
         args+=(--pair_ratio 0.25 --pair_weight 0.30 --pair_margin 0.5)
       fi
@@ -70,7 +74,7 @@ create_rank() {
   mounts=(-v "$scripts:/scripts:ro" -v "$root/hf:/hf:ro" -v "$output:/out"
           -v "$data/cards:/release/cards:ro" -v "$data/train.jsonl:/release/train.jsonl:ro"
           -v "$data/val.jsonl:/release/val.jsonl:ro")
-  if [[ $stage == dino_pairs ]]; then
+  if [[ $stage == dino_* ]]; then
     mounts+=(-v "$data/same_card_pairs_train.jsonl:/release/same_card_pairs_train.jsonl:ro")
   fi
   if [[ $rank == 0 ]]; then
@@ -97,20 +101,26 @@ completed() {
   [[ $1 != convnext ]] || model=convnext
   test -s "$path/last_${model}_ordinal.pt"
   test -s "$path/best_${model}_ordinal.pt"
-  python3 - "$path/metrics_stream.jsonl" <<'PY'
+  PYTHONPATH="$scripts" python3 - "$path/metrics_stream.jsonl" "$model" <<'PY'
 import json, math, sys
+from pathlib import Path
+from v7.training import verify_winner
 events = list(map(json.loads, open(sys.argv[1])))
 epochs = [e for e in events if e["type"] == "epoch"]
 if ([e["epoch"] for e in epochs] != list(range(1, 9)) or epochs[-1]["step"] != 30144
         or not all(math.isfinite(e["val"]["mae_cont"]) and e["temp"] == 1 for e in epochs)
         or any(e["type"] == "test" for e in events)):
     raise SystemExit("Incomplete training or unexpected scoring event")
+verify_winner(Path(sys.argv[1]).parent, sys.argv[2], events)
 print("Best validation MAE", min(e["val"]["mae_cont"] for e in epochs))
 PY
 }
 
 case "$action" in
-  local-check) preflight; exit ;;
+  local-check)
+    preflight
+    [[ $(snapshot_id) == "${3:?missing code checksum}" ]] || fail 'The hosts have different run snapshots'
+    exit ;;
   create-primary) create_rank 0 "$3"; exit ;;
   start-primary) docker start "card-$run-$3"; exit ;;
   check-primary) completed "$3"; exit ;;
@@ -127,7 +137,7 @@ case "$action" in
     docker ps -a --filter "label=card-grading.run=$run" --format '{{.Names}} {{.Status}}'
     exit ;;
   status) tail -8 "$dir/queue.log"; peer primary-status; exit ;;
-  preflight) preflight; peer local-check; exit ;;
+  preflight) preflight; peer local-check "$(snapshot_id)"; exit ;;
   queue) ;;
   *) fail "unknown action" ;;
 esac
@@ -137,7 +147,13 @@ flock -n 9 || fail 'Another v7 queue is active'
 exec >>"$dir/queue.log" 2>&1
 trap 'log "Queue exited with status $? on line $LINENO"' ERR
 preflight
-peer local-check
+peer local-check "$(snapshot_id)"
+log "Verifying training draw counts and source directions for both DINO trials"
+docker run --rm --pull never --network none --user "$(id -u):$(id -g)" --entrypoint python3 \
+  -e PYTHONPATH=/scripts -e PYTHONDONTWRITEBYTECODE=1 -e OPENBLAS_NUM_THREADS=1 \
+  -v "$scripts:/scripts:ro" -v "$data/train.jsonl:/release/train.jsonl:ro" \
+  -v "$data/same_card_pairs_train.jsonl:/release/same_card_pairs_train.jsonl:ro" \
+  "$image" /scripts/v7/check_batches.py /release > "$dir/matched-batches.json"
 for stage in "${stages[@]}"; do
   name="card-$run-$stage"
   log "Creating $stage on both Sparks"
@@ -150,7 +166,7 @@ for stage in "${stages[@]}"; do
   code=$(docker wait "$name")
   docker logs "$name" > "$dir/$stage/rank1.log" 2>&1
   [[ $code == 0 ]] || fail "$stage rank 1 exited $code"
-  for attempt in {1..120}; do
+  for ((attempt=1; attempt<=120; attempt++)); do
     if state=$(peer inspect "$stage"); then
       case "$state" in
         'exited 0') break ;;

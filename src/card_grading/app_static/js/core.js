@@ -95,6 +95,36 @@ function showCards(filter, search = "", batch = "", sort, setFilter = null) {
   showTab("cards");
 }
 
+// One sign-in covers concurrent polling, API requests and ordinary image elements.
+let signingIn;
+function signIn() {
+  if (signingIn) return signingIn;
+  const dialog = $("sign-in"), form = $("sign-in-form"), input = $("server-token");
+  signingIn = new Promise((resolve, reject) => {
+    dialog.oncancel = () => { form.reset(); reject(new Error("Sign in to open the library.")); };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const token = input.value.trim();
+      form.reset();
+      try {
+        const response = await fetch("/api/session", {
+          method: "POST", headers: {Authorization: "Bearer " + token}, credentials: "same-origin"
+        });
+        if (!response.ok) throw new Error("Check the server token and try again.");
+        dialog.close();
+        resolve();
+      } catch (error) {
+        $("sign-in-error").textContent = error.message;
+        input.focus();
+      }
+    };
+    $("sign-in-error").textContent = "";
+    dialog.showModal();
+    input.focus();
+  }).finally(() => { signingIn = null; });
+  return signingIn;
+}
+
 async function api(path, body, method) {
   const opts = method ? { method } : body === undefined ? {} :
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
@@ -102,7 +132,11 @@ async function api(path, body, method) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
-  const response = await fetch(path, opts);
+  let response = await fetch(path, opts);
+  if (response.status === 401) {
+    await signIn();
+    response = await fetch(path, opts);
+  }
   const data = await response.json().catch(() => ({ error: response.statusText }));
   if (!response.ok) throw new Error(data && data.error || response.statusText);
   return data;

@@ -159,7 +159,7 @@ def _write_preds(path: Path, ids, grades, sources, probs, order=None):
     np.savez(
         path, ids=np.asarray(ids)[order], grades=np.asarray(grades)[order], sources=np.asarray(sources)[order],
         sports=np.repeat("Baseball", len(ids)), probs=p[order], logits=np.log(cumulative / (1 - cumulative))[order],
-        pred_cont=(p @ fusion.GRADES)[order], embeddings=np.zeros((len(ids), 3)),
+        pred_cont=(p * fusion.GRADES).sum(axis=1)[order], embeddings=np.zeros((len(ids), 3)),
     )
 
 
@@ -260,7 +260,7 @@ def test_nested_ab_loso_audit_and_round_trip_inference(tmp_path):
     model = json.loads(model_path.read_text())
     preds, probs = fusion.predict_fusion(model, {"vision": vision_probs}, [features[0]["features"]])
     assert preds[0] == pytest.approx(8, abs=0.1)
-    np.testing.assert_allclose(probs @ fusion.GRADES, preds, atol=1e-10)
+    np.testing.assert_allclose((probs * fusion.GRADES).sum(axis=1), preds, atol=1e-10)
     np.testing.assert_allclose(probs.sum(axis=1), 1, atol=1e-10)
     vision_only = fusion.predict_fusion(model, {"vision": vision_probs})
     no_match = fusion.predict_fusion(model, {"vision": vision_probs}, [None])

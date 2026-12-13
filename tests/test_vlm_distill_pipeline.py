@@ -726,3 +726,35 @@ def test_probs_match_convnext_trainer():
         p = ev.cumulative_logits_to_probs(row, 1.3)
         assert p == pytest.approx(p_ref, abs=1e-5)
         assert ev.expected_grade(p) == pytest.approx(e_ref, abs=1e-4)
+
+
+def test_calibration_and_unknown_splits_stay_out_of_training(tmp_path):
+    pair = _pair(tmp_path, "test1", split="calibration")
+    dataset = tmp_path / "release"
+    src = _write_jsonl(tmp_path / "inputs.jsonl", [pair])
+    _write_jsonl(dataset / "calibration.jsonl", [pair["target"] | {"split": "calibration"}])
+    stats = bd.run(out_dir=tmp_path / "out", dataset_dir=dataset, comparisons=src)
+    assert stats["total"] == {"train": 0, "val": 0}
+    assert stats["filtered"]["heldout_overlap"] == 2
+    for split in ("calibration", "test", "unexpected"):
+        assert bd.assign_split(split, "issue", "fallback", 0.05) is None
+
+
+def test_distillation_requires_train_ids_and_excludes_other_certs(tmp_path):
+    pair = _pair(tmp_path, "clean9")
+    dataset = tmp_path / "release"
+    src = _write_jsonl(tmp_path / "src.jsonl", [pair])
+    train = [pair[k] | {"split": "train", "dataset_version": "v7"} for k in ("ref", "target")]
+    _write_jsonl(dataset / "train.jsonl", train)
+    for name in ("calibration", "test", "val"):
+        _write_jsonl(dataset / f"{name}.jsonl", [])
+    assert bd.run(out_dir=tmp_path / "initial", dataset_dir=dataset, comparisons=src)["total"]["train"] == 2
+    for split in ("calibration", "test", "val"):
+        path = dataset / f"{split}.jsonl"
+        _write_jsonl(path, [{"id": "other", "psa_cert": train[1]["psa_cert"]}])
+        stats = bd.run(out_dir=tmp_path / split, dataset_dir=dataset, comparisons=src)
+        assert stats["total"]["train"] == 0
+        _write_jsonl(path, [])
+    _write_jsonl(dataset / "train.jsonl", train[1:])
+    stats = bd.run(out_dir=tmp_path / "incomplete", dataset_dir=dataset, comparisons=src)
+    assert stats["total"]["train"] == 0

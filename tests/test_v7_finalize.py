@@ -1,11 +1,13 @@
 """Offline v7 calibration and scoring checks with deliberately separate tiny partitions."""
 
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import train_ensemble_fusion as fusion  # noqa: E402
@@ -25,23 +27,26 @@ def make_split(root, output, split, n=30):
     output.mkdir(exist_ok=True)
     rows = []
     grades = 1 + np.arange(n) % 10
-    with (root / "cv_features_v7.jsonl").open("a") as features:
-        for i, grade in enumerate(grades.tolist()):
-            key = f"{split}-{i}"
-            rows.append(
-                dict(
-                    id=key,
-                    dataset_version="v7",
-                    split=split,
-                    grade=grade,
-                    era="2000s",
-                    sport="Baseball",
-                    source="auction",
-                    prior_fit_overlap=i == 0,
-                    test_cohort="familiar" if i % 2 else "unseen",
-                )
+    for i, grade in enumerate(grades.tolist()):
+        key = f"{split}-{i}"
+        image = root / f"{key}.jpg"
+        Image.new("RGB", (64, 96), (grade * 25,) * 3).save(image)
+        views = ["front", "back", "tl", "tr", "bl", "br"]
+        rows.append(
+            dict(
+                id=key,
+                dataset_version="v7",
+                split=split,
+                grade=grade,
+                era="2000s",
+                sport="Baseball",
+                source="auction",
+                prior_fit_overlap=i == 0,
+                test_cohort="familiar" if i % 2 else "unseen",
+                paths=dict.fromkeys(views, image.name),
+                image_hashes=dict.fromkeys(views, hashlib.sha256(image.read_bytes()).hexdigest()),
             )
-            print(json.dumps(feature_row(key, grade)), file=features)
+        )
     (root / f"{split}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     for i, name in enumerate(finalize.MODELS):
         dest = output / name
@@ -57,7 +62,7 @@ def make_split(root, output, split, n=30):
             sources=["auction"] * n,
             sports=["Baseball"] * n,
             logits=np.zeros((n, 9)),
-            pred_cont=p[ix] @ fusion.GRADES,
+            pred_cont=(p[ix] * fusion.GRADES).sum(axis=1),
             probs=p[ix],
         )
 
@@ -67,7 +72,9 @@ def test_v7_frozen_pipeline(tmp_path, monkeypatch):
     fit_dir = tmp_path / "fitting"
     for split in ("val", "calibration"):
         make_split(tmp_path, fit_dir, split)
-    finalize.subset_features(tmp_path, fit_dir, ("val", "calibration"))
+    # A release-only measurement can rely on original auction geometry. Never fit from that table.
+    (tmp_path / "cv_features_v7.jsonl").write_text("unavailable to the deployment")
+    finalize.subset_features(tmp_path, fit_dir, ("val", "calibration"), workers=2)
     cv = json.loads((fit_dir / "calibration_features.json").read_text())
     assert len(cv) == 30 and cv["calibration-0"]["front_lr_ratio"] is None
     assert not (
@@ -126,6 +133,9 @@ def test_validity_masks_are_applied_during_fit_and_prediction(tmp_path):
         return model, fusion.predict_fusion(model, {"convnext": probs}, index)[0]
 
     model, preds = fit_and_predict(rows)
+    with pytest.raises(ValueError, match="validity mask"):
+        fusion.predict_fusion({**model, "requires_feature_validity": True},
+                              {"convnext": np.full((10, 10), .1)}, [r["features"] for r in rows])
     assert model["residual"]["center"][finalize.FEATURES.index("front_lr_ratio")] == pytest.approx(0.2 * 0.97)
     for row in rows:
         row["features"]["psa_centering_cap_front"] = -500
@@ -147,3 +157,11 @@ def test_overlap_stops_calibration(tmp_path, monkeypatch):
     (tmp_path / "calibration.jsonl").write_text(duplicate)
     with pytest.raises(ValueError, match="Overlapping"):
         finalize.subset_features(tmp_path, tmp_path / "out", ("val", "calibration"))
+
+
+def test_projection_rejects_changed_images(tmp_path, monkeypatch):
+    monkeypatch.setattr(finalize, "COUNTS", {"val": 1})
+    make_split(tmp_path, tmp_path / "out", "val", 1)
+    (tmp_path / "val-0.jpg").write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        finalize.subset_features(tmp_path, tmp_path / "out", ("val",))

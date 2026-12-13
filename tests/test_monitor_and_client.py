@@ -1,0 +1,77 @@
+"""Exercise the shipped JavaScript with synthetic events and a local request recorder."""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import spark_monitor_app as monitor  # noqa: E402
+
+pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
+
+
+def test_dashboard_auto_and_manual_selection():
+    html = monitor.build_index_html("http://localhost")
+    source = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    subprocess.run(["node", "--check"], input=source, text=True, check=True)
+    functions = source[source.index("function primaryRunName"):source.index("let poolMode")]
+    subprocess.run(["node"], input=functions + """
+const assert = require("node:assert/strict");
+let selectedRun = "";
+const runs = {"spark2_dinov2_v5_multisource": {loss:[{wall: 10}]}, "v7-123/convnext": {loss:[{wall: 20}]}};
+assert.equal(chosenRun({}), "");
+assert.equal(chosenRun(runs), "v7-123/convnext");
+selectedRun = "v7-123/convnext";
+runs["v7-123/dino_control"] = {loss:[{wall: 25}]};
+assert.equal(chosenRun(runs), selectedRun);
+selectedRun = "removed";
+assert.equal(chosenRun(runs), "v7-123/dino_control");
+""", text=True, check=True)
+
+
+def test_authenticated_web_requests_retry_once_after_login():
+    source = (ROOT / "src/card_grading/app_static/js/core.js").read_text()
+    api = source[source.index("async function api("):source.index("function toast(")]
+    subprocess.run(["node"], input=api + """
+const assert = require("node:assert/strict");
+let signedIn = false, attempts = 0;
+async function signIn() { assert.equal(signedIn, false); signedIn = true; }
+async function fetch(path, opts) {
+  attempts++;
+  assert.equal(path, "/api/settings");
+  assert.equal(opts.method, "POST");
+  assert.equal(opts.body, '{"auto":false}');
+  return {ok:signedIn, status:signedIn ? 200 : 401, json:async () => ({ok:signedIn})};
+}
+api("/api/settings", {auto:false}).then(value => {
+  assert.equal(attempts, 2);
+  assert.equal(value.ok, true);
+}).catch(err => { console.error(err); process.exitCode = 1; });
+""", text=True, check=True)
+
+
+def test_pricing_display_without_exact_prices():
+    source = (ROOT / "src/card_grading/app_static/js/detail.js").read_text()
+    panel = source[source.index("function renderAiPanel("):source.index("function renderLadder(")]
+    subprocess.run(["node"], input=panel + """
+const assert = require("node:assert/strict");
+const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String;
+let result;
+function h(tag, attrs, ...parts) { return parts.join(" "); }
+function $() { return {replaceChildren(...parts) { result = parts.join(" "); }}; }
+const card = {ai_grade:9, ai_prob_map:{"9":1}};
+renderAiPanel(card);
+assert.ok(result.includes("With graded prices"));
+card.ai_ev = {expected_net:70, expected_value:100, fee:20, p_profitable:1, p_covered:0, p_8_plus:1};
+renderAiPanel(card);
+assert.ok(result.includes("Exact price coverage 0%") && result.includes("Unknown / 100%"));
+card.ai_ev.p_covered = .7;
+renderAiPanel(card);
+assert.ok(result.includes("Unknown / 100%"));
+card.ai_ev.p_covered = 1;
+renderAiPanel(card);
+assert.ok(result.includes("100% / 100%"));
+""", text=True, check=True)

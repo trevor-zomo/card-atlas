@@ -521,6 +521,15 @@ def collect_spark1_state(
         split: _count_lines_cached(card_root / f"datasets/all_sports_psa_v3/{split}.jsonl", line_cache)
         for split in ("train", "val", "test")
     }
+    current = {}
+    for version in ("v6", "v7"):
+        folder = card_root / f"datasets/all_sports_psa_{version}"
+        splits = {}
+        for split in ("train", "val", "calibration", "test"):
+            path = folder / f"{split}.jsonl"
+            splits[split] = (_count_lines_cached(path, line_cache) or None) if path.is_file() else None
+        current[version] = {"splits": splits, "total": sum(splits.values()) if all(splits.values()) else None}
+
     v5_stats = manifest_counter.read(card_root / "datasets/all_sports_psa_v5/manifest.jsonl")
     v5_splits = {
         split: _count_lines_cached(card_root / f"datasets/all_sports_psa_v5/{split}.jsonl", line_cache)
@@ -554,6 +563,7 @@ def collect_spark1_state(
                 "grades": v5_stats["grades"],
                 "splits": v5_splits,
             },
+            **current,
             "pool": _compute_pool(collectors, v1_stats),
         },
         "disk": _get_disk_stats(card_root),
@@ -1516,11 +1526,18 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   let activeTab = localStorage.getItem("spark_mon_tab") || "overview";
   let selectedRun = localStorage.getItem("spark_mon_run") || "";
   function primaryRunName(runs) {
-    if (runs && runs.spark2_dinov2_v5_multisource) return "spark2_dinov2_v5_multisource";
-    if (runs && runs.spark2_convnext_v5_multisource) return "spark2_convnext_v5_multisource";
-    if (runs && runs.spark2_dinov2_v4_multisource) return "spark2_dinov2_v4_multisource";
-    if (runs && runs.spark2_convnext_v3_multisource) return "spark2_convnext_v3_multisource";
-    return "spark2_convnext_v2_multisource";
+    let latest = "", lastWall = -1;
+    for (const [name, series] of Object.entries(runs || {}).sort()) {
+      let stamp = 0;
+      for (const points of Object.values(series || {})) {
+        if (Array.isArray(points)) for (const point of points) stamp = Math.max(stamp, Number(point.wall) || 0);
+      }
+      if (stamp >= lastWall) { lastWall = stamp; latest = name; }
+    }
+    return latest;
+  }
+  function chosenRun(runs) {
+    return selectedRun && Object.hasOwn(runs, selectedRun) ? selectedRun : primaryRunName(runs);
   }
   let poolMode = localStorage.getItem("spark_mon_pool") || "dual";
   let tempRange = localStorage.getItem("spark_mon_temp_range") || "ddp";
@@ -1898,20 +1915,14 @@ def build_index_html(tensorboard_browser_url: str) -> str:
 
   function renderOverview(root) {
     const runs = snap.runs || {};
-    const priName = primaryRunName(runs);
-    const priLabel = priName === "spark2_dinov2_v5_multisource"
-      ? "v5-dinov2"
-      : (priName === "spark2_convnext_v5_multisource"
-        ? "v5"
-        : (priName === "spark2_dinov2_v4_multisource"
-          ? "v4"
-          : (priName === "spark2_convnext_v3_multisource" ? "v3" : "v2")));
+    const priName = chosenRun(runs);
+    const priLabel = esc(priName || "No run");
     const v2 = runs[priName] || {};
     const v1 = runs.spark2_convnext_v2_ordinal || {};
     const ds = snap.datasets || {};
     const pool = ds.pool || {};
-    const dsKey = priLabel.startsWith("v5") ? "v5" : priLabel;
-    const v2Splits = (ds[dsKey] || ds.v5 || ds.v3 || {}).splits || {};
+    const dsKey = priName.match(/(?:^|_)(v[0-9]+)(?:-|_|$)/)?.[1];
+    const v2Splits = ds[dsKey]?.splits || {};
 
     const v2TestMae = lastPt(v2, "test/mae");
     const v2BestVal = bestPt(v2, "val/mae");
@@ -1949,9 +1960,11 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     const v2T = lastPt(v2, "val/temperature");
     const v1T = lastPt(v1, "val/temperature");
 
-    const pctLabel = pct ? pct.val.toFixed(1) + "%" : "Live";
-    const etaLabel = eta ? " (~" + Math.round(eta.val) + "m ETA)" : "";
-    const epCount = priLabel === "v2" ? "12/12" : "10/10";
+    const lastWall = Math.max(0, ...Object.values(v2).map(points => points.at(-1)?.wall || 0));
+    const recent = Date.now() / 1000 - lastWall < 300;
+    const pctLabel = (pct ? pct.val.toFixed(1) + "%" : "No progress estimate") + (recent ? "" : " · No recent events");
+    const etaLabel = recent && eta ? " (~" + Math.round(eta.val) + "m ETA)" : "";
+    const epCount = lastPt(v2, "val/mae")?.step ?? "—";
     const trainBadge = v2TestMae
       ? `<span class="badge"><span class="dot" style="background:var(--success)"></span>`
         + `${priLabel} DDP Training: ${epCount} Done (Test MAE ${fmtNum(v2TestMae.val, 3)})</span>`
@@ -2418,8 +2431,8 @@ def build_index_html(tensorboard_browser_url: str) -> str:
       root.innerHTML = '<div class="card empty">No TensorBoard runs detected yet.</div>';
       return;
     }
-    if (!selectedRun || !runs[selectedRun]) selectedRun = primaryRunName(runs);
-    const run = runs[selectedRun] || {};
+    const displayedRun = chosenRun(runs);
+    const run = runs[displayedRun] || {};
     const pct = lastPt(run, "perf/progress_pct");
     const eta = lastPt(run, "perf/eta_min");
     const spm = lastPt(run, "perf/steps_per_min");
@@ -2431,7 +2444,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     const progressHtml = pct ? `
       <div class="card">
         <div class="chart-head">
-          <div class="chart-title">Run Progress: ${esc(selectedRun)}</div>
+          <div class="chart-title">Run Progress: ${esc(displayedRun)}</div>
           <div class="chart-sub">${pct.val.toFixed(1)}% · `
           + `${spm ? spm.val.toFixed(1) + " steps/min" : ""}`
           + `${eta ? " · ETA " + Math.round(eta.val) + "m" : ""}</div>
@@ -2441,7 +2454,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
         </div>
       </div>` : "";
 
-    const runOpts = runNames.map(
+    const runOpts = '<option value="">Follow latest run</option>' + runNames.map(
       r => `<option value="${esc(r)}" ${r === selectedRun ? "selected" : ""}>${esc(r)}</option>`
     ).join("");
     const calTitle = hasCal ? "Loss, Brier &amp; Calibration" : "Train Loss &amp; Learning Rate";
@@ -2607,7 +2620,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
       hasTestSp ? "Held-out test split" : "Latest validation epoch";
     renderSimpleSportBars(document.getElementById("tr-sport-bars"), run, sportPrefix);
 
-    const isV2Live = selectedRun === primaryRunName(runs);
+    const isV2Live = displayedRun === primaryRunName(runs);
     const tempSeries = hasDualGpu
       ? [
           {

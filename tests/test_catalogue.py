@@ -238,3 +238,45 @@ def test_upsert_keeps_what_it_is_not_given_and_every_row_gets_a_new_column(tmp_p
     assert got_rows[1] == {**rows[1], "extra": ""}
     with open(tmp_path / "cards.csv", newline="") as f:
         assert list(csv.DictReader(f)) == got_rows
+
+
+def test_busy_database_cannot_reimport_old_mirror(tmp_path, monkeypatch):
+    path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(path, cols, rows)
+    monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", "1")
+    rows[0]["ai_grade"] = "9"
+    capture.write_catalogue(path, cols, rows)
+    real = catalogue._connect
+    attempts = 0
+
+    def locked_once(db):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(db)
+
+    monkeypatch.setattr(catalogue, "_connect", locked_once)
+    assert capture.read_catalogue(path)[1] == rows
+    assert catalogue.get_card(tmp_path, rows[0]["card_id"])["ai_grade"] == "9"
+    assert capture.read_catalogue(path)[1] == rows
+
+
+def test_rapid_backups_restore_latest_even_with_old_csv(tmp_path, monkeypatch):
+    for mode in ("0", "1"):
+        lib = tmp_path / f"library-{mode}"
+        dest = tmp_path / f"backup-{mode}"
+        dest.mkdir()
+        cols, rows = _sample_rows()
+        catalogue.write_catalogue(lib / "cards.csv", cols, rows, sync_csv=True)
+        backup.back_up(lib, dest)
+        monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", mode)
+        rows[0]["ai_grade"] = "9"
+        capture.write_catalogue(lib / "cards.csv", cols, rows)
+        backup.back_up(lib, dest)
+        saved = dest / lib.name
+        assert capture.read_catalogue(saved / "cards.csv")[1] == rows
+        archives = list((saved / "catalogues").glob("cards-*.csv"))
+        assert len(archives) == 2
+        assert sorted(catalogue._read_csv_raw(a)[1][0]["ai_grade"] for a in archives) == ["8", "9"]

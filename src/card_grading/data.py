@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 import re
 from collections import defaultdict
@@ -45,7 +46,9 @@ def _move(path: Path, target_dir: Path) -> bool:
     """Move a file into a folder. Returns False if the file is already gone."""
     target_dir.mkdir(parents=True, exist_ok=True)
     try:
-        path.rename(target_dir / path.name)
+        # Atomic create without replacing a pre-existing card on POSIX.
+        os.link(path, target_dir / path.name)
+        path.unlink()
         return True
     except FileNotFoundError:
         # another training run (e.g. a parallel grid search job) already moved it
@@ -63,6 +66,10 @@ def _group_by_content(paths: list[Path]) -> list[list[Path]]:
     return list(groups.values())
 
 
+def original_key(path: Path) -> str:
+    return path.stem.casefold().removesuffix(FLIPPED_SUFFIX)
+
+
 def split_into_train_test(base_path: Path, seed: int, split_ratio: float = DEFAULT_SPLIT_RATIO) -> int:
     """Move any loose images in ``base_path`` into ``train/<grade>`` and ``test/<grade>`` folders.
 
@@ -74,13 +81,29 @@ def split_into_train_test(base_path: Path, seed: int, split_ratio: float = DEFAU
     """
     rng = random.Random(seed)
     images = sorted(path for path in base_path.iterdir() if is_image(path))
+    if not images:
+        return 0
+    assignments = {}
+    seen = set()
+    for subset in ("train", "test"):
+        for path in (base_path / subset).glob("*/*"):
+            if is_image(path):
+                key = original_key(path)
+                if assignments.setdefault(key, subset) != subset:
+                    raise ValueError(f"An original already appears in both splits: {key}")
+                seen.add(hashlib.sha256(path.read_bytes()).digest())
     moved = 0
     for copies in _group_by_content(images):
         grades = {grade_from_filename(path.name) for path in copies}
-        kept = copies[:1] if len(grades) == 1 else []
+        try:
+            digest = hashlib.sha256(copies[0].read_bytes()).digest()
+        except FileNotFoundError:
+            continue
+        kept = copies[:1] if len(grades) == 1 and digest not in seen else []
         for path in copies[len(kept):]:
             _move(path, base_path / DUPLICATES_DIR)
         for path in kept:
-            subset = "train" if rng.random() < split_ratio else "test"
+            key = original_key(path)
+            subset = assignments.setdefault(key, "train" if rng.random() < split_ratio else "test")
             moved += _move(path, base_path / subset / str(grades.pop()))
     return moved

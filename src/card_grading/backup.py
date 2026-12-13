@@ -12,8 +12,13 @@ and every run also keeps the catalogue as it is now under a name with the date a
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import os
 import shutil
+import sqlite3
+import tempfile
+import uuid
 from pathlib import Path
 
 from card_grading import catalogue as catalogue_store
@@ -22,11 +27,26 @@ from card_grading.capture import CATALOGUE_FILE, LOCK_FILE, catalogue_lock
 
 # what is not worth a place in the backup: it is made again from the rest
 SKIPPED_FOLDERS = ("training_data",)
-MTIME_ALLOWANCE_SECONDS = 2
 
 
 class BackupError(Exception):
     """The backup could not be made; the message says why."""
+
+
+def _same(a: Path, b: Path) -> bool:
+    if not b.is_file() or a.stat().st_size != b.stat().st_size:
+        return False
+    with a.open("rb") as left, b.open("rb") as right:
+        while chunk := left.read(1024 * 1024):
+            if chunk != right.read(len(chunk)):
+                return False
+    return True
+
+
+def _verify(db: Path) -> None:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise BackupError(f"Snapshot verification failed for {db.name}")
 
 
 def back_up(library: Path, destination: Path) -> tuple[int, int]:
@@ -40,72 +60,57 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
     if target == library or library in target.parents or target in library.parents:
         raise BackupError("The backup has to go to a folder outside the library")
 
+    target.mkdir(parents=True, exist_ok=True)
     copied = total = 0
-    for source in sorted(library.rglob("*")):
-        relative = source.relative_to(library)
-        if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS
-                or source.name.endswith((".tmp", ".swap", *pricedb.DB_TRANSIENT_SUFFIXES,
-                                         *catalogue_store.DB_TRANSIENT_SUFFIXES))
-                or source.name == LOCK_FILE
-                or relative in (Path(CATALOGUE_FILE), Path(catalogue_store.CATALOGUE_DB_FILE), Path(pricedb.DB_FILE))):
-            continue
-        total += 1
-        copy = target / relative
-        if copy.is_file():
-            ours, theirs = source.stat(), copy.stat()
-            # exFAT and Mac OS Extended disks keep times to two seconds or one: without the allowance
-            # every file would look newer than its copy and be copied again on every run
-            if ours.st_size == theirs.st_size and ours.st_mtime <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
-                continue
-        copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, copy)
-        copied += 1
-
-    # Copy the catalogue (and SQLite price DB, if present) under the lock for consistency
-    with catalogue_lock(library):
-        db = library / pricedb.DB_FILE
-        if db.is_file():
-            total += 1
-            db_copy = target / pricedb.DB_FILE
-            db_needed = True
-            if db_copy.is_file():
-                ours, theirs = db.stat(), db_copy.stat()
-                wal = library / (pricedb.DB_FILE + "-wal")
-                latest = max(ours.st_mtime, wal.stat().st_mtime) if wal.is_file() else ours.st_mtime
-                if ours.st_size == theirs.st_size and latest <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
-                    db_needed = False
-            if db_needed:
-                pricedb.backup_database(db, db_copy)
-                copied += 1
-        cat_db = library / catalogue_store.CATALOGUE_DB_FILE
-        if cat_db.is_file():
-            cat_db_copy = target / catalogue_store.CATALOGUE_DB_FILE
-            cat_db_needed = True
-            if cat_db_copy.is_file():
-                ours, theirs = cat_db.stat(), cat_db_copy.stat()
-                wal = library / (catalogue_store.CATALOGUE_DB_FILE + "-wal")
-                latest = max(ours.st_mtime, wal.stat().st_mtime) if wal.is_file() else ours.st_mtime
-                if ours.st_size == theirs.st_size and latest <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
-                    cat_db_needed = False
-            if cat_db_needed:
-                catalogue_store.backup_database(cat_db, cat_db_copy)
-        catalogue = library / CATALOGUE_FILE
-        if not catalogue.is_file() and cat_db.is_file():
+    with catalogue_lock(library), catalogue_lock(target), tempfile.TemporaryDirectory(dir=target) as temp:
+        stage = Path(temp)
+        csv = library / CATALOGUE_FILE
+        expected = catalogue_store.read_catalogue(csv)
+        if not csv.exists():
             catalogue_store.export_csv(library)
-        total += 1
-        copy = target / CATALOGUE_FILE
-        copy_needed = True
-        if copy.is_file():
-            ours, theirs = catalogue.stat(), copy.stat()
-            if ours.st_size == theirs.st_size and ours.st_mtime <= theirs.st_mtime + MTIME_ALLOWANCE_SECONDS:
-                copy_needed = False
-        if copy_needed:
+        for source in sorted(library.rglob("*")):
+            relative = source.relative_to(library)
+            if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS
+                    or source.name.endswith((".tmp", ".swap", *catalogue_store.DB_TRANSIENT_SUFFIXES))
+                    or source.name == LOCK_FILE
+                    or relative in (Path(CATALOGUE_FILE), Path(catalogue_store.CATALOGUE_DB_FILE),
+                                    Path(pricedb.DB_FILE))):
+                continue
+            total += 1
+            copy = target / relative
+            if _same(source, copy):
+                continue
             copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(catalogue, copy)
+            shutil.copy2(source, stage / "copy")
+            os.replace(stage / "copy", copy)
             copied += 1
-        kept = target / "catalogues" / f"cards-{datetime.datetime.now():%Y%m%d-%H%M%S}.csv"
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(catalogue, kept)
+
+        # The CSV is generated from the frozen database, even when a stale mirror exists.
+        db = stage / catalogue_store.CATALOGUE_DB_FILE
+        catalogue_store.backup_database(library / db.name, db)
+        _verify(db)
+        snapshot = catalogue_store.export_csv(stage)
+        if catalogue_store.read_catalogue(snapshot) != expected or catalogue_store._read_csv_raw(snapshot) != expected:
+            raise BackupError("Restored catalogue differs from the live catalogue")
+        price = stage / pricedb.DB_FILE
+        if (library / price.name).is_file():
+            pricedb.backup_database(library / price.name, price)
+            _verify(price)
+        for item in (db, price):
+            if item.exists() and any((target / (item.name + ext)).exists()
+                                     for ext in catalogue_store.DB_TRANSIENT_SUFFIXES):
+                raise BackupError(f"Close the destination library before replacing {item.name}")
+        archive = target / "catalogues"
+        archive.mkdir(exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        shutil.copy2(snapshot, archive / f"cards-{stamp}-{uuid.uuid4().hex[:8]}.csv")
+        for item in (price, snapshot):
+            if item.exists():
+                total += 1
+                copied += int(not _same(item, target / item.name))
+                os.replace(item, target / item.name)
+        # The catalogue counts as one logical file including its CSV mirror.
+        os.replace(db, target / db.name)
     return copied, total
 
 

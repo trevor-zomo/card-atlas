@@ -17,6 +17,11 @@ public struct AIGradeValue: Codable, Sendable, Equatable {
     /// How much of the likelihood falls on grades that there is a price for.
     public var pCovered: Double
 
+    /// Allow only the rounding error in the ten class probabilities reported by the grader.
+    public var profitChance: Double? {
+        pCovered >= 0.9995 ? pProfitable : nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case fee
         case expectedValue = "expected_value"

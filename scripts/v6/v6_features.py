@@ -89,13 +89,10 @@ def extract(task):
     cv_data = features.extract_features(front, back, views, already_cropped=True)
     if len(cv_data) != 23 or not all(math.isfinite(x) for x in cv_data.values()):
         raise ValueError(row["id"])
-    valid = dict.fromkeys(cv_data, True)
+    valid = features.feature_validity(cv_data)
     centering = {}
     for k in ("front", "back"):
-        ok = cv_data[k + "_centering_conf"] >= features.CENTERING_MIN_CONFIDENCE
-        for name in ("lr_ratio", "tb_ratio", "max_offcenter"):
-            valid[k + "_" + name] = ok
-        valid["psa_centering_cap_" + k] = ok
+        ok = valid[k + "_lr_ratio"]
         centering[k] = {
             "valid": ok,
             "confidence": cv_data[k + "_centering_conf"],

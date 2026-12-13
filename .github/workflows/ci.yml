@@ -26,7 +26,7 @@ jobs:
         run: pytest
       - name: Check shell script syntax
         run: |
-          for script in scripts/*.sh; do
+          for script in scripts/*.sh scripts/v*/*.sh; do
             bash -n "$script"
           done
       - name: Check that the notebooks are valid JSON
@@ -34,3 +34,24 @@ jobs:
           for notebook in notebooks/*.ipynb; do
             python -m json.tool "$notebook" > /dev/null
           done
+
+  vision:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e ".[vision,dev,scan]"
+      - run: python -m pytest tests/test_v7*.py tests/test_multiview_ordinal_grader.py tests/test_convnext_ddp_resume.py tests/test_card_cv_features_and_fusion.py tests/test_vlm_distill_pipeline.py
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test --package-path apple

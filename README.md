@@ -10,11 +10,13 @@ Install the package (`card_grading`, Python 3.10+):
 pip install -e .
 ```
 
-For tests and linting:
+For the main CI tests and linting, including the TensorFlow, scraping and scanning tools, install the optional dependencies.
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[train,scrape,scan,dev]"
 ```
+
+Add `pip install -e ".[vision]"` for the PyTorch and Transformers tests. See the [v7 training guide](docs/training_v7.md) for the queue, checkpoint recovery and frozen model checks. The base install stays lightweight.
 
 Direct USB scanning uses SANE's `scanimage` (`brew install sane-backends` on macOS, or `sane-backends` on Linux). Without `scanimage`, scan using Epson's software and import the output folder from the app or `--from_folder`.
 
@@ -71,6 +73,8 @@ card-grading-app --library ./my_cards --lan --no_browser
 
 This opens the local web app at `http://localhost:8765`. `--lan` listens on `0.0.0.0`, `--token <secret>` asks for a bearer token, and `--url` and `--grader-url` name the model servers that read and grade the cards for a library that has not set its own (see [Settings](#settings)).
 
+On a token-protected server the browser prompts for the token and exchanges it for a signed, host-bound, HttpOnly session cookie. It expires after eight hours or a server restart. The native clients can continue to send a bearer token directly. Use a trusted network and HTTPS for access beyond the local machine.
+
 ### On a server (Docker)
 
 The app also runs as a container on a small server that is always on, with the library on its disk, so that the Mac, the phone and any browser work on the same cards:
@@ -78,6 +82,8 @@ The app also runs as a container on a small server that is always on, with the l
 ```bash
 ./scripts/deploy_nas.sh          # packs the source, builds the image on the NAS and starts it (port 8765)
 ```
+
+Deployment updates the code by default. Only use `--sync-library` to replace the NAS library from a verified local backup. This stages and checks a separate copy, stops the backend briefly, compares the destination with its last sync, and switches directories atomically on Linux. A different nonempty library without a matching baseline requires manual reconciliation. The previous library stays at the printed staging path after a successful switch. Keep it until you have verified the new copy. A failed service start triggers a rollback.
 
 The image carries SANE, and the container is on the host's network (`docker-compose.yml`), so the server itself finds the card scanner on Wi-Fi and drives its feeder: **Scan feeder** works from whichever device has the app open. `CARD_GRADING_SCANNER_IP` names the scanner where it is not found by asking around.
 
@@ -99,7 +105,8 @@ At the top of every view an activity strip says what the app is doing: a **Scann
 - **Scan** — Pick a box and press **Scan feeder** (or import a folder under *More options*, where the scanner, the resolution, *Full scan area*, *Flip fronts*, *Second look* and *Fronts only* are). The button is only held back by another scan: the next stack can go in while the last one is being read. Under it the page says whether the card reader answers, with **Check again**, and **Label and score new cards automatically** switches the second lane's own start on and off. Below:
   - **Measure them again**, when cards were measured before the corners of the front were counted.
   - **Saved scans waiting to retry**: the pages of a load that was interrupted, so that the cards need not be fed again.
-  - **Set aside**: the cards to pull from the stack, each with its place in it, and **All done**.
+  - The AI expected gain and chance of profit use the same price for each outcome. Missing graded prices use the nearest available lower grade, then raw value. Grades below 6 also use raw value. Price coverage shows the probability assigned to grades with an exact price. When coverage is incomplete, the clients show the estimated gain and mark the profit chance as unknown.
+- **Set aside**: the cards to pull from the stack, each with its place in it, and **All done**.
   - **Closer look**: the cards that grading could pay for and whose scans have not shown enough (see [Closer look](#closer-look)), with one button that scans the feeder at 600 dpi as a second look.
   - **Last stack**.
 - **Cards** — Search by player, `#card_number`, team, position, year, maker, category, rarity or note; filter by box, by set and by state (*To set aside*, *PSA submit queue*, *Closer look*, *Marked to evaluate*, *Needs a look*, *Possible duplicates*, *Kept apart*, *Not read yet*, *Not identified*, *Looks like a 9 or 10*, *Not measured*, *Worth grading*, *Pays only in a top grade*, *On the watchlist*, *Has prices*, *Passed*, *Rescans* and more); sort by scan order, newest stack, value, gain from grading, player, year, grade, or centring (best or worst first). With the *PSA submit queue* filter a bar adds up the cards that are marked to be sent in (fees, ungraded value, graded value as each card is judged, and what is left) and exports them as a CSV.
@@ -276,8 +283,9 @@ A library keeps its settings in `<library>/settings.json`; the app's **Scan** an
 The two PSA dataset builders share `scripts/slab_crop.py` and `scripts/extract_card_cv_features.py`. Keep both modules alongside the builders when copying scripts to a training machine. For raw slab photos the builders locate each label independently, check the card outline on both faces and skip uncertain or mismatched pairs before making corner views. The multisource builder still reuses existing six-view Collector Crypt exports as supplied. Rebuild from raw photos to apply the new boundary checks to those cards.
 
 ```bash
-ruff check src tests
+ruff check .
 pytest
+swift test --package-path apple  # on macOS
 ```
 
 To look at the app in every state without a scanner or a model server, and without touching a real library:

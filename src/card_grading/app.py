@@ -239,6 +239,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 "detail": f"{model} on {url.rstrip('/')} ({', '.join(extras)})",
                 "temperature": temp,
                 "epoch": health.get("epoch"),
+                "validation_parity": health.get("validation_parity") is True,
                 "best_val_mae": mae,
             }
 
@@ -415,10 +416,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if not isinstance(upload_id, str) or (upload_id and not _UPLOAD_ID_RE.fullmatch(upload_id)):
             raise ApiError("upload_id: letters, digits, '-', '_' and '.', 100 at most")
         if upload_id:
-            earlier = next((upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
+            earlier = catalogue.upload_receipt(self.library, upload_id) or next(
+                (upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
             if earlier is not None:
                 number = earlier.get("cards")
-                return {"already_added": True, "upload_id": upload_id, "batch": earlier.get("batch") or "",
+                return {"already_added": True, "card_ids": earlier.get("card_ids", []),
+                        "upload_id": upload_id, "batch": earlier.get("batch") or "",
                         "cards": number if isinstance(number, int) else 0, "added_at": earlier.get("added_at") or "",
                         "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
                                    + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
@@ -473,13 +476,18 @@ class CardApp(CardOpsMixin, PipelineMixin):
                     if back_bytes is not None and not single_sided:
                         (folder / f"card_{idx:04d}_b.jpg").write_bytes(back_bytes)
                 rows = capture.import_folder(
-                    folder, self.library, batch, single_sided=single_sided,
+                    folder, self.library, batch, single_sided=single_sided, upload_id=upload_id,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: self._cropping(job, done, total))
+            if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
+                return "Already added"
             if upload_id and rows:
-                # the cards are in the library from here on, whatever becomes of reading and pricing them
+                # Keep the bounded legacy history for older clients. SQLite is authoritative.
                 with self.lock:
-                    remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
+                    try:
+                        remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
+                    except OSError as error:
+                        job.say(f"Upload committed. Could not update legacy upload history ({error}).")
             return self._added(rows, bool(options.get("second_look")))
         return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
                           lane=SCAN_LANE, kind="upload")

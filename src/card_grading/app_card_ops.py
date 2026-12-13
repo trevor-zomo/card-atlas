@@ -448,8 +448,12 @@ class CardOpsMixin:
             back_rel = (row.get("back_file") or "").strip()
             back_path = (self.library / back_rel) if back_rel and (self.library / back_rel).is_file() else None
             grader_url = self.settings()[GRADER_URL]
+            revision = grader.image_revision(self.library, row)
         try:
-            result = grader.grade_card_images(front_path, back_path, url=grader_url)
+            requested = self.grader_state()
+            if requested["url"] != grader_url:
+                raise ApiError("The grader changed. Grade the card again.", HTTPStatus.CONFLICT)
+            result = grader.grade_for_model(front_path, back_path, requested)
         except grader.GraderError as error:
             raise ApiError(str(error), HTTPStatus.BAD_GATEWAY) from error
         with self.lock:
@@ -458,6 +462,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
+                raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)
             write_catalogue(self.library, columns, rows)
             return card_view(row, self.settings(), load_places(rows), finest_scans(rows))

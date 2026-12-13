@@ -7,6 +7,14 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
+<dialog id="sign-in" aria-labelledby="sign-in-title">
+  <form id="sign-in-form">
+    <h2 id="sign-in-title">Open your card library</h2>
+    <label>Server token <input id="server-token" type="password" autocomplete="current-password" required></label>
+    <p id="sign-in-error" role="alert"></p>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</dialog>
 <header id="top">
   <div class="brand">
     <div class="brand-mark" aria-hidden="true">

@@ -1021,6 +1021,16 @@ def test_optional_bearer_token_protects_lan_server(library):
         assert call(base + "/api/state", headers={"Authorization": "Bearer wrong"})[0] == 401
         status, state = call(base + "/api/state", headers={"Authorization": "Bearer secret-123"})
         assert status == 200 and len(state["cards"]) == 3
+        from urllib.request import Request, urlopen
+        req = Request(base + "/api/session", data=b"{}", headers={"Authorization": "Bearer secret-123"})
+        with urlopen(req) as response:
+            cookie = response.headers["Set-Cookie"]
+        assert "HttpOnly" in cookie and "secret-123" not in cookie and "SameSite=Strict" in cookie
+        headers = {"Cookie": cookie.split(";")[0]}
+        assert call(base + "/api/state", headers=headers)[0] == 200
+        with urlopen(Request(base + "/image/" + state["cards"][0]["front_file"], headers=headers)) as image:
+            assert image.status == 200 and image.headers["Content-Type"] == "image/jpeg"
+        assert call(base + "/api/state", headers={"Cookie": headers["Cookie"] + "x"})[0] == 401
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1835,3 +1845,115 @@ def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server,
     assert status == 200
     assert kept["player"] == "OZZIE SMITH"
     assert kept["read_by"] == "hand"
+
+
+def test_receipt_survives_history_write_failure(server, library, monkeypatch):
+    payload = {"batch": "box-retry", "upload_id": "retry-id", "cards": [{"front": _encode_card((1, 2, 3))}]}
+
+    def fail_history(*args):
+        raise OSError("simulated lost receipt file")
+
+    monkeypatch.setattr(app, "remember_upload", fail_history)
+    assert call(server + "/api/upload", payload)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    status, answer = call(server + "/api/upload", payload)
+    assert status == 200 and answer["already_added"]
+    assert answer["card_ids"] == [r["card_id"] for r in app.read_catalogue(library)[1] if r["batch"] == "box-retry"]
+    assert len(answer["card_ids"]) == 1
+
+
+def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
+    state = app.CardApp(library)
+    key = "box01-0002"
+
+    def late(*args, **kwargs):
+        state.swap_card(key)
+        return {"grade": 9, "expected_grade": 9.0, "probs": {str(i): float(i == 9) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "grade_card_images", late)
+    try:
+        with pytest.raises(app.ApiError, match="changed"):
+            state.ai_grade_card(key)
+        assert not next(r for r in app.read_catalogue(library)[1] if r["card_id"] == key).get("ai_grade")
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader"])
+def test_background_grader_discards_late_changes(library, monkeypatch, change):
+    state = app.CardApp(library)
+    key = "box01-0002"
+    row = next(r for r in app.read_catalogue(library)[1] if r["card_id"] == key)
+    requested = {"url": state.settings()[app.GRADER_URL], "reachable": False}
+
+    def late(*args, **kwargs):
+        if change == "rotate_front":
+            state.rotate_card(key, "front", 180)
+        elif change == "replace_back":
+            make_card((1, 2, 3)).save(library / row["back_file"])
+        elif change == "delete":
+            state.delete_card(key)
+        else:
+            monkeypatch.setattr(state, "settings", lambda: {app.GRADER_URL: "http://127.0.0.1:1"})
+        return {"grade": 9, "expected_grade": 9.0, "probs": {str(i): float(i == 9) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "grade_card_images", late)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), [row], requested)
+        assert count == 0 and len(problems) == 1 and "discarded stale grade" in problems[0]
+        assert not any(r.get("ai_grade") for r in app.read_catalogue(library)[1])
+    finally:
+        state.close()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
+def test_browser_session_covers_refresh_and_images(library):
+    """Run the shipped sign-in code against a real local server with a minimal form and cookie jar."""
+    if int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"])) < 18:
+        pytest.skip("requires Node.js fetch")
+    srv = app.make_server(library, port=0, url=NO_READER, grader_url=NO_READER, token="fixture-token")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/") as page:
+            assert b'id="sign-in-form"' in page.read()
+        with urllib.request.urlopen(base + "/static/js/core.js") as script:
+            code = script.read().decode()
+        api = code[code.index("let signingIn;"):code.index("function toast(")]
+        subprocess.run(["node", "-", base], input="const originalFetch = globalThis.fetch; {\n" + api + """
+const assert = require("node:assert/strict");
+let cookie = "", prompts = 0;
+const deadline = setTimeout(() => process.exit(1), 7000);
+const input = {focus() {}};
+const form = {reset() { input.value = ""; }};
+const dialog = {close() {}, showModal() {
+    prompts++;
+    input.value = "fixture-token";
+    queueMicrotask(() => form.onsubmit({preventDefault() {}}));
+}};
+const elements = {"server-token": input, "sign-in-form": form, "sign-in": dialog, "sign-in-error": {}};
+const $ = id => elements[id];
+async function fetch(path, opts={}) {
+    const headers = {...opts.headers, Origin: process.argv[2]};
+    if (cookie) headers.Cookie = cookie;
+    const response = await originalFetch(process.argv[2] + path, {...opts, headers});
+    const session = response.headers.get("set-cookie");
+    if (session) cookie = session.split(";")[0];
+    return response;
+}
+(async () => {
+    const state = await api("/api/state");
+    assert.equal(state.cards.length, 3);
+    assert.equal(input.value, "");
+    assert.ok(cookie.startsWith("cards_session="));
+    assert.equal((await api("/api/state")).cards.length, 3);
+    const image = await fetch("/image/" + state.cards[0].front_file);
+    assert.equal(image.status, 200);
+    assert.equal(image.headers.get("content-type"), "image/jpeg");
+    assert.equal(prompts, 1);
+    clearTimeout(deadline);
+})().catch(e => {console.error(e); process.exit(1);});
+}\n""", text=True, check=True, timeout=12)
+    finally:
+        srv.shutdown()
+        srv.server_close()
