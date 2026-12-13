@@ -1,13 +1,14 @@
 """Find the outside of one already isolated card on a scanner bed.
 
 Measurements need the original pixels *outside* the edge to tell a worn corner
-from a missing scan. Only the copy sent to the neural grader is straightened.
+from a missing scan. Imports keep a guard of actual backing when straightening.
 All distances are measured inward from the corresponding image edge.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import atan, cos, degrees, sin
 
 import numpy as np
 from PIL import Image
@@ -40,7 +41,7 @@ def _strips(rgb: np.ndarray, depth: int) -> list[np.ndarray]:
     )]
 
 
-def _fit(distance: np.ndarray, short: int) -> Edge | None:
+def _fit(distance: np.ndarray, short: int, *, tilted: bool = False) -> Edge | None:
     """Require support along the edge, including both ends. Ignore isolated fibres and dents."""
     t = np.linspace(0.08, 0.92, SAMPLES, endpoint=False)
     valid = np.isfinite(distance)
@@ -54,7 +55,9 @@ def _fit(distance: np.ndarray, short: int) -> Edge | None:
     if (residual <= tolerance).sum() < 0.55 * SAMPLES:
         return None
     a, b = float(offset), float(offset + slope)
-    if min(a, b) < -tolerance or (a + b) / 2 > MAX_INSET * short:
+    # A tilted line can extend outside the source before meeting the adjacent
+    # line. The deskew path checks the actual intersections and the guard below.
+    if (not tilted and min(a, b) < -tolerance) or (a + b) / 2 > (0.14 if tilted else MAX_INSET) * short:
         return None
     return Edge(a, b)
 
@@ -100,7 +103,7 @@ def _matte(strips: list[np.ndarray], short: int) -> list[Edge] | None:
     return edges
 
 
-def _scanner_edge(strip: np.ndarray, short: int) -> Edge | None:
+def _scanner_edge(strip: np.ndarray, short: int, *, tilted: bool = False) -> Edge | None:
     """Find a sustained transition from neutral scanner backing or its shadow into stock.
 
     A sharp change entirely within a coloured or warm paper border belongs to the print.
@@ -120,7 +123,73 @@ def _scanner_edge(strip: np.ndarray, short: int) -> Edge | None:
     candidates &= np.logical_and.accumulate(backing, axis=1)
     strength = np.where(candidates, contrast, 0)
     at = strength.argmax(axis=1)
-    return _fit(np.where(strength.any(axis=1), at + (step + 1) / 2, np.nan), short)
+    return _fit(np.where(strength.any(axis=1), at + (step + 1) / 2, np.nan), short, tilted=tilted)
+
+
+@dataclass(frozen=True)
+class Alignment:
+    """One rigid rotation in source pixels. angle is the observed clockwise tilt in degrees."""
+
+    angle: float
+    size: tuple[int, int]
+    matrix: tuple[float, ...]
+    guard: int
+
+    def apply(self, image: Image.Image) -> Image.Image:
+        return image.transform(self.size, Image.Transform.AFFINE, self.matrix, Image.Resampling.BICUBIC)
+
+    def source_point(self, x: float, y: float) -> list[float]:
+        """Map a point on the straightened view back to the original pixel grid."""
+        a, b, u, c, d, v = self.matrix
+        return [round(a * x + b * y + u, 2), round(c * x + d * y + v, 2)]
+
+
+def detect_tilt(image: Image.Image, guard: int = 3) -> tuple[float | None, Alignment | None]:
+    """Return the observed clockwise tilt and, when safe, a transform for measurements.
+
+    Four independently fitted sides can support a full-canvas preview even when
+    the card touches the frame. A crop also needs real backing on every side.
+    """
+    w, h = image.size
+    short = min(w, h)
+    if short < MIN_SIDE or not 0.60 <= short / max(w, h) <= 0.88:
+        return None, None
+    strips = _strips(np.asarray(image.convert("RGB") if image.mode != "RGB" else image), round(short * .22))
+    edges = []
+    for strip in strips:
+        edge = _scanner_edge(strip, short, tilted=True)
+        if edge is None:
+            return None, None
+        edges.append(edge)
+    left, top, right, bottom = edges
+    slopes = [(left.start - left.end) / h, (top.end - top.start) / w,
+              (right.end - right.start) / h, (bottom.start - bottom.end) / w]
+    angle = atan(float(np.median(slopes)))
+    if np.ptp(slopes) > 0.006 or not 0.18 <= abs(degrees(angle)) <= 8:
+        return None, None
+    c, s = cos(angle), sin(angle)
+    # Project edge midpoints onto the axes of the straightened card.
+    x0, x1 = (left.at(.5) - w / 2) * c, (w / 2 - right.at(.5)) * c
+    y0, y1 = (top.at(.5) - h / 2) * c, (h / 2 - bottom.at(.5)) * c
+    a, b = sorted((x1 - x0, y1 - y0))
+    if not 0.66 <= a / b <= 0.78:
+        return None, None
+    # Resampling mixes the outermost row with the stock. Keep at least three
+    # rows for measurements, even if the ideal scanner margin will not fit.
+    minimum = 3 if guard >= 3 else 2
+    for pad in range(max(minimum, guard), minimum - 1, -1):
+        width, height = round(x1 - x0) + 2 * pad, round(y1 - y0) + 2 * pad
+        x, y = (x0 + x1 - width) / 2, (y0 + y1 - height) / 2
+        u, v = w / 2 + c * x - s * y, h / 2 + s * x + c * y
+        if all(0 <= u + c * i - s * j <= w and 0 <= v + s * i + c * j <= h
+               for i in (0, width) for j in (0, height)):
+            return degrees(angle), Alignment(degrees(angle), (width, height), (c, -s, u, s, c, v), pad)
+    return degrees(angle), None
+
+
+def alignment(image: Image.Image, guard: int = 3) -> Alignment | None:
+    """Only return a plan that fits entirely within the source, without extrapolation."""
+    return detect_tilt(image, guard)[1]
 
 
 def _brown_stock_edge(strip: np.ndarray, short: int) -> Edge | None:
@@ -175,6 +244,12 @@ def grading_view(image: Image.Image) -> Image.Image:
     """Return the aligned RGB input for inference, preserving the scan when uncertain."""
     short, long = sorted(image.size)
     if short < MIN_SIDE or not 0.63 <= short / long <= 0.81:
+        return image
+    tilt, plan = detect_tilt(image, max(2, round(short * .002)))
+    if plan:
+        return plan.apply(image)
+    if tilt is not None:
+        # A supported angle without enough room for a guard is preview-only.
         return image
     # Allow a tilted line to extend past the search limit at one end.
     strips = _strips(np.asarray(image), round(short * MAX_INSET * 1.5) + 2)

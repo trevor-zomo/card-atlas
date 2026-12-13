@@ -1033,6 +1033,20 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 #calibration select { font-size: 13px; height: 39px; padding: 6px 9px; text-overflow: ellipsis; }
 .cal-head { margin: 22px 0 10px; }
 .cal-head h3 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
+#cal-hardware {
+  margin-top: 16px; padding: 14px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
+  font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+#cal-hardware .cal-head { margin: 0; }
+#cal-hardware .hint { margin: 4px 0 0; }
+#cal-readings p { font-size: 13px; margin: 10px 0 0; }
+#cal-readings table { margin: 12px 0 6px; width: 100%; border-collapse: collapse; color: var(--ink); font-size: 13px; }
+#cal-readings th, #cal-readings td { padding: 6px 3px; text-align: right; border-bottom: 1px solid var(--line); }
+#cal-readings th:first-child { text-align: left; }
+#cal-readings thead { color: var(--muted); }
+#cal-readings .cal-links { color: var(--muted); }
+#cal-driver-row:has(#cal-speed-row[hidden]) { grid-template-columns: minmax(0,1fr); }
+#calibration #cal-instructions { margin-bottom: 12px; }
 .cal-grid {
   display: grid; grid-template-columns: 1fr 1fr 1fr; align-items: center; gap: 7px 10px;
   font-size: 13.5px; font-variant-numeric: tabular-nums;
@@ -1077,4 +1091,77 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
   .cal-grid small { display: block; margin-left: 0; font-size: 12px; }
   .cal-grid button { height: 100%; font-size: 12px; gap: 0 5px; padding: 4px; }
   #calibration > summary span { display: none; }
+}
+
+/* Inspection uses native pixel coordinates. Keep the viewport independent of the scrolling controls. */
+#open-workbench { margin-top: 12px; color: #171925; background: #f3f4fa; }
+#boundary-workbench {
+  padding: 0; width: min(1180px, 96vw); height: min(860px, 94dvh); max-width: 100vw; max-height: 100dvh;
+  overflow: hidden; font-variant-numeric: tabular-nums;
+}
+#boundary-workbench[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.wb-header, .wb-footer, .wb-tools, .wb-heading, .wb-actions {
+  display: flex; gap: 8px; align-items: center; justify-content: space-between;
+}
+.wb-header, .wb-footer { padding: 14px 20px; }
+.wb-header { border-bottom: 1px solid var(--line); }
+.wb-header h2 { font-size: 18px; margin: 0 0 3px; letter-spacing: -.03em; }
+#wb-card, #wb-status, .wb-heading span { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.wb-body { display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: 0; }
+.wb-stage {
+  min-height: 0; background: #121418; color: #eceef5; display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.wb-viewport { position: relative; min-height: 0; background: radial-gradient(ellipse at center,#252932 0%,#121418 75%); }
+#wb-canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+#wb-canvas:focus-visible { outline: 1px solid #a7b4fa; outline-offset: -2px; }
+.wb-tools { justify-content: center; flex-wrap: wrap; gap: 6px; padding: 12px; font-size: 12px; }
+.wb-tools button, .wb-group button { font-size: 12px; padding: 7px 10px; border-radius: 8px; }
+.wb-tools button { background: #262930; color: #d9dce5; border-color: #343844; }
+.wb-tools button:hover:not(:disabled) { background: #393e49; }
+.wb-tools button[aria-pressed="true"] { color: white; background: #41465a; border-color: #848ca4; }
+#wb-edges[aria-pressed="true"] { color: #73f6d1; border-color: #478777; background: #183830; }
+#wb-frame[aria-pressed="true"] { color: #c3dbff; border-color: #6d92c8; background: #1a324f; }
+.wb-bottom { padding: 10px 18px 14px; justify-content: flex-start; }
+.wb-bottom span { display: flex; align-items: center; gap: 5px; }
+.wb-bottom span::before { content: ""; width: 8px; height: 8px; border: 2px solid #52f0c5; border-radius: 50%; }
+.wb-bottom .wb-manual::before { border-color: #ffc35a; }
+.wb-manual { margin-left: 8px; }
+#wb-fit { margin-left: auto; }
+.wb-panel { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.wb-group { padding: 12px 17px; border-bottom: 1px solid var(--line); }
+.wb-heading { margin-bottom: 8px; flex-wrap: wrap; }
+.wb-heading h3 { margin: 0; font-size: 15px; letter-spacing: -.02em; }
+.wb-group p { margin: 7px 0 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+#wb-corners { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px; }
+#wb-corners button { display: grid; justify-content: start; gap: 2px; text-align: left; padding: 8px 10px; }
+#wb-corners button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+#wb-corners span { font-weight: 450; color: var(--muted); }
+#wb-corners .reviewed span { color: var(--good); font-weight: 600; }
+#wb-tip { font-size: 12.5px; margin: 7px 0; line-height: 1.5; }
+.wb-actions { justify-content: flex-start; gap: 5px; flex-wrap: wrap; }
+.wb-actions button { flex: auto; }
+.wb-angles label { margin: 0; display: flex; align-items: center; gap: 3px; }
+#wb-angle { width: 74px; font: inherit; height: 32px; padding: 4px 5px; }
+#wb-export { width: 100%; margin-top: 8px; color: var(--accent); background: var(--accent-soft); }
+#wb-support { display: grid; grid-template-columns: 1fr 1fr 1fr; row-gap: 4px; font-size: 12px; text-align: right; }
+#wb-support > :nth-child(3n + 1) { text-align: left; text-transform: capitalize; }
+#wb-support strong { color: var(--muted); font-weight: 500; padding-bottom: 3px; }
+.wb-footer { border-top: 1px solid var(--line); }
+#wb-status { margin-right: auto; }
+@media (max-width: 830px) {
+  #boundary-workbench { width: 100vw; height: 100dvh; border-radius: 0; border: none; }
+  .wb-header, .wb-footer { padding: 9px 12px; }
+  .wb-header h2 { font-size: 16px; }
+  .wb-body { grid-template-columns: minmax(0,1fr); grid-template-rows: 52% 48%; }
+  .wb-tools { padding: 6px; gap: 4px; }
+  .wb-tools button, .wb-tools span { font-size: 11px; }
+  .wb-tools button { padding: 6px; }
+  .wb-group { padding: 12px; }
+  .wb-manual { margin-left: 4px; }
+  .wb-footer button { flex-shrink: 0; padding: 8px 9px; font-size: 12px; }
+  #wb-card, #wb-status { font-size: 11px; }
+}
+@media (max-height: 510px) and (orientation: landscape) {
+  .wb-body { grid-template-columns: minmax(0,1fr) 305px; grid-template-rows: minmax(0,1fr); }
 }

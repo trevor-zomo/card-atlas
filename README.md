@@ -163,6 +163,7 @@ On the Mac, double-click [Calibrate Scanner.command](scripts/Calibrate%20Scanner
 **Reading the results**
 
 - Check the magnified strips on both pages. The margin is the fifth percentile of the backing depth across the leading edge, measured in millimetres. It describes visible backing. A zero does not tell you how much paper is missing.
+- **Incoming backing (mm)** shows all four edges in the original feed direction. The leading edge entered first. The trailing measurement excludes white padding added after the card. A dash means there was too little evidence to measure that edge. Compare these measurements with the saved crop before adjusting scan settings.
 - **At page start** means the incoming page already touches the card. Increasing the app's crop margin cannot create missing pixels. **Tight crop** means there was enough backing on the page and too little survived extraction. **Clear** describes this edge alone. Check the actual corner counts as well.
 - A warning on either page causes grading to exclude the inferred leading edge on both faces. The panel shows each raw page independently and reports corner coverage under the normal grading rule. A pass has eight possible corners across two faces. Two directions provide 16 observations.
 - Comparison requires two settings with usable passes in both directions. A candidate needs clear leading edges and at least one measurable corner on all four pages. The app compares the least complete page first, then total corner coverage, and reports ties. This measures coverage on the test card. Check several card designs before changing stack settings.
@@ -171,11 +172,22 @@ The launcher stores tests under `~/Pictures/Card Grading Tests/calibration/`. Th
 
 #### Experimental FF-680W card driver
 
-The Mac calibration panel offers a **Calibration driver** menu when the private backend is built. Choose **FF-680W card driver · experimental**. Use a single inexpensive, distinctive card for all four 300 dpi passes.
+**Check the scanner without feeding a card**
+
+With the private driver built, leave the feeder empty, connect the Epson over Wi-Fi or USB, and click **Refresh**. Select the scanner and click **Check scanner**. This works even when **Standard driver** is selected. It reads the selected FF-680W's capabilities, then asks for the front and back start positions, origin and supported ranges. The check neither scans nor changes saved settings. If the scanner declines the maintenance query, the panel still shows the capabilities it returned.
+
+The positions are signed device codes. Zero is a reading. A dash means unavailable. These values alone cannot tell us how many milliseconds earlier the sensor can start. The overscan dimensions are nominal. Use the measured edges from a later test pass to see what the scanner actually captured.
+
+Each check saves a separate JSON file in `<library>/calibration/hardware/`. **Download readings** includes the latest check and, when available, the first check that returned both start readings and ranges for the same scanner. The app uses a hash of the serial number to match readings across USB and Wi-Fi. Without a serial it keeps the files separate. The first complete check records the settings found at that time. It cannot establish factory defaults or restore settings.
+
+**Compare test passes**
+
+When ready to feed a card, choose **FF-680W card driver · experimental** under **Calibration driver**. Use a single inexpensive, distinctive card for all four 300 dpi passes.
 
 1. Run **Card native** with edge A first, then turn the card 180° on the table and run edge B. This provides a baseline with the page dimensions reported by the scanner. The driver keeps the original scanner JPEG when available and adds no blank rows.
 2. Run **Card overscan** with A and B in the same order. This requests the feeder's optional overscan mode using the same 110 × 100 mm window. If the scanner does not advertise support, the app stops before starting that pass. The scanner decides the amount of extra image area. A successful request alone does not prove that any extra border was captured.
 3. Compare the incoming edge strips and visible corners on both faces. If needed, repeat at 600 dpi. **Scan details and timing** shows whether the scanner advertised overscan and whether the driver requested it. The same card's results remain available when switching drivers.
+4. If **Feed speed for test passes** appears, start with **Device default**. Repeat the same A and B passes at an advertised speed. The driver checks support again before feeding. Results stay separate by speed, resolution and overscan setting. The menu only controls the request for these test passes.
 
 This experiment runs only for individual calibration passes. The regular stack workflow, system scanner drivers, firmware and NAS service are unchanged. Keep only one card in the feeder. Select **Standard driver** to return to the standard tests.
 
@@ -186,7 +198,7 @@ To build or rebuild on a new Mac, install the Xcode command line tools, Homebrew
 .venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
 ```
 
-The [build script](drivers/ff680w/build.py) verifies the SANE 1.4.0 source archive by SHA-256 and applies a [small patch](drivers/ff680w/epsonds-card.patch) to the GPL-2.0-only `epsonds` backend. It builds only the private module at `src/card_grading/_epsonds_card_v1.so`. The binary stays local and can be removed with the app closed. Tests use generated images and a loopback scanner simulator. They do not measure the physical feeder.
+The [build script](drivers/ff680w/build.py) verifies the SANE 1.4.0 source archive by SHA-256 and applies a [patch](drivers/ff680w/epsonds-card.patch) with a [read-only inspection function](drivers/ff680w/card-inspect.h) to the GPL-2.0-only `epsonds` backend. It builds only the private module at `src/card_grading/_epsonds_card_v1.so`. The binary stays local and can be removed with the app closed. Rebuild after updating the driver sources. Tests use generated images and a loopback scanner simulator. They do not measure the physical feeder.
 
 ## Vision Identification
 
@@ -220,11 +232,24 @@ A card gets a `scan_grade`: the highest PSA grade that nothing measured on its s
 
 Open a card in the web app and choose **Boundaries**. The green lines trace the physical edges where the scan shows enough backing. Gaps indicate missing or inconsistent evidence. Green circles show where the two fitted edges meet. Each magnified corner reports estimated wear in millimetres. An amber diamond sits at the image frame when a corner could not be measured. Select the corner for the reason, or select the whole scan to zoom and pan. **Hide guides** reveals the pixels underneath.
 
-This view measures one face of one scan without saving changes. The saved condition may combine several scans. A feed-edge warning applies to the pair, so the app infers the affected edge on each face and excludes its two corners as a precaution. The warning alone cannot establish why the edge is missing.
+Viewing a face leaves the library unchanged. The saved condition may combine several scans. A feed-edge warning applies to the pair, so the app infers the affected edge on each face and excludes its two corners as a precaution. The warning alone cannot establish why the edge is missing.
+
+For a standard or Mini scan with saturated borders, an extra check looks for narrow strips of backing tinted by nearby ink. It samples the local ink colour separately along each edge. Only previously unmeasured corners with evidence on both sides qualify. The workbench identifies those candidates with **Color transition check**. Support is the percentage of samples that agree with the fitted outline. Local support reports the weaker of the two edges beside a corner. Neither percentage predicts a grade.
+
+### Reviewing corners and straightening scans
+
+In **Cards**, open a card, select **Boundaries** (shortcut **B**), choose the front or back, then open **Boundary workbench**.
+
+1. Toggle **Edges** for the physical outline or **Print frame** for an estimate of the printed picture frame when all four borders are measurable. **Surface contrast** changes only the display. **Original** hides the guides and rotation.
+2. Pick a corner to zoom. Drag the gold mark to where the straight portions of the two edges would intersect. Arrow keys adjust it one source pixel at a time, or five with Shift. **Use detected** accepts the green point. **Not visible** records that a tip cannot be located. **Clear** leaves it unreviewed.
+3. **Save review** stores the marks in original image coordinates in `boundary-reviews/` inside the library. Each JSON file is keyed by card, side and the scan's SHA-256 digest. A replacement image cannot inherit an old review. The drawer compares saved tips with current detections in pixels. Saving does not change the image, catalogue, grade or model.
+4. **Auto** applies the suggested correction to the preview. To adjust it, enter an angle from −10° to +10° (positive clockwise) or mark two adjacent corners and choose **From marks**. **Download straightened PNG** keeps the full image on an expanded canvas without guides or contrast effects. The angle control affects the preview and export only.
+
+On import, the app checks even card-sized images for tilt. For rotations from 0.18° through 8°, the four outer edges must agree, the dimensions must fit a card, and at least three pixels of surrounding backing must fit in the source. The correction is a rigid rotation at the original scale. Larger feeder pages use the existing page extraction step. The same four-edge check can level a stored face for centring and condition measurements, with guides mapped back onto the original. A clipped feed edge is excluded. When the angle is reliable but there is too little margin to crop, the workbench offers a full-image preview only. Use the drawer's quarter-turn controls for a sideways or upside-down image.
 
 ### Images sent to the AI grader
 
-The client looks for neutral scanner backing within the outer 5% of the short dimension on each face. It trims supported edges, keeps uncertain sides, and corrects slight rotation only when all four sides agree. This happens before resizing and JPEG encoding. The client sends a copy and keeps the original pixels available for condition measurements. Existing measurements and scores stay in the catalogue until the card is measured or graded again.
+The client first checks for tilt using all four sides. For ordinary trimming it looks for neutral scanner backing within the outer 5% of the short dimension on each face. It trims supported edges and keeps uncertain sides. This happens before resizing and JPEG encoding. The client sends a copy and keeps the original pixels available for condition measurements. Existing measurements and scores stay in the catalogue until the card is measured or graded again.
 
 ### Closer look
 
@@ -307,7 +332,8 @@ src/card_grading/
   capture.py                SANE duplex scanning, FastFoto/folder import, sleeve/edge extraction, failed-scan rescue
   sane_client.py            direct libsane client and Epson Wi-Fi scanner discovery, for where scanimage cannot reach the scanner
   scans.py                  card contour detection, perspective cropping, size classification, flatbed splitting
-  boundary.py               scanner margin removal and alignment for the AI grader
+  boundary.py               scanner margin removal, tilt estimation and rigid alignment
+  boundary_reviews.py       per-image corner references and comparisons in source pixels
   centering.py              front/back border centring (plain, 1975 two-tone, 1971 dark borders)
   condition.py              corner wear, border marks and how many corners were seen (single and multi-scan)
   identify.py               OpenAI-compatible VLM card reader, reader check, orientation detection, watchlist matching

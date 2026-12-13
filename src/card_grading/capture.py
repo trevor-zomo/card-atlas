@@ -43,7 +43,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-from card_grading import card_driver, duplicates, sane_client, scans
+from card_grading import boundary, card_driver, duplicates, sane_client, scans
 from card_grading import catalogue as catalogue_store
 
 _REAL_SUBPROCESS_RUN = subprocess.run
@@ -352,6 +352,12 @@ def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
     dpi = scans.stated_dpi(image)
     image = image.convert("RGB")
     if _is_one_card(image.width, image.height, dpi):
+        # An already card-sized input can still be crooked. Preserve the
+        # source and require a credible physical size after deskewing.
+        margin = max(3, round(EXTRACT_SURROUND_MM * (dpi or DEFAULT_RESOLUTION) / 25.4))
+        plan = boundary.alignment(image, margin)
+        if plan and _is_one_card(*plan.size, dpi):
+            image = plan.apply(image)
         return (image.rotate(-90, expand=True) if image.width > image.height else image), ""
 
     scan = np.asarray(image)
@@ -547,6 +553,34 @@ def find_scanner(preferred_only: bool = True) -> str | None:
     return scanners[0]["device"] if scanners else None
 
 
+def inspect_scanner(device: str) -> dict:
+    """Run an isolated query against an explicitly selected Epson. Never fall back to a scan."""
+    if not card_driver.selected_device(device) or not card_driver.PLUGIN.is_file():
+        raise CaptureError("Select the FF-680W on a computer with the private card driver installed")
+    global _ACTIVE_SCAN_COUNT
+    with _SCAN_STATE_LOCK:
+        if _ACTIVE_SCAN_COUNT:
+            raise CaptureError("The scanner is busy")
+        _ACTIVE_SCAN_COUNT += 1
+    try:
+        with _epsonds_sane_env() as env:
+            command = [sys.executable, "-m", "card_grading.sane_client", "inspect", "--device", device]
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25, check=False)
+        if result.returncode:
+            raise CaptureError(result.stderr.strip() or "The scanner inspection did not finish")
+        report = json.loads(result.stdout)
+        if not isinstance(report, dict) or report.get("model") != "FF-680W" or not report.get("positions"):
+            raise CaptureError("Unexpected scanner response")
+        return report
+    except subprocess.TimeoutExpired as error:
+        raise CaptureError("Scanner inspection timed out. Check the connection and try again.") from error
+    except (OSError, ValueError) as error:
+        raise CaptureError("Could not read the FF-680W hardware report") from error
+    finally:
+        with _SCAN_STATE_LOCK:
+            _ACTIVE_SCAN_COUNT -= 1
+
+
 def _is_normal_feeder_end(stderr: str) -> bool:
     text = stderr.lower()
     return not text.strip() or any(hint in text for hint in _EMPTY_FEEDER_HINTS)
@@ -558,7 +592,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                on_process: Callable[[subprocess.Popen | None], None] | None = None,
                stop_event: threading.Event | None = None,
                on_pages: Callable[[int], None] | None = None, *, calibration: bool = False,
-               card_mode: str | None = None) -> list[Path]:
+               card_mode: str | None = None, card_speed: str = "default") -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
@@ -568,10 +602,11 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     """
     if calibration and (not duplex or driver_crop or extra_options):
         raise CaptureError("Calibration needs a duplex scan with no driver crop or extra options")
+    if card_speed != "default" and (card_mode is None or card_speed not in card_driver.SPEEDS):
+        raise CaptureError("Speed selection requires a card calibration preset")
     if card_mode is not None:
         if (not calibration or card_mode not in card_driver.MODES or resolution not in (300, 600)
-                or scan_area_mm != DEFAULT_SCAN_AREA_MM or not device
-                or not device.startswith(("epsonds:net:", "epsonds:libusb:"))):
+                or scan_area_mm != DEFAULT_SCAN_AREA_MM or not card_driver.selected_device(device)):
             raise CaptureError("Use the FF-680W card driver only for a selected scanner and a card calibration preset")
         if not card_driver.PLUGIN.is_file():
             raise CaptureError("The private FF-680W card driver has not been built on this computer")
@@ -601,6 +636,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command.append("--calibration")
         if card_mode:
             command += ["--card-driver", card_mode]
+            if card_speed != "default":
+                command += ["--card-speed", card_speed]
         for opt in extra_options:
             command.append(f"--extra-option={opt}")
     else:

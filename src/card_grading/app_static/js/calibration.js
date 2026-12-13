@@ -5,31 +5,100 @@ const calKey = (profile, edge) => profile + "/" + edge;
 const calLabels = { clear: "Clear", contact: "At page start", thin: "Narrow margin", crop: "Tight crop", unknown: "Check scan" };
 const calDate = iso => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 const calProfile = id => calibrationData.profiles.find(p => p.id === id);
-const calSetting = p => p.card_mode === "native" ? "Card native" : p.card_mode === "overscan" ? "Card overscan"
-  : p.area_mm ? "Standard" : "Full area";
+const calSpeeds = { default: "Device default", fast: "Fast", slow: "Slow" };
+const calSetting = p => (p.card_mode === "native" ? "Card native" : p.card_mode === "overscan" ? "Card overscan"
+  : p.area_mm ? "Standard" : "Full area") + (p.speed && p.speed !== "default" ? " · " + calSpeeds[p.speed] : "");
 const calName = id => {
   const p = calProfile(id);
   return p.dpi + " dpi · " + calSetting(p);
 };
 const calRunLabel = r => calName(r.profile) + " · Edge " + r.edge;
 const calCardDriver = () => $("cal-driver").value === "card";
-const calProfiles = () => calibrationData.profiles.filter(p => !!p.card_mode === calCardDriver());
+const calCheck = () => calibrationData?.inspections?.[$("cal-device").value]?.latest;
+const calOverscan = () => calCheck()?.overscan ?? !calibrationData.runs.some(r => r.driver?.overscan_advertised === false);
+const calProfiles = () => calibrationData.profiles.filter(p => !!p.card_mode === calCardDriver() &&
+  (!p.card_mode || p.speed === $("cal-speed").value) &&
+  (p.card_mode !== "overscan" || calOverscan() || calibrationData.runs.some(r => r.profile === p.id)));
 const calSlots = () => calProfiles().flatMap(p => ["A", "B"].map(e => calKey(p.id, e)));
 
 function nextCalibrationSlot() {
   const completed = new Map(calibrationData.runs.map(r => [calKey(r.profile, r.edge), r.usable]));
-  calSlot = calSlots().find(key => !completed.get(key)) || "";
+  calSlot = calSlots().find(key => !completed.get(key) &&
+    (calProfile(key.split("/")[0]).card_mode !== "overscan" || calOverscan())) || "";
 }
 
-function showCalibrationDevices() {
+function renderScannerCheck() {
+  const data = calibrationData, device = $("cal-device").value;
+  const saved = Object.values(data.inspections);
+  const session = data.sessions.find(s => s.id === data.session);
+  const check = data.inspections[device || session?.device] ||
+    (!device && !session && saved.length === 1 ? saved[0] : null);
+  $("cal-hardware").hidden = !data.card_driver && !check;
+  $("cal-inspect").hidden = !data.card_driver;
+  const box = $("cal-readings");
+  box.replaceChildren();
+  if (!check) return;
+  const { latest, baseline } = check;
+  const flags = [[latest.duplex, "Duplex"], [latest.overscan, "Overscan"], [latest.auto_prefeed, "Auto prefeed"]];
+  const available = flags.filter(([yes]) => yes).map(([, label]) => label);
+  const speeds = latest.speeds.map(speed => calSpeeds[speed]).join(", ") || "Device default only";
+  box.append(h("p", {}, "Reported features · " + (available.join(", ") || "None") + " · Feed speed · " + speeds));
+  if (latest.overscan && latest.overscan_size_mm) box.append(h("p", {},
+    "Nominal overscan · " + latest.overscan_size_mm.join(" × ") + " mm"));
+  if (!latest.overscan) box.append(h("p", {}, "The scanner did not advertise overscan."));
+  if (latest.warning) box.append(h("div", { className: "notice warn" }, latest.warning));
+  const body = h("tbody");
+  for (const [key, label] of [["front", "Front start"], ["back", "Back start"], ["origin", "Origin"]]) {
+    const pos = latest.positions[key];
+    const value = pos.status === "invalid" ? "Invalid" : pos.current ?? "—";
+    body.append(h("tr", {}, h("th", { scope: "row" }, label), h("td", {}, value),
+      h("td", {}, pos.range ? pos.range.join(" to ") : "—")));
+  }
+  box.append(h("table", { ariaLabel: "Scanner position codes" }, h("thead", {}, h("tr", {},
+    ...["Position", "Reading", "Range"].map(t => h("th", { scope: "col" }, t)))), body),
+    h("p", { className: "hint" }, "Positions are scanner codes. A dash means unavailable. The physical trigger time is unknown."));
+  if (baseline && baseline.id !== latest.id) box.append(h("p", { className: "hint" },
+    "First complete check · " + calDate(baseline.checked_at) + " · Front " + baseline.positions.front.current +
+    " · Back " + baseline.positions.back.current));
+  else if (baseline) box.append(h("p", { className: "hint" }, "Saved both start positions and ranges as the baseline."));
+  else if (!latest.scanner_id) box.append(h("p", { className: "hint" },
+    "No serial number reported. Readings cannot be matched across connections."));
+  box.append(h("div", { className: "cal-links" }, h("span", {}, "Last saved · " + calDate(latest.checked_at) +
+    " · " + latest.device), h("button", { className: "ghost small", type: "button", onclick: () => {
+      const url = URL.createObjectURL(new Blob([JSON.stringify(check, null, 2)], { type: "application/json" }));
+      h("a", { href: url, download: "FF-680W-" + latest.id + ".json" }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } }, "Download readings")));
+}
+
+function updateCalibrationSettings(speed = $("cal-speed").value) {
+  const offered = calCheck()?.speeds || [];
+  const saved = calibrationData.runs.map(r => calProfile(r.profile).speed);
+  const choices = Object.keys(calSpeeds).filter(s => s === "default" || offered.includes(s) || saved.includes(s));
+  $("cal-speed-row").hidden = !calCardDriver() || choices.length === 1;
+  $("cal-speed").replaceChildren(...choices.map(s => h("option", { value: s },
+    calSpeeds[s] + (s !== "default" && !offered.includes(s) ? " · Saved only" : ""))));
+  $("cal-speed").value = choices.includes(speed) ? speed : "default";
+  renderScannerCheck();
+  nextCalibrationSlot();
+  renderCalibration();
+}
+
+function showCalibrationDevices(preferSession = false) {
   const picker = $("cal-device");
   const session = calibrationData?.sessions.find(s => s.id === calibrationData.session);
-  const preferred = session?.device || picker.value || $("device").value;
+  const previous = picker.value;
+  const preferred = (preferSession && session?.device) || previous || session?.device || $("device").value;
   const devices = detectedScanners.filter(s => s.preferred);
   picker.replaceChildren(h("option", { value: "" }, !state.scanner ? "Scanner software unavailable" :
     !scannersLoaded ? "Looking for scanners…" : devices.length ? "Choose a scanner" : "No Epson scanner detected"),
     ...devices.map(s => h("option", { value: s.device }, s.label)));
   picker.value = devices.some(s => s.device === preferred) ? preferred : devices.length === 1 ? devices[0].device : "";
+  if (calibrationData && !calLoading && picker.value !== previous) {
+    // Discovery can finish after the saved test loads. Reconnecting the same
+    // scanner must not switch to a different speed and restart at edge A.
+    updateCalibrationSettings(!picker.value || session?.device === picker.value ? $("cal-speed").value : "default");
+  }
   gateCalibration();
 }
 
@@ -38,28 +107,39 @@ function gateCalibration() {
   const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
   const unavailable = calCardDriver() && !calibrationData?.card_driver;
-  const unsupported = calSlot && calProfile(calSlot.split("/")[0])?.card_mode === "overscan" &&
-    calibrationData.runs.some(r => r.driver?.overscan_advertised === false);
+  const unsupported = calSlot && calProfile(calSlot.split("/")[0])?.card_mode === "overscan" && !calOverscan();
+  const noSpeed = calCardDriver() && $("cal-speed").value !== "default" &&
+    !calCheck()?.speeds.includes($("cal-speed").value);
+  const checking = calSubmitting === "inspection" || (job?.state === "running" && job.kind === "inspection");
+  $("cal-inspect").disabled = busyNow || calLoading || !calibrationData?.card_driver ||
+    !/^epsonds:(net|libusb):.+/.test($("cal-device").value);
+  $("cal-inspect").textContent = checking ? "Checking…" : "Check scanner";
   $("cal-start").disabled = busyNow || calLoading || !calSlot || !$("cal-device").value || !!wrongDevice ||
-    unavailable || !!unsupported;
+    unavailable || !!unsupported || noSpeed;
+  $("cal-speed").disabled = busyNow || calLoading;
   $("cal-driver").disabled = busyNow || calLoading;
   $("cal-session").disabled = busyNow || calLoading;
-  $("cal-device").disabled = busyNow || !detectedScanners.some(s => s.preferred);
+  $("cal-device").disabled = busyNow || calLoading || !calibrationData || !detectedScanners.some(s => s.preferred);
   $("cal-refresh").disabled = busyNow || !state.scanner || $("refreshscanners").disabled;
-  $("cal-hint").textContent = busyNow ? "Wait for the feeder to finish before loading another card."
+  $("cal-hint").textContent = checking ? "Reading settings only. Leave the feeder empty."
+    : busyNow ? "Wait for the feeder to finish before loading another card."
     : unavailable ? "Saved card driver tests are available for review. The driver is missing on this computer."
     : !$("cal-device").value ? "Switch on the Epson, connect it by Wi-Fi or USB, then refresh the scanner list."
     : wrongDevice ? "Choose the original scanner or start a new test card."
-    : unsupported ? "This scanner did not advertise overscan. Choose Card native or the standard driver."
+    : noSpeed ? "This speed is available for review only. Check the scanner or select Device default."
+    : calCardDriver() && calibrationData && !calOverscan() ? "This scanner did not advertise overscan. Use Card native or the standard driver."
     : calCardDriver() ? "Card native keeps the rows reported by the scanner. Card overscan asks for extra border. Compare both at the same dpi."
     : "Each pass runs once. Full area tests are optional and can use over 200 MB per pass at 600 dpi.";
-  if (job?.kind === "calibration" && job.state !== "running" && job.number !== calLastJob) {
+  if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && job.number !== calLastJob) {
     calLastJob = job.number;
-    if ($("calibration").open && job.state === "done") loadCalibration();
+    if ($("calibration").open && job.state === "done") {
+      if (job.kind === "inspection" && calibrationData) loadCalibration(calibrationData.session, true);
+      else loadCalibration();
+    }
   }
 }
 
-async function loadCalibration(session = "") {
+async function loadCalibration(session = "", keepSelection = false) {
   const request = ++calRequest;
   calLoading = true;
   $("cal-error").hidden = true;
@@ -74,10 +154,9 @@ async function loadCalibration(session = "") {
     const latest = data.runs.at(-1);
     calShown = latest?.id || "";
     $("cal-driver-row").hidden = !data.profiles.some(p => p.card_mode);
-    $("cal-driver").value = latest && calProfile(latest.profile).card_mode ? "card" : "standard";
-    nextCalibrationSlot();
-    showCalibrationDevices();
-    renderCalibration();
+    if (!keepSelection) $("cal-driver").value = latest && calProfile(latest.profile).card_mode ? "card" : "standard";
+    showCalibrationDevices(!keepSelection);
+    updateCalibrationSettings(keepSelection ? $("cal-speed").value : latest ? calProfile(latest.profile).speed : "default");
     $("cal-controls").hidden = false;
   } catch (error) {
     if (request !== calRequest) return;
@@ -172,6 +251,13 @@ function renderCalibrationReport() {
       }
     }
     face.append(h("p", {}, p.detail));
+    if (p.margins_mm) {
+      const mm = value => value == null ? "—" : value.toFixed(2);
+      const m = p.margins_mm;
+      face.append(h("p", { className: "hint" }, "Incoming backing (mm)", h("br"),
+        "Leading " + mm(m.leading) + " · Trailing " + mm(m.trailing), h("br"),
+        "Left " + mm(m.left) + " · Right " + mm(m.right)));
+    }
     if (p.corners != null) face.append(h("strong", {}, p.corners + " of 4 corners measured"));
     const links = h("div", { className: "cal-links" },
       h("a", { href: base + "page_000" + p.number + ".tif" }, "Raw TIFF"));
@@ -192,7 +278,8 @@ function renderCalibrationReport() {
   if (r.driver) {
     if (r.driver.backend === "epsonds-card-v1") technical.append(h("p", {},
       "FF-680W · Overscan " + (r.driver.overscan_advertised ? "advertised" : "unavailable") +
-      (r.driver.overscan_requested ? " · Requested for this pass" : " · Off for this pass")));
+      (r.driver.overscan_requested ? " · Requested for this pass" : " · Off for this pass") +
+      " · Speed request · " + calSpeeds[r.driver.speed || "default"]));
     for (const [index, p] of r.driver.pages.entries()) technical.append(h("p", {},
       "Page " + (index + 1) + " · " + p.first_bytes_ms + " ms to first data · " + p.received_ms + " ms to receive"));
     technical.append(h("p", { className: "hint" }, "These times measure driver calls on the computer. The scanner’s physical trigger time is unknown."));
@@ -207,12 +294,24 @@ $("calibration").addEventListener("toggle", () => {
   }
 });
 $("cal-refresh").onclick = () => loadScanners(true);
-$("cal-device").onchange = () => gateCalibration();
-$("cal-driver").onchange = () => {
+$("cal-device").onchange = () => updateCalibrationSettings("default");
+$("cal-driver").onchange = () => updateCalibrationSettings();
+$("cal-speed").onchange = () => {
   nextCalibrationSlot();
   renderCalibration();
 };
 $("cal-session").onchange = () => loadCalibration($("cal-session").value);
+$("cal-inspect").onclick = async () => {
+  if ($("cal-inspect").disabled) return;
+  calSubmitting = "inspection";
+  gateCalibration();
+  try {
+    await run("/api/calibration/inspect", { device: $("cal-device").value });
+  } finally {
+    calSubmitting = false;
+    gateCalibration();
+  }
+};
 $("cal-start").onclick = async () => {
   if ($("cal-start").disabled || !calSlot) return;
   const [profile, edge] = calSlot.split("/");

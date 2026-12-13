@@ -11,7 +11,19 @@ import traceback
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import backup, calibration, capture, condition, duplicates, grader, identify, pricedb, prices, sets
+from card_grading import (
+    backup,
+    calibration,
+    capture,
+    card_driver,
+    condition,
+    duplicates,
+    grader,
+    identify,
+    pricedb,
+    prices,
+    sets,
+)
 from card_grading.app_cards import (
     KEPT_APART_COLUMN,
     MEASURE_COLUMNS,
@@ -429,6 +441,33 @@ class PipelineMixin:
             return self._added(rows, bool(options.get("second_look")))
         return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
 
+    @staticmethod
+    def _calibration_device(selected: str) -> str:
+        devices = [s["device"] for s in capture.list_scanners()
+                   if s["preferred"] and (not selected or s["device"] == selected)]
+        if not devices:
+            raise ApiError("No matching scanner. Check power and Wi-Fi or USB, then refresh the scanner list.")
+        if len(devices) > 1:
+            raise ApiError("Select a scanner before starting calibration")
+        return devices[0]
+
+    def inspect_scanner(self, options: dict) -> dict:
+        """Only a listed Epson endpoint is accepted. No scan options or maintenance commands."""
+        selected = options.get("device")
+        if set(options) != {"device"} or not card_driver.selected_device(selected):
+            raise ApiError("Select a single Epson USB or Wi-Fi scanner to check")
+        if not card_driver.PLUGIN.is_file():
+            raise ApiError("Build the private FF-680W card driver before checking the scanner")
+
+        def work(job: Job) -> str:
+            job.say("Reading scanner capabilities and start positions. No card is needed.")
+            report = calibration.inspect_hardware(self.library, self._calibration_device(selected))
+            if report["warning"]:
+                job.went_wrong(report["warning"])
+            return "Scanner check saved. No card was fed and no scanner settings were changed."
+
+        return self.start("Check scanner", work, writes_catalogue=False, lane=SCAN_LANE, kind="inspection")
+
     def calibrate(self, options: dict) -> dict:
         """Use the scanner lane without scheduling any library or grading work."""
         profile, edge = str(options.get("profile", "")), str(options.get("edge", ""))
@@ -442,17 +481,12 @@ class PipelineMixin:
         def work(job: Job) -> str:
             job.stoppable = True
             job.say("Looking for the scanner…")
-            devices = [s["device"] for s in capture.list_scanners()
-                       if s["preferred"] and (not selected or s["device"] == selected)]
-            if not devices:
-                raise ApiError("No matching scanner. Check power and Wi-Fi or USB, then refresh the scanner list.")
-            if len(devices) > 1:
-                raise ApiError("Select a scanner before starting calibration")
+            device = self._calibration_device(selected)
             if job.stop.is_set():
                 raise ApiError("Calibration stopped")
             job.at("scan")
             report = calibration.scan_pass(
-                self.library, session, profile, edge, devices[0],
+                self.library, session, profile, edge, device,
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
                 on_measure=lambda: job.at("measure"))
             if report["issues"]:

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
+from card_grading import boundary
+
 # The border colour is not taken from the outermost part of the image: it holds the cut edge and
 # the shadow of the card
 EDGE_SKIP_FRACTION = 0.02
@@ -323,6 +325,17 @@ def measure_centering(image: Image.Image, start: str = "") -> Centering | None:
     ``start`` is the side of the image at which the scan began, when it may not show that edge of
     the card (see ``scan_start``).
     """
+    return measure_scan(image, start)[0]
+
+
+def measure_scan(image: Image.Image, start: str = "") -> tuple[Centering | None, boundary.Alignment | None]:
+    """Measure in the level card's axes and retain the transform for the original scan's overlay."""
+    plan = None if start else boundary.alignment(image)
+    return measure_aligned(plan.apply(image) if plan else image, start), plan
+
+
+def measure_aligned(image: Image.Image, start: str = "") -> Centering | None:
+    """Measure a prepared face without doing another alignment pass."""
     # the framed designs first: a black-bordered front (1971 Topps) before 1975 Topps so frayed
     # edges do not pass for a two-colour border, and both before a plain border of one colour
     return measure_dark_framed(image, start) or measure_framed(image, start) or _measure_plain(image)

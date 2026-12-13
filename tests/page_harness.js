@@ -2,7 +2,7 @@
 // stand-in for the page, and reports what came of it as JSON. Used by tests/test_app.py: no test opened the
 // page before, and a script that stopped while it loaded went unnoticed.
 //
-//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--boundary <responses.json>]
+//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -99,6 +99,30 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.shownAfter = shown();
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
+  if (flags.includes("--inspection") && !errors.length) {
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--inspection") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (options.method === "POST") {
+        posts.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => ({ kind: "inspection", number: 1, lane: "scan", state: "running",
+          name: "Check scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    const button = getElementById("cal-inspect");
+    await vm.runInContext('detectedScanners = []; $("calibration").open = true; loadCalibration()', page);
+    const offline = button.disabled;
+    await button.onclick();
+    page.scanner = { device: Object.keys(data.inspections)[0], preferred: true, label: "Test scanner" };
+    vm.runInContext('detectedScanners = [scanner]; showCalibrationDevices()', page);
+    const speed = getElementById("cal-speed");
+    const choices = speed.children.map(item => item.value);
+    await button.onclick();
+    await button.onclick();
+    report.inspection = { offline, choices, posts, blocked: getElementById("cal-start").disabled,
+      progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent };
+  }
   if (flags.includes("--boundary") && !errors.length) {
     // Switch faces before the first response arrives. The delayed front must never paint over the back.
     const scans = JSON.parse(fs.readFileSync(flags[flags.indexOf("--boundary") + 1], "utf8"));

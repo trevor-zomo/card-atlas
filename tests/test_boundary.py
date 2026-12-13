@@ -51,6 +51,53 @@ def test_slight_skew_is_straightened_and_corner_marks_survive():
     assert np.ptp((rows < 100).argmax(axis=1)) <= 2
 
 
+@pytest.mark.parametrize("angle,colour", [(-7.7, (245, 242, 231)), (-1.2, (6, 5, 6)), (4.1, (224, 52, 40))])
+@pytest.mark.parametrize("landscape", [True, False])
+def test_deskew_is_a_rigid_rotation_with_measured_backing(angle, colour, landscape):
+    card = _card(colour)
+    if landscape:
+        card = card.transpose(Image.Transpose.ROTATE_90)
+    tilted = ImageOps.expand(card, 12, fill=BACKING).rotate(
+        -angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=BACKING
+    )
+    encoded = io.BytesIO()
+    tilted.save(encoded, format="JPEG", quality=95)
+    scan = Image.open(encoded)
+    original = scan.tobytes()
+    plan = boundary.alignment(scan)
+    assert plan.angle == pytest.approx(angle, abs=0.06)
+    view = plan.apply(scan)
+    # JPEG colour bleed moves a saturated edge by up to one pixel on each side.
+    assert view.size == pytest.approx([n + 6 for n in card.size], abs=2)
+    assert boundary.alignment(view) is None
+    assert scan.tobytes() == original
+    for i in (0, view.width - 1):
+        for j in (0, view.height - 1):
+            assert view.getpixel((i, j)) == pytest.approx(BACKING, abs=15)
+    a, b, _, c, d, _ = plan.matrix
+    assert a * d - b * c == pytest.approx(1)
+    assert a * b + c * d == pytest.approx(0)
+
+
+def test_deskew_refuses_clipped_tips_large_angles_and_a_skewed_print_with_square_edges():
+    card = _card((245, 242, 231))
+    scan = ImageOps.expand(card, 12, fill=BACKING)
+    crooked_print = card.rotate(3, fillcolor=(245, 242, 231))
+    for image in (scan.rotate(-4, fillcolor=BACKING),
+                  scan.rotate(10, expand=True, fillcolor=BACKING),
+                  scan.rotate(0.08, expand=True, fillcolor=BACKING),
+                  ImageOps.expand(crooked_print, 8, fill=BACKING)):
+        assert boundary.alignment(image) is None
+
+
+def test_preview_only_angle_cannot_trigger_a_second_crop_in_the_ai_grader():
+    card = _card((245, 242, 231))
+    clipped = ImageOps.expand(card, 6, fill=BACKING).rotate(-1.1, Image.Resampling.BICUBIC, fillcolor=BACKING)
+    angle, plan = boundary.detect_tilt(clipped)
+    assert angle == pytest.approx(1.1, abs=0.05) and plan is None
+    assert boundary.grading_view(clipped) is clipped
+
+
 def test_brown_stock_survives_shadow_black_rotation_fill_and_jpeg_compression():
     # A dark shadow is stronger than the gradual transition to paper. The
     # backing above the black fill is still visible at the lower right.

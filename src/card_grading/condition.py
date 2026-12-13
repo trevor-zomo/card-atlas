@@ -36,7 +36,8 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from card_grading.centering import Centering, combined, measure_centering, scan_start
+from card_grading import boundary, scans
+from card_grading.centering import Centering, combined, measure_aligned, scan_start
 
 # How different from the border colour (0-255) a pixel may be and still be card (as in ``centering``)
 TOLERANCE = 28.0
@@ -277,7 +278,45 @@ def _line(index: np.ndarray, position: np.ndarray, least: int) -> tuple[float, f
     return float(slope), float(offset)
 
 
-def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None) -> dict[str, dict]:
+def _fringe(axis: np.ndarray, strip: np.ndarray, dpi: float, visible: np.ndarray) -> np.ndarray:
+    """Recover narrow backing tinted by adjacent ink on two-colour cards.
+
+    Measure the ink on each scanline, so the two ends can have completely different colours.
+    Require real, nearly grey exterior pixels, a sustained transition and a stable ink sample.
+    Keep the revised field for the wear measurement as well as the edge fit.
+    """
+    reach = max(5, round(0.55 * dpi / 25.4))
+    sample = axis[:, reach:reach + RUN]
+    if sample.shape[1] < RUN:
+        return np.zeros(len(axis), dtype=bool)
+    ink = np.median(sample, axis=1)
+    colour = np.ptp(ink, axis=1)
+    outer = axis[:, 0]
+    candidates = (~visible & (colour >= 85) & (np.ptp(sample, axis=1).max(axis=1) < 45)
+                  & (outer.min(axis=1) >= 85) & (outer.max(axis=1) <= 222)
+                  & (np.ptp(outer, axis=1) <= np.minimum(45, colour * 0.25))
+                  & (np.abs(outer - ink).max(axis=1) >= 55))
+    idx = np.flatnonzero(candidates)
+    if not len(idx):
+        return candidates
+    # Compare local ink saturation and brightness with the first sample. JPEG
+    # chroma bleed can start a few pixels before the luminance transition.
+    band = axis[idx, :reach]
+    distance = np.abs(ink[idx] - outer[idx]).max(axis=1)
+    change = np.abs(band - outer[idx, None]).max(axis=2) / distance[:, None]
+    saturation = np.ptp(band, axis=2) / colour[idx, None]
+    progress = np.maximum(change, saturation)
+    ramp = np.maximum.accumulate(progress, axis=1)
+    corrected = np.maximum(strip[idx, :reach], 2 * TOLERANCE * (1 - ramp))
+    crossing = _first_card(np.concatenate([corrected, strip[idx, reach:reach + RUN]], axis=1))
+    keep = (crossing >= MIN_SURROUND_PIXELS) & (crossing < reach - 0.5)
+    strip[idx[keep], :reach] = corrected[keep]
+    candidates[idx] = keep
+    return candidates
+
+
+def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None,
+           *, fringe: bool = False) -> dict[str, dict]:
     """For every side: where the card's edge is, per scanline, as its distance from that side of the image.
 
     ``line`` is that distance as (slope, offset) over the scanline's index (rows from the top
@@ -291,8 +330,6 @@ def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None) ->
     for side, strip in strips.items():
         position = _first_card(strip)
         index = np.arange(len(position))
-        middle = (index >= len(index) * 0.2) & (index < len(index) * 0.8) & ~np.isnan(position)
-        line = _line(index[middle], position[middle], round(len(index) * 0.3))
         visible = position >= MIN_SURROUND_PIXELS
         if coloured is not None:
             # On saturated borders a scanner can tint the last row of backing.
@@ -306,6 +343,13 @@ def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None) ->
             neutral = ((np.ptp(outside, axis=1) <= TOLERANCE)
                        & (outside[:, 0] - outside[:, 2] <= 10) & (outside.max(axis=1) > 85))
             visible = neutral & (visible | ((position > 0) & (np.ptp(ink, axis=1) >= 2 * COLOUR_MIN)))
+            if fringe:
+                recovered = _fringe(axis, strip, dpi, visible)
+                if recovered.any():
+                    position[recovered] = _first_card(strip[recovered])
+                    visible |= recovered
+        middle = (index >= len(index) * 0.2) & (index < len(index) * 0.8) & ~np.isnan(position)
+        line = _line(index[middle], position[middle], round(len(index) * 0.3))
         edges[side] = {"position": position, "line": line, "visible": visible,
                        "seen": line is not None and float(np.median(position[middle])) >= MIN_SURROUND_PIXELS}
     return edges
@@ -324,15 +368,26 @@ def _meeting(vertical: tuple[float, float], horizontal: tuple[float, float], nam
     return column, row
 
 
+def _corner_bands(name: str, column: float, row: float, edges: dict, dpi: float):
+    """Sample both adjacent edges at physical distances from their fitted intersection."""
+    near, far = (bound / 25.4 * dpi for bound in CORNER_FIT_MM)
+    vertical, horizontal = CORNERS[name]
+    for side, at, inward in ((vertical, row, 1 if "top" in name else -1),
+                             (horizontal, column, 1 if "left" in name else -1)):
+        index = np.arange(len(edges[side]["position"]))
+        along = (index - at) * inward
+        yield side, index, (along >= near) & (along <= far)
+
+
 def _corner_points(edges: dict, shape: tuple[int, int], dpi: float,
-                   reasons: dict[str, str] | None = None) -> dict[str, tuple[float, float] | None]:
+                   reasons: dict[str, str] | None = None, *,
+                   check_fringe: bool = False) -> dict[str, tuple[float, float] | None]:
     """The column and row of every corner: where the two edges next to it meet. None when it is not in the image.
 
     The edges are fitted next to the corner, not over their whole length: an edge is not quite
     straight (the card bows a little as it is fed), and a line through its middle is off at its ends.
     """
     height, width = shape
-    near, far = (bound / 25.4 * dpi for bound in CORNER_FIT_MM)
     if reasons is None:
         reasons = {}
     points = {}
@@ -343,17 +398,18 @@ def _corner_points(edges: dict, shape: tuple[int, int], dpi: float,
             continue
         column, row = _meeting(edges[vertical]["line"], edges[horizontal]["line"], name, shape)
         lines = []
-        for side, at, inward in ((vertical, row, 1 if "top" in name else -1),
-                                 (horizontal, column, 1 if "left" in name else -1)):
+        for side, index, next_to in _corner_bands(name, column, row, edges, dpi):
             position = edges[side]["position"]
-            index = np.arange(len(position))
-            along = (index - at) * inward
-            next_to = (along >= near) & (along <= far)
             # A sloping edge may show backing at one end only. Require a
             # sustained strip of real surround next to this particular corner.
             visible = next_to & edges[side]["visible"]
             if visible.sum() < 0.55 * next_to.sum():
                 reasons[name] = "no_backing"
+                break
+            # A short transition in coloured ink can look straight in isolation.
+            # Require both recovered segments to follow the longer physical edges.
+            if check_fringe and _supported(edges[side], dpi)[next_to].sum() < 0.55 * next_to.sum():
+                reasons[name] = "unstable"
                 break
             sample = next_to & np.isfinite(position)
             line = _line(index[sample], position[sample], 10)
@@ -494,6 +550,7 @@ class _Outline:
     wear: dict[str, float]
     marked: np.ndarray
     stock: np.ndarray
+    recovered: set[str]
 
 
 def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str) -> _Outline | None:
@@ -502,7 +559,7 @@ def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | No
         return None
     rgb = np.asarray(image.convert("RGB")).astype(np.float32)
     border, plain = _border_colour(rgb)
-    centring = centring or measure_centering(image, start)
+    centring = centring or measure_aligned(image, start)
     # (two colours that are much alike pass for one plain border: the design says which it is;
     # a black border must not route through _colour_fields where dark pixels count as warp fill)
     coloured = None
@@ -528,25 +585,65 @@ def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | No
     points = _corner_points(edges, field.shape, dpi, reasons)
     points = {name: None if start in CORNERS[name] else point for name, point in points.items()}
     wear = {name: value for name, value in _corner_wear(field, points, dpi).items() if value is not None}
-    return _Outline(centring, edges, points, reasons, wear, marked, stock)
+    # A second fit is only for missing local backing. It cannot overrule an
+    # excluded feed edge, an out-of-frame tip or an existing wear measurement.
+    retry = {name for name, why in reasons.items() if why == "no_backing" and start not in CORNERS[name]}
+    recovered = set()
+    if coloured is not None and retry and scans.card_size(*sorted(field.shape), dpi, tolerance=0.045):
+        revised = _edges(field, dpi, coloured, fringe=True)
+        rejected = {}
+        extra = _corner_points(revised, field.shape, dpi, rejected, check_fringe=True)
+        for name in retry:
+            if rejected.get(name) == "unstable":
+                reasons[name] = "unstable"
+        recovered = {name for name in retry if extra[name] is not None}
+        if recovered:
+            edges = revised
+            values = _corner_wear(field, {name: extra[name] for name in recovered}, dpi)
+            for name in recovered:
+                points[name], wear[name] = extra[name], values[name]
+                del reasons[name]
+    return _Outline(centring, edges, points, reasons, wear, marked, stock, recovered)
+
+
+def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None,
+                  start: str) -> tuple[_Outline | None, boundary.Alignment | None, float | None]:
+    """Use the same scale-preserving deskew for inspection and condition measurements."""
+    tilt, plan = boundary.detect_tilt(image) if not start else (None, None)
+    if plan:
+        # Old centering measurements were made in the source grid. Refit the print
+        # on the level view before comparing it to the physical edges.
+        return _outline(plan.apply(image), dpi, side, None, ""), plan, tilt
+    return _outline(image, dpi, side, centring, start), None, tilt
 
 
 def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False) -> Look | None:
     """Assess one side, excluding the edge that entered the scanner first if capture flagged it."""
     start = scan_start(image) if cut_off and min(image.size) >= 100 else ""
-    outline = _outline(image, dpi, side, centring, start)
+    outline, _, _ = _measure_face(image, dpi, side, centring, start)
     if not outline or not outline.wear:
         return None
+    corner_marks, edge_marks = _border_marks(outline, start, side, dpi)
+    return Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
+
+
+def _border_marks(outline: _Outline, start: str, side: str, dpi: float) -> tuple[dict, dict]:
     centring = outline.centring
     if side == "front" and centring is not None:
         widths = {"left": centring.left, "right": centring.right, "top": centring.top, "bottom": centring.bottom}
         edges = {name: edge for name, edge in outline.edges.items() if name != start and edge["seen"]}
-        corner_marks, edge_marks = _marks(outline.marked, outline.stock, edges, outline.points, widths, dpi)
-    else:
-        # Without a measured picture border we can assess corner shape but
-        # cannot safely distinguish printing from discolouration.
-        corner_marks, edge_marks = {}, {}
-    return Look(centring, start, outline.wear, corner_marks, edge_marks)
+        return _marks(outline.marked, outline.stock, edges, outline.points, widths, dpi)
+    return {}, {}
+
+
+def _supported(edge: dict, dpi: float) -> np.ndarray:
+    """Rows or columns with visible backing and a crossing close to the fitted edge."""
+    if edge["line"] is None:
+        return np.zeros_like(edge["visible"])
+    slope, offset = edge["line"]
+    pos = edge["position"]
+    residual = np.abs(pos - (slope * np.arange(len(pos)) + offset))
+    return edge["visible"] & (residual <= max(2, dpi * 0.3 / 25.4))
 
 
 def _edge_paths(outline: _Outline, side: str, size: tuple[int, int], dpi: float) -> list:
@@ -556,11 +653,10 @@ def _edge_paths(outline: _Outline, side: str, size: tuple[int, int], dpi: float)
         return []
     vertical = side in ("left", "right")
     width, height = size
-    slope, offset = edge["line"]
     positions = edge["position"]
     index = np.arange(len(positions))
     # Ignore fibres and the curved tips. Each sample summarises about 1.5 mm.
-    supported = edge["visible"] & (np.abs(positions - (slope * index + offset)) <= max(2, dpi * 0.3 / 25.4))
+    supported = _supported(edge, dpi)
     step = max(4, round(1.5 * dpi / 25.4))
     paths, run = [], None
     for first in range(0, len(index), step):
@@ -596,13 +692,40 @@ def _edge_paths(outline: _Outline, side: str, size: tuple[int, int], dpi: float)
 def inspect_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool = False) -> dict:
     """Read-only evidence for this face alone, even when no corner can be measured."""
     start = scan_start(image) if cut_off and min(image.size) >= 100 else ""
-    outline = _outline(image, dpi, side, None, start)
-    edges = {edge: _edge_paths(outline, edge, image.size, dpi) if outline and edge != start else []
+    outline, plan, tilt = _measure_face(image, dpi, side, None, start)
+    size = plan.size if plan else image.size
+    edges = {edge: _edge_paths(outline, edge, size, dpi) if outline and edge != start else []
              for edge in ("top", "right", "bottom", "left")}
-    corners = {}
+    supported = {s: _supported(e, dpi) for s, e in outline.edges.items() if s != start} if outline else {}
+    edge_support = {s: round(100 * float(mask.mean())) for s, mask in supported.items()}
+    corner_marks, edge_marks = _border_marks(outline, start, side, dpi) if outline and outline.wear else ({}, {})
+    frame = None
+    if (outline and side == "front" and outline.centring and not outline.centring.made_up
+            and all(s in supported and supported[s].any() for s in edges)):
+        # Offset each fitted edge by its measured print margin. Even a preview-only
+        # scan can have a slope, so the guides must follow it in source coordinates.
+        inner = {}
+        for s in edges:
+            slope, offset = outline.edges[s]["line"]
+            inner[s] = slope, offset + getattr(outline.centring, s)
+        frame = []
+        for name in ("top-left", "top-right", "bottom-right", "bottom-left"):
+            vertical, horizontal = CORNERS[name]
+            point = _meeting(inner[vertical], inner[horizontal], name, size[::-1])
+            frame.append([round(value + 0.5, 2) for value in point])
+        frame.append(frame[0])
+    corners, corner_support, recovered = {}, {}, []
     for name, sides in CORNERS.items():
         point = outline.points[name] if outline else None
         code = "".join(part[0] for part in name.split("-"))
+        if outline and name in outline.recovered:
+            recovered.append(code)
+        if outline and all(s in supported and outline.edges[s]["line"] is not None for s in sides):
+            v, h = (outline.edges[s]["line"] for s in sides)
+            x, y = _meeting(v, h, name, size[::-1])
+            bands = [supported[s][band] for s, _, band in _corner_bands(name, x, y, outline.edges, dpi)]
+            if all(len(b) for b in bands):
+                corner_support[code] = round(100 * min(float(b.mean()) for b in bands))
         if point is not None:
             corners[code] = {"point": [round(value + 0.5, 2) for value in point],
                              "wear_mm": round(outline.wear[name], 3), "reason": None}
@@ -613,7 +736,20 @@ def inspect_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool = 
             elif min(image.size) < 100:
                 reason = "too_small"
             corners[code] = {"point": None, "wear_mm": None, "reason": reason}
+    if plan:
+        # The loupe, full-resolution canvas and human labels all use source pixels.
+        edges = {s: [[plan.source_point(*p) for p in path] for path in runs] for s, runs in edges.items()}
+        if frame:
+            frame = [plan.source_point(*p) for p in frame]
+        for corner in corners.values():
+            if corner["point"] is not None:
+                corner["point"] = plan.source_point(*corner["point"])
     return {"width": image.width, "height": image.height, "side": side, "dpi": dpi, "cut_edge": start or None,
+            "tilt_deg": round(tilt, 3) if tilt is not None else None, "deskewed": plan is not None,
+            "edge_support_pct": edge_support, "corner_support_pct": corner_support, "recovered": recovered,
+            "print_path": frame, "edge_marks_pct": {s: round(100 * v, 2) for s, v in edge_marks.items()},
+            "corner_marks_pct": {"".join(p[0] for p in n.split("-")): round(100 * v, 2)
+                                 for n, v in corner_marks.items()},
             "edges": edges, "corners": corners, "corners_seen": len(outline.wear) if outline else 0}
 
 

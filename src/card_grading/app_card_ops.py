@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import hashlib
 import io
 from contextlib import suppress
 from http import HTTPStatus
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import capture, condition, duplicates, grader, identify, prices, scans
+from card_grading import boundary_reviews, capture, condition, duplicates, grader, identify, prices, scans
 from card_grading.app_cards import (
     CODE_FIELDS,
     CORNER_CROP_FRACTION,
@@ -37,8 +38,7 @@ from card_grading.app_settings import (
     read_catalogue,
     write_catalogue,
 )
-from card_grading.centering import Centering, scan_start
-from card_grading.centering import measure_centering as measure_centering_of
+from card_grading.centering import Centering, measure_scan, scan_start
 
 
 def _corner_size(image: Image.Image) -> int:
@@ -147,10 +147,24 @@ class CardOpsMixin:
                 _, front = self._resolve_card_image(rows, card_id, "front")
                 with Image.open(front) as source:
                     dpi = scans.stated_dpi(source) or 300.0
-        with Image.open(path) as image:
+        source = path.read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        with Image.open(io.BytesIO(source)) as image:
             dpi = dpi or scans.stated_dpi(image) or 300.0
             result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
-            return result | {"corner_size": _corner_size(image)}
+            review = boundary_reviews.load(self.library, card_id, side, digest, image.size)
+            return result | {"corner_size": _corner_size(image), "image_sha256": digest,
+                             "review": review,
+                             "comparison": boundary_reviews.compare(review, result) if review else None}
+
+    def save_boundary_review(self, card_id: str, body: dict) -> dict:
+        side = body.get("side")
+        with self.lock:
+            _, rows = read_catalogue(self.library)
+            _, path = self._resolve_card_image(rows, card_id, side)
+            source = path.read_bytes()
+            with Image.open(io.BytesIO(source)) as image:
+                return boundary_reviews.save(self.library, card_id, side, source, image.size, body)
 
     def inspect_card(self, card_id: str) -> dict:
         """Measure pixel border geometry and centering ratios on a card's front image."""
@@ -159,11 +173,11 @@ class CardOpsMixin:
         with Image.open(path) as front:
             width, height = front.size
             start = scan_start(front) if capture.is_cut_off(row) else ""
-            measured = measure_centering_of(front, start)
+            measured, plan = measure_scan(front, start)
             if measured is not None:
                 left_ratio = round(Centering._shares(measured.left, measured.right)[0], 1)
                 top_ratio = round(Centering._shares(*measured._ends())[0], 1)
-                return {
+                result = {
                     "measured": True,
                     "width": width,
                     "height": height,
@@ -174,6 +188,13 @@ class CardOpsMixin:
                     "left_ratio": left_ratio,
                     "top_ratio": top_ratio,
                 }
+                if plan:
+                    a, b, _, c, d, _ = plan.matrix
+                    x, y = plan.source_point(plan.guard, plan.guard)
+                    result["alignment"] = {"width": plan.size[0] - 2 * plan.guard,
+                                           "height": plan.size[1] - 2 * plan.guard,
+                                           "matrix": [a, c, b, d, x, y]}
+                return result
         return {"measured": False, "width": width, "height": height}
 
     def submission_csv(self) -> bytes:

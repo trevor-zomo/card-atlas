@@ -1,5 +1,7 @@
+import math
+
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 pytest.importorskip("cv2")
 
@@ -259,6 +261,38 @@ def test_boundary_view_uses_the_condition_measurements_in_original_image_coordin
         assert path[-1] == view["corners"][last]["point"]
 
 
+@pytest.mark.parametrize("angle", [-4.1, 5.8])
+def test_deskew_reprojects_corners_edges_and_frame_onto_the_original(angle):
+    card = make_card()
+    scan = scan_of(card).rotate(-angle, Image.Resampling.BICUBIC, expand=True, fillcolor=BACKING)
+    view = condition.inspect_boundary(scan, 300, "front")
+    assert (view["width"], view["height"]) == scan.size
+    assert view["deskewed"] and view["tilt_deg"] == pytest.approx(angle, abs=0.05)
+    assert view["corners_seen"] == condition.assess(scan).corners_seen == 4
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+
+    def expected(x, y):
+        return scan.width / 2 + x * c - y * s, scan.height / 2 + x * s + y * c
+
+    tl = view["corners"]["tl"]["point"]
+    assert tl == pytest.approx(expected(-375, -525), abs=0.6)
+    assert view["edges"]["top"][0][0] == view["edges"]["left"][0][0] == tl
+    assert view["print_path"][0] == pytest.approx(expected(-335, -485), abs=0.8)
+    assert view["print_path"][2] == pytest.approx(expected(335, 485), abs=0.8)
+    assert view["print_path"][-1] == view["print_path"][0]
+    flagged = condition.inspect_boundary(scan, 300, "front", cut_off=True)
+    assert flagged["tilt_deg"] is None and flagged["corners_seen"] <= 2
+    assert not flagged["edges"][flagged["cut_edge"]]
+
+
+def test_measurable_tilt_with_too_little_backing_is_preview_only():
+    scan = scan_of(make_card(), 10).rotate(-0.8, Image.Resampling.BICUBIC, fillcolor=BACKING)
+    view = condition.inspect_boundary(scan, 300, "front")
+    assert view["tilt_deg"] == pytest.approx(0.8, abs=0.05)
+    assert not view["deskewed"] and view["corners_seen"] == 4
+    assert view["corners"]["tl"]["point"] == pytest.approx([17.36, 4.82], abs=0.5)
+
+
 def test_boundary_view_follows_the_feed_edge_when_the_scan_turns():
     scan = scan_of(make_card())
     cut = scan.crop((14, 0, scan.width, scan.height))
@@ -303,6 +337,36 @@ def test_tinted_backing_is_not_a_missing_corner():
     # No backing at all means the top corners are unknown.
     tight = scan.crop((0, 2, scan.width, scan.height))
     assert condition.assess(tight, dpi=300).corners_seen == 2
+
+
+def test_two_colour_mini_recovers_tips_only_where_narrow_tinted_backing_is_supported():
+    card = Image.new("RGB", (675, 938), (240, 48, 140))
+    card.paste((253, 235, 35), (0, 469, 675, 938))
+    scan = ImageOps.expand(card, (3, 6, 3, 6), fill=(161, 146, 141))
+    view = condition.inspect_boundary(scan, 300, "front")
+    assert set(view["recovered"]) == {"tl", "tr", "bl", "br"}
+    assert view["corners"]["tl"]["point"] == pytest.approx([3, 6], abs=0.2)
+    assert view["corners"]["br"]["point"] == pytest.approx([678, 944], abs=0.2)
+    assert min(view["edge_support_pct"].values()) > 90 and min(view["corner_support_pct"].values()) > 90
+    assert condition.assess(scan).corners_seen == 4
+    # A wrong physical size, a cut through the paper, or black warp fill cannot
+    # justify extending the edge through unobserved pixels.
+    assert not condition.inspect_boundary(scan, 600, "front")["recovered"]
+    cropped = scan.crop((3, 0, scan.width, scan.height))
+    for clipped in (cropped, ImageOps.expand(cropped, (3, 0, 0, 0))):
+        view = condition.inspect_boundary(clipped, 300, "front")
+        assert set(view["recovered"]) == {"tr", "br"}
+        assert all(view["corners"][code]["point"] is None for code in ("tl", "bl"))
+    flagged = condition.inspect_boundary(scan, 300, "front", cut_off=True)
+    assert len(flagged["recovered"]) == 2 and flagged["corners_seen"] == 2
+    # The same two local left tips now conflict with the edge across the body.
+    # A convincing colour change alone must not unlock these measurements.
+    broken = scan.copy()
+    broken.paste(BACKING, (0, 180, 11, 790))
+    view = condition.inspect_boundary(broken, 300, "front")
+    assert set(view["recovered"]) == {"tr", "br"}
+    assert view["corners"]["tl"]["reason"] == view["corners"]["bl"]["reason"] == "unstable"
+    assert condition.assess(broken).corners_seen == 2
 
 
 def black_framed_card(shift=0, vertical_shift=0, white_header=False, size=(750, 1050)):

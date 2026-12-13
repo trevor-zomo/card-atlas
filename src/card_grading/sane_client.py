@@ -348,11 +348,44 @@ def _parse_extra_option(raw: str) -> tuple[str, object]:
     return text, True
 
 
+def _cmd_inspect(device: str) -> int:
+    """Dedicated read-only path. Never reach sane_start, a default scanner or the stock backend."""
+    if not card_driver.selected_device(device):
+        print("Select an Epson USB or Wi-Fi scanner", file=sys.stderr)
+        return 1
+    try:
+        lib = _load_libsane(str(card_driver.PLUGIN))
+        if not hasattr(lib, "sane_epsonds_card_inspect_v1"):
+            raise RuntimeError("Rebuild the card driver to enable hardware inspection")
+        version, handle = ctypes.c_int(), ctypes.c_void_p()
+        rc = lib.sane_init(ctypes.byref(version), None)
+        if rc:
+            raise RuntimeError(_strstatus(lib, rc))
+        try:
+            rc = lib.sane_open(device.removeprefix("epsonds:").encode(), ctypes.byref(handle))
+            if rc:
+                raise RuntimeError(f"Cannot open scanner. {_strstatus(lib, rc)}")
+            try:
+                report = card_driver.inspect_device(lib, handle)
+            finally:
+                lib.sane_close(handle)
+        finally:
+            lib.sane_exit()
+    except (OSError, RuntimeError, AttributeError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    print(json.dumps(report))
+    return 0
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
+    if args.card_speed != "default" and not args.card_driver:
+        print("Speed selection requires the private calibration driver", file=sys.stderr)
+        return 1
     if args.card_driver:
         # Direct backend calls omit the SANE dispatcher prefix. Never open the default device.
-        if (not args.calibration or not device.startswith(("epsonds:net:", "epsonds:libusb:"))
+        if (not args.calibration or not card_driver.selected_device(device)
                 or args.source != "ADF Duplex" or args.mode != "Color" or args.driver_crop or args.extra_option
                 or args.resolution not in (300, 600) or (args.width_mm, args.height_mm) != (110, 100)):
             print("The FF-680W card driver only supports the duplex card calibration presets", file=sys.stderr)
@@ -420,7 +453,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 raise RuntimeError("The scanner did not accept the requested resolution")
             diagnostics = {"settings": settings, "pages": []}
             if args.card_driver:
-                diagnostics = card_driver.prepare(lib, handle, args.card_driver, settings)
+                diagnostics = card_driver.prepare(lib, handle, args.card_driver, settings, args.card_speed)
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -519,6 +552,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Direct libsane helper for card_grading.")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
+    inspect_p = sub.add_parser("inspect", help="Read FF-680W capabilities without starting the feeder")
+    inspect_p.add_argument("--device", required=True)
     scan_p = sub.add_parser("scan")
     scan_p.add_argument("--device", required=True)
     scan_p.add_argument("--output-dir", required=True)
@@ -531,10 +566,13 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--calibration", action="store_true",
                         help="Read one duplex pair and record driver settings and host timings")
     scan_p.add_argument("--card-driver", choices=card_driver.MODES, help="Use the private FF-680W calibration backend")
+    scan_p.add_argument("--card-speed", choices=["default", *card_driver.SPEEDS], default="default")
     scan_p.add_argument("--extra-option", action="append", default=[])
     args = parser.parse_args(argv)
     if args.command == "list":
         return _cmd_list()
+    if args.command == "inspect":
+        return _cmd_inspect(args.device)
     return _cmd_scan(args)
 
 

@@ -18,6 +18,8 @@ from card_grading import capture, card_driver, condition, duplicates, scans
 PROFILES = {"300-card": (300, capture.DEFAULT_SCAN_AREA_MM), "600-card": (600, capture.DEFAULT_SCAN_AREA_MM),
             "300-full": (300, None), "600-full": (600, None)}
 CARD_MODES = {f"{dpi}-{mode}": mode for dpi in (300, 600) for mode in card_driver.MODES}
+CARD_SPEEDS = {f"{key}-{speed}": speed for key in CARD_MODES for speed in card_driver.SPEEDS}
+CARD_MODES.update({key: CARD_MODES[key.rsplit("-", 1)[0]] for key in CARD_SPEEDS})
 PROFILES.update({key: (int(key.split("-")[0]), capture.DEFAULT_SCAN_AREA_MM) for key in CARD_MODES})
 EDGES = ("A", "B")
 ID = re.compile("[0-9a-f]{32}")
@@ -28,7 +30,7 @@ def available(profile: str) -> bool:
     return profile in PROFILES and (profile not in CARD_MODES or card_driver.PLUGIN.is_file())
 
 
-def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int) -> dict | None:
+def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int, *, depth: int | None = None) -> dict | None:
     """Scan from row zero to the first sustained change from feeder backing in each column.
 
     Ignore the outermost 2% at each end (rounded tips). A low percentile catches a slant
@@ -36,9 +38,15 @@ def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int) -> dict | None:
     """
     width = rgb.shape[1]
     trim = max(1, round(width * 0.02))
-    strip = rgb[:round(dpi * 0.6), trim:-trim]
+    strip = rgb[:depth if depth is not None else round(dpi * 0.6), trim:-trim]
     step = max(2, round(0.25 * dpi / 25.4))
-    contrast = np.abs(strip.astype(np.int16) - backing).max(axis=2) > capture.BACKING_MIN_CONTRAST
+    if len(strip) < step or not strip.shape[1]:
+        return None
+    # A full-width 600 dpi scan can have over 1,500 columns of backing on each side.
+    contrast = np.empty(strip.shape[:2], dtype=bool)
+    for start in range(0, len(strip), 128):
+        block = strip[start:start + 128].astype(np.int16)
+        contrast[start:start + 128] = np.abs(block - backing).max(axis=2) > capture.BACKING_MIN_CONTRAST
     # Start a run only where the next quarter millimetre is different from the backing.
     runs = np.lib.stride_tricks.sliding_window_view(contrast, step, axis=0).all(axis=-1)
     valid = runs.any(axis=0)
@@ -55,6 +63,25 @@ def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int) -> dict | None:
             "left_mm": round(float(left) * 25.4 / dpi, 3), "right_mm": round(float(right) * 25.4 / dpi, 3),
             "contact_pct": round(float((gaps[valid] == 0).mean()) * 100, 1),
             "clear": pixels >= condition.MIN_SURROUND_PIXELS}
+
+
+def _margins(head, backing, padding, rect, dpi, page_height, leading) -> dict:
+    """Measure the incoming page in feed orientation. White filler is not extra backing."""
+    x, y, width, height = rect
+    stop = int(np.flatnonzero(~padding)[-1]) + 1
+    across = head[max(0, y):min(stop, y + height)].swapaxes(0, 1)
+
+    def measure(view, expected):
+        # Search just past the fitted card. An absent edge should not resolve to interior artwork.
+        result = _clearance(view, backing, dpi, depth=max(0, expected) + round(0.15 * dpi))
+        return result["mm"] if result else None
+
+    # If our 100 mm working image ends before the actual data, the trailing margin is unknown.
+    trailing = None
+    if stop == page_height or stop < len(head):
+        trailing = measure(head[:stop, x:x + width][::-1], stop - y - height)
+    return {"leading": leading, "trailing": trailing, "left": measure(across, x),
+            "right": measure(across[::-1], head.shape[1] - x - width)}
 
 
 def _strip(rgb: np.ndarray, end: str, dpi: int, path: Path) -> None:
@@ -85,7 +112,8 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         rects, _ = scans.find_cards(head, dpi, size_tolerance=capture.CARD_SIZE_TOLERANCE, mask=mask)
         if len(rects) != 1:
             return result | {"detail": "Could not isolate one card against the backing."}, None
-        x, y, width, height = cv2.boundingRect(cv2.boxPoints(rects[0]))
+        rect = cv2.boundingRect(cv2.boxPoints(rects[0]))
+        x, y, width, height = rect
         if width <= height or x < 1 or x + width >= page.width or y > dpi * 0.5:
             return result | {"detail": "Centre one card and feed a long edge first."}, None
         raw = head[:, x:x + width]
@@ -93,7 +121,7 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         if not gap:
             return result | {"detail": "Could not distinguish the leading border from the backing."}, None
         end = "left" if gap["left_mm"] <= gap["right_mm"] else "right"
-        result.update(raw=gap, end=end)
+        result.update(raw=gap, end=end, margins_mm=_margins(head, backing, found[1], rect, dpi, page.height, gap["mm"]))
         _strip(raw, end, dpi, folder / f"raw_{number}.png")
         del raw, head, mask
         card, note = capture.isolate_card(page)
@@ -169,6 +197,50 @@ def _root(library: Path) -> Path:
     return root
 
 
+def inspect_hardware(library: Path, device: str) -> dict:
+    """Save each read separately, even when only the normal capabilities were available."""
+    folder = _root(library) / "hardware"
+    if folder.is_symlink():
+        raise ValueError("Hardware folder cannot be a link")
+    report = capture.inspect_scanner(device)
+    report.update(id=uuid.uuid4().hex, device=device,
+                  checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    folder.mkdir(parents=True, exist_ok=True)
+    pending = folder / (report["id"] + ".tmp")
+    pending.write_text(json.dumps(report, indent=2, allow_nan=False))
+    pending.replace(pending.with_suffix(".json"))
+    return report
+
+
+def _inspections(library: Path) -> dict:
+    """The last check per connection and first complete start readings per physical scanner."""
+    folder = _root(library) / "hardware"
+    reports = []
+    if folder.is_symlink():
+        return {}
+    for path in folder.glob("*.json"):
+        if not ID.fullmatch(path.stem) or path.is_symlink():
+            continue
+        try:
+            r = json.loads(path.read_text())
+            if (r["id"] == path.stem and r["model"] == "FF-680W" and isinstance(r["device"], str)
+                    and isinstance(r["checked_at"], str) and isinstance(r["speeds"], list)
+                    and all(isinstance(s, str) and s in card_driver.SPEEDS for s in r["speeds"])
+                    and isinstance(r["overscan"], bool)
+                    and isinstance(r["scanner_id"], (str, type(None)))
+                    and all(isinstance(r["positions"][key], dict) for key in ("front", "back", "origin"))):
+                reports.append(r)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    latest, baseline = {}, {}
+    for report in sorted(reports, key=lambda r: r["checked_at"]):
+        latest[report["device"]] = report
+        # An address can be reused. Link separate reads only by the serial digest.
+        if report["scanner_id"] and all(report["positions"][s].get("status") == "reported" for s in ("front", "back")):
+            baseline.setdefault(report["scanner_id"], report)
+    return {device: {"latest": r, "baseline": baseline.get(r["scanner_id"])} for device, r in latest.items()}
+
+
 def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
     """Only files produced by a finished pass may be downloaded."""
     if not (ID.fullmatch(session) and ID.fullmatch(run) and FILES.fullmatch(name)):
@@ -222,10 +294,15 @@ def history(library: Path, session: str = "") -> dict:
     runs = [r for r in reports if r["session"] == session]
     # Keep saved passes inspectable if this library is reopened on a machine without the plugin.
     show_card = card_driver.PLUGIN.is_file() or any(r["profile"] in CARD_MODES for r in runs)
+    checks = _inspections(library)
+    speeds = {speed for check in checks.values() for speed in check["latest"]["speeds"] if speed in card_driver.SPEEDS}
+    speeds.update(CARD_SPEEDS[r["profile"]] for r in runs if r["profile"] in CARD_SPEEDS)
     return {"session": session, "sessions": list(reversed(sessions.values())), "runs": runs,
-            "card_driver": card_driver.PLUGIN.is_file(),
-            "profiles": [{"id": k, "dpi": dpi, "area_mm": area, "card_mode": CARD_MODES.get(k)}
-                         for k, (dpi, area) in PROFILES.items() if show_card or k not in CARD_MODES],
+            "card_driver": card_driver.PLUGIN.is_file(), "inspections": checks,
+            "profiles": [{"id": k, "dpi": dpi, "area_mm": area, "card_mode": CARD_MODES.get(k),
+                          "speed": CARD_SPEEDS.get(k, "default")}
+                         for k, (dpi, area) in PROFILES.items() if (show_card or k not in CARD_MODES)
+                         and (k not in CARD_SPEEDS or CARD_SPEEDS[k] in speeds)],
             "comparison": _comparison(runs)}
 
 
@@ -236,12 +313,18 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
         raise ValueError("This calibration setting is unavailable on this computer")
     dpi, area = PROFILES[profile]
     mode = CARD_MODES.get(profile)
+    speed = CARD_SPEEDS.get(profile, "default")
     if stop_event and stop_event.is_set():
         raise capture.CaptureError("Calibration stopped")
     if session != "new" and not ID.fullmatch(session):
         raise ValueError("Invalid calibration session")
     if edge not in EDGES:
         raise ValueError("Choose feed edge A or B")
+    check = _inspections(library).get(device, {}).get("latest") if mode else None
+    if speed != "default" and (not check or speed not in check["speeds"]):
+        raise capture.CaptureError("Check this scanner for available feed speeds before testing that speed")
+    if mode == "overscan" and check and not check["overscan"]:
+        raise capture.CaptureError("This scanner did not advertise overscan. Check the scanner or choose Card native.")
     reference = None
     if session == "new":
         session = uuid.uuid4().hex
@@ -256,10 +339,12 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
     report = {"session": session, "id": run, "captured": datetime.datetime.now().astimezone().isoformat(),
               "device": device, "profile": profile, "dpi": dpi, "area_mm": area, "edge": edge,
               "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "driver_crop_requested": False}
+    if check:
+        report["inspection_id"] = check["id"]
     (folder / "request.json").write_text(json.dumps(report, indent=2))
     start = time.monotonic()
     pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
-                               scan_area_mm=area, calibration=True, card_mode=mode,
+                               scan_area_mm=area, calibration=True, card_mode=mode, card_speed=speed,
                                on_process=on_process, stop_event=stop_event)
     report["scan_seconds"] = round(time.monotonic() - start, 2)
     if stop_event and stop_event.is_set():
@@ -273,6 +358,7 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
     if mode:
         driver = report.get("driver", {})
         if (driver.get("backend") != "epsonds-card-v1" or driver.get("mode") != mode
+                or driver.get("speed", "default") != speed
                 or driver.get("overscan_requested") is not (mode == "overscan")
                 or (mode == "overscan" and not driver.get("overscan_advertised"))
                 or len(driver.get("pages", [])) != 2 or not all(driver["pages"])):

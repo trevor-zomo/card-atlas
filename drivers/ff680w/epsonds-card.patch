@@ -3,19 +3,46 @@ Private card acquisition extensions for the pinned sane-backends 1.4.0 archive.
 
 --- a/backend/epsonds.h
 +++ b/backend/epsonds.h
-@@ -138,0 +139 @@ struct epsonds_device
+@@ -138,0 +139,5 @@ struct epsonds_device
 +	SANE_Bool adf_has_overscan;
-@@ -181,0 +183 @@ struct epsonds_scanner
++	SANE_Bool adf_fast, adf_slow, adf_prefeed;
++	SANE_Bool adf_has_overscan_size;
++	SANE_Int adf_overscan_x, adf_overscan_y;
++	char card_serial[64];
+@@ -181,0 +187,2 @@ struct epsonds_scanner
 +	SANE_Bool card_mode, card_overscan;
++	SANE_Int card_speed;
 --- a/backend/epsonds-cmd.c
 +++ b/backend/epsonds-cmd.c
-@@ -659,0 +660 @@ capa_cb: ADFOVSN
-+			s->hw->adf_has_overscan = SANE_TRUE;
-@@ -1119,0 +1121,4 @@ esci2_img: after checking the exact read length
+@@ -374,0 +375,2 @@ info_cb: device identity
++		if (v && strlen(v) < sizeof(s->hw->card_serial))
++			strcpy(s->hw->card_serial, v);
+@@ -429,0 +432 @@ info_cb: ADFPREF
++				s->hw->adf_prefeed = SANE_TRUE;
+@@ -520,0 +524,3 @@ info_cb: nominal size in 1/100 inch
++				s->hw->adf_has_overscan_size = (x >= 0 && y >= 0);
++				s->hw->adf_overscan_x = x;
++				s->hw->adf_overscan_y = y;
+@@ -645,0 +652,11 @@ capa_cb: ADF switches may be grouped in a list of four-byte codes
++	if (len >= 4 && len % 4 == 0 && !memcmp(token, "ADF", 3)) {
++		for (int i = 0; i < len; i += 4) {
++			if (!memcmp(value + i, "OVSN", 4))
++				s->hw->adf_has_overscan = SANE_TRUE;
++			if (!memcmp(value + i, "FAST", 4))
++				s->hw->adf_fast = SANE_TRUE;
++			if (!memcmp(value + i, "SLOW", 4))
++				s->hw->adf_slow = SANE_TRUE;
++		}
++	}
++
+@@ -1119,0 +1137,4 @@ esci2_img: after checking the exact read length
 +	/* A final IMG block may carry both pixels and the page-end token. */
 +	if (s->card_mode && parse_status == SANE_STATUS_EOF)
 +		*length = read;
 +
+@@ -1134,0 +1156,2 @@ private card inspection entry points
++
++#include "card-inspect.h"
 --- a/backend/epsonds.c
 +++ b/backend/epsonds.c
 @@ -1384,0 +1385,2 @@ close_scanner: active scan
@@ -23,10 +50,11 @@ Private card acquisition extensions for the pinned sane-backends 1.4.0 archive.
 +			esci2_can(s);
 @@ -2901 +2903 @@ sane_start: build the ADF parameter
 -		sprintf(buf, "#ADF%s%s%s",
-+		sprintf(buf, "#ADF%s%s%s%s",
-@@ -2902,0 +2905 @@ sane_start: after the duplex flag
++		sprintf(buf, "#ADF%s%s%s%s%s",
+@@ -2902,0 +2905,2 @@ sane_start: after the duplex flag
 +		s->card_overscan ? "OVSN" : "",
-@@ -3321,0 +3325,47 @@ private interface after sane_start
++		s->card_speed == 1 ? "FAST" : s->card_speed == 2 ? "SLOW" : "",
+@@ -3321,0 +3326,47 @@ private interface after sane_start
 +/* Private FF-680W interface for one duplex calibration pass. Query CAPA
 + * before starting transport. Never substitute a regular feed for OVSN. */
 +SANE_Int

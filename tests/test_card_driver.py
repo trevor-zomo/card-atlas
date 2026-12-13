@@ -13,9 +13,11 @@ from PIL import Image
 from card_grading import capture, card_driver
 
 
-def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False):
-    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFOVSNd000d000#PRDh007" + model + b"#---")
-    capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + (b"#ADFOVSN" if overscan else b"")
+def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
+              maintenance=True, limits=b"", current=b""):
+    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
+            b"#ADFOVSNd010d020#S/Nh008TESTONLY#PRDh007" + model + b"#---")
+    capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
     sides = []
     for face, color, rows in ((b"A", "blue", 782), (b"B", "red", 775)):
@@ -44,6 +46,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
 
         send(b"HELLO")
         pending = b""
+        checking = False
         while header := stream.read(12):
             _, kind, _, size, _ = struct.unpack(">2sHHIH", header)
             body = stream.read(size)
@@ -52,6 +55,11 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             request = body[8:]
             if kind == 0x2100 or request == b"\x1cX":
                 send(b"\x06")
+                continue
+            if request == b"\x1cZ":
+                commands.append(request)
+                checking = True
+                send(b"\x06" if maintenance else b"\x15")
                 continue
             if not request:
                 send(pending)
@@ -66,9 +74,12 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             if cmd == b"#ADF":
                 cmd = b"PARA"
                 tokens = b"#parFAIL" if reject else b"#parOK  "
-            if cmd == b"INFO":
+            if checking:
+                pending = {b"INFO": b"#---", b"CAPA": limits + b"#---",
+                           b"RESA": current + b"#---", b"FIN ": b""}[cmd]
+            elif cmd == b"INFO":
                 pending = info
-            if cmd == b"CAPA":
+            elif cmd == b"CAPA":
                 pending = capa
             if cmd == b"IMG ":
                 tokens, pending = next(images)
@@ -92,14 +103,86 @@ def loopback():
         listener.listen(1)
         commands = []
 
-        def run(folder, mode, **options):
+        def run(folder=None, mode=None, *, card_speed="default", **options):
             sim = pool.submit(_simulate, listener, commands, **options)
             try:
-                return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True, card_mode=mode)
+                if mode is None:
+                    return capture.inspect_scanner("epsonds:net:127.0.0.1")
+                return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True,
+                                          card_mode=mode, card_speed=card_speed)
             finally:
                 sim.result()
 
         yield run, commands
+
+
+def test_inspection_only_reads_the_selected_device(loopback):
+    run, commands = loopback
+    report = run(speed=b"#ADFFAST", limits=b"#ADFTOPFi-000100i0000200#ADFTOPBd-20d010#ADFORGMd000d250",
+                 current=b"#ADFTOPFi-000005#ADFTOPBd000#ADFORGMd020")
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ",
+                        b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000"]
+    assert report["duplex"] and report["overscan"] and report["auto_prefeed"]
+    assert report["overscan_size_mm"] == [2.54, 5.08] and report["speeds"] == ["fast"]
+    assert report["scanner_id"] and "TESTONLY" not in json.dumps(report)
+    assert report["positions"] == {
+        "front": {"range": [-100, 200], "current": -5, "status": "reported"},
+        "back": {"range": [-20, 10], "current": 0, "status": "reported"},
+        "origin": {"range": [0, 250], "current": 20, "status": "reported"},
+    }
+
+
+def test_denied_inspection_does_not_retry_or_write(loopback):
+    run, commands = loopback
+    report = run(maintenance=False, overscan=False)
+    assert report["warning"] and not report["overscan"]
+    assert all(p["current"] is None and p["range"] is None for p in report["positions"].values())
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ"]
+
+
+def test_grouped_flags_and_refused_position_read_keep_the_ranges(loopback):
+    run, commands = loopback
+    report = run(overscan=False, speed=b"#ADFFASTSLOW#ADFOVSNOVTN", limits=b"#ADFTOPFd-10d010",
+                 current=b"#errADF BUSY")
+    assert report["overscan"] and report["speeds"] == ["fast", "slow"]
+    assert report["positions"]["front"] == {"range": [-10, 10], "current": None, "status": "partial"}
+    assert report["warning"] and commands[-1] == b"FIN x0000000"
+
+
+def test_other_scanners_never_enter_maintenance(loopback):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="FF-680W"):
+        run(model=b"DS-0000")
+    assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000"]
+
+
+def test_partial_and_invalid_positions_are_not_reported_as_zero(loopback):
+    run, commands = loopback
+    report = run(limits=b"#ADFTOPFd-30d090#ADFTOPBd000d050", current=b"#ADFTOPBd099")
+    assert report["positions"]["front"] == {"range": [-30, 90], "current": None, "status": "partial"}
+    assert report["positions"]["back"]["status"] == "invalid"
+    assert report["positions"]["origin"]["status"] == "unreported"
+    assert commands[-1] == b"FIN x0000000"
+
+
+@pytest.mark.parametrize("value", [b"i0001", b"d00z", b"d-20d030", b"d101", b"d002junk"])
+def test_position_decoding_is_strict(value):
+    assert card_driver._position(b"d-50d100", value)["status"] == "invalid"
+
+
+def test_speed_must_be_advertised_at_scan_time(loopback, tmp_path):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="speed"):
+        run(tmp_path, "native", card_speed="slow", speed=b"#ADFFAST")
+    assert not any(c.startswith((b"PARA", b"TRDT")) for c in commands)
+
+
+def test_speed_is_sent_only_in_the_scan_request(loopback, tmp_path):
+    run, commands = loopback
+    run(tmp_path, "overscan", card_speed="fast", speed=b"#ADFFAST")
+    assert any(c.startswith(b"#ADFDPLXOVSNFAST#") for c in commands)
+    assert b"\x1cZ" not in commands
+    assert json.loads((tmp_path / "sane.json").read_text())["speed"] == "fast"
 
 
 @pytest.mark.parametrize("mode,raw", [("native", True), ("overscan", False)])
@@ -138,6 +221,8 @@ def test_refusal_never_starts_feed_or_falls_back(loopback, tmp_path, options, er
 def test_private_driver_is_restricted_to_calibration(tmp_path, monkeypatch):
     device = "epsonds:net:127.0.0.1"
     monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "missing.so")
+    with pytest.raises(capture.CaptureError, match="Speed"):
+        capture.scan_pages(tmp_path, device=device, card_speed="fast")
     for values in ({}, {"calibration": True, "driver_crop": True}, {"calibration": True, "resolution": 400},
                    {"calibration": True, "scan_area_mm": None}, {"calibration": True}):
         with pytest.raises(capture.CaptureError):

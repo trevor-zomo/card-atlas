@@ -48,7 +48,7 @@
     <div class="column">
       <details class="panel" id="calibration">
         <summary><strong>Scanner calibration</strong><span>One card · Both sides</span></summary>
-        <p class="cal-intro">Use the same inexpensive card with a distinctive picture throughout. Keep the same face up. Each pass saves both original pages and crops outside the catalogue.</p>
+        <p class="cal-intro">Test scans stay outside the catalogue. Each pass saves both original pages and crops.</p>
         <div class="cal-setup">
           <div>
             <label for="cal-device">Scanner</label>
@@ -61,14 +61,28 @@
         </div>
         <div id="cal-error" class="notice warn" role="alert" hidden></div>
         <div id="cal-controls" hidden>
-          <div id="cal-driver-row" hidden>
-            <label for="cal-driver">Calibration driver</label>
-            <select id="cal-driver">
-              <option value="standard">Standard driver</option>
-              <option value="card">FF-680W card driver · experimental</option>
-            </select>
+          <div id="cal-hardware" hidden>
+            <div class="cal-head">
+              <div><h3>FF-680W hardware check</h3><span class="hint">Leave the feeder empty for this read-only check.</span></div>
+              <button id="cal-inspect" type="button" disabled>Check scanner</button>
+            </div>
+            <div id="cal-readings" role="status"></div>
+          </div>
+          <div id="cal-driver-row" class="cal-setup" hidden>
+            <div>
+              <label for="cal-driver">Calibration driver</label>
+              <select id="cal-driver">
+                <option value="standard">Standard driver</option>
+                <option value="card">FF-680W card driver · experimental</option>
+              </select>
+            </div>
+            <div id="cal-speed-row" hidden>
+              <label for="cal-speed">Feed speed for test passes</label>
+              <select id="cal-speed"><option value="default">Device default</option></select>
+            </div>
           </div>
           <div class="cal-head"><h3>Test passes</h3><span id="cal-progress"></span></div>
+          <p id="cal-instructions" class="hint">Use one inexpensive card with a distinctive picture throughout. Keep the same face up.</p>
           <div id="cal-grid" class="cal-grid"></div>
           <div class="cal-action">
             <svg viewBox="0 0 94 72" aria-hidden="true">
@@ -520,6 +534,65 @@
   <button id="missingclose" class="primary">Close</button>
 </dialog>
 
+<dialog id="boundary-workbench" aria-labelledby="wb-title">
+  <header class="wb-header">
+    <div><h2 id="wb-title">Boundary workbench</h2><div id="wb-card"></div></div>
+    <button class="small" id="wb-close" type="button">Close</button>
+  </header>
+  <div class="wb-body">
+    <div class="wb-stage">
+      <div class="wb-tools">
+        <button id="wb-edges" type="button" aria-pressed="true">Edges</button>
+        <button id="wb-frame" type="button" aria-pressed="false">Print frame</button>
+        <button id="wb-surface" type="button" aria-pressed="false">Surface contrast</button>
+        <button id="wb-original" type="button" aria-pressed="false">Original</button>
+      </div>
+      <div class="wb-viewport">
+        <canvas id="wb-canvas" tabindex="0" aria-label="Scan in original pixel coordinates. Click or drag to place a corner. Arrow keys move it one pixel."></canvas>
+      </div>
+      <div class="wb-tools wb-bottom">
+        <span class="wb-detected">Detected</span><span class="wb-manual">Your marks</span>
+        <button id="wb-fit" type="button" aria-pressed="true">Fit</button>
+        <button id="wb-zoom" type="button" aria-pressed="false">Corner zoom</button>
+      </div>
+    </div>
+    <div class="wb-panel">
+      <div class="wb-group">
+        <div class="wb-heading"><h3>Review corners</h3><span id="wb-count"></span></div>
+        <div id="wb-corners"></div>
+        <div id="wb-tip"></div>
+        <div class="wb-actions">
+          <button id="wb-accept" type="button">Use detected</button>
+          <button id="wb-hidden" type="button">Not visible</button>
+          <button id="wb-clear" type="button">Clear</button>
+        </div>
+        <p>Place the mark where the two straight edges would meet. Click or drag, then use the arrow keys to refine. Mark a clipped corner as not visible.</p>
+      </div>
+      <div class="wb-group">
+        <div class="wb-heading"><h3>Straighten</h3><span id="wb-angle-note"></span></div>
+        <div class="wb-actions wb-angles">
+          <button id="wb-auto" type="button">Auto</button>
+          <button id="wb-marks" type="button">From marks</button>
+          <label><input id="wb-angle" aria-label="Clockwise rotation in degrees" type="number" step="0.01" min="-10" max="10" value="0">°</label>
+          <button id="wb-zero" type="button">Reset</button>
+        </div>
+        <button id="wb-export" type="button">Download straightened PNG</button>
+        <p id="wb-angle-help"></p>
+      </div>
+      <div class="wb-group">
+        <div class="wb-heading"><h3>Edge evidence</h3></div>
+        <div id="wb-support"></div>
+        <p>Support measures how much of each edge matches the outline. Marks estimate discolored border area. A dash means unavailable.</p>
+      </div>
+    </div>
+  </div>
+  <footer class="wb-footer">
+    <div id="wb-status" role="status"></div>
+    <button id="wb-revert" type="button" class="small">Revert</button>
+    <button id="wb-save" type="button" class="primary">Save review</button>
+  </footer>
+</dialog>
+
 <dialog id="lightbox">
   <div class="lightbox-stage" id="lightboxstage">
     <div id="lightbox-media"><img id="lightboximg" alt="" draggable="false"></div>
@@ -543,6 +616,7 @@
 <script src="/static/js/home.js"></script>
 <script src="/static/js/views.js"></script>
 <script src="/static/js/detail.js"></script>
+<script src="/static/js/workbench.js"></script>
 <script src="/static/js/calibration.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>

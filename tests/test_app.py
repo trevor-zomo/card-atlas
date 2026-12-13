@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import re
@@ -14,7 +15,7 @@ from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, capture, grader, identify  # noqa: E402
+from card_grading import app, capture, card_driver, grader, identify  # noqa: E402
 
 BORDER = (245, 245, 238)
 
@@ -709,6 +710,45 @@ def test_scanners_endpoint(server, monkeypatch):
     assert data["scanners"][0]["device"] == "epsonds:libusb:001:004"
 
 
+def test_scanner_inspection_is_explicit_read_only_and_exclusive(server, library, monkeypatch):
+    url = server + "/api/calibration/inspect"
+    device = "epsonds:libusb:001:004"
+    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    started, proceed = threading.Event(), threading.Event()
+
+    def check(selected):
+        assert selected == device
+        started.set()
+        assert proceed.wait(5)
+        return {"model": "FF-680W", "scanner_id": None, "speeds": [], "overscan": True,
+                "positions": {key: card_driver._position(b"", b"") for key in ("front", "back", "origin")},
+                "warning": "Position readings unavailable"}
+
+    plugin = library / "test-plugin.so"
+    monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+    assert call(url, {"device": device})[0] == 400
+    plugin.touch()
+    monkeypatch.setattr(capture, "inspect_scanner", check)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": device, "preferred": True}])
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("Unexpected scan"))
+    for invalid in ({}, {"device": ""}, {"device": "epsonds:net:"}, {"device": [device]},
+                    {"device": device, "offset": 3}, {"device": "another:device"}):
+        assert call(url, invalid)[0] == 400
+    assert call(url, {"device": "epsonds:net:127.0.0.1"})[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "failed" and not started.is_set()
+    assert call(url, {"device": device})[0] == 200 and started.wait(5)
+    assert call(server + "/api/scan", {"batch": "box02"})[0] == 409
+    assert call(server + "/api/calibration", {"edge": "A", "profile": "300-card"})[0] == 409
+    assert call(url, {"device": device})[0] == 409
+    proceed.set()
+    job = wait_for_job(server, "scan")
+    assert (job["kind"], job["state"], job["problem"]) == ("inspection", "done", "Position readings unavailable")
+    data = call(server + "/api/calibration")[1]
+    assert data["inspections"][device]["latest"]["overscan"]
+    assert not data["runs"] and not data["sessions"] and call(server + "/api/jobs")[1]["work"] is None
+    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+
+
 def test_calibration_uses_the_scanner_lane_without_importing(server, library, monkeypatch):
     url = server + "/api/calibration"
     device = "epsonds:libusb:001:004"
@@ -912,6 +952,7 @@ def test_static_assets_and_traversal_guard(server):
         ("/static/js/home.js", "application/javascript"),
         ("/static/js/views.js", "application/javascript"),
         ("/static/js/detail.js", "application/javascript"),
+        ("/static/js/workbench.js", "application/javascript"),
         ("/static/js/calibration.js", "application/javascript"),
         ("/static/js/jobs.js", "application/javascript"),
     ):
@@ -942,11 +983,44 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     report = _load_page(server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
-                                 "js/calibration.js", "js/jobs.js"]
+                                 "js/workbench.js", "js/calibration.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
+
+
+def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    plugin = tmp_path / "test-plugin.so"
+    plugin.touch()
+    monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: {
+        "model": "FF-680W", "scanner_id": None, "speeds": ["fast"], "overscan": False,
+        "positions": {key: card_driver._position(b"", b"") for key in ("front", "back", "origin")},
+        "warning": "",
+    })
+    device = "epsonds:net:127.0.0.1"
+    calibration.inspect_hardware(library, device)
+    # A saved A pass loads before scanner discovery. Reconnecting must keep its
+    # speed and offer B, even if the first request saw no connected device.
+    data = call(server + "/api/calibration")[1]
+    stamp = data["inspections"][device]["latest"]["checked_at"]
+    session = "a" * 32
+    data.update(session=session, sessions=[{"id": session, "started": stamp, "device": device}],
+                runs=[{"session": session, "id": "b" * 32, "captured": stamp, "profile": "300-native-fast",
+                       "edge": "A", "issues": [], "usable": True, "pages": []}])
+    history = tmp_path / "history.json"
+    history.write_text(json.dumps(data))
+    report = _load_page(server, tmp_path, "--inspection", str(history))
+    assert not report["errors"]
+    inspection = report["inspection"]
+    assert inspection["offline"] and inspection["blocked"]
+    assert inspection["posts"] == [["/api/calibration/inspect", {"device": device}]]
+    assert inspection["choices"] == ["default", "fast"]
+    assert "Fast" in inspection["choice"] and "Edge B" in inspection["choice"]
+    assert inspection["progress"] == "1 of 4 completed"
 
 
 def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):
@@ -1114,6 +1188,83 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert call(server + "/api/card/box01-9999/boundary")[0] == 404
     back.unlink()
     assert call(url + "?side=back")[0] == 404
+
+
+def test_tilted_centering_guides_match_the_print_frame_on_the_scan(server, library):
+    columns, rows = app.read_catalogue(library)
+    front = library / rows[0]["front_file"]
+    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
+    tilted = scan.rotate(-3.2, Image.Resampling.BICUBIC, expand=True, fillcolor=(198, 207, 215))
+    tilted.save(front, dpi=(300, 300), quality=95)
+    rows[0].update(note="")
+    app.write_catalogue(library, columns, rows)
+    url = server + "/api/card/box01-0001"
+    status, geom = call(url + "/inspect")
+    assert status == 200 and geom["measured"]
+    assert geom["left_ratio"] == pytest.approx(37.5, abs=1)
+    assert (geom["width"], geom["height"]) == tilted.size
+    assert geom["alignment"]["width"] == pytest.approx(750, abs=1)
+    a, c, b, d, u, v = geom["alignment"]["matrix"]
+    left, top = geom["left"], geom["top"]
+    projected = [a * left + b * top + u, c * left + d * top + v]
+    view = call(url + "/boundary")[1]
+    assert view["deskewed"] and view["print_path"][0] == pytest.approx(projected, abs=0.8)
+
+
+def test_boundary_reviews_follow_the_image_and_preserve_the_library(server, library):
+    url = server + "/api/card/box01-0001/boundary"
+    columns, rows = app.read_catalogue(library)
+    front = library / rows[0]["front_file"]
+    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
+    scan.save(front, dpi=(300, 300), quality=95)
+    rows[0].update(note="", own_grade="8", condition_grade="7")
+    app.write_catalogue(library, columns, rows)
+    before = [(p, p.read_bytes()) for p in (library / "cards.csv", front, library / rows[0]["back_file"])]
+    status, view = call(url)
+    assert status == 200 and view["review"] is None and view["comparison"] is None
+    digest = hashlib.sha256(front.read_bytes()).hexdigest()
+    assert view["image_sha256"] == digest
+    x, y = view["corners"]["tl"]["point"]
+    labels = {"tl": [round(x + 3, 2), round(y + 4, 2)], "br": None}
+    request = {"side": "front", "labels": labels, "revision": None, "image_sha256": digest}
+    status, saved = call(url, request)
+    assert status == 200 and saved["labels"] == labels
+    review_file, = (library / "boundary-reviews").glob("*.json")
+    assert json.loads(review_file.read_text()) == saved
+    status, view = call(url)
+    assert status == 200 and view["review"] == saved
+    assert view["comparison"] == {"distance_px": {"tl": 5}, "missed": [], "unexpected": ["br"]}
+    assert call(url + "?side=back")[1]["review"] is None
+    assert call(url, request)[0] == 409
+    request.update(revision=saved["revision"], labels={"tl": None})
+    status, updated = call(url, request)
+    assert status == 200 and saved["revision"] != updated["revision"]
+    assert all(p.read_bytes() == original for p, original in before)
+    # Replacing the image under the same name cannot transfer annotations.
+    request["revision"] = updated["revision"]
+    make_card((10, 50, 90)).save(front, quality=95)
+    assert call(url, request)[0] == 409
+    assert call(url)[1]["review"] is None
+    assert call(server + "/image/" + rows[0]["front_file"] + "?sha256=" + digest)[0] == 409
+    assert json.loads(review_file.read_text()) == updated
+
+
+def test_boundary_reviews_reject_invalid_marks_and_count_missed_tips(server, library, tmp_path):
+    url = server + "/api/card/box01-0001/boundary"
+    view = call(url)[1]
+    request = {"side": "front", "image_sha256": view["image_sha256"], "revision": None, "labels": {"tl": [1, 1]}}
+    for bad in ({"side": "left"}, {"image": "file"}, {"labels": {"top": None}}, {"labels": [1, 2]},
+                {"labels": {"tl": [True, 5]}}, {"labels": {"tl": [-1, 5]}}, {"labels": {"br": [1, 1]}},
+                {"labels": {"tl": [374.999, 5]}}, {"labels": {"tl": [1]}}, {"labels": {"br": [751, 1050]}}):
+        assert call(url, request | bad)[0] == 400
+    assert call(url, request | {"side": "back"})[0] == 409
+    folder = library / "boundary-reviews"
+    assert not folder.exists()
+    folder.symlink_to(tmp_path, target_is_directory=True)
+    assert call(url, request)[0] == 400
+    folder.unlink()
+    assert call(url, request)[0] == 200
+    assert call(url)[1]["comparison"] == {"distance_px": {}, "missed": ["tl"], "unexpected": []}
 
 
 def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):

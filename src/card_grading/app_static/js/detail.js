@@ -281,19 +281,21 @@ function drawOverlay(data, card) {
     hud.classList.add("on");
     return;
   }
-  const w = Number(data.width), hgt = Number(data.height);
+  const w = Number(data.alignment?.width ?? data.width), hgt = Number(data.alignment?.height ?? data.height);
   const l = Number(data.left) || 0, r = Number(data.right) || 0;
   const t = Number(data.top) || 0, b = Number(data.bottom) || 0;
   const iw = Math.max(0, w - l - r), ih = Math.max(0, hgt - t - b);
   const strokeW = Math.max(2, Math.round(Math.min(w, hgt) * 0.0045));
   const dash = `${strokeW * 3} ${strokeW * 2}`;
 
-  svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
+  svg.setAttribute("viewBox", `0 0 ${data.width} ${data.height}`);
   svg.setAttribute("preserveAspectRatio", "none");
+  const guides = svgEl("g", data.alignment ? { transform: "matrix(" + data.alignment.matrix.join(" ") + ")" } : {});
+  svg.append(guides);
 
   // Translucent emerald tint over detected outer borders
   const borderFill = "rgba(62, 207, 154, 0.22)";
-  svg.append(
+  guides.append(
     svgEl("rect", { x: 0, y: 0, width: w, height: t, fill: borderFill }),
     svgEl("rect", { x: 0, y: hgt - b, width: w, height: b, fill: borderFill }),
     svgEl("rect", { x: 0, y: t, width: l, height: ih, fill: borderFill }),
@@ -368,6 +370,20 @@ function boundarySummary(data) {
     const edge = data.cut_edge;
     notes.push(`${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Rescan with the opposite edge first.`);
   }
+  if (data.tilt_deg != null) {
+    const correction = Math.round(-data.tilt_deg * 100) / 100;
+    notes.push(data.deskewed ? `Measured after a ${correction}° correction. Guides follow the original scan.`
+      : `Try a ${correction}° correction in the workbench. Too little backing for an automatic crop.`);
+  }
+  if (data.comparison) {
+    const { missed, unexpected, distance_px: distances } = data.comparison;
+    const offsets = Object.values(distances);
+    const summary = [];
+    if (missed.length) summary.push(missed.length + " missed");
+    if (unexpected.length) summary.push(unexpected.length + " marked as not visible but detected");
+    if (offsets.length) summary.push("Largest offset " + Math.max(...offsets) + " px");
+    if (summary.length) notes.push(summary.join(" · "));
+  }
   if (!Object.values(data.edges).some(paths => paths.length)) {
     notes.push(data.corners.tl.reason === "too_small" ? "Scan too small for inspection." :
       "No clear outline. Leave some scanner backing visible around the card.");
@@ -403,6 +419,10 @@ async function loadBoundary(card, key) {
   }
   wrap.append(boundaryGuide(data));
   info.replaceChildren(...boundarySummary(data));
+  const reviewed = Object.keys(data.review?.labels || {}).length;
+  info.append(h("button", { type: "button", id: "open-workbench", className: "small",
+    onclick: () => openWorkbench(card, key, data) },
+    "Boundary workbench" + (reviewed ? " · " + reviewed + "/4 reviewed" : " · Review & straighten")));
   renderLoupe(card);
   const media = $("lightbox-media");
   if ($("lightbox").open && media.dataset.key === key) mountLightboxGuides(data, media.dataset.corner);

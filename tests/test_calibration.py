@@ -62,6 +62,15 @@ def test_sloping_edge_and_tight_crop_are_distinguished(tmp_path, monkeypatch):
     assert result["status"] == "crop" and result["saved"]["mm"] == 0
 
 
+@pytest.mark.parametrize("full,dpi", [(False, 300), (True, 600)])
+def test_all_raw_margins_exclude_padded_rows(tmp_path, full, dpi):
+    path = page(tmp_path / "page_0001.tif", gap=12, full=full, dpi=dpi)
+    result, _ = calibration._page(path, 1, dpi)
+    side = (result["pixels"][0] - round(dpi * 3.5)) / 2
+    for edge, pixels in {"leading": 12, "trailing": 28, "left": side, "right": side}.items():
+        assert result["margins_mm"][edge] == pytest.approx(pixels * 25.4 / dpi, abs=0.001)
+
+
 def test_blank_pretrimmed_and_wrong_dpi_have_no_invented_measurements(tmp_path):
     path = tmp_path / "page_0001.tif"
     for size, dpi in [((1296, 1181), 300), ((1050, 750), 300), ((1296, 1181), 600)]:
@@ -150,6 +159,69 @@ def test_optional_card_driver_history_and_missing_confirmation(tmp_path, monkeyp
     assert not history["card_driver"] and history["runs"][0]["id"] == report["id"]
     assert "300-overscan" in {p["id"] for p in history["profiles"]}
     assert not calibration.available("300-overscan")
+
+
+def _check(serial="unit1", value=b"d000", speeds=(), overscan=True):
+    return {"model": "FF-680W", "scanner_id": serial, "speeds": list(speeds), "overscan": overscan,
+            "positions": {key: card_driver._position(b"d-20d030", value) for key in ("front", "back", "origin")},
+            "warning": ""}
+
+
+def test_hardware_history_keeps_original_positions_by_device_identity(tmp_path, monkeypatch):
+    network = "epsonds:net:127.0.0.1"
+    replies = iter([_check(value=b""), _check(), _check(value=b"d-05"), _check("other"), _check(None)])
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: next(replies))
+    calibration.inspect_hardware(tmp_path, DEVICE)
+    assert calibration.history(tmp_path)["inspections"][DEVICE]["baseline"] is None
+    original = calibration.inspect_hardware(tmp_path, DEVICE)
+    latest = calibration.inspect_hardware(tmp_path, network)
+    assert calibration.history(tmp_path)["inspections"][network] == {"baseline": original, "latest": latest}
+    replacement = calibration.inspect_hardware(tmp_path, DEVICE)
+    assert calibration.history(tmp_path)["inspections"][DEVICE]["baseline"] == replacement
+    calibration.inspect_hardware(tmp_path, network)
+    folder = tmp_path / "calibration" / "hardware"
+    assert len(list(folder.glob("*.json"))) == 5
+    (folder / ("a" * 32 + ".json")).write_text("broken")
+    (folder / ("b" * 32 + ".json")).symlink_to(folder / (original["id"] + ".json"))
+    data = calibration.history(tmp_path)
+    assert data["inspections"][network]["baseline"] is None and not data["runs"] and not data["sessions"]
+    assert json.loads((folder / (original["id"] + ".json")).read_text()) == original
+    assert not (tmp_path / "cards.csv").exists()
+
+
+def test_calibration_speeds_require_matching_check_and_separate_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "backend.so")
+    card_driver.PLUGIN.touch()
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: _check(speeds=["fast"], overscan=False))
+    calls = []
+
+    def scanner(folder, **options):
+        calls.append(options["card_speed"])
+        (folder / "sane.json").write_text(json.dumps({
+            "backend": "epsonds-card-v1", "mode": "native", "overscan_requested": False, "speed": calls[-1],
+            "pages": [{"expected_lines": 1182, "received_lines": 1182}] * 2,
+        }))
+        return [page(folder / f"page_{n:04d}.tif", turn=len(calls) > 1, seed=50 + n) for n in (1, 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    with pytest.raises(capture.CaptureError, match="feed speeds"):
+        calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE)
+    report = calibration.inspect_hardware(tmp_path, DEVICE)
+    for profile, selected in [("300-native-slow", DEVICE), ("300-native-fast", "epsonds:net:127.0.0.1"),
+                              ("300-overscan-fast", DEVICE)]:
+        with pytest.raises(capture.CaptureError):
+            calibration.scan_pass(tmp_path, "new", profile, "A", selected)
+    assert not calls
+    profiles = {p["id"] for p in calibration.history(tmp_path)["profiles"]}
+    assert "300-native-fast" in profiles and "300-native-slow" not in profiles
+    first = calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE)
+    assert first["inspection_id"] == report["id"]
+    calibration.scan_pass(tmp_path, first["session"], "300-native", "B", DEVICE)
+    assert not calibration.history(tmp_path)["comparison"]["pairs"]
+    calibration.scan_pass(tmp_path, first["session"], "300-native-fast", "B", DEVICE)
+    assert calls == ["fast", "default", "fast"]
+    pair, = calibration.history(tmp_path)["comparison"]["pairs"]
+    assert pair["profile"] == "300-native-fast"
 
 
 def test_comparison_requires_both_directions_and_does_not_break_ties():

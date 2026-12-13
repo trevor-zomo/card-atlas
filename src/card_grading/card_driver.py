@@ -1,10 +1,12 @@
-"""Private FF-680W calibration driver. Receive one duplex pair before SANE's page padding."""
+"""Private FF-680W driver for read-only inspection and single-card calibration."""
 
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import io
 import json
+import re
 import time
 from pathlib import Path
 
@@ -12,9 +14,91 @@ from PIL import Image
 
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
 MODES = ("native", "overscan")
+SPEEDS = {"fast": 1, "slow": 2}
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
+
+
+def selected_device(device: object) -> bool:
+    """Private calls must name an endpoint. Never let SANE pick a default device."""
+    return isinstance(device, str) and re.fullmatch(r"epsonds:(?:libusb|net):\S+", device) is not None
+
+
+class _Positions(ctypes.Structure):
+    _fields_ = [(key, ctypes.c_char * 32) for key in ("front", "back", "origin")]
+
+
+class _Inspection(ctypes.Structure):
+    _fields_ = [(key, ctypes.c_int) for key in (
+        "duplex", "overscan", "fast", "slow", "prefeed", "size_x", "size_y", "stage"
+    )] + [("serial", ctypes.c_char * 64), ("ranges", _Positions), ("current", _Positions)]
+
+
+_NUMBER = re.compile(rb"d(?:[0-9]{3}|-[0-9]{2})|i(?:[0-9]{7}|-[0-9]{6})|x[0-9A-Fa-f]{7}")
+
+
+def _numbers(encoded: bytes, count: int) -> list[int]:
+    """Only complete ESC/I-2 fields count. A missing reading must never become zero."""
+    numbers = []
+    for _ in range(count):
+        token = _NUMBER.match(encoded)
+        if not token:
+            raise ValueError("Invalid scanner position")
+        numbers.append(int(token[0][1:], 16 if encoded.startswith(b"x") else 10))
+        encoded = encoded[token.end():]
+    if encoded:
+        raise ValueError("Unexpected scanner position data")
+    return numbers
+
+
+def _position(limits: bytes, value: bytes) -> dict:
+    # Keep Epson's signed device codes. Neither time nor a distance unit can
+    # be inferred from an integer alone. Report partial readings explicitly.
+    result = {"range": None, "current": None, "status": "unreported"}
+    try:
+        if limits:
+            low, high = _numbers(limits.removeprefix(b"RANG"), 2)
+            if low > high:
+                raise ValueError("Inverted range")
+            result["range"] = [low, high]
+        if value:
+            current, = _numbers(value, 1)
+            if limits and not low <= current <= high:
+                raise ValueError("Reading outside reported range")
+            result["current"] = current
+    except ValueError:
+        result["status"] = "invalid"
+    else:
+        if limits or value:
+            result["status"] = "reported" if limits and value else "partial"
+    return result
+
+
+def inspect_device(lib, handle) -> dict:
+    """Read only the selected device. A failed maintenance query leaves scan flags intact."""
+    inspect = lib.sane_epsonds_card_inspect_v1
+    inspect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inspection)]
+    inspect.restype = ctypes.c_int
+    data = _Inspection()
+    rc = inspect(handle, ctypes.byref(data))
+    if data.stage == 0:
+        raise RuntimeError("Could not verify the FF-680W or close its inspection session")
+    problems = {1: "Scanner declined the maintenance connection.", 2: "Maintenance information unavailable.",
+                3: "Could not read position ranges.", 4: "Could not read the current positions."}
+    positions = {key: _position(getattr(data.ranges, key) if data.stage >= 4 else b"",
+                                getattr(data.current, key) if data.stage == 5 else b"")
+                 for key, _ in _Positions._fields_}
+    return {
+        "model": "FF-680W", "backend": "epsonds-card-v1",
+        "scanner_id": hashlib.sha256(data.serial).hexdigest()[:16] if data.serial.strip() else None,
+        "duplex": bool(data.duplex), "overscan": bool(data.overscan), "auto_prefeed": bool(data.prefeed),
+        "overscan_size_mm": ([round(n * 0.254, 3) for n in (data.size_x, data.size_y)]
+                             if min(data.size_x, data.size_y) >= 0 else None),
+        "speeds": [name for name in SPEEDS if getattr(data, name)],
+        "positions": positions, "position_units": "device codes",
+        "warning": problems.get(data.stage, "Maintenance data unavailable.") if rc else "",
+    }
 
 
 class _Chunk(ctypes.Structure):
@@ -25,7 +109,7 @@ class _Chunk(ctypes.Structure):
     ]
 
 
-def prepare(lib, handle, mode: str, settings: dict) -> dict:
+def prepare(lib, handle, mode: str, settings: dict, speed: str = "default") -> dict:
     """Check the scanner's CAPA response before sane_start can feed a card."""
     if mode not in MODES or any(settings.get(k) != v for k, v in (
             ("tl-x", 0), ("tl-y", 0), ("br-x", 110), ("br-y", 100))):
@@ -40,8 +124,14 @@ def prepare(lib, handle, mode: str, settings: dict) -> dict:
         raise RuntimeError("The card driver needs an FF-680W in duplex color at 300 or 600 dpi with crop and skew off")
     if overscan and not supported:
         raise RuntimeError("This scanner does not advertise ADF overscan. No feed started. Choose Card native.")
+    if speed != "default":
+        set_speed = lib.sane_epsonds_card_speed_v1
+        set_speed.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        set_speed.restype = ctypes.c_int
+        if speed not in SPEEDS or set_speed(handle, SPEEDS[speed]):
+            raise RuntimeError("This scanner does not advertise the selected feed speed. No feed started.")
     return {"backend": "epsonds-card-v1", "mode": mode, "overscan_advertised": bool(supported),
-            "overscan_requested": overscan, "settings": settings, "pages": [None, None]}
+            "overscan_requested": overscan, "speed": speed, "settings": settings, "pages": [None, None]}
 
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int) -> Image.Image:

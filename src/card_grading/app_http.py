@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -69,6 +70,7 @@ def make_handler(app: CardApp, check_host: bool = True,
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/calibration": app.calibrate,
+             "/api/calibration/inspect": app.inspect_scanner,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
              "/api/cancel": lambda options: app.cancel(str(options.get("lane") or "")),
              "/api/prices": app.prices, "/api/prices/import": app.import_prices_csv,
@@ -246,6 +248,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                             raise ApiError("w: a positive width")
                         width = min(parsed, 2000)
                     body, tag = app.image(urllib.parse.unquote(url.path[len("/image/"):]), width)
+                    digest = urllib.parse.parse_qs(url.query).get("sha256", [None])[0]
+                    if digest and hashlib.sha256(body).hexdigest() != digest:
+                        raise ApiError("The scan changed. Reopen the workbench.", HTTPStatus.CONFLICT)
                     self._send_jpeg_etag(body, tag)
                 else:
                     raise ApiError("Not found", HTTPStatus.NOT_FOUND)
@@ -261,7 +266,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
-                card = re.fullmatch(r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete)?", path)
+                card = re.fullmatch(
+                    r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete|/boundary)?", path)
                 if path == "/api/session":
                     expires = str(int(time.time()) + session_seconds)
                     cookie = (f"cards_session={expires}.{self._signature(expires)}; Path=/; "
@@ -269,6 +275,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                     if self.headers.get("Origin", "").startswith("https://"):
                         cookie += "; Secure"
                     self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
+                elif card and card.group(2) == "/boundary":
+                    self._json(app.save_boundary_review(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/swap":
                     self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/measure":
@@ -311,7 +319,7 @@ def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT
     card_app = CardApp(library, url, grader_url=grader_url)
 
     class Server(ThreadingHTTPServer):
-        # Browsers request the stylesheet and six scripts together. The default backlog
+        # Browsers request the stylesheet and scripts together. The default backlog
         # of five can drop the calibration and jobs scripts during a local page load.
         request_queue_size = 32
 

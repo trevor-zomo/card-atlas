@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
@@ -81,6 +81,25 @@ def test_image_of_exactly_one_card_is_only_turned_upright():
 
     without_resolution = make_card((200, 40, 40), size=(500, 700))
     assert capture.isolate_card(without_resolution) == (without_resolution, "")
+
+
+@pytest.mark.parametrize("angle", [-0.8, 0.8])
+@pytest.mark.parametrize("sideways", [True, False])
+def test_already_card_sized_feeder_image_is_levelled_without_changing_the_input(angle, sideways):
+    card = make_card((40, 160, 60))
+    scan = ImageOps.expand(card, 16, fill=BACKING).rotate(angle, Image.Resampling.BICUBIC, fillcolor=BACKING)
+    if sideways:
+        scan = scan.transpose(Image.Transpose.ROTATE_90)
+    scan.info["dpi"] = (300, 300)
+    before = scan.tobytes()
+    result, note = capture.isolate_card(scan)
+    assert note == "" and capture.size_of(result, 300) == "standard"
+    assert result.size == pytest.approx((758, 1058), abs=1)
+    assert scan.tobytes() == before
+    for y in (100, result.height // 2, result.height - 100):
+        assert result.getpixel((0, y)) == pytest.approx(BACKING, abs=10)
+        assert result.getpixel((42, y))[0] > 200
+        assert result.getpixel((46, y))[0] < 100
 
 
 def test_card_with_scanner_background_around_it_is_cropped_and_straightened():

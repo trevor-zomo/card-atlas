@@ -126,7 +126,8 @@ function gate() {
   $("import").disabled = scanBusy;
   for (const button of document.querySelectorAll("#failedlist button.primary")) button.disabled = scanBusy;
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
-  $("scanhint").textContent = scanBusy && lanes.scan.kind === "calibration" ? "Calibration is using the feeder. Test scans stay outside the catalogue."
+  $("scanhint").textContent = scanBusy && lanes.scan.kind === "inspection" ? "Reading scanner settings. Leave the feeder empty."
+    : scanBusy && lanes.scan.kind === "calibration" ? "Calibration is using the feeder. Test scans stay outside the catalogue."
     : scanBusy ? "This stack is labelled and scored behind the scenes once it is in: no need to wait for that."
     : workBusy && lanes.work.kind === "pipeline" ? "The last stack is still being labelled and scored. Load the next one and scan: it does not have to wait."
     : "Cards are labelled and scored behind the scenes, so stacks can go through one after the other.";
@@ -368,6 +369,7 @@ for (const input of document.querySelectorAll("#detail [data-field]"))
   input.addEventListener("change", () => { const card = current(); if (card && (card[input.dataset.field] || "") !== input.value.trim()) save({ [input.dataset.field]: input.value }); });
 
 document.addEventListener("keydown", event => {
+  if ($("boundary-workbench").open) return;
   if ($("lightbox").open) {
     if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(lbZoom + 0.5); }
     else if (event.key === "-") { event.preventDefault(); setLightboxZoom(lbZoom - 0.5); }
