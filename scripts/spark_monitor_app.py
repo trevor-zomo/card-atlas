@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import html as html_lib
 import json
+import math
 import os
 import re
 import subprocess
@@ -581,23 +582,122 @@ def _is_high_freq_tag(tag: str) -> bool:
     return tag in HIGH_FREQ_EXACT or tag.startswith(HIGH_FREQ_PREFIXES)
 
 
+# The v7 queue runs two ranks with four cards per microbatch and two accumulation steps.
+V7_STAGES = ("convnext", "dino_control", "dino_pairs")
+V7_BATCH = 16
+V7_STEPS = 3768
+V7_EPOCHS = 8
+V7_RUN = re.compile(r"v7-[0-9]{8}-[0-9]{4}")
+
+
+def _v7_progress(series, container, now):
+    """Use update numbers for progress. Validation and epoch losses use a different step axis."""
+    loss = series.get("train/loss") or []
+    validation = series.get("val/mae") or []
+    completed = min(validation[-1]["step"], V7_EPOCHS) if validation else 0
+    total = V7_STEPS * V7_EPOCHS
+    step = min(total, max(completed * V7_STEPS, loss[-1]["step"] if loss else 0))
+    epoch = min(V7_EPOCHS, max(completed + 1, math.ceil(step / V7_STEPS)))
+    last = max((pts[-1]["wall"] for pts in series.values() if pts), default=None)
+    running = container.get("state") == "running"
+    if container.get("status", "").startswith("Exited (0)") and completed == V7_EPOCHS:
+        state = "Complete"
+    elif container and not running:
+        state = "Stopped"
+    elif not running:
+        state = "History" if series else "Queued"
+    elif last is None:
+        state = "Starting"
+    elif completed == V7_EPOCHS:
+        state = "Finishing"
+    elif 150 < now - last <= 1800 and 0 <= epoch * V7_STEPS - step < 25:
+        state = "Awaiting validation"
+    elif now - last > 300:
+        state = "No recent metrics"
+    else:
+        state = "Training"
+
+    # Measure recent throughput within one epoch. Never bridge a validation pause or an idle run.
+    rate = None
+    if state == "Training" and len(loss) > 1 and now - loss[-1]["wall"] <= 300:
+        window = [pt for pt in loss[-6:] if pt["step"] > (epoch - 1) * V7_STEPS]
+        for i in range(len(window) - 1, 0, -1):
+            if window[i]["wall"] - window[i - 1]["wall"] > 300:
+                window = window[i:]
+                break
+        if len(window) > 1:
+            duration = window[-1]["wall"] - window[0]["wall"]
+            delta = window[-1]["step"] - window[0]["step"]
+            if duration > 0 and delta > 0:
+                rate = V7_BATCH * delta / duration
+    return {
+        "status": state, "epoch": epoch, "step": step, "last_event": last,
+        "cards_per_second": round(rate, 3) if rate else None,
+        "next_validation": loss[-1]["wall"] + (epoch * V7_STEPS - step) * V7_BATCH / rate if rate else None,
+    }
+
+
+def _v7_snapshot(root, runs, containers, sessions, now):
+    """Read queue state locally. Only rank zero on Spark 2 writes TensorBoard events."""
+    by_name = {c["name"]: c for c in containers}
+    ids = {key.split("/")[0] for key in runs} | set(sessions)
+    ids.update(c.removeprefix("card-").rsplit("-", 1)[0] for c in by_name if c.startswith("card-v7-"))
+    trials = {}
+    queues = {}
+    focus = None
+    for run in sorted(k for k in ids if V7_RUN.fullmatch(k)):
+        tail = _read_tail_lines(root / "runs" / run / "queue.log", limit=40)
+        active = run in sessions
+        complete = any("V7 runs and evaluation complete" in line for line in tail)
+        finished = []
+        for stage in V7_STAGES:
+            name = f"{run}/{stage}"
+            container = by_name.get(f"card-{run}-{stage}", {})
+            progress = _v7_progress(runs.get(name, {}), container, now)
+            if container.get("state") == "running":
+                focus = name
+            elif complete or any(line.endswith(f"Finished {stage}") for line in tail):
+                progress.update(status="Complete", step=V7_STEPS * V7_EPOCHS, epoch=V7_EPOCHS)
+            elif progress["status"] == "Queued" and not active:
+                progress["status"] = "Not started"
+            if progress["status"] == "Complete":
+                finished.append(stage)
+            trials[name] = progress
+        evaluating = len(finished) == len(V7_STAGES) and active
+        if active and not focus:
+            focus = next((f"{run}/{s}" for s in V7_STAGES if s not in finished), f"{run}/{V7_STAGES[-1]}")
+        evaluation = "Queued" if active else "Not started"
+        if complete:
+            evaluation = "Complete"
+        elif evaluating:
+            evaluation = "Running"
+        elif len(finished) == len(V7_STAGES):
+            evaluation = "Check logs"
+        queues[run] = {"active": active, "evaluation": evaluation}
+    return {
+        "focus": focus, "trials": trials, "queues": queues,
+        "epochs": V7_EPOCHS, "steps_per_epoch": V7_STEPS, "batch": V7_BATCH,
+    }
+
+
 def _downsample_points(raw_pts: list[Any], max_points: int = 120) -> list[dict[str, Any]]:
     formatted: list[dict[str, Any]] = []
     for pt in raw_pts:
         if not isinstance(pt, (list, tuple)) or len(pt) < 3:
             continue
-        formatted.append(
-            {
-                "wall": round(float(pt[0]), 1),
-                "step": int(pt[1]),
-                "val": round(float(pt[2]), 4),
-            }
-        )
+        try:
+            wall, step, value = float(pt[0]), int(pt[1]), float(pt[2])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(wall) and math.isfinite(value):
+            formatted.append({"wall": round(wall, 1), "step": step, "val": float(f"{value:.7g}")})
     n = len(formatted)
     if n <= max_points or max_points < 2:
         return formatted
-    indices = sorted({int(i * (n - 1) / (max_points - 1)) for i in range(max_points)})
-    return [formatted[i] for i in indices]
+    # Retain the most recent updates at full resolution for the rate calculation.
+    tail = min(6, max_points - 1)
+    indices = [i * (n - tail) // (max_points - tail) for i in range(max_points - tail)]
+    return [formatted[i] for i in indices] + formatted[-tail:]
 
 
 def fetch_tensorboard_state(tb_urls: list[str], spark2_exporter_url: str) -> dict[str, Any]:
@@ -631,7 +731,11 @@ def fetch_tensorboard_state(tb_urls: list[str], spark2_exporter_url: str) -> dic
         def load_one(item: tuple[str, str]) -> tuple[str, str, list[dict[str, Any]]]:
             run, tag = item
             q = urllib.parse.urlencode({"run": run, "tag": tag})
-            pts = _fetch_json(f"{active_tb_url}/data/plugin/scalars/scalars?{q}", timeout=5.0)
+            try:
+                pts = _fetch_json(f"{active_tb_url}/data/plugin/scalars/scalars?{q}", timeout=5.0)
+            except (OSError, ValueError):
+                warnings.append(f"Unavailable metric: {run}/{tag}")
+                return run, tag, []
             max_pts = 120 if _is_high_freq_tag(tag) else 1000
             return run, tag, _downsample_points(pts if isinstance(pts, list) else [], max_points=max_pts)
 
@@ -923,6 +1027,9 @@ class MonitorState:
                 "poll_seconds": self.poll_seconds,
                 "tensorboard_active_url": tb_state["tb_active_url"],
                 "runs": tb_state["runs"],
+                "v7": _v7_snapshot(
+                    self.card_root, tb_state["runs"], local_state["containers"], local_state["tmux_sessions"], now
+                ),
                 "spark1_gpu": local_state["spark1_gpu"],
                 "spark2_gpu": tb_state["spark2_gpu"],
                 "gpu_history": gpu_history,
@@ -1480,6 +1587,95 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     color: var(--danger);
     font-weight: 700;
   }
+  .controls, #nav-tabs, #run-sel { min-width: 0; max-width: 100%; }
+  #nav-tabs, .run-table { overflow-x: auto; }
+  #nav-tabs .tab-btn { flex: none; white-space: nowrap; }
+  .run-table th, .run-table td { white-space: nowrap; }
+  .run-stale { display: none; }
+  .snapshot-old .run-stale, .run-notice {
+    display: block; font-size: 13px; padding: 8px 12px; background: var(--secondary);
+    border-left: 3px solid var(--warning); border-radius: 4px;
+  }
+  .run-summary { padding: 20px; }
+  .run-summary h1 { margin: 3px 0 0; font-size: clamp(21px, 3vw, 27px); letter-spacing: -.03em; }
+  .run-id { font: 12px var(--font-mono); color: var(--muted-foreground); overflow-wrap: anywhere; }
+  .run-state {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 20px;
+    background: var(--secondary); font-weight: 650; font-size: 12px;
+  }
+  .run-state .dot { background: currentColor; }
+  .run-state.current { color: var(--success); }
+  .run-state.quiet, .run-warn, .snapshot-old .run-state.current { color: var(--warning); }
+  .run-caption, .gpu-details {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 4px 10px;
+    flex-wrap: wrap; font-variant-numeric: tabular-nums;
+  }
+  .run-caption:not(.chart-sub) { margin-top: 18px; font-size: 13px; }
+  .run-summary progress {
+    display: block; width: 100%; height: 8px; margin: 8px 0; background: var(--secondary);
+    border-radius: 4px; border: 0; overflow: hidden; appearance: none; color: var(--chart-1);
+  }
+  .run-summary progress::-webkit-progress-bar { background: var(--secondary); }
+  .run-summary progress::-webkit-progress-value { background: var(--chart-1); border-radius: 4px; }
+  .run-summary progress::-moz-progress-bar { background: var(--chart-1); border-radius: 4px; }
+  .run-metrics { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 15px; }
+  .run-metrics .kpi-val { font-size: clamp(19px, 2.4vw, 25px); }
+  .run-queue {
+    display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 14px;
+    margin: 0; list-style: none; font-size: 13px;
+  }
+  .run-queue li { display: flex; gap: 10px; align-items: center; color: var(--muted-foreground); }
+  .run-queue .current, .run-queue .done { color: var(--foreground); }
+  .stage-num {
+    flex: none; display: grid; place-items: center; width: 27px; height: 27px;
+    border-radius: 50%; background: var(--secondary); font: 600 12px var(--font-mono);
+  }
+  .current .stage-num { background: var(--chart-1); color: white; }
+  .done .stage-num { color: var(--success); }
+  .run-queue .current .chart-sub { color: var(--info); }
+  .run-hardware, .run-chart { min-width: 0; }
+  .run-chart svg { display: block; height: auto; width: 100%; }
+  .gpu-row { padding: 10px 0; font-size: 13px; }
+  .gpu-row + .gpu-row { margin-top: 5px; padding-top: 15px; border-top: 1px solid var(--border); }
+  .gpu-reading { font: 650 15px var(--font-mono); }
+  .gpu-meter { height: 6px; background: var(--secondary); border-radius: 4px; }
+  .gpu-meter i { display: block; height: 100%; background: var(--chart-1); border-radius: inherit; }
+  .gpu-row + .gpu-row .gpu-meter i { background: var(--chart-2); }
+  .gpu-details { color: var(--muted-foreground); font-size: 12px; margin-top: 7px; }
+  .run-splits { margin: 14px 0; }
+  .run-splits strong { display: block; margin-top: 3px; font: 600 17px var(--font-mono); }
+  @media (max-width: 790px) {
+    .run-queue { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  }
+  @media (max-width: 660px) {
+    #nav-tabs { flex: 1 0 100%; flex-wrap: wrap; }
+    #nav-tabs .tab-btn { flex: 1 0 auto; min-height: 32px; padding: 5px 8px; }
+    .run-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .run-table tbody, .run-table .tbl { display: block; }
+    .run-table tr {
+      display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px;
+      padding: 10px 0; border-top: 1px solid var(--border);
+    }
+    .run-table td:first-child, .run-table td:nth-child(2) { grid-column: span 2; white-space: normal; }
+    .run-table td:first-child { font-weight: 650; }
+    .run-table td:nth-child(2) { color: var(--muted-foreground); text-align: right; }
+    .run-table .tbl td { border: 0; padding: 0; }
+    .run-table .tbl td.num { text-align: left; }
+    .run-table .num::before { content: attr(data-label); display: block; color: var(--muted-foreground);
+      font: 11px var(--font-sans); }
+  }
+  @media (max-width: 520px) {
+    .shell { padding: 10px; }
+    .run-summary, .run-queue, .topbar { padding: 12px; }
+    .run-queue { font-size: 12px; gap: 10px; }
+    .run-queue li { gap: 6px; }
+    .run-caption { align-items: flex-start; flex-direction: column; }
+    .stage-num { width: 21px; height: 21px; }
+    .run-metrics .kpi-label { font-size: 10px; letter-spacing: .025em; }
+    .controls { gap: 5px; }
+    .controls .btn, .controls .sel { padding: 6px; }
+    .run-chart svg text { font-size: 12px; }
+  }
 </style>
 </head>
 <body>
@@ -1523,7 +1719,10 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   const NS = "http://www.w3.org/2000/svg";
   const tip = document.getElementById("tip");
   let snap = null;
-  let activeTab = localStorage.getItem("spark_mon_tab") || "overview";
+  const requestedTab = new URLSearchParams(location.search).get("tab");
+  const knownTabs = Array.from(document.querySelectorAll("#nav-tabs [data-tab]"), b => b.dataset.tab);
+  let activeTab = knownTabs.includes(requestedTab) ? requestedTab : localStorage.getItem("spark_mon_tab");
+  if (!knownTabs.includes(activeTab)) activeTab = "overview";
   let selectedRun = localStorage.getItem("spark_mon_run") || "";
   function primaryRunName(runs) {
     let latest = "", lastWall = -1;
@@ -1536,8 +1735,8 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     }
     return latest;
   }
-  function chosenRun(runs) {
-    return selectedRun && Object.hasOwn(runs, selectedRun) ? selectedRun : primaryRunName(runs);
+  function chosenRun(runs, active = "") {
+    return selectedRun && Object.hasOwn(runs, selectedRun) ? selectedRun : active || primaryRunName(runs);
   }
   let poolMode = localStorage.getItem("spark_mon_pool") || "dual";
   let tempRange = localStorage.getItem("spark_mon_temp_range") || "ddp";
@@ -1548,6 +1747,8 @@ def build_index_html(tensorboard_browser_url: str) -> str:
   let liveFallbackTimer = null;
   let pollMs = Number(localStorage.getItem("spark_mon_poll") || "10") * 1000;
   let pollTimer = null;
+  let refreshFailed = false;
+  let fetching = false;
 
   function esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, c => ({
@@ -1654,6 +1855,9 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     btn.addEventListener("click", () => {
       activeTab = btn.dataset.tab;
       localStorage.setItem("spark_mon_tab", activeTab);
+      const url = new URL(location.href);
+      url.searchParams.set("tab", activeTab);
+      history.replaceState(null, "", url);
       document.querySelectorAll("#nav-tabs .tab-btn").forEach(
         b => b.classList.toggle("active", b === btn)
       );
@@ -1668,15 +1872,20 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     localStorage.setItem("spark_mon_poll", String(secs));
     pollMs = secs * 1000;
     schedulePoll();
+    updateLiveAge();
   });
   document.getElementById("btn-refresh").addEventListener("click", () => loadSnapshot(true));
 
   function updateLiveAge() {
-    if (!snap || !snap.updated_at) return;
+    if (!snap?.updated_at) return;
     const age = Math.max(0, Math.round(Date.now() / 1000 - snap.updated_at));
-    document.getElementById("live-text").textContent = "LIVE · " + age + "s ago";
-    document.getElementById("live-dot").style.background =
-      age > 45 ? "var(--warning)" : "var(--success)";
+    const stale = age > Math.max(45, pollMs / 1000 * 2);
+    const mode = refreshFailed ? "Offline" : !pollMs ? "Paused" : stale ? "Stale" : "Live";
+    document.getElementById("live-text").textContent = mode + " · " + age + "s ago";
+    const dot = document.getElementById("live-dot");
+    dot.style.background = mode === "Live" ? "var(--success)" : "var(--warning)";
+    dot.classList.toggle("pulse", mode === "Live");
+    document.body.classList.toggle("snapshot-old", stale || refreshFailed || !pollMs);
   }
   setInterval(updateLiveAge, 1000);
 
@@ -1685,22 +1894,33 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     if (pollMs > 0) pollTimer = setInterval(() => loadSnapshot(false), pollMs);
   }
   async function loadSnapshot(force) {
+    if (fetching) return;
+    fetching = true;
     try {
       const url = force ? "/api/snapshot?refresh=1" : "/api/snapshot";
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       snap = await res.json();
+      refreshFailed = false;
       updateLiveAge();
-      render();
+      const selector = document.activeElement;
+      if (selector?.id === "run-sel") {
+        selector.onblur = () => setTimeout(() => { if (selector.isConnected) render(); }, 0);
+      } else render();
     } catch (err) {
-      document.getElementById("live-text").textContent = "Error: " + err.message;
+      refreshFailed = true;
+      document.getElementById("live-text").textContent = "Refresh failed";
       document.getElementById("live-dot").style.background = "var(--danger)";
+      if (!snap) document.getElementById("app").textContent = "Dashboard unavailable. Retrying on refresh.";
+      console.warn("Dashboard refresh failed", err);
+    } finally {
+      fetching = false;
     }
   }
 
   function renderMultiLineChart(svgEl, seriesList, opts) {
     const W = opts.width || 400, H = opts.height || 180;
-    const pad = { l: 34, r: 14, t: 12, b: 22 };
+    const pad = { l: opts.scientific ? 52 : 34, r: 18, t: 12, b: 22 };
     const cw = W - pad.l - pad.r, ch = H - pad.t - pad.b;
     const allPts = seriesList.flatMap(s => s.pts || []);
     if (!allPts.length) {
@@ -1741,16 +1961,15 @@ def build_index_html(tensorboard_browser_url: str) -> str:
           fill: "var(--muted-foreground)", "font-size": 9.5,
           "font-family": "var(--font-mono)",
         },
-        tv.toFixed(opts.yDec ?? 1)
+        opts.scientific && tv ? tv.toExponential(1) : tv.toFixed(opts.yDec ?? 1)
       ));
     }
 
     const xSteps = Array.from(new Set(xs)).sort((a, b) => a - b);
-    const labelSteps = xSteps.length <= 12
+    const labelSteps = xSteps.length <= 6
       ? xSteps
-      : [xMin, Math.round((xMin + xMax) / 2), xMax];
-    labelSteps.forEach((st, idx) => {
-      if (xSteps.length > 8 && idx % 2 === 1 && idx !== labelSteps.length - 1) return;
+      : [xMin, xSteps[Math.floor(xSteps.length / 2)], xSteps.at(-1)];
+    labelSteps.forEach(st => {
       svgEl.appendChild(el(
         "text",
         {
@@ -1913,9 +2132,193 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     });
   }
 
+  const v7Names = {
+    convnext: "ConvNeXt V2 Large", dino_control: "DINOv2 control", dino_pairs: "DINOv2 ranking"
+  };
+
+  function v7Comparison(id) {
+    const rows = Object.entries(v7Names).map(([key, title]) => {
+      const name = id + "/" + key;
+      const series = snap.runs[name] || {};
+      const best = bestPt(series, "val/mae");
+      const score = tag => best ? fmtPct(ptAtStep(series, tag, best.step)?.val) : "—";
+      return `<tr><td>${title}</td><td>${esc(snap.v7.trials[name].status)}</td>
+        <td class="num" data-label="Epoch">${best?.step ?? "—"}</td>
+        <td class="num" data-label="MAE">${fmtNum(best?.val)}</td>
+        <td class="num" data-label="Exact">${score("val/exact_acc")}</td>
+        <td class="num" data-label="Within ±1">${score("val/within1_acc")}</td></tr>`;
+    });
+    return `<section class="card">
+      <div class="chart-head"><h2 class="chart-title">V7 validation results</h2>
+        <span class="chart-sub">${esc(id)} · ${fmtInt(snap.datasets.v7?.splits.val)} validation cards</span></div>
+      <div class="run-table"><table class="tbl">
+        <thead><tr><th>Model</th><th>Stage</th><th class="num">Best epoch</th>
+          <th class="num">MAE</th><th class="num">Exact</th><th class="num">Within ±1</th></tr></thead>
+        <tbody>${rows.join("")}</tbody></table></div>
+      <p class="kpi-sub">Each row uses the epoch with the lowest mean absolute grade error.
+        Validation runs at the end of each epoch. The test set stays reserved for final scoring.</p>
+    </section>`;
+  }
+
+  function gpuRow(number, gpu) {
+    const util = gpu.gpu_util;
+    const present = Number.isFinite(util);
+    const heat = gpu.sw_thermal_throttle || gpu.hw_thermal_throttle;
+    const temp = Number.isFinite(gpu.temp_c) ? Math.round(gpu.temp_c) + "°C" : "—";
+    return `<div class="gpu-row">
+      <div class="chart-head"><strong>Spark ${number}</strong>
+        <span class="gpu-reading">${present ? Math.round(util) + "%" : "Unavailable"}</span></div>
+      <div class="gpu-meter"><i style="width:${present ? Math.min(100, Math.max(0, util)) : 0}%"></i></div>
+      <div class="gpu-details"><span>${temp}</span><span>${fmtNum(gpu.power_w, 1)} W</span>
+        <span>${fmtInt(gpu.clock_mhz)} MHz</span>${heat ? '<strong class="run-warn">Throttling</strong>' : ""}
+      </div></div>`;
+  }
+
+  function v7Queue(id, stage) {
+    const queue = snap.v7.queues[id];
+    const stages = {...v7Names, evaluation: "Final evaluation"};
+    return Object.entries(stages).map(([key, label], i) => {
+      const status = key === "evaluation" ? queue.evaluation : snap.v7.trials[id + "/" + key].status;
+      const current = (key === stage && status !== "Complete") || status === "Running";
+      return `<li class="${current ? "current" : ""} ${status === "Complete" ? "done" : ""}">
+        <span class="stage-num">${status === "Complete" ? "✓" : i + 1}</span>
+        <div><strong>${label}</strong><div class="chart-sub">${esc(status)}</div></div></li>`;
+    }).join("");
+  }
+
+  function v7Metric(label, value, description) {
+    return `<div><div class="kpi-label">${label}</div><div class="kpi-val">${value}</div>
+      <div class="kpi-sub">${description}</div></div>`;
+  }
+
+  function renderV7(root, name, options = "") {
+    const [id, stage] = name.split("/");
+    const series = snap.runs[name] || {};
+    const {trials, epochs, steps_per_epoch: steps, batch} = snap.v7;
+    const trial = trials[name];
+    const active = name === snap.v7.focus;
+    const loss = lastPt(series, "train/loss");
+    const best = bestPt(series, "val/mae");
+    const total = steps * epochs;
+    const inEpoch = Math.max(0, trial.step - (trial.epoch - 1) * steps);
+    const next = active ? trial.next_validation : null;
+    const estimate = next && next > snap.updated_at
+      ? new Date(1000 * next).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : null;
+    const split = snap.datasets.v7?.splits || {};
+    const validation = best ? "Best at epoch " + best.step : active ? "After the first epoch" : "No validation logged";
+    const missing = !snap.tensorboard_active_url
+      ? "TensorBoard is unavailable. Training metrics will retry automatically."
+      : (snap.warnings || []).some(w => w.startsWith("Unavailable metric: " + name + "/"))
+        ? "Some training metrics are unavailable. The dashboard will retry automatically." : "";
+    const delayed = ["No recent metrics", "Stopped", "History"].includes(trial.status);
+    const tag = missing || delayed ? "quiet" : active ? "current" : "";
+    const showTime = trial.last_event ? fmtClock(trial.last_event, true) : "pending";
+    const stat = trial.status === "Complete" ? "All epochs validated"
+      : active ? "After step " + fmtInt(trial.epoch * steps) : "No live estimate";
+    const chart = (id, label) => `<svg id="${id}" viewBox="0 0 460 172" role="img" aria-label="${label}"></svg>`;
+    const learningRate = key => lastPt(series, key)?.val.toExponential(2) ?? "—";
+    const dataset = ["train", "val", "calibration", "test"].map((k, i) => {
+      const label = ["Training", "Validation", "Calibration", "Test"][i];
+      return `<div><span class="kpi-label">${label}</span><strong>${fmtInt(split[k])}</strong></div>`;
+    }).join("");
+    root.innerHTML = `
+      ${options ? `<div class="status-row">
+        <label for="run-sel">Training run</label><select class="sel" id="run-sel">${options}</select>
+      </div>` : ""}
+      <div class="run-stale">Snapshot updates are paused or delayed. Showing the last received training data.</div>
+      ${missing ? `<div class="run-notice" role="status">${missing}</div>` : ""}
+      <section class="card run-summary">
+        <div class="chart-head"><div>
+          <div class="run-id">${esc(id)} · ${esc(stage)}</div>
+          <h1>${v7Names[stage]}</h1>
+        </div><div class="run-state ${tag}"><span class="dot"></span>${esc(trial.status)}</div></div>
+        <div class="run-caption"><strong>Epoch ${trial.epoch} of ${epochs}</strong>
+          <span>${fmtInt(inEpoch)} / ${fmtInt(steps)} steps · ${fmtPct(inEpoch / steps)}</span></div>
+        <progress max="${steps}" value="${inEpoch}" aria-label="Epoch progress"></progress>
+        <div class="run-caption chart-sub">
+          <span>Model progress · ${fmtInt(trial.step)} / ${fmtInt(total)} steps (${fmtPct(trial.step / total)})</span>
+          <span>Last metric ${showTime}</span>
+        </div>
+        <div class="kpi-grid run-metrics">
+          ${v7Metric("Training loss", fmtNum(loss?.val, 4),
+            loss ? "At step " + fmtInt(loss.step) : "Waiting for a step")}
+          ${v7Metric("Cards / second", fmtNum(trial.cards_per_second, 2), "Batch of " + batch + " across both GPUs")}
+          ${v7Metric("Next validation", estimate ? "~" + estimate : "—", stat)}
+          ${v7Metric("Best validation MAE", fmtNum(best?.val), validation)}
+        </div>
+      </section>
+      <ol class="card run-queue" aria-label="Training queue">${v7Queue(id, stage)}</ol>
+      <div class="${options ? "two-col" : "two-col-asym"}">
+        <section class="card run-chart">
+          <div class="chart-head"><h2 class="chart-title">Training loss</h2>
+            <span class="chart-sub">Optimizer steps</span></div>
+          ${chart("run-loss", "Training loss by optimizer step")}
+        </section>
+        ${options ? `<section class="card run-chart"><h2 class="chart-title">Learning rates</h2>
+          <div class="legend"><span class="legend-item"><i class="swatch" style="background:var(--chart-1)"></i>
+            Backbone ${learningRate("train/lr_backbone")}</span>
+          <span class="legend-item"><i class="swatch" style="background:var(--chart-2)"></i>
+            Head ${learningRate("train/lr_head")}</span></div>
+          ${chart("run-lr", "Learning rates by optimizer step")}
+        </section>` : `<section class="card run-hardware">
+          <div class="chart-head"><h2 class="chart-title">GPU utilization</h2>
+            <button class="btn" id="run-thermal">Live thermals →</button></div>
+          <div id="v7-hardware"></div><div class="kpi-sub" id="ov-live-sub"></div></section>`}
+      </div>
+      ${options ? v7Comparison(id) : `<section class="card">
+        <div class="chart-head"><h2 class="chart-title">V7 dataset · ${fmtInt(snap.datasets.v7?.total)} cards</h2>
+          <button class="btn" id="run-details">Training details →</button></div>
+        <div class="kpi-grid run-splits">${dataset}</div>
+        <p class="kpi-sub">Free storage · Spark 1 ${fmtInt(snap.disk?.free_gb)} GiB
+          · Spark 2 ${fmtInt(snap.spark2_disk?.free_gb)} GiB</p>
+      </section>`}
+      ${best ? `<div class="two-col">
+        <section class="card"><div class="chart-title">Validation MAE by source</div>
+          <div class="legend" id="run-source-key"></div>
+          ${chart("run-source", "Validation error by epoch and card source")}</section>
+        <section class="card"><div class="chart-title">Latest validation MAE by grade</div>
+          <svg id="run-grade" viewBox="0 0 360 180" aria-label="Validation error by grade"></svg></section>
+      </div><section class="card"><div class="chart-title">Latest validation MAE by sport</div>
+        <div id="run-sports" class="sport-rows"></div></section>` : ""}
+    `;
+    const opts = {width: 460, height: 172, yDec: 2};
+    renderMultiLineChart(document.getElementById("run-loss"), [
+      {label: "Loss", color: "var(--chart-1)", pts: series["train/loss"] || []}
+    ], opts);
+    if (options) {
+      bindRunSelector();
+      renderMultiLineChart(document.getElementById("run-lr"), [
+        {label: "Backbone", color: "var(--chart-1)", pts: series["train/lr_backbone"] || []},
+        {label: "Head", color: "var(--chart-2)", pts: series["train/lr_head"] || []}
+      ], {...opts, scientific: true, yMin: 0});
+    } else {
+      updateLiveTelemetryUI();
+      document.getElementById("run-thermal").onclick = () => document.querySelector('[data-tab="thermals"]').click();
+      document.getElementById("run-details").onclick = () => {
+        selectedRun = "";
+        localStorage.removeItem("spark_mon_run");
+        document.querySelector('[data-tab="training"]').click();
+      };
+    }
+    if (best) {
+      const sources = Object.keys(series).filter(k => k.startsWith("val_source_mae/")).sort().map((k, i) => ({
+        label: k.split("/")[1].toUpperCase().replace(/^HS$/, "H&S"), color: `var(--chart-${i % 5 + 1})`,
+        pts: series[k]
+      }));
+      sources.push({label: "Overall", color: "var(--foreground)", pts: series["val/mae"]});
+      document.getElementById("run-source-key").innerHTML = sources.map(s =>
+        `<span class="legend-item"><i class="swatch" style="background:${s.color}"></i>${esc(s.label)}</span>`
+      ).join("");
+      renderMultiLineChart(document.getElementById("run-source"), sources, {...opts, xPrefix: "E", yMin: 0});
+      renderSimpleGradeBars(document.getElementById("run-grade"), series, "val_grade_mae/psa_");
+      renderSimpleSportBars(document.getElementById("run-sports"), series, "val_sport_mae/");
+    }
+  }
+
   function renderOverview(root) {
     const runs = snap.runs || {};
-    const priName = chosenRun(runs);
+    const priName = snap.v7?.focus || primaryRunName(runs);
+    if (snap.v7?.trials[priName]) return renderV7(root, priName);
     const priLabel = esc(priName || "No run");
     const v2 = runs[priName] || {};
     const v1 = runs.spark2_convnext_v2_ordinal || {};
@@ -2424,14 +2827,28 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     }).join("");
   }
 
+  function bindRunSelector() {
+    document.getElementById("run-sel").addEventListener("change", e => {
+      selectedRun = e.target.value;
+      localStorage.setItem("spark_mon_run", selectedRun);
+      render();
+    });
+  }
+
   function renderTraining(root) {
     const runs = snap.runs || {};
-    const runNames = Object.keys(runs);
+    const active = snap.v7?.focus;
+    const runNames = Object.keys(runs).sort((a, b) => b.localeCompare(a));
+    if (active && !runNames.includes(active)) runNames.unshift(active);
     if (!runNames.length) {
       root.innerHTML = '<div class="card empty">No TensorBoard runs detected yet.</div>';
       return;
     }
-    const displayedRun = chosenRun(runs);
+    const displayedRun = chosenRun(runs, active);
+    const runOpts = '<option value="">Follow latest run</option>' + runNames.map(
+      r => `<option value="${esc(r)}" ${r === selectedRun ? "selected" : ""}>${esc(r)}</option>`
+    ).join("");
+    if (snap.v7?.trials[displayedRun]) return renderV7(root, displayedRun, runOpts);
     const run = runs[displayedRun] || {};
     const pct = lastPt(run, "perf/progress_pct");
     const eta = lastPt(run, "perf/eta_min");
@@ -2454,9 +2871,6 @@ def build_index_html(tensorboard_browser_url: str) -> str:
         </div>
       </div>` : "";
 
-    const runOpts = '<option value="">Follow latest run</option>' + runNames.map(
-      r => `<option value="${esc(r)}" ${r === selectedRun ? "selected" : ""}>${esc(r)}</option>`
-    ).join("");
     const calTitle = hasCal ? "Loss, Brier &amp; Calibration" : "Train Loss &amp; Learning Rate";
     const calSub = testBrier ? "Calibrated Test Brier: " + fmtNum(testBrier.val, 3) : "Live curve";
     const calLegend = hasCal
@@ -2563,11 +2977,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
       </div>
     `;
 
-    document.getElementById("run-sel").addEventListener("change", e => {
-      selectedRun = e.target.value;
-      localStorage.setItem("spark_mon_run", selectedRun);
-      render();
-    });
+    bindRunSelector();
 
     const testMae = lastPt(run, "test/mae");
     renderMultiLineChart(
@@ -2791,6 +3201,7 @@ def build_index_html(tensorboard_browser_url: str) -> str:
 
   function renderH2H(root) {
     const runs = snap.runs || {};
+    const active = snap.v7?.focus || primaryRunName(runs);
     const qw = runs.spark1_qwen25vl_lora || {};
     const v1 = runs.spark2_convnext_v2_ordinal || {};
     const v2 = runs.spark2_convnext_v2_multisource || {};
@@ -2867,9 +3278,10 @@ def build_index_html(tensorboard_browser_url: str) -> str:
     }
 
     root.innerHTML = `
+      ${snap.v7?.trials[active] ? v7Comparison(active.split("/")[0]) : ""}
       <div class="card">
         <div class="chart-head">
-          <div class="chart-title">Model Progression &amp; Head-to-Head Scoreboard</div>
+          <div class="chart-title">Historical model results</div>
           <div class="chart-sub">v1 on 277-card test split · v2 on 792-card multi-source split</div>
         </div>
         <div style="overflow-x:auto;">
@@ -3293,12 +3705,24 @@ def build_index_html(tensorboard_browser_url: str) -> str:
       ? liveTel.spark2 : ((snap && snap.spark2_gpu) || {});
     const cardsHtml = liveCardsMarkup(s1, s2);
 
+    const v7Hardware = document.getElementById("v7-hardware");
+    if (v7Hardware) {
+      // The historical TensorBoard fallback may come from a previous training run.
+      const fresh = liveTel.updated_at && Date.now() / 1000 - liveTel.updated_at < 10;
+      const first = fresh ? liveTel.spark1 : snap.spark1_gpu;
+      const second = fresh ? liveTel.spark2 : snap.spark2_gpu;
+      v7Hardware.innerHTML = gpuRow(1, first || {}) +
+        gpuRow(2, second?.source === "tensorboard" ? {} : second || {});
+    }
     const ovStrip = document.getElementById("ov-live-strip");
     if (ovStrip) ovStrip.innerHTML = cardsHtml;
     const ovSub = document.getElementById("ov-live-sub");
     if (ovSub) {
       const ts = liveTel.updated_at ? fmtClock(liveTel.updated_at, true) : "—";
-      ovSub.textContent = (liveTel.connected ? "Streaming every " + (liveTel.interval_s || 2) + "s" : "Polling")
+      const lag = Date.now() / 1000 - liveTel.updated_at;
+      const feed = livePaused ? "Paused" : lag > 10 ? "Waiting for telemetry"
+        : liveTel.connected ? "Streaming every " + (liveTel.interval_s || 2) + "s" : "Polling";
+      ovSub.textContent = feed
         + " · Last tick " + ts + " · " + (liveTel.history || []).length + " pts";
     }
 

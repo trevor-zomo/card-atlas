@@ -24,11 +24,39 @@ let selectedRun = "";
 const runs = {"spark2_dinov2_v5_multisource": {loss:[{wall: 10}]}, "v7-123/convnext": {loss:[{wall: 20}]}};
 assert.equal(chosenRun({}), "");
 assert.equal(chosenRun(runs), "v7-123/convnext");
+assert.equal(chosenRun(runs, "v7-234/convnext"), "v7-234/convnext");
 selectedRun = "v7-123/convnext";
+assert.equal(chosenRun(runs, "v7-234/convnext"), selectedRun);
 runs["v7-123/dino_control"] = {loss:[{wall: 25}]};
 assert.equal(chosenRun(runs), selectedRun);
 selectedRun = "removed";
 assert.equal(chosenRun(runs), "v7-123/dino_control");
+""", text=True, check=True)
+
+
+def test_v7_comparison_uses_best_epoch_and_leaves_missing_scores_blank():
+    source = monitor.build_index_html("http://localhost")
+    helpers = [
+        source[source.index("function esc("):source.index("function el(")],
+        source[source.index("function fmtNum("):source.index("function fmtClock(")],
+        source[source.index("function lastPt("):source.index("function applyTheme(")],
+        source[source.index("const v7Names ="):source.index("function gpuRow(")],
+    ]
+    subprocess.run(["node"], input="\n".join(helpers) + r"""
+const assert = require("node:assert/strict");
+const id = "v7-20261212-2228";
+const scores = (a, b) => [{step:1,val:a}, {step:2,val:b}];
+const series = {"val/mae":scores(.65,.74), "val/exact_acc":scores(.44,.40), "val/within1_acc":scores(.926,.91)};
+const trials = Object.fromEntries(Object.keys(v7Names).map(stage => [id + "/" + stage, {status:"Queued"}]));
+trials[id + "/convnext"].status = "Training";
+const snap = {runs:{[id + "/convnext"]:series}, v7:{trials}, datasets:{v7:{splits:{val:5652}}}};
+const firstRow = () => v7Comparison(id).split("<tbody>")[1].split("</tr>")[0];
+assert.match(firstRow(), />1<.*>0\.650<.*>44\.0%<.*>92\.6%</s);
+assert.equal(v7Comparison(id).split("Queued").length - 1, 2);
+series["val/exact_acc"].shift();
+assert.ok(!firstRow().includes("40.0%") && firstRow().includes("—"));
+series["val/mae"] = [];
+assert.ok(!firstRow().includes("%"));
 """, text=True, check=True)
 
 

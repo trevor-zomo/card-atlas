@@ -1,8 +1,18 @@
 # V7 training on the two DGX Sparks
 
-**TL;DR:** Both Sparks train ConvNeXt V2 Large first, then run the DINOv2 control and ranking trials on identical batches. Each launch uses a fresh run ID and the same verified code on both hosts. Check the queue and [TensorBoard](http://sparky2.local:6006/#scalars) for live progress.
+**TL;DR:** Both Sparks train ConvNeXt V2 Large first, then run the DINOv2 control and ranking trials on identical batches. Each launch uses a fresh run ID and the same verified code on both hosts. The [dashboard](http://sparky1.local:6007/?tab=overview) follows the active stage automatically.
+
+## Reading the dashboard
+
+The overview shows the last logged optimizer step. Each model runs for eight epochs of 3,768 steps. The trainer normally reports every 25 steps, so the progress bar can stay still for more than a minute while [GPU readings](http://sparky1.local:6007/?tab=thermals) update every two seconds. The next validation time estimates when validation will start, based on recent throughput in this epoch.
+
+Use [Training](http://sparky1.local:6007/?tab=training) to inspect an older run or select **Follow latest run** to return to the active model. [Head-to-Head](http://sparky1.local:6007/?tab=h2h) shows each model’s lowest validation MAE and the exact and within-one-grade accuracies from that same epoch. Scores appear after validation. [TensorBoard](http://sparky2.local:6006/#scalars) provides the underlying events.
+
+Spark 1 runs the dashboard as the separate user service `spark-monitor.service`. Its [health check](http://sparky1.local:6007/health) confirms that the monitor has a snapshot. Check the run ID, stage status and last metric time to confirm training progress.
 
 ## Run history and status
+
+Run `v7-20261212-2228` started ConvNeXt on both Sparks on December 12, 2026 at 10:29 p.m. Pacific. This was a fresh launch at step zero.
 
 Run `v7-20261212-2058` stopped on December 12, 2026 at 9:55 p.m. Pacific. The last logged ConvNeXt step was 1,100 of 3,768 in epoch one. Neither DINOv2 trial started. That run has no restartable checkpoint. Both hosts retain its code and logs under `~/card-grading/runs/v7-20261212-2058`.
 
