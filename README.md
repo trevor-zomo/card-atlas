@@ -273,6 +273,8 @@ A library keeps its settings in `<library>/settings.json`; the app's **Scan** an
 
 ## Development
 
+The two PSA dataset builders share `scripts/slab_crop.py` and `scripts/extract_card_cv_features.py`. Keep both modules alongside the builders when copying scripts to a training machine. For raw slab photos the builders locate each label independently, check the card outline on both faces and skip uncertain or mismatched pairs before making corner views. The multisource builder still reuses existing six-view Collector Crypt exports as supplied. Rebuild from raw photos to apply the new boundary checks to those cards.
+
 ```bash
 ruff check src tests
 pytest

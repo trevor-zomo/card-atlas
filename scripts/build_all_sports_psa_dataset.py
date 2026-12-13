@@ -4,7 +4,7 @@
 Reads a Collector Crypt sports catalog JSONL (from ``api.collectorcrypt.com/marketplace``),
 selects clean whole-number PSA 1-10 cards across all sports (excluding qualifiers, auto-only,
 and authentic slabs), downloads full-resolution front + back PWCC/PSA vault scans, strips the
-entire PSA slab header + outer rails cleanly (verified zero label leakage, all 4 corners intact),
+PSA slab header and outer rails where both faces can be located,
 extracts 4 native-resolution 320x320 corner loupes, and writes stratified train/val/test JSONL splits.
 """
 
@@ -23,8 +23,14 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
+
+if __package__:
+    from .slab_crop import crop_psa_pair as crop_psa_pair
+    from .slab_crop import trim_uniform_margin as trim_uniform_margin
+else:
+    from slab_crop import crop_psa_pair as crop_psa_pair
+    from slab_crop import trim_uniform_margin as trim_uniform_margin
 
 QUAL_RE = re.compile(
     r"\((?:OC|ST|PD|OF|MK|MC)\)|\b(?:OC|ST|PD|OF|MK|MC|AUTO|AUTH|AUTHENTIC|ALTERED|TRIMMED)\b",
@@ -123,83 +129,6 @@ def select_balanced_candidates(
                 break
 
     return selected
-
-
-def trim_uniform_margin(rgb: np.ndarray) -> np.ndarray:
-    """Trim pure-white or pure-black studio margin ONLY (never trims inside the slab)."""
-    h, w = rgb.shape[:2]
-    corners = np.array([rgb[2, 2], rgb[2, -3], rgb[-3, 2], rgb[-3, -3]], dtype=np.float32)
-    if np.std(corners, axis=0).max() > 15:
-        return rgb
-    bg = np.median(corners, axis=0)
-    if not (bg.min() > 235 or bg.max() < 15):
-        return rgb
-    dist = np.abs(rgb.astype(np.float32) - bg[None, None, :]).max(axis=2)
-    ys = np.where((dist > 20).any(axis=1))[0]
-    xs = np.where((dist > 20).any(axis=0))[0]
-    if ys.size < h * 0.4 or xs.size < w * 0.4:
-        return rgb
-    return rgb[ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1]
-
-
-def _red_strip_score(strip: np.ndarray) -> float:
-    s = strip.astype(np.int16)
-    r, g, b = s[..., 0], s[..., 1], s[..., 2]
-    return float(((r > 120) & (r - g > 50) & (r - b > 50)).mean())
-
-
-def _find_front_red_bottom(rgb: np.ndarray) -> float | None:
-    h, w = rgb.shape[:2]
-    mid = rgb[: int(h * 0.25), w // 4 : (3 * w) // 4].astype(np.int16)
-    r, g, b = mid[..., 0], mid[..., 1], mid[..., 2]
-    rows = np.flatnonzero(((r > 110) & (r - g > 45) & (r - b > 45)).mean(axis=1) >= 0.45)
-    if rows.size == 0:
-        return None
-    first = int(rows[0])
-    cands = rows[(rows >= first + int(h * 0.08)) & (rows <= first + int(h * 0.22))]
-    return float(cands[-1]) / h if cands.size else None
-
-
-def crop_psa_pair(
-    front_im: Image.Image,
-    back_im: Image.Image,
-) -> tuple[Image.Image | None, Image.Image | None, str]:
-    """Crop the physical card out of front & back PSA slab scans with zero label leakage."""
-    f_rgb = trim_uniform_margin(np.asarray(ImageOps.exif_transpose(front_im).convert("RGB")))
-    b_rgb = trim_uniform_margin(np.asarray(ImageOps.exif_transpose(back_im).convert("RGB")))
-    fh, fw = f_rgb.shape[:2]
-    bh, bw = b_rgb.shape[:2]
-
-    f_ar = min(fw, fh) / max(fw, fh)
-    b_ar = min(bw, bh) / max(bw, bh)
-    if not (0.53 <= f_ar <= 0.66 and 0.53 <= b_ar <= 0.66):
-        return None, None, f"non_standard_ar({f_ar:.2f},{b_ar:.2f})"
-    if (fw > fh) != (bw > bh):
-        return None, None, "orient_mismatch"
-
-    if fw > fh:
-        # Landscape slab: front flip is on left or right; back flip is on the exact opposite side
-        left_r = _red_strip_score(f_rgb[:, : int(fw * 0.22)])
-        right_r = _red_strip_score(f_rgb[:, int(fw * 0.78) :])
-        flip_on_right = right_r >= left_r
-        if flip_on_right:
-            f_card = f_rgb[int(fh * 0.095) : int(fh * 0.905), int(fw * 0.065) : int(fw * 0.750)]
-            b_card = b_rgb[int(bh * 0.095) : int(bh * 0.905), int(bw * 0.250) : int(bw * 0.935)]
-        else:
-            f_card = f_rgb[int(fh * 0.095) : int(fh * 0.905), int(fw * 0.250) : int(fw * 0.935)]
-            b_card = b_rgb[int(bh * 0.095) : int(bh * 0.905), int(bw * 0.065) : int(bw * 0.750)]
-        orient = f"landscape(right={flip_on_right})"
-    else:
-        # Portrait slab: PSA red flip ends ~19.2%, inner black card well begins ~25.2%
-        red_bot = _find_front_red_bottom(f_rgb)
-        y0_frac = max(0.250, (red_bot + 0.045) if red_bot is not None else 0.250)
-        if y0_frac > 0.30:
-            return None, None, f"suspicious_red_bot({red_bot:.3f})"
-        f_card = f_rgb[int(fh * y0_frac) : int(fh * 0.935), int(fw * 0.095) : int(fw * 0.905)]
-        b_card = b_rgb[int(bh * y0_frac) : int(bh * 0.935), int(bw * 0.095) : int(bw * 0.905)]
-        orient = f"portrait(y0={y0_frac:.3f})"
-
-    return Image.fromarray(f_card), Image.fromarray(b_card), orient
 
 
 def extract_corner_crops(im: Image.Image, frac: float = 0.22, out_size: int = 320) -> dict[str, Image.Image]:

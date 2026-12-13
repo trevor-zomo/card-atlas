@@ -81,8 +81,10 @@ def _edge_profile(band: np.ndarray) -> np.ndarray:
     return np.pad(score, (before, gap - before))
 
 
-def _slab_box(rgb: np.ndarray, label_bottom: float) -> tuple[float, tuple[int, int, int, int]] | None:
-    """Locate the physical card inside an upright slab using straight, opposing color edges."""
+def _slab_box(
+    rgb: np.ndarray, label_bottom: float, *, for_export: bool = False,
+) -> tuple[float, tuple[int, int, int, int]] | None:
+    """Locate the card using opposing color edges. Export requires a centred fit clear of the rails."""
     h, w = rgb.shape[:2]
     if min(h, w) < 40:
         return None
@@ -110,24 +112,43 @@ def _slab_box(rgb: np.ndarray, label_bottom: float) -> tuple[float, tuple[int, i
                 break
         return selected
 
-    left = candidates(xband, 0.025, 0.23)
-    right = candidates(xband, 0.77, 0.975)
-    top = candidates(yband, max(0.18, label_bottom + 0.02), 0.43)
-    bottom = candidates(yband, 0.78, 0.985)
+    if for_export:
+        # Exclude the plastic rim, the crossbar below the header and the foot
+        # of the holder before ranking the five strongest edges on each side.
+        left = candidates(xband, 0.068, 0.24)
+        right = candidates(xband, 0.76, 0.932)
+        top = candidates(yband, max(0.231, label_bottom + 0.02), 0.375)
+        bottom = candidates(yband, 0.805, 0.953)
+    else:
+        left = candidates(xband, 0.025, 0.23)
+        right = candidates(xband, 0.77, 0.975)
+        top = candidates(yband, max(0.18, label_bottom + 0.02), 0.43)
+        bottom = candidates(yband, 0.78, 0.985)
     best = None
     for x0, a in left:
         for x1, b in right:
             for y0, c in top:
                 for y1, d in bottom:
                     ratio_error = abs((x1 - x0) / (y1 - y0) - CARD_RATIO)
-                    if ratio_error > 0.065:
+                    if ratio_error > (0.16 if for_export else 0.065):
                         continue
                     # Favor plausible well geometry when the artwork frame has stronger contrast.
                     inset_error = (
                         abs(x0 / w - 0.095) + abs(x1 / w - 0.905)
                         + abs(y0 / h - 0.25) + abs(y1 / h - 0.935)
                     )
-                    score = min(a, b, c, d, 80) / 255 - 3 * ratio_error - inset_error
+                    if for_export:
+                        # Vintage sizes vary. A symmetric fit about the centre of
+                        # the well matters more than matching a modern aspect ratio.
+                        dx = abs((x0 + x1) / w - 1.0)
+                        dy = abs((y0 + y1) / h - 1.19)
+                        if max(dx, dy) > 0.047:
+                            continue
+                        strength = sum(min(k, 88) for k in (a, b, c, d)) / 4
+                        score = (min(a, b, c, d, 80) + strength) / 380 - 1.45 * (dx + dy)
+                        score -= 0.37 * ratio_error + 0.22 * inset_error
+                    else:
+                        score = min(a, b, c, d, 80) / 255 - 3 * ratio_error - inset_error
                     if best is None or score > best[0]:
                         best = score, (x0, y0, x1, y1)
     return best

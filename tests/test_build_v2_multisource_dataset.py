@@ -20,7 +20,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import build_v2_multisource_dataset as mod  # noqa: E402
 
-
 # ---------------------------------------------------------------------------
 # Synthetic PSA slab image generators
 # ---------------------------------------------------------------------------
@@ -560,8 +559,81 @@ def test_build_dataset_fills_max_per_grade_without_hs_when_clean_suffices(tmp_pa
 
 
 # ---------------------------------------------------------------------------
-# 6. H&S bottom watermark trimming (portrait + landscape)
+# 6. Card location, orientation and H&S bottom watermark trimming
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("right", [False, True])
+def test_same_end_landscape_labels_never_enter_either_face(right: bool) -> None:
+    front = make_synthetic_landscape_slab(flip_on_right=right)
+    back = make_synthetic_landscape_slab(flip_on_right=right, card_color=(62, 79, 130))
+    fc, bc, orient = mod.crop_psa_pair(front, back)
+    assert orient == ("landscape(front=1,back=1)" if right else "landscape(front=-1,back=-1)")
+    for face in (fc, bc):
+        assert face is not None
+        assert abs(face.width - 822) < 10 and abs(face.height - 567) < 10
+        assert np.asarray(face)[:, :, 0].max() < 100
+
+
+def test_bar_pattern_beats_red_art_and_dark_blue_reverse_label_is_recognized() -> None:
+    front = make_synthetic_portrait_slab()
+    # A thin red label frame has less red than the artwork at the opposite end.
+    front.paste("white", (75, 42, 625, 208))
+    for x in range(100, 390, 5):
+        front.paste("black", (x, 158, x + 2, 195))
+    front.paste((222, 17, 22), (75, 970, 625, 1110))
+    back = make_synthetic_portrait_slab()
+    back.paste((13, 36, 95), (70, 36, 630, 216))
+    back = back.transpose(Image.Transpose.ROTATE_180)
+    fc, bc, orient = mod.crop_psa_pair(front, back)
+    assert orient == "portrait(front=0,back=2)"
+    assert fc is not None and bc is not None
+    assert fc.getpixel((280, fc.height - 50)) == (222, 17, 22)
+    assert np.asarray(fc).max() < 230
+    assert bc.getpixel((280, 100)) == (35, 70, 130)
+
+
+def test_small_card_in_a_dark_insert_requires_matching_faces() -> None:
+    slab = Image.new("RGB", (700, 1200), (52, 52, 52))
+    slab.paste((205, 30, 30), (70, 36, 630, 216))
+    # Thin retaining rails just outside the paper must not set the crop.
+    for y in (391, 1025):
+        slab.paste("white", (210, y, 490, y + 3))
+    slab.paste((235, 228, 201), (180, 412, 520, 1005))
+    slab.paste((63, 127, 44), (199, 432, 501, 985))
+    fc, bc, _ = mod.crop_psa_pair(slab, slab)
+    for face in (fc, bc):
+        assert face is not None
+        assert abs(face.width - 340) < 9 and abs(face.height - 593) < 9
+        assert np.asarray(face).max() == 235
+    assert mod.crop_psa_pair(slab, make_synthetic_portrait_slab()) == (None, None, "inconsistent_card_size")
+
+
+def test_high_contrast_outer_rails_do_not_replace_the_vintage_card_edges() -> None:
+    slab = Image.new("RGB", (700, 1200), (24, 24, 24))
+    slab.paste((205, 30, 30), (70, 36, 630, 216))
+    slab.paste((250, 250, 250), (35, 268, 665, 1156))
+    slab.paste((50, 50, 50), (43, 274, 657, 1149))
+    slab.paste((174, 124, 83), (84, 378, 616, 1050))
+    front, back, _ = mod.crop_psa_pair(slab, slab)
+    for face in (front, back):
+        assert face is not None
+        assert abs(face.width - 532) < 10 and abs(face.height - 672) < 10
+        assert np.asarray(face).max() == 174
+
+
+def test_unknown_or_conflicting_label_and_missing_edges_skip_the_pair() -> None:
+    front = make_synthetic_portrait_slab()
+    uncertain = make_synthetic_portrait_slab()
+    uncertain.paste((45, 45, 45), (70, 36, 630, 216))
+    assert mod.crop_psa_pair(front, uncertain) == (None, None, "uncertain_back_label")
+    for y in (100, 1050):
+        uncertain.paste("white", (100, y, 400, y + 42))
+        for x in range(100, 400, 5):
+            uncertain.paste("black", (x, y, x + 2, y + 42))
+    assert mod.crop_psa_pair(uncertain, front) == (None, None, "uncertain_front_label")
+    empty = make_synthetic_portrait_slab(card_color=(45, 45, 45))
+    assert mod.crop_psa_pair(front, empty) == (None, None, "uncertain_back_edges")
 
 
 def test_hs_portrait_watermark_removed_from_front_and_bottom_corners(tmp_path: Path) -> None:
