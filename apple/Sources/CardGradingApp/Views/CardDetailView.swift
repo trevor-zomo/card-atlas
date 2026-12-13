@@ -89,6 +89,9 @@ struct CardDetailView: View {
                                 onZoomSide: { zoomedSide = $0 }
                             )
                             triageAndActionsBar(card)
+                            if let review = card.gradeReview {
+                                CardGradeReviewSection(review: review)
+                            }
                             noticesAndWorkflowBanners(card)
                             CardCornerLoupeSectionView(
                                 card: card,
@@ -342,10 +345,12 @@ struct CardDetailView: View {
                     if !card.ownGrade.isEmpty {
                         PillBadge(text: "My PSA \(card.ownGrade)", tone: .gold, compact: true, solid: true)
                     } else if let grade = card.aiGradeNumber {
-                        PillBadge(text: "AI \(grade)", tone: grade >= 9 ? .good : .accent, compact: true, solid: true)
+                        PillBadge(text: "AI \(grade)", tone: card.gradeReview?.level == "low" ? .warn :
+                                    (grade >= 9 ? .good : .accent), compact: true, solid: true)
                     } else if let est = CardLogic.scanEstimateLabel(card) {
                         let n = Int(card.scanGrade) ?? 0
-                        PillBadge(text: est.capitalized, tone: n >= 9 ? .good : .neutral, compact: true)
+                        PillBadge(text: est.capitalized, tone: card.gradeReview?.level == "low" ? .warn :
+                                    (n >= 9 ? .good : .neutral), compact: true)
                     }
                 }
             }

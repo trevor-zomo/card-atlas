@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from math import atan, cos, degrees, sin
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 
 # Search only the outer strip. A picture frame farther in is never a crop candidate.
 MAX_INSET = 0.05
@@ -136,12 +136,128 @@ class Alignment:
     guard: int
 
     def apply(self, image: Image.Image) -> Image.Image:
+        a, b, x, c, d, y = self.matrix
+        if (a, b, c, d) == (1, 0, 0, 1) and x == int(x) and y == int(y):
+            return image.crop((int(x), int(y), int(x) + self.size[0], int(y) + self.size[1]))
         return image.transform(self.size, Image.Transform.AFFINE, self.matrix, Image.Resampling.BICUBIC)
 
     def source_point(self, x: float, y: float) -> list[float]:
         """Map a point on the straightened view back to the original pixel grid."""
         a, b, u, c, d, v = self.matrix
         return [round(a * x + b * y + u, 2), round(c * x + d * y + v, 2)]
+
+    def followed_by(self, inner: Alignment) -> Alignment:
+        """Compose inverse pixel maps so the original is sampled just once."""
+        a, b, x, c, d, y = self.matrix
+        e, f, u, g, h, v = inner.matrix
+        matrix = (a * e + b * g, a * f + b * h, a * u + b * v + x,
+                  c * e + d * g, c * f + d * h, c * u + d * v + y)
+        return Alignment(self.angle + inner.angle, inner.size, matrix, inner.guard)
+
+
+def _captured_rim(strips: list[np.ndarray], starts: list[np.ndarray], short: int, fill: tuple) -> bool:
+    """Distinguish a photographed surface from the single edge of a printed border."""
+    textured = backing = cool = 0
+    rows = np.arange(SAMPLES)
+    for strip, at in zip(strips, starts, strict=True):
+        rim = strip[rows, at]
+        # Interpolation can ring for one or two pixels along a solid card.
+        # Photographic variation must continue beyond that transition.
+        inside = strip[rows, np.minimum(at + 3, strip.shape[1] - 1)]
+        textured += (len(np.unique(rim, axis=0)) >= SAMPLES // 8
+                     and len(np.unique(inside, axis=0)) >= SAMPLES // 8)
+        neutral = ((np.ptp(rim, axis=1) <= 28) & (rim[:, 0] - rim[:, 2] <= 8)
+                   & (rim.min(axis=1) > 65) & (rim.max(axis=1) < 232))
+        cool += (neutral & (rim[:, 2] - rim[:, 0] > 4)).mean() > .35
+        bed = neutral & (np.abs(inside - rim).max(axis=1) <= 8)
+        if bed.mean() > .55:
+            backing += _scanner_edge(strip[:, int(np.median(at)):], short) is not None
+    # White and black are common printed borders. Require independent
+    # backing evidence before treating such a border as an export canvas.
+    print_like = min(fill) < 30 or max(fill) > 235 or fill[0] - fill[2] > 8
+    return backing >= 2 or (textured >= 3 and (not print_like or cool > 0))
+
+
+def scan_frame(image: Image.Image) -> Alignment | None:
+    """Locate the captured raster inside a solid canvas, independently of the stock.
+
+    Preserve physical backing and clipped edges. Accept an axis-aligned
+    rectangle or four matching sloped seams around a textured scan.
+    """
+    w, h = image.size
+    short = min(w, h)
+    if short < MIN_SIDE or image.mode != "RGB" or not .55 <= short / max(w, h) <= .92:
+        return None
+    fill = image.getpixel((0, 0))
+    corners = ((w - 1, 0), (0, h - 1), (w - 1, h - 1))
+    if max(fill) - min(fill) > 30 or any(image.getpixel(p) != fill for p in corners):
+        return None
+    box = ImageChops.difference(image, Image.new("RGB", image.size, fill)).getbbox()
+    if not box:
+        return None
+    x, y, right, bottom = box
+    margins = (x, y, w - right, h - bottom)
+    strips = _strips(np.asarray(image), round(short * .20))
+    if min(margins) > 0 and max(margins) <= .14 * short and min(right - x, bottom - y) >= MIN_SIDE:
+        # Use the exact bounding box, never a rounded fit. A black wedge of
+        # scanner fill may coincide with the outer matte on part of one side.
+        starts = [np.full(SAMPLES, margin) for margin in margins]
+        supports = [np.any(strip[:, margin] != fill, axis=1).mean()
+                    for strip, margin in zip(strips, margins, strict=True)]
+        if sum(v >= .75 for v in supports) >= 3:
+            if _captured_rim(strips, starts, short, fill):
+                return Alignment(0, (right - x, bottom - y), (1, 0, x, 0, 1, y), 0)
+            return None
+
+    edges, starts = [], []
+    for strip in strips:
+        at = np.any(strip != fill, axis=2).argmax(axis=1)
+        if np.mean(at > 0) < .97 or np.median(at) > .14 * short:
+            return None
+        edge = _fit(at.astype(float), short, tilted=True)
+        if edge is None:
+            return None
+        expected = edge.at(np.linspace(.08, .92, SAMPLES, endpoint=False))
+        if np.mean(np.abs(at - expected) <= .75) < .97:
+            return None
+        edges.append(edge)
+        starts.append(at)
+    if not _captured_rim(strips, starts, short, fill):
+        return None
+    left, top, right, bottom = edges
+    slopes = [(left.start - left.end) / h, (top.end - top.start) / w,
+              (right.end - right.start) / h, (bottom.start - bottom.end) / w]
+    angle = atan(float(np.median(slopes)))
+    if np.ptp(slopes) > .002 or not .18 <= abs(degrees(angle)) <= 8:
+        return None
+    c, s = cos(angle), sin(angle)
+    width = round((w - left.at(.5) - right.at(.5)) * c)
+    height = round((h - top.at(.5) - bottom.at(.5)) * c)
+    if min(width, height) < MIN_SIDE or not .60 <= min(width, height) / max(width, height) <= .88:
+        return None
+    x = ((left.at(.5) - right.at(.5)) * c - width) / 2
+    y = ((top.at(.5) - bottom.at(.5)) * c - height) / 2
+    u, v = w / 2 + c * x - s * y, h / 2 + s * x + c * y
+    # The fit locates pixel boundaries to within a fraction of a pixel.
+    # Every output pixel centre must actually fall inside the source raster.
+    if not all(0 <= u + c * i - s * j < w and 0 <= v + s * i + c * j < h
+               for i in (.5, width - .5) for j in (.5, height - .5)):
+        return None
+    return Alignment(degrees(angle), (width, height), (c, -s, u, s, c, v), 0)
+
+
+def measurement_plan(image: Image.Image, clipped: bool) -> tuple[float | None, Alignment | None]:
+    """Keep actual backing for measurement, including when the physical card cannot be deskewed."""
+    frame = scan_frame(image)
+    if not frame:
+        return (None, None) if clipped else detect_tilt(image)
+    if clipped:
+        return frame.angle or None, frame
+    tilt, card = detect_tilt(frame.apply(image))
+    if card:
+        plan = frame.followed_by(card)
+        return plan.angle, plan
+    return frame.angle or tilt, frame
 
 
 def detect_tilt(image: Image.Image, guard: int = 3) -> tuple[float | None, Alignment | None]:

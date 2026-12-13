@@ -230,8 +230,10 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif (inspect_match := re.fullmatch(r"/api/card/([^/]+)/inspect", url.path)):
                     self._json(app.inspect_card(urllib.parse.unquote(inspect_match.group(1))))
                 elif (boundary_match := re.fullmatch(r"/api/card/([^/]+)/boundary", url.path)):
-                    side = urllib.parse.parse_qs(url.query, keep_blank_values=True).get("side", ["front"])[0]
-                    self._json(app.inspect_boundary(urllib.parse.unquote(boundary_match.group(1)), side))
+                    query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                    side = query.get("side", ["front"])[0]
+                    self._json(app.inspect_boundary(urllib.parse.unquote(boundary_match.group(1)), side,
+                                                    with_defects=query.get("defects") == ["1"]))
                 elif (corner_match := re.fullmatch(r"/image/corner/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     body, tag = app.corner_image(
                         urllib.parse.unquote(corner_match.group(1)),

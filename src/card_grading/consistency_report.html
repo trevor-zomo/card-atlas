@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Card grading • Consistency report</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#142f3c;background:#f4f6f7;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1200px,94%);margin:36px auto 66px}
+header,.controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px}
+header{margin:0 0 24px} h1,h2,p{margin:0} h1{font-size:clamp(27px,4vw,38px);letter-spacing:-.045em} h2{font-size:20px}
+.eyebrow{font-size:12px;letter-spacing:.16em;color:#11685e;font-weight:750;text-transform:uppercase}
+small,.note{display:block;font-size:13px;color:#4c636d}.note{margin:10px 0}
+button,select,input{font:inherit;color:inherit}select,input,.more{background:white;border:1px solid #bccbd2;
+border-radius:7px;padding:9px 12px;max-width:100%}label{font-size:13px;font-weight:650;max-width:100%}
+button,select{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #1878cd}
+section{background:white;border-radius:14px;border:1px solid #dce3e7;margin:16px 0;padding:20px}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.metric{padding:16px 20px;background:#123747;color:#eef9ff;border-radius:12px}
+.metric small{color:#cee3eb}.metric strong{display:block;font-size:26px;letter-spacing:-.03em;font-weight:650}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+td,th{padding:10px 9px;text-align:right;border-bottom:1px solid #e3e8eb}
+th{font-size:12px;color:#47616c;font-weight:650;background:#f6f8fa}td:first-child,th:first-child{text-align:left}
+td:first-child{background:white}tr.active td{background:#e5f3f0}
+tbody tr:last-child td{border:none}td:first-child,th:first-child{position:sticky;left:0;z-index:1}
+.pick{font-size:14px;color:#11685e;padding:3px 0;font-weight:650;border:none;background:none;text-decoration:underline;
+text-decoration-color:#90b7b2;text-underline-offset:4px}.rate{display:inline-block;width:64px;height:7px;
+margin-right:9px;border-radius:2px;background:#e6ecef;vertical-align:middle;text-align:left}
+.rate i{display:block;height:100%;border-radius:2px;background:#177a70}.rate.ai i{background:#6554ac}
+.warm{color:#a04018;font-weight:600} .ok{color:#12665b}.rule{border-top:1px solid #e3e8eb;padding-top:12px}
+.callout{border-left:4px solid #187568;background:#edf7f5;padding:12px 16px;margin-top:15px;font-size:14px}
+#more{margin-top:12px}#controls{margin:12px 0}#controls label{display:flex;flex-direction:column;gap:4px}
+#controls input{width:230px}.aside{white-space:normal;min-width:175px;text-align:left;font-size:13px}
+@media(max-width:720px){main{margin-top:16px}section{padding:12px}.metrics{gap:6px;grid-template-columns:1fr 1fr}
+.metric{padding:12px}.metric:last-child{grid-column:1/-1}.metric strong{font-size:22px}.pick{font-size:13px}
+td,th{font-size:13px;padding:9px 6px}.scroll td:first-child,.scroll th:first-child{max-width:134px;white-space:normal}
+#controls>*{flex:1;min-width:150px}#controls input{width:100%}}
+</style>
+<main>
+<header><div><p class="eyebrow">Card grading &nbsp; / &nbsp; Scan quality</p>
+<h1>Grading consistency</h1><p id="model" class="note"></p></div>
+<label>Collection<br><select id="group"></select></label></header>
+<div id="metrics" class="metrics"></div>
+<section>
+<h2>What moves the grade?</h2>
+<p class="note">Each row compares the same cards before and after one edit to both faces.
+The scan ceiling is the highest grade the measurements allow. The AI predicts a grade independently.
+A change measures sensitivity. Only a physical review can tell which result is closer.</p>
+<p id="repeat" class="note"></p>
+<div class="scroll"><table id="overview"></table></div>
+<p class="note">Changed counts use pairs with two numeric values. Arrows count increases and decreases.
+Lost and gained count ceilings that disappear or become available. Mean shifts are absolute.
+Select a test to inspect individual cards below.</p>
+<p id="control" class="callout"></p>
+</section>
+<section id="baseline" hidden><h2>Change since the baseline</h2>
+<p id="check"></p>
+<p class="note">Each run uses its own reference for each card. Larger and smaller count changes in absolute drift
+on pairs scored in both runs. A positive total means more drift in grade points.</p>
+<div class="scroll"><table id="versions"></table></div></section>
+<section>
+<h2>Where the measurements move</h2>
+<p class="note">The first two counts show changed ceilings where only one component grade moved.
+Centering is the mean absolute change in the left and top shares, in percentage points.
+Wear is the change in maximum measured corner loss. Feed and corner counts show how many cards changed on each face.</p>
+<div class="scroll"><table id="measurements"></table></div>
+</section>
+<section id="cards">
+<h2>Inspect cards</h2>
+<div class="controls" id="controls">
+<label>Test<select id="test"></select></label>
+<label>Show<select id="filter"><option value="all">All cards</option><option value="shift">Ceiling changed</option>
+<option value="lost">Ceiling lost</option><option value="gained">Ceiling gained</option>
+<option value="ai">AI sample</option><option value="aiShift">AI grade changed</option>
+<option value="feed">Feed edge changed</option></select></label>
+<label>Find a card<input type="search" id="search" placeholder="ID, number or player"></label>
+</div><p class="note" id="count" aria-live="polite"></p>
+<div class="scroll"><table id="details"></table></div><button class="more" id="more" hidden>Show 30 more</button>
+<p class="note">An arrow runs from the reference to the trial. A dash means no measurement.
+The fixed-edge column applies only to the extra backing test. The CSV and raw readings accompany this page.</p>
+</section>
+<p class="note">All edits start from the original images. Rotations expand onto scanner-colored backing.
+The two rows marked “vs backing” use a padded reference of the same dimensions. Trimming removes
+0.2 mm per side, rounded to whole pixels. Half resolution also halves the stated DPI. No manual grades were used.</p>
+</main>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const el = id => document.getElementById(id);
+const fmt = (n,d=2) => n == null ? "—" : n.toFixed(d);
+const sign = (n,d=0) => n == null ? "—" : (n>0?"+":"")+fmt(n,d);
+const move = (a,b) => a == null && b == null ? "—" : fmt(a,0)+" → "+fmt(b,0);
+const esc = str => String(str).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+const label = r => data.cases[r.case]+(r.reference==="padding"?" vs backing":"");
+const key = r => r.reference+"."+r.case;
+const rate = (s,cls) => !s.paired ? "—" : '<span class="rate '+cls+'"><i style="width:'+
+    (100*s.changed/s.paired)+'%"></i></span>'+s.changed+" / "+s.paired+
+    '<small>'+fmt(100*s.changed/s.paired,1)+'% &nbsp; ↑ '+s.up+' &nbsp; ↓ '+s.down+'</small>';
+const metric = (value,label) => '<div class="metric"><strong>'+value+'</strong><small>'+label+'</small></div>';
+function table(id, headings, rows) {
+  el(id).innerHTML = "<thead><tr>"+headings.map(x=>"<th>"+x+"</th>").join("")+
+    "</tr></thead><tbody>"+rows.map(row=>"<tr>"+row.map(x=>"<td>"+x+"</td>").join("")+"</tr>").join("")+"</tbody>";
+}
+function groupRows(rows) {return rows.filter(r=>el("group").value==="All" || r.group===el("group").value)}
+function draw(){
+  const summary=data.summary.filter(r=>r.group===el("group").value);
+  const repeat=summary.find(r=>r.case==="repeat"), scan=repeat.ceiling, ai=repeat.prediction;
+  el("metrics").innerHTML=metric(scan.n,"Duplex cards")+metric(scan.paired+" / "+scan.n,"Original ceilings available")+
+    metric(ai.n?ai.n:"Off","Cards checked by AI");
+  el("repeat").textContent="Unchanged repeats matched every recorded scan field on "+
+    (scan.n-repeat.scan_repeat_error)+" of "+scan.n+" cards"+
+    (ai.n?" and the full AI output on "+(ai.n-repeat.ai_repeat_error)+" of "+ai.n+" cards.":".");
+  el("repeat").className="note "+(repeat.ai_repeat_error||repeat.scan_repeat_error?"warm":"ok");
+  const pick = s => '<button class="pick" data-key="'+key(s)+'">'+esc(label(s))+'</button>';
+  table("overview",["Test","Ceiling changed",...(ai.n?["AI changed"]:[]),"Lost / gained","Ceiling shift ≥ 2","Mean shift",
+    ...(ai.n?["AI shift ≥ 2","Mean AI shift","Expected shift"]:[])],summary.map(s=>{
+    const c=s.ceiling,a=s.prediction;
+    return [pick(s),rate(c,""),...(ai.n?[rate(a,"ai")]:[]),c.lost+" / "+c.gained,c.large,fmt(c.mean_abs),
+      ...(ai.n?[a.large,fmt(a.mean_abs),fmt(s.expected_mean_abs,3)]:[])];
+  }));
+  const ctrl=summary.find(s=>s.case==="padding").feed_control;
+  el("control").textContent="Extra backing only · Among "+ctrl.common+" cards with all three ceilings, "+
+    ctrl.auto_changes+" changed when the app chose the feed edge again. "+ctrl.fixed_changes+
+    " changed when the original edge was held fixed. The two methods produced "+ctrl.auto_available+
+    " and "+ctrl.fixed_available+" ceilings overall. This test cannot establish which edge was correct.";
+  const changes=[];
+  for (const s of summary) for (const name of ["ceiling","prediction"]) {
+    const b=s[name].baseline;
+    if(b)changes.push([esc(label(s)),name==="ceiling"?"Ceiling":"AI",b.worse,b.better,
+      b.lost_pairs+" / "+b.new_pairs,sign(b.abs_change),sign(b.large_change),
+      b.regression?'<span class="warm">Review</span>':"—"]);
+  }
+  el("baseline").hidden=!changes.length;
+  el("check").textContent=data.issues.length?"All-set checks to review · "+data.issues.join(" · "):
+    "All-set repeat, drift and coverage checks passed.";
+  table("versions",["Test","Metric","Larger","Smaller","Pairs lost / new","Total shift Δ","≥ 2 Δ","Check"],changes);
+  table("measurements",["Test","Condition only","Centering only","Left (pp)","Top (pp)","Wear (mm)",
+    "Feed front / back","Corners front / back","Confidence changed"],summary.map(s=>[pick(s),s.condition_only,
+      s.centering_only,fmt(s.left_right.mean_abs),fmt(s.top_bottom.mean_abs),
+      fmt(s.wear_mm.mean_abs,3),s.front_feed_changed+" / "+s.back_feed_changed,
+      s.front_corners_changed+" / "+s.back_corners_changed,s.level_changed]));
+  for(const button of document.querySelectorAll("button.pick")) button.onclick=()=>{
+    el("test").value=button.dataset.key;el("filter").value="all";el("search").value="";
+    details();el("cards").scrollIntoView({block:"start"});el("test").focus({preventScroll:true});
+  };
+  details();
+}
+let limit=30;
+function details(append=false) {
+  limit=append?limit+30:30;
+  const query=el("search").value.toLowerCase().trim(), test=el("test").value;
+  for(const button of document.querySelectorAll("button.pick"))
+    button.closest("tr").classList.toggle("active",button.dataset.key===test);
+  const distance=(a,b)=>a==null||b==null?0:Math.abs(a-b);
+  const rank=r=>Math.max(distance(r.base_ceiling,r.ceiling),distance(r.base_prediction,r.prediction));
+  const rows=groupRows(data.rows).filter(r=>{
+    if(key(r)!==test||!(r.card_id+" "+data.names[r.card_id]).toLowerCase().includes(query))return false;
+    switch(el("filter").value){
+      case "shift":return distance(r.base_ceiling,r.ceiling)>0;
+      case "lost":return r.base_ceiling!=null&&r.ceiling==null;
+      case "gained":return r.base_ceiling==null&&r.ceiling!=null;
+      case "ai":return r.prediction!=null;
+      case "aiShift":return distance(r.base_prediction,r.prediction)>0;
+      case "feed":return r.front_feed_changed||r.back_feed_changed;
+      default:return true;
+    }
+  }).sort((a,b)=>rank(b)-rank(a)||Math.abs(b.delta_expected)-Math.abs(a.delta_expected));
+  el("count").textContent="Showing "+Math.min(rows.length,limit)+" of "+rows.length+" cards, largest shifts first.";
+  el("more").hidden=rows.length<=limit;
+  const fixed=test==="original.padding";
+  table("details",["Card","Ceiling",...(fixed?["Fixed edge"]:[]),"AI","Expected Δ","Condition","Centering",
+    "Left / top Δ","Wear Δ (mm)",
+    "Also changed"],rows.slice(0,limit).map(r=>{
+    const flags=["front_feed","back_feed","front_corners","back_corners","level"].filter(k=>r[k+"_changed"])
+      .map(k=>k==="level"?"confidence":k.replace("_"," "));
+    if(r.scan_repeat_error||r.ai_repeat_error)flags.push("repeat mismatch");
+    return [esc(data.names[r.card_id])+"<small>"+esc(r.card_id)+" · "+esc(r.group)+"</small>",
+      move(r.base_ceiling,r.ceiling),...(fixed?[fmt(r.fixed_feed_ceiling,0)]:[]),move(r.base_prediction,r.prediction),
+      sign(r.delta_expected,3),move(r.base_condition,r.condition),move(r.base_centering,r.centering),
+      sign(r.delta_left_right)+" / "+sign(r.delta_top_bottom),
+      sign(r.delta_wear_mm,2),'<div class="aside">'+(flags.join(", ")||"—")+'</div>'];
+  }));
+}
+el("model").textContent="Independent duplex trials  ·  "+(data.model?"AI model "+data.model.model:"Scan checks only");
+for(const group of new Set(data.summary.map(r=>r.group)))el("group").add(new Option(group==="All"?"All sets":group,group));
+for(const row of data.summary.filter(r=>r.group==="All")) el("test").add(new Option(label(row),key(row)));
+el("group").onchange=draw;
+for(const id of ["filter","test","search"])el(id).oninput=()=>details();
+el("more").onclick=()=>details(true);
+draw();
+</script>
+</html>

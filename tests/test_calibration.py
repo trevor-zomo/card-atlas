@@ -244,3 +244,41 @@ def test_large_scan_blocks_preserve_original_contrast_thresholds():
     backing = np.array([198.5, 207.0, 215.5])
     expected = np.abs(pixels.astype(np.int16) - backing).max(axis=2).astype(np.uint8)
     assert np.array_equal(scans.background_distance(pixels, backing), expected)
+
+
+def test_bands_keep_raw_tiff_coordinates_and_track_a_half_turn(tmp_path):
+    def pass_with_band(edge, right=False, shift=0):
+        for n in (1, 2):
+            path = page(tmp_path / f"page_{n:04d}.tif", gap=18, turn=edge == "B", seed=9 + n)
+            with Image.open(path) as original:
+                image = original.convert("RGB")
+            left = (image.width - 1050) // 2
+            if shift:
+                image.paste(image.crop((left, 18, left + 1050, 768)), (left + shift, 18))
+                image.paste(BACKING, (left, 18, left + shift, 768))
+            for depth, drop in enumerate((68, 44)):
+                x = left + shift + (1049 - depth if right else depth)
+                image.paste(tuple(v - drop for v in (245, 245, 238)), (x, 18, x + 1, 768))
+            image.save(path, dpi=(300, 300))
+        pages = calibration.analyse_pair(tmp_path, 300)
+        front = next(p for p in pages if p["side"] == "front")
+        assert all(p["side"] == "front" or "bands" not in p for p in pages)
+        assert front["bands"]["right" if right else "left"]["width"] == 2
+        assert front["bands"]["left"]["page_xy"][0] == pytest.approx(left + shift, abs=1)
+        return {"profile": "300-card", "usable": True, "edge": edge, "pages": pages}
+
+    a = pass_with_band("A")
+    fixed = pass_with_band("B", shift=3)
+    assert not calibration._orientation_issue(a, "B", fixed["pages"])
+    pair, = calibration._comparison([a, fixed])["pairs"]
+    assert pair["band_checks"] == [{"edge": "left", "result": "page", "offset_px": 3.0}]
+    moved = pass_with_band("B", right=True)
+    assert calibration._band_checks(a, moved) == [{"edge": "left", "result": "card"}]
+    front = next(p for p in moved["pages"] if p["side"] == "front")
+    front["bands"]["left"] = front["bands"]["right"]
+    uncertain = [{"edge": "left", "result": "inconclusive"}]
+    assert calibration._band_checks(a, moved) == uncertain  # Symmetric
+    del front["bands"]["left"]
+    assert calibration._band_checks(a, moved) == uncertain  # Unseen
+    del front["bands"]
+    assert calibration._band_checks(a, moved) == uncertain  # A previous format

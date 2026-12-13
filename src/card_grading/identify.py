@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import contextlib
 import csv
 import difflib
 import io
@@ -47,7 +46,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import assess, condition, duplicates
+from card_grading import duplicates
 from card_grading.capture import (
     CATALOGUE_FILE,
     catalogue_exists,
@@ -740,7 +739,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
 
     # What was read holds when it gives a code, also once the list of its set has had its say
     # (which puts a letter right, and knows a number that belongs to another player)
-    from card_grading import sets  # here: that module builds on this one
+    from card_grading import app_cards, grader, sets  # here: those modules build on this one
     try:
         checklist = sets.load_checklist(library)
     except sets.SetError:
@@ -776,41 +775,34 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         with catalogue_lock(library):
             columns, current = read_catalogue(catalogue_path)
             before = [dict(row) for row in current]
+            to_measure = set()
             for row in current:
                 result, turned = results.get(row["card_id"], (None, False))
                 if result is not None and row.get(READ_BY_COLUMN) != BY_HAND:
                     row.update(result)
                     row[ALERT_COLUMN] = alert(row)
-                cut_off = is_cut_off(row)
-                if turned and (row.get(assess.CENTERING_COLUMNS[-1]) or cut_off):
-                    # the centring was measured on the front as it lay before (and a border of two
-                    # colours, with more above the picture than below it, only once the front is upright)
-                    row.update(dict.fromkeys(assess.CENTERING_COLUMNS, ""))
-                    row.update(assess.centering_row(library / row["front_file"], cut_off))
-                if turned and (row.get("condition_grade") or cut_off):
-                    # ... and its corners have changed places
-                    row.update(dict.fromkeys(condition.CONDITION_COLUMNS, ""))
-                    try:
-                        with contextlib.ExitStack() as stack:
-                            front = stack.enter_context(Image.open(library / row["front_file"]))
-                            back = (stack.enter_context(Image.open(library / row["back_file"]))
-                                    if row.get("back_file") and (library / row["back_file"]).is_file() else None)
-                            row.update(condition.assess(front, back, float(row.get("dpi") or 0) or 300.0,
-                                                        cut_off=cut_off).columns())
-                    except (OSError, ValueError):
-                        pass
-                if turned and sets.prices.SCAN_GRADE_COLUMN in row:
-                    # ... and with them the grade that the scans allow
-                    row[sets.prices.SCAN_GRADE_COLUMN] = str(sets.prices.scan_grade(row) or "")
+                if turned:
+                    # The old prediction referred to different image bytes. Remeasure with
+                    # the same feed-edge check and linked scans as a manual rotation.
+                    grader.clear_grade_from_row(row)
+                    if is_cut_off(row) or any(row.get(key) for key in app_cards.MEASURE_COLUMNS):
+                        to_measure.add(row["card_id"])
             if last:
                 for row in current:
                     row[ALERT_COLUMN] = alert(row)
             duplicates.mark_same_codes(current)
+            if to_measure:
+                groups = app_cards.same_card(current)
+                for card_id in tuple(to_measure):
+                    to_measure.update(scan["card_id"] for scan in groups.get(card_id, ()))
+                app_cards.measure_centering(library, [r for r in current if r["card_id"] in to_measure], current)
 
             def filled(row: dict) -> dict:
                 return {column: value for column, value in row.items() if value}
             if any(filled(row) != filled(old) for row, old in zip(current, before, strict=True)):
                 added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
+                if to_measure:
+                    added.extend(app_cards.MEASURE_COLUMNS)
                 write_catalogue(catalogue_path, columns + [column for column in added if column not in columns],
                                 current)
             return current

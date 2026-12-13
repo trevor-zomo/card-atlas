@@ -396,13 +396,16 @@ def test_centring_is_measured_again_on_a_front_that_was_turned(tmp_path, monkeyp
     columns, rows = capture.read_catalogue(path)
     rows[0].update(assess.centering_row(library / rows[0]["front_file"]))
     assert int(rows[0]["centering_left_right"].split("/")[0]) > 60               # the wide border is on its left
-    capture.write_catalogue(path, columns, rows)
+    rows[0].update(ai_grade="8", own_grade="7", feed_edge_ceilings="[8,5]")
+    capture.write_catalogue(path, [*columns, "ai_grade", "own_grade", "feed_edge_ceilings"], rows)
 
     fake_model(monkeypatch, upright_rotation=0)
     identify.identify_library(library)
 
     (row,) = read_catalogue(library)
     assert row["card_code"] and int(row["centering_left_right"].split("/")[0]) < 40   # as the front lies now
+    assert row["ai_grade"] == "" and row["own_grade"] == "7"
+    assert row["feed_edge_ceilings"] == "[]" and row["back_corners_seen"] == "0"
 
 
 def test_reading_the_cards_again_leaves_alone_what_was_put_right_by_hand(tmp_path, monkeypatch):

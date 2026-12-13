@@ -1,6 +1,63 @@
 import CardGradingKit
 import SwiftUI
 
+struct CardGradeReviewSection: View {
+    let review: GradeReview
+
+    private var tone: BadgeTone {
+        switch review.level {
+        case "high": .good
+        case "moderate": .accent
+        case "low": .warn
+        default: .neutral
+        }
+    }
+
+    private var action: String {
+        switch review.action {
+        case "rescan": "Rescan recommended"
+        case "optional": "Rescan optional"
+        case "measure": "Check saved scans"
+        default: "Inspect in hand"
+        }
+    }
+
+    private func metric(_ label: String, _ value: Int?, corners: Bool = false) -> some View {
+        VStack(spacing: 3) {
+            Text(label).font(.fine).foregroundStyle(AppColors.muted)
+            Text(value.map { corners ? "\($0)/4" : String($0) } ?? "—")
+                .font(.item.weight(.semibold)).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+
+    var body: some View {
+        SectionCard(spacing: 10) {
+            HStack {
+                Text(review.prediction == nil ? "Scan confidence" : "Grade confidence").font(.heading)
+                Spacer()
+                PillBadge(text: review.level.capitalized, tone: tone)
+            }
+            HStack(alignment: .top, spacing: 6) {
+                metric("AI grade", review.prediction)
+                metric("Scan ceiling", review.ceiling)
+                metric("Front tips", review.frontCorners, corners: true)
+                metric("Back tips", review.backCorners, corners: true)
+            }
+            Text(review.limiter).font(.reading)
+            ForEach(review.warnings, id: \.self) { warning in
+                Text(warning).font(.note).foregroundStyle(AppColors.warn)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(action).font(.item.weight(.semibold))
+                Text(review.advice).font(.note).foregroundStyle(AppColors.muted)
+            }
+        }
+    }
+}
+
 // MARK: - Visual Centring Gauges
 
 struct CardCenteringSectionView: View {

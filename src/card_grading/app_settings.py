@@ -15,13 +15,13 @@ import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import assess, capture, condition, duplicates, grader, identify, prices, scans
+from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices, scans
 from card_grading.capture import CATALOGUE_FILE
 
 KEPT_APART_COLUMN = "kept_apart"
 TRIAGE_COLUMN = "triage"
 APP_COLUMNS = ["own_grade", "value", "rarity", "category", KEPT_APART_COLUMN, TRIAGE_COLUMN, *assess.CENTERING_COLUMNS,
-               *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN, *grader.AI_GRADE_COLUMNS,
+               *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN, prices.SCAN_GRADE_COLUMN, *grader.AI_GRADE_COLUMNS,
                *duplicates.DUPLICATE_COLUMNS, duplicates.SECOND_LOOK_COLUMN, *prices.PRICE_COLUMNS]
 MAX_FIELD_LENGTH = 200
 

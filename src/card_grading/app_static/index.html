@@ -211,6 +211,10 @@
             <option value="novalue">No value of my own</option>
           </optgroup>
           <optgroup label="Review &amp; Maintenance">
+            <option value="edgechanges">Feed edge changes grade</option>
+            <option value="gradeconflict">AI above scan ceiling</option>
+            <option value="lowconfidence">Low confidence</option>
+            <option value="rescanadvised">Rescan recommended</option>
             <option value="review">Needs a look</option>
             <option value="undecided">Possible duplicates</option>
             <option value="unread">Not read yet</option>
@@ -465,6 +469,8 @@
 
         <div class="icard dup-compare" id="dup-compare" hidden></div>
 
+        <div class="icard grade-review" id="grade-review" hidden></div>
+
         <div class="icard" id="ai-panel"></div>
 
         <div class="icard" id="ladder-panel"></div>
@@ -542,7 +548,7 @@
   <div class="wb-body">
     <div class="wb-stage">
       <div class="wb-tools">
-        <button id="wb-edges" type="button" aria-pressed="true">Edges</button>
+        <button id="wb-edges" type="button" aria-pressed="true">Outline</button>
         <button id="wb-frame" type="button" aria-pressed="false">Print frame</button>
         <button id="wb-surface" type="button" aria-pressed="false">Surface contrast</button>
         <button id="wb-original" type="button" aria-pressed="false">Original</button>
@@ -552,11 +558,32 @@
       </div>
       <div class="wb-tools wb-bottom">
         <span class="wb-detected">Detected</span><span class="wb-manual">Your marks</span>
+        <div id="wb-layers" role="group" aria-label="Defect overlays" hidden></div>
         <button id="wb-fit" type="button" aria-pressed="true">Fit</button>
         <button id="wb-zoom" type="button" aria-pressed="false">Corner zoom</button>
       </div>
     </div>
-    <div class="wb-panel">
+    <div class="wb-panel" id="wb-panel">
+      <div class="wb-modes" role="group" aria-label="Workbench mode">
+        <button id="wb-inspect-mode" type="button">Inspect defects</button>
+        <button id="wb-review-mode" type="button">Review &amp; straighten</button>
+      </div>
+      <section id="wb-inspection" hidden>
+        <div class="wb-group" id="wb-impact"></div>
+        <div class="wb-group" id="wb-duplex" hidden></div>
+        <div class="wb-group" id="wb-lines" aria-live="polite" hidden></div>
+        <div class="wb-group" id="wb-texture" aria-live="polite" hidden></div>
+        <div class="wb-group" id="wb-ink" aria-live="polite" hidden></div>
+        <div class="wb-group" id="wb-evidence" aria-live="polite" hidden></div>
+        <div class="wb-group">
+          <div class="wb-heading"><h3>Corners</h3><span id="wb-coverage"></span></div>
+          <div id="wb-inspect-corners" class="wb-picks"></div>
+          <div class="wb-heading"><h3>Edges</h3><span id="wb-edge-title"></span></div>
+          <div id="wb-inspect-edges" class="wb-picks"></div>
+        </div>
+        <div class="wb-group" id="wb-finding" aria-live="polite"></div>
+      </section>
+      <div id="wb-review">
       <div class="wb-group">
         <div class="wb-heading"><h3>Review corners</h3><span id="wb-count"></span></div>
         <div id="wb-corners"></div>
@@ -581,8 +608,10 @@
       </div>
       <div class="wb-group">
         <div class="wb-heading"><h3>Edge evidence</h3></div>
+        <p id="wb-feed-warning" hidden></p>
         <div id="wb-support"></div>
         <p>Support measures how much of each edge matches the outline. Marks estimate discolored border area. A dash means unavailable.</p>
+      </div>
       </div>
     </div>
   </div>
@@ -616,6 +645,8 @@
 <script src="/static/js/home.js"></script>
 <script src="/static/js/views.js"></script>
 <script src="/static/js/detail.js"></script>
+<script src="/static/js/duplex.js"></script>
+<script src="/static/js/defects.js"></script>
 <script src="/static/js/workbench.js"></script>
 <script src="/static/js/calibration.js"></script>
 <script src="/static/js/jobs.js"></script>

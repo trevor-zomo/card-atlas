@@ -224,6 +224,9 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path):
         status, graded = _call(base + "/api/card/box01-0001/ai_grade", {})
         assert status == 200
         assert graded["ai_grade"] == "8"
+        assert graded["grade_review"]["prediction"] == 8
+        assert graded["grade_review"]["within_one"] == pytest.approx(
+            sum(graded["ai_prob_map"][str(grade)] for grade in (7, 8, 9)))
         assert graded["ai_expected"] == "7.88"
         assert graded["ai_prob_map"]["8"] == pytest.approx(0.42)
         assert graded["ai_ev"] is not None

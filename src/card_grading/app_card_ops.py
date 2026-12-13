@@ -6,13 +6,27 @@ import csv
 import datetime
 import hashlib
 import io
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from http import HTTPStatus
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import boundary_reviews, capture, condition, duplicates, grader, identify, prices, scans
+from card_grading import (
+    boundary_reviews,
+    capture,
+    condition,
+    defects,
+    duplex_index,
+    duplicates,
+    grader,
+    identify,
+    line_evidence,
+    prices,
+    scanner_bands,
+    scans,
+    texture,
+)
 from card_grading.app_cards import (
     CODE_FIELDS,
     CORNER_CROP_FRACTION,
@@ -135,8 +149,53 @@ class CardOpsMixin:
             raise ApiError("No such image", HTTPStatus.NOT_FOUND)
         return row, path
 
-    def inspect_boundary(self, card_id: str, side: str) -> dict:
-        """Measure only the requested scan, without updating the catalogue or grading the card."""
+    def _rescan_images(self, group: list[dict], row: dict, side: str):
+        """Read an explicitly linked rescan one face at a time, inside the library."""
+        for peer in group:
+            if peer is row:
+                continue
+            item = None
+            if peer.get("status") == capture.STATUS_OK and "may be of different cards" not in (peer.get("note") or ""):
+                with suppress(ApiError, OSError, ValueError):
+                    _, path = self._resolve_card_image(group, peer["card_id"], side)
+                    with Image.open(path) as photo:
+                        dpi = _dpi(peer) or scans.stated_dpi(photo)
+                        if dpi and photo.getexif().get(274, 1) == 1:
+                            item = photo.convert("RGB"), dpi, capture.is_cut_off(peer)
+            yield item
+
+    def _printed_copies(self, rows: list[dict], row: dict, digest: str):
+        """Only a confirmed separate copy can be a reference for printed artwork."""
+        def usable(r):
+            return (r.get("status") == capture.STATUS_OK and r.get("sides") == capture.SIDES_CHECKED
+                    and r.get("duplicate") != duplicates.RESCAN
+                    and "may be of different cards" not in (r.get("note") or ""))
+
+        def copy_of(a, b):
+            return a.get("duplicate") == duplicates.COPY and a.get("same_as") == b["card_id"]
+
+        if not usable(row):
+            return
+        seen = {digest}
+        for peer in rows:
+            if (not usable(peer) or not (copy_of(peer, row) or copy_of(row, peer))
+                    or any(row.get(k) and peer.get(k) and row[k] != peer[k]
+                           for k in ("year", "brand", "card_number", "card_size"))):
+                continue
+            with suppress(ApiError, OSError, ValueError):
+                _, path = self._resolve_card_image(rows, peer["card_id"], "front")
+                source = path.read_bytes()
+                key = hashlib.sha256(source).hexdigest()
+                if key not in seen:
+                    with Image.open(io.BytesIO(source)) as photo:
+                        if photo.getexif().get(274, 1) == 1:
+                            seen.add(key)
+                            yield peer["card_id"], photo.convert("RGB")
+            if len(seen) >= 4:
+                break
+
+    def inspect_boundary(self, card_id: str, side: str, *, with_defects: bool = False) -> dict:
+        """Keep ordinary overlays single-sided. Only the defect inspector needs the opposing face."""
         _, rows = read_catalogue(self.library)
         row, path = self._resolve_card_image(rows, card_id, side)
         dpi = _dpi(row)
@@ -151,7 +210,49 @@ class CardOpsMixin:
         digest = hashlib.sha256(source).hexdigest()
         with Image.open(io.BytesIO(source)) as image:
             dpi = dpi or scans.stated_dpi(image) or 300.0
-            result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
+            if with_defects:
+                opposite = "back" if side == "front" else "front"
+                paired = bool(row.get(f"{opposite}_file"))
+                other = None
+                with ExitStack() as stack:
+                    if paired:
+                        with suppress(ApiError, OSError):
+                            _, opposite_path = self._resolve_card_image(rows, card_id, opposite)
+                            other_source = opposite_path.read_bytes()
+                            candidate = stack.enter_context(Image.open(io.BytesIO(other_source)))
+                            candidate.load()
+                            other = candidate
+                    suspect = "may be of different cards" in (row.get("note") or "")
+                    if other is not None:
+                        suspect = suspect or source == other_source
+                    # same_card follows explicit rescan decisions only. A shared
+                    # code, fingerprint or separate copy is never a repeat.
+                    group = same_card(rows).get(card_id, [])
+                    rescans = None
+                    if (group and not suspect and row.get("status") == capture.STATUS_OK
+                            and any(r.get("duplicate") != duplicates.RESCAN for r in group)):
+                        rescans = self._rescan_images(group, row, side)
+                    profile = None
+                    if (side == "front" and other is not None and not suspect and not group
+                            and row.get("status") == capture.STATUS_OK and row.get("sides") == capture.SIDES_CHECKED):
+                        profile = scanner_bands.lookup(self.library, row, digest)
+                    checked = (side == "front" and not suspect and (not paired or other is not None)
+                               and row.get("status") == capture.STATUS_OK and row.get("sides") == capture.SIDES_CHECKED)
+                    copies = list(self._printed_copies(rows, row, digest)) if checked else []
+                    result = defects.inspect(image, dpi, side, capture.is_cut_off(row), other,
+                                             missing_pair=paired and other is None, suspect_pair=suspect,
+                                             rescans=rescans, profile=profile, copies=copies)
+                    pair = result["defects"]["duplex"]
+                    if other is not None and "options" in pair:
+                        pair["other_sha256"] = hashlib.sha256(other_source).hexdigest()
+                        hashes = {side: digest, opposite: pair["other_sha256"]}
+                        duplex_index.apply_hint(self.library, row, hashes, pair)
+                    if checked:
+                        report = result["defects"]
+                        report["lines"] = line_evidence.inspect(image, other, dpi, report, copies)
+                        report["texture"] = texture.inspect(image, other, dpi, pair, report["lines"], copies)
+            else:
+                result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
             review = boundary_reviews.load(self.library, card_id, side, digest, image.size)
             return result | {"corner_size": _corner_size(image), "image_sha256": digest,
                              "review": review,
@@ -245,12 +346,17 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             before = same_card(rows)
+            was_cut = capture.is_cut_off(row)
             change(row)
             if new_code:
                 duplicates.mark_same_codes(rows)
             after = same_card(rows)
+            recheck = set()
+            if was_cut != capture.is_cut_off(row):
+                recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
             changed_groups = [other for other in rows
-                              if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                              if other["card_id"] in recheck
+                              or [scan["card_id"] for scan in before.get(other["card_id"], [])]
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
@@ -382,6 +488,7 @@ class CardOpsMixin:
                           if [scan["card_id"] for scan in before.get(other["card_id"], [])]
                           != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
             if rotated:
+                grader.clear_grade_from_row(row)
                 to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
             if to_measure:
                 measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
@@ -413,6 +520,7 @@ class CardOpsMixin:
                 turned = image.rotate(-degrees, expand=True)
             turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
             # re-measure the card together with any rescans of it
+            grader.clear_grade_from_row(row)
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
             return card_view(row, self.settings(), load_places(rows), finest_scans(rows))

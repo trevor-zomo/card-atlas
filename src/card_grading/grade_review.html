@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>In-hand card review</title>
+<style>
+:root{--ink:#142c33;--muted:#52676d;--line:#d8e1de;--teal:#086558;--mint:#e0f2e9;--gold:#855112}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f5f1;color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{width:min(1120px,94%);margin:0 auto;padding:24px 0}
+h1,h2,h3,p{margin:0}h1{font-size:25px;letter-spacing:-.6px}h2{font-size:28px;letter-spacing:-.7px;line-height:1.2}
+h3{font-size:17px}small,.sub{font-size:13px;color:var(--muted)}strong{font-weight:650}
+button,textarea{font:inherit;color:inherit;border:1px solid #c9d6d2;background:white;border-radius:9px}
+button{font-size:14px;padding:9px 13px;cursor:pointer;font-weight:560}
+button:hover:enabled{border-color:var(--teal);background:#eff8f3}button:disabled{opacity:.5;cursor:default}
+button.primary,button[aria-pressed=true],button.primary:hover:enabled,button[aria-pressed=true]:hover:enabled{
+ background:var(--teal);border-color:var(--teal);color:white}
+button.primary:hover:enabled{background:#034c44}
+:focus-visible{outline:3px solid #c78228;outline-offset:2px}
+[hidden],.paper{display:none!important}
+.line,.tools,.head,.identity,.actions,.steps{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.line,.head,.actions{justify-content:space-between}.tools{gap:7px}
+.eyebrow{color:var(--teal);font-size:11px;font-weight:720;letter-spacing:1.5px;text-transform:uppercase}
+.stamp{border-radius:9px;background:var(--ink);color:white;padding:9px;width:45px;height:49px}
+.head{padding-bottom:17px;border-bottom:1px solid #c9d6d2}
+#meter{margin:16px 0 18px}.steps{gap:4px;margin-top:9px;flex-wrap:nowrap}
+.steps i{height:6px;flex:1;border-radius:6px;background:#d7e0dc}.steps i.done{background:var(--teal)}
+.steps i.skip{background:#b97b29}
+#message{background:#fff0d8;color:#724512;margin:12px 0;padding:10px;border-radius:9px}
+.layout{display:grid;grid-template-columns:310px minmax(0,1fr);align-items:start;gap:20px}
+.panel{background:white;border:1px solid var(--line);border-radius:16px;box-shadow:0 2px 4px #162d3305}
+.pad{padding:24px 28px}.roster{overflow:hidden}.roster>.line{padding:15px 16px 5px}
+.roster>p{padding:0 16px 13px}.roster button{background:transparent;border-color:transparent}
+#list{overflow-y:auto;max-height:531px;border-top:1px solid var(--line);padding:6px;scrollbar-width:thin}
+#list button{display:grid;width:100%;grid-template-columns:36px 1fr 27px;align-items:center;padding:8px 5px;
+ text-align:left;gap:7px;font-size:13px}
+#list button[aria-current=true]{background:var(--mint);border-color:#a8d2c1}
+#list small{font-weight:400;font-size:12px;display:block}
+.pos{font-variant-numeric:tabular-nums;color:var(--muted);text-align:center;font-weight:540}
+.mark{text-align:center;color:var(--teal);font-size:16px}.defer{color:var(--gold);font-size:12px}
+.identity{gap:20px;flex-wrap:nowrap}.identity img{width:96px;max-height:139px;object-fit:contain;border-radius:5px;
+ box-shadow:0 2px 7px #1b343322;background:#f7f8f6}
+.identity h2{margin:5px 0}.identity .sub{font-size:14px}
+.guide{padding:12px 15px;margin:18px 0;background:#f0f5f3;border-radius:9px;font-size:14px}
+.guide strong{color:var(--teal)}
+label.confirm{display:flex;align-items:flex-start;gap:10px;font-weight:560;cursor:pointer}
+input[type=checkbox]{margin:1px 0 0;width:19px;height:19px;accent-color:var(--teal);flex:none}
+fieldset{border:none;padding:0;margin:18px 0 14px;min-width:0}legend{padding:0;font-size:14px;font-weight:640}
+#grades{display:grid;grid-template-columns:repeat(10,1fr);gap:6px;margin:8px 0}
+#grades button{padding:10px 0;font-size:18px;font-variant-numeric:tabular-nums}
+#skip{margin:12px 0;gap:7px}#skip button{padding:7px 10px;font-weight:500;font-size:13px}
+#skip [aria-pressed=true]{background:var(--gold);border-color:var(--gold)}
+textarea{width:100%;margin:5px 0 0;padding:9px 11px;display:block;resize:vertical;min-height:44px;font-size:15px}
+.actions{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+#state{font-size:13px;color:var(--teal);font-weight:560}
+footer{margin:16px 0;font-size:13px;color:var(--muted);text-align:center}
+.scroll{overflow-x:auto;margin:15px 0 23px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:10px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{background:#eff5f1;font-size:13px;color:var(--muted);font-weight:610}
+#details tr.miss{background:#fff5e6}#result p{margin:8px 0 12px}#result h3{margin-top:15px}
+.bar{width:100%;height:5px;background:#dfe8e4;border-radius:5px;margin-top:5px;overflow:hidden}
+.bar span{display:block;background:var(--teal);height:100%}
+@media(max-width:900px){
+ .layout{grid-template-columns:242px minmax(0,1fr);gap:12px}.pad{padding:18px}
+ #grades{grid-template-columns:repeat(5,1fr)}
+}
+@media(max-width:740px){
+ main{padding-top:14px}.head{gap:13px;padding-bottom:12px}.stamp{height:42px;width:40px}
+ .head button{font-size:13px;padding:8px 11px}.head h1{font-size:21px}.eyebrow{font-size:10px}
+ .layout{grid-template-columns:1fr}.roster>.line{padding:8px 12px}.roster>p{padding:0 12px 8px}
+ .roster.closed #list,.roster.closed p{display:none}#list{max-height:244px}
+ #meter{margin:12px 0}.identity{gap:14px}.identity img{width:75px}h2{font-size:22px}
+ .identity .sub{font-size:13px}.guide{margin:14px 0}.pad{padding:16px}
+ .actions .tools{width:100%}.actions .primary{flex:1}#saveState{font-size:12px}
+ textarea{font-size:16px}.tools{gap:6px}
+}
+@page{size:letter;margin:0.5in}
+@media print{
+ body{color:black;background:white;font:10pt/1.3 Arial,sans-serif}main{width:100%;padding:0}
+ main>*:not(.paper){display:none!important}.paper{display:block!important}
+ h1{font-size:17pt}.paper p{margin:7pt 0}.paper table{font-size:10pt}.paper th,.paper td{
+ border:1px solid #bbc4c3;color:black;padding:5.5pt 6pt;white-space:normal}
+ tr{break-inside:avoid}.paper td:last-child{width:25%}.paper td:nth-child(5){width:10%}
+}
+</style>
+</head>
+<body>
+<main>
+ <header class="head">
+  <div class="tools">
+   <svg class="stamp" viewBox="0 0 31 36" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <rect x="8" y="3" width="20" height="28" rx="3"/><path d="M4 8H2v23a3 3 0 003 3h17M13 23l4 3 7-9"/>
+   </svg>
+   <div><div class="eyebrow">In-hand card review</div><h1 id="set"></h1></div>
+  </div>
+  <div class="tools">
+   <button id="print">Print pull list</button>
+   <button id="load">Restore</button><input id="file" type="file" accept=".json,application/json" hidden>
+   <button id="download">Save backup</button>
+  </div>
+ </header>
+ <div id="message" role="alert" hidden></div>
+ <section id="meter">
+  <div class="line"><strong id="count"></strong><small id="saveState" role="status"></small></div>
+  <div class="steps" id="steps" aria-hidden="true"></div>
+ </section>
+ <div class="layout" id="review">
+  <aside class="panel roster closed" id="roster">
+   <div class="line"><h3>Pull list</h3><button id="toggle" aria-controls="list">Show cards</button></div>
+   <p class="sub">Scan position, then player and card number.</p>
+   <nav id="list" aria-label="Review a card"></nav>
+  </aside>
+  <section class="panel pad">
+   <div class="identity">
+    <img id="photo" alt="Front scan for identification">
+    <div>
+     <div class="eyebrow" id="position"></div>
+     <h2 id="player" tabindex="-1"></h2><p class="sub" id="number"></p>
+    </div>
+   </div>
+   <p class="guide"><strong>Grade the physical card.</strong> Match the number on the back. Check centering,
+    corners and edges on both sides. Tilt it under a light to look for dents, creases and surface wear.</p>
+   <label class="confirm"><input type="checkbox" id="checked">I inspected this copy on both sides without seeing the AI grade.</label>
+   <fieldset><legend>Your grade</legend><div id="grades"></div>
+    <div class="line sub"><span>1 · Poor</span><span>10 · Gem mint</span></div>
+   </fieldset>
+   <div class="tools" id="skip"><small>Skip</small>
+    <button data-skip="unsure">Unsure</button><button data-skip="missing">Can’t match copy</button>
+    <button data-skip="seen">Saw AI grade</button>
+   </div>
+   <label class="sub" for="notes">Inspection notes (optional)</label>
+   <textarea id="notes" rows="1" maxlength="800" placeholder="What affected your grade?"></textarea>
+   <div class="actions">
+    <span id="state" role="status"></span>
+    <div class="tools"><button id="prev">Previous</button><button class="primary" id="next">Next card →</button></div>
+   </div>
+  </section>
+ </div>
+ <section class="panel pad" id="result" hidden>
+  <div class="eyebrow" id="locked"></div><h2>How your grades compare</h2>
+  <p id="overview"></p>
+  <div class="scroll"><table><thead><tr><th>Confidence</th><th>Graded</th><th>Exact</th><th>Within 1</th>
+   <th>Model ±1</th><th>Off by 2+</th><th>Mean |error|</th><th>AI − you</th><th>Above cap</th></tr></thead>
+   <tbody id="summary"></tbody></table></div>
+  <p class="sub">Within 1 shows observed agreement and a 95% Wilson interval. Wide intervals mean the result is imprecise.
+   Model ±1 is the model’s average probability for that range.
+   Positive signed error means the AI graded higher. Above cap counts your grades above a measured scan ceiling.</p>
+  <p class="guide">Each group is small and deliberately sampled. These comparisons measure agreement with you for
+    this set and resolution. They cannot establish professional grading accuracy or a collection-wide success rate.</p>
+  <h3>Individual decisions</h3>
+  <p class="sub">Shading marks differences of two grades or more. Skips are excluded from every error calculation.</p>
+  <div class="scroll"><table><thead><tr><th>Position</th><th>Card</th><th>You</th><th>AI</th><th>AI − you</th>
+    <th>Confidence</th><th>Scan cap</th></tr></thead><tbody id="details"></tbody></table></div>
+ </section>
+ <footer id="foot">AI results stay hidden until you lock the full review. Save a backup before switching browsers.</footer>
+ <section class="paper">
+  <h1 id="printTitle"></h1>
+  <p>Use scan order to find each card. Match the number on the back and inspect both sides in hand.
+   Grade 1–10, or mark unsure, missing or previously seen. Leave out any copy you cannot match.</p>
+  <table><thead><tr><th>Position</th><th>Card #</th><th>Player</th><th>Team</th><th>Grade</th>
+    <th>Notes</th></tr></thead><tbody id="paperList"></tbody></table>
+  <p id="paperKey"></p>
+ </section>
+</main>
+<script type="application/json" id="study">__STUDY__</script>
+<script type="application/octet-stream" id="key">__REPORT_KEY__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const study = JSON.parse($("study").textContent), cards = study.cards;
+const storageKey = study.schema + "-" + study.study;
+const skipNames = {unsure:"Unsure", missing:"Unmatched", seen:"Already seen"};
+const compact = matchMedia("(max-width:740px)");
+const nameOf = s => s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase());
+const box = cards[0].batch.replace(/^box0*(\d+)$/i,"Box $1");
+const title = cards[0].year + " " + nameOf(cards[0].brand) + " · " + box;
+$("set").textContent = title;
+document.title = title + " | In-hand review";
+$("printTitle").textContent = title + "  /  Physical review";
+$("paperKey").textContent = "Review " + study.study.slice(0,10) + "  ·  Transfer your grades to the offline review and lock them before comparing.";
+function element(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function row(parent, values, cls) {
+  const tr = element("tr", null, cls);
+  for (const value of values) tr.append(element("td", value));
+  $(parent).append(tr);
+  return tr;
+}
+function warn(message) {
+  $("message").hidden = !message;
+  $("message").textContent = message;
+}
+function validGrade(n) { return Number.isInteger(n) && n >= 1 && n <= 10; }
+function check(data) {
+  if (!data || data.study !== study.study || data.schema !== study.schema || typeof data.locked !== "boolean" ||
+      !Array.isArray(data.reviews) || data.reviews.length !== cards.length) return false;
+  return data.reviews.every((r,i) => {
+    const c = cards[i];
+    if (!r || r.card_id !== c.card_id || r.front_sha256 !== c.front_sha256 || r.back_sha256 !== c.back_sha256 ||
+        typeof r.notes !== "string" || r.notes.length > 800 || typeof r.in_hand !== "boolean") return false;
+    if (r.decision === "graded") return r.in_hand && validGrade(r.grade);
+    if (r.decision === "draft") return !data.locked && (r.grade === null || (!r.in_hand && validGrade(r.grade)));
+    return Object.hasOwn(skipNames, r.decision) && r.grade === null && !r.in_hand;
+  });
+}
+let data = {schema:study.schema, study:study.study, locked:false, reviews:cards.map(c => ({
+  card_id:c.card_id, front_sha256:c.front_sha256, back_sha256:c.back_sha256, grade:null,
+  in_hand:false, decision:"draft", notes:"", recorded_at:null
+}))};
+let index = 0, canStore = true, snapshot = null;
+const countGraded = () => data.reviews.filter(r => r.decision === "graded").length;
+const nextDraft = start => {
+  for (let n = 0; n < cards.length; n++) {
+    const k = (start+n) % cards.length;
+    if (data.reviews[k].decision === "draft") return k;
+  }
+  return -1;
+};
+try {
+  snapshot = localStorage.getItem(storageKey);
+  if (snapshot !== null) {
+    const stored = JSON.parse(snapshot);
+    if (!check(stored)) throw Error();
+    data = stored;
+  }
+} catch {
+  canStore = false;
+  warn("Browser storage is unavailable or unreadable. Save a backup before closing this page.");
+}
+function persist() {
+  if (canStore) {
+    try {
+      if (localStorage.getItem(storageKey) !== snapshot) throw Error();
+      const value = JSON.stringify(data);
+      localStorage.setItem(storageKey, value);
+      snapshot = value;
+    } catch {
+      canStore = false;
+      warn("Storage changed or is unavailable. Save a backup to keep this tab’s work.");
+    }
+  }
+  $("saveState").textContent = canStore ? "Saved in this browser" : "Use Save backup to keep changes";
+}
+function download() {
+  const link = element("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type:"application/json"}));
+  link.download = (data.locked ? "physical-grades-" : "physical-draft-") + study.study.slice(0,10) + ".json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+$("download").onclick = download;
+$("print").onclick = () => window.print();
+$("load").onclick = () => $("file").click();
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  $("file").value = "";
+  if (!file || data.locked) return;
+  try {
+    const other = JSON.parse(await file.text());
+    if (data.locked || !check(other)) throw Error();
+    if (!confirm("Replace this tab’s entries with this " + (other.locked ? "locked review and show results?" : "backup?"))) return;
+    data = other;
+    warn("");
+    persist();
+    start();
+  } catch { warn("Could not restore that file. Choose a valid backup from this exact review. Your current entries are unchanged."); }
+};
+function rosterToggle() {
+  $("toggle").hidden = !compact.matches;
+  const closed = compact.matches && $("roster").classList.contains("closed");
+  $("toggle").textContent = closed ? "Show cards" : "Hide cards";
+  $("toggle").setAttribute("aria-expanded",String(!closed));
+}
+$("toggle").onclick = () => { $("roster").classList.toggle("closed"); rosterToggle(); };
+compact.addEventListener("change",rosterToggle);
+rosterToggle();
+const buttons = cards.map((c,i) => {
+  row("paperList", [c.position,c.card_number,nameOf(c.player),c.team,"",""]);
+  $("steps").append(element("i"));
+  const b = element("button"), info = element("span",nameOf(c.player));
+  info.append(element("small","#" + c.card_number + " · " + c.team));
+  b.append(element("span",c.position,"pos"),info,element("span","","mark"));
+  b.onclick = () => choose(i,true);
+  $("list").append(b);
+  return b;
+});
+for (let grade = 1; grade <= 10; grade++) {
+  const b = element("button", grade);
+  b.onclick = () => change(r => { r.grade = r.grade === grade ? null : grade; r.decision = "draft"; });
+  $("grades").append(b);
+}
+const skips = [...document.querySelectorAll("[data-skip]")];
+for (const b of skips) b.onclick = () => change(r => {
+  r.decision = r.decision === b.dataset.skip ? "draft" : b.dataset.skip;
+  r.grade = null;
+  r.in_hand = false;
+});
+$("checked").onchange = () => change(r => { r.in_hand = $("checked").checked; r.decision = "draft"; });
+$("notes").oninput = () => change(r => { r.notes = $("notes").value; });
+function change(edit) {
+  if (data.locked) return;
+  const r = data.reviews[index];
+  edit(r);
+  if (!Object.hasOwn(skipNames, r.decision))
+    r.decision = r.in_hand && validGrade(r.grade) ? "graded" : "draft";
+  r.recorded_at = new Date().toISOString();
+  persist();
+  paint();
+}
+function progress() {
+  let graded = 0, skip = 0;
+  data.reviews.forEach((r,i) => {
+    const done = r.decision === "graded", defer = Object.hasOwn(skipNames, r.decision);
+    if (done) graded++;
+    if (defer) skip++;
+    const mark = buttons[i].lastElementChild;
+    mark.textContent = done ? "✓" : defer ? "Skip" : "·";
+    mark.className = defer ? "mark defer" : "mark";
+    buttons[i].setAttribute("aria-current", String(i === index));
+    $("steps").children[i].className = done ? "done" : defer ? "skip" : "";
+  });
+  $("count").textContent = graded + " graded · " + skip + " skipped · " + (cards.length - graded - skip) + " left";
+}
+function paint() {
+  progress();
+  const r = data.reviews[index];
+  $("checked").checked = r.in_hand;
+  [...$("grades").children].forEach((b,i) => b.setAttribute("aria-pressed",String(r.grade === i+1)));
+  for (const b of skips) b.setAttribute("aria-pressed",String(b.dataset.skip === r.decision));
+  $("state").textContent = r.decision === "graded" ? "Your grade · " + r.grade :
+    r.decision !== "draft" ? "Skipped · " + skipNames[r.decision] :
+    r.grade != null ? "Confirm the in-hand check" : "Pick a grade or skip";
+  $("prev").disabled = index === 0;
+  $("next").disabled = r.decision === "draft";
+  $("next").textContent = nextDraft(0) < 0 ? "Lock & compare" : "Next card →";
+}
+function choose(i, focus = false) {
+  if (data.locked) return;
+  index = i;
+  $("roster").classList.add("closed");
+  rosterToggle();
+  const c = cards[i];
+  $("position").textContent = "Scan position " + c.position + "   /   " + box;
+  $("player").textContent = nameOf(c.player);
+  $("number").textContent = "Card #" + c.card_number + "  ·  " + c.team + "  ·  " + c.card_id;
+  $("photo").src = "data:image/jpeg;base64," + c.photo;
+  $("notes").value = data.reviews[i].notes;
+  paint();
+  const list = $("list"), b = buttons[i];
+  if (list.clientHeight) {
+    const offset = b.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (offset < 0 || offset + b.offsetHeight > list.clientHeight)
+      list.scrollTop += offset - list.clientHeight / 2 + b.offsetHeight / 2;
+  }
+  if (focus) {
+    $("player").focus({preventScroll:true});
+    if (compact.matches) window.scrollTo(0,0);
+  }
+}
+$("prev").onclick = () => choose(index-1,true);
+$("next").onclick = () => {
+  if (data.locked || data.reviews[index].decision === "draft") return;
+  const next = nextDraft(index + 1);
+  if (next >= 0) { choose(next,true); return; }
+  const n = countGraded();
+  if (!n) { warn("Give at least one card an in-hand grade to compare results."); return; }
+  if (!confirm("Lock " + n + " grades and " + (cards.length-n) + " skips? This downloads your review and reveals the AI results. You won’t be able to change these grades here.")) return;
+  data.locked = true;
+  data.locked_at = new Date().toISOString();
+  persist();
+  download();
+  report();
+};
+function report() {
+  if (!data.locked || !check(data)) return;
+  const key = JSON.parse(atob($("key").textContent));
+  $("review").hidden = $("load").hidden = true;
+  $("result").hidden = false;
+  $("download").textContent = "Export grades";
+  $("foot").textContent = "Your grades are locked. Keep the exported JSON with this review for future comparison.";
+  $("locked").textContent = "Locked  /  " + study.model + "  /  " + cards[0].dpi + " dpi";
+  $("overview").textContent = "Compared " + countGraded() + " in-hand grades across " + cards.length + " selected cards.";
+  $("saveState").textContent = canStore ? "Locked in this browser" : "Keep your exported file";
+  progress();
+  const groups = {high:[], moderate:[], low:[]};
+  for (const [i,r] of data.reviews.entries()) {
+    const card = cards[i], ai = key[r.card_id], graded = r.decision === "graded";
+    const error = graded ? ai.prediction - r.grade : null;
+    groups[ai.level].push({grade:r.grade, error, ai});
+    row("details", [card.position, nameOf(card.player) + " #" + card.card_number,
+      graded ? r.grade : skipNames[r.decision], ai.prediction, graded ? signed(error) : "—",
+      nameOf(ai.level), ai.ceiling ?? "—"], graded && Math.abs(error)>1 ? "miss" : "");
+  }
+  function signed(n) { return (n>0 ? "+" : "") + n; }
+  for (const [level, selected] of Object.entries(groups)) {
+    const g = selected.filter(d => d.error !== null), n = g.length;
+    const capped = g.filter(d => d.ai.ceiling != null);
+    const breaches = capped.filter(d => d.grade > d.ai.ceiling).length;
+    const hits = g.filter(d => Math.abs(d.error) <= 1).length;
+    const avg = f => g.reduce((sum,d) => sum + f(d),0) / n;
+    const tr = row("summary",[nameOf(level),n + "/" + selected.length,
+      n ? g.filter(d => d.error === 0).length + "/" + n : "—",
+      n ? hits + "/" + n + " · " + Math.round(100*hits/n) + "%" : "—",
+      n ? Math.round(100*avg(d => d.ai.within_one)) + "%" : "—",
+      n ? n - hits : "—", n ? avg(d => Math.abs(d.error)).toFixed(2) : "—",
+      n ? signed(avg(d => d.error).toFixed(2)) : "—", capped.length ? breaches + "/" + capped.length : "—"]);
+    if (n) {
+      const bar = element("div",null,"bar"), fill = element("span");
+      fill.style.width = 100*hits/n + "%";
+      bar.append(fill);
+      tr.children[3].append(bar);
+      const z = 1.959963984540054, center = hits + z*z/2;
+      const radius = z*Math.sqrt(hits*(n-hits)/n + z*z/4);
+      const percent = v => Math.round(100*v/(n+z*z)) + "%";
+      tr.children[3].append(element("small", percent(center-radius) + "–" + percent(center+radius)));
+    }
+  }
+  window.scrollTo(0,0);
+}
+function start() {
+  if (data.locked) report();
+  else choose(Math.max(0,nextDraft(0)));
+}
+$("saveState").textContent = canStore ? "Autosave in this browser" : "Save a backup before leaving";
+start();
+</script>
+</body>
+</html>

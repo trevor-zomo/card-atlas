@@ -66,7 +66,7 @@ func testFiltersFollowServerFields() {
 
     check(ryan.gradingGainAmount == 58.0 && ryan.worthAmount == 12.0, "ryan gain and worth read from the server's strings")
     check(longShot.longGainAmount == 165.0, "rose long gain")
-    check(CardLogic.scanEstimateLabel(longShot) == "looks 9\u{2013}10", "scan estimate label")
+    check(CardLogic.scanEstimateLabel(longShot) == "ceiling 10", "scan estimate label")
 
     let all = [ryan, longShot, unread, rescan]
     func ids(_ cards: [Card], _ filter: CardFilter, search: String = "", sort: CardSort = .scan) -> [String] {
@@ -192,7 +192,9 @@ func testLiveServer(urlString: String) async throws {
 let addedCardFields = [
     "unread", "needs_look", "worth", "grading_gain", "worth_grading", "long_gain", "long_shot",
     "grading_note", "corners_seen", "closer_look", "ladder",
+    "grade_review", "ai_grade", "ai_expected", "ai_model", "ai_prob_map", "ai_ev",
 ]
+let currentAIFields: Set<String> = ["ai_grade", "ai_expected", "ai_probs", "ai_model", "ai_prob_map", "ai_ev"]
 let removedCardFields = [
     "opportunity_score", "opportunity_reason", "scarcity_tags", "variation_hint", "upside_grade",
     "upside_price", "has_surface_relief",
@@ -286,6 +288,7 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         ("judged_grade", \.judgedGrade), ("judged_price", \.judgedPrice), ("long_grade", \.longGrade),
         ("long_price", \.longPrice), ("centring_grade", \.centringGrade), ("scan_grade", \.scanGrade),
         ("condition_grade", \.conditionGrade), ("set_aside", \.setAside), ("triage", \.triage),
+        ("ai_grade", \.aiGrade), ("ai_expected", \.aiExpected), ("ai_model", \.aiModel),
     ]
     let flagFields: [(String, KeyPath<Card, Bool>)] = [
         ("unread", \.unread), ("needs_look", \.needsLook), ("worth_grading", \.worthGrading), ("long_shot", \.longShot),
@@ -295,8 +298,9 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         for field in addedCardFields where rawCard[field] == nil {
             cardsWithout[field, default: 0] += 1
         }
-        for key in rawCard.keys where removedCardFields.contains(key) || key.hasPrefix("ev_") || key.hasPrefix("ai_") {
-            stillSent.insert(key.hasPrefix("ev_") ? "ev_*" : (key.hasPrefix("ai_") ? "ai_*" : key))
+        for key in rawCard.keys where removedCardFields.contains(key) || key.hasPrefix("ev_") ||
+            (key.hasPrefix("ai_") && !currentAIFields.contains(key)) {
+            stillSent.insert(key.hasPrefix("ev_") ? "ev_*" : key)
         }
         if (rawCard["triage"] as? String) == "rescan_600" { oldTriage += 1 }
 
@@ -308,6 +312,22 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         }
         if !sameNumber(rawCard["load_place"], card.loadPlace) { mismatch("load_place", card.cardId) }
         if !sameNumber(rawCard["load_size"], card.loadSize) { mismatch("load_size", card.cardId) }
+        if let rawReview = rawCard["grade_review"] {
+            if let fields = rawReview as? [String: Any], let review = card.gradeReview {
+                if !sameText(fields["level"], review.level) || !sameText(fields["action"], review.action)
+                    || !sameNumber(rawCard["ai_grade"], review.prediction)
+                    || !sameNumber(rawCard["scan_grade"], review.ceiling)
+                    || !sameNumber(rawCard["corners_seen"], review.frontCorners)
+                    || !sameNumber(rawCard["back_corners_seen"], review.backCorners) {
+                    mismatch("grade_review", card.cardId)
+                }
+            } else {
+                mismatch("grade_review", card.cardId)
+            }
+        }
+        if let probs = rawCard["ai_prob_map"], (probs as? [String: Double]) != card.aiProbMap {
+            mismatch("ai_prob_map", card.cardId)
+        }
 
         if !isAbsent(rawCard["ladder"]) {
             let rawLadder = rawCard["ladder"] as? [[String: Any]]

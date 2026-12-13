@@ -164,6 +164,7 @@ On the Mac, double-click [Calibrate Scanner.command](scripts/Calibrate%20Scanner
 
 - Check the magnified strips on both pages. The margin is the fifth percentile of the backing depth across the leading edge, measured in millimetres. It describes visible backing. A zero does not tell you how much paper is missing.
 - **Incoming backing (mm)** shows all four edges in the original feed direction. The leading edge entered first. The trailing measurement excludes white padding added after the card. A dash means there was too little evidence to measure that edge. Compare these measurements with the saved crop before adjusting scan settings.
+- **Incoming edge shading** measures a light, plain front border on the incoming TIFF when the leading edge has enough backing. Use the same distinctive card and setting for A and B. Turn it 180° between passes while keeping the same face up. Check whether a dark band repeats on the same page edge or moves with the card. Both opposite edges must be visible and clear of competing bands. The report records the midpoint of the fitted edge in page pixels and any shift along the perpendicular axis. Large shifts weaken the case for a fixed scanner position. This check leaves the coverage ranking unchanged.
 - **At page start** means the incoming page already touches the card. Increasing the app's crop margin cannot create missing pixels. **Tight crop** means there was enough backing on the page and too little survived extraction. **Clear** describes this edge alone. Check the actual corner counts as well.
 - A warning on either page causes grading to exclude the inferred leading edge on both faces. The panel shows each raw page independently and reports corner coverage under the normal grading rule. A pass has eight possible corners across two faces. Two directions provide 16 observations.
 - Comparison requires two settings with usable passes in both directions. A candidate needs clear leading edges and at least one measurable corner on all four pages. The app compares the least complete page first, then total corner coverage, and reports ties. This measures coverage on the test card. Check several card designs before changing stack settings.
@@ -228,13 +229,256 @@ A card gets a `scan_grade`: the highest PSA grade that nothing measured on its s
 - **Only what was seen is graded.** `corners_seen` says how many of the front's four corners a scan showed. A 10 takes all four, at 500 dpi or more; with one to three seen, or a coarser scan, the card is a 9 at most. With no corner of the front measured the card has no grade and says *not measured*, unless something that was measured (a worn corner of the back, say) already limits it to an 8 or lower: such a limit stands.
 - Scans cannot see surface gloss or hairline scratches: use `scan_grade` to find the sharpest candidates in a box, then look at those cards in hand before sending them in.
 
+### Grade confidence and rescanning
+
+Open a card to see its AI prediction, scan ceiling, visible corners on each face, limiting measurement and recommended next step. **Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
+
+The confidence labels are rules for reviewing evidence. They have not been calibrated against human grades on this collection.
+
+| Level | Interpretation |
+|---|---|
+| Unrated | Both the scan ceiling and AI prediction are missing. |
+| Low | Measurements are missing or outdated, fewer than two front corners or no back corners were measurable, the feed edge can change the result, the edge check was incomplete, the prediction exceeds the ceiling, or the model assigns less than 50% probability within one grade. |
+| High | All four corners on each face were measured, the finest scan was at least 500 dpi, and there was no feed-edge tie. An AI prediction also needs at least 80% model probability within one grade. A low-confidence condition always takes priority. |
+| Moderate | The remaining cases, including partial coverage, a stable feed-edge tie, or an AI prediction without a usable distribution. |
+
+For a flagged pair, the app tests every equally supported feed-edge choice on each face. It recomputes centring and condition together, preserving the usual grade and reporting alternatives separately. More than 16 combinations across linked rescans leave the check incomplete. One duplex pair always fits the check.
+
+In **Cards**, filter by **Feed edge changes grade**, **AI above scan ceiling**, **Low confidence** or **Rescan recommended**. Rescan advice reflects image quality. **Closer look** separately considers whether the card could justify grading costs. On older records, use **Re-measure** on a card or **Measure them again** to refresh measurements from stored scans. Turning an image clears its previous AI prediction. The next AI grading pass uses the updated images.
+
+The server computes `grade_review` when it prepares each card for the web and Apple apps. Filtering and viewing saved results do not run the model or reprocess the images.
+
+### Checking grading consistency
+
+Use saved duplex scans to test how much a grade moves when only the image changes. The command reads the catalogue CSV and the images without updating the library. Supply the reserved card IDs in one or more exclusion CSVs with a `card_id` column. For example, the physical pilot's two lists cover the cards pulled for review, the reserved scanner sample and earlier examples.
+
+```sh
+review=logs/physical-calibration-2026-12-13
+PYTHONPATH=src .venv/bin/python -m card_grading.consistency \
+  --library my_cards --out logs/consistency-first --workers 4 \
+  --set "1971 TOPPS" --set "1975 TOPPS MINI" --set "1981 FLEER" \
+  --exclude "$review/pull-list.csv" --exclude "$review/excluded.csv" \
+  --per-set 4 --check
+```
+
+Selection uses a fixed seed and the physical review's eligibility rules, including skipping known grades, checklists and duplicate designs. Each limit applies separately to each year, brand and DPI. Omit `--per-set` to measure every eligible pair. The default is local scan measurement only. Adding `--ai-per-set 4` sends both faces of the first four eligible cards in each group through the app's configured AI grader for every trial.
+
+Each test starts from the original pixels. Both faces receive the same edit. The suite covers rotation by ±0.6°, brightness and contrast by ±5%, JPEG quality 80, a 0.2 mm trim per side, and halving both pixel dimensions and DPI. It also checks an unchanged repeat and adds backing without rotating. That control uses the same canvas size as the rotations. A separate calculation holds the original excluded edges fixed on the padded pair to isolate the effect of inferring them again.
+
+Open `report.html` offline to filter by set and inspect individual cards. The scan ceiling and AI prediction have independent denominators. Changes use only pairs with two numeric results. Lost and gained ceilings are separate. The AI expected grade retains fractional movement that can disappear when rounded. These are consistency checks. Agreement with physical grades requires a separate review.
+
+Keep the whole output folder. It contains the input manifest with hashes, raw trial readings, `comparisons.csv` and `summary.json`. To compare a new grader with the exact same inputs, give a new destination and point to the completed run. Add `--replay-ai` to repeat a previously enabled AI sample.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.consistency \
+  --library my_cards --baseline logs/consistency-first --out logs/consistency-next --check
+```
+
+Replay checks the protocol, Pillow version, saved readings and both source image hashes. Each version measures drift from its own reference. With `--check`, the command exits with status 1 if an unchanged repeat differs or any test across all sets loses net coverage, increases total absolute grade movement or adds more jumps of two or more grades. Drift comparisons use only pairs measured in both runs. The report also shows results within each set. A check failure calls for inspection before changing grading rules.
+
+### Checking confidence against cards in hand
+
+Use a separate review for each set and scan resolution. The example below reads the catalogue CSV and sends both faces of candidate cards to the library's configured grader. Keep the reserved scanner sample out of calibration. Pass additional `--exclude` CSVs with a `card_id` column for earlier reviews, known grades and other held-out copies. A previous pull list works as an exclusion file.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.grade_calibration prepare \
+  --library my_cards --batch box01 --year 1981 --brand FLEER --dpi 600 \
+  --exclude logs/dataset_build_v6/scanner_v6/reference_grades.csv \
+  --seed fleer-next --per-level 6 --limit 100 --out logs/fleer-next
+```
+
+The sample skips known grades, duplicate designs, rescans and checklists. A seeded shuffle determines evaluation order. The first requested number at each **combined** AI and scan confidence level enter the review. The command stops if it cannot fill all groups within the candidate limit. Keep the generated `frozen.json` for later scoring. It contains the answers.
+
+1. Open `review.html` in a browser. Use **Print pull list** to find cards by scan position and card number. The page works offline and keeps the comparison hidden in the interface. Its source contains the comparison data, so this is for a self-review.
+2. Inspect the exact copy on both sides. Record a whole grade from 1 to 10 or skip an uncertain, unmatched or previously exposed copy. Use **Save backup** before changing browsers. **Restore** accepts only the same review.
+3. **Lock & compare** downloads your decisions and reveals the results. **Export grades** downloads them again. The scores can also be reproduced offline with the command below.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.grade_calibration score \
+  logs/fleer-next/frozen.json /path/to/physical-grades-export.json
+```
+
+Each group reports exact matches, agreement within one grade with a 95% Wilson interval, average model probability for that range, misses of two or more grades, mean absolute error and signed error (AI minus owner). A grade above the scan ceiling is counted separately. Skips do not enter the denominators. Equal group sizes do not reflect collection frequencies. This is a pilot measuring agreement with the owner. Check any proposed rule change on fresh cards before adopting it. The workflow leaves the catalogue, scans, training data and confidence thresholds unchanged.
+
 ### Inspecting physical edges
 
 Open a card in the web app and choose **Boundaries**. The green lines trace the physical edges where the scan shows enough backing. Gaps indicate missing or inconsistent evidence. Green circles show where the two fitted edges meet. Each magnified corner reports estimated wear in millimetres. An amber diamond sits at the image frame when a corner could not be measured. Select the corner for the reason, or select the whole scan to zoom and pan. **Hide guides** reveals the pixels underneath.
 
 Viewing a face leaves the library unchanged. The saved condition may combine several scans. A feed-edge warning applies to the pair, so the app infers the affected edge on each face and excludes its two corners as a precaution. The warning alone cannot establish why the edge is missing.
 
+If an export adds a solid frame around a scan, the app looks for the original image inside it before choosing the feed edge or measuring the card. A rectangular frame can be removed without resampling. A rotated frame needs four matching seams and enough room to sample the captured image. The app keeps the original pixels when the evidence is ambiguous. Centring, coverage and corner measurements use the same alignment. The guides and defect overlays map back to the original image.
+
+Black fill left by an earlier rotation cannot establish a visible corner. The app needs captured backing between the fill and the stock. On warm paper backs, dark printed ink may count as material inside a fitted corner. It cannot move the edge or recover a hidden tip. Use **Re-measure** to refresh a saved card after reviewing the guides. The scan ceiling is an upper limit and can rise when a corner with questionable evidence is excluded.
+
+When several edges tie, **Boundaries** and the workbench's **Edge evidence** list the possible feed edges and identify which one the grader excluded. Rotating the scan can change that choice. Check the physical card or rescan with backing visible on every side before relying on the estimate. This warning leaves the grading rules and saved grades unchanged.
+
 For a standard or Mini scan with saturated borders, an extra check looks for narrow strips of backing tinted by nearby ink. It samples the local ink colour separately along each edge. Only previously unmeasured corners with evidence on both sides qualify. The workbench identifies those candidates with **Color transition check**. Support is the percentage of samples that agree with the fitted outline. Local support reports the weaker of the two edges beside a corner. Neither percentage predicts a grade.
+
+### Inspecting defects
+
+In the web app, open **Cards → Boundaries → Inspect defects**. Select a corner or an edge to zoom. **Fit** shows the entire face. Toggle **Original** to check the scan without guides. Switch to **Review & straighten** for manual corner placement. Inspecting a defect never moves a reference mark.
+
+- Pink measures the estimated wear distance along the corner diagonal. Red and purple show the actual corner and edge pixels counted as marks. **Excluded** shows pixels outside the stock mask in the corner sample. **Support** shows how well the measured outline fits near each corner.
+- Amber shows a possible scanner shadow. On plain, light front borders at 300 dpi or better, the inspector checks the outer 0.21 mm against the same edge 2.5–10 mm from the tip. Both halves of that strip need a similar dark band that fades toward clean paper. A matching pixel still counts in the measured grade. This test cannot prove that a mark was caused by the scanner. Colored or black borders retain their existing chip measurements.
+- **If removed** replays one finding with all other evidence fixed. The separate shadow preview removes only the amber pixels across all measured corners at once. Other factors such as the back, centering, ties and the resolution limit may keep the ceiling unchanged. A dash means the evidence is unavailable.
+
+Each corner lists its measurement confidence and any visible patterns. Select **Contour** to trace the first 2 mm of each adjacent edge. Gaps indicate missing crossings. Compare against **Original** before drawing a conclusion.
+
+| Possible finding | Evidence used for review |
+| --- | --- |
+| Rounding | Both sides of the tip fit a curved profile better than a straight cut. |
+| Ding | A localized inward notch returns to the edge on both sides. A scan cannot establish compression depth. |
+| Fraying | Multiple distinct projections beyond a fitted edge at 500 dpi or higher. Loose fibers need physical confirmation. |
+| Chipping | A connected, light, warm patch on remaining stock near an inked edge. |
+| Discoloration | A connected patch extending into the paper beyond the rim. |
+| Scanner shadow | A match to the repeated shading described above. |
+| Missing evidence | The corner was excluded or could not be measured. Select it to see the reason. |
+
+These are rule-based suggestions for review. A corner can have several findings. Unclear shapes and marks stay unclassified. Color is sampled only on a measurable front border. Confidence concerns the measurement, so even a high-confidence reading cannot identify the physical cause with certainty. Weak edge support, possible clipping, incomplete profiles and wear beyond the search range lower confidence. Coarse scans, recovered outlines and possible shading also qualify the result.
+
+**Limited by** lists all measurements that set this scan's ceiling across both faces. The **Cap** column uses the grader's full-precision measurements and accounts for the one-corner wear allowance. The displayed distances and percentages are rounded. A suspected cause never adds a penalty or discounts a measured mark. For example, a possible ding outside the wear measurement can warrant inspection while leaving the ceiling unchanged.
+
+The workbench recomputes this capture from its images and uses the same condition rules as the grader. A catalogue grade may include other rescans. Neither the preview nor the overlays change grades, the AI, or the image files. The additional evidence is opt-in on the boundary endpoint with `?side=front&defects=1`.
+
+### Checking the evidence for a defect
+
+In **Inspect defects**, the shortcut below the ceiling jumps to a limiting measurement worth checking on this face. Select a corner to see **Defect evidence**. Each finding gets its own assessment, so a rounded tip and a patch of color on the same corner can have different levels of support.
+
+| Support | Interpretation |
+| --- | --- |
+| Corroborated | A directly matched opposite face or an aligned rescan supports this observation. |
+| Suggestive | A visible pattern has no independent confirmation. |
+| Mixed | Comparable readings disagree. Check alignment, print, clipping and the card itself. |
+| Limited | The measurement is weak, the change is close to the resolution limit, or the marks have no distinct pattern. |
+
+A missing tip remains unmeasured. These labels describe the observations. A repeated pattern can still be a scanner artifact. Measurement confidence describes the quality of the individual reading. The outline support percentage describes the edge fit. None of these is a probability of physical damage.
+
+**Without shading here** removes only the pixels matching the rim pattern at the selected corner. Compare with **Without possible shadows**, which tests all front corners together. When several measurements tie, removing one can leave the ceiling unchanged. **If removed** on the color row tests removal of every measured mark at the corner. All three previews preserve the original grade.
+
+Only direct orientation evidence can corroborate a finding across faces. A load hint and a manual preview add no support. Color patches are assessed on remaining front stock, independently of any adjacent shading. Little tip loss on both faces is compatible with surface damage. It cannot establish whether a chip is real.
+
+For a scan marked as a **rescan**, the inspector checks other linked images of the same face. It compares the central print to resolve quarter turns, checks physical size and skips repeated decoded pixels, unreadable images and ambiguous alignments. The same card number or a separate copy does not qualify. To support a color patch, a rescan must show the same kind of mark at an overlapping location. A missing measurement is inconclusive. Linked rescans supply evidence only and never change this capture's ceiling or previews.
+
+### Comparing the front and back of a corner
+
+In **Inspect defects**, select a corner and choose **Compare faces**. The two crops each span 4.8 mm. The opposite face is mirrored into the selected face's orientation, including for a sideways back. **Guides** mark the intersection of the fitted edges. The distance below a crop measures how far the tip stops short of that intersection. **Return to scan** restores the full inspector.
+
+The inspector considers both possible orientations. It can suggest one from matching variations along at least two edges away from the tips, or from a single supported feed edge on each face. Corner wear does not decide the orientation. With conflicting or insufficient evidence, both choices stay visible. Selecting a preview applies to all four corners until the inspector closes. An orientation assumes the images belong to the same card.
+
+Similar tip loss alone cannot identify the cause. Both profiles must independently suggest rounding to label it on both faces. A possible ding must also line up on the corresponding edge. Color cues such as chipping or a scanner shadow come from the front only. Low-confidence or unseen corners cannot confirm a match. No preview changes the saved review or grade.
+
+For an optional hint on undecided pairs, select a CSV with a `card_id` column and run
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.duplex_index --library my_cards --sample selected-cards.csv
+```
+
+This replaces only `duplex-orientations.json` in the library. At least five independent checked pairs with the same batch, capture timestamp and dpi must agree after undoing rotations. The index assumes consistent feeder orientation within that load and treats a portrait scan without a saved original as unrotated. **Inferred from scan load** is provisional. Verify it visually. Changing either scan invalidates its hint. Rebuild after correcting other cards in a load. Removing the index leaves the per-card comparisons available.
+
+### Inspecting colored and black borders
+
+Open **Cards → Boundaries → Inspect defects** on a colored or dark front at 300 dpi or higher. **Ink & surface** is a read-only inspection. A card can have usable evidence along an edge even when the original grader could not measure its corners or print frame. Existing grades, grade caps, corner findings and rescan evidence are unchanged.
+
+- Select an edge or click a teal patch. **Previous** and **Next** move between locations. Turn off **Pale patches** to compare with the original purple grading samples. **Original** hides all overlays.
+- The check uses visible backing, nearby printed ink and the usual transition into that ink. It skips possible cut edges, the tips, unstable sections and narrow frames. Below 40% usable coverage the result is unknown. Confidence describes the coverage and contrast of an edge measurement. It does not give a probability of damage.
+- Patch **length** runs along the edge. **Depth** starts at the local stock crossing. The additional depth beyond the usual light rim helps distinguish an isolated break in the ink from the scanner transition. A patch reaching the end of the strip may continue farther. The densest 5 mm shows both the affected length and how much could be checked there. Gaps remain unknown.
+- Choose **Surface** for fine streaks or small spots inside the print. Gold boxes locate details for review. A ring with a darker center may be a printing defect. A white rule or highlight in a photograph can resemble a scratch. Short scratches, dark hairlines and low-contrast damage can escape these checks.
+- Only explicit **copy** decisions can supply printed references. The inspector checks up to three directly linked front images, rejects conflicting metadata and verifies artwork alignment across quarter turns. The grayscale crops show the same location at the same scale. A repeated mark suggests print detail. A scratch cue requires a narrow streak that differs from every aligned reference. A difference may also come from dirt, a scanning artifact or a print variation. A separate copy never confirms damage to the physical card.
+
+The inspector shows up to eight surface findings per front. Focus on the **Ink & surface** assessment and compare the original scans before drawing conclusions. Dark ink can reveal many small variations along cut stock. A tally of potential chips is unsuitable for assigning a grade.
+
+### Reviewing wear on black borders
+
+Select an edge in **Ink & surface**. The black border scale summarizes the visible part of that edge. It opens on a representative patch. The teal overlay still includes shallow texture and possible printed details so you can audit the original measurement. Use **Original** to check the scan without overlays. No level or line changes a grade or a grade cap.
+
+| Appearance | What the inspector found |
+| --- | --- |
+| Fine texture | No distinct sustained patch. Small variations may come from cutting the stock. |
+| Minor | Shallow or scattered whitening beyond the usual rim. |
+| Moderate | A localized patch with a deeper core, possibly a chip. |
+| Severe | One broad patch or extensive pale material along the edge. |
+| Unclear | Insufficient support, a narrow strip or possible interference from printed content. |
+
+The detector counts actual pale pixels beyond the normal transition on each scanline. At 300 dpi, 0.33 mm is about four pixels. A **deep length** of 2 mm means the marks reach that depth along 2 mm of the tested edge. To call wear extensive, the deep length must reach both 3.5 mm and 7% of the tested strip. A single broad patch also qualifies if it has at least 3.5 mm at that depth or 1.5 mm reaching 0.50 mm. Severity requires at least 65% reliable coverage, usable contrast and 10 mm of suitable black border. These are provisional visual thresholds based on saved scans. Factory texture and damage can look alike.
+
+**Check line** opens an orange guide for a possible crease. It tracks a narrow, bright line extending at least 3.25 mm inward from a measured patch. Its location may suggest a corner fold or a line continuing into the print. A scratch, scan artifact or printed rule remains possible. The inspector shows at most one guide per edge. One corner fold can appear on two edges. Short, curved and dark creases can be missed. Inspect under angled light before labeling physical damage.
+
+The preview repeats detection at −5% and +5% brightness and flags changes. These software trials do not measure physical scan repeatability. Generate a portable comparison from a frozen duplex sample with
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.black_border_review \
+  --library my_cards --sample scan-pairs.csv --out black-border-study
+```
+
+Use an empty output directory. The command checks image hashes and embeds edge crops in **review.html**. Keep it private. The scale selects examples away from tips that kept their level across both brightness trials. **Review first** also includes line, uncertainty and print checks when available. **Hide result** conceals the selected assessment. Choose **Scan only** or **Physical card checked** and export your judgments before closing or reloading the tab. The download is separate from the catalogue and training data.
+
+### Comparing possible creases and scratches
+
+In **Cards → Boundaries → Inspect defects** on a checked front, **Creases & scratches** opens when a trace is available. Select **Inspect lines** and use **Previous** or **Next**. A cyan guide brackets the selected line. **Original** hides overlays. Grayscale crops show the same physical area on the front, the reflected back and a separate copy when available. These measurements leave grades, grade limits and training labels unchanged.
+
+The check searches for up to eight narrow highlights at 300 dpi or higher. It follows some edge traces into the print. A line across a corner can indicate a fold. A repeated feature on another verified copy suggests printed detail. A difference can also come from dirt or a scanning artifact. Check under angled light before recording physical damage.
+
+The back position comes from duplex orientation and visible tips. **Along line** measures the fraction of a projected path with a consistent light or dark mark. **Nearby** measures the strongest parallel comparison. A possible match needs at least 56% coverage, a margin of 18 percentage points over nearby paper and support along all three sections. Load estimates, a single shared tip, a brightness-sensitive trace and a faint line found only in the two-sided search remain tentative. When orientations conflict, the viewer can show unverified alternatives without choosing one. Even a strong match calls for a physical check before grading. Dark front lines, short scratches, curved creases and shallow folds can escape detection.
+
+Generate a private, offline review from the same frozen duplex selection used for the other studies. Keep the physical pilot, reserved scanner sample and prior reviews separate. Choose an empty output directory.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.line_review \
+  --library my_cards --sample scan-pairs.csv --out line-study --workers 4
+```
+
+- **review.html** opens a selection of different cases for inspection. Switch to **All lines** to search the entire result. **Hide result** conceals the assessment and back measurements. Export your judgments before closing or reloading the tab. **Scan only** and **Physical card checked** are recorded separately.
+- **cards.csv** includes cards without a detected trace. **findings.csv** gives source-pixel coordinates and separates measured back evidence from hypothetical positions. **review-first.csv** includes a reason for each selected card.
+- **scanner-tracks.csv** records thin light or dark lines in the original long-edge-first feed axes. A repeated position needs at least three distinct known designs with differing tones on the same face in one load, within 0.2 mm at the same resolution. This batch check can miss broad or intermittent streaks.
+- **synthetic-controls.csv** tests 15 mm diagonals on temporary grayscale buffers with the original registration frozen. It compares the correctly placed back line with a 5 mm offset and an untouched back. A hit must cover at least 70% of the injected path. These trials measure sensitivity to simulated signals. Physical grading accuracy needs independent labels.
+
+### Checking surface texture and possible indentations
+
+On a checked front at 300 dpi or higher, open **Cards → Boundaries → Inspect defects**. When a patch is available, choose **Surface texture → Inspect spots** or select a green circle on the scan. The circle shows the area sampled. Use **Original** to hide overlays. Color crops span about 6.1 mm at a common scale. Up to six spots appear per front.
+
+| Observation | What to inspect |
+| --- | --- |
+| Light and shadow | Tilt the paper under angled light. Adjacent light and dark patches can suggest pressure. A scan cannot measure indentation depth. |
+| Rough texture | Compare small pale flecks and changes in gloss with the surrounding print. Halftone dots and dust can resemble scuffing. |
+| Pale ink patch | Look for local ink loss, a highlight in the photograph or loose dust. |
+| Local color shift | Compare the hue with nearby ink and an aligned copy. A print variation can resemble a stain. |
+| Ring pattern | Check for a printing defect with a pale or colored rim and a quieter center. |
+
+The inspector checks the grain and color against a surrounding band. It searches small areas of quiet print and can miss marks in faces, lettering and other busy areas. The displayed area covers pixels that differ from the local background. It does not estimate the physical size of a dent.
+
+Only directly linked, separately confirmed copies can establish a print reference. Repetition on one aligned copy takes precedence over differences on others. A mark must differ from every aligned copy to receive a difference label. A second pressure check needs independently supported orientation and at least two shared tips. A busy or missing back leaves the check unresolved.
+
+For a line in **Creases & scratches**, the inspector also measures small pale flecks about 0.4–1.0 mm from the trace. It compares them with similar ink 1.4–2.0 mm away. The central stroke is excluded. A stronger signal beside an edge or corner can justify a closer look. These observations never reduce a grade or change a label.
+
+To build a portable review, use the same frozen sample and exclusions as the duplex study and an empty output directory.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.texture_review \
+  --library my_cards --sample scan-pairs.csv --out surface-study --workers 4
+```
+
+Open **review-first.html** for a compact shortlist or **review.html** for all displayed observations. The **Stable differences** filter selects spots that differ from aligned copies and recur in the same category within 0.6 mm after each of three separate changes to the image. Those checks use 5% less brightness, 5% more brightness and a quarter turn. They measure software repeatability. A repeated result can still be a print or scanner artifact. Export decisions before closing the tab. No grades or training data are written.
+
+The study includes card coverage, spot measurements, adjacent line checks, a shortlist and simulated controls. **software-controls.csv** records temporary tests on a deterministic hash sample. Each selected front receives an arbitrary location and, when available, a separate low-variation location with midrange brightness. The tests add one known pattern at a time to a temporary 300 dpi buffer. Counts describe detection on these particular patterns. Physical accuracy requires independently checked cards.
+
+### Checking for shading across scanner loads
+
+In **Cards → Boundaries → Inspect defects** on the front, **Profile** highlights the subset of possible shadow pixels that also match a pattern on other cards. With this layer on, green covers those pixels. Turn it off to see the full amber mask. **Profile preview** tests discounting only the green pixels across the whole front. **Cross-card check** describes the selected corner. The measured grade, edge marks, physical outline, opposite face and original photos stay unchanged.
+
+To build a profile, use an approved selection of checked pairs outside the reserved grading sample. The input is a CSV with `card_id,year,brand,number,dpi,front_sha256,back_sha256`. Both hashes must match the current originals in the catalogue. Use an empty output directory.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.scanner_profile \
+  --library my_cards --sample scan-pairs.csv --out logs/scanner-profile --workers 4 --replay --install
+```
+
+The report includes `scans.csv`, `edges.csv` and `profiles.json`. With `--replay`, the tool recomputes both faces for every tested front and saves the measured and hypothetical ceilings and per-corner pixel counts in `trials.csv`. Omit `--install` to leave the library untouched.
+
+Installation replaces the optional `scanner-bands.json` in the library. Removing it disables the profile preview. Rebuild after corrections to other cards in a load. A changed front image or changed identifying metadata invalidates that card's preview. The profile is only for the recorded set, batch, size and resolution. A capture timestamp identifies a feeder load. Historical crops have no verified scanner serial number or absolute page coordinates.
+
+The check reverses known display rotations and measures five sections across the middle of each edge. At least three sections must have a dark, nearly neutral band that fades into clean stock. Missing coverage, possible cut edges and unsuitable borders stay unmeasured. Each load is tested against other loads, leaving out every design present in the target load. Each remaining set number gets one vote. A profile requires at least 20 measurable designs, a band on 60% or more, and at least three loads with five or more designs and a band on at least half. The target edge must match the median width within one pixel and the RGB darkening within 24 levels per channel.
+
+The preview keeps the tip, marks outside the fitted band, and every mark at corners with low confidence or signs of chipping, discoloration, a ding, fraying or rounding. Repetition alone cannot distinguish scanner shading from a printing pattern or real wear. The half-size trials downsample existing 600 dpi fronts to test resolution sensitivity. They are excluded from the installed profiles. Use physical A/B passes at both resolutions to test the scanner itself.
 
 ### Reviewing corners and straightening scans
 
@@ -296,8 +540,9 @@ A library keeps its settings in `<library>/settings.json`; the app's **Scan** an
 | `year`, `brand`, `card_number`, `player`, `card_code` | Canonical card identity |
 | `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, what could not be read, `hand` override flag, watchlist alerts |
 | `centering_left_right`, `centering_top_bottom`, `centering_worst` | Front border ratios (e.g. `45/55`) and worst side percentage |
-| `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | The grade that corners and border allow (empty when the front's corners were not measured), what limits it, the most worn corner (mm), border marks |
-| `corners_seen`, `scan_grade` | How many of the front's four corners a scan showed (`0`–`4`; empty when not measured), and the grade that centring and condition allow together |
+| `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | Condition ceiling, limiting observations, worst corner wear in mm and border marks |
+| `corners_seen`, `back_corners_seen`, `scan_grade` | Measurable front and back corner counts (0–4, blank if unavailable) and the combined ceiling from centring and condition |
+| `feed_edge_ceilings` | Distinct results for tied edges in JSON, primary first. A missing result within the list is `null`. An empty array means no tie, a standalone `null` means too many combinations, and a blank field means unchecked. |
 | `price_ungraded`, `price_psa6` … `price_psa10`, `price_dearest` | Prices as applied to the card, and what its dearest variation sells for ungraded |
 | `price_product`, `price_note`, `priced_at` | Where the prices are from, why a price is missing or was left out, and the date |
 | `own_grade`, `value`, `rarity`, `category` | Your own grade, value and tags |
@@ -336,6 +581,7 @@ src/card_grading/
   boundary_reviews.py       per-image corner references and comparisons in source pixels
   centering.py              front/back border centring (plain, 1975 two-tone, 1971 dark borders)
   condition.py              corner wear, border marks and how many corners were seen (single and multi-scan)
+  confidence.py             feed-edge sensitivity, support for a grade and rescan advice
   identify.py               OpenAI-compatible VLM card reader, reader check, orientation detection, watchlist matching
   sets.py                   set checklists, identity verification, set completion and want lists
   pricedb.py                SQLite price/checklist store and SportsCardsPro / PriceCharting CSV & API sync

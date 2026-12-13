@@ -492,13 +492,14 @@ function renderTable(slice, viewIds) {
       onclick: event => { event.stopPropagation(); toggleCardSelection(card.card_id, event.shiftKey); }
     });
 
+    const review = card.grade_review;
     const gradeCell = card.own_grade
       ? h("span", { className: "badge gold" }, `My ${card.own_grade}`)
       : card.ai_grade
-        ? h("span", { className: "badge " + (Number(card.ai_grade) >= 9 ? "emerald" : "") },
+        ? h("span", { className: "badge " + (review?.level === "low" ? "warn" : Number(card.ai_grade) >= 9 ? "emerald" : "") },
             `AI ${card.ai_grade}` + (card.ai_expected ? ` (${Number(card.ai_expected).toFixed(1)})` : ""))
         : card.scan_grade
-          ? h("span", { className: "badge" }, estimate(card))
+          ? h("span", { className: "badge", title: "Scan ceiling" }, estimate(card))
           : h("span", { className: "muted" }, "\u2014");
 
     const centringText = card.centering_left_right || card.centering_top_bottom
@@ -540,7 +541,10 @@ function renderTable(slice, viewIds) {
         h("div", {},
           h("div", { className: "tbl-title" }, nice(card.player) || card.card_id),
           h("div", { className: "tbl-sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number, card.batch].filter(Boolean).join(" \u00b7 "))))),
-    h("td", {}, gradeCell),
+    h("td", {}, gradeCell, review && !card.own_grade
+      ? h("span", { className: "grade-hint " + review.level, title: review.advice },
+          review.edge_status === "sensitive" ? "Check edges" : review.level === "unrated"
+            ? "Unrated" : nice(review.level) + " confidence") : null),
     h("td", { className: "muted" }, centringText),
     h("td", { className: "tbl-num" }, raw > 0 ? moneyShort(raw) : "\u2014"),
     h("td", { className: "tbl-num muted" }, psaText),
@@ -557,6 +561,7 @@ function renderTable(slice, viewIds) {
 
 // A tile of the gallery: the card on a clean stage, its grade at the top right, and at most two badges
 function tile(card, listIds, selectable = true) {
+  const review = card.grade_review;
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
     : card.ai_grade
@@ -568,8 +573,15 @@ function tile(card, listIds, selectable = true) {
         ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
         : null;
 
+  if (floatGrade && !card.own_grade && review) {
+    floatGrade.classList.toggle("caution", review.level === "low");
+    floatGrade.title += " · " + nice(review.level) + " confidence. " + review.advice;
+  }
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
+  else if (review?.edge_status === "sensitive" || review?.conflict)
+    floatLeft = h("span", { className: "float-tag amber", title: review.warnings.join(" ") },
+      review.edge_status === "sensitive" ? "Check edges" : "Check grade");
   else if (closerLook(card)) floatLeft = h("span", { className: "float-tag amber", title: "Closer look: " + card.closer_look }, "Look closer");
 
   // at most two badges: what most needs saying (no redundant PSA label if floatLeft already shows PSA), and value

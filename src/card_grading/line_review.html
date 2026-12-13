@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Card lab · Line review</title>
+<style>
+:root{color-scheme:light dark;--paper:#f4f5f1;--ink:#152c2a;--muted:#526762;--pane:#fff;--border:#d6ded9;--accent:#006656;--soft:#dcf3eb;--warn:#9b4909}
+@media(prefers-color-scheme:dark){:root{--paper:#101716;--ink:#eef5f1;--muted:#b0c3bd;--pane:#192420;--border:#364b45;--accent:#86e6c6;--soft:#183e35;--warn:#ffbf79}}
+*{box-sizing:border-box}body{max-width:1240px;margin:auto;background:var(--paper);color:var(--ink);font:15px/1.48 system-ui,sans-serif;padding:24px}
+h1,h2,p,figure{margin:0}h1{font-size:clamp(24px,3vw,34px);letter-spacing:-1px}h2{font-size:22px;line-height:1.22}
+header,nav,.row,.toolbar,.filters{display:flex;gap:12px;align-items:center;flex-wrap:wrap}header,.row,.toolbar{justify-content:space-between}
+small,.meta,summary,figcaption{font-size:13px;color:var(--muted)}.kicker{font-size:11px;font-weight:750;letter-spacing:1.6px;text-transform:uppercase;color:var(--accent)}
+button,input,select{font:inherit;color:inherit;border:1px solid var(--border);border-radius:8px;background:var(--pane);max-width:100%;min-width:0;padding:9px 12px}
+button,summary,select{cursor:pointer}button:hover:enabled,button[aria-pressed=true]{background:var(--soft);color:var(--accent);border-color:var(--accent)}button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}#save,#next{background:var(--ink);color:var(--paper)}
+.filters{margin:20px 0 14px}.filters input{flex:1 1 190px}.filters select{font-weight:600}.filters nav{margin-left:auto}
+.box{background:var(--pane);border:1px solid var(--border);border-radius:14px;padding:18px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 324px;align-items:start;gap:16px}main>*{min-width:0}
+#meta{margin-top:6px}.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr));gap:12px;margin-top:18px}
+figure{max-width:410px;width:100%;margin:0 auto}.tile{position:relative;overflow:hidden;background:#292f31;border-radius:9px;aspect-ratio:1}
+.tile img{width:100%;display:block}.guide{position:absolute;left:50%;top:50%;height:8%;transform:translate(-50%,-50%) rotate(var(--a));width:var(--w);border:2px dashed #80ffeb;box-shadow:0 0 0 1px #073a3d60}
+body.clean .guide,[hidden]{display:none!important}figcaption{margin-top:6px}figcaption strong{color:var(--ink);display:block;font-size:14px}
+aside{display:grid;gap:14px}aside select{width:100%}aside p{margin:8px 0}.toolbar{margin-top:15px}.note{background:var(--soft);padding:13px;border-radius:9px}
+.warn{color:var(--warn)}details{margin-top:14px}.votes{display:grid;gap:9px}.votes label{display:grid;gap:3px}#empty{margin-top:22px}
+#progress{font-variant-numeric:tabular-nums}#overview{display:flex;gap:12px;align-items:center}#overview canvas{width:70px;max-height:98px;border-radius:4px;object-fit:contain}
+@media(max-width:880px){main{grid-template-columns:minmax(0,1fr)}.filters nav{margin-left:0}body{padding:14px}.box{padding:14px}}
+@media(max-width:570px){.gallery{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.gallery figure:only-child{grid-column:1/-1}
+.filters{gap:8px}.filters select,.filters input{width:100%;flex-basis:100%}nav{width:100%;justify-content:space-between}
+h2{font-size:19px}header{gap:8px}.guide{border-width:1px}.box{padding:12px}body{font-size:14px;padding:10px}button{padding:9px}}
+</style>
+</head><body>
+<header><div><div class="kicker">Card lab · Saved scans</div><h1>Creases &amp; surface lines</h1><p class="meta" id="stats"></p></div>
+<button id="save" disabled>Export reviews (0)</button></header>
+<div class="filters"><select id="filter" aria-label="Review group"></select><input type="search" id="find" placeholder="Player, card number or scan ID" aria-label="Search within group">
+<nav><button id="prev">Previous</button><span id="progress" aria-live="polite"></span><button id="next">Next</button></nav></div>
+<p id="empty" class="box" hidden>No lines in this selection. Clear the search or choose All lines.</p>
+<main id="review"><section class="box">
+<div id="overview"><canvas id="map" hidden aria-label="Line position on the front"></canvas>
+<div><div id="id" class="kicker"></div><h2 id="title"></h2><p id="meta" class="meta"></p></div></div>
+<div class="gallery" id="gallery"></div>
+<div class="toolbar"><small id="scale"></small><button id="guide" aria-pressed="true">Hide guides</button></div>
+<details><summary>How to read the crops</summary>
+<p>Each crop covers the same area in millimetres. A circle shows the sampled area for a spot. A dashed box brackets a line. Back crops are reflected into the front view. Dark gray beyond the scan has no data. Compare the paper on both sides under angled light.</p>
+<p>Back support measures the fraction of the line with a narrow light or dark ridge within about 0.5 mm of the projected position. Nearby shows the strongest parallel comparison 1.3–3.3 mm away. Both percentages describe pixels. They cannot predict the chance of damage.</p></details>
+</section>
+<aside><section class="box"><div class="row"><strong>Scan evidence</strong><button id="hide">Hide result</button></div>
+<div id="verdict"><p class="kicker" id="why"></p><h2 id="assessment"></h2><p id="explain"></p><p class="meta" id="reg"></p><p class="meta" id="extra"></p><p id="texture-reading"></p>
+<div class="note" id="decision"></div></div></section>
+<section class="box votes"><strong>Your review</strong>
+<label>Evidence<select id="source"><option value="scan">Scan only</option><option value="physical">Physical card checked</option></select></label>
+<label>Judgment<select id="vote"><option value="">Unreviewed</option><option>Crease or fold</option><option>Scratch</option><option>Printed detail</option><option>Scanner artifact</option><option>Other damage</option><option>No visible damage</option><option>Unsure</option></select></label>
+<small>Export before closing or reloading. Reviews stay in this tab. Grades and training labels stay unchanged.</small></section>
+</aside></main>
+<details class="box"><summary id="limits">Scanner check and limits</summary><p id="tracks"></p>
+<p>Only checked pairs in the frozen selection contribute. The detector searches for up to eight narrow highlights per front at 300 dpi or higher. It can miss dark, shallow, curved or cropped damage. Missing back evidence cannot rule out a crease. A feature shared by separate copies can be printed detail or a recurring artifact.</p></details>
+<details class="box" id="trial-details" hidden><summary>Simulated line tests</summary>
+<p>Each trial adds one 15 mm diagonal to a temporary front buffer. We test the corresponding back position with a dark line, then shift that line by 5 mm and test again. These checks measure recovery of known signals in saved images. They cannot establish accuracy on real folds.</p>
+<div id="trials"></div></details>
+<script id="payload" type="application/json">@@DATA@@</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),{summary:s,rows,overviews={},texture=false,shortlist=false}=JSON.parse($("payload").textContent);
+const results={
+ both:["Check both faces","An independently placed back line exceeds nearby controls. Examine the actual paper before relying on the grade."],
+ tentative:["Tentative overlap","A back line falls close to the front trace. The orientation, number of visible tips or sensitivity limits confidence."],
+ orientation_check:["Verify orientation first","A line appears at one possible back position. Establish how the physical card flips before treating it as the same mark."],
+ fold_check:["Check for a fold","Look along the line under angled light. Look for bent paper or a break in the ink. A print line or scan artifact can resemble a fold."],
+ scratch_check:["Check for a scratch","This feature differs from every aligned copy. Inspect for a change in gloss and rule out dust or printing variation."],
+ unresolved:["Cause unclear","The front line may be part of the photograph. Inspect for a change in gloss or texture before labeling any damage."],
+ artwork:["Likely print detail","A similar line appears in the same location on a separate copy. Treat it as a print reference."]};
+const origin={load:"Back placement inferred from this load",feed:"Feed edges",edges:"Edge profiles",edges_and_feed:"Edges and feed agree",ambiguous:"Two orientations possible",conflict:"Conflicting orientation evidence",no_evidence:"Insufficient edge evidence"};
+const number=n=>n.toLocaleString("en-US"),siteName=r=>r.site?"spot "+r.site:"line "+r.line;
+const key=r=>r.card_id+" / "+siteName(r), votes=new Map();
+const kinds={pressure:"Light and shadow",abrasion:"Rough texture",color:"Color shift",ink:"Pale ink patch",ring:"Ring pattern"};
+const groups=texture?[
+ ["Review first",r=>r.rank],["All observations",()=>true],["Different on copy",r=>r.site&&r.assessment==="different"],
+ ["Stable differences",r=>r.stable&&r.assessment==="different"],["Lines with adjacent wear",r=>r.adjacent],
+ ...Object.entries(kinds).map(([k,v])=>[v,r=>r.kind===k]),
+ ["Repeated on copy",r=>r.assessment==="repeated"],["Changed under retest",r=>r.stable===false],
+ ["All spots",r=>r.site],["All lines",r=>r.line]
+]:[
+ ["Review first",r=>r.rank],["All lines",()=>true],["Extended traces",r=>r.extended],
+ ["Possible corner folds",r=>r.kind==="corner"],["Edge lines",r=>r.kind==="edge"],
+ ["Inside print",r=>r.kind==="photo"&&r.assessment!=="artwork"],["Compare copies",r=>r.copy_id],
+ ["Different on copy",r=>r.comparison==="different"],["Repeated detail",r=>r.assessment==="artwork"],
+ ["Unverified back positions",r=>r.alternatives],
+ ["Measured backs",r=>r.reverse],["Check before grading",r=>r.review_before_grading]];
+for(const [name,match] of groups){const n=rows.filter(match).length;$("filter").add(new Option(name+" ("+n+")",name));}
+if(texture){
+ document.title="Card lab · Surface review";
+ document.querySelector("h1").textContent="Surface texture & pressure marks";
+ $("stats").textContent=shortlist?s.first+" selected cards · Open review.html for all observations":
+  number(s.spots)+" spots · "+s.lines+" lines · "+number(s.cards)+" cards checked";
+ $("empty").textContent="No observations here. Clear the search or choose All observations.";
+ $("map").setAttribute("aria-label","Location on the original front");
+ if(shortlist)$("empty").textContent="No matching entries in the shortlist. Clear the search or open review.html to see all observations.";
+ $("limits").textContent="What the surface check can miss";
+ $("tracks").textContent="Printing can hide fine marks or look like damage. Detection works best on even ink. The test uses color and local variations in brightness. A scan alone cannot measure a dent. Stable spots were found again after a quarter turn and two brightness changes of 5%.";
+ for(const opt of ["Dent or pressure mark","Abrasion","Ink loss","Discoloration","Printing defect"])$("vote").add(new Option(opt,opt));
+ $("trial-details").hidden=false;
+ $("trial-details").querySelector("summary").textContent="Simulated surface tests";
+ $("trial-details").querySelector("p").textContent="Known patterns added to temporary scan buffers. These software checks do not establish accuracy on physical cards.";
+ for(const [type,trial] of Object.entries(s.simulated)){
+  const p=document.createElement("p");p.textContent=(type==="random"?"Random positions":"Quiet ink")+" · "+trial.sites+" trials per pattern · "+
+    Object.entries(trial.recovered).map(([k,n])=>kinds[k]+" "+n).join(" · ");$("trials").append(p);
+ }
+}else{
+ $("stats").textContent=number(s.lines)+" traces on "+number(s.cards_with_lines)+" of "+number(s.cards)+" cards · "+s.extended+" extended traces";
+ $("tracks").textContent=number(s.faces_checked)+" scan faces checked. "+s.scanner_candidates+" narrow lines crossed changing tones. "+s.repeated_positions+" met the repetition rule across three designs at the same feed position within one load. A severe or intermittent streak may escape this check.";
+}
+for(const [contrast,trial] of Object.entries(s.synthetic_controls||{})){
+ $("trial-details").hidden=false;
+ const p=document.createElement("p"),name=contrast==="0"?"Unchanged front":"Front +"+contrast+" gray levels";
+ p.textContent=name+" · "+trial.paired+" of "+trial.pairs+" paired hits · "+trial.shifted+" shifted hits · "+trial.original_back+" with untouched back";
+ $("trials").append(p);
+}
+let index=0,list=[],hidden=false;
+function filter(){
+ const fn=groups.find(([name])=>name===$("filter").value)[1],q=$("find").value.toLowerCase().trim().replace(/^#/,"");
+ list=rows.filter(r=>fn(r)&&[r.card_id,r.player,r.year,r.brand,r.number].join(" ").toLowerCase().includes(q));
+ if(fn===groups[0][1])list.sort((a,b)=>a.rank-b.rank);
+ index=0;render();
+}
+function photo(r,src,name,info=""){
+ const f=document.createElement("figure"),box=document.createElement("div"),img=new Image(),caption=document.createElement("figcaption");
+ box.className="tile";img.src="data:image/png;base64,"+src;img.alt=name;
+ const guide=document.createElement("div");guide.className="guide";
+ if(r.site){
+  guide.style.setProperty("--a","0rad");guide.style.setProperty("--w",200*r.radius_mm/r.span_mm+"%");
+  guide.style.height="var(--w)";guide.style.borderRadius="50%";
+ }else{
+  const [[x,y],[u,v]]=r.path;
+  guide.style.setProperty("--a",Math.atan2(v-y,u-x)+"rad");guide.style.setProperty("--w",100*r.length_mm/r.span_mm+"%");
+ }
+ const strong=document.createElement("strong");strong.textContent=name;caption.append(strong,info);
+ box.append(img,guide);f.append(box,caption);$("gallery").append(f);
+}
+function back(r,b,name){
+ const t=b.reverse,stat=t?Math.round(t.support*100)+"% along line · "+Math.round(t.control*100)+"% nearby · "+t.polarity:"Insufficient coverage";
+ photo(r,b.back,name,hidden?"":stat);
+}
+function overview(r){
+ const map=$("map"),source=overviews[r.card_id];
+ map.hidden=!source;
+ if(!source)return;
+ const img=new Image();
+ img.onload=()=>{
+  if(r!==list[index])return;
+  map.width=img.width;map.height=img.height;
+  const ctx=map.getContext("2d"),[w,h]=source.size,[[x,y],[u,v]]=r.path||[r.focus,r.focus];
+  ctx.drawImage(img,0,0);
+  if(!document.body.classList.contains("clean")){
+   ctx.beginPath();ctx.arc((x+u)*img.width/(2*w),(y+v)*img.height/(2*h),17,0,2*Math.PI);
+   ctx.lineWidth=9;ctx.strokeStyle="#112a36";ctx.stroke();
+   ctx.lineWidth=5;ctx.strokeStyle="#80ffeb";ctx.stroke();
+  }
+ };
+ img.src="data:image/jpeg;base64,"+source.image;
+}
+function describeSpot(r){
+ const outcome={repeated:"Likely print detail",different:"Different on this copy",uncertain:"Cause unclear",
+  print_check:"Inspect the ring",both:"Check both faces"};
+ $("assessment").textContent=outcome[r.assessment];
+ $("explain").textContent=({
+  pressure:"Adjacent light and dark patches can indicate pressure. Tilt the card to check whether the shadow moves.",
+  ink:"The ink is locally pale. Check for missing ink, dust or a printed highlight.",
+  abrasion:"Small pale flecks interrupt the surrounding texture. Check the gloss under angled light.",
+  color:"The hue shifts compared with the surrounding print. A stain, ink variation or printing defect could cause this.",
+  ring:"A pale or colored rim encloses a quieter center. Check whether it is a printing defect."
+ })[r.kind];
+ $("reg").classList.toggle("warn",!r.stable);
+ $("reg").textContent=r.stable?"Found again in all three software checks.":"Changed under "+["dimmer","brighter","turned"].filter(k=>!r[k]).join(", ")+" checks.";
+ $("extra").textContent=({different:"The mark differs from every aligned copy.",repeated:"The same feature appears on another copy.",
+   unclear:"The aligned copy is inconclusive.",single:"No reliable copy comparison."})[r.comparison];
+ const detail={
+  pressure:r.separation_mm+" mm between light and dark regions. "+(!r.back?"No reliable back placement.":r.reverse==null?"Back too busy to measure.":r.reverse?"Similar shading on the back.":"No corresponding shading detected."),
+  abrasion:r.flecks+" flecks · Grain variation "+r.grain+" here and "+r.nearby+" nearby.",
+  color:"Local color difference "+r.color_shift+" chroma units.",ink:"Highlight +"+r.light+" gray levels above the surround.",
+  ring:"Inspect the center and the surrounding rim."};
+ $("texture-reading").textContent=detail[r.kind];
+}
+function render(){
+ const r=list[index];$("empty").hidden=!!r;$("review").hidden=!r;
+ $("prev").disabled=$("next").disabled=list.length<2;$("progress").textContent=r?(index+1)+" / "+list.length:"0 / 0";
+ if(!r)return;
+ overview(r);
+ $("id").textContent=r.card_id+" · "+siteName(r);
+ $("title").textContent=[r.player,r.year,r.brand,r.number?"#"+r.number:""].filter(Boolean).join(" · ")||"Unidentified card";
+ $("meta").textContent=r.site?("Surface spot · "+r.dpi+" dpi"+(hidden?"":" · "+kinds[r.kind])):
+   ({photo:"Inside print",corner:"Corner",edge:"Edge"})[r.kind]+" · "+r.length_mm.toFixed(2)+" mm"+(r.extended?" · extended trace":"")+" · "+r.dpi+" dpi";
+ $("scale").textContent=r.span_mm.toFixed(1)+" mm across each crop";
+ $("gallery").replaceChildren();photo(r,r.front,"Front","Original location");
+ if(r.site&&r.back)photo(r,r.back,"Back · aligned","Same physical location");
+ else if(r.back)back(r,r,r.status==="load"?"Back · estimated":r.tips===1?"Back · one tip":"Back · aligned");
+ for(const [name,opt] of Object.entries(r.alternatives||{}))back(r,opt,"Unverified · "+name.replaceAll("_"," "));
+ if(r.copy)photo(r,r.copy,"Copy · "+r.copy_id,"Aligned to the print");
+ $("verdict").hidden=hidden;$("hide").textContent=hidden?"Show result":"Hide result";
+ $("why").textContent=r.reason||(r.site?"Surface review":"Line review");
+ $("texture-reading").textContent="";
+ if(r.site)describeSpot(r);
+ else{
+ [$("assessment").textContent,$("explain").textContent]=results[r.assessment];
+ if(r.paired_search&&r.assessment==="tentative")$("explain").textContent="A faint diagonal surfaced only in the two-sided check. Confirm on the physical card.";
+ $("reg").classList.toggle("warn",!!r.alternatives||r.status==="load");
+ $("reg").textContent=(origin[r.status]||"Uncertain placement")+(r.back?" · "+r.tips+" shared corner"+(r.tips===1?"":"s")+".":r.alternatives?". Back views are hypotheses.":". No usable back position.");
+ $("extra").textContent=[r.sensitive?"The border trace changes with brightness.":"",r.comparison==="different"?"The mark differs on the aligned copy.":r.comparison==="unclear"?"The copy comparison is inconclusive.":""].filter(Boolean).join(" ");
+ if(texture){
+  const f=r.flanks;
+  $("texture-reading").textContent=f?((r.adjacent?"Inspect adjacent wear. ":"")+f.density_pct+"% pale flecks beside the line and "+f.control_pct+"% farther away. The line itself is excluded."):"Too little similar ink to test nearby texture.";
+ }
+ }
+ $("decision").textContent=(r.review_before_grading?"Check the paper before grading. ":"No new grade limit. ")+(r.ceiling==null?"Existing ceiling unavailable.":"Existing scan ceiling "+r.ceiling+" stays unchanged.");
+ $("vote").value=votes.get(key(r))?.vote||"";$("source").value=votes.get(key(r))?.source||"scan";
+}
+function move(n){if(list.length){index=(index+n+list.length)%list.length;render()}}
+$("prev").onclick=()=>move(-1);$("next").onclick=()=>move(1);
+$("guide").onclick=()=>{const clean=document.body.classList.toggle("clean");$("guide").setAttribute("aria-pressed",String(!clean));$("guide").textContent=clean?"Show guides":"Hide guides";overview(list[index])};
+$("hide").onclick=()=>{hidden=!hidden;render()};$("filter").onchange=filter;$("find").oninput=filter;
+$("vote").onchange=$("source").onchange=()=>{
+ const r=list[index],vote=$("vote").value;
+ if(vote)votes.set(key(r),{r,vote,source:$("source").value});else votes.delete(key(r));
+ $("save").disabled=!votes.size;$("save").textContent="Export reviews ("+votes.size+")";
+};
+function quote(x){let v=String(x);if(/^\s*[=+@-]/.test(v))v="'"+v;return '"'+v.replaceAll('"','""')+'"'}
+$("save").onclick=()=>{
+ const csv=[texture?"card_id,observation,front_sha256,back_sha256,coordinates,source,judgment":"card_id,line,front_sha256,back_sha256,path,source,judgment"];
+ for(const {r,source,vote} of votes.values())csv.push([r.card_id,texture?siteName(r):r.line,r.front_sha256,r.back_sha256,JSON.stringify(r.path||r.focus),source,vote].map(quote).join(","));
+ const a=document.createElement("a");a.download=texture?"surface-reviews.csv":"line-reviews.csv";
+ a.href=URL.createObjectURL(new Blob(["\ufeff"+csv.join("\r\n")+"\r\n"],{type:"text/csv;charset=utf-8"}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+document.addEventListener("keydown",e=>{if(e.target.matches("input,select")||e.altKey||e.ctrlKey||e.metaKey)return;
+ if(e.key==="ArrowLeft")move(-1);if(e.key==="ArrowRight")move(1)});
+filter();
+</script></body></html>

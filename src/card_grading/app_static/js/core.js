@@ -186,7 +186,7 @@ const nice = text => String(text || "").toLowerCase()
   .replace(/\bMc([a-z])/g, (all, letter) => "Mc" + letter.toUpperCase())
   .replace(/'S\b/g, "'s")
   .replace(/\b(Ii|Iii|Iv|Mvp|Rbi|Era|Tcg|Psa|Usa)\b/g, word => word.toUpperCase());
-const estimate = card => Number(card.scan_grade) >= 10 ? "9\u201310" : "~" + card.scan_grade;
+const estimate = card => "≤" + card.scan_grade;
 // how many of the front's four corners a scan showed; nothing for a card that was not measured
 const cornersSeen = card => card.corners_seen === "" || card.corners_seen == null ? "" : `${card.corners_seen} of 4 front corners seen`;
 // why a card has no grade from its scan, in a few words
@@ -234,6 +234,10 @@ const FILTER_TESTS = {
   top: card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0) >= 9,
   aigraded: card => !!card.ai_grade,
   unaigraded: card => !isRescan(card) && !card.ai_grade,
+  lowconfidence: card => card.grade_review?.level === "low",
+  edgechanges: card => card.grade_review?.edge_status === "sensitive",
+  gradeconflict: card => !!card.grade_review?.conflict,
+  rescanadvised: card => card.grade_review?.action === "rescan",
   notmeasured: card => !card.scan_grade,
   worth: worthGrading,
   longshot: longShot,
@@ -320,11 +324,10 @@ function renderReader() {
   renderPipeline();
   if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
 }
-// Cards that were measured before the corners of the front were counted: their grade may rest on what no scan showed
 function renderStale() {
   const stale = state.stale_measurements || 0;
-  const text = `${stale} ${stale === 1 ? "card was" : "cards were"} measured before the corners of the front were counted: `
-    + "a grade of theirs may rest on corners that no scan showed.";
+  const text = `${stale} ${stale === 1 ? "card needs" : "cards need"} updated measurements. `
+    + "Recheck both faces and possible feed edges using the saved scans.";
   $("stalenote").hidden = !stale || busy("work");
   $("staletext").textContent = text;
   $("stalenote2").hidden = !stale;

@@ -574,6 +574,23 @@ def test_reading_that_goes_wrong_leaves_the_cards_unread_and_the_rest_is_done(se
     assert wait_for_job(server)["problem"] == ""
 
 
+def test_grade_review_uses_current_images_and_keeps_the_owners_grade(server, library):
+    columns, rows = app.read_catalogue(library)
+    rows[0].update(own_grade="7", ai_grade="8", ai_probs=grader.format_probs({8: 1}), ai_model="test")
+    app.write_catalogue(library, columns, rows)
+    route = server + "/api/card/box01-0001"
+    first = call(route + "/measure", {})[1]
+    assert first["grade_review"]["prediction"] == 8 and first["grade_review"]["edge_status"] == "clear"
+    assert first["grade_review"]["back_corners"] == 0
+    assert call(server + "/api/state")[1]["cards"][0]["grade_review"] == first["grade_review"]
+    assert "feed_edge_ceilings" not in first
+    assert call(route, {"note": capture.NOTE_CUT_OFF})[1]["grade_review"]["edge_status"] == "stable"
+    assert call(route, {"note": ""})[1]["grade_review"]["edge_status"] == "clear"
+    turned = call(route + "/rotate", {"side": "front", "degrees": 180})[1]
+    assert turned["grade_review"]["prediction"] is None and turned["ai_grade"] == ""
+    assert turned["own_grade"] == "7"
+
+
 def test_a_second_look_is_joined_to_its_first_scan_and_measured_with_it(server, library, tmp_path, monkeypatch):
     from card_grading import duplicates, sets
     sets.add_set(library, "1981", "Fleer", ["Nolan Ryan #57|12.00|50.00|363.64", "Dave Frost #275|0.99|7.46|42.11",
@@ -952,6 +969,8 @@ def test_static_assets_and_traversal_guard(server):
         ("/static/js/home.js", "application/javascript"),
         ("/static/js/views.js", "application/javascript"),
         ("/static/js/detail.js", "application/javascript"),
+        ("/static/js/duplex.js", "application/javascript"),
+        ("/static/js/defects.js", "application/javascript"),
         ("/static/js/workbench.js", "application/javascript"),
         ("/static/js/calibration.js", "application/javascript"),
         ("/static/js/jobs.js", "application/javascript"),
@@ -983,7 +1002,7 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     report = _load_page(server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
-                                 "js/workbench.js", "js/calibration.js", "js/jobs.js"]
+                                 "js/duplex.js", "js/defects.js", "js/workbench.js", "js/calibration.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
@@ -1162,19 +1181,45 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
     scan.save(front, dpi=(600, 600), quality=95)
     scan.transpose(Image.Transpose.ROTATE_270).save(back, quality=95)
-    rows[0].update(dpi="", note="")
+    rows[0].update(dpi="", note="", sides=capture.SIDES_CHECKED, status=capture.STATUS_OK)
     app.write_catalogue(library, columns, rows)
     files = [library / "cards.csv", front, back]
     before = [file.read_bytes() for file in files]
     for side, suffix, size in (("front", "", scan.size), ("back", "?side=back", scan.size[::-1])):
         status, view = call(url + suffix)
+        assert "defects" not in view
         assert status == 200 and view["side"] == side and view["dpi"] == 600
         assert (view["width"], view["height"]) == size
         assert view["corners_seen"] == 4 and all(view["edges"].values())
         with urllib.request.urlopen(f"{server}/image/corner/box01-0001/{side}/br") as response:
             with Image.open(io.BytesIO(response.read())) as crop:
                 assert crop.size == (view["corner_size"],) * 2
+        status, inspected = call(url + "?side=" + side + "&defects=1")
+        analysis = inspected.pop("defects")
+        assert status == 200 and inspected == view
+        assert analysis["scope"] == "pair" and analysis["ceiling"] is not None
+        assert ("lines" in analysis) == (side == "front")
+        assert ("texture" in analysis) == (side == "front")
+        pair = analysis["duplex"]
+        assert set(pair["options"]) == {"diagonal", "anti_diagonal"}
+        other = back if side == "front" else front
+        assert pair["other_sha256"] == hashlib.sha256(other.read_bytes()).hexdigest()
+        assert set(analysis["corners"]) == {"tl", "tr", "bl", "br"}
+        assert analysis["corner_analysis"].keys() == analysis["corners"].keys()
+        for tip in analysis["corner_analysis"].values():
+            assert tip["contour"] and tip["wear_cap"] is not None
+            assert (tip["marks_cap"] is not None) == (side == "front")
+        assert bool(analysis["edges"]) == (side == "front")
     assert [file.read_bytes() for file in files] == before
+
+    # A replaced back cannot silently be shown beside the old measurements.
+    old_back = hashlib.sha256(back.read_bytes()).hexdigest()
+    back.write_bytes(front.read_bytes())
+    assert call(server + "/image/" + rows[0]["back_file"] + "?sha256=" + old_back)[0] == 409
+    status, same = call(url + "?side=front&defects=1")
+    assert status == 200 and same["defects"]["duplex"] == {"status": "pair_warning"}
+    assert "lines" not in same["defects"]
+    assert "texture" not in same["defects"]
 
     rows[0].update(dpi="300", note=capture.NOTE_CUT_OFF)
     app.write_catalogue(library, columns, rows)
@@ -1188,6 +1233,49 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert call(server + "/api/card/box01-9999/boundary")[0] == 404
     back.unlink()
     assert call(url + "?side=back")[0] == 404
+    status, view = call(url + "?side=front&defects=1")
+    assert status == 200 and view["defects"]["scope"] == "unavailable"
+    assert view["defects"]["ceiling"] is None
+    assert not view["defects"]["limiters"]
+    assert view["defects"]["duplex"] == {"status": "missing_pair"}
+    assert view["defects"]["corner_analysis"]["bl"]["flags"] == ["leading_edge"]
+
+
+def test_inspector_only_consults_confirmed_and_independent_rescans(server, library):
+    columns, rows = app.read_catalogue(library)
+    for index, row in enumerate(rows):
+        photo = ImageOps.expand(make_card((150, 40, 40)), 14, fill=(198, 207, 215))
+        photo.paste((245, 198, 16), (172, 185, 308, 499))
+        photo.paste((22, 11, 82), (370, 190, 561, 440))
+        photo.paste((224, 181, 133), (25, 25, 35, 35))
+        if index:
+            photo.paste((63, 49, 103), (390, 307, 441, 333))
+            photo = photo.transpose(Image.Transpose.ROTATE_90)
+        photo.save(library / row["front_file"], quality=100, subsampling=0)
+        row.update(dpi="600", status=capture.STATUS_OK, note="", back_file="")
+    first, second, third = rows
+    for row in [second, third]:
+        row.update(duplicate="copy", same_as=first["card_id"])
+
+    def inspect():
+        app.write_catalogue(library, columns, rows)
+        status, result = call(server + "/api/card/" + first["card_id"] + "/boundary?defects=1")
+        assert status == 200
+        return result["defects"]
+
+    original = inspect()
+    assert original.pop("evidence")["linked"] == 0
+    second["duplicate"] = "rescan"
+    compared = inspect()
+    evidence = compared.pop("evidence")
+    assert compared == original
+    assert evidence["linked"] == evidence["aligned"] == 1
+    assert evidence["regions"]["tl"][0]["support"] == "corroborated"
+    third["duplicate"] = "rescan"
+    assert inspect()["evidence"]["aligned"] == 1  # identical decoded pixels
+    (library / second["front_file"]).unlink()
+    third["front_file"] = "../unrelated.jpg"
+    assert inspect()["evidence"]["aligned"] == 0
 
 
 def test_tilted_centering_guides_match_the_print_frame_on_the_scan(server, library):

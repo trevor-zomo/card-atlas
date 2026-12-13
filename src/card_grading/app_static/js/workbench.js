@@ -1,22 +1,23 @@
 // All detections and labels stay in the unrotated, full-resolution scan. The canvas
 // uses the same matrix for the picture and overlays, inverted for pointer input.
-async function openWorkbench(card, key, snapshot) {
+async function openWorkbench(card, key, snapshot, inspect = false) {
   const dialog = $("boundary-workbench"), canvas = $("wb-canvas"), ctx = canvas.getContext("2d");
   const id = card.card_id, side = snapshot.side, path = "/api/card/" + encodeURIComponent(id) + "/boundary";
   const status = $("wb-status"), input = $("wb-angle");
-  const button = $("open-workbench");
-  button.disabled = true;
+  const button = $("open-workbench"), inspectButton = $("open-defects");
+  if (button.disabled || dialog.open) return;
+  button.disabled = inspectButton.disabled = true;
   const source = new Image();
   let data;
   try {
-    data = await api(path + "?side=" + side);
+    data = await api(path + "?side=" + side + "&defects=1");
     source.src = imageUrl(card, side) + "&sha256=" + data.image_sha256;
     await source.decode();
     if (source.naturalWidth !== data.width || source.naturalHeight !== data.height) throw new Error("Image size changed.");
   } catch (error) {
     toast("Could not open the scan. " + error.message);
     return;
-  } finally { button.disabled = false; }
+  } finally { button.disabled = inspectButton.disabled = false; }
   if (!button.isConnected || selected !== id || boundaryCacheKey(card) !== key || dialog.open) return;
   const { width: w, height: hgt } = data;
   const pressed = (name, value) => $("wb-" + name).setAttribute("aria-pressed", String(value));
@@ -24,6 +25,7 @@ async function openWorkbench(card, key, snapshot) {
   const corners = CORNERS.map(([code, , title]) => ({ code, title }));
   let saved = data.review?.labels || {}, labels = { ...saved };
   let active = "tl", zoom = false, original = false, edges = true, frame = false, surface = false;
+  let inspecting = false;
   let transform, pointer = null, saving = false, dirty = false;
   const round = n => Math.round(n * 100) / 100;
   const auto = data.tilt_deg == null ? null : round(-data.tilt_deg);
@@ -42,9 +44,13 @@ async function openWorkbench(card, key, snapshot) {
   $("wb-frame").disabled = !data.print_path;
   $("wb-frame").title = data.print_path ? "Estimated printed picture frame" : "A complete printed frame was not measured";
   const pct = n => n == null ? "—" : n + "%";
+  const warning = feedEdgeWarning(data);
+  $("wb-feed-warning").textContent = warning;
+  $("wb-feed-warning").hidden = !warning;
+  const excluded = warning ? "Excluded" : "Feed edge";
   $("wb-support").replaceChildren(...["Edge", "Support", "Marks"].map(s => h("strong", {}, s)),
     ...["top", "right", "bottom", "left"].flatMap(s => [
-      h("span", {}, s), h("span", {}, s === data.cut_edge ? "Feed edge" : pct(data.edge_support_pct[s])),
+      h("span", {}, s), h("span", {}, s === data.cut_edge ? excluded : pct(data.edge_support_pct[s])),
       h("span", {}, pct(data.edge_marks_pct[s]))]));
 
   // With two adjacent reviewed points, the user can level a scan even if a third edge was clipped.
@@ -61,6 +67,37 @@ async function openWorkbench(card, key, snapshot) {
     return round(values.reduce((a, b) => a + b, 0) / values.length);
   }
 
+  const opposite = side === "front" ? "back" : "front";
+  const digest = data.defects?.duplex?.other_sha256;
+  const photos = { [side]: source };
+  if (digest && card[opposite + "_file"]) photos[opposite] = imageUrl(card, opposite) + "&sha256=" + digest;
+  const inspector = data.defects && defectInspector(data, focus => {
+    if (focus) zoom = true;
+    original = false;
+    update();
+  }, photos);
+  function mode(showDefects) {
+    inspector?.closeComparison();
+    inspecting = showDefects && !!inspector;
+    zoom = inspecting;
+    edges = !inspecting;
+    original = frame = surface = false;
+    pointer = null;
+    pressed("inspect-mode", inspecting);
+    pressed("review-mode", !inspecting);
+    dialog.classList.toggle("inspecting", inspecting);
+    $("wb-inspect-mode").disabled = !inspector;
+    $("wb-review").hidden = $("wb-save").hidden = $("wb-revert").hidden = inspecting;
+    $("wb-inspection").hidden = $("wb-layers").hidden = !inspecting;
+    $("wb-title").textContent = inspecting ? "Defect inspector" : "Boundary workbench";
+    $("wb-zoom").textContent = inspecting ? "Zoom" : "Corner zoom";
+    canvas.setAttribute("aria-label", inspecting ? "Click a corner or edge to inspect its measurements." :
+      "Click or drag to place a corner. Arrow keys move it one pixel.");
+    $("wb-panel").scrollTop = 0;
+    update();
+  }
+  $("wb-inspect-mode").onclick = () => mode(true);
+  $("wb-review-mode").onclick = () => mode(false);
   function draw() {
     const cw = canvas.clientWidth, ch = canvas.clientHeight;
     if (!cw || !ch) return;
@@ -69,10 +106,11 @@ async function openWorkbench(card, key, snapshot) {
     if (canvas.height !== Math.round(ch * dpr)) canvas.height = Math.round(ch * dpr);
     const angle = original ? 0 : degrees(), radians = angle * Math.PI / 180;
     const c = Math.abs(Math.cos(radians)), s = Math.abs(Math.sin(radians));
-    const span = .18 * Math.min(w, hgt), [ax, ay] = anchor(active);
+    const [ax, ay] = anchor(active);
+    const cornerSpan = .18 * Math.min(w, hgt);
     const [tx, ty] = data.corners[active].point || saved[active] || [ax, ay];
-    const x = zoom ? tx + (ax ? -1 : 1) * .30 * span : w / 2;
-    const y = zoom ? ty + (ay ? -1 : 1) * .30 * span : hgt / 2;
+    const [x, y, span] = !zoom ? [w / 2, hgt / 2, 0] : inspecting ? inspector.focus() :
+      [tx + (ax ? -1 : 1) * .30 * cornerSpan, ty + (ay ? -1 : 1) * .30 * cornerSpan, cornerSpan];
     const scale = zoom ? Math.min(cw, ch) / span :
       Math.max(.01, Math.min((cw - 44) / (w * c + hgt * s), (ch - 44) / (hgt * c + w * s)));
     transform = new DOMMatrix().translate(cw / 2, ch / 2).rotate(angle).scale(scale).translate(-x, -y);
@@ -80,6 +118,7 @@ async function openWorkbench(card, key, snapshot) {
     ctx.clearRect(0, 0, cw, ch);
     ctx.save();
     ctx.transform(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
+    if (inspecting && zoom) ctx.imageSmoothingEnabled = false;
     if (surface && !original) ctx.filter = "grayscale(1) contrast(1.8)";
     ctx.drawImage(source, 0, 0);
     ctx.restore();
@@ -96,8 +135,10 @@ async function openWorkbench(card, key, snapshot) {
       ctx.strokeStyle = colour; ctx.lineWidth = 1.7; ctx.stroke();
       ctx.setLineDash([]);
     }
+    if (inspecting) inspector.draw(ctx, transform, zoom);
     if (edges) for (const paths of Object.values(data.edges)) for (const points of paths) line(points, "#52f0c5");
     if (frame && data.print_path) line(data.print_path, "#88baff", true);
+    if (inspecting) return;
     for (const [a, b] of [["tl","tr"],["tr","br"],["br","bl"],["bl","tl"]]) {
       if (labels[a] && labels[b]) line([labels[a], labels[b]], "#ffc35a", true);
     }
@@ -162,16 +203,19 @@ async function openWorkbench(card, key, snapshot) {
     $("wb-save").disabled = !dirty || saving;
     $("wb-revert").disabled = !dirty || saving;
     $("wb-close").disabled = saving;
+    $("wb-inspect-mode").disabled = !inspector || saving;
     $("wb-marks").disabled = angleFromMarks() == null;
     $("wb-marks").title = "Mark two adjacent corners to set the angle";
     $("wb-export").disabled = degrees() === 0;
     status.textContent = message || (dirty ? "Unsaved marks" : count ? "Review saved" : "Reference only") +
       " · Grades and originals stay unchanged.";
+    if (inspecting) status.textContent = (dirty ? "Unsaved marks in review mode. " : "") +
+      "Read-only preview · Saved grades and scans stay unchanged.";
     draw();
   }
 
   function mark(point) {
-    if (saving) return;
+    if (saving || inspecting) return;
     original = false;
     if (point === undefined) delete labels[active];
     else labels[active] = point;
@@ -188,6 +232,7 @@ async function openWorkbench(card, key, snapshot) {
     if (event.button || !event.isPrimary || original || saving || !transform) return;
     const rect = canvas.getBoundingClientRect();
     const p = transform.inverse().transformPoint({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+    if (inspecting) return inspector.pickPoint(p.x, p.y);
     // Ignore clicks in the empty stage and in the printed picture.
     if (Math.min(p.x, w - p.x) < -12 || Math.min(p.y, hgt - p.y) < -12 ||
         Math.min(p.x, w - p.x) > w / 4 || Math.min(p.y, hgt - p.y) > hgt / 4) return;
@@ -201,7 +246,7 @@ async function openWorkbench(card, key, snapshot) {
   canvas.onkeydown = e => {
     const step = e.shiftKey ? 5 : 1;
     const delta = { ArrowUp: [0,-step], ArrowDown: [0,step], ArrowLeft: [-step,0], ArrowRight: [step,0] }[e.key];
-    if (!delta || original || saving) return;
+    if (!delta || original || saving || inspecting) return;
     e.preventDefault();
     const [x, y] = labels[active] || data.corners[active].point || anchor(active);
     const point = [round(Math.min(w, Math.max(0, x + delta[0]))), round(Math.min(hgt, Math.max(0, y + delta[1])))];
@@ -255,6 +300,7 @@ async function openWorkbench(card, key, snapshot) {
   const observer = new ResizeObserver(draw);
   function close() {
     if (saving || (dirty && !confirm("Discard the unsaved corner marks on this scan?"))) return;
+    inspector?.closeComparison();
     observer.disconnect();
     dialog.close();
     // Drop the decoded full size image and event closures when leaving the editor.
@@ -270,8 +316,9 @@ async function openWorkbench(card, key, snapshot) {
   }
   $("wb-close").onclick = close;
   dialog.oncancel = event => { event.preventDefault(); close(); };
+  mode(inspect);
   dialog.showModal();
-  $("wb-support").parentElement.parentElement.scrollTop = 0;
+  $("wb-panel").scrollTop = 0;
   observer.observe(canvas);
   update();
 }

@@ -169,6 +169,8 @@ async function loadCalibration(session = "", keepSelection = false) {
   }
 }
 
+const feedBandName = { top: "Leading", right: "Right", bottom: "Trailing", left: "Left" };
+
 function renderCalibration() {
   const { runs, comparison } = calibrationData;
   const latest = new Map(runs.map(r => [calKey(r.profile, r.edge), r]));
@@ -213,8 +215,16 @@ function renderCalibration() {
       h("p", {}, best.length ? "Compared both directions on this card. Normal scan settings are unchanged." :
         comparison.pairs.length < 2 ? "Complete both directions at a second setting to compare." :
         "Inspect the page strips below. Keep both directions for cards that need a second look."));
-    for (const pair of comparison.pairs) verdict.append(h("div", { className: "cal-pair" },
-      h("span", {}, calName(pair.profile)), h("span", {}, pair.clear + "/4 clear edges · " + pair.corners + "/16 corners")));
+    for (const pair of comparison.pairs) {
+      verdict.append(h("div", { className: "cal-pair" },
+        h("span", {}, calName(pair.profile)), h("span", {}, pair.clear + "/4 clear edges · " + pair.corners + "/16 corners")));
+      for (const check of pair.band_checks || []) {
+        const message = check.result === "page" ?
+          "repeated on the same page edge after the turn. The edge shifted " + Math.abs(check.offset_px).toFixed(1) + " px." :
+          check.result === "card" ? "moved with the card after the turn." : "could not be distinguished after the turn.";
+        verdict.append(h("p", {}, feedBandName[check.edge] + " band in A " + message));
+      }
+    }
   }
   renderCalibrationReport();
   gateCalibration();
@@ -257,6 +267,13 @@ function renderCalibrationReport() {
       face.append(h("p", { className: "hint" }, "Incoming backing (mm)", h("br"),
         "Leading " + mm(m.leading) + " · Trailing " + mm(m.trailing), h("br"),
         "Left " + mm(m.left) + " · Right " + mm(m.right)));
+    }
+    if (p.bands) {
+      const entries = Object.entries(p.bands);
+      const bands = entries.filter(([, band]) => band.width);
+      const result = bands.map(([edge, band]) => feedBandName[edge] + " " + band.mm.toFixed(2) + " mm");
+      face.append(h("p", { className: "hint" }, "Incoming edge shading · " + entries.length + "/4 edges tested",
+        h("br"), result.join(" · ") || (entries.length ? "No band on tested edges" : "Insufficient plain border")));
     }
     if (p.corners != null) face.append(h("strong", {}, p.corners + " of 4 corners measured"));
     const links = h("div", { className: "cal-links" },

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import assess, capture, condition, duplicates, grader, identify, prices, scans
+from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices, scans
 from card_grading.app_settings import (
     DEFAULT_SETTINGS,
     KEPT_APART_COLUMN,
@@ -145,7 +145,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
     # the fingerprints are only of use to the duplicate check
-    view = {column: value for column, value in row.items() if column != duplicates.FINGERPRINT_COLUMN}
+    view = {column: value for column, value in row.items()
+            if column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN)}
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
@@ -166,7 +167,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["grading_note"] = prices.grading_note(row)
     view["ladder"] = ladder(row, fee)
     view["set_aside"] = "; ".join(set_aside(row, effective_settings))
-    view["closer_look"] = closer_look(row, effective_settings, (finest or {}).get(row.get("card_id"), _dpi(row)))
+    dpi = (finest or {}).get(row.get("card_id"), _dpi(row))
+    view["closer_look"] = closer_look(row, effective_settings, dpi)
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
     # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
     view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
@@ -180,6 +182,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view.setdefault("ai_model", "")
     view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
     view["ai_ev"] = grader.expected_grading_ev(ai_probs, row, fee)
+    view["grade_review"] = confidence.review(row, dpi, ai_probs)
     return view
 
 
@@ -248,19 +251,35 @@ def clean_field(field: str, value: object) -> str:
 
 # what is worked out from the images of a card about its condition, and the grade that all of it allows
 # (what the page shows as "looks 8": see ``prices.scan_grade``)
-MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, prices.SCAN_GRADE_COLUMN]
+MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN,
+                   prices.SCAN_GRADE_COLUMN]
 
 
 def is_stale(row: dict) -> bool:
-    """Whether a card was measured before the corners of its front were counted (see ``condition.corners_seen``).
-
-    Its grade may then rest on corners that no scan showed: it is to be measured again.
-    """
-    return not row.get("corners_seen") and any(row.get(column) for column in MEASURE_COLUMNS)
+    """Whether a previously measured card still needs the corner and feed-edge checks."""
+    return (not row.get("corners_seen") or not row.get(confidence.EDGE_COLUMN)) and any(
+        row.get(column) for column in MEASURE_COLUMNS)
 
 
 def _front_centring(front: Image.Image, cut_off: bool) -> Centering | None:
     return measure_centering_of(front, scan_start(front) if cut_off else "")
+
+
+def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, float]], dpi: float) -> dict:
+    """Shared measurement path for open duplex scans, including in-memory consistency trials."""
+    card_scans, centrings = [], []
+    for front, back, cut_off, resolution in images:
+        centring = _front_centring(front, cut_off)
+        if centring:
+            centrings.append(centring.scaled(dpi / resolution))
+        card_scans.append((front, back, cut_off, centring, resolution))
+    centring = combined(centrings)
+    columns = {} if centring is None else {
+        "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
+        "centering_worst": f"{centring.worst:.0f}"}
+    columns.update(condition.assess_scans(card_scans, dpi).columns())
+    columns[confidence.EDGE_COLUMN] = confidence.check_edges(card_scans, dpi, prices.scan_grade(columns))
+    return columns
 
 
 def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
@@ -275,7 +294,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     dpi = float(row.get("dpi") or 0) or None
     opened: list[Image.Image] = []
     try:
-        card_scans, centrings = [], []
+        images = []
         for scan in (row, *rescans):
             cut_off = capture.is_cut_off(scan)
             if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
@@ -291,16 +310,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             if scan.get("back_file") and (library / scan["back_file"]).is_file():
                 back = Image.open(library / scan["back_file"])
                 opened.append(back)
-            centring = _front_centring(front, cut_off)
-            # (every scan's borders in the pixels of the card's own scan)
-            base_dpi = dpi or 300.0
-            centrings += [centring.scaled(base_dpi / resolution)] if centring else []
-            card_scans.append((front, back, cut_off, centring, resolution))
-        centring = combined(centrings)
-        columns = {} if centring is None else {
-            "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
-            "centering_worst": f"{centring.worst:.0f}"}
-        return columns | condition.assess_scans(card_scans, dpi or 300.0).columns()
+            images.append((front, back, cut_off, resolution))
+        return measure_images(images, dpi or 300.0)
     except (OSError, ValueError):
         return {}
     finally:

@@ -342,6 +342,33 @@ public struct ServerDefaults: Codable, Sendable, Equatable {
 
 // MARK: - Card Model
 
+/// Computed by the server from the measured faces and the optional AI distribution.
+public struct GradeReview: Codable, Sendable, Equatable {
+    public let level: String
+    public let prediction: Int?
+    public let ceiling: Int?
+    public let withinOne: Double?
+    public let limiter: String
+    public let warnings: [String]
+    public let action: String
+    public let advice: String
+    public let edgeStatus: String
+    public let edgeCeilings: [Int?]
+    public let conflict: Bool
+    public let frontCorners: Int?
+    public let backCorners: Int?
+    public let dpi: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case level, prediction, ceiling, limiter, warnings, action, advice, conflict, dpi
+        case withinOne = "within_one"
+        case edgeStatus = "edge_status"
+        case edgeCeilings = "edge_ceilings"
+        case frontCorners = "front_corners"
+        case backCorners = "back_corners"
+    }
+}
+
 public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var id: String { cardId }
 
@@ -438,11 +465,13 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var aiProbMap: [String: Double]
     /// What sending the card in comes to by those likelihoods; `nil` without prices for graded cards.
     public var aiEV: AIGradeValue?
+    public var gradeReview: GradeReview?
 
     enum CodingKeys: String, CodingKey {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
         case value, rarity, category, triage, unread, worth, ladder
         case aiGrade = "ai_grade"
+        case gradeReview = "grade_review"
         case aiExpected = "ai_expected"
         case aiModel = "ai_model"
         case aiProbMap = "ai_prob_map"
@@ -715,6 +744,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         closerLook = c.decodeFlexibleString(.closerLook)
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
         aiGrade = c.decodeFlexibleString(.aiGrade)
+        gradeReview = try? c.decode(GradeReview.self, forKey: .gradeReview)
         aiExpected = c.decodeFlexibleString(.aiExpected)
         aiModel = c.decodeFlexibleString(.aiModel)
         aiProbMap = (try? c.decode([String: Double].self, forKey: .aiProbMap)) ?? [:]

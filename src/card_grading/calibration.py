@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, card_driver, condition, duplicates, scans
+from card_grading import capture, card_driver, condition, duplicates, scanner_bands, scans
 
 PROFILES = {"300-card": (300, capture.DEFAULT_SCAN_AREA_MM), "600-card": (600, capture.DEFAULT_SCAN_AREA_MM),
             "300-full": (300, None), "600-full": (600, None)}
@@ -122,6 +122,15 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             return result | {"detail": "Could not distinguish the leading border from the backing."}, None
         end = "left" if gap["left_mm"] <= gap["right_mm"] else "right"
         result.update(raw=gap, end=end, margins_mm=_margins(head, backing, found[1], rect, dpi, page.height, gap["mm"]))
+        # Keep the incoming page axes and origin. The JPEG crop rotates the card,
+        # discards the origin and can add a compression halo of its own.
+        if gap["clear"]:
+            margin = round(.9 * dpi / 25.4)
+            left, top = max(0, x - margin), max(0, y - margin)
+            stop = int(np.flatnonzero(~found[1])[-1]) + 1
+            region = head[top:min(stop, y + height + margin), left:x + width + margin]
+            raw_bands = scanner_bands.measure(Image.fromarray(region), dpi, False, page_origin=(left, top))
+            result["bands"] = raw_bands["edges"]
         _strip(raw, end, dpi, folder / f"raw_{number}.png")
         del raw, head, mask
         card, note = capture.isolate_card(page)
@@ -156,11 +165,15 @@ def analyse_pair(folder: Path, dpi: int) -> list[dict]:
     pages = [p for p, _ in measured]
     first, second = (score for _, score in measured)
     if first is None or second is None:
+        for p in pages:
+            p.pop("bands", None)
         return pages
     back_first = capture.backs_first([second - first])[0]
     cut = any(p["flagged"] for p in pages)
     for p in pages:
         side = "back" if (p["number"] == 1) == back_first else "front"
+        if side != "front":
+            p.pop("bands", None)
         with Image.open(folder / f"crop_{p['number']}.jpg") as card:
             view = condition.inspect_boundary(card, dpi, side, cut)
         p.update(side=side, corners=view["corners_seen"], excluded_edge=view["cut_edge"],
@@ -251,6 +264,36 @@ def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
     return path
 
 
+def _band_checks(a: dict, b: dict) -> list[dict]:
+    """After a verified half turn, distinguish a page-relative band from a card-relative one.
+
+    Require a measured clear opposite edge in both passes. A symmetric rim, a
+    missing edge and a poor RGB match are all inconclusive. Compare only the
+    same physical page side and setting. A page edge alone is not a sensor ID.
+    """
+    first, second = (next((p for p in run["pages"] if p.get("side") == "front"), None) for run in (a, b))
+    if (not first or not second or first["number"] != second["number"]
+            or first["pixels"][0] != second["pixels"][0]):
+        return []
+    one, two = first.get("bands", {}), second.get("bands", {})
+    checks = []
+    for i, edge in enumerate(scanner_bands.EDGES):
+        other = scanner_bands.EDGES[(i + 2) % 4]
+        if not one.get(edge, {}).get("width"):
+            continue
+        check = {"edge": edge, "result": "inconclusive"}
+        checks.append(check)
+        if one.get(other, {}).get("width") != 0 or edge not in two or other not in two:
+            continue
+        if not two[other]["width"] and scanner_bands.compatible(one[edge], two[edge]):
+            axis = 0 if edge in ("left", "right") else 1
+            offset = two[edge]["page_xy"][axis] - one[edge]["page_xy"][axis]
+            check.update(result="page", offset_px=round(offset, 2))
+        elif not two[edge]["width"] and scanner_bands.compatible(one[edge], two[other]):
+            check.update(result="card")
+    return checks
+
+
 def _comparison(runs: list[dict]) -> dict:
     """Compare matched directions on the same card. A repeat supersedes the previous result for its slot."""
     latest = {(r["profile"], r["edge"]): r for r in runs}
@@ -263,6 +306,9 @@ def _comparison(runs: list[dict]) -> dict:
         pairs.append({"profile": profile, "clear": sum(p["status"] == "clear" for p in pages),
                       "corners": sum(p["corners"] for p in pages),
                       "worst_corners": min(p["corners"] for p in pages)})
+        checks = _band_checks(*both)
+        if checks:
+            pairs[-1]["band_checks"] = checks
     # Do not reward a change that leaves a face without enough backing. Keep ties visible.
     scores = {p["profile"]: (p["worst_corners"], p["corners"]) for p in pairs
               if p["clear"] == 4 and p["worst_corners"] > 0}

@@ -163,12 +163,23 @@ def _border_width(profile: np.ndarray) -> int | None:
 
 
 def scan_start(image: Image.Image) -> str:
-    """The side of a cropped card at which its scan began: the card lies against that side of the image.
+    """The side excluded by the grader. Preserve the existing order when evidence ties."""
+    return scan_start_candidates(image)[0]
+
+
+def scan_start_candidates(image: Image.Image) -> tuple[str, ...]:
+    """Edges equally consistent with the scan starting there, in the grader's tie-break order.
 
     For a card whose scan may not show the edge that went into the scanner first (see
     ``capture.NOTE_CUT_OFF``). Where the card went in crooked, the crop reaches past the scan there
     and is black; otherwise it is the side along which the least of the scanner's backing shows.
     """
+    def tied(scores: dict[str, float], first: str) -> tuple[str, ...]:
+        return (first, *(s for s in scores if s != first and scores[s] == scores[first]))
+
+    frame = boundary.scan_frame(image)
+    if frame:
+        image = frame.apply(image)
     pixels = np.asarray(image.convert("RGB")).astype(np.int16)
     height, width = pixels.shape[:2]
     # Check the outermost pixel row/column for pure-black warp fill first so tightly cropped black
@@ -177,10 +188,10 @@ def scan_start(image: Image.Image) -> str:
              "top": pixels[:1, width // 5:4 * width // 5], "bottom": pixels[-1:, width // 5:4 * width // 5]}
     pure_fill = {side: float((strip.max(axis=2) <= DARK_FILL_MAX).mean()) for side, strip in outer.items()}
     if max(pure_fill.values()) >= 0.1:
-        return max(pure_fill, key=pure_fill.get)
+        return tied(pure_fill, max(pure_fill, key=pure_fill.get))
     fill = {side: float((strip.max(axis=2) < FILL_DARK).mean()) for side, strip in outer.items()}
     if max(fill.values()) >= 0.1 and min(fill.values()) < 0.1:
-        return max(fill, key=fill.get)
+        return tied(fill, max(fill, key=fill.get))
     strips = {"left": pixels[height // 5:4 * height // 5, :4], "right": pixels[height // 5:4 * height // 5, -4:],
               "top": pixels[:4, width // 5:4 * width // 5], "bottom": pixels[-4:, width // 5:4 * width // 5]}
     backing = {side: float(((strip.max(axis=2) - strip.min(axis=2) < CARD_COLOUR)
@@ -193,8 +204,8 @@ def scan_start(image: Image.Image) -> str:
                 for side, strip in outer.items()}
         first, second, *_ = sorted(blue, key=blue.get)
         if blue[first] < 0.15 and blue[second] > 0.5:
-            return first
-    return min(backing, key=backing.get)
+            return (first,)
+    return tied(backing, min(backing, key=backing.get))
 
 
 def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
@@ -330,7 +341,7 @@ def measure_centering(image: Image.Image, start: str = "") -> Centering | None:
 
 def measure_scan(image: Image.Image, start: str = "") -> tuple[Centering | None, boundary.Alignment | None]:
     """Measure in the level card's axes and retain the transform for the original scan's overlay."""
-    plan = None if start else boundary.alignment(image)
+    _, plan = boundary.measurement_plan(image, bool(start))
     return measure_aligned(plan.apply(image) if plan else image, start), plan
 
 

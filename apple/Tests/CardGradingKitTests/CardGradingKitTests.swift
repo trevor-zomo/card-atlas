@@ -4,6 +4,28 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("Grade review survives offline caching and drives the confidence filters")
+    func gradeReview() throws {
+        let json = """
+        {"card_id":"one","ai_grade":"7","scan_grade":"5","grade_review":{
+          "level":"low","prediction":7,"ceiling":5,"within_one":0.82,"limiter":"Corner wear",
+          "warnings":["Check the edges"],"action":"rescan","advice":"Rescan both sides",
+          "edge_status":"sensitive","edge_ceilings":[5,8,null],"conflict":true,
+          "front_corners":1,"back_corners":0,"dpi":300}}
+        """
+        let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        #expect(cached.gradeReview?.edgeCeilings == [5, 8, nil])
+        #expect(cached.gradeReview?.withinOne == 0.82)
+        let old = try JSONDecoder().decode(Card.self, from: Data(#"{"card_id":"old"}"#.utf8))
+        #expect(old.gradeReview == nil)
+        for filter in [CardFilter.edgeChanges, .gradeConflict, .lowConfidence, .rescanAdvised] {
+            let found = CardLogic.filterAndSort(cards: [cached, old], search: "", batch: "", filter: filter,
+                                               sort: .scan, activeSet: nil)
+            #expect(found.map(\.cardId) == ["one"])
+        }
+    }
+
     @Test("Decodes live /api/state JSON quirks (empty strings, string/int position, set cards)")
     func flexibleAppStateDecoding() throws {
         let json = """
@@ -664,7 +686,7 @@ struct CardGradingKitTests {
     @Test("A card without a scan grade says Not measured, with the corners a scan showed")
     func notMeasuredAndCornersSeen() {
         let measured = Card(cardId: "m1", centeringWorst: "52", scanGrade: "9", centringGrade: "10", cornersSeen: "4")
-        #expect(CardLogic.scanEstimateLabel(measured) == "looks 9")
+        #expect(CardLogic.scanEstimateLabel(measured) == "ceiling 9")
         #expect(CardLogic.cornersSeenText(measured) == "4 of 4 corners seen")
         #expect(CardLogic.scanAssessmentText(measured) == "nothing found on the scan")
 
@@ -679,7 +701,7 @@ struct CardGradingKitTests {
             cardId: "l1", centeringWorst: "78", conditionNote: "worn corner", scanGrade: "7",
             centringGrade: "7", cornersSeen: "3"
         )
-        #expect(CardLogic.scanEstimateLabel(limited) == "looks 7")
+        #expect(CardLogic.scanEstimateLabel(limited) == "ceiling 7")
         #expect(CardLogic.scanAssessmentText(limited) == "centring 78/22; worn corner")
 
         // Never measured at all: nothing is said of corners, only that it was not measured.
@@ -781,7 +803,7 @@ struct CardGradingKitTests {
             gradingNote: "the front corners were not measured"
         )
 
-        #expect(CardLogic.scanEstimateLabel(longShotCard) == "looks 9\u{2013}10")
+        #expect(CardLogic.scanEstimateLabel(longShotCard) == "ceiling 10")
 
         let all = [ryan, longShotCard, unreadCard, rescanCard, notMeasured]
         func ids(_ filter: CardFilter, search: String = "", sort: CardSort = .scan) -> [String] {

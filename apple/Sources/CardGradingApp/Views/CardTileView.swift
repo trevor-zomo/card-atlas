@@ -13,12 +13,12 @@ struct CardTileView: View {
         if !card.ownGrade.isEmpty {
             return ("My \(card.ownGrade)", .gold, false)
         }
+        let low = card.gradeReview?.level == "low"
         if let grade = card.aiGradeNumber {
-            return ("AI \(grade)", grade >= 9 ? .good : .accent, false)
+            return ("AI \(grade)", low ? .warn : (grade >= 9 ? .good : .accent), false)
         }
         if let n = Int(card.scanGrade) {
-            let text = n >= 10 ? "9\u{2013}10" : "~\(n)"
-            return (text, n >= 9 ? .good : .neutral, true)
+            return ("≤\(n)", low ? .warn : (n >= 9 ? .good : .neutral), true)
         }
         return nil
     }
@@ -28,6 +28,8 @@ struct CardTileView: View {
         if triage != .none {
             return (triage.shortLabel, CollectorStyle.triageTone(triage))
         }
+        if card.gradeReview?.edgeStatus == "sensitive" { return ("Check edges", .warn) }
+        if card.gradeReview?.conflict == true { return ("Check grade", .warn) }
         if CardLogic.isToSetAside(card) {
             return ("Set Aside", .alert)
         }

@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, condition, prices  # noqa: E402
+from card_grading import app, condition, defects, prices  # noqa: E402
 
 BACKING = (198, 207, 215)
 BORDER = (245, 245, 238)
@@ -251,6 +251,7 @@ def test_boundary_view_uses_the_condition_measurements_in_original_image_coordin
     view = condition.inspect_boundary(scan, 300, "front")
     assert (view["width"], view["height"]) == scan.size
     assert view["corners_seen"] == 4 and view["cut_edge"] is None
+    assert view["cut_edge_candidates"] == []
     assert view["corners"]["tl"]["wear_mm"] == pytest.approx(condition.assess(scan, dpi=300).corner_wear, abs=0.0005)
     assert view["corners"]["tl"]["point"] == pytest.approx([14, 14], abs=0.1)
     assert view["corners"]["br"]["point"] == pytest.approx([764, 1064], abs=0.1)
@@ -300,9 +301,26 @@ def test_boundary_view_follows_the_feed_edge_when_the_scan_turns():
     for image, edge, tips in [(cut, "left", ("tl", "bl")), (rotated, "top", ("tl", "tr"))]:
         view = condition.inspect_boundary(image, 300, "back", cut_off=True)
         assert view["cut_edge"] == edge and view["edges"][edge] == []
+        assert view["cut_edge_candidates"] == [edge]
         assert view["corners_seen"] == 2
         for tip in tips:
             assert view["corners"][tip] == {"point": None, "wear_mm": None, "reason": "leading_edge"}
+
+
+@pytest.mark.parametrize("color", [(0, 0, 0), (18, 18, 18), (205, 30, 90)])
+def test_feed_edge_ties_are_visible_without_changing_the_edge_used_for_grading(color):
+    from card_grading import centering
+    # Both ends of this crop have identical evidence, whether it is black fill,
+    # dark fill or saturated stock. The existing grader breaks the tie by order.
+    scan = scan_of(make_card(border=color))
+    tight = scan.crop((14, 0, scan.width - 14, scan.height))
+    for image, pair in ((tight, ["left", "right"]),
+                        (tight.transpose(Image.Transpose.ROTATE_90), ["top", "bottom"])):
+        view = condition.inspect_boundary(image, 300, "front", cut_off=True)
+        assert view["cut_edge_candidates"] == pair
+        assert view["cut_edge"] == centering.scan_start(image) == pair[0]
+        assert view["edges"][pair[0]] == []
+        assert condition.inspect_boundary(image, 300, "front")["cut_edge_candidates"] == []
 
 
 def test_boundary_view_does_not_treat_the_scan_frame_as_the_card():
@@ -345,6 +363,8 @@ def test_two_colour_mini_recovers_tips_only_where_narrow_tinted_backing_is_suppo
     scan = ImageOps.expand(card, (3, 6, 3, 6), fill=(161, 146, 141))
     view = condition.inspect_boundary(scan, 300, "front")
     assert set(view["recovered"]) == {"tl", "tr", "bl", "br"}
+    tip = defects.inspect(scan, 300, "front")["defects"]["corner_analysis"]["tl"]
+    assert "recovered" in tip["flags"] and "no_color" in tip["flags"] and tip["confidence"] != "high"
     assert view["corners"]["tl"]["point"] == pytest.approx([3, 6], abs=0.2)
     assert view["corners"]["br"]["point"] == pytest.approx([678, 944], abs=0.2)
     assert min(view["edge_support_pct"].values()) > 90 and min(view["corner_support_pct"].values()) > 90
@@ -468,7 +488,7 @@ def test_a_card_whose_front_was_not_seen_is_not_graded_by_what_was_not_found():
         assert found.notes == (condition.NOTE_FRONT_UNSEEN,) and "corners were not measured" in found.notes[0]
         assert found.columns() | {"corner_wear": ""} == {
             "condition_grade": "", "condition_note": condition.NOTE_FRONT_UNSEEN, "corner_wear": "",
-            "border_marks": "", "corners_seen": "0"}
+            "border_marks": "", "corners_seen": "0", "back_corners_seen": "4"}
     # ... but what was measured stands: a back corner worn back 0.3 mm rules the high grades out all the same
     worn = condition.assess(unseen, rounded(scan_of(make_card()), ["top-left", "top-right"], 8), dpi=300)
     assert worn.grade == 6 and worn.corners_seen == 0
@@ -483,3 +503,265 @@ def test_a_card_whose_front_was_not_seen_is_not_graded_by_what_was_not_found():
     row = {"centering_worst": "52"} | found.columns()
     assert prices.scan_grade(row) is None and prices.ruled_out_above(row) == 10
     assert prices.scan_grade({"centering_worst": "52"} | worn.columns()) == 6
+
+
+def _shaded_card(dpi=600, *, short=False, flat=False):
+    border = (246, 241, 217)
+    card = make_card(border)
+    drops = (92, 68, 49, 36, 16) if dpi == 600 else (68, 44)
+    for depth, drop in enumerate(drops):
+        y = card.height - 1 - depth
+        colour = tuple(v - (60 if flat else drop) for v in border)
+        card.paste(colour, (0, y, 36 if short else card.width, y + 1))
+    return card
+
+
+def _pixels(runs):
+    return {(x + step, y) for x, y, length in runs for step in range(length)}
+
+
+@pytest.mark.parametrize("dpi", [300, 600])
+def test_repeating_shadow_is_a_separate_trial_and_tracks_the_same_edge_after_rotation(dpi):
+    scan = scan_of(_shaded_card(dpi))
+    before = condition.assess(scan, dpi=dpi)
+    views = [defects.inspect(scan.transpose(turn) if turn is not None else scan, dpi, "front")
+             for turn in (None, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_90)]
+    counts = []
+    for view, code, side in zip(views, ["bl", "tr", "br"], ["bottom", "top", "right"], strict=True):
+        detail = view["defects"]
+        tip = detail["corners"][code]
+        assert tip["matching_edges"] == [side]
+        assert tip["count"] == tip["shadow_count"] > 0 and not tip["marks"]
+        assert len(_pixels(tip["shadow"])) == tip["count"]
+        assert round(100 * tip["count"] / tip["stock"], 2) == view["corner_marks_pct"][code]
+        assert detail["ceiling"] == before.grade == 9
+        # The opposite corner still limits the scan. The combined preview also respects the DPI cap.
+        assert tip["without_marks"] == 9
+        assert tip["without_shadow"] == 9
+        assert len(detail["evidence"]["review"]) == 2
+        assert all(r["reason"] == "shadow" for r in detail["evidence"]["review"])
+        assert detail["without_shadows"] == (10 if dpi == 600 else 9)
+        info = detail["corner_analysis"][code]
+        assert info["marks_cap"] == 9 and "shading" in info["flags"]
+        assert info["findings"] == [{"kind": "scanner_shadow", "pixels": tip["count"]}]
+        expected = ["marks", "marks"] + (["resolution"] if dpi == 300 else [])
+        assert [cap["metric"] for cap in detail["limiters"]] == expected
+        counts.append(tip["count"])
+    assert counts[0] == counts[1] == counts[2]
+    assert condition.assess(scan, dpi=dpi) == before
+
+
+@pytest.mark.parametrize("options", [{"short": True}, {"flat": True}])
+def test_an_isolated_mark_or_uniform_dark_line_does_not_pass_as_a_shadow(options):
+    detail = defects.inspect(scan_of(_shaded_card(**options)), 600, "front")["defects"]
+    tip = detail["corners"]["bl"]
+    assert tip["count"] > 0 and not tip["shadow"] and not tip["matching_edges"]
+    assert detail["ceiling"] == detail["without_shadows"] < 10
+
+
+def test_an_interior_stain_survives_a_matching_rim_and_excluded_backing_is_never_counted():
+    card = _shaded_card()
+    card.paste((224, 181, 133), (1, card.height - 18, 20, card.height - 1))
+    view = defects.inspect(scan_of(card), 600, "front")
+    report = view["defects"]
+    tip = report["corners"]["bl"]
+    marks, shadow, excluded = [_pixels(tip[key]) for key in ("marks", "shadow", "excluded")]
+    assert marks and shadow and not (marks & shadow or marks & excluded or excluded & shadow)
+    assert len(marks | shadow) == tip["count"]
+    assert tip["stock"] + len(excluded) == tip["box"][2] * tip["box"][3]
+    assert (20, 14 + card.height - 14) in marks
+    assert report["ceiling"] == report["without_shadows"] < tip["without_marks"]
+    assert tip["without_shadow"] == report["ceiling"]
+    assert {f["kind"] for f in report["evidence"]["regions"]["bl"]} == {"scanner_shadow", "discoloration"}
+    findings = report["corner_analysis"]["bl"]["findings"]
+    assert {f["kind"] for f in findings} == {"scanner_shadow", "discoloration"}
+    assert next(f["area_mm2"] for f in findings if f["kind"] == "discoloration") == pytest.approx(
+        len(marks) * (25.4 / 600) ** 2, abs=.001)
+
+
+@pytest.mark.parametrize("design, kind, colour", [
+    (framed_card, "colour", (190, 186, 180)), (black_framed_card, "dark", (224, 181, 133)),
+])
+def test_coloured_and_black_borders_keep_exposed_stock(design, kind, colour):
+    card = design()
+    card.paste(colour, (1, card.height - 18, 20, card.height - 1))
+    report = defects.inspect(scan_of(card), 300, "front")["defects"]
+    assert report["border_kind"] == kind
+    assert report["corners"]["bl"]["count"] > 0
+    assert not any(tip["shadow_count"] for tip in report["corners"].values())
+    assert report["ceiling"] == report["without_shadows"]
+
+
+def test_the_other_face_and_missing_edges_constrain_the_preview():
+    scan = scan_of(_shaded_card())
+    back = rounded(scan_of(make_card()), ["top-left", "top-right"], 18)
+    front_view = defects.inspect(scan, 600, "front", other=back)["defects"]
+    back_view = defects.inspect(back, 600, "back", other=scan)["defects"]
+    assert front_view["scope"] == "pair"
+    assert front_view["ceiling"] == front_view["without_shadows"] == back_view["ceiling"] < 9
+    assert front_view["limiters"] == back_view["limiters"]
+    assert {cap["side"] for cap in front_view["limiters"]} == {"back"}
+    assert not back_view["edges"] and all("marks" not in tip for tip in back_view["corners"].values())
+    clipped = defects.inspect(scan.crop((14, 0, scan.width, scan.height)), 600, "front", cut_off=True)
+    assert clipped["cut_edge"] == "left"
+    assert not ({"tl", "bl"} & clipped["defects"]["corners"].keys())
+    assert "left" not in clipped["defects"]["edges"]
+    assert defects.inspect(scan, 600, "front", missing_pair=True)["defects"]["ceiling"] is None
+    blank = defects.inspect(Image.new("RGB", (60, 80)), 300, "front")["defects"]
+    assert blank["ceiling"] is None and blank["corners"] == blank["edges"] == {}
+    assert len(blank["corner_analysis"]) == 4
+    assert all(c["confidence"] == "unmeasured" and c["flags"] == ["too_small"]
+               for c in blank["corner_analysis"].values())
+
+
+def test_edge_marks_map_to_the_original_after_straightening():
+    card = make_card((246, 241, 217))
+    card.paste((224, 181, 133), (250, 5, 420, 12))
+    scan = scan_of(card, 40).rotate(-2.5, Image.Resampling.BICUBIC, expand=True, fillcolor=BACKING)
+    view = defects.inspect(scan, 300, "front")
+    assert view["deskewed"]
+    detail = view["defects"]
+    edge = detail["edges"]["top"]
+    assert edge["count"] > 800 and len(_pixels(edge["runs"])) == edge["count"]
+    assert edge["without_marks"] > detail["ceiling"]
+    assert detail["evidence"]["regions"]["top"][0]["support"] == "limited"
+    assert {"region": "top", "metric": "edge", "reason": "limited",
+            "without": edge["without_marks"]} in detail["evidence"]["review"]
+    a, b, x, c, d, y = detail["matrix"]
+    u, v = edge["focus"]
+    assert (int(u), int(v)) in _pixels(edge["runs"])
+    # The magnifier target must be on the actual stain in the *unrotated canvas source*.
+    red, green, blue = scan.getpixel((int(a*u + b*v + x), int(c*u + d*v + y)))
+    assert red - blue > 60 and green < 220
+
+
+def test_dark_warm_ink_on_the_back_is_paper_but_a_rounded_tip_still_loses_material():
+    card = make_card((151, 140, 133))
+    card.paste((66, 49, 30), (4, 0, 18, card.height))
+    good = scan_of(card)
+    tip = condition.inspect_boundary(good, 600, "back")["corners"]["tl"]
+    assert tip["wear_mm"] < .05
+    worn = rounded(good.copy(), ["top-left"], 18)
+    tip = condition.inspect_boundary(worn, 600, "back")["corners"]["tl"]
+    assert tip["wear_mm"] == pytest.approx(.31, abs=.05)
+
+
+def test_black_fill_does_not_turn_an_unseen_corner_into_visible_backing():
+    scan = scan_of(make_card())
+    # First the fill is outside the backing. Then the image is cut at the
+    # paper. In the latter case both left corners must remain unmeasurable.
+    for skipped, expected in [(0, 4), (14, 2)]:
+        image = ImageOps.expand(scan.crop((skipped, 0, scan.width, scan.height)), (9, 0, 0, 0), fill=(0, 0, 0))
+        view = condition.inspect_boundary(image, 300, "back")
+        assert view["corners_seen"] == expected
+        if skipped:
+            assert view["corners"]["tl"]["reason"] == view["corners"]["bl"]["reason"] == "no_backing"
+            assert not view["edges"]["left"]
+
+
+def test_frame_preserves_corner_loupe_coordinates_on_the_original_and_missing_edges():
+    from card_grading import centering
+    scan = rounded(scan_of(make_card()), ["top-right"], 8)
+    framed = ImageOps.expand(scan, (11, 16, 12, 14), fill=(151, 156, 160))
+    assert centering.measure_centering(framed) == centering.measure_centering(scan)
+    before = defects.inspect(scan, 300, "front")
+    after = defects.inspect(framed, 300, "front")
+    assert after["defects"]["matrix"] == [1, 0, 11, 0, 1, 16]
+    assert after["defects"]["ceiling"] == before["defects"]["ceiling"]
+    assert after["defects"]["corners"] == before["defects"]["corners"]
+    assert after["defects"]["corner_analysis"] == before["defects"]["corner_analysis"]
+    x, y = before["print_path"][0]
+    assert after["print_path"][0] == pytest.approx([x + 11, y + 16])
+    assert after["corners"]["tr"]["wear_mm"] == before["corners"]["tr"]["wear_mm"]
+
+
+def test_corner_analysis_distinguishes_arc_from_straight_loss_and_preserves_allowance():
+    scan = rounded(scan_of(make_card()), ["top-left"], 16)
+    report = defects.inspect(scan, 600, "front")["defects"]
+    tl = report["corner_analysis"]["tl"]
+    assert tl["findings"] == [{"kind": "rounding"}] and tl["confidence"] == "high"
+    assert tl["wear_cap"] == report["ceiling"] == 7  # 6 plus the one-corner allowance
+    assert report["limiters"] == [{"side": "front", "metric": "wear", "location": "top-left"}]
+    assert report["corners"]["tl"]["without_wear"] == 10
+    assert not report["corner_analysis"]["br"]["findings"]
+    rounded(scan, ["bottom-right"], 16)
+    pair = defects.inspect(scan, 600, "front")["defects"]
+    assert pair["ceiling"] == 6 and {cap["location"] for cap in pair["limiters"]} == {"top-left", "bottom-right"}
+    assert pair["corner_analysis"]["br"]["findings"] == tl["findings"]
+    straight = scan_of(make_card())
+    ImageDraw.Draw(straight).polygon([(14, 14), (14, 27), (27, 14)], fill=BACKING)
+    tl = defects.inspect(straight, 600, "front")["defects"]["corner_analysis"]["tl"]
+    assert tl["findings"] == [{"kind": "tip_wear"}]
+
+
+@pytest.mark.parametrize("design, paper", [(framed_card, (190, 186, 180)), (black_framed_card, (185, 162, 138))])
+def test_chip_requires_retained_stock_and_a_patch_not_just_a_light_rim(design, paper):
+    scan = scan_of(design())
+    scan.paste(paper, (15, 15, 28, 28))
+    scan.paste(paper, (scan.width - 30, 14, scan.width - 14, 15))
+    rounded(scan, ["bottom-right"], 20)
+    report = defects.inspect(scan, 300, "front")["defects"]
+    a = report["corner_analysis"]
+    assert a["tl"]["wear_cap"] == 10 and a["tl"]["marks_cap"] < 10
+    assert [f["kind"] for f in a["tl"]["findings"]] == ["chipping"]
+    assert a["tl"]["confidence"] == "moderate" and "resolution" in a["tl"]["flags"]
+    assert "chipping" not in {f["kind"] for f in a["tr"]["findings"]}
+    assert a["br"]["findings"] == [{"kind": "rounding"}]
+
+
+def test_wrapped_chip_has_thickness_even_when_it_stops_short_of_the_diagonal():
+    for width, expected in ((1, "unclassified_marks"), (3, "chipping")):
+        scan = scan_of(black_framed_card())
+        for box in [(14, 14, 14 + width, 28), (14, 14, 28, 14 + width)]:
+            scan.paste((191, 170, 136), box)
+        for image, code in [(scan, "tl"), (scan.transpose(Image.Transpose.ROTATE_180), "br")]:
+            analysis = defects.inspect(image, 300, "front")["defects"]["corner_analysis"][code]
+            assert [f["kind"] for f in analysis["findings"]] == [expected]
+
+
+def test_local_notch_follows_the_corner_and_contour_without_changing_the_grade():
+    scan = scan_of(make_card())
+    scan.paste(BACKING, (14, 22, 20, 28))
+    for turn, key, side in [(None, "tl", "left"), (Image.Transpose.ROTATE_180, "br", "right"),
+                            (Image.Transpose.ROTATE_90, "bl", "bottom")]:
+        image = scan.transpose(turn) if turn is not None else scan
+        report = defects.inspect(image, 600, "front")["defects"]
+        analysis = report["corner_analysis"][key]
+        cue, = analysis["findings"]
+        assert cue["kind"] == "ding" and cue["edge"] == side and cue["depth_mm"] == pytest.approx(.254, abs=.01)
+        assert report["ceiling"] == 10 and report["limiters"] == []
+        # The row crossing lands inside the notch in the displayed orientation.
+        points = [pt for path in analysis["contour"] for pt in path]
+        assert min(math.dist(p, {"tl": (20, 24.5), "br": (image.width - 20, image.height - 24.5),
+                                 "bl": (24.5, image.height - 20)}[key]) for p in points) < .6
+
+
+def test_fraying_requires_multiple_resolved_projections_with_a_return_to_the_edge():
+    scan = scan_of(make_card())
+    for y in (19, 25, 31):
+        scan.paste(BORDER, (11, y, 15, y + 2))
+    scan.paste(BORDER, (scan.width - 15, 19, scan.width - 11, 21))
+    a = defects.inspect(scan, 600, "front")["defects"]["corner_analysis"]
+    assert a["tl"]["findings"] == [{"kind": "fraying", "edge": "left", "projections": 3}]
+    assert not a["tr"]["findings"]
+    coarse = defects.inspect(scan, 300, "front")["defects"]["corner_analysis"]["tl"]
+    assert not coarse["findings"] and "resolution" in coarse["flags"]
+
+
+def test_missing_and_ambiguous_feed_evidence_never_implies_clean_corners():
+    scan = scan_of(make_card())
+    report = defects.inspect(scan, 600, "front", cut_off=True)["defects"]
+    assert report["ceiling"] == 9
+    assert report["limiters"] == [{"side": "front", "metric": "coverage", "location": ""}]
+    for code, tip in report["corner_analysis"].items():
+        if code.endswith("l"):
+            assert tip["confidence"] == "unmeasured" and tip["flags"] == ["leading_edge"]
+            assert tip["wear_cap"] is tip["marks_cap"] is None and not tip["contour"]
+            assert tip["findings"] == [{"kind": "missing_evidence"}]
+        else:
+            assert tip["confidence"] == "low" and "feed_ambiguity" in tip["flags"]
+    clipped = scan_of(make_card())
+    clipped.paste(BACKING, (14, 14, 82, 82))
+    tl = defects.inspect(clipped, 600, "front")["defects"]["corner_analysis"]["tl"]
+    assert "range_limit" in tl["flags"] and tl["confidence"] == "low"
+    assert tl["findings"] == [{"kind": "tip_wear"}]

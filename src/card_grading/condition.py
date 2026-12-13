@@ -31,13 +31,13 @@ else that was measured (a worn corner of its back) already limits it (see ``asse
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from PIL import Image
 
 from card_grading import boundary, scans
-from card_grading.centering import Centering, combined, measure_aligned, scan_start
+from card_grading.centering import Centering, combined, measure_aligned, scan_start, scan_start_candidates
 
 # How different from the border colour (0-255) a pixel may be and still be card (as in ``centering``)
 TOLERANCE = 28.0
@@ -87,7 +87,8 @@ CORNERS = {"top-left": ("left", "top"), "top-right": ("right", "top"),
            "bottom-left": ("left", "bottom"), "bottom-right": ("right", "bottom")}
 # ``corners_seen``: how many of the front's four corners a scan showed (0 to 4); empty for a card that was
 # not measured, or was measured before this was counted
-CONDITION_COLUMNS = ["condition_grade", "condition_note", "corner_wear", "border_marks", "corners_seen"]
+CONDITION_COLUMNS = ["condition_grade", "condition_note", "corner_wear", "border_marks", "corners_seen",
+                     "back_corners_seen"]
 # what the condition note of a card says when its scan may not show the edge that went into the scanner
 # first (see ``capture.NOTE_CUT_OFF``): nothing is said of that edge and its two corners
 NOTE_CUT_OFF = "the edge that went into the scanner first was not seen: its two corners are left out"
@@ -124,6 +125,7 @@ class Condition:
     corner_wear: float | None   # mm that the most worn corner is worn back
     marks: float | None         # the largest share of the border at a corner or along an edge that is discoloured
     corners_seen: int = 0       # how many of the front's four corners a scan showed
+    back_corners_seen: int | None = None  # None means that no back scan was available
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -131,7 +133,8 @@ class Condition:
             return "" if value is None else f"{value:.{digits}f}"
         return {"condition_grade": "" if self.grade is None else str(self.grade),
                 "condition_note": "; ".join(self.notes), "corner_wear": number(self.corner_wear, 2),
-                "border_marks": number(self.marks, 2), "corners_seen": str(self.corners_seen)}
+                "border_marks": number(self.marks, 2), "corners_seen": str(self.corners_seen),
+                "back_corners_seen": "" if self.back_corners_seen is None else str(self.back_corners_seen)}
 
 
 def _allowed(value: float, limits: dict[int, float]) -> int:
@@ -164,8 +167,11 @@ def _difference(rgb: np.ndarray, border: np.ndarray, dpi: float) -> np.ndarray:
     return difference
 
 
-def _stock_field(rgb: np.ndarray, border: np.ndarray, dpi: float, difference: np.ndarray) -> np.ndarray | None:
-    """For every pixel: how unlike card stock it is. Up to ``TOLERANCE`` it is card, beyond it surround.
+def _stock_fields(rgb: np.ndarray, border: np.ndarray, dpi: float, difference: np.ndarray, *,
+                  printed_back: bool) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Stock evidence for edge fitting and for the material inside the tips.
+
+    Up to ``TOLERANCE`` it is card, beyond it surround.
 
     Where the border is warmer than the scanner's backing, that tells them apart: 0 at the
     border's warmth, twice the tolerance at the backing's. Otherwise it is the difference from the
@@ -178,16 +184,27 @@ def _stock_field(rgb: np.ndarray, border: np.ndarray, dpi: float, difference: np
                             rgb[:, :frame].reshape(-1, 3), rgb[:, -frame:].reshape(-1, 3)])
     surround = outer[(np.abs(outer - border).max(axis=1) > TOLERANCE) & (outer.max(axis=1) > 60)]
     if len(surround) < 50:
-        return None
+        return None, None
     backing = np.median(surround, axis=0)
     contrast = (border[0] - border[2]) - (backing[0] - backing[2])
     if contrast < MIN_WARMTH_CONTRAST:
-        return difference if np.abs(backing - border).max() >= 2 * TOLERANCE else None
+        field = difference if np.abs(backing - border).max() >= 2 * TOLERANCE else None
+        return field, field
     # (only the frame matters, but these are cheap over the whole image; inside the frame all is card)
-    field = ((border[0] - border[2]) - (rgb[:, :, 0] - rgb[:, :, 2])) * (2 * TOLERANCE / contrast)
+    warmth = rgb[:, :, 0] - rgb[:, :, 2]
+    field = ((border[0] - border[2]) - warmth) * (2 * TOLERANCE / contrast)
     brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-    field[brightest < min(border.max(), backing.max()) - SHADOW_DARKER] = 255.0
-    return field
+    shadow = brightest < min(border.max(), backing.max()) - SHADOW_DARKER
+    material = field
+    if printed_back:
+        # A warm printed stripe can run right into a corner of a card back.
+        # It can support paper along an inward ray, but must never move the
+        # fitted edge or supply missing backing. Leave dark neutral fill out.
+        ink = shadow & (brightest >= FILL_DARK) & (warmth >= 2 * BACKING_BLUE)
+        material = field.copy()
+        material[shadow & ~ink] = 255.0
+    field[shadow] = 255.0
+    return field, material
 
 
 def _is_dark_border(border: np.ndarray) -> bool:
@@ -226,7 +243,7 @@ def _dark_border_fields(rgb: np.ndarray, border: np.ndarray,
 
 
 def _colour_fields(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For a card whose border is not plain: the fields that ``_stock_field`` and ``_difference`` give for one that is.
+    """For a card whose border is not plain: the fields that ``_stock_fields`` and ``_difference`` give for one that is.
 
     How unlike card every pixel is (by how little colour it has, how light it is, and whether it is
     cool/neutral like scanner backing rather than warm chipped cardboard: up to ``TOLERANCE`` it is
@@ -315,8 +332,8 @@ def _fringe(axis: np.ndarray, strip: np.ndarray, dpi: float, visible: np.ndarray
     return candidates
 
 
-def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None,
-           *, fringe: bool = False) -> dict[str, dict]:
+def _edges(field: np.ndarray, dpi: float, source: np.ndarray, *,
+           coloured: bool, fringe: bool = False) -> dict[str, dict]:
     """For every side: where the card's edge is, per scanline, as its distance from that side of the image.
 
     ``line`` is that distance as (slope, offset) over the scanline's index (rows from the top
@@ -331,13 +348,13 @@ def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None,
         position = _first_card(strip)
         index = np.arange(len(position))
         visible = position >= MIN_SURROUND_PIXELS
-        if coloured is not None:
+        axis = source if side in ("left", "right") else source.transpose(1, 0, 2)
+        if side in ("right", "bottom"):
+            axis = axis[:, ::-1]
+        if coloured:
             # On saturated borders a scanner can tint the last row of backing.
             # Accept a narrow strip only when that row is neutral and the ink
             # just inside it is distinct. Keep the measured crossing unaltered.
-            axis = coloured if side in ("left", "right") else coloured.transpose(1, 0, 2)
-            if side in ("right", "bottom"):
-                axis = axis[:, ::-1]
             outside = axis[:, 0]
             ink = axis[:, min(depth - 1, round(0.5 / 25.4 * dpi), axis.shape[1] - 1)]
             neutral = ((np.ptp(outside, axis=1) <= TOLERANCE)
@@ -348,10 +365,19 @@ def _edges(field: np.ndarray, dpi: float, coloured: np.ndarray | None = None,
                 if recovered.any():
                     position[recovered] = _first_card(strip[recovered])
                     visible |= recovered
+        else:
+            # A wedge of black warp fill may end directly on the paper.
+            # Only the captured pixels between the fill and stock are backing.
+            fill = (axis[:, 0].max(axis=1) < FILL_DARK) & visible
+            if fill.any():
+                dark = axis[fill, :depth].max(axis=2) < FILL_DARK
+                prefix = np.logical_and.accumulate(dark, axis=1).sum(axis=1)
+                visible[fill] = position[fill] - prefix >= MIN_SURROUND_PIXELS
         middle = (index >= len(index) * 0.2) & (index < len(index) * 0.8) & ~np.isnan(position)
         line = _line(index[middle], position[middle], round(len(index) * 0.3))
         edges[side] = {"position": position, "line": line, "visible": visible,
-                       "seen": line is not None and float(np.median(position[middle])) >= MIN_SURROUND_PIXELS}
+                       "seen": (line is not None and bool(visible[middle].any())
+                                and float(np.median(position[middle])) >= MIN_SURROUND_PIXELS)}
     return edges
 
 
@@ -479,8 +505,17 @@ def _corner_wear(field: np.ndarray, points: dict, dpi: float) -> dict[str, float
     return wear
 
 
+@dataclass
+class MarkSamples:
+    """Optional record of the actual sampling windows and hits, in the measurement grid."""
+
+    corners: dict[str, tuple[slice, slice]] = field(default_factory=dict)
+    edges: dict[str, list[tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
+
+
 def _marks(difference: np.ndarray, field: np.ndarray, edges: dict, points: dict,
-           widths: dict[str, float], dpi: float) -> tuple[dict[str, float], dict[str, float]]:
+           widths: dict[str, float], dpi: float,
+           samples: MarkSamples | None = None) -> tuple[dict[str, float], dict[str, float]]:
     """The share of the border that is not of the border's colour: at every corner, and along every edge.
 
     Only card stock counts (not the surround that shows where a corner is worn back), and only
@@ -500,6 +535,8 @@ def _marks(difference: np.ndarray, field: np.ndarray, edges: dict, points: dict,
         area = (slice(max(0, rows[0]), min(height, rows[1] + 1)), slice(max(0, columns[0]), min(width, columns[1] + 1)))
         if stock[area].sum() >= 16:
             corners[name] = float(discoloured[area].sum() / stock[area].sum())
+            if samples is not None:
+                samples.corners[name] = area
     for side, edge in edges.items():
         start, end = (bound / 25.4 * dpi for bound in MARKS_STRIP_MM)
         end = min(end, widths[side] * 0.7)
@@ -515,13 +552,16 @@ def _marks(difference: np.ndarray, field: np.ndarray, edges: dict, points: dict,
             if side in ("left", "right"):
                 column = inward if side == "left" else width - 1 - inward
                 inside = (column >= 0) & (column < width)
-                picked = discoloured[index[inside], column[inside]], stock[index[inside], column[inside]]
+                coords = index[inside], column[inside]
             else:
                 row = inward if side == "top" else height - 1 - inward
                 inside = (row >= 0) & (row < height)
-                picked = discoloured[row[inside], index[inside]], stock[row[inside], index[inside]]
-            hits += int(picked[0].sum())
-            total += int(picked[1].sum())
+                coords = row[inside], index[inside]
+            picked = discoloured[coords]
+            hits += int(picked.sum())
+            total += int(stock[coords].sum())
+            if samples is not None and picked.any():
+                samples.edges.setdefault(side, []).append((coords[0][picked], coords[1][picked]))
         if total:
             along[side] = hits / total
     return corners, along
@@ -550,7 +590,9 @@ class _Outline:
     wear: dict[str, float]
     marked: np.ndarray
     stock: np.ndarray
+    material: np.ndarray  # same paper/ink field as the tip measurement, including printed backs
     recovered: set[str]
+    border_kind: str
 
 
 def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str) -> _Outline | None:
@@ -562,35 +604,43 @@ def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | No
     centring = centring or measure_aligned(image, start)
     # (two colours that are much alike pass for one plain border: the design says which it is;
     # a black border must not route through _colour_fields where dark pixels count as warp fill)
-    coloured = None
+    coloured = False
+    material = None
+    border_kind = "colour"
     if _is_dark_border(border):
+        border_kind = "dark"
         fields = _dark_border_fields(rgb, border, dpi)
         field, marked, stock = fields if fields is not None else (None, None, None)
     elif plain and not (centring and centring.framed):
+        border_kind = "plain"
         marked = _difference(rgb, border, dpi)
-        field = stock = _stock_field(rgb, border, dpi, marked)
+        field, material = _stock_fields(rgb, border, dpi, marked, printed_back=side == "back")
+        stock = field
     elif centring is None and side == "back":
         # Back without measurable centering: try stock warmth/contrast first, fall back to colour field
         marked = _difference(rgb, border, dpi)
-        field = stock = _stock_field(rgb, border, dpi, marked)
+        field, material = _stock_fields(rgb, border, dpi, marked, printed_back=True)
+        stock = field
         if field is None:
             field, marked, stock = _colour_fields(rgb)
     else:
         field, marked, stock = _colour_fields(rgb)
-        coloured = rgb
+        coloured = True
     if field is None:
         return None   # the card cannot be told from what lies behind it
-    edges = _edges(field, dpi, coloured)
+    edges = _edges(field, dpi, rgb, coloured=coloured)
     reasons: dict[str, str] = {}
     points = _corner_points(edges, field.shape, dpi, reasons)
     points = {name: None if start in CORNERS[name] else point for name, point in points.items()}
-    wear = {name: value for name, value in _corner_wear(field, points, dpi).items() if value is not None}
+    material = material if material is not None else field
+    measures = _corner_wear(material, points, dpi)
+    wear = {name: value for name, value in measures.items() if value is not None}
     # A second fit is only for missing local backing. It cannot overrule an
     # excluded feed edge, an out-of-frame tip or an existing wear measurement.
     retry = {name for name, why in reasons.items() if why == "no_backing" and start not in CORNERS[name]}
     recovered = set()
-    if coloured is not None and retry and scans.card_size(*sorted(field.shape), dpi, tolerance=0.045):
-        revised = _edges(field, dpi, coloured, fringe=True)
+    if coloured and retry and scans.card_size(*sorted(field.shape), dpi, tolerance=0.045):
+        revised = _edges(field, dpi, rgb, coloured=True, fringe=True)
         rejected = {}
         extra = _corner_points(revised, field.shape, dpi, rejected, check_fringe=True)
         for name in retry:
@@ -603,23 +653,25 @@ def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | No
             for name in recovered:
                 points[name], wear[name] = extra[name], values[name]
                 del reasons[name]
-    return _Outline(centring, edges, points, reasons, wear, marked, stock, recovered)
+    return _Outline(centring, edges, points, reasons, wear, marked, stock, material, recovered, border_kind)
 
 
 def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None,
                   start: str) -> tuple[_Outline | None, boundary.Alignment | None, float | None]:
     """Use the same scale-preserving deskew for inspection and condition measurements."""
-    tilt, plan = boundary.detect_tilt(image) if not start else (None, None)
+    tilt, plan = boundary.measurement_plan(image, bool(start))
     if plan:
         # Old centering measurements were made in the source grid. Refit the print
         # on the level view before comparing it to the physical edges.
-        return _outline(plan.apply(image), dpi, side, None, ""), plan, tilt
+        return _outline(plan.apply(image), dpi, side, None, start), plan, tilt
     return _outline(image, dpi, side, centring, start), None, tilt
 
 
-def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False) -> Look | None:
+def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
+          *, start: str | None = None) -> Look | None:
     """Assess one side, excluding the edge that entered the scanner first if capture flagged it."""
-    start = scan_start(image) if cut_off and min(image.size) >= 100 else ""
+    if start is None:
+        start = scan_start(image) if cut_off and min(image.size) >= 100 else ""
     outline, _, _ = _measure_face(image, dpi, side, centring, start)
     if not outline or not outline.wear:
         return None
@@ -627,12 +679,13 @@ def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None,
     return Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
 
 
-def _border_marks(outline: _Outline, start: str, side: str, dpi: float) -> tuple[dict, dict]:
+def _border_marks(outline: _Outline, start: str, side: str, dpi: float,
+                  samples: MarkSamples | None = None) -> tuple[dict, dict]:
     centring = outline.centring
     if side == "front" and centring is not None:
         widths = {"left": centring.left, "right": centring.right, "top": centring.top, "bottom": centring.bottom}
         edges = {name: edge for name, edge in outline.edges.items() if name != start and edge["seen"]}
-        return _marks(outline.marked, outline.stock, edges, outline.points, widths, dpi)
+        return _marks(outline.marked, outline.stock, edges, outline.points, widths, dpi, samples)
     return {}, {}
 
 
@@ -691,14 +744,26 @@ def _edge_paths(outline: _Outline, side: str, size: tuple[int, int], dpi: float)
 
 def inspect_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool = False) -> dict:
     """Read-only evidence for this face alone, even when no corner can be measured."""
-    start = scan_start(image) if cut_off and min(image.size) >= 100 else ""
+    return measure_boundary(image, dpi, side, cut_off)[0]
+
+
+def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
+                     samples: MarkSamples | None = None
+                     ) -> tuple[dict, _Outline | None, boundary.Alignment | None, Look | None]:
+    """Return the view and its underlying measurements together so diagnostic overlays never refit the edges."""
+    candidates = scan_start_candidates(image) if cut_off and min(image.size) >= 100 else ()
+    start = candidates[0] if candidates else ""
     outline, plan, tilt = _measure_face(image, dpi, side, None, start)
     size = plan.size if plan else image.size
     edges = {edge: _edge_paths(outline, edge, size, dpi) if outline and edge != start else []
              for edge in ("top", "right", "bottom", "left")}
     supported = {s: _supported(e, dpi) for s, e in outline.edges.items() if s != start} if outline else {}
     edge_support = {s: round(100 * float(mask.mean())) for s, mask in supported.items()}
-    corner_marks, edge_marks = _border_marks(outline, start, side, dpi) if outline and outline.wear else ({}, {})
+    look = None
+    corner_marks, edge_marks = {}, {}
+    if outline and outline.wear:
+        corner_marks, edge_marks = _border_marks(outline, start, side, dpi, samples)
+        look = Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
     frame = None
     if (outline and side == "front" and outline.centring and not outline.centring.made_up
             and all(s in supported and supported[s].any() for s in edges)):
@@ -744,13 +809,15 @@ def inspect_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool = 
         for corner in corners.values():
             if corner["point"] is not None:
                 corner["point"] = plan.source_point(*corner["point"])
-    return {"width": image.width, "height": image.height, "side": side, "dpi": dpi, "cut_edge": start or None,
-            "tilt_deg": round(tilt, 3) if tilt is not None else None, "deskewed": plan is not None,
+    view = {"width": image.width, "height": image.height, "side": side, "dpi": dpi, "cut_edge": start or None,
+            "cut_edge_candidates": list(candidates),
+            "tilt_deg": round(tilt, 3) if tilt is not None else None, "deskewed": bool(plan and plan.angle),
             "edge_support_pct": edge_support, "corner_support_pct": corner_support, "recovered": recovered,
             "print_path": frame, "edge_marks_pct": {s: round(100 * v, 2) for s, v in edge_marks.items()},
             "corner_marks_pct": {"".join(p[0] for p in n.split("-")): round(100 * v, 2)
                                  for n, v in corner_marks.items()},
             "edges": edges, "corners": corners, "corners_seen": len(outline.wear) if outline else 0}
+    return view, outline, plan, look
 
 
 def _together(looks: list[Look]) -> Look:
@@ -768,29 +835,41 @@ def _together(looks: list[Look]) -> Look:
                 mean([look.edge_marks for look in looks]))
 
 
-def _limits(side: str, look: Look) -> list[tuple[int, str]]:
-    """(grade, why) for everything that a side of a card shows and that limits its grade."""
-    limits = []
+def measurement_caps(side: str, look: Look) -> dict[tuple[str, str], int]:
+    """Caps by measurement and location, shared by grading and the read-only inspector."""
+    caps = {}
     # One corner may be a step worse than the rest: PSA's standards speak of "one or two corners",
     # and one corner of a scan reads a little high by itself (the one in the scanner's shadow)
     grades = sorted((_allowed(value, CORNER_LIMITS), value, name) for name, value in look.wear.items())
-    for place, (grade, value, name) in enumerate(grades):
+    for place, (grade, _, name) in enumerate(grades):
         if place == 0 and len(grades) > 1:
             grade = min(grade + 1, grades[1][0])
-        if grade < 10:
-            limits.append((grade, f"{side} {name} corner worn back {value:.2f} mm"))
+        caps["wear", name] = grade
     for name, value in look.corner_marks.items():
-        grade = _allowed(value, CORNER_MARK_LIMITS)
-        if grade < 10:
-            limits.append((grade, f"{side} {name} corner discoloured"))
+        caps["marks", name] = _allowed(value, CORNER_MARK_LIMITS)
     for name, value in look.edge_marks.items():
-        grade = _allowed(value, EDGE_MARK_LIMITS)
-        if grade < 10:
-            limits.append((grade, f"{side} {name} border marked"))
-    if side == "back" and look.centring is not None and look.centring.worst > BACK_CENTRING_LIMITS[10]:
-        limits.append((_allowed(look.centring.worst, BACK_CENTRING_LIMITS),
-                       f"back off centre ({look.centring.left_right} or {look.centring.top_bottom})"))
-    return [(max(grade, LOWEST_GRADE), why) for grade, why in limits]
+        caps["edge", name] = _allowed(value, EDGE_MARK_LIMITS)
+    if side == "back" and look.centring is not None:
+        caps["centering", ""] = _allowed(look.centring.worst, BACK_CENTRING_LIMITS)
+    return {key: max(grade, LOWEST_GRADE) for key, grade in caps.items()}
+
+
+def _limits(side: str, look: Look) -> list[tuple[int, str]]:
+    """(grade, why) for everything that a side of a card shows and that limits its grade."""
+    limits = []
+    for (metric, name), grade in measurement_caps(side, look).items():
+        if grade >= 10:
+            continue
+        if metric == "wear":
+            why = f"{side} {name} corner worn back {look.wear[name]:.2f} mm"
+        elif metric == "marks":
+            why = f"{side} {name} corner discoloured"
+        elif metric == "edge":
+            why = f"{side} {name} border marked"
+        else:
+            why = f"back off centre ({look.centring.left_right} or {look.centring.top_bottom})"
+        limits.append((grade, why))
+    return limits
 
 
 def assess(front: Image.Image, back: Image.Image | None = None, dpi: float = 300.0,
@@ -803,14 +882,16 @@ def assess(front: Image.Image, back: Image.Image | None = None, dpi: float = 300
     return assess_scans([(front, back, cut_off, centring)], dpi)
 
 
-def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
+def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
+                 feed_edges: list[tuple[str, str]] | None = None) -> Condition:
     """What several scans of one card say of its condition together (see ``assess``, which is this for one scan).
 
     Each scan is its front, its back if it has one, whether it may not show the edge that went
     into the scanner first, the centring of its front when that has been measured and, when it
     is not ``dpi``, its resolution. A card that went in the other way round the second time shows
     the corners that its first scan did not: a corner counts as it is seen, in whichever scan
-    that is. The images of a side have to be the same way up.
+    that is. The images of a side have to be the same way up. For a sensitivity check,
+    feed_edges fixes the excluded front and back edges of each scan, in the same order.
 
     The grade is the lowest that anything measured allows, and 10 when nothing was found: but
     only of a card whose front was looked at. A 10 takes all four corners of the front, seen at
@@ -818,28 +899,34 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
     measured there is no grade (see ``MAX_GRADE_FRONT_UNSEEN``), unless something that was
     measured limits the card to an 8 or lower: such a limit stands, whatever was not seen.
     """
-    limits: list[tuple[int, str]] = []
     looked: dict[str, Look | None] = {}
     resolutions = [scan[4] if len(scan) > 4 and scan[4] else dpi for scan in scans]
     for side, place in (("front", 0), ("back", 1)):
-        images = [(scan[place], scan[2], scan[3] if side == "front" else None, resolution)
-                  for scan, resolution in zip(scans, resolutions, strict=True) if scan[place]]
+        images = [(scan[place], scan[2], scan[3] if place == 0 else None, resolutions[i],
+                   feed_edges[i][place] if feed_edges is not None else None)
+                  for i, scan in enumerate(scans) if scan[place] is not None]
         if images:
             looks = []
             base_resolution = images[0][3]
-            for image, cut_off, centring, resolution in images:
-                look = _look(image, resolution, side, centring, cut_off)
+            for image, cut_off, centring, resolution, edge in images:
+                look = _look(image, resolution, side, centring, cut_off, start=edge)
                 if look is not None:   # (the borders of every scan in the pixels of the first)
                     scaled_centring = (look.centring if look.centring is None or resolution == base_resolution
                                        else look.centring.scaled(base_resolution / resolution))
                     looks.append(look if scaled_centring is look.centring else Look(
                         scaled_centring, look.start, look.wear, look.corner_marks, look.edge_marks))
             looked[side] = _together(looks) if looks else None
-            if looked[side]:
-                limits += _limits(side, looked[side])
+    return assess_looks(looked, resolutions, any(scan[2] for scan in scans))
+
+
+def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_off: bool) -> Condition:
+    """Apply the same condition rules to combined measurements and isolated inspection trials."""
     seen = {side: look for side, look in looked.items() if look is not None}
+    limits = [limit for side, look in seen.items() for limit in _limits(side, look)]
+    back_count = len(seen["back"].wear) if "back" in seen else (0 if "back" in looked else None)
     if not seen:
-        return Condition(None, ("the card's outline could not be told from what lies around it",), None, None)
+        return Condition(None, ("the card's outline could not be told from what lies around it",), None, None,
+                         back_corners_seen=back_count)
 
     def worst(measures: list[dict[str, float]]) -> float | None:
         return max((value for measure in measures for value in measure.values()), default=None)
@@ -863,7 +950,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
             notes.append(f"nothing found at {max(resolutions):.0f} dpi, which cannot tell a 10 from a 9: "
                          "scan at 600 dpi to look closer")
     # corners that no scan showed: a 10 has four sharp corners
-    if any(scan[2] for scan in scans) and any(len(look.wear) < len(CORNERS) for look in seen.values()):
+    if cut_off and any(len(look.wear) < len(CORNERS) for look in seen.values()):
         # (the scans began at their edge)
         grade = None if grade is None else min(grade, 9)
         notes.append(NOTE_CUT_OFF)
@@ -871,8 +958,8 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0) -> Condition:
         if 0 < corners_seen < len(CORNERS):   # (the image ends at the card's edge there: see ``_look``)
             grade = None if grade is None else min(grade, 9)
             notes.append(f"only {corners_seen} of the front's {len(CORNERS)} corners were seen")
-        if len(scans) > 1:
-            notes.append(f"seen in {len(scans)} scans")
+        if len(resolutions) > 1:
+            notes.append(f"seen in {len(resolutions)} scans")
     return Condition(grade, tuple(notes), worst([look.wear for look in seen.values()]),
                      worst([look.corner_marks | {"edge " + name: value for name, value in look.edge_marks.items()}
-                            for look in seen.values()]), corners_seen)
+                            for look in seen.values()]), corners_seen, back_count)

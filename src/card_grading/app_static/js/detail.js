@@ -360,6 +360,13 @@ function boundaryGuide(data, corner = "") {
   return layer;
 }
 
+function feedEdgeWarning(data) {
+  if (!data.cut_edge || (data.cut_edge_candidates?.length ?? 0) < 2) return "";
+  const sides = new Intl.ListFormat("en", { type: "disjunction" }).format(data.cut_edge_candidates);
+  return `The feed edge is uncertain (${sides}). The grader excluded the ${data.cut_edge} edge. ` +
+    "Check the card in hand or rescan with backing visible on all sides.";
+}
+
 function boundarySummary(data) {
   const legend = h("div", { className: "boundary-legend" },
     h("span", {}, h("i", { className: "edge-key" }), "Detected edge"),
@@ -368,7 +375,8 @@ function boundarySummary(data) {
   const notes = [];
   if (data.cut_edge) {
     const edge = data.cut_edge;
-    notes.push(`${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Rescan with the opposite edge first.`);
+    notes.push(feedEdgeWarning(data) ||
+      `${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Rescan with the opposite edge first.`);
   }
   if (data.tilt_deg != null) {
     const correction = Math.round(-data.tilt_deg * 100) / 100;
@@ -420,9 +428,11 @@ async function loadBoundary(card, key) {
   wrap.append(boundaryGuide(data));
   info.replaceChildren(...boundarySummary(data));
   const reviewed = Object.keys(data.review?.labels || {}).length;
-  info.append(h("button", { type: "button", id: "open-workbench", className: "small",
+  info.append(h("button", { type: "button", id: "open-defects", className: "small primary",
+    onclick: () => openWorkbench(card, key, data, true) }, "Inspect defects"),
+    h("button", { type: "button", id: "open-workbench", className: "small",
     onclick: () => openWorkbench(card, key, data) },
-    "Boundary workbench" + (reviewed ? " · " + reviewed + "/4 reviewed" : " · Review & straighten")));
+    "Boundary workbench" + (reviewed ? " · " + reviewed + "/4 reviewed" : "")));
   renderLoupe(card);
   const media = $("lightbox-media");
   if ($("lightbox").open && media.dataset.key === key) mountLightboxGuides(data, media.dataset.corner);
@@ -548,6 +558,45 @@ function renderCenteringBars(card) {
       : h("div", { className: "muted", style: "font-size:12.5px" }, "Centring has not been measured for this front scan yet."));
 }
 
+function renderGradeReview(card) {
+  const panel = $("grade-review"), r = card.grade_review;
+  panel.hidden = !r;
+  panel.replaceChildren();
+  if (!r) return;
+  const label = { high: "High", moderate: "Moderate", low: "Low", unrated: "Unrated" }[r.level];
+  const action = { rescan: "Rescan recommended", optional: "Rescan optional",
+    inspect: "Inspect in hand", measure: "Check saved scans" }[r.action];
+  const metric = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value ?? "—"));
+  const count = n => n == null ? "—" : n + "/4";
+  const heading = h("div", { className: "icard-head" },
+    h("span", { className: "icard-title" }, r.prediction == null ? "Scan confidence" : "Grade confidence"),
+    h("span", { className: "grade-level " + r.level }, label));
+  const evidence = h("dl", { className: "review-metrics" },
+    metric("AI grade", r.prediction), metric("Scan ceiling", r.ceiling),
+    metric("Front tips", count(r.front_corners)), metric("Back tips", count(r.back_corners)));
+  const limits = h("div", { className: "review-limits" }, h("div", {}, r.limiter),
+    ...r.warnings.map(text => h("div", { className: "review-warning" }, text)));
+  const detail = h("details", { className: "review-detail" },
+    h("summary", {}, "How to read this" + (r.dpi ? " · " + Math.round(r.dpi) + " dpi" : "")),
+    h("p", {}, "Confidence reflects corner visibility, resolution and feed-edge consistency" +
+        (r.prediction == null ? ". No AI prediction is available." : " plus the model’s grade distribution.") +
+        " The ceiling is the highest grade the measured defects allow. Check gloss and fine scratches in hand."),
+    card.condition_note ? h("p", {}, card.condition_note) : null);
+  const next = h("div", { className: "review-next" },
+    h("div", {}, h("b", {}, action), h("div", {}, r.advice)));
+  if (card.front_file && r.action === "measure") {
+    next.append(h("button", { type: "button", className: "small", onclick: async event => {
+      const btn = event.currentTarget;
+      btn.disabled = true;
+      try { await remeasureCard(); } finally { btn.disabled = false; }
+    } }, "Re-measure"));
+  } else if (card.front_file && (r.edge_status === "sensitive" || r.conflict)) {
+    next.append(h("button", { type: "button", className: "small", onclick: () => setStageMode("boundary") },
+      "View edges"));
+  }
+  panel.append(heading, evidence, limits, next, detail);
+}
+
 function renderAiPanel(card) {
   const probs = card.ai_prob_map && Object.keys(card.ai_prob_map).length ? card.ai_prob_map : null;
   const hasAi = !!card.ai_grade && !!probs;
@@ -590,7 +639,7 @@ function renderAiPanel(card) {
       h("div", { className: "exp" }, `Expected PSA ${expVal}`),
       h("div", { className: "muted" },
         `${Math.round(pModal * 100)}% a PSA ${gInt} \u00b7 ${Math.round(Math.min(1, pWithin1) * 100)}% within one grade of it`
-        + (card.scan_grade ? ` \u00b7 the scan allows ${estimate(card)} at most` : ""))));
+        + (card.scan_grade ? ` \u00b7 scan ceiling ${card.scan_grade}` : ""))));
 
   const bars = h("div", { className: "ai-bars" }, ...pVals.map((p, idx) => {
     const g = idx + 1;
@@ -706,6 +755,7 @@ function fillDetail(fields) {
 
   const hasVisualDup = renderDuplicateCompare(card);
   renderCenteringBars(card);
+  renderGradeReview(card);
   renderAiPanel(card);
   renderLadder(card);
 
@@ -722,7 +772,7 @@ function fillDetail(fields) {
   $("notices").replaceChildren(
     card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + card.set_aside + " ",
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
-    (card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
+    (card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
         ? `Lower of centring (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
       + "Found: " + scanLimits(card) + (cornersSeen(card) ? " (" + cornersSeen(card) + ")" : "") + ". A scan cannot show surface gloss or fine scratches.")
@@ -739,7 +789,7 @@ function fillDetail(fields) {
     longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
     card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
-    closerLook(card) ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the other long edge first"
+    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the other long edge first"
       + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as && !hasVisualDup ? sameNotice(card) : "");

@@ -19,6 +19,10 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
     case ungraded = "ungraded"
     case aiGraded = "ai_graded"
     case notAIGraded = "not_ai_graded"
+    case lowConfidence = "low_confidence"
+    case edgeChanges = "edge_changes"
+    case gradeConflict = "grade_conflict"
+    case rescanAdvised = "rescan_advised"
     case rescans = "rescans"
 
     public var id: String { rawValue }
@@ -43,6 +47,10 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
         case .ungraded: "No grade of my own"
         case .aiGraded: "Has an AI grade"
         case .notAIGraded: "Not AI graded"
+        case .lowConfidence: "Low confidence"
+        case .edgeChanges: "Feed edge changes grade"
+        case .gradeConflict: "AI above scan ceiling"
+        case .rescanAdvised: "Rescan recommended"
         case .rescans: "Rescans (hidden elsewhere)"
         }
     }
@@ -216,7 +224,7 @@ public enum CardLogic {
 
     public static func scanEstimateLabel(_ card: Card) -> String? {
         guard let n = Int(card.scanGrade) else { return nil }
-        return n >= 10 ? "looks 9\u{2013}10" : "looks \(n)"
+        return "ceiling \(n)"
     }
 
     public static func allowsGradeText(_ grade: String) -> String {
@@ -380,6 +388,10 @@ public enum CardLogic {
             case .ungraded: card.ownGrade.isEmpty
             case .aiGraded: card.hasAIGrade
             case .notAIGraded: !card.hasAIGrade
+            case .lowConfidence: card.gradeReview?.level == "low"
+            case .edgeChanges: card.gradeReview?.edgeStatus == "sensitive"
+            case .gradeConflict: card.gradeReview?.conflict == true
+            case .rescanAdvised: card.gradeReview?.action == "rescan"
             case .rescans: isRescan(card)
             }
             guard matchesFilter else { return false }
