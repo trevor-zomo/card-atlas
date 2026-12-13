@@ -765,7 +765,12 @@ def load_pair_index(
     return sorted(pairs), cluster
 
 
-def find_batch_pairs(indices: Sequence[int], grades: Sequence[int], cluster: dict[int, int]) -> list[tuple[int, int]]:
+def find_batch_pairs(
+    indices: Sequence[int],
+    grades: Sequence[int],
+    cluster: dict[int, int],
+    allowed: set[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]]:
     """Positions (lo_pos, hi_pos) of every same-card, different-grade couple inside one mini-batch."""
     by_cluster: dict[int, list[int]] = defaultdict(list)
     for pos, idx in enumerate(indices):
@@ -781,6 +786,8 @@ def find_batch_pairs(indices: Sequence[int], grades: Sequence[int], cluster: dic
                 if ga == gb or int(indices[pa]) == int(indices[pb]):
                     continue
                 pair = (pa, pb) if ga < gb else (pb, pa)
+                if allowed is not None and (indices[pair[0]], indices[pair[1]]) not in allowed:
+                    continue
                 if pair not in seen:
                     seen.add(pair)
                     out.append(pair)
@@ -1522,6 +1529,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight_decay", type=float, default=0.05)
     p.add_argument("--warmup_frac", type=float, default=0.08)
     p.add_argument("--grade_balance_power", type=float, default=0.5)
+    p.add_argument("--v7_schedule", action="store_true", help="Use v7 exposure budgets and explicit train pairs")
+    p.add_argument(
+        "--selection_only", action="store_true", help="Select on validation MAE without calibration or test access"
+    )
     p.add_argument("--l1_weight", type=float, default=0.25)
     p.add_argument("--pair_index", type=Path, default=None, help="same_card_pairs.jsonl (low_id, high_id, ...)")
     p.add_argument("--pair_ratio", type=float, default=0.25, help="Fraction of each batch filled by same-card pairs")
@@ -1620,7 +1631,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
         sizes = resolve_sizes(args)
 
         splits: dict[str, list[dict[str, Any]]] = {}
-        for split in ("train", "val", "test"):
+        for split in (("train", "val") if args.selection_only else ("train", "val", "test")):
             rows = read_jsonl(args.dataset_dir / f"{split}.jsonl")
             kept = [r for r in rows if has_base_views(r)]
             if is_main and len(kept) != len(rows):
@@ -1639,31 +1650,51 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
             **ds_kwargs,
         )
         val_ds = MultiViewPsaDataset(args.dataset_dir, splits["val"], **ds_kwargs)
-        test_ds = MultiViewPsaDataset(args.dataset_dir, splits["test"], **ds_kwargs)
+        test_ds = None if args.selection_only else MultiViewPsaDataset(args.dataset_dir, splits["test"], **ds_kwargs)
 
         train_grades = [int(r["grade"]) for r in train_ds.records]
         pairs: list[tuple[int, int]] = []
         cluster: dict[int, int] = {}
+        if args.v7_schedule:
+            packaged = args.dataset_dir / "same_card_pairs_train.jsonl"
+            core = args.dataset_dir / "same_card_pairs_core_train.jsonl"
+            if args.pair_ratio == 0 and args.pair_weight == 0:
+                args.pair_index = None
+            elif args.pair_index is None:
+                args.pair_index = packaged
+            elif args.pair_index.resolve() not in {packaged.resolve(), core.resolve()}:
+                raise ValueError("The v7 schedule requires a packaged train pair index")
         if args.pair_index is not None:
             pairs, cluster = load_pair_index(read_jsonl(args.pair_index), train_ds.records)
+        exact_pairs = set(pairs) if train_ds.records and train_ds.records[0].get("dataset_version") == "v7" else None
         if is_main:
             print(
                 f"Backbone={args.backbone} | device={device} | world_size={world_size} | sizes={sizes} | "
                 f"edges={use_edges} | phone_aug={args.phone_aug} | tta={args.tta} | "
-                f"splits train={len(train_ds)} val={len(val_ds)} test={len(test_ds)} | same-card pairs={len(pairs)}",
+                f"splits train={len(train_ds)} val={len(val_ds)} "
+                f"test={len(test_ds) if test_ds is not None else 'withheld'} | same-card pairs={len(pairs)}",
                 flush=True,
             )
 
-        train_sampler = PairAwareBatchSampler(
-            train_grades,
-            batch_size=args.batch_size,
-            num_replicas=world_size,
-            rank=rank,
-            pairs=pairs,
-            pair_ratio=args.pair_ratio,
-            power=args.grade_balance_power,
-            seed=args.seed,
-        )
+        save_checkpoint = torch.save
+        if args.v7_schedule:
+            from v7.training import save_checkpoint
+            from v7.v7_batches import TrainingBatches
+
+            train_sampler = TrainingBatches(
+                train_ds.records, args.batch_size, world_size, rank, pairs=pairs, pair_ratio=args.pair_ratio
+            )
+        else:
+            train_sampler = PairAwareBatchSampler(
+                train_grades,
+                batch_size=args.batch_size,
+                num_replicas=world_size,
+                rank=rank,
+                pairs=pairs,
+                pair_ratio=args.pair_ratio,
+                power=args.grade_balance_power,
+                seed=args.seed,
+            )
         pin = device.type == "cuda"
         loader_kw: dict[str, Any] = {"num_workers": args.workers, "pin_memory": pin}
         if args.workers > 0:
@@ -1671,7 +1702,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
         train_loader = DataLoader(train_ds, batch_sampler=train_sampler, **loader_kw)
         eval_bs = args.eval_batch_size or args.batch_size
         val_loader = DataLoader(val_ds, batch_size=eval_bs, shuffle=False, **loader_kw) if is_main else None
-        test_loader = DataLoader(test_ds, batch_size=eval_bs, shuffle=False, **loader_kw) if is_main else None
+        test_loader = (
+            DataLoader(test_ds, batch_size=eval_bs, shuffle=False, **loader_kw)
+            if is_main and test_ds is not None
+            else None
+        )
 
         raw_model = MultiViewOrdinalGrader(
             args.backbone,
@@ -1712,7 +1747,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                 resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
                 raw_model.load_state_dict(strip_module_prefix(resume_ckpt["state_dict"]))
                 best_mae = float(resume_ckpt.get("best_val_mae", float("inf")))
-                best_temp = float(resume_ckpt.get("temperature", 1.0))
+                best_temp = 1.0 if args.selection_only else float(resume_ckpt.get("temperature", 1.0))
                 if args.start_epoch is None:
                     start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
             elif is_main:
@@ -1792,11 +1827,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
             for step, batch in enumerate(train_loader, 1):
                 full, corners, edges, edge_mask = _batch_to_device(batch, device)
                 grades = batch["grade"].to(device, non_blocking=True)
-                couples = find_batch_pairs(batch["index"].tolist(), batch["grade"].tolist(), cluster) if cluster else []
+                couples = (
+                    find_batch_pairs(batch["index"].tolist(), batch["grade"].tolist(), cluster, exact_pairs)
+                    if cluster
+                    else []
+                )
                 pair_lo = torch.tensor([c[0] for c in couples], dtype=torch.long, device=device)
                 pair_hi = torch.tensor([c[1] for c in couples], dtype=torch.long, device=device)
 
-                is_update = step % args.grad_accum == 0 or step == n_steps
+                window_start = ((step - 1) // args.grad_accum) * args.grad_accum
+                accumulation = min(args.grad_accum, n_steps - window_start)
+                is_update = step == window_start + accumulation
                 sync_ctx = model.no_sync() if (is_distributed and not is_update) else contextlib.nullcontext()
                 with sync_ctx:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=autocast_on):
@@ -1810,7 +1851,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                         pair_weight=args.pair_weight,
                         pair_margin=args.pair_margin,
                     )
-                    (loss / args.grad_accum).backward()
+                    (loss / accumulation).backward()
 
                 row = np.asarray(
                     [float(loss.detach()), parts["coral"], parts["exp_l1"], parts["pair_rank"], parts["n_pairs"], 1.0]
@@ -1819,12 +1860,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                 window += row
 
                 if is_update:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                     opt_step += 1
-                    if args.log_every > 0 and opt_step % args.log_every == 0:
+                    if args.log_every > 0 and (opt_step == 1 or opt_step % args.log_every == 0):
                         win = window
                         if is_distributed:
                             wt = torch.tensor(window, dtype=torch.float64, device=device)
@@ -1874,7 +1915,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
             if is_main:
                 assert val_loader is not None
                 val_out = run_inference(raw_model, val_loader, device, tta=args.tta, mean=mean, std=std)
-                temp = fit_temperature(val_out["logits"], val_out["grades"])
+                temp = 1.0 if args.selection_only else fit_temperature(val_out["logits"], val_out["grades"])
                 val_m = summarize_predictions(
                     val_out["logits"],
                     val_out["grades"],
@@ -1916,7 +1957,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                 if val_mae < best_mae or not best_path.is_file():
                     best_mae = min(best_mae, val_mae)
                     best_temp = temp
-                    torch.save(
+                    save_checkpoint(
                         {
                             **ckpt_meta,
                             "temperature": best_temp,
@@ -1927,7 +1968,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
                         best_path,
                     )
                     print(f"  -> Saved new best checkpoint (val_mae={best_mae:.4f}, T={best_temp})", flush=True)
-                torch.save(
+                save_checkpoint(
                     {
                         **ckpt_meta,
                         "temperature": best_temp,
@@ -1943,7 +1984,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any] | None:
             if is_distributed:
                 dist.barrier()
 
-        if is_main:
+        if is_main and not args.selection_only:
             assert val_loader is not None and test_loader is not None
             ckpt_path = best_path
             if not ckpt_path.is_file() and args.resume is not None and args.resume.is_file():

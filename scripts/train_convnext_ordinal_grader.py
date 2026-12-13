@@ -454,6 +454,10 @@ def advance_scheduler_to_step(scheduler: Any, opt_step: int) -> None:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train 6-View ConvNeXt-V2-Large Ordinal PSA Grader")
     parser.add_argument("--dataset_dir", type=Path, required=True)
+    parser.add_argument("--v7_schedule", action="store_true", help="Use v7 exposure budgets for training")
+    parser.add_argument(
+        "--selection_only", action="store_true", help="Select on validation MAE without calibration or test access"
+    )
     parser.add_argument("--output_dir", type=Path, required=True)
     parser.add_argument("--backbone", default="facebook/convnextv2-large-22k-384")
     parser.add_argument("--epochs", type=int, default=12)
@@ -617,39 +621,46 @@ def main() -> None:
             std=std,
             augment=False,
         )
-        test_ds = SixViewPsaDataset(
-            args.dataset_dir,
-            args.dataset_dir / "test.jsonl",
-            full_hw=(args.full_h, args.full_w),
-            corner_size=args.corner_size,
-            mean=mean,
-            std=std,
-            augment=False,
-        )
-        if is_main_process:
-            print(f"Splits: train={len(train_ds)}, val={len(val_ds)}, test={len(test_ds)}", flush=True)
-
-        train_sampler: Sampler[int]
-        if is_distributed:
-            train_sampler = DistributedWeightedSampler(
-                train_ds.records,
-                num_replicas=world_size,
-                rank=rank,
-                power=0.5,
-                seed=42,
+        test_ds = None
+        if not args.selection_only:
+            test_ds = SixViewPsaDataset(
+                args.dataset_dir,
+                args.dataset_dir / "test.jsonl",
+                full_hw=(args.full_h, args.full_w),
+                corner_size=args.corner_size,
+                mean=mean,
+                std=std,
+                augment=False,
             )
-        else:
-            train_sampler = make_balanced_sampler(train_ds.records, power=0.5)
+        if is_main_process:
+            test_n = len(test_ds) if test_ds is not None else "withheld"
+            print(f"Splits: train={len(train_ds)}, val={len(val_ds)}, test={test_n}", flush=True)
 
         pin_memory = device.type == "cuda"
-        train_loader = DataLoader(
-            train_ds,
-            batch_size=args.batch_size,
-            sampler=train_sampler,
-            num_workers=args.workers,
-            pin_memory=pin_memory,
-            drop_last=True,
-        )
+        save_checkpoint = torch.save
+        if args.v7_schedule:
+            from v7.training import save_checkpoint
+            from v7.v7_batches import TrainingBatches
+
+            train_sampler = TrainingBatches(train_ds.records, args.batch_size, world_size, rank)
+            train_loader = DataLoader(
+                train_ds, batch_sampler=train_sampler, num_workers=args.workers, pin_memory=pin_memory
+            )
+        else:
+            if is_distributed:
+                train_sampler = DistributedWeightedSampler(
+                    train_ds.records, num_replicas=world_size, rank=rank, power=0.5, seed=42
+                )
+            else:
+                train_sampler = make_balanced_sampler(train_ds.records, power=0.5)
+            train_loader = DataLoader(
+                train_ds,
+                batch_size=args.batch_size,
+                sampler=train_sampler,
+                num_workers=args.workers,
+                pin_memory=pin_memory,
+                drop_last=True,
+            )
         val_loader = (
             DataLoader(
                 val_ds,
@@ -669,7 +680,7 @@ def main() -> None:
                 num_workers=args.workers,
                 pin_memory=pin_memory,
             )
-            if is_main_process
+            if is_main_process and test_ds is not None
             else None
         )
 
@@ -689,7 +700,7 @@ def main() -> None:
                 raw_model.load_state_dict(strip_module_prefix(resume_ckpt["state_dict"]))
                 if is_main_process:
                     best_mae = float(resume_ckpt.get("best_val_mae", float("inf")))
-                    best_temp = float(resume_ckpt.get("temperature", 1.0))
+                    best_temp = 1.0 if args.selection_only else float(resume_ckpt.get("temperature", 1.0))
                     if args.start_epoch is None:
                         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
             elif is_main_process:
@@ -785,7 +796,7 @@ def main() -> None:
             advance_scheduler_to_step(scheduler, opt_step)
 
         for epoch in range(start_epoch, args.epochs + 1):
-            if isinstance(train_sampler, DistributedWeightedSampler):
+            if args.v7_schedule or isinstance(train_sampler, DistributedWeightedSampler):
                 train_sampler.set_epoch(epoch)
             model.train()
             running_loss = 0.0
@@ -800,7 +811,9 @@ def main() -> None:
                 corners = batch["corners"].to(device, non_blocking=True)
                 grades = batch["grade"].to(device, non_blocking=True)
 
-                is_update_step = step % args.grad_accum == 0 or step == len(train_loader)
+                window_start = ((step - 1) // args.grad_accum) * args.grad_accum
+                accumulation = min(args.grad_accum, len(train_loader) - window_start)
+                is_update_step = step == window_start + accumulation
                 sync_ctx = (
                     model.no_sync()
                     if (is_distributed and not is_update_step)
@@ -809,23 +822,23 @@ def main() -> None:
                 with sync_ctx:
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                         logits = model(front, back, corners)
-                        loss = ordinal_loss(logits, grades) / args.grad_accum
-                    loss.backward()
+                        loss = ordinal_loss(logits, grades)
+                    (loss / accumulation).backward()
 
-                batch_loss = float(loss.detach().cpu()) * args.grad_accum
+                batch_loss = float(loss.detach().cpu())
                 running_loss += batch_loss
                 n_batches += 1
                 window_loss += batch_loss
                 window_batches += 1
 
                 if is_update_step:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                     opt_step += 1
 
-                    if args.log_every > 0 and opt_step % args.log_every == 0:
+                    if args.log_every > 0 and (opt_step == 1 or opt_step % args.log_every == 0):
                         if is_distributed:
                             win_stats = torch.tensor(
                                 [window_loss, float(window_batches)],
@@ -880,7 +893,7 @@ def main() -> None:
                 val_m, val_logits, val_grades = evaluate(
                     raw_model, val_loader, device, temperature=1.0, tag=f"epoch{epoch}_val"
                 )
-                temp = fit_temperature(val_logits, val_grades)
+                temp = 1.0 if args.selection_only else fit_temperature(val_logits, val_grades)
                 epoch_ts = time.time()
                 elapsed_m = (epoch_ts - t_start) / 60.0
                 print(
@@ -929,7 +942,7 @@ def main() -> None:
                         "epoch": epoch,
                         "state_dict": raw_model.state_dict(),
                     }
-                    torch.save(ckpt, args.output_dir / "best_convnext_ordinal.pt")
+                    save_checkpoint(ckpt, args.output_dir / "best_convnext_ordinal.pt")
                     print(f"  -> Saved new best checkpoint (val_mae={best_mae:.4f}, T={best_temp})", flush=True)
 
                 last_ckpt = {
@@ -946,13 +959,13 @@ def main() -> None:
                     "optimizer_state_dict": optimizer.state_dict(),
                     "scheduler_state_dict": scheduler.state_dict(),
                 }
-                torch.save(last_ckpt, args.output_dir / "last_convnext_ordinal.pt")
+                save_checkpoint(last_ckpt, args.output_dir / "last_convnext_ordinal.pt")
 
             if is_distributed:
                 dist.barrier()
 
         # Final held-out test evaluation using best calibrated checkpoint (rank 0 only)
-        if is_main_process:
+        if is_main_process and not args.selection_only:
             assert test_loader is not None
             print("\nLoading best calibrated checkpoint for held-out test evaluation...", flush=True)
             best_ckpt_path = args.output_dir / "best_convnext_ordinal.pt"

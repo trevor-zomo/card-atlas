@@ -624,8 +624,10 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     convnext_mod = sys.modules["train_convnext_ordinal_grader"]
     dataset_cls = getattr(mod, "SixViewPsaDataset", convnext_mod.SixViewPsaDataset)
-    full_hw = tuple(ckpt.get("full_hw") or (512, 384))
-    corner_size = int(ckpt.get("corner_size") or 256)
+    # Multiview checkpoints store the view dimensions together. Keep ConvNeXt's top-level keys.
+    sizes = ckpt.get("sizes") or {}
+    full_hw = tuple(ckpt.get("full_hw") or sizes.get("full") or (512, 384))
+    corner_size = int(ckpt.get("corner_size") or (sizes.get("corner") or (256, 256))[0])
     mean = tuple(float(x) for x in ckpt.get("mean") or convnext_mod.IMAGENET_MEAN)
     std = tuple(float(x) for x in ckpt.get("std") or convnext_mod.IMAGENET_STD)
     manifest = args.manifest or args.dataset_dir / f"{args.split}.jsonl"

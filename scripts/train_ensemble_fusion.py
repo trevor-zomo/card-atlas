@@ -88,6 +88,21 @@ def _load_split(paths: list[Path]) -> Predictions:
     return Predictions(reference.ids, reference.grades, reference.sources, reference.sports, np.stack(probs))
 
 
+def _feature_values(row: dict[str, Any]) -> dict[str, float | None]:
+    """Keep explicit missing measurements distinct from genuine neutral values."""
+    features = row.get("features", row)
+    if not isinstance(features, dict):
+        raise ValueError("expected a features mapping")
+    if "feature_validity" not in row:
+        return features
+    validity = row["feature_validity"]
+    if not isinstance(validity, dict) or validity.keys() != features.keys():
+        raise ValueError("feature_validity must match the features mapping")
+    if any(type(value) is not bool for value in validity.values()):
+        raise ValueError("feature validity flags must be booleans")
+    return {key: value if validity[key] else None for key, value in features.items()}
+
+
 def _load_features(path: Path | None) -> dict[str, dict]:
     rows = {}
     if path is None:
@@ -101,27 +116,30 @@ def _load_features(path: Path | None) -> dict[str, dict]:
                 key = str(row["id"])
                 if key in rows:
                     raise ValueError(f"duplicate card ID {key}")
-                features = row.get("features", row)
-                if not isinstance(features, dict):
-                    raise ValueError("expected a features mapping")
-                rows[key] = features
+                rows[key] = _feature_values(row)
             except (ValueError, TypeError, KeyError) as exc:
                 raise ValueError(f"{path}:{number}: {exc}") from exc
     return rows
 
 
-def _cv_data(rows: list[dict[str, float] | None], names: tuple[str, ...]) -> CVData:
+def _cv_data(rows: list[dict[str, Any] | None], names: tuple[str, ...]) -> CVData:
     defaults = np.array([CV_DEFAULTS[name] for name in names])
     values = np.broadcast_to(defaults, (len(rows), len(names))).copy()
     present = np.zeros(len(rows), dtype=bool)
     for i, row in enumerate(rows):
         if not row:
             continue
-        present[i] = any(name in row for name in names)
-        if present[i]:
-            values[i] = [float(row.get(name, CV_DEFAULTS[name])) for name in names]
-    if not np.isfinite(values).all():
-        raise ValueError("CV feature values must be finite")
+        features = _feature_values(row)
+        for j, name in enumerate(names):
+            if name not in features:
+                continue  # legacy partial records retain their original defaults
+            if features[name] is None:
+                values[i, j] = np.nan
+                continue
+            values[i, j] = float(features[name])
+            if not np.isfinite(values[i, j]):
+                raise ValueError("CV feature values must be finite")
+            present[i] = True
     return CVData(values, present)
 
 
@@ -216,6 +234,8 @@ def _residual_inputs(probs: np.ndarray, cv: CVData, names: tuple[str, ...]) -> n
         ))
     extra_names = ("front_min_dim", "blur_laplacian_var")
     for name in extra_names:
+        if name not in index:
+            continue
         pos = index[name]
         values[:, pos] = np.log1p(np.maximum(values[:, pos], 0))
     return np.column_stack((values, probs, *extras))
@@ -230,9 +250,14 @@ def _fit_residuals(
     mask = cv.present
     data = _residual_inputs(probs, cv, names)[mask]
     target = (y - probs @ GRADES)[mask]
-    center, scale = data.mean(axis=0), data.std(axis=0)
+    # Fit imputation on this training fold only, including interactions derived from missing caps.
+    observed = np.isfinite(data)
+    counts = np.maximum(1, observed.sum(axis=0))
+    center = np.where(observed, data, 0).sum(axis=0) / counts
+    centered = np.where(observed, data - center, 0)
+    scale = np.sqrt((centered ** 2).sum(axis=0) / counts)
     scale[scale < 1e-9] = 1.0
-    design = np.column_stack((np.ones(len(data)), np.clip((data - center) / scale, -8, 8)))
+    design = np.column_stack((np.ones(len(data)), np.clip(centered / scale, -8, 8)))
     models = {}
     penalty = np.eye(design.shape[1])
     penalty[0, 0] = 0
@@ -262,7 +287,8 @@ def _residual_prediction(
     mask = cv.present
     if model and mask.any():
         data = _residual_inputs(probs, cv, names)[mask]
-        scaled = np.clip((data - model["center"]) / model["scale"], -8, 8)
+        centered = np.where(np.isfinite(data), data - model["center"], 0)
+        scaled = np.clip(centered / model["scale"], -8, 8)
         predicted[mask] += model["intercept"] + scaled @ model["coefficients"]
     return np.clip(predicted, 1, 10)
 
@@ -297,12 +323,13 @@ def _shift_distribution(probs: np.ndarray, expected: np.ndarray) -> np.ndarray:
 def predict_fusion(
     model: dict[str, Any],
     model_probs: dict[str, np.ndarray],
-    cv_features: list[dict[str, float] | None] | None = None,
+    cv_features: list[dict[str, Any] | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return continuous grades and N x 10 probabilities using a loaded fusion_model.json.
 
     Supply each model's class probabilities at the same calibration as its NPZ export.
-    The CV list is aligned with the probability rows, with None for unavailable features.
+    The CV list is aligned with the probability rows. Pass complete v7 records including
+    feature_validity, or legacy flat mappings. Use None for an unavailable record.
     """
     names = model["model_names"]
     n = len(np.atleast_2d(model_probs[names[0]]))
@@ -468,7 +495,7 @@ def _audit(
             "id": str(split.ids[i]), "source": str(split.sources[i]), "sport": str(split.sports[i]),
             "true_grade": int(split.grades[i]), "pred_grade": float(predicted[i]), "abs_error": float(errors[i]),
             **{
-                name: float(card_features[name]) if name in card_features else None
+                name: float(card_features[name]) if card_features.get(name) is not None else None
                 for name in ("blur_laplacian_var", "front_max_offcenter", "front_centering_conf")
             },
         })
