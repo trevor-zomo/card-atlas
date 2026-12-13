@@ -1535,7 +1535,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--tb_logdir", type=Path, default=None)
     p.add_argument("--log_every", type=int, default=25)
-    p.add_argument("--dist_timeout_min", type=int, default=60)
+    p.add_argument(
+        "--dist_timeout_min",
+        type=int,
+        default=240,
+        help="How long a rank may wait on the others. The other ranks wait through the whole closing "
+        "validation and test on rank 0, which took 61 minutes with --tta on v5 and ended the run at 60",
+    )
     p.add_argument("--find_unused_parameters", action="store_true")
     p.add_argument("--resume", type=Path, default=None, help="best_/last_multiview_ordinal.pt to resume from")
     p.add_argument(
