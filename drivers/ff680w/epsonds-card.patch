@@ -1,0 +1,76 @@
+SPDX-License-Identifier: GPL-2.0-only
+Private card acquisition extensions for the pinned sane-backends 1.4.0 archive.
+
+--- a/backend/epsonds.h
++++ b/backend/epsonds.h
+@@ -138,0 +139 @@ struct epsonds_device
++	SANE_Bool adf_has_overscan;
+@@ -181,0 +183 @@ struct epsonds_scanner
++	SANE_Bool card_mode, card_overscan;
+--- a/backend/epsonds-cmd.c
++++ b/backend/epsonds-cmd.c
+@@ -659,0 +660 @@ capa_cb: ADFOVSN
++			s->hw->adf_has_overscan = SANE_TRUE;
+@@ -1119,0 +1121,4 @@ esci2_img: after checking the exact read length
++	/* A final IMG block may carry both pixels and the page-end token. */
++	if (s->card_mode && parse_status == SANE_STATUS_EOF)
++		*length = read;
++
+--- a/backend/epsonds.c
++++ b/backend/epsonds.c
+@@ -1384,0 +1385,2 @@ close_scanner: active scan
++		if (s->card_mode && s->fd != -1)
++			esci2_can(s);
+@@ -2901 +2903 @@ sane_start: build the ADF parameter
+-		sprintf(buf, "#ADF%s%s%s",
++		sprintf(buf, "#ADF%s%s%s%s",
+@@ -2902,0 +2905 @@ sane_start: after the duplex flag
++		s->card_overscan ? "OVSN" : "",
+@@ -3321,0 +3325,47 @@ private interface after sane_start
++/* Private FF-680W interface for one duplex calibration pass. Query CAPA
++ * before starting transport. Never substitute a regular feed for OVSN. */
++SANE_Int
++sane_epsonds_card_prepare_v1(SANE_Handle handle, SANE_Bool overscan)
++{
++	epsonds_scanner *s = (epsonds_scanner *)handle;
++	if (!s || s->scanning || !s->hw->sane.model ||
++	    strcmp(s->hw->sane.model, "FF-680W") != 0 ||
++	    !s->hw->adf_is_duplex ||
++	    strcmp(source_list[s->val[OPT_SOURCE].w], STRING_ADFDUPLEX) != 0 ||
++	    s->val[OPT_ADF_CRP].w || s->val[OPT_ADF_SKEW].w ||
++	    s->val[OPT_MODE].w != MODE_COLOR || s->val[OPT_DEPTH].w != 8 ||
++	    (s->val[OPT_RESOLUTION].w != 300 && s->val[OPT_RESOLUTION].w != 600))
++		return -1;
++	if (!overscan || s->hw->adf_has_overscan) {
++		s->card_mode = SANE_TRUE;
++		s->card_overscan = overscan;
++	}
++	return s->hw->adf_has_overscan;
++}
++
++/* Return a borrowed, length-checked IMG block. The client copies it before
++ * the next call and uses each face's PEN dimensions, without SANE padding. */
++struct card_chunk {
++	const SANE_Byte *data;
++	SANE_Int size, back, jpeg, dummy, width, height;
++};
++
++SANE_Status
++sane_epsonds_card_read_v1(SANE_Handle handle, struct card_chunk *out)
++{
++	epsonds_scanner *s = (epsonds_scanner *)handle;
++	SANE_Status status;
++	if (!s || !out || !s->card_mode || !s->scanning)
++		return SANE_STATUS_INVAL;
++	s->dummy = -1;
++	s->width_temp = s->height_temp = 0;
++	status = esci2_img(s, &out->size);
++	out->data = s->buf;
++	out->back = s->backside;
++	out->jpeg = s->mode_jpeg;
++	out->dummy = s->dummy;
++	out->width = s->width_temp;
++	out->height = s->height_temp;
++	return status;
++}
++

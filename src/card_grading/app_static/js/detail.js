@@ -31,7 +31,7 @@ function step(by) {
 let lbZoom = 1, lbX = 0, lbY = 0, lbDragging = false, lbMoved = false, lbStartX = 0, lbStartY = 0;
 
 function applyLightboxTransform() {
-  const img = $("lightboximg");
+  const img = $("lightbox-media");
   const stage = $("lightboxstage");
   const label = $("lb-zoom");
   if (!img || !stage) return;
@@ -47,8 +47,29 @@ function setLightboxZoom(next) {
   applyLightboxTransform();
 }
 
-function openLightbox(src, caption) {
+function setLightboxGuides(show) {
+  $("lightbox-media").classList.toggle("hide-guides", !show);
+  $("lb-guides").textContent = show ? "Hide guides" : "Show guides";
+  $("lb-guides").setAttribute("aria-pressed", String(show));
+}
+
+function mountLightboxGuides(data, corner) {
+  const media = $("lightbox-media");
+  media.querySelector(".boundary-guide")?.remove();
+  media.classList.toggle("guided", !!data);
+  $("lb-guides").hidden = !data;
+  if (data) {
+    media.style.setProperty("--scan-ratio", corner ? 1 : data.width / data.height);
+    media.append(boundaryGuide(data, corner));
+    setLightboxGuides(true);
+  }
+}
+
+function openLightbox(src, caption, boundaryKey = "", corner = "") {
   lbZoom = 1; lbX = 0; lbY = 0; lbDragging = false;
+  $("lightbox-media").dataset.key = boundaryKey;
+  $("lightbox-media").dataset.corner = corner;
+  mountLightboxGuides(inspectCache[boundaryKey], corner);
   $("lightboximg").src = src;
   $("lightboximg").alt = caption || "";
   $("lightboxcap").textContent = caption || "";
@@ -110,14 +131,32 @@ function inspectCacheKey(card) {
   return `${card.card_id}|${turns[card.card_id] || 0}|${card.centering_left_right || ""}|${card.centering_top_bottom || ""}`;
 }
 
+function boundaryCacheKey(card) {
+  return [card.card_id, "boundary", loupeSide, turns[card.card_id] || 0, card[loupeSide + "_file"],
+    card.dpi, card.scanned_at, card.note].join("|");
+}
+
+function setLoupeSide(side) {
+  const card = current();
+  if (!card || !card[side + "_file"] || side === loupeSide) return;
+  loupeSide = side;
+  renderInspection(card);
+}
+
+function renderInspection(card) {
+  if (!card[loupeSide + "_file"]) loupeSide = card.front_file ? "front" : "back";
+  renderStageSwitcher(card);
+  renderStage(card);
+  renderLoupe(card);
+  if (stageMode !== "boundary") loadOverlay(card);
+}
+
 function setStageMode(mode) {
   stageMode = STAGE_MODES.some(m => m.key === mode) ? mode : "card";
   overlayOn = stageMode === "centering";
   const card = current();
   if (!card) return;
-  renderStageSwitcher(card);
-  renderStage(card);
-  loadOverlay(card);
+  renderInspection(card);
 }
 
 function renderStageSwitcher(card) {
@@ -135,7 +174,15 @@ function renderStageSwitcher(card) {
     }));
 
   let rightBadge = null;
-  if (stageMode === "centering") {
+  if (stageMode === "boundary") {
+    rightBadge = h("div", { className: "stage-pills", role: "group", ariaLabel: "Scan side" },
+      ...["front", "back"].map(side => {
+        const btn = h("button", { type: "button", className: "stage-pill", disabled: !card[side + "_file"],
+          onclick: () => setLoupeSide(side) }, side === "front" ? "Front" : "Back");
+        btn.setAttribute("aria-pressed", String(side === loupeSide));
+        return btn;
+      }));
+  } else if (stageMode === "centering") {
     const geom = inspectCache[inspectCacheKey(card)];
     rightBadge = h("span", { className: "stage-method muted-pill" }, geom && !geom.measured ? "Border not detected" : "Centring overlay");
   }
@@ -143,28 +190,33 @@ function renderStageSwitcher(card) {
 }
 
 function renderStage(card) {
-  const sidesKey = `${card.card_id}|${stageMode}|${card.front_file || ""}|${card.back_file || ""}|${turns[card.card_id] || 0}`;
+  const inspecting = stageMode === "boundary";
+  const key = inspecting ? boundaryCacheKey(card) : "";
+  const sidesKey = [card.card_id, stageMode, card.front_file, card.back_file, turns[card.card_id], key].join("|");
 
   if (sidesKey === lastSidesKey) return;
   lastSidesKey = sidesKey;
 
-  $("sides").style.gridTemplateColumns = "";
-  $("sides").replaceChildren(...["front", "back"].map(side => {
+  $("sides").classList.toggle("inspecting", inspecting);
+  $("boundary-info").hidden = !inspecting;
+  $("boundary-info").replaceChildren();
+  const sides = inspecting ? [loupeSide] : ["front", "back"];
+  $("sides").replaceChildren(...sides.map(side => {
     const hasImg = !!card[side + "_file"];
     const media = hasImg
-      ? h("div", { className: "scan-wrap" },
+      ? h("button", { className: "scan-wrap", type: "button", ariaLabel: `Enlarge ${side} scan`,
+          onclick: () => openLightbox(imageUrl(card, side), `${nice(card.player) || card.card_id} · ${side} (full resolution)`, key) },
           h("img", {
             alt: side,
             title: "Click to view full resolution",
-            src: imageUrl(card, side, 900),
-            onclick: () => openLightbox(imageUrl(card, side), `${nice(card.player) || card.card_id} \u2014 ${side} (full resolution)`)
+            src: imageUrl(card, side, 900)
           }),
-          side === "front" && svgEl("svg", { id: "center-svg", class: "center-svg", "aria-hidden": "true" }),
-          side === "front" && h("div", { id: "overlay-hud", className: "overlay-hud" }))
+          !inspecting && side === "front" && svgEl("svg", { id: "center-svg", class: "center-svg", "aria-hidden": "true" }),
+          !inspecting && side === "front" && h("span", { id: "overlay-hud", className: "overlay-hud" }))
       : h("div", { className: "none" }, `No ${side} scan`);
     const tools = h("div", { className: "tools" },
       h("span", { style: "text-transform:capitalize;font-weight:600;margin-right:2px" }, side),
-      hasImg && side === "front" && h("button", {
+      !inspecting && hasImg && side === "front" && h("button", {
         id: "overlaybtn",
         type: "button",
         title: "Overlay detected centring borders on the front scan",
@@ -182,6 +234,7 @@ function renderStage(card) {
       ]);
     return h("div", { className: "side" }, media, tools);
   }));
+  if (inspecting && card[loupeSide + "_file"]) loadBoundary(card, key);
 }
 
 async function loadOverlay(card) {
@@ -266,6 +319,95 @@ function drawOverlay(data, card) {
   hud.classList.add("on");
 }
 
+const BOUNDARY_REASONS = {
+  leading_edge: ["Feed edge", "Possible clipping on either face. This corner lies on the estimated feed edge."],
+  no_backing: ["Too tight", "Too little scanner backing is visible beside this corner."],
+  no_outline: ["No outline", "The paper could not be distinguished from the backing."],
+  no_fit: ["No clear edge", "The two edges could not both be located."],
+  outside: ["At scan limit", "The fitted tip reaches or crosses the scan limit."],
+  unstable: ["Unclear edge", "The edge near this corner varies too much to measure."],
+  too_small: ["Too small", "This scan is too small for a corner measurement."]
+};
+
+// Scan and loupe images share one coordinate system. Only the SVG viewport changes.
+function boundaryGuide(data, corner = "") {
+  const size = data.corner_size;
+  const x = corner.endsWith("r") ? data.width - size : 0;
+  const y = corner.startsWith("b") ? data.height - size : 0;
+  const width = corner ? size : data.width, height = corner ? size : data.height;
+  const layer = h("span", { className: "boundary-guide" });
+  layer.setAttribute("aria-hidden", "true");
+  const svg = svgEl("svg", { viewBox: `${x} ${y} ${width} ${height}`, preserveAspectRatio: "none" });
+  for (const [side, paths] of Object.entries(data.edges)) {
+    if (corner && !corner.includes(side[0])) continue;
+    for (const path of paths) {
+      const points = path.map(p => p.join(",")).join(" ");
+      svg.append(svgEl("polyline", { points, class: "edge-shadow" }), svgEl("polyline", { points }));
+    }
+  }
+  layer.append(svg);
+  for (const [code, tip] of Object.entries(data.corners)) {
+    if (corner && code !== corner) continue;
+    // A hollow diamond marks an unmeasured region at the scan frame. No
+    // intersection is invented when the measurement has no coordinates.
+    const pin = h("i", { className: "boundary-pin " + (tip.point ? "measured" : "unknown") });
+    pin.style.left = (tip.point ? (tip.point[0] - x) / width * 100 : code.endsWith("r") ? 100 : 0) + "%";
+    pin.style.top = (tip.point ? (tip.point[1] - y) / height * 100 : code.startsWith("b") ? 100 : 0) + "%";
+    layer.append(pin);
+  }
+  return layer;
+}
+
+function boundarySummary(data) {
+  const legend = h("div", { className: "boundary-legend" },
+    h("span", {}, h("i", { className: "edge-key" }), "Detected edge"),
+    h("span", {}, h("i", { className: "boundary-pin measured" }), "Measured"),
+    h("span", {}, h("i", { className: "boundary-pin unknown" }), "Unmeasured"));
+  const notes = [];
+  if (data.cut_edge) {
+    const edge = data.cut_edge;
+    notes.push(`${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Rescan with the opposite edge first.`);
+  }
+  if (!Object.values(data.edges).some(paths => paths.length)) {
+    notes.push(data.corners.tl.reason === "too_small" ? "Scan too small for inspection." :
+      "No clear outline. Leave some scanner backing visible around the card.");
+  } else if (data.corners_seen < 4 && !data.cut_edge) {
+    notes.push("Select an unmeasured corner to see why it was skipped.");
+  }
+  return [legend, ...notes.map(text => h("div", { className: "boundary-note" }, text))];
+}
+
+const boundaryRequests = new Map();
+async function loadBoundary(card, key) {
+  const wrap = $("sides").querySelector(".scan-wrap");
+  const info = $("boundary-info");
+  const isCurrent = () => selected === card.card_id && stageMode === "boundary" &&
+    key === boundaryCacheKey(card) && wrap === $("sides").querySelector(".scan-wrap");
+  let data = inspectCache[key];
+  if (!data) {
+    info.textContent = "Finding edges and corners…";
+    try {
+      if (!boundaryRequests.has(key)) {
+        const url = `/api/card/${encodeURIComponent(card.card_id)}/boundary?side=${loupeSide}`;
+        boundaryRequests.set(key, api(url).finally(() => boundaryRequests.delete(key)));
+      }
+      data = await boundaryRequests.get(key);
+      if (!isCurrent()) return;
+      inspectCache[key] = data;
+    } catch (error) {
+      if (isCurrent()) info.replaceChildren("Could not inspect this scan. ",
+        h("button", { type: "button", className: "small", title: error.message,
+          onclick: () => loadBoundary(card, key) }, "Retry"));
+      return;
+    }
+  }
+  wrap.append(boundaryGuide(data));
+  info.replaceChildren(...boundarySummary(data));
+  renderLoupe(card);
+  const media = $("lightbox-media");
+  if ($("lightbox").open && media.dataset.key === key) mountLightboxGuides(data, media.dataset.corner);
+}
+
 function renderLoupe(card) {
   const panel = $("loupe-panel");
   const hasFront = !!card.front_file, hasBack = !!card.back_file;
@@ -279,43 +421,57 @@ function renderLoupe(card) {
     card.corner_wear && `most worn corner ${card.corner_wear} mm`,
     card.border_marks && `border marks ${card.border_marks} mm`
   ].filter(Boolean);
-  $("loupe-meta").textContent = metaParts.join(" \u00b7 ");
+  const inspecting = stageMode === "boundary";
+  const key = inspecting ? boundaryCacheKey(card) : "";
+  const data = inspectCache[key];
+  $("loupe-meta").textContent = inspecting
+    ? (data ? `This ${data.side} scan · ${data.corners_seen} of 4 measured · ${Math.round(data.dpi)} dpi` : "")
+    : metaParts.join(" \u00b7 ");
+  $("loupe-toggle").hidden = inspecting;
 
   const frontBtn = h("button", {
     type: "button", disabled: !hasFront,
-    onclick: () => { loupeSide = "front"; lastLoupeKey = ""; renderLoupe(card); }
+    onclick: () => setLoupeSide("front")
   }, "Front");
   frontBtn.setAttribute("aria-pressed", String(loupeSide === "front"));
   const backBtn = h("button", {
     type: "button", disabled: !hasBack,
-    onclick: () => { loupeSide = "back"; lastLoupeKey = ""; renderLoupe(card); }
+    onclick: () => setLoupeSide("back")
   }, "Back");
   backBtn.setAttribute("aria-pressed", String(loupeSide === "back"));
   $("loupe-toggle").replaceChildren(frontBtn, backBtn);
 
-  const loupeKey = `${card.card_id}|${loupeSide}|${turns[card.card_id] || 0}`;
+  const loupeKey = [card.card_id, loupeSide, turns[card.card_id], card[loupeSide + "_file"], key, !!data].join("|");
   if (loupeKey === lastLoupeKey) return;
   lastLoupeKey = loupeKey;
 
   $("loupe-grid").replaceChildren(...CORNERS.map(([code, shortLbl, fullLbl]) => {
     const src = cornerUrl(card, loupeSide, code);
-    const cell = h("div", {
-      className: "loupe-cell",
-      title: `Click to zoom ${loupeSide} ${fullLbl} corner`,
-      onclick: () => openLightbox(src, `${nice(card.player) || card.card_id} \u2014 ${loupeSide} ${fullLbl} corner`)
-    });
+    const tip = data?.corners[code];
+    const reason = tip?.reason && BOUNDARY_REASONS[tip.reason];
+    const wear = tip?.point ? `${tip.wear_mm.toFixed(2)} mm` : "";
+    const explanation = reason ? reason[1] : wear ? `Measured wear · ${wear}` : "";
+    const caption = [nice(card.player) || card.card_id, `${loupeSide} ${fullLbl} corner`, explanation].filter(Boolean).join(" · ");
+    const cell = h("button", { type: "button", className: "loupe-cell" + (inspecting ? " inspected" : ""),
+      title: explanation || `Click to zoom ${loupeSide} ${fullLbl} corner`, ariaLabel: caption,
+      onclick: () => openLightbox(src, caption, key, code) });
     const img = h("img", {
       loading: "lazy",
       alt: `${loupeSide} ${fullLbl} corner`,
       src,
       onerror: () => {
-        img.remove();
-        cell.onclick = null;
-        cell.style.cursor = "default";
-        cell.append(h("span", { className: "loupe-fallback" }, `${fullLbl} unavailable`));
+        cell.disabled = true;
+        cell.ariaLabel = `${fullLbl} unavailable`;
+        cell.replaceChildren(h("span", { className: "loupe-fallback" }, cell.ariaLabel));
       }
     });
-    cell.append(img, h("span", { className: "loupe-label" }, shortLbl));
+    if (inspecting) {
+      cell.append(h("span", { className: "loupe-image" }, img, data && boundaryGuide(data, code)),
+        h("span", { className: "tip-label" }, shortLbl, h("strong", { className: reason ? "missing" : "" },
+          reason ? reason[0] : wear)));
+    } else {
+      cell.append(img, h("span", { className: "loupe-label" }, shortLbl));
+    }
     return cell;
   }));
 }
@@ -510,9 +666,7 @@ function fillDetail(fields) {
   $("next").disabled = index < 0 || index >= list.length - 1;
 
   // the two sides of the card (the images are not made again at every poll)
-  renderStageSwitcher(card);
-  renderStage(card);
-  loadOverlay(card);
+  renderInspection(card);
 
   // Quick Triage Bar
   const curTriage = card.triage || "";
@@ -529,7 +683,6 @@ function fillDetail(fields) {
   }));
 
   const hasVisualDup = renderDuplicateCompare(card);
-  renderLoupe(card);
   renderCenteringBars(card);
   renderAiPanel(card);
   renderLadder(card);

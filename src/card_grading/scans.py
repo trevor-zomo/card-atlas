@@ -63,6 +63,15 @@ def card_size(short: float, long: float, dpi: float, tolerance: float, sides: in
     return best_name
 
 
+def background_distance(scan: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Max channel difference without allocating a full RGB float image for a 600 dpi feeder page."""
+    distance = np.empty(scan.shape[:2], dtype=np.uint8)
+    for first in range(0, len(scan), 256):
+        block = scan[first:first + 256]
+        distance[first:first + 256] = np.abs(block.astype(np.int16) - background).max(axis=2)
+    return distance
+
+
 def card_mask(scan: np.ndarray) -> np.ndarray:
     """A mask (0/255) of the pixels of an RGB scan that do not look like its background."""
     height, width = scan.shape[:2]
@@ -71,7 +80,7 @@ def card_mask(scan: np.ndarray) -> np.ndarray:
                             scan[:, :margin].reshape(-1, 3), scan[:, -margin:].reshape(-1, 3)])
     background = np.median(frame, axis=0)
 
-    distance = np.abs(scan.astype(np.int16) - background).max(axis=2).astype(np.uint8)
+    distance = background_distance(scan, background)
     distance = cv2.GaussianBlur(distance, (5, 5), 0)
     threshold, _ = cv2.threshold(distance, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     mask = (distance > max(threshold, MIN_CONTRAST)).astype(np.uint8) * 255

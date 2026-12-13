@@ -2,7 +2,7 @@
 // stand-in for the page, and reports what came of it as JSON. Used by tests/test_app.py: no test opened the
 // page before, and a script that stopped while it loaded went unnoticed.
 //
-//   node page_harness.js <app_static folder> <state.json> [--fail-first]
+//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--boundary <responses.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -23,6 +23,7 @@ function element(id, given) {
     tagName: "DIV", dataset: {}, style: {}, children: [],
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     querySelectorAll: () => [], querySelector: () => null,
+    setAttribute(name, value) { kept[name] = String(value); },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
     replaceChildren(...nodes) { kept.children = nodes; }, append(...nodes) { kept.children.push(...nodes); },
   }, given);
@@ -98,6 +99,32 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.shownAfter = shown();
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
+  if (flags.includes("--boundary") && !errors.length) {
+    // Switch faces before the first response arrives. The delayed front must never paint over the back.
+    const scans = JSON.parse(fs.readFileSync(flags[flags.indexOf("--boundary") + 1], "utf8"));
+    const sides = getElementById("sides");
+    const wrap = () => sides.children[0].children[0];
+    sides.querySelector = selector => selector === ".scan-wrap" ? wrap() : null;
+    const requests = [];
+    let releaseFront;
+    page.fetch = async url => {
+      requests.push(url);
+      const side = url.split("?side=")[1];
+      if (side === "front") await new Promise(resolve => { releaseFront = resolve; });
+      return { ok: true, json: async () => scans[side] };
+    };
+    vm.runInContext('selected = "box01-0001"; setStageMode("boundary"); setLoupeSide("back")', page);
+    await settled();
+    releaseFront();
+    await settled();
+    const guides = wrap().children.filter(child => child.className === "boundary-guide");
+    const br = getElementById("loupe-grid").children[3].children[0].children[1];
+    report.boundary = {
+      requests, layers: guides.length, meta: getElementById("loupe-meta").textContent,
+      frame: guides[0].children[0].viewBox, pins: guides[0].children.slice(1).map(pin => pin.className),
+      brFrame: br.children[0].viewBox, brPins: br.children.length - 1,
+    };
+  }
   report.tiles = getElementById("grid").children.length;
   report.errors = errors;
   process.stdout.write(JSON.stringify(report));

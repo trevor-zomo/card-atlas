@@ -5,12 +5,13 @@ from __future__ import annotations
 import csv
 import datetime
 import io
+from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import capture, duplicates, grader, identify, prices
+from card_grading import capture, condition, duplicates, grader, identify, prices, scans
 from card_grading.app_cards import (
     CODE_FIELDS,
     CORNER_CROP_FRACTION,
@@ -18,6 +19,7 @@ from card_grading.app_cards import (
     KEPT_APART_COLUMN,
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
+    _dpi,
     card_view,
     clean_field,
     finest_scans,
@@ -37,6 +39,12 @@ from card_grading.app_settings import (
 )
 from card_grading.centering import Centering, scan_start
 from card_grading.centering import measure_centering as measure_centering_of
+
+
+def _corner_size(image: Image.Image) -> int:
+    """Native pixel extent shared by the corner JPEG and its inspection overlay."""
+    short = min(image.size)
+    return max(1, min(short, round(short * CORNER_CROP_FRACTION)))
 
 
 class CardOpsMixin:
@@ -94,7 +102,7 @@ class CardOpsMixin:
         with Image.open(path) as image:
             rgb = image.convert("RGB")
             w, h = rgb.size
-            size = max(1, min(w, h, round(min(w, h) * CORNER_CROP_FRACTION)))
+            size = _corner_size(rgb)
             boxes = {
                 "tl": (0, 0, size, size),
                 "tr": (w - size, 0, w, size),
@@ -126,6 +134,23 @@ class CardOpsMixin:
         if not path.is_relative_to(images) or not path.is_file():
             raise ApiError("No such image", HTTPStatus.NOT_FOUND)
         return row, path
+
+    def inspect_boundary(self, card_id: str, side: str) -> dict:
+        """Measure only the requested scan, without updating the catalogue or grading the card."""
+        _, rows = read_catalogue(self.library)
+        row, path = self._resolve_card_image(rows, card_id, side)
+        dpi = _dpi(row)
+        # measured_row uses the front's resolution for both faces when the catalogue omits it.
+        # A missing front must still leave the back available for inspection.
+        if not dpi and side == "back" and row.get("front_file"):
+            with suppress(ApiError, OSError):
+                _, front = self._resolve_card_image(rows, card_id, "front")
+                with Image.open(front) as source:
+                    dpi = scans.stated_dpi(source) or 300.0
+        with Image.open(path) as image:
+            dpi = dpi or scans.stated_dpi(image) or 300.0
+            result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
+            return result | {"corner_size": _corner_size(image)}
 
     def inspect_card(self, card_id: str) -> dict:
         """Measure pixel border geometry and centering ratios on a card's front image."""

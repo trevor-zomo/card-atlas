@@ -183,6 +183,15 @@ def scan_start(image: Image.Image) -> str:
               "top": pixels[:4, width // 5:4 * width // 5], "bottom": pixels[-4:, width // 5:4 * width // 5]}
     backing = {side: float(((strip.max(axis=2) - strip.min(axis=2) < CARD_COLOUR)
                             & (strip.min(axis=2) >= CARD_DARK)).mean()) for side, strip in strips.items()}
+    # White card stock and the backing can both pass the light, neutral test.
+    # Break that tie only if three edges show the scanner's blue cast and one
+    # is clearly different. A colour cast shared by all sides says nothing.
+    if min(backing.values()) > 0.85:
+        blue = {side: float((strip[:, :, 2] - strip[:, :, 0] > WHITE_BLUE).mean())
+                for side, strip in outer.items()}
+        first, second, *_ = sorted(blue, key=blue.get)
+        if blue[first] < 0.15 and blue[second] > 0.5:
+            return first
     return min(backing, key=backing.get)
 
 

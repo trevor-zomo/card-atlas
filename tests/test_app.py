@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
@@ -709,6 +709,56 @@ def test_scanners_endpoint(server, monkeypatch):
     assert data["scanners"][0]["device"] == "epsonds:libusb:001:004"
 
 
+def test_calibration_uses_the_scanner_lane_without_importing(server, library, monkeypatch):
+    url = server + "/api/calibration"
+    device = "epsonds:libusb:001:004"
+    options = {"profile": "300-card", "edge": "A", "device": device}
+    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+    started, proceed = threading.Event(), threading.Event()
+    originals = []
+
+    def scanner(folder, **kw):
+        started.set()
+        assert proceed.wait(5) and kw["device"] == device
+        assert kw["calibration"] and kw["duplex"] and not kw["driver_crop"]
+        paths = [folder / f"page_{n:04d}.tif" for n in (1, 2)]
+        card = make_card((200, 40, 40))
+        card.paste((250, 240, 220), (130, 190, 510, 505))
+        for path in paths:
+            scan = Image.new("RGB", (1296, 1181), (198, 207, 215))
+            scan.paste(card.transpose(Image.Transpose.ROTATE_270), (120, 12))
+            scan.save(path, dpi=(300, 300))
+            originals.append(path.read_bytes())
+        return paths
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": device, "preferred": True}])
+    assert call(url)[1]["session"] == "new"
+    for invalid in ({"edge": "C"}, {"session": "../other"}, {"profile": "invalid"}):
+        assert call(url, options | invalid)[0] == 400
+    assert not started.is_set()
+    assert call(url, options)[0] == 200 and started.wait(5)
+    assert call(url, options)[0] == 409
+    assert call(server + "/api/scan", {"batch": "box02"})[0] == 409
+    proceed.set()
+    job = wait_for_job(server, "scan")
+    assert (job["kind"], job["state"]) == ("calibration", "done")
+    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert call(server + "/api/jobs")[1]["work"] is None
+    report, = call(url)[1]["runs"]
+    base = url + f"/{report['session']}/{report['id']}/"
+    assert call(base + "report.json")[1] == report
+    with urllib.request.urlopen(base + "page_0001.tif") as response:
+        assert response.headers["Content-Type"] == "image/tiff" and response.read() == originals[0]
+    with urllib.request.urlopen(base + "saved_2.png") as response:
+        assert response.headers["Content-Type"] == "image/png"
+    assert call(base + "request.json")[0] == 404 and call(base + "..%2Fcards.csv")[0] == 404
+    sample = library / "calibration" / report["session"] / report["id"] / "crop_1.jpg"
+    sample.unlink()
+    sample.symlink_to(library / "cards.csv")
+    assert call(base + sample.name)[0] == 404
+
+
 def test_bulk_kept_apart(server, library):
     status, data = call(server + "/api/kept_apart", {"card_ids": ["box01-0001", "box01-0002"], "kept_apart": "yes"})
     assert status == 200 and data == {"changed": 2}
@@ -862,6 +912,7 @@ def test_static_assets_and_traversal_guard(server):
         ("/static/js/home.js", "application/javascript"),
         ("/static/js/views.js", "application/javascript"),
         ("/static/js/detail.js", "application/javascript"),
+        ("/static/js/calibration.js", "application/javascript"),
         ("/static/js/jobs.js", "application/javascript"),
     ):
         req = urllib.request.Request(server + asset)
@@ -890,11 +941,28 @@ def _load_page(server, tmp_path, *flags):
 def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     report = _load_page(server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
-    assert report["scripts"][0] == "js/core.js" and len(report["scripts"]) == 5
+    assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
+                                 "js/calibration.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
+
+
+def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):
+    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
+    scan.crop((14, 0, scan.width, scan.height)).save(library / "images/box01/box01-0001_back.jpg", quality=95)
+    path = "/api/card/box01-0001/boundary?side="
+    responses = tmp_path / "boundary.json"
+    responses.write_text(json.dumps({side: call(server + path + side)[1] for side in ("front", "back")}))
+    report = _load_page(server, tmp_path, "--boundary", str(responses))
+    assert not report["errors"]
+    view = report["boundary"]
+    assert view["requests"] == [path + "front", path + "back"]
+    assert view["layers"] == 1 and view["frame"] == "0 0 764 1078"
+    assert view["meta"] == "This back scan · 2 of 4 measured · 300 dpi"
+    assert view["pins"] == ["boundary-pin unknown", "boundary-pin measured"] * 2
+    assert view["brFrame"] == "596 910 168 168" and view["brPins"] == 1
 
 
 def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(server, tmp_path):
@@ -1001,6 +1069,41 @@ def test_triage_bulk_endpoint(server, library, monkeypatch):
     assert call(server + "/api/triage", {"card_ids": ["box01-0003"], "triage": "pass"})[0] == 409
     go_on.set()
     assert wait_for_job(server)["state"] == "done"
+
+
+def test_boundary_inspection_is_per_scan_and_read_only(server, library):
+    url = server + "/api/card/box01-0001/boundary"
+    columns, rows = app.read_catalogue(library)
+    front, back = (library / rows[0][key] for key in ("front_file", "back_file"))
+    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
+    scan.save(front, dpi=(600, 600), quality=95)
+    scan.transpose(Image.Transpose.ROTATE_270).save(back, quality=95)
+    rows[0].update(dpi="", note="")
+    app.write_catalogue(library, columns, rows)
+    files = [library / "cards.csv", front, back]
+    before = [file.read_bytes() for file in files]
+    for side, suffix, size in (("front", "", scan.size), ("back", "?side=back", scan.size[::-1])):
+        status, view = call(url + suffix)
+        assert status == 200 and view["side"] == side and view["dpi"] == 600
+        assert (view["width"], view["height"]) == size
+        assert view["corners_seen"] == 4 and all(view["edges"].values())
+        with urllib.request.urlopen(f"{server}/image/corner/box01-0001/{side}/br") as response:
+            with Image.open(io.BytesIO(response.read())) as crop:
+                assert crop.size == (view["corner_size"],) * 2
+    assert [file.read_bytes() for file in files] == before
+
+    rows[0].update(dpi="300", note=capture.NOTE_CUT_OFF)
+    app.write_catalogue(library, columns, rows)
+    scan.crop((14, 0, scan.width, scan.height)).save(front, dpi=(300, 300), quality=95)
+    status, view = call(url + "?side=front")
+    assert status == 200 and view["cut_edge"] == "left" and view["dpi"] == 300
+    assert view["corners_seen"] == 2 and view["corners"]["tl"]["reason"] == "leading_edge"
+    assert not view["edges"]["left"]
+    assert call(url + "?side=")[0] == 400
+    assert call(url + "?side=left")[0] == 400
+    assert call(server + "/api/card/box01-9999/boundary")[0] == 404
+    back.unlink()
+    assert call(url + "?side=back")[0] == 404
 
 
 def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):

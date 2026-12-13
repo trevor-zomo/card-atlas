@@ -1,7 +1,6 @@
 """HTTP client, image transport encoding, and EV helpers for the ConvNeXt-V2 PSA grader.
 
-Pure stdlib + Pillow so the Mac app carries zero PyTorch/transformers runtime dependencies
-and sends scans to Spark #2 (`http://192.168.4.213:8002`) over LAN.
+Prepare scans locally with Pillow and NumPy and send them to Spark #2 over LAN.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from card_grading import prices
+from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
 DEFAULT_GRADER_MODEL = "convnext-v2-large-v2"
@@ -44,10 +44,10 @@ def _endpoint_url(base_url: str, suffix: str) -> str:
 
 
 def _encode_side(path: Path, max_side: int = MAX_SEND_SIDE) -> str:
-    """Open one card scan, normalize EXIF, downscale long side to max_side, and JPEG-encode base64."""
+    """Align one scan before downscaling and encoding. Never rewrite the source file."""
     try:
         with Image.open(path) as raw:
-            im = ImageOps.exif_transpose(raw).convert("RGB")
+            im = grading_view(ImageOps.exif_transpose(raw).convert("RGB"))
             if max(im.size) > max_side:
                 im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             buf = io.BytesIO()

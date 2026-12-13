@@ -38,6 +38,47 @@
   <!-- SCAN TAB -->
   <div class="view" id="view-scan" hidden>
     <div class="column">
+      <details class="panel" id="calibration">
+        <summary><strong>Scanner calibration</strong><span>One card · Both sides</span></summary>
+        <p class="cal-intro">Use the same inexpensive card with a distinctive picture throughout. Keep the same face up. Each pass saves both original pages and crops outside the catalogue.</p>
+        <div class="cal-setup">
+          <div>
+            <label for="cal-device">Scanner</label>
+            <div class="cal-inline">
+              <select id="cal-device" disabled><option value="">Looking for scanners…</option></select>
+              <button class="small" id="cal-refresh" type="button">Refresh</button>
+            </div>
+          </div>
+          <div><label for="cal-session">Test card</label><select id="cal-session"><option value="new">New test card</option></select></div>
+        </div>
+        <div id="cal-error" class="notice warn" role="alert" hidden></div>
+        <div id="cal-controls" hidden>
+          <div id="cal-driver-row" hidden>
+            <label for="cal-driver">Calibration driver</label>
+            <select id="cal-driver">
+              <option value="standard">Standard driver</option>
+              <option value="card">FF-680W card driver · experimental</option>
+            </select>
+          </div>
+          <div class="cal-head"><h3>Test passes</h3><span id="cal-progress"></span></div>
+          <div id="cal-grid" class="cal-grid"></div>
+          <div class="cal-action">
+            <svg viewBox="0 0 94 72" aria-hidden="true">
+              <path d="M47 16V3m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+              <rect x="8" y="22" width="78" height="47" rx="4" fill="var(--panel)" stroke="var(--line-strong)" stroke-width="1.5"/>
+              <path d="M12 22h70" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+              <text id="cal-first" x="47" y="39">A</text><circle id="cal-dot" cx="19" cy="34" r="3" fill="currentColor"/>
+              <text id="cal-last" x="47" y="62">B</text>
+            </svg>
+            <div><strong id="cal-choice"></strong><div id="cal-guide"></div></div>
+            <button type="button" class="primary" disabled id="cal-start">Scan one test card</button>
+          </div>
+          <p class="hint" id="cal-hint">Run each pass when ready. Full area tests are optional and use more disk space.</p>
+          <div id="cal-verdict" role="status"></div>
+          <div id="cal-report"></div>
+        </div>
+      </details>
+
       <section class="panel">
         <h2>Scan a stack</h2>
         <p>Put the cards in the feeder sideways, long edge first. Face up or face down does not matter, and neither does which way up they are.</p>
@@ -72,7 +113,7 @@
           <select id="resolution"><option value="300">300 dpi (fast; corners measured coarsely)</option><option value="600">600 dpi (sharpest corner check; 4&times; slower)</option></select>
           <label class="check"><input type="checkbox" id="fullarea"> Full scan area (slower &mdash; use for sleeved or tall cards)</label>
           <label class="check"><input type="checkbox" id="flip"> The fronts come out upside down (only matters until the cards are read)</label>
-          <label class="check" title="The scanner does not show the edge of a card that goes in first, nor its two corners. Put cards that are in the library already through again with the other long edge first: each is joined to its first scan, and all four corners count. The Closer look list does this for the cards that it names, at 600 dpi."><input type="checkbox" id="second"> Second look: these cards are in the library already, and go in the other way round this time</label>
+          <label class="check" title="The scanner can miss the edge that enters first. Feed the opposite long edge first to capture those corners. The app combines the two scans."><input type="checkbox" id="second"> Second look for cards already in the library (opposite long edge first)</label>
           <label class="check"><input type="checkbox" id="single"> Fronts only</label>
           <label for="folder">Folder of scans to import instead</label>
           <input type="text" id="folder" placeholder="~/Pictures/FastFoto">
@@ -373,6 +414,7 @@
         <div class="showcase">
           <div class="stage-bar" id="stage-bar"></div>
           <div class="sides" id="sides"></div>
+          <div id="boundary-info" role="status" hidden></div>
         </div>
 
         <div class="icard" id="loupe-panel" hidden>
@@ -396,7 +438,7 @@
             </label>
           </div>
           <div class="triage-btns" id="triagebar"></div>
-          <div class="kbd-hints muted">Keys: <kbd>E</kbd> evaluate &middot; <kbd>S</kbd> PSA submit &middot; <kbd>P</kbd> pass &middot; <kbd>C</kbd> centering &middot; <kbd>F</kbd> flip loupe &middot; <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> browse</div>
+          <div class="kbd-hints muted">Keys: <kbd>E</kbd> evaluate &middot; <kbd>S</kbd> PSA submit &middot; <kbd>P</kbd> pass &middot; <kbd>C</kbd> centering &middot; <kbd>B</kbd> boundaries &middot; <kbd>F</kbd> flip side &middot; <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> browse</div>
         </div>
 
         <div class="icard dup-compare" id="dup-compare" hidden></div>
@@ -472,11 +514,12 @@
 
 <dialog id="lightbox">
   <div class="lightbox-stage" id="lightboxstage">
-    <img id="lightboximg" alt="" draggable="false">
+    <div id="lightbox-media"><img id="lightboximg" alt="" draggable="false"></div>
   </div>
   <div class="bar">
     <span id="lightboxcap"></span>
     <div class="lightbox-tools">
+      <button id="lb-guides" type="button" class="small" hidden>Hide guides</button>
       <button id="lb-out" type="button" class="small" title="Zoom out (-)">&minus;</button>
       <span id="lb-zoom" class="num">100%</span>
       <button id="lb-in" type="button" class="small" title="Zoom in (+)">+</button>
@@ -492,6 +535,7 @@
 <script src="/static/js/home.js"></script>
 <script src="/static/js/views.js"></script>
 <script src="/static/js/detail.js"></script>
+<script src="/static/js/calibration.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

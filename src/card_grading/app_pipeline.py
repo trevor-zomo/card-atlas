@@ -11,7 +11,7 @@ import traceback
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import backup, capture, condition, duplicates, grader, identify, pricedb, prices, sets
+from card_grading import backup, calibration, capture, condition, duplicates, grader, identify, pricedb, prices, sets
 from card_grading.app_cards import (
     KEPT_APART_COLUMN,
     MEASURE_COLUMNS,
@@ -415,6 +415,38 @@ class PipelineMixin:
                 on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
             return self._added(rows, bool(options.get("second_look")))
         return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
+
+    def calibrate(self, options: dict) -> dict:
+        """Use the scanner lane without scheduling any library or grading work."""
+        profile, edge = str(options.get("profile", "")), str(options.get("edge", ""))
+        session = str(options.get("session", "new"))
+        selected = str(options.get("device") or "")
+        if not calibration.available(profile) or edge not in calibration.EDGES:
+            raise ApiError("Choose a calibration setting and feed edge A or B")
+        if session != "new" and not calibration.ID.fullmatch(session):
+            raise ApiError("Invalid calibration session")
+
+        def work(job: Job) -> str:
+            job.stoppable = True
+            job.say("Looking for the scanner…")
+            devices = [s["device"] for s in capture.list_scanners()
+                       if s["preferred"] and (not selected or s["device"] == selected)]
+            if not devices:
+                raise ApiError("No matching scanner. Check power and Wi-Fi or USB, then refresh the scanner list.")
+            if len(devices) > 1:
+                raise ApiError("Select a scanner before starting calibration")
+            if job.stop.is_set():
+                raise ApiError("Calibration stopped")
+            job.at("scan")
+            report = calibration.scan_pass(
+                self.library, session, profile, edge, devices[0],
+                on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
+                on_measure=lambda: job.at("measure"))
+            if report["issues"]:
+                job.went_wrong(" ".join(report["issues"]))
+            return f"Calibration saved for edge {edge}. Both original pages are available under Scanner calibration."
+
+        return self.start("Calibrate scanner", work, writes_catalogue=False, lane=SCAN_LANE, kind="calibration")
 
     def import_folder(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()

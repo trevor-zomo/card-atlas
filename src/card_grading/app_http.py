@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import sqlite3
 import urllib.parse
 import webbrowser
@@ -15,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from card_grading import grader, identify
+from card_grading import calibration, grader, identify
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
     DEFAULT_PORT,
@@ -64,6 +65,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+             "/api/calibration": app.calibrate,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
              "/api/cancel": lambda options: app.cancel(str(options.get("lane") or "")),
              "/api/prices": app.prices, "/api/prices/import": app.import_prices_csv,
@@ -91,6 +93,21 @@ def make_handler(app: CardApp, check_host: bool = True,
 
         def _json(self, data: object, status: HTTPStatus = HTTPStatus.OK) -> None:
             self._send(json.dumps(data).encode(), "application/json", status)
+
+        def _calibration_file(self, session: str, run: str, name: str) -> None:
+            path = calibration.artifact(app.library, session, run, name)
+            if path is None:
+                raise ApiError("No such calibration file", HTTPStatus.NOT_FOUND)
+            mime = {".tif": "image/tiff", ".jpg": "image/jpeg", ".png": "image/png", ".json": "application/json"}
+            with path.open("rb") as stream:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime[path.suffix])
+                self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                self.send_header("Cache-Control", "private, no-cache")
+                if path.suffix in (".tif", ".json"):
+                    self.send_header("Content-Disposition", f'attachment; filename="{run[:8]}-{name}"')
+                self.end_headers()
+                shutil.copyfileobj(stream, self.wfile)
 
         def _send_jpeg_etag(self, body: bytes, tag: str) -> None:
             if self.headers.get("If-None-Match") == tag:
@@ -173,6 +190,11 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.asked_again(app.grader_state(refresh=True)) if asked else app.grader_state())
                 elif url.path == "/api/scanners":
                     self._json(app.list_scanners())
+                elif url.path == "/api/calibration":
+                    session = urllib.parse.parse_qs(url.query).get("session", [""])[0]
+                    self._json(calibration.history(app.library, session))
+                elif (sample := re.fullmatch(r"/api/calibration/([^/]+)/([^/]+)/([^/]+)", url.path)):
+                    self._calibration_file(*sample.groups())
                 elif url.path == "/api/failed_scans":
                     self._json(list_failed_scans(app.library))
                 elif url.path == "/api/submission.csv":
@@ -183,6 +205,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     )
                 elif (inspect_match := re.fullmatch(r"/api/card/([^/]+)/inspect", url.path)):
                     self._json(app.inspect_card(urllib.parse.unquote(inspect_match.group(1))))
+                elif (boundary_match := re.fullmatch(r"/api/card/([^/]+)/boundary", url.path)):
+                    side = urllib.parse.parse_qs(url.query, keep_blank_values=True).get("side", ["front"])[0]
+                    self._json(app.inspect_boundary(urllib.parse.unquote(boundary_match.group(1)), side))
                 elif (corner_match := re.fullmatch(r"/image/corner/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     body, tag = app.corner_image(
                         urllib.parse.unquote(corner_match.group(1)),
@@ -257,6 +282,10 @@ def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT
     card_app = CardApp(library, url, grader_url=grader_url)
 
     class Server(ThreadingHTTPServer):
+        # Browsers request the stylesheet and six scripts together. The default backlog
+        # of five can drop the calibration and jobs scripts during a local page load.
+        request_queue_size = 32
+
         def server_close(self) -> None:
             card_app.close()
             super().server_close()
@@ -287,6 +316,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--grader-url", default=grader.DEFAULT_GRADER_URL,
                         help="Address of the ConvNeXt-V2 PSA grader server (Tools sets it; default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
+    parser.add_argument("--open-calibration", action="store_true", help="Open the scanner calibration panel")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host
 
@@ -298,7 +328,7 @@ def main(argv: list[str] | None = None) -> None:
     address = f"http://{'localhost' if host in LOCAL_HOSTS else host}:{server.server_address[1]}"
     print(f"Card library {args.library} is open at {address} (Ctrl+C stops the app)", flush=True)
     if not args.no_browser:
-        webbrowser.open(address)
+        webbrowser.open(address + ("/?calibration=1#scan" if args.open_calibration else ""))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

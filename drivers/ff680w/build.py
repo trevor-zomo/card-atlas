@@ -1,0 +1,62 @@
+"""Build only the private FF-680W backend. No install target or device access."""
+
+import argparse
+import ctypes
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TARGET = HERE.parents[1] / "src/card_grading/_epsonds_card_v1.so"
+RELEASE = "sane-backends-1.4.0"
+URL = f"https://gitlab.com/-/project/429008/uploads/843c156420e211859e974f78f64c3ea3/{RELEASE}.tar.gz"
+SHA256 = "f99205c903dfe2fb8990f0c531232c9a00ec9c2c66ac7cb0ce50b4af9f407a72"
+
+
+def build(work: Path, archive: Path | None) -> None:
+    if not archive:
+        archive = work / "source.tar.gz"
+        subprocess.run(["curl", "-fsSL", "--retry", "2", "--max-time", "120", URL, "-o", archive], check=True)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
+        raise SystemExit(f"Wrong checksum for {RELEASE}. Existing driver left in place.")
+    subprocess.run(["tar", "-xzf", archive, "-C", work], check=True)
+    source = work / RELEASE
+    env = dict(os.environ, BACKENDS="epsonds")
+    for key, flag in (("CPPFLAGS", "--cflags-only-I"), ("LDFLAGS", "--libs-only-L")):
+        jpeg = subprocess.check_output(["pkg-config", flag, "libjpeg"], text=True).strip()
+        env[key] = f"{jpeg} {env.get(key, '')}".strip()
+    steps = [
+        ["patch", "-p1", "-i", str(HERE / "epsonds-card.patch")],
+        ["./configure", f"--prefix={work}/local", "--disable-static", "--disable-nls",
+         "--without-gphoto2", "--without-avahi", "--without-snmp", "--with-usb=yes"],
+        ["make", "-j4", "-C", "lib"],
+        ["make", "-j4", "-C", "sanei"],
+        ["make", "-j4", "-C", "backend", "libsane-epsonds.la"],
+    ]
+    for command in steps:
+        print("Running", *command, flush=True)
+        result = subprocess.run(command, cwd=source, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            raise SystemExit(result.stdout[-4000:])
+
+    product = source / "backend/.libs/libsane-epsonds.so"
+    plugin = ctypes.CDLL(str(product))
+    for name in ("sane_init", "sane_open", "sane_epsonds_card_prepare_v1", "sane_epsonds_card_read_v1"):
+        getattr(plugin, name)
+    # Publish only after the patch, build, dynamic dependencies and ABI have all checked out.
+    with tempfile.TemporaryDirectory(dir=TARGET.parent) as stage:
+        binary = Path(stage) / TARGET.name
+        shutil.copy(product, binary)
+        binary.replace(TARGET)
+    print(f"Built {TARGET}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", type=Path, help=f"Use a local, checksum-verified {RELEASE}.tar.gz")
+    with tempfile.TemporaryDirectory(prefix="card-epsonds-") as tmp:
+        build(Path(tmp), parser.parse_args().archive)

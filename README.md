@@ -108,7 +108,9 @@ At the top of every view an activity strip says what the app is doing: a **Scann
 
 Clicking a card opens its drawer: both sides (click for full resolution; turn by 90° or 180°, swap front and back), the **Centring** view that draws the measured borders on the front, **Triage** (*Evaluate*, *PSA Submit*, *Pass*), the four corners magnified with how many of the front's corners a scan showed, the centring balance against PSA's limits, the **Value & Profit Ladder**, the notices (set aside, what the scan says, what was read, worth grading or why nothing is said of it, closer look, prices), your own grade (keys `1`–`9`, `0` for 10, `←`/`→` to step), the card's details and prices to edit (a corrected identity is looked up in `prices.db` at once), re-measure, and delete.
 
-Everything that the page shows about a card's grade and what grading it earns is worked out once, by the server, from what was measured (`condition.py`, `prices.py`) and is sent with the card: the page and the native apps only display it.
+Choose **Boundaries** in the drawer or press `B` to [inspect the physical edges](#inspecting-physical-edges). Press `F` to switch faces and `B` again to return to the card.
+
+The server calculates the card's grade and what grading it earns from the measurements (`condition.py`, `prices.py`). The page and the native apps display the results.
 
 ## CLI Commands
 
@@ -139,8 +141,45 @@ Key behaviors:
 - **Orientation & feeding:** Load cards sideways (long edge first) with the feeder guides snug against the stack. Face up or face down does not matter—fronts and backs are distinguished automatically per card from image texture/colour. Default scanning runs at 300 dpi over a `110 × 100 mm` centred area (~0.5 s/card on an FF-680W). Use `--resolution 600` for finer corner measurement (~2 s/card) and `--full_area` (or *Full scan area* in the UI) for sleeved or tall cards.
 - **Extraction & borders:** Each page is straightened and cropped to the card with a small calibrated surround margin on light-backing feeder scans so dark-bordered cards (such as 1971 Topps) retain clean physical edges. Sleeve-aware fallback isolation handles penny-sleeved cards when bright glare fuses sleeve and border. Standard (`2.5 × 3.5"`) and vintage mini (`2.25 × 3.125"`, e.g. 1975 Topps Mini) sizes are detected and recorded in `card_size`.
 - **Originals & recovery:** The first time an image is rotated, the untouched scan is preserved in `<library>/originals/`. If a scanner jam or disk error interrupts a load, scanned pages and their metadata (DPI, flip/duplex settings) are saved in `<library>/failed_scans/` and can be retried from the **Scan** tab without re-feeding cards.
-- **Leading-edge cut-off & second look:** Sheet-fed drivers begin each page at the detected leading edge, which on thick dark/brown stock can clip ~0.5 mm of the leading border and its two corners. To see all four corners of the cards for which it matters, scan them once more with the other long edge first, as a second look: the rescans are joined to their cards and measured together with the first scans. The **Closer look** list says which cards those are (see [Closer look](#closer-look)).
+- **Leading edge and second look** — On light feeder backing, extraction aims to keep 0.35 mm of backing where the page contains it. The app checks the start of the incoming page before cropping. If either face reaches the very start, it flags the pair for possible clipping. A wider crop cannot recover pixels the scanner never delivered. To cover the other end, use [Closer look](#closer-look) with the opposite long edge first.
 - **Safe concurrency:** Catalogue writes use file and thread locking (`cards.csv.lock`) and atomic replacement, so scanning, background jobs, and browser edits work cleanly together.
+
+### Scanner calibration
+
+On the Mac, double-click [Calibrate Scanner.command](scripts/Calibrate%20Scanner.command) in Finder after the project setup. It opens the calibration panel on this computer. Leave Terminal open while using it. To stop the local app, press `Control-C` in Terminal. In the regular web app, choose **Scan → Scanner calibration**. Neither route changes the resolution, scan area, or grading settings used for ordinary stacks.
+
+1. Use one inexpensive card with a distinctive photo. Put only that card in the feeder sideways. Pick a long edge and call it **A**. Remember which face is up. Select the Epson and press **Scan one test card**.
+2. For **B**, turn the card 180° on the table, keeping the same face up. Put the opposite long edge in first. Press the button once more. The app checks the printed image against the first usable pass to catch a missed turn.
+3. Repeat A and B at 600 dpi. These first four passes compare the two resolutions at the normal 110 × 100 mm area. If coverage is poor, repeat at full area. A full-area duplex pass at 600 dpi can exceed 200 MB.
+4. The panel resumes the last test. To switch cards, select **New test card**. Select a completed pass to inspect or repeat it. The latest result for each setting and direction counts. Earlier captures remain available under **Saved pass**.
+
+**Reading the results**
+
+- Check the magnified strips on both pages. The margin is the fifth percentile of the backing depth across the leading edge, measured in millimetres. It describes visible backing. A zero does not tell you how much paper is missing.
+- **At page start** means the incoming page already touches the card. Increasing the app's crop margin cannot create missing pixels. **Tight crop** means there was enough backing on the page and too little survived extraction. **Clear** describes this edge alone. Check the actual corner counts as well.
+- A warning on either page causes grading to exclude the inferred leading edge on both faces. The panel shows each raw page independently and reports corner coverage under the normal grading rule. A pass has eight possible corners across two faces. Two directions provide 16 observations.
+- Comparison requires two settings with usable passes in both directions. A candidate needs clear leading edges and at least one measurable corner on all four pages. The app compares the least complete page first, then total corner coverage, and reports ties. This measures coverage on the test card. Check several card designs before changing stack settings.
+
+The launcher stores tests under `~/Pictures/Card Grading Tests/calibration/`. The regular app uses `<library>/calibration/`. Each pass has its own folder with untouched incoming TIFFs, saved JPEGs, edge strips and a JSON report. Interrupted captures stay on disk and cannot enter comparisons. Calibration does not import cards or run identification, pricing or grading jobs. The direct SANE client records available driver settings and elapsed times for receiving each page. These are host measurements. They cannot determine the instant the feeder sensor triggered.
+
+#### Experimental FF-680W card driver
+
+The Mac calibration panel offers a **Calibration driver** menu when the private backend is built. Choose **FF-680W card driver · experimental**. Use a single inexpensive, distinctive card for all four 300 dpi passes.
+
+1. Run **Card native** with edge A first, then turn the card 180° on the table and run edge B. This provides a baseline with the page dimensions reported by the scanner. The driver keeps the original scanner JPEG when available and adds no blank rows.
+2. Run **Card overscan** with A and B in the same order. This requests the feeder's optional overscan mode using the same 110 × 100 mm window. If the scanner does not advertise support, the app stops before starting that pass. The scanner decides the amount of extra image area. A successful request alone does not prove that any extra border was captured.
+3. Compare the incoming edge strips and visible corners on both faces. If needed, repeat at 600 dpi. **Scan details and timing** shows whether the scanner advertised overscan and whether the driver requested it. The same card's results remain available when switching drivers.
+
+This experiment runs only for individual calibration passes. The regular stack workflow, system scanner drivers, firmware and NAS service are unchanged. Keep only one card in the feeder. Select **Standard driver** to return to the standard tests.
+
+To build or rebuild on a new Mac, install the Xcode command line tools, Homebrew `pkgconf`, `jpeg-turbo` and `libusb`, and the usual SANE package for device discovery. From the project root, run
+
+```sh
+.venv/bin/python drivers/ff680w/build.py
+.venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
+```
+
+The [build script](drivers/ff680w/build.py) verifies the SANE 1.4.0 source archive by SHA-256 and applies a [small patch](drivers/ff680w/epsonds-card.patch) to the GPL-2.0-only `epsonds` backend. It builds only the private module at `src/card_grading/_epsonds_card_v1.so`. The binary stays local and can be removed with the app closed. Tests use generated images and a loopback scanner simulator. They do not measure the physical feeder.
 
 ## Vision Identification
 
@@ -166,12 +205,23 @@ vllm serve Qwen/Qwen2.5-VL-7B-Instruct --served-model-name card-reader --port 80
 A card gets a `scan_grade`: the highest PSA grade that nothing measured on its scans rules out.
 - **Centring:** Front and back borders measured across plain white/cream borders, two-tone **1975 Topps / 1975 Topps Mini** borders (calibrated to the asymmetric white inner frame), and dark **1971 Topps** black borders. Evaluated against PSA centring limits (60/40 for 10, 65/35 for 9, 70/30 for 8, 75/25 for 7).
 - **Corners & border marks:** Corner wear (in millimetres) and border discolouration/chipping (white/cream, two-tone colour, and black borders with exposed tan cardboard).
+- **Corner visibility** depends on both physical edges next to each tip. A sloping edge can leave one corner visible and the other outside the scan. The measurement uses the original scan and excludes any leading edge flagged as cut off. If the printed border cannot be measured, visible corner wear can still limit the grade to 8 or below. A clean-looking tip alone cannot earn a high grade.
 - **Only what was seen is graded.** `corners_seen` says how many of the front's four corners a scan showed. A 10 takes all four, at 500 dpi or more; with one to three seen, or a coarser scan, the card is a 9 at most. With no corner of the front measured the card has no grade and says *not measured*, unless something that was measured (a worn corner of the back, say) already limits it to an 8 or lower: such a limit stands.
 - Scans cannot see surface gloss or hairline scratches: use `scan_grade` to find the sharpest candidates in a box, then look at those cards in hand before sending them in.
 
+### Inspecting physical edges
+
+Open a card in the web app and choose **Boundaries**. The green lines trace the physical edges where the scan shows enough backing. Gaps indicate missing or inconsistent evidence. Green circles show where the two fitted edges meet. Each magnified corner reports estimated wear in millimetres. An amber diamond sits at the image frame when a corner could not be measured. Select the corner for the reason, or select the whole scan to zoom and pan. **Hide guides** reveals the pixels underneath.
+
+This view measures one face of one scan without saving changes. The saved condition may combine several scans. A feed-edge warning applies to the pair, so the app infers the affected edge on each face and excludes its two corners as a precaution. The warning alone cannot establish why the edge is missing.
+
+### Images sent to the AI grader
+
+The client looks for neutral scanner backing within the outer 5% of the short dimension on each face. It trims supported edges, keeps uncertain sides, and corrects slight rotation only when all four sides agree. This happens before resizing and JPEG encoding. The client sends a copy and keeps the original pixels available for condition measurements. Existing measurements and scores stay in the catalogue until the card is measured or graded again.
+
 ### Closer look
 
-The scanner does not show the edge of a card that goes in first, nor its two corners, and 300 dpi cannot tell a sharp corner from a slightly worn one. The **Closer look** list names the cards for which that matters: grading could pay for them (as they are judged, or as their long shot), and their scans show fewer than four corners of the front or nothing at 500 dpi or more. Pull them (the list gives the box and the place in the stack), put them in the feeder with the other long edge first, and press the list's button: it scans at 600 dpi as a second look, each card is joined to its first scan and measured on both, and the card leaves the list once its scans show all four corners at 500 dpi or more, or rule the grade out. The *Second look* checkbox under *More options* does the same by hand, at the resolution chosen there.
+The **Closer look** list identifies cards that could be worth grading and have fewer than four front corners measured or no scan at 500 dpi or above. Find them by box and stack position, load the other long edge first, and press **Scan feeder at 600 dpi as a second look**. The app joins each rescan to its first scan and measures the two together. A card leaves the list once the scans show all four front corners and meet the resolution requirement, or rule the grade out. The *Second look* checkbox under *More options* does the same at the resolution you choose.
 
 ## Pricing & Grading Decisions
 
@@ -247,6 +297,7 @@ src/card_grading/
   capture.py                SANE duplex scanning, FastFoto/folder import, sleeve/edge extraction, failed-scan rescue
   sane_client.py            direct libsane client and Epson Wi-Fi scanner discovery, for where scanimage cannot reach the scanner
   scans.py                  card contour detection, perspective cropping, size classification, flatbed splitting
+  boundary.py               scanner margin removal and alignment for the AI grader
   centering.py              front/back border centring (plain, 1975 two-tone, 1971 dark borders)
   condition.py              corner wear, border marks and how many corners were seen (single and multi-scan)
   identify.py               OpenAI-compatible VLM card reader, reader check, orientation detection, watchlist matching

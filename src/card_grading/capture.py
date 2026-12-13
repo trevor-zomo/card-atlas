@@ -43,8 +43,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
+from card_grading import card_driver, duplicates, sane_client, scans
 from card_grading import catalogue as catalogue_store
-from card_grading import duplicates, sane_client, scans
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
@@ -241,9 +241,8 @@ def _backing(scan: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     if padding_rows.all():
         return None
     strip = max(2, int(scan.shape[1] * BACKING_STRIP_FRACTION))
-    scanned = scan[~padding_rows]
-    return np.median(np.concatenate([scanned[:, :strip].reshape(-1, 3), scanned[:, -strip:].reshape(-1, 3)]),
-                     axis=0), padding_rows
+    sides = np.concatenate([scan[~padding_rows, :strip], scan[~padding_rows, -strip:]], axis=1)
+    return np.median(sides.reshape(-1, 3), axis=0), padding_rows
 
 
 def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
@@ -259,7 +258,7 @@ def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
     if found is None:
         return np.zeros((height, width), np.uint8)
     backing, padding_rows = found
-    distance = np.abs(scan.astype(np.int16) - backing).max(axis=2).astype(np.uint8)
+    distance = scans.background_distance(scan, backing)
     mask = (cv2.GaussianBlur(distance, (5, 5), 0) > BACKING_MIN_CONTRAST).astype(np.uint8) * 255
     mask[padding_rows] = 0
 
@@ -558,24 +557,34 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM,
                on_process: Callable[[subprocess.Popen | None], None] | None = None,
                stop_event: threading.Event | None = None,
-               on_pages: Callable[[int], None] | None = None) -> list[Path]:
+               on_pages: Callable[[int], None] | None = None, *, calibration: bool = False,
+               card_mode: str | None = None) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
     height that is scanned; None scans the scanner's whole area. ``on_process`` and ``stop_event``
     enable cooperative cancellation (used by the web app), and ``on_pages`` is told how many
-    pages the feeder has given so far, as they come.
+    pages the feeder has given so far, as they come. A calibration requests exactly one duplex pair.
     """
+    if calibration and (not duplex or driver_crop or extra_options):
+        raise CaptureError("Calibration needs a duplex scan with no driver crop or extra options")
+    if card_mode is not None:
+        if (not calibration or card_mode not in card_driver.MODES or resolution not in (300, 600)
+                or scan_area_mm != DEFAULT_SCAN_AREA_MM or not device
+                or not device.startswith(("epsonds:net:", "epsonds:libusb:"))):
+            raise CaptureError("Use the FF-680W card driver only for a selected scanner and a card calibration preset")
+        if not card_driver.PLUGIN.is_file():
+            raise CaptureError("The private FF-680W card driver has not been built on this computer")
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
     device = device or find_scanner()
     use_direct_libsane = (
-        bool(device and device.startswith("epsonds:net:"))
+        bool(device and device.startswith("epsonds:" if calibration else "epsonds:net:"))
         and subprocess.run is _REAL_SUBPROCESS_RUN
         and subprocess.Popen is _REAL_SUBPROCESS_POPEN
         and sane_client.find_libsane() is not None
     )
-    if use_direct_libsane:
+    if card_mode or use_direct_libsane:
         command = [
             sys.executable, "-m", "card_grading.sane_client", "scan",
             "--device", device,
@@ -588,6 +597,10 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command += ["--width-mm", f"{scan_area_mm[0]:g}", "--height-mm", f"{scan_area_mm[1]:g}"]
         if driver_crop:
             command.append("--driver-crop")
+        if calibration:
+            command.append("--calibration")
+        if card_mode:
+            command += ["--card-driver", card_mode]
         for opt in extra_options:
             command.append(f"--extra-option={opt}")
     else:
@@ -596,6 +609,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                    "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
         if device:
             command[1:1] = ["--device-name", device]
+        if calibration:
+            command.append("--batch-count=2")
         if scan_area_mm:
             command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
         if driver_crop:
@@ -655,6 +670,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         with _SCAN_STATE_LOCK:
             _ACTIVE_SCAN_COUNT = max(0, _ACTIVE_SCAN_COUNT - 1)
     pages = sorted(folder.glob("page_*.tif"), key=_natural_key)
+    if card_mode and returncode != 0:
+        raise CaptureError(stderr.strip() or f"The FF-680W card driver exited with status {returncode}")
     if not pages:
         # scanimage also ends with an error when the feeder runs empty, so only this case is a failure
         print(f"[scan] no pages returned (rc={returncode}): {stderr.strip()}", file=sys.stderr, flush=True)

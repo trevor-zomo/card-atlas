@@ -225,6 +225,86 @@ def test_no_estimate_without_a_corner():
     assert prices.scan_grade({"centering_worst": "52", "condition_grade": "9"}) == 9
 
 
+def test_edge_support_is_local_to_each_corner():
+    # The top edge crosses the scan boundary. Its left corner is visible and
+    # its right corner is cut off even though they share a fitted line.
+    tilted = scan_of(make_card(), 20).rotate(1, Image.Resampling.BICUBIC, fillcolor=BACKING)
+    scan = tilted.crop((0, 20, tilted.width, tilted.height))
+    look = condition._look(scan, 300, "front", None)
+    assert set(look.wear) == {"top-left", "bottom-left", "bottom-right"}
+    view = condition.inspect_boundary(scan, 300, "front")
+    assert view["corners_seen"] == 3
+    assert view["corners"]["tr"] == {"point": None, "wear_mm": None, "reason": "no_backing"}
+    # Stop the line at the visible end of the sloping edge.
+    assert view["edges"]["top"][0][0] == view["corners"]["tl"]["point"]
+    assert view["edges"]["top"][-1][-1][0] < scan.width / 2
+    assert condition.assess(scan, dpi=600).grade <= 9
+    flipped = scan.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    look = condition._look(flipped, 300, "front", None)
+    assert set(look.wear) == {"top-right", "bottom-left", "bottom-right"}
+
+
+def test_boundary_view_uses_the_condition_measurements_in_original_image_coordinates():
+    scan = rounded(scan_of(make_card()), ["top-left"], 8)
+    view = condition.inspect_boundary(scan, 300, "front")
+    assert (view["width"], view["height"]) == scan.size
+    assert view["corners_seen"] == 4 and view["cut_edge"] is None
+    assert view["corners"]["tl"]["wear_mm"] == pytest.approx(condition.assess(scan, dpi=300).corner_wear, abs=0.0005)
+    assert view["corners"]["tl"]["point"] == pytest.approx([14, 14], abs=0.1)
+    assert view["corners"]["br"]["point"] == pytest.approx([764, 1064], abs=0.1)
+    for edge, first, last in (("top", "tl", "tr"), ("bottom", "bl", "br"),
+                              ("left", "tl", "bl"), ("right", "tr", "br")):
+        path, = view["edges"][edge]
+        assert path[0] == view["corners"][first]["point"]
+        assert path[-1] == view["corners"][last]["point"]
+
+
+def test_boundary_view_follows_the_feed_edge_when_the_scan_turns():
+    scan = scan_of(make_card())
+    cut = scan.crop((14, 0, scan.width, scan.height))
+    rotated = cut.transpose(Image.Transpose.ROTATE_270)
+    for image, edge, tips in [(cut, "left", ("tl", "bl")), (rotated, "top", ("tl", "tr"))]:
+        view = condition.inspect_boundary(image, 300, "back", cut_off=True)
+        assert view["cut_edge"] == edge and view["edges"][edge] == []
+        assert view["corners_seen"] == 2
+        for tip in tips:
+            assert view["corners"][tip] == {"point": None, "wear_mm": None, "reason": "leading_edge"}
+
+
+def test_boundary_view_does_not_treat_the_scan_frame_as_the_card():
+    for scan, reason in [(make_card(), "no_outline"), (Image.new("RGB", (50, 50)), "too_small")]:
+        view = condition.inspect_boundary(scan, 300, "front")
+        assert view["corners_seen"] == 0 and not any(view["edges"].values())
+        assert all(tip == {"point": None, "wear_mm": None, "reason": reason} for tip in view["corners"].values())
+
+
+def test_corner_shape_survives_missing_printed_frame_without_claiming_a_clean_grade():
+    # Two colours, no white picture frame to measure centering against.
+    card = Image.new("RGB", (500, 700), (235, 50, 35))
+    card.paste((245, 185, 2), (0, 350, 500, 700))
+    full = scan_of(card)
+    clean = condition.assess(full, dpi=600)
+    assert clean.corners_seen == 4 and clean.grade is None and clean.marks is None
+    assert "printed border" in clean.notes[0]
+    damaged = condition.assess(rounded(full, ["top-left"], 10), dpi=300)
+    assert damaged.corners_seen == 4 and damaged.grade <= 7
+    assert damaged.corner_wear == pytest.approx(0.35, abs=0.07)
+    assert damaged.marks is None
+    assert condition.assess(card, dpi=600).corners_seen == 0
+
+
+def test_tinted_backing_is_not_a_missing_corner():
+    scan = scan_of(framed_card())
+    # The final row of backing picks up the colour of the adjacent ink.
+    scan = scan.crop((0, 12, scan.width, scan.height))
+    scan.paste((197, 198, 192), (14, 1, scan.width - 14, 2))
+    found = condition.assess(scan, dpi=300)
+    assert found.corners_seen == 4
+    # No backing at all means the top corners are unknown.
+    tight = scan.crop((0, 2, scan.width, scan.height))
+    assert condition.assess(tight, dpi=300).corners_seen == 2
+
+
 def black_framed_card(shift=0, vertical_shift=0, white_header=False, size=(750, 1050)):
     """A front as 1971 Topps has it: a black border with a taller top header and a white inner frame."""
     card = Image.new("RGB", size, (4, 4, 6))

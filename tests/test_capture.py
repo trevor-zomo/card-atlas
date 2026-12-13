@@ -214,6 +214,23 @@ def test_scanning_the_feeder_fills_the_library(tmp_path, monkeypatch):
         "box02-0001_back.jpg", "box02-0001_front.jpg", "box02-0002_back.jpg", "box02-0002_front.jpg"]
 
 
+def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp_path, monkeypatch):
+    card = make_card((200, 40, 40))
+    run, commands = fake_scanimage([card, card])
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    device = "epsonds:libusb:001:004"
+    capture.scan_pages(tmp_path, device=device, calibration=True, scan_area_mm=None, resolution=600)
+    capture.scan_pages(tmp_path, device=device)
+    test, ordinary = commands
+    assert "--batch-count=2" in test and "ADF Duplex" in test and "600" in test
+    assert "-x" not in test and "-y" not in test and "--adf-crp=yes" not in test
+    assert not any(flag.startswith("--batch-count") for flag in ordinary)
+    for options in ({"duplex": False}, {"driver_crop": True}, {"extra_options": ("--adf-crp=yes",)}):
+        with pytest.raises(capture.CaptureError):
+            capture.scan_pages(tmp_path, device=device, calibration=True, **options)
+    assert len(commands) == 2
+
+
 def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)

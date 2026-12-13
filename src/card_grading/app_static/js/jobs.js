@@ -121,11 +121,13 @@ function renderActivity(force) {
 // which buttons can be pressed: the scanner's while no stack is coming in, the tools' while no tool is at work
 function gate() {
   const scanBusy = busy("scan"), workBusy = busy("work");
+  gateCalibration();
   $("scan").disabled = $("closerscan").disabled = scanBusy || !state.scanner;
   $("import").disabled = scanBusy;
   for (const button of document.querySelectorAll("#failedlist button.primary")) button.disabled = scanBusy;
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
-  $("scanhint").textContent = scanBusy ? "This stack is labelled and scored behind the scenes once it is in: no need to wait for that."
+  $("scanhint").textContent = scanBusy && lanes.scan.kind === "calibration" ? "Calibration is using the feeder. Test scans stay outside the catalogue."
+    : scanBusy ? "This stack is labelled and scored behind the scenes once it is in: no need to wait for that."
     : workBusy && lanes.work.kind === "pipeline" ? "The last stack is still being labelled and scored. Load the next one and scan: it does not have to wait."
     : "Cards are labelled and scored behind the scenes, so stacks can go through one after the other.";
   renderStale();
@@ -313,6 +315,7 @@ $("lightbox").addEventListener("click", event => { if (event.target === $("light
 $("lb-in").onclick = () => setLightboxZoom(lbZoom + 0.5);
 $("lb-out").onclick = () => setLightboxZoom(lbZoom - 0.5);
 $("lb-fit").onclick = () => setLightboxZoom(1);
+$("lb-guides").onclick = () => setLightboxGuides($("lb-guides").getAttribute("aria-pressed") !== "true");
 $("lightboxstage").addEventListener("wheel", event => {
   event.preventDefault();
   setLightboxZoom(lbZoom + (event.deltaY < 0 ? 0.35 : -0.35));
@@ -387,13 +390,11 @@ document.addEventListener("keydown", event => {
     setTriage(card.card_id, nextVal, true);
   } else if (event.key === "c") {
     setStageMode(stageMode === "centering" ? "card" : "centering");
+  } else if (event.key === "b") {
+    setStageMode(stageMode === "boundary" ? "card" : "boundary");
   } else if (event.key === "f") {
     const card = current();
-    if (card && card.front_file && card.back_file) {
-      loupeSide = loupeSide === "front" ? "back" : "front";
-      lastLoupeKey = "";
-      renderLoupe(card);
-    }
+    if (card && card.front_file && card.back_file) setLoupeSide(loupeSide === "front" ? "back" : "front");
   }
 });
 
