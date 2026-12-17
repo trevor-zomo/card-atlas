@@ -1030,6 +1030,10 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
     assert review["marks"] == "13%"
+    fallback, prediction, high = review["quotes"]
+    assert "AI estimate" not in fallback and "AI estimate" in prediction
+    assert "Above limit" in high and "179.99" in high and "154.00" in high
+    assert "Long shot" not in high and not review["aboveHighlighted"]
     assert review["saving"] and review["stayed"] and review["canClose"]
     assert review["side"] == "front" and review["photo"].endswith("&sha256=" + "d" * 64)
     saved, cleared = review["posts"]

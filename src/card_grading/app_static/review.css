@@ -30,12 +30,15 @@
 #detail .review-fold .icard { border: none; border-top: 1px solid var(--line); border-radius: 0; background: transparent; }
 #detail .review-fold .icard:last-child { border-radius: 0 0 14px 14px; }
 #detail .ladder-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#detail .ladder-grid.large { grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr)); }
 #ladder-panel > button { margin-top: 12px; }
 #ai-panel .ai-grade-badge { background: var(--accent-soft); color: var(--accent); border: none; }
 #ai-panel .ai-summary { flex: 1 1 160px; }
 #ai-panel .ai-fill { background: var(--accent-solid); opacity: .48; }
 #ai-panel .modal .ai-fill { opacity: 1; }
 #detail .rung-top, #detail .triage-head { flex-wrap: wrap; }
+#detail .rung-tag { font-size: 11.5px; }
+#detail .rung-tag.judged { background: var(--panel); }
 #detail .rung.upside { border-color: var(--line); background: var(--panel-2); }
 #detail .rung-tag.upside { color: var(--ink); background: var(--chip); }
 #detail .rung.upside .rung-bar i { background: var(--accent); }
@@ -195,6 +198,7 @@
   .review-controls button.small { font-size: 13px; padding-inline: 10px; }
 }
 @media (max-width: 370px) {
+  #detail .ladder-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #detail .stage-bar .stage-pill { padding-inline: 6px; font-size: 12px; }
   #detail .stage-bar .stage-pills { gap: 1px; }
   .review-quotes > div { padding-inline: 4px; }

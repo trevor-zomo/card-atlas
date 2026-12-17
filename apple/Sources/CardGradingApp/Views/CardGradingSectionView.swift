@@ -448,9 +448,9 @@ struct CardValueLadderSectionView: View {
         SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("What it sells for, grade by grade")
+                    Text("Price by grade")
                         .font(.heading)
-                    Text("With what each grade earns after the \(CardLogic.formatMoney(store.state.settings.fee)) fee and the card\u{2019}s price as it is")
+                    Text("Net vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -519,65 +519,56 @@ struct CardValueLadderSectionView: View {
     }
 
     private func valueLadderRow(_ row: LadderRow) -> some View {
-        // (the grade that the card is judged at is the accent, the one it only pays in is gold)
-        let highlight: BadgeTone? = {
-            if row.isJudged { return .accent }
-            if row.isLong { return .gold }
-            return nil
-        }()
+        let source = row.source(for: card)
+        let above = row.aboveLimit(for: card)
+        let highlight = !above && source != nil
         let price = CardLogic.amount(row.price).flatMap { $0 > 0 ? $0 : nil }
         let net = (CardLogic.amount(card.priceUngraded) ?? 0) > 0 && price != nil ? CardLogic.amount(row.net) : nil
-
-        return HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Text(row.label)
-                    .font(.item.weight(highlight != nil ? .bold : .semibold))
-                    .foregroundStyle(row.ruledOut ? AppColors.muted : AppColors.ink)
-                    .frame(width: 62, alignment: .leading)
-
-                if row.isJudged {
-                    PillBadge(text: "Target", tone: .accent, compact: true)
-                } else if row.isLong {
-                    PillBadge(text: "Long shot", tone: .gold, compact: true)
-                }
-
-                if row.ruledOut {
-                    PillBadge(text: "Ruled out", tone: .neutral, compact: true)
-                }
-            }
-
-            Spacer(minLength: 4)
-
+        let amounts = Group {
             Text(price.map(CardLogic.formatMoney) ?? "\u{2014}")
                 .font(.item.weight(.semibold).monospacedDigit())
-                .foregroundStyle(row.ruledOut ? AppColors.muted : AppColors.ink)
+                .foregroundStyle(above ? AppColors.muted : AppColors.ink)
 
-            Group {
-                if let net {
-                    let isPositive = net >= 0
-                    Text(CollectorStyle.signedMoney(net))
-                        .font(.note.weight(highlight != nil ? .bold : .semibold).monospacedDigit())
-                        .foregroundStyle(isPositive ? AppColors.good : AppColors.alert)
-                        .frame(minWidth: 78, alignment: .trailing)
-                } else {
-                    Text(row.isRaw ? "Raw" : "\u{2014}")
-                        .font(.fine.weight(.medium))
-                        .foregroundStyle(AppColors.muted)
-                        .frame(minWidth: 78, alignment: .trailing)
+            if let net {
+                Text(CollectorStyle.signedMoney(net))
+                    .font(.note.weight(highlight ? .bold : .semibold).monospacedDigit())
+                    .foregroundStyle(above ? AppColors.muted : net >= 0 ? AppColors.good : AppColors.alert)
+                    .frame(minWidth: 78, alignment: .trailing)
+            } else {
+                Text(row.isRaw && price != nil ? "Baseline" : "\u{2014}")
+                    .font(.fine.weight(.medium))
+                    .foregroundStyle(AppColors.muted)
+                    .frame(minWidth: 78, alignment: .trailing)
+            }
+        }
+
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.label)
+                    .font(.item.weight(highlight ? .bold : .semibold))
+                    .foregroundStyle(above ? AppColors.muted : AppColors.ink)
+                if let source {
+                    PillBadge(text: source.title, tone: .accent, compact: true)
+                } else if row.isLong && !above {
+                    PillBadge(text: "Long shot", tone: .neutral, compact: true)
                 }
+                if above {
+                    PillBadge(text: "Above limit", tone: .neutral, compact: true)
+                }
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 4)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { amounts }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .trailing, spacing: 3) { amounts }
+                    .lineLimit(1).minimumScaleFactor(0.7)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
-            highlight?.soft ?? AppColors.raisedBackground,
+            highlight ? AppColors.accentSoft : AppColors.raisedBackground,
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .overlay {
-            if let highlight {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(highlight.ring, lineWidth: 1)
-            }
-        }
     }
 }

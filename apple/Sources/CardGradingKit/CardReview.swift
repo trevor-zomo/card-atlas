@@ -63,6 +63,19 @@ public extension Card {
     }
 }
 
+public extension LadderRow {
+    /// A lower-priced fallback is a quote for its own grade, never the grade shown on the card.
+    func source(for card: Card) -> CardReviewSummary.Source? {
+        guard let number = Int(grade), number == card.review.grade else { return nil }
+        return card.review.source
+    }
+
+    func aboveLimit(for card: Card) -> Bool {
+        guard let number = Int(grade), let limit = Int(card.scanGrade), limit > 0 else { return ruledOut }
+        return ruledOut || number > limit
+    }
+}
+
 public enum FindingDecision: String, Codable, Sendable, CaseIterable {
     case unreviewed = ""
     case confirmed, clear, print, scan, wear, scratch, crease

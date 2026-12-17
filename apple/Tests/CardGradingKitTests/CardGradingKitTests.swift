@@ -13,6 +13,10 @@ struct CardGradingKitTests {
         """
         var card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
         #expect(card.review.source == .ai)
+        #expect(LadderRow(grade: "8").source(for: card) == .ai)
+        #expect(LadderRow(grade: "8").aboveLimit(for: card))
+        #expect(!LadderRow(grade: "7").aboveLimit(for: card))
+        #expect(LadderRow(grade: "7", mark: "judged").source(for: card) == nil)
         #expect(card.review.interval?.label.contains("7–9") == true)
         #expect(card.borderShare?.contains("13") == true)
         let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
@@ -26,6 +30,8 @@ struct CardGradingKitTests {
         #expect(card.review.source == .scan && card.review.grade == 7)
         card.ownGrade = "6"
         #expect(card.review.source == .owner && card.review.grade == 6)
+        #expect(LadderRow(grade: "6").source(for: card) == .owner)
+        #expect(LadderRow(grade: "raw").source(for: Card(cardId: "missing")) == nil)
         #expect(Card(cardId: "missing").review.grade == nil)
     }
 

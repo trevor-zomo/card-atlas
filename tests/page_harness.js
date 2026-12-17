@@ -170,6 +170,14 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
     result.estimate = words(getElementById("review-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
+    run(`renderLadder({review_summary:{source:"ai",grade:9}, scan_grade:"8", price_ungraded:"0.99",
+      ladder:[{grade:"8",price:"15.00",net:"-10.99",mark:"judged"},
+              {grade:"9",price:"",net:"",mark:""},
+              {grade:"10",price:"179.99",net:"154.00",mark:"long"}]})`);
+    const rungs = getElementById("ladder-panel").children[1].children;
+    result.quotes = rungs.map(words);
+    result.aboveHighlighted = rungs[2].children.some(node =>
+      typeof node === "object" && /(?:rung-bar|rung-net pos)/.test(node.className));
     const scan = {side:"front", width:400, height:600, ceiling:6, image_sha256:"d".repeat(64), revision:"", decisions:{},
       findings:[{id:"a".repeat(24), category:"corners", point:[20,30], path:[], title:"Top left", limited:true}]};
     page.Image = class { naturalWidth=400; naturalHeight=600; async decode() {} };

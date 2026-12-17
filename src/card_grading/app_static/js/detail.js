@@ -742,30 +742,34 @@ function renderAiPanel(card) {
 }
 
 function renderLadder(card) {
-  // every rung comes from the server: the price, what grading earns there, which grade the card is judged by,
-  // which is its long shot, and which grades its scans rule out
+  // Quotes and net amounts come from the server. Its fallback price may be for a lower
+  // grade, so label only the actual grade and keep higher sales visible for comparison.
   const ladder = card.ladder || [];
   const settings = state.settings || {};
+  const summary = gradeSummary(card);
   const maxPrice = Math.max(...ladder.map(rung => amount(rung.price) || 0), 0);
   const rungs = ladder.map(rung => {
     const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
+    const above = rung.ruled_out || (Number(card.scan_grade) > 0 && Number(rung.grade) > Number(card.scan_grade));
+    const matched = !raw && String(summary.grade) === rung.grade;
+    const upside = !above && !matched && rung.mark === "long";
     let netText = "\u2014", netCls = "";
-    if (raw) netText = card.value ? `My ${moneyShort(card.value)}` : (price ? "Baseline" : "No raw");
-    else if (net !== null && amount(card.price_ungraded) > 0) {
-      netText = (net > 0 ? "+" : "") + moneyShort(net) + " net";
-      netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
+    if (raw) netText = price ? "Baseline" : "No raw price";
+    else if (price > 0 && net !== null && amount(card.price_ungraded) > 0) {
+      netText = (net > 0 ? "+" : net < 0 ? "−" : "") + money(Math.abs(net)) + " net";
+      if (!above) netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
     }
     const barW = maxPrice > 0 && price ? Math.max(8, Math.round((price / maxPrice) * 100)) : 0;
-    return h("div", { className: "rung" + (rung.mark === "judged" ? " judged" : rung.mark === "long" ? " upside" : "") + (rung.ruled_out ? " out" : ""),
-        title: rung.ruled_out ? "Its scans rule this grade out" : "" },
+    return h("div", { className: "rung" + (above ? " out" : matched ? " judged" : upside ? " upside" : ""),
+        title: above ? "Above the measured scan limit" : "" },
       h("div", { className: "rung-top" },
         h("span", { className: "rung-grade" }, raw ? "Raw" : "PSA " + rung.grade),
-        rung.mark === "judged" && h("span", { className: "rung-tag judged" }, "Judged"),
-        rung.mark === "long" && h("span", { className: "rung-tag upside" }, "Long shot"),
-        rung.ruled_out && price !== null && h("span", { className: "rung-tag out" }, "Ruled out")),
-      h("div", { className: "rung-price" + (price ? "" : " empty") }, price ? moneyShort(price) : "\u2014"),
+        matched && h("span", { className: "rung-tag judged" }, gradeNames[summary.source]),
+        upside && h("span", { className: "rung-tag upside" }, "Long shot"),
+        above && h("span", { className: "rung-tag out" }, "Above limit")),
+      h("div", { className: "rung-price" + (price ? "" : " empty") }, reviewPrice(price)),
       h("div", { className: "rung-net " + netCls }, netText),
-      barW > 0 && h("div", { className: "rung-bar" }, h("i", { style: `width:${barW}%` })));
+      !above && barW > 0 && h("div", { className: "rung-bar" }, h("i", { style: `width:${barW}%` })));
   });
 
   const query = [card.year, card.brand, card.card_number && "#" + card.card_number, card.player].filter(Boolean).join(" ");
@@ -780,9 +784,9 @@ function renderLadder(card) {
 
   $("ladder-panel").replaceChildren(
     h("div", { className: "icard-head" },
-      h("span", { className: "icard-title" }, "What it sells for, grade by grade"),
-      h("span", { className: "muted num", style: "font-size:12px" }, `Net after ${moneyShort(settings.fee || 0)} fee`)),
-    h("div", { className: "ladder-grid" }, rungs),
+      h("span", { className: "icard-title" }, "Price by grade"),
+      h("span", { className: "muted num", style: "font-size:12px" }, `Net vs raw after ${money(settings.fee || 0)} fee`)),
+    h("div", { className: "ladder-grid" + (maxPrice >= 1000 ? " large" : "") }, rungs),
     lookup, reviewButton("Edit prices", () => {
       $("edit-details").open = true;
       const field = $("f_price_" + (amount(card.price_ungraded) > 0 ? "psa8" : "ungraded"));
