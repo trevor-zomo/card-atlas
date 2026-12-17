@@ -31,6 +31,8 @@ public struct GuideEvidence: Sendable, Equatable {
         case surname
         /// A team's own card: its front names the team and its manager.
         case team
+        /// The numbers in the list, distinct from the number of the checklist itself.
+        case checklist
         case none
     }
 
@@ -97,7 +99,8 @@ public struct GuideCandidate: Identifiable, Sendable, Equatable {
         case .close: said.append("name read, but for a letter")
         case .listed(let found, let of): said.append(found == of ? "its names read" : "\(found) of its \(of) names read")
         case .surname: said.append("surname read")
-        case .team: said.append("team and manager read")
+        case .team: said.append("team card heading")
+        case .checklist: said.append("checklist series")
         case .none: break
         }
         switch evidence.number {
@@ -138,6 +141,7 @@ public struct GuideMatch: Sendable, Equatable {
     public var readMaker: String
     /// What would make the answer sure, or why nothing was found; "" when it is sure.
     public var note: String
+    public var isChecklist: Bool = false
 
     public static let nothing = GuideMatch(
         confidence: .none, candidates: [], readName: "", readNumber: "", readYear: "", readMaker: "", note: ""
@@ -443,6 +447,7 @@ public struct GuideMatcher: Sendable {
         /// The figures that are printed as a card number is: large, and in a corner.
         var printedNumbers: Set<String> = []
         var headingNumbers: Set<String> = []
+        var listNumbers: Set<Int> = []
         var seenNumbers: Set<String> = []
         var copyrightYear: Int?
         var latestSeason: Int?
@@ -456,8 +461,12 @@ public struct GuideMatcher: Sendable {
 
         func showsTitle(_ name: String) -> Bool {
             guard hasOtherTitle else { return false }
-            let required = Set(GuideMatcher.words(name).map { $0 == "LEADER" ? "LEADERS" : $0 })
-            return required.count >= 3 && (required.contains("LEADERS") || required.contains("STARS"))
+            var required = Set(GuideMatcher.words(name).map { $0 == "LEADER" ? "LEADERS" : $0 })
+            if required == ["MVPS"] || required == ["MVP"] {
+                guard !GuideMatcher.years(in: name).isEmpty else { return false }
+                required = ["MOST", "VALUABLE", "PLAYERS"]
+            }
+            return required.count >= 3 && !required.isDisjoint(with: ["LEADERS", "STARS", "VALUABLE"])
                 && years.isSuperset(of: GuideMatcher.years(in: name))
                 && required.isSubset(of: titleWords)
         }
@@ -469,6 +478,7 @@ public struct GuideMatcher: Sendable {
         var figures = 0
         var marks = 0
         var lone: [(number: String, line: ReadLine, marked: Bool)] = []
+        var headings: [ReadLine] = []
         // the lines that name a card, or the surname of one, with the number that they begin with
         var naming: [(line: ReadLine, entries: Set<Int>, leading: String?)] = []
         var seasons: [Int] = []
@@ -485,12 +495,17 @@ public struct GuideMatcher: Sendable {
             side.titleWords.formUnion(words)
             // Vision can put the number and the heading in a single line, for example
             // "309 74 STOLEN BASE LDRS". A statistic in the rows below is not a card number.
-            if line.y <= 0.2, line.x <= 0.32, line.height >= 0.035, words.count >= 3,
-               words.contains("LDRS") || words.contains("LEADERS"),
-               let number = Self.leadingNumber(text), number.count <= 3 {
-                side.headingNumbers.insert(number)
-                side.seenNumbers.insert(number)
+            if line.y <= 0.2, line.height >= 0.03, words.count >= 2,
+               words.contains("LDRS") || words.contains("LEADERS") || words.contains("VALUABLE")
+                || (words.contains("TEAM") && words.contains("RECORDS")) {
+                headings.append(line)
+                if line.x <= 0.32, let number = Self.leadingNumber(text), number.count <= 3 {
+                    side.headingNumbers.insert(number)
+                    side.seenNumbers.insert(number)
+                }
             }
+            if hasDigits, let number = Self.loneNumber(text) ?? Self.leadingNumber(text),
+               let value = Int(number) { side.listNumbers.insert(value) }
 
             // figures, and what the side is
             if Self.isFigure(text) {
@@ -608,7 +623,12 @@ public struct GuideMatcher: Sendable {
             if rank > bestNameLine.rank { bestNameLine = (text, rank) }
         }
         side.nameLine = bestNameLine.text
-        side.isBack = figures >= Self.figuresOfABack || marks >= 2
+        for (number, line, _) in lone where line.y <= 0.2 && line.x <= 0.28 && line.height >= 0.024 {
+            if headings.contains(where: { $0.x > line.x && abs($0.y - line.y) < 0.035 }) {
+                side.headingNumbers.insert(number)
+            }
+        }
+        side.isBack = figures >= Self.figuresOfABack || marks >= 2 || !side.headingNumbers.isEmpty
 
         // a team's own card names its manager and the team: "Earl Weaver, Mgr." above ORIOLES
         if hasManager {
@@ -718,15 +738,80 @@ public struct GuideMatcher: Sendable {
         return evidence
     }
 
+    /// A checklist has a run of sequential numbers. Match that range, never the first
+    /// listed player. Without a range in the guide, require the checklist's own number
+    /// outside that run. Leave every such identification for the collector to check.
+    private func checklist(_ sides: [Side], hints: GuideHints) -> GuideMatch? {
+        let numbers = sides.reduce(into: Set<Int>()) { $0.formUnion($1.listNumbers) }
+        guard numbers.count >= 8 else { return nil }
+        var series: Set<Int> = []
+        for start in numbers where !numbers.contains(start - 1) {
+            var end = start
+            while numbers.contains(end + 1) { end += 1 }
+            if end - start >= 3 { series.formUnion(start ... end) }
+        }
+        let titled = sides.contains { $0.titleWords.contains("CHECKLIST") }
+        // A player's statistics may include every number from 1 to 30. Without an
+        // explicit heading there must be an extensive list on *both* sides.
+        let twoLists = sides.filter { $0.listNumbers.intersection(series).count >= 8 }.count >= 2
+        guard titled ? series.count >= 8 : twoLists && series.count >= 16 && series.count * 2 >= numbers.count
+        else { return nil }
+        let years = sides.reduce(into: Set<Int>()) { $0.formUnion($1.years) }
+        let maker = sides.map(\.maker).first { !$0.isEmpty } ?? ""
+        var candidates: [GuideCandidate] = []
+        for index in byName["CHECKLIST"] ?? [] {
+            let entry = entries[index], set = guide.sets[entry.set]
+            let card = set.cards[entry.card]
+            let range = card.player.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            let seen = Int(entry.numberKey).map(numbers.contains) ?? false
+            let support: Double
+            if range.count >= 2, range[0] < range[1] {
+                let overlap = series.filter { (range[0] ... range[1]).contains($0) }.count
+                guard overlap >= 8, overlap * 2 >= series.count else { continue }
+                support = Double(overlap) / Double(range[1] - range[0] + 1)
+            } else {
+                guard titled, seen, let number = Int(entry.numberKey), !series.contains(number) else { continue }
+                support = 1
+            }
+            var evidence = GuideEvidence(name: .checklist, number: seen ? .seen : .unknown)
+            if let year = entry.year, years.contains(year) { evidence.year = .possible }
+            if !maker.isEmpty { evidence.maker = maker == entry.maker ? .agrees : .conflict }
+            evidence.lookingThrough = hints.lookingThrough == entry.setId
+            evidence.likeness = hints.likeness[entry.setId]
+            candidates.append(GuideCandidate(setId: entry.setId, year: set.year, brand: set.brand,
+                card: card, evidence: evidence, score: Self.score(evidence) + 3 * support, sizeTwin: false))
+        }
+        candidates.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            let ownA = hints.ownedSets.contains(a.setId), ownB = hints.ownedSets.contains(b.setId)
+            return ownA == ownB ? a.id < b.id : ownA
+        }
+        return GuideMatch(confidence: .unsure,
+            candidates: Self.withTwins(Array(candidates.prefix(Self.mostCandidates)), in: self),
+            readName: "CHECKLIST", readNumber: "", readYear: "", readMaker: maker.capitalized,
+            note: "Check the series and the checklist’s own number. The names belong to the list.", isChecklist: true)
+    }
+
     /// The cards of the lists that fit the text read on one or two sides of a card, the best first.
     ///
     /// Which side is the front does not have to be said: a side that has statistics is a back.
     public func match(sides: [[ReadLine]], hints: GuideHints = GuideHints()) -> GuideMatch {
         let read = sides.filter { !$0.isEmpty }.map(read)
+        if let list = checklist(read, hints: hints) { return list }
         let backs = read.filter(\.isBack)
         let backRead = !backs.isEmpty
 
         var names: [Int: GuideEvidence.Name] = [:]
+        // A team records panel names many athletes. Its club heading and number
+        // belong to the team card, not to the first record holder in the table.
+        for back in backs where back.titleWords.isSuperset(of: ["TEAM", "RECORDS"]) {
+            for club in Self.clubs.intersection(back.titleWords)
+                where read.contains(where: { !$0.isBack && $0.titleWords.contains(club) }) {
+                for hit in teamCards[club] ?? [] where back.headingNumbers.contains(entries[hit].numberKey) {
+                    names[hit] = .team
+                }
+            }
+        }
         var surnames: Set<Int> = []
         for side in read {
             for (entry, level) in side.names where names[entry] != .exact { names[entry] = level }
@@ -795,8 +880,8 @@ public struct GuideMatcher: Sendable {
             for index in byNumber[number] ?? [] where !entries[index].isPerson {
                 let entry = entries[index]
                 let year = yearEvidence(entry)
-                let title = guide.sets[entry.set].cards[entry.card].player
-                if read.contains(where: { !$0.isBack && $0.showsTitle(title) }) {
+                let titles = guide.sets[entry.set].cards[entry.card].names
+                if read.contains(where: { !$0.isBack && titles.contains(where: $0.showsTitle) }) {
                     chosen[index] = GuideEvidence(name: .exact)
                 } else if chosen[index] == nil, year == .printed || year == .fits, makerEvidence(entry) != .conflict {
                     chosen[index] = GuideEvidence(name: GuideEvidence.Name.none)
@@ -910,6 +995,7 @@ public struct GuideMatcher: Sendable {
         case .exact: score += 3.0
         case .close: score += 2.4
         case .team: score += 2.2
+        case .checklist: score += 3
         case .listed(let found, let of): score += found >= 2 ? 3.4 : (of <= 1 ? 2.6 : 2.0)
         case .surname: score += 1.5
         case .none: break

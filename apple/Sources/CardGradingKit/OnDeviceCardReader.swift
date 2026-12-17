@@ -300,6 +300,16 @@ public enum OnDeviceCardReader {
             let hints = GuideHints(likeness: likeness, ownedSets: ownedSets)
             let matched = matcher.match(sides: sides, hints: hints)
             guideMatch = matched
+            if matched.isChecklist {
+                var reading = DeviceCardReading(
+                    confidence: .unreadable, brand: matched.readMaker, player: matched.readName,
+                    identifyNote: matched.note, readBy: deviceName, frontRotationCW: front.rotationDegreesCW,
+                    backRotationCW: back.rotationDegreesCW
+                )
+                reading.suggestions = Array(matched.candidates.prefix(5))
+                reading.evidence = FaceEvidence(warning: matched.note)
+                return reading
+            }
 
             if let top = matched.candidates.first, matched.confidence == .sure || matched.confidence == .likely {
                 let isTwin = matched.answer.count > 1
@@ -362,8 +372,16 @@ public enum OnDeviceCardReader {
             backRotationCW: back.rotationDegreesCW
         )
         reading.suggestions = Array((guideMatch?.candidates ?? []).prefix(5))
-        reading.evidence = FaceEvidence(front: frontParsed.player, back: backParsed.player,
-                                        number: backParsed.cardNumber, warning: reading.identifyNote)
+        if let matcher, let match = guideMatch, !match.candidates.isEmpty {
+            var proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: match)
+            if proof.front.isEmpty { proof.front = frontParsed.player }
+            if proof.back.isEmpty { proof.back = backParsed.player }
+            if proof.warning.isEmpty { proof.warning = reading.identifyNote }
+            reading.evidence = proof
+        } else {
+            reading.evidence = FaceEvidence(front: frontParsed.player, back: backParsed.player,
+                                            number: backParsed.cardNumber, warning: reading.identifyNote)
+        }
         return reading
     }
 

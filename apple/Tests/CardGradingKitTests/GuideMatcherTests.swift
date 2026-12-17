@@ -210,6 +210,62 @@ struct GuideMatcherTests {
         #expect(conflicting.confidence != .sure)
     }
 
+    @Test("An award heading and its year identify the title, not an athlete in the picture")
+    func awards() {
+        let list = OfflineGuide(version: "awards", sets: [
+            GuideSet(year: "1975", brand: "TOPPS MINI", cards: [
+                card("192", "1954 MVP'S"), card("193", "1955 MVP'S"), card("24", "WILLIE MAYS")
+            ])
+        ])
+        let front = [line("1954-MOST VALUABLE PLAYERS"), line("YOGI BERRA"), line("WILLIE MAYS")]
+        let back = [line("192 MOST VALUABLE PLAYERS-1954", 0.07, 0.05, 0.82, 0.05),
+                    line("For Yogi Berra"), line("© 1975 TOPPS CHEWING GUM")]
+        let match = GuideMatcher(guide: list).match(sides: [front, back])
+        #expect(match.confidence == .sure)
+        #expect(match.answer.first?.card.number == "192")
+    }
+
+    @Test("On a checklist the series takes precedence over any of the players listed")
+    func checklistSeries() {
+        let list = OfflineGuide(version: "lists", sets: [
+            GuideSet(year: "1971", brand: "TOPPS", cards: [
+                card("54", "CHECKLIST 1-132"), card("123", "CHECKLIST 133-263"),
+                card("133", "MICKEY LOLICH"), card("619", "CHECKLIST"), card("644", "JIM STEWART")
+            ])
+        ])
+        for (start, name, expected) in [(133, "Mickey Lolich", "123"), (644, "Jim Stewart", "619")] {
+            let front = [line("TOPPS"), line("Series Checklist"), line("\(start) \(name)")]
+                + ((start + 1) ... (start + 12)).map { line(String($0)) }
+            let back = [line(expected), line("© 1971 TOPPS CHEWING GUM")]
+            let reading = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: front), back: SideOCRResult(lines: back), matcher: GuideMatcher(guide: list)
+            )
+            #expect(reading.suggestions.first?.card.number == expected)
+            #expect(reading.suggestions.allSatisfy { $0.card.player.hasPrefix("CHECKLIST") })
+            #expect(!reading.isIdentifiable && reading.evidence?.number == "")
+        }
+        let statistics = [line("133 Mickey Lolich"), line("© 1971 TOPPS CHEWING GUM")]
+            + (1 ... 28).map { line(String($0)) }
+        let player = GuideMatcher(guide: list).match(sides: [[line("MICKEY LOLICH")], statistics])
+        #expect(player.candidates.first?.card.player == "MICKEY LOLICH")
+        #expect(!player.isChecklist)
+    }
+
+    @Test("Team records identify the club, not the first record holder")
+    func teamRecords() {
+        let list = OfflineGuide(version: "records", sets: [
+            GuideSet(year: "1971", brand: "TOPPS", cards: [
+                card("442", "CALIFORNIA ANGELS"), card("156", "BART JOHNSON")
+            ])
+        ])
+        let back = [line("442", 0.05, 0.08, 0.08, 0.035),
+                    line("ANGELS TEAM RECORDS", 0.2, 0.08, 0.74, 0.04), line("BATTING"),
+                    line("Games"), line("156"), line("BART JOHNSON"), line("© TOPPS")]
+        let match = GuideMatcher(guide: list).match(sides: [[line("ANGELS")], back])
+        #expect(match.candidates.first?.card.number == "442")
+        #expect(match.candidates.first?.evidence.number == .printed)
+    }
+
     @Test("A figure of the statistics is not taken for the card number")
     func statisticsAreNotCardNumbers() {
         // the number was not read; "287" among the statistics is Sakata's number in 1981 Topps
