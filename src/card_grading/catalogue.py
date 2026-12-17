@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS rescan_queue (
     card_id TEXT PRIMARY KEY,
     record TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rescan_session (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    record TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cards (
     seq INTEGER PRIMARY KEY,
     card_id TEXT NOT NULL DEFAULT '',

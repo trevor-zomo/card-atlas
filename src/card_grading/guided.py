@@ -1,0 +1,169 @@
+"""A shared, resumable walk through a fixed list of physical cards.
+
+The session stores a snapshot of each request and a one-use capture token. Its current
+state comes from the actual scans and measurement history, so restarting or switching
+clients during a scan or a comparison never consumes the next card.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections import Counter
+from http import HTTPStatus
+from pathlib import Path
+
+from card_grading import catalogue, duplicates, measurement_review, rescan_center
+from card_grading.app_cards import card_view, finest_scans
+from card_grading.app_settings import SCAN_LANE, ApiError, read_catalogue
+
+
+def _load(library: Path) -> dict | None:
+    rows = catalogue.review_data(library, "SELECT record FROM rescan_session")
+    return json.loads(rows[0][0]) if rows else None
+
+
+def _store(db, session: dict | None) -> None:
+    if session is None:
+        db.execute("DELETE FROM rescan_session")
+    else:
+        db.execute("INSERT OR REPLACE INTO rescan_session VALUES (1, ?)", (json.dumps(session),))
+
+
+def _start(app, rows: list[dict], ids: list[str]) -> dict:
+    if (not isinstance(ids, list) or not ids or not all(isinstance(cid, str) for cid in ids)
+            or len(set(ids)) != len(ids)):
+        raise ApiError("Select one or more different cards from the pull list.")
+    cards = {r["card_id"]: r for r in rows if duplicates.original(r)}
+    selected = [cards[cid] for cid in ids if cid in cards]
+    finest, settings = finest_scans(rows), app.settings()
+    views = [card_view(row, settings, finest=finest) for row in selected]
+    items = rescan_center.center(selected, views, measurement_review.queue_records(app.library), catalogue_rows=rows)
+    if len(items) != len(ids):
+        raise ApiError("The pull list changed. Refresh and select the cards again.", HTTPStatus.CONFLICT)
+    by_id = {item["card_id"]: item for item in items}
+    requests = []
+    for row in selected:
+        item = by_id[row["card_id"]]
+        requests.append({"card_id": row["card_id"], "stamp": row.get("scanned_at") or "",
+                         "code": row.get("card_code") or "", "old": measurement_review._limit(row),
+                         "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
+                         "reason": item["reason"], "locations": item["locations"]})
+    return {"requests": requests, "outcomes": [], "retries": 0, "step": uuid.uuid4().hex}
+
+
+def _current(library, rows, session) -> dict:
+    request = session["requests"][len(session["outcomes"])]
+    cid = request["card_id"]
+    current = {k: v for k, v in request.items() if k not in ("stamp", "code")}
+    original = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
+    if (not original or (original.get("scanned_at") or "") != request["stamp"]
+            or (request["code"] and request["code"] != original.get("card_code"))):
+        return current | {"phase": "changed", "message": "The original changed. Set it aside and check the card."}
+    captures = [r for r in rows if r.get("rescan_step") == session["step"]]
+    if not captures:
+        return current | {"phase": "ready", "message": "Feed the opposite long edge first. Include both sides."}
+    paired = [r for r in captures if r.get("duplicate") == duplicates.RESCAN and r.get("same_as") == cid]
+    pending = [r for r in captures if duplicates.pending(r)]
+    if len(paired) > 1 or (len(paired) + len(pending) > 1):
+        return current | {"phase": "multiple", "message": "Several cards arrived. Check each one in Matches."}
+    if pending:
+        scan = pending[0]
+        if not scan.get("card_code"):
+            return current | {"phase": "identify", "scan_id": scan["card_id"],
+                              "message": scan.get("identify_note") or "Identify the new scan before comparing it."}
+        return current | {"phase": "compare", "scan_id": scan["card_id"],
+                          "message": scan.get("rescan_reason") or "Check both sides before combining scans."}
+    if not paired or not paired[0].get("rescan_run"):
+        return current | {"phase": "separate", "message": "No link to this copy. Scan again or set it aside."}
+    scan = paired[0]
+    run = measurement_review._load(library, scan["rescan_run"])
+    change = next(c for c in run["changes"] if c["card_id"] == cid)
+    state = change["state"]
+    missing = [site for site in current["locations"]
+               if site not in (change["after"].get("measured_sites") or "").split("|")]
+    if state == "saved" and original.get("measurement_revision") != run["id"]:
+        state = "superseded"
+    ok = state in ("saved", "pending") and not missing
+    message = change["reason"]
+    if ok:
+        message = "The requested areas are visible. " + (message or "Check the combined result.")
+    elif state in ("undone", "dismissed", "superseded"):
+        message = "The earlier proposal is no longer active. Check History before another scan."
+    return current | {"phase": "result", "scan_id": scan["card_id"], "run_id": run["id"], "state": state,
+                      "ok": ok, "message": message, "missing": missing or change["locations"],
+                      **{k: change[k] for k in ("old", "new", "old_front", "old_back", "front", "back", "level")}}
+
+
+def _view(library: Path, rows: list[dict], session: dict) -> dict:
+    counts = Counter(item["action"] for item in session["outcomes"])
+    result = {"total": len(session["requests"]), "done": len(session["outcomes"]), "retries": session["retries"],
+              "accepted": counts["accept"], "skipped": counts["skip"], "aside": counts["aside"],
+              "step": session["step"], "outcomes": session["outcomes"]}
+    if session["step"]:
+        result["current"] = _current(library, rows, session)
+    result["version"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+    return result
+
+
+def view(library: Path, rows: list[dict]) -> dict | None:
+    session = _load(library)
+    return _view(library, rows, session) if session else None
+
+
+def capture_options(library: Path, rows: list[dict], cid: str, step: str) -> dict:
+    session = view(library, rows)
+    current = (session or {}).get("current", {})
+    if (current.get("card_id") != cid or current.get("phase") != "ready" or session["step"] != step):
+        raise ApiError("This session moved on. Reopen it to check the current copy.", HTTPStatus.CONFLICT)
+    return {"rescan_step": step, "rescan_sites": "|".join(current["locations"])}
+
+
+def update(app, options: dict) -> dict:
+    """Check the exact displayed step before advancing. Save the decision and progress together."""
+    action = options.get("action")
+    with app.lock:
+        app._require_idle_writer()
+        if app.running(SCAN_LANE):
+            raise ApiError("Wait for the current capture to finish.", HTTPStatus.CONFLICT)
+        _, rows = read_catalogue(app.library)
+        session = _load(app.library)
+        if action == "start":
+            if session and session["step"]:
+                raise ApiError("A session is already in progress. Resume it first.", HTTPStatus.CONFLICT)
+            session = _start(app, rows, options.get("card_ids"))
+        else:
+            shown = _view(app.library, rows, session) if session else None
+            if not shown or shown["version"] != options.get("version"):
+                raise ApiError("The session changed. Refresh to see the current card.", HTTPStatus.CONFLICT)
+            current = shown.get("current")
+            if not current:
+                if action != "close":
+                    raise ApiError("The session is finished.")
+                catalogue.commit_review(app.library, lambda db: _store(db, None))
+                return {"session": None}
+            if action == "end":
+                session["step"] = ""
+            else:
+                if action == "retry":
+                    if current["phase"] in ("ready", "changed"):
+                        raise ApiError("Open the current card before scanning.")
+                    session["retries"] += 1
+                elif action in ("skip", "aside", "accept"):
+                    if action == "accept" and not current.get("ok"):
+                        raise ApiError("Compare the scans and resolve the missing evidence before accepting.",
+                                       HTTPStatus.CONFLICT)
+                    session["outcomes"].append({"action": action, **{
+                        key: current[key] for key in ("card_id", "scan_id", "old", "new") if key in current}})
+                else:
+                    raise ApiError("Choose accept, retry, skip, set aside or end.")
+                finished = len(session["outcomes"]) == len(session["requests"])
+                session["step"] = "" if finished else uuid.uuid4().hex
+                if action in ("accept", "retry") and current.get("state") == "pending":
+                    measurement_review.decide(app, {"run_id": current["run_id"], "card_ids": [current["card_id"]],
+                                                    "action": "apply" if action == "accept" else "dismiss"},
+                                              on_commit=lambda db: _store(db, session))
+                    return {"session": _view(app.library, rows, session)}
+        catalogue.commit_review(app.library, lambda db: _store(db, session))
+        return {"session": _view(app.library, rows, session)}

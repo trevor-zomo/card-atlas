@@ -35,6 +35,7 @@ from card_grading import (
     condition,
     duplicates,
     grader,
+    guided,
     identify,
     measurement_review,
     offline,
@@ -295,6 +296,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "library": str(self.library.resolve()),
             "cards": cards,
             "rescan_center": rescan_center.center(rows, cards, records),
+            "rescan_session": guided.view(self.library, rows),
             "settings": settings,
             # whether the card reader and AI grader answer, as last found
             "reader": self.reader_state(),

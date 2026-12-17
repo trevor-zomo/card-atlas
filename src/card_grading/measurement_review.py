@@ -102,7 +102,7 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
     return "", []
 
 
-def _change(library: Path, scans: list[dict], dpi: float) -> dict | None:
+def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None) -> dict | None:
     row = scans[0]
     signature = _signature(library, scans)
     copies = [s.copy() for s in scans]
@@ -110,12 +110,22 @@ def _change(library: Path, scans: list[dict], dpi: float) -> dict | None:
     new = copies[0]
     after = {k: new.get(k) or "" for k in MEASURE_COLUMNS}
     # New location metadata alone does not require a decision on a previously measured card.
-    if all(all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
+    if not guided and all(all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
         return None
     # A personal grade or model estimate does not strengthen or weaken physical evidence.
     review = confidence.review(new | {"ai_grade": ""}, dpi, {})
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
+    if guided:
+        seen = set(after["measured_sites"].split("|"))
+        missing = [s for s in (guided.get("rescan_sites") or "").split("|") if s and s not in seen]
+        if missing:
+            sites = missing
+            blocked = "The new scan still misses a requested area. Keep the saved assessment."
+        elif not all((library / (guided.get(f) or "")).is_file() for f in ("front_file", "back_file")):
+            blocked = "The new scan needs both sides. Keep the saved assessment."
+        elif not _limit(new):
+            blocked = blocked or "There is still too little evidence for a scan limit."
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
             "old": _limit(row), "new": _limit(new), "reason": blocked or review["limiter"],
             "previous_reason": confidence.review(row, dpi, {})["limiter"],
@@ -212,7 +222,7 @@ def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) ->
     change["state"] = "undone" if undo else "saved"
 
 
-def decide(app, options: dict) -> dict:
+def decide(app, options: dict, *, on_commit=None) -> dict:
     """All selected changes succeed together. The client cannot supply grades, findings or undo values."""
     action, ids = options.get("action"), options.get("card_ids")
     if not isinstance(action, str) or action not in ACTIONS:
@@ -240,7 +250,12 @@ def decide(app, options: dict) -> dict:
                 _check(app.library, c, group, run["id"] if action == "undo" else "")
                 _assign(c, group, run["id"], action == "undo")
             update = columns, rows
-        catalogue.commit_review(app.library, lambda db: _store(run, db), update)
+        def persist(db):
+            _store(run, db)
+            if on_commit:
+                on_commit(db)
+
+        catalogue.commit_review(app.library, persist, update)
         return _summary(run)
 
 
@@ -254,18 +269,22 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
     groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)]
     dpi = finest_scans(rows)
     changes, centred = [], 0
+    guided = {s["same_as"]: s for s in rows if linked and s["card_id"] in wanted and s.get("rescan_step")}
     if job:
         job.at(STEP_MEASURE, 0, len(groups))
     for i, group in enumerate(groups, 1):
         if job and job.stop.is_set():
             return 0, {}
-        change = _change(app.library, group, dpi[group[0]["card_id"]])
+        cid = group[0]["card_id"]
+        change = _change(app.library, group, dpi[cid], guided.get(cid))
         if change:
             changes.append(change)
         centred += bool((change["after"] if change else group[0]).get("centering_worst"))
         if job:
             job.at(STEP_MEASURE, i, len(groups))
     run = _new_run(label, len(groups), changes)
+    for scan in guided.values():
+        scan["rescan_run"] = run["id"]
     with app.lock:
         if job and job.stop.is_set():
             return 0, {}
@@ -275,7 +294,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         for change in changes:
             group = fresh.get(change["card_id"], [])
             _check(app.library, change, group)
-            if not preview and change["state"] == "pending" and (
+            if not preview and change["card_id"] not in guided and change["state"] == "pending" and (
                     change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
                     or (linked and change["old"] is None)):
                 _assign(change, group, run["id"])

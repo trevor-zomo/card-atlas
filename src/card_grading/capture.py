@@ -1133,6 +1133,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         columns, existing = read_catalogue(catalogue_path)
         if upload_id and catalogue_store.upload_receipt(library, upload_id):
             return []
+        if rescan and rescan.get("rescan_step"):
+            # Re-check under the catalogue lock, after the feeder and crop work. A queued
+            # upload or a second device may have filled this slot in the meantime.
+            states = catalogue_store.review_data(library, "SELECT record FROM rescan_session")
+            session = json.loads(states[0][0]) if states else {}
+            if (session.get("step") != rescan["rescan_step"]
+                    or any(r.get("rescan_step") == rescan["rescan_step"] for r in existing)):
+                raise CaptureError("This session moved on. Check the saved capture before trying again.")
         batch = existing_batch(library, batch, existing)
         position = _next_position(library, batch, existing)
         image_dir = library / "images" / batch
@@ -1214,7 +1222,8 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     meta = _load_failed_meta(library, folder)
     if meta:
         if meta.get("second_look"):
-            rescan = {k: meta[k] for k in ("second_look", "rescan_target", "rescan_stamp", "rescan_code")
+            rescan = {k: meta[k] for k in ("second_look", "rescan_target", "rescan_stamp", "rescan_code",
+                                           "rescan_step", "rescan_sites")
                       if k in meta}
         dpi = meta.get("dpi")
         turned_sides = tuple(meta.get("turned_sides") or ())

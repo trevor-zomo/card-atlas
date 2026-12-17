@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from card_grading import calibration, grader, identify, measurement_review, rescan_center
+from card_grading import calibration, grader, guided, identify, measurement_review, rescan_center
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
     DEFAULT_PORT,
@@ -70,6 +70,7 @@ def make_handler(app: CardApp, check_host: bool = True,
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/rescans/pull": lambda options: rescan_center.pull(app, options),
+             "/api/rescans/session": lambda options: guided.update(app, options),
              "/api/rescans/match": lambda options: rescan_center.resolve(app, options),
              "/api/measurements/preview": lambda options: measurement_review.preview(app, options),
              "/api/measurements/decide": lambda options: measurement_review.decide(app, options),

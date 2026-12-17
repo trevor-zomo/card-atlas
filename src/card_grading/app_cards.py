@@ -158,7 +158,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items()
             if column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
-                              "measured_sites", "measurement_revision")}
+                              "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites")}
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)

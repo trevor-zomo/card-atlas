@@ -16,6 +16,8 @@ NO_ORIGINAL = "No original found. Check the identity or keep separately."
 
 def prepare(library: Path, options: dict) -> dict | None:
     target = options.get("rescan_target")
+    if options.get("rescan_step") and not target:
+        raise ApiError("Select the current card in the session before scanning.")
     if not options.get("second_look"):
         if target:
             raise ApiError("A prepared card needs Second look enabled.")
@@ -33,6 +35,9 @@ def prepare(library: Path, options: dict) -> dict | None:
             or options.get("rescan_code") and options["rescan_code"] != row.get("card_code")):
         raise ApiError("The selected original changed. Check it before uploading again.",
                        HTTPStatus.PRECONDITION_FAILED)
+    if options.get("rescan_step"):
+        from card_grading import guided
+        metadata.update(guided.capture_options(library, rows, cid, options["rescan_step"]))
     return metadata | {"rescan_target": cid, "rescan_stamp": row.get("scanned_at") or "",
                        "rescan_code": row.get("card_code") or ""}
 
