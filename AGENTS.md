@@ -2,6 +2,10 @@
 
 ## Verification & Quality Bar
 
+- **Fast local verification commands:**
+  - Python tests & lint: `.venv/bin/pytest` and `.venv/bin/ruff check src tests`
+  - Web UI script harness: `node tests/page_harness.js`
+  - Swift package tests: `swift test --package-path apple`
 - **Prove fixes end-to-end on real scans:** Before reporting scanning, cropping, identification, or pricing changes, verify against real library scans (using an APFS clone `cp -Rc my_cards <tmp>` for tests) and confirm downstream actions (`Assess`, `Identify`, prices) succeed. Repair already-scanned cards affected by a bug, not only future scans.
 - **Web UI verification:** Run `tests/page_harness.js` (catches script-load regressions) and capture screenshots via `python scripts/page_shot.py <url> out.png --width 390 --full` against `python scripts/pretend_server.py --clone <tmp> --port 8770`.
 - **Visual design language:** Keep the neutral grey surfaces + single indigo accent theme (`:root` tokens in `src/card_grading/app_static/index.html` and `AppColors` in `apple/Sources/CardGradingApp/Views/Theme.swift`): larger type, tonal borderless buttons, natural-case player names (`nice()` / `CardLogic.nice`), bottom tab bar on phones, no gradients or spaced-capitals labels.
