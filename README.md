@@ -254,15 +254,33 @@ Choose **Findings** to see where the scan checks found something worth inspectin
 
 Use **Your assessment** to confirm a finding or label what you see. **Unreviewed** clears the label. Reviews are saved in the library's `finding-reviews/` folder by card, side, image digest and finding. They leave the JPEGs, machine grades and training labels unchanged. If another reviewer saved first, reload the findings before deciding again.
 
+#### Identify cards
+
+Open **Identify cards** from Home or Tools to review cards that still need an identity. Choose a box or work through the whole library. **Unread** contains new scans. **Read missing** uses the connected reader, and the Apple apps can also read on the device with Apple Vision. Each reading in this workspace is a draft. Reopening the library keeps the drafts and your **Review later** list. Automatic reads skip pending drafts and hand-entered identities.
+
+Check both scans against the player or title and the printed number. The candidates explain which clues matched and show a local ungraded price when available. The common set in the box helps rank the choices. A measured Mini or standard size requires both calibrated scans. A camera photo alone cannot decide between them.
+
+Use **Suggestions** to work through readings without warnings. **Check details** includes uncertain names, checklists and multi-player titles. **Conflicts** narrows that list to readings that disagree. If the front and back name different players, pull the physical card and compare it with both images. Leave it in **Review later** if you cannot verify the pair.
+
+Choose **Confirm** to save the identity, update its local price and move on. Search by name or an exact number such as `#309`, or use **Edit details** to make a correction. In the web app and on Mac, the left and right arrows move between cards, **1–4** confirm a displayed candidate, **E** edits and **L** defers or returns a card. Shortcuts are inactive while typing. Conflicting scans require a separate check before confirmation.
+
 #### Rescan Center
 
 Open **Rescan Center** from Home, Add cards or Tools. **Pull list** shows the reason for each rescan and names the affected corners or borders when the evidence supports it. Choose **Flagged in review** to isolate protected cards. Sort by **Box order** to work through each load, or by **Priority** to start with the most urgent checks. **Mark pulled** records progress in the library. A resolved request leaves the list after its measurement is saved.
 
-**Compare cards** searches the library by player, box or exact number such as `#58`. For repeated cards, **Compare copies** shows each physical copy, its box position and its own measurements. **Prepare rescan** selects that particular card for the next capture in the same box. For a feeder scan, load the opposite long edge first. The 600 dpi setting applies to that scan only. Include both sides and keep a little backing visible. For photos, add the back to the selected front. A queued photo keeps its selection across restarts and upload retries.
+**Start with urgent** begins a guided session with the highest-priority requests. The other start button follows the current filters and sort order. Load one card at a time, feeding the opposite long edge first at 600 dpi. Alternatively, choose a pair of photos or import a single front and back from a folder. The current request shows the saved scan limit and the areas that need another look. **Done** saves your place in the library. An offline capture stays tied to that step and will be held if another device has advanced the session.
+
+Compare the proposed limit and the corner counts with the saved measurements. **Accept & continue** is available when the requested evidence is present and the result can be used. **Scan again** retries the same card. **Skip** moves on without changing pull status. **Set aside** marks the card as pulled for later review. **End session** shows the results. Unfinished requests remain on the pull list.
+
+**Compare cards** searches the library by player, box or exact number such as `#58`. For repeated cards, **Compare copies** shows each physical copy, its box position and its own measurements. **Prepare rescan** selects that particular card for the next capture in the same box. The 600 dpi setting applies to that scan only. Include both sides and keep a little backing visible. For photos, add the back to the selected front. A queued photo keeps its selection across restarts and upload retries.
 
 Check **Matches** after identification. The app can link a unique, verified match automatically. When more than one physical copy could match, compare **Front** and **Back**, then choose **Confirm same copy** or **Keep separate**. If the identities disagree, check the set and number before combining. Pending scans stay out of collection counts. A link retains both images, and changed limits appear in History for review.
 
+Use the corner selector or **Print detail** to compare wear and printing. The viewer lines up an upside-down image when the central artwork agrees. **Turn right image** adjusts the comparison by hand. Turning the view also selects the corresponding physical corner and reverses the displayed border ratios. The saved images stay unchanged.
+
 On Mac and iPhone, each saved picture and its visual match now belong to one server, library and scan. This keeps two scans with the same filename from appearing under the wrong card. If you downloaded pictures with an earlier version, reconnect once and open **Tools → Your cards, offline**. Fetch any missing pictures, then choose **Make the prints** for offline recognition. The original scans stay in your library.
+
+The library stores review drafts, the current session and measurement history in `cards.db`. Use `card-grading-backup` to preserve this progress together with the scans. The CSV contains the saved catalogue fields.
 
 Open a card to see its AI prediction, scan ceiling, visible corners on each face, limiting measurement and recommended next step. **Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
 
@@ -665,6 +683,8 @@ A library keeps its settings in `<library>/settings.json`. Use **Add cards** and
 | `sides`, `status`, `note` | Front/back check (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
 | `fingerprint`, `same_as`, `duplicate`, `second_look` | Visual duplicate detection, rescan/copy decision, and second-look pairing state |
 | `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason` | Selected original, its capture time and identity, suggested match and reason to check |
+| `rescan_step`, `rescan_sites`, `rescan_run` | Guided capture step, requested areas and measurement review for a rescan |
+| `capture_source`, `read_source`, `read_front`, `read_back`, `read_number`, `read_size`, `read_warning` | Capture method, reader and supporting clues from each side of a card |
 | `measured_sites`, `measurement_revision` | Observed sites and the review that last changed the measurements |
 | `year`, `brand`, `card_number`, `player`, `card_code` | Canonical card identity |
 | `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, what could not be read, `hand` override flag, watchlist alerts |
