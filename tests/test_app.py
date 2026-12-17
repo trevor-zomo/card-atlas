@@ -1282,6 +1282,40 @@ def test_triage_bulk_endpoint(server, library, monkeypatch):
     assert wait_for_job(server)["state"] == "done"
 
 
+def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, library):
+    url = server + "/api/card/box01-0001/evidence"
+    columns, rows = app.read_catalogue(library)
+    row = rows[0]
+    row.update(dpi="300", sides=capture.SIDES_CHECKED, status=capture.STATUS_OK, note="", own_grade="8", ai_grade="7")
+    app.write_catalogue(library, columns, rows)
+    path = library / row["front_file"]
+    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
+    scan.paste((70, 56, 45), (14, 14, 26, 27))
+    scan.save(path, quality=95)
+    before = path.read_bytes(), (library / "cards.csv").read_bytes()
+    assert call(url + "?side=bad")[0] == 400
+    status, report = call(url)
+    assert status == 200 and report["side"] == "front" and report["findings"]
+    item = report["findings"][0]
+    assert report["image_sha256"] == hashlib.sha256(before[0]).hexdigest()
+    body = dict(side="front", image_sha256=report["image_sha256"], finding_id=item["id"],
+                decision="print", revision=report["revision"])
+    assert call(url, body | {"decision": "invented"})[0] == 400
+    status, saved = call(url, body)
+    assert status == 200 and saved["decisions"] == {item["id"]: "print"}
+    assert call(url, body)[1] == saved  # Replaying a lost response.
+    assert call(url)[1]["decisions"] == saved["decisions"]
+    assert not call(url + "?side=back")[1]["decisions"]
+    assert call(url, body | {"decision": "wear"})[0] == 409
+    status, cleared = call(url, body | {"revision": saved["revision"], "decision": ""})
+    assert status == 200 and cleared["decisions"] == {}
+    assert (path.read_bytes(), (library / "cards.csv").read_bytes()) == before
+    assert call(server + "/api/state")[1]["cards"][0]["review_summary"]["source"] == "owner"
+    scan.transpose(Image.Transpose.ROTATE_90).save(path, quality=95)
+    assert call(url, body)[0] == 409
+    assert call(url)[1]["revision"] == ""
+
+
 def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)

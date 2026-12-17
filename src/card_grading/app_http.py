@@ -229,6 +229,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     )
                 elif (inspect_match := re.fullmatch(r"/api/card/([^/]+)/inspect", url.path)):
                     self._json(app.inspect_card(urllib.parse.unquote(inspect_match.group(1))))
+                elif (evidence_match := re.fullmatch(r"/api/card/([^/]+)/evidence", url.path)):
+                    side = urllib.parse.parse_qs(url.query, keep_blank_values=True).get("side", ["front"])[0]
+                    self._json(app.card_evidence(urllib.parse.unquote(evidence_match.group(1)), side))
                 elif (boundary_match := re.fullmatch(r"/api/card/([^/]+)/boundary", url.path)):
                     query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
                     side = query.get("side", ["front"])[0]
@@ -269,7 +272,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
                 card = re.fullmatch(
-                    r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete|/boundary)?", path)
+                    r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete|/boundary|/evidence)?",
+                    path)
                 if path == "/api/session":
                     expires = str(int(time.time()) + session_seconds)
                     cookie = (f"cards_session={expires}.{self._signature(expires)}; Path=/; "
@@ -277,6 +281,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                     if self.headers.get("Origin", "").startswith("https://"):
                         cookie += "; Secure"
                     self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
+                elif card and card.group(2) == "/evidence":
+                    self._json(app.review_finding(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/boundary":
                     self._json(app.save_boundary_review(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/swap":

@@ -15,10 +15,12 @@ from PIL import Image
 from card_grading import (
     boundary_reviews,
     capture,
+    card_evidence,
     condition,
     defects,
     duplex_index,
     duplicates,
+    finding_reviews,
     grader,
     identify,
     line_evidence,
@@ -265,6 +267,22 @@ class CardOpsMixin:
             return result | {"corner_size": _corner_size(image), "image_sha256": digest,
                              "review": review,
                              "comparison": boundary_reviews.compare(review, result) if review else None}
+
+    def card_evidence(self, card_id: str, side: str) -> dict:
+        """Only build the extended evidence when a collector asks to inspect a face."""
+        report = card_evidence.project(self.inspect_boundary(card_id, side, with_defects=True))
+        return report | finding_reviews.load(self.library, card_id, side, report["image_sha256"])
+
+    def review_finding(self, card_id: str, body: dict) -> dict:
+        finding_reviews.validate(body)
+        # Verify the location outside the lock. A subsequent rotate/swap must
+        # invalidate the review before it can be written to the new image.
+        report = self.card_evidence(card_id, body["side"])
+        with self.lock:
+            _, rows = read_catalogue(self.library)
+            _, path = self._resolve_card_image(rows, card_id, body["side"])
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            return finding_reviews.save(self.library, card_id, digest, report, body)
 
     def save_boundary_review(self, card_id: str, body: dict) -> dict:
         side = body.get("side")

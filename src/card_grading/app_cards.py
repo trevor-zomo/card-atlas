@@ -7,7 +7,18 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices, scans
+from card_grading import (
+    assess,
+    capture,
+    card_review,
+    condition,
+    confidence,
+    duplicates,
+    grader,
+    identify,
+    prices,
+    scans,
+)
 from card_grading.app_settings import (
     DEFAULT_SETTINGS,
     KEPT_APART_COLUMN,
@@ -183,6 +194,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
     view["ai_ev"] = grader.expected_grading_ev(ai_probs, row, fee)
     view["grade_review"] = confidence.review(row, dpi, ai_probs)
+    view["review_summary"] = card_review.summary(view, effective_settings, ai_probs)
     return view
 
 
