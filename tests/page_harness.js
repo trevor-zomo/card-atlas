@@ -111,12 +111,14 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.reconnected = getElementById("connection-notice").hidden && !getElementById("import").disabled;
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
-  if (flags.includes("--first-card") && !errors.length) {
+  if ((flags.includes("--first-card") || flags.includes("--rescan")) && !errors.length) {
     page.crypto = require("crypto").webcrypto;
     page.URL = {createObjectURL: file => "blob:" + file.name, revokeObjectURL() {}};
     page.FileReader = class {
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
+  }
+  if (flags.includes("--first-card") && !errors.length) {
     const run = script => vm.runInContext(script, page);
     const box = getElementById("batch"), error = getElementById("box-error"), posts = [];
     const first = report.first = {source: run("addSource"), box: box.value, posts};
@@ -214,10 +216,20 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   }
   if (flags.includes("--rescan") && !errors.length) {
     const run = script => vm.runInContext(script, page);
-    const result = report.rescan = {};
+    const result = report.rescan = {photos:[]};
     const ordinaryFetch = page.fetch;
     page.document.querySelector = selector => selector === "main" ? getElementById("main") : null;
     page.fetch = async (url, options) => {
+      if (url === "/api/upload") {
+        const body = JSON.parse(options.body);
+        result.photos.push(body);
+        if (result.photos.length === 1) throw new TypeError("lost response");
+        return {ok:true, json:async () => ({already_added:true, upload_id:body.upload_id})};
+      }
+      if (url === "/api/import") {
+        result.folder = JSON.parse(options.body);
+        return {ok:true, json:async () => ({already_added:true})};
+      }
       if (url !== "/api/scan") return ordinaryFetch(url, options);
       result.request = JSON.parse(options.body);
       return {ok:true, json:async () => ({already_added:true})};
@@ -227,6 +239,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('store("resolution", "300"); $("resolution").value = "300"; $("single").checked = true');
     setup("feeder");
     result.prepared = options();
+    result.locked = run('[$("resolution").disabled, $("single").disabled, $("closerscan").disabled]');
     await getElementById("scan").onclick();
     result.saved = kept["cards.resolution"];
     result.afterScan = options();
@@ -237,7 +250,20 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.photo = options();
     run('$("batch").value = "another-box"; validateBox()');
     result.afterBox = options();
+    result.controlsRestored = run('!$("single").disabled && !$("resolution").disabled');
     result.promptHidden = getElementById("photo-rescan").hidden;
+    setup("folder");
+    getElementById("folder").value = "/sample";
+    await getElementById("import").onclick();
+    setup("photos");
+    run('addFronts(["front", "back"].map(name => ({type:"image/jpeg", size:300, name})))');
+    await getElementById("upload").onclick();
+    result.extraBlocked = !result.photos.length && !getElementById("add-error").hidden;
+    getElementById("pair-photos").onclick();
+    await getElementById("upload").onclick();
+    result.retryTarget = run("preparedRescan.id");
+    await getElementById("upload").onclick();
+    result.completed = run("preparedRescan === null && photos.length === 0");
   }
   if (flags.includes("--center") && !errors.length) {
     const run = script => vm.runInContext(script, page);
@@ -265,6 +291,9 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('state.rescan_center = [{kind:"capture", card_id:state.cards[0].card_id, priority:1, pulled:false, locations:[], reason:"Check the cut"}];openCenter()');
     await run('togglePulled(centerRows()[0], state.cards[0], {})');
     result.pulled = run('centerRows()[0].pulled');
+    result.faces = run(`["front", "back"].map(side => pairSummary({
+      scan_grade:"7", corners_seen:"2", back_corners_seen:"0"
+    },side))`);
     await getElementById("remeasureall").onclick();
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
     await settled();

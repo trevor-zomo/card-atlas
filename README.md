@@ -240,13 +240,27 @@ A card gets a `scan_grade`: the highest PSA grade that nothing measured on its s
 
 Choose **Why?** to compare the model prediction with the measured scan limit. When all ten probabilities are available, the range is the shortest consecutive set of grades that includes the prediction and accounts for at least 80% of the model probability. This describes the model's uncertainty. Actual grades can fall outside it. The model does not report individual deductions.
 
-Older measurements can predate the current corner and edge checks. **Measure scans** updates them using the existing images. Findings describe one capture, while the saved limit can combine linked scans. The app flags any difference between the two.
+Findings describe one capture, while a saved limit can combine linked scans. The app flags any difference between the two.
+
+#### Preview and undo measurements
+
+Use **Measure scans** on a card or **Preview** in Tools to check the saved images. The older-measurements notice selects only cards that still need the current corner and edge checks. It skips cards already waiting for a new scan. The preview uses no scanner and leaves saved measurements in place.
+
+Open **Tools → Measurement history** to return to a review. Each changed card shows its earlier and proposed scan limits, the finding, confidence and how many corners were visible on each face. **Apply** saves a proposal. **Keep current** dismisses it. When a new reading loses important evidence, the app marks it **Protected** and adds it to the pull list. Protected changes cannot be applied, even in a batch.
+
+Use **Undo** on an individual saved change or undo all saved changes in that review. Clear search and status filters to see the whole-batch actions. The app checks the scans and measurements again before saving or undoing any selection. If another edit changed the evidence, preview again. Your personal grade, AI estimate, prices and triage stay in place. The library stores review history and pull marks in `cards.db`. Keep the database in your backup alongside the images.
 
 Choose **Findings** to see where the scan checks found something worth inspecting. Select a number or a row to magnify the original pixels. Use **Hide guide** to check the spot unobstructed. **Limits grade** identifies measurements that set the scan limit. Several measurements can tie. A possible crease, scratch or print detail calls for a check in hand and does not automatically lower the limit.
 
 Use **Your assessment** to confirm a finding or label what you see. **Unreviewed** clears the label. Reviews are saved in the library's `finding-reviews/` folder by card, side, image digest and finding. They leave the JPEGs, machine grades and training labels unchanged. If another reviewer saved first, reload the findings before deciding again.
 
-**Compare cards** searches the library by player, box or exact number such as `#58`. Linked scans appear first. Switch between Front and Back to compare the same side of both cards. **Prepare rescan** opens Add cards for a second look in the same box. You choose when to capture or import the new scans. The 600 dpi setting applies to this capture only. Include both sides, leave background around the card and check the match after identification.
+#### Rescan Center
+
+Open **Rescan Center** from Home, Add cards or Tools. **Pull list** shows the reason for each rescan and names the affected corners or borders when the evidence supports it. Choose **Flagged in review** to isolate protected cards. Sort by **Box order** to work through each load, or by **Priority** to start with the most urgent checks. **Mark pulled** records progress in the library. A resolved request leaves the list after its measurement is saved.
+
+**Compare cards** searches the library by player, box or exact number such as `#58`. For repeated cards, **Compare copies** shows each physical copy, its box position and its own measurements. **Prepare rescan** selects that particular card for the next capture in the same box. For a feeder scan, load the opposite long edge first. The 600 dpi setting applies to that scan only. Include both sides and keep a little backing visible. For photos, add the back to the selected front. A queued photo keeps its selection across restarts and upload retries.
+
+Check **Matches** after identification. The app can link a unique, verified match automatically. When more than one physical copy could match, compare **Front** and **Back**, then choose **Confirm same copy** or **Keep separate**. If the identities disagree, check the set and number before combining. Pending scans stay out of collection counts. A link retains both images, and changed limits appear in History for review.
 
 Open a card to see its AI prediction, scan ceiling, visible corners on each face, limiting measurement and recommended next step. **Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
 
@@ -608,7 +622,7 @@ The client first checks for tilt using all four sides. For ordinary trimming it 
 
 ### Closer look
 
-The **Closer look** list identifies cards that could be worth grading and have fewer than four front corners measured or no scan at 500 dpi or above. Find them by box and stack position, load the other long edge first, and press **Scan feeder at 600 dpi as a second look**. The app joins each rescan to its first scan and measures the two together. A card leaves the list once the scans show all four front corners and meet the resolution requirement, or rule the grade out. The *Second look* checkbox under *More options* does the same at the resolution you choose.
+The **Closer look** list identifies cards that could be worth grading and have fewer than four front corners measured or no scan at 500 dpi or above. Find them by box and stack position, load the other long edge first, and press **Scan feeder at 600 dpi as a second look**. Check uncertain matches in [Rescan Center](#rescan-center). A card leaves the list once the scans show all four front corners and meet the resolution requirement, or rule the grade out. Use *Second look* under *More options* for a stack at the resolution you choose.
 
 ## Pricing & Grading Decisions
 
@@ -648,6 +662,8 @@ A library keeps its settings in `<library>/settings.json`. Use **Add cards** and
 | `front_file`, `back_file`, `dpi`, `scanned_at`, `card_size` | Relative image paths, scan DPI, timestamp, and `standard` / `mini` size |
 | `sides`, `status`, `note` | Front/back check (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
 | `fingerprint`, `same_as`, `duplicate`, `second_look` | Visual duplicate detection, rescan/copy decision, and second-look pairing state |
+| `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason` | Selected original, its capture time and identity, suggested match and reason to check |
+| `measured_sites`, `measurement_revision` | Observed sites and the review that last changed the measurements |
 | `year`, `brand`, `card_number`, `player`, `card_code` | Canonical card identity |
 | `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, what could not be read, `hand` override flag, watchlist alerts |
 | `centering_left_right`, `centering_top_bottom`, `centering_worst` | Front border ratios (e.g. `45/55`) and worst side percentage |

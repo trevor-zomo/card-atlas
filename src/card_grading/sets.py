@@ -434,7 +434,8 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
     return {"year": year, "brand": brand} | placed if placed.get("card_code") else result
 
 
-def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None) -> int:
+def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None, *,
+               library: Path | None = None) -> int:
     """Hold the cards of a catalogue against the lists of their sets (see ``check_identity``), and put their
     team and position in one form (see ``identify.tidy``). Returns how many changed.
 
@@ -465,7 +466,10 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
         row.update(tidied)
         changed += bool(different or tidied)
     if changed:
-        duplicates.mark_same_codes(rows)
+        detached = duplicates.mark_same_codes(rows)
+        if detached and library is not None:
+            from card_grading import app_cards
+            app_cards.remeasure_groups(library, rows, detached)
     return changed
 
 
@@ -536,7 +540,8 @@ def main(argv: list[str] | None = None) -> None:
                       + "; ".join(skipped[:3]))
             with catalogue_lock(args.library):
                 columns, rows = read_catalogue(args.library / CATALOGUE_FILE)
-                changed = check_rows(rows, load_checklist(args.library), identify.load_watchlist(args.library))
+                changed = check_rows(rows, load_checklist(args.library), identify.load_watchlist(args.library),
+                                     library=args.library)
                 if changed:
                     write_catalogue(args.library / CATALOGUE_FILE, columns, rows)
             print(f"{changed} card(s) of the library were put right or marked from the set's list; look the prices "

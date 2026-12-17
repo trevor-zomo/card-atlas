@@ -958,7 +958,7 @@ function askAll(duplicate) {
 async function decideAll(ids, duplicate) {
   try {
     const answer = await api("/api/duplicates", { card_ids: ids, duplicate });
-    toast(`${answer.changed} card(s) decided`);
+    toast(answer.to_confirm ? answer.to_confirm + " to confirm in Rescan Center" : cardsOf(answer.changed) + " updated");
     await refresh();
   } catch (error) { toast(error.message); }
 }
@@ -1059,7 +1059,7 @@ async function rotate(side, degrees) {
     lastSidesKey = "";
     clearCardInspectCaches(cardId);
     replaceCard(card);
-    if (isRescan(card) || state.cards.some(other => other.same_as === cardId && isRescan(other))) await refresh();
+    await refresh();
   } catch (error) { toast(error.message); }
 }
 async function remeasureCard() {

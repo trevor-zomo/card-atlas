@@ -183,9 +183,8 @@ let setupCard = null;
 $("rescan-card").onclick = () => showRescanSetup(current());
 function showRescanSetup(card) {
   if (!card || isRescan(card)) return;
-  setupCard = card.card_id;
-  $("rescan-copy").textContent = "Find " + cardTitle(card) + " (" + card.card_id + ") in " + card.batch +
-    (place(card) ? " · " + place(card) : "") + ". Keep the original scan for comparison.";
+  setupCard = card;
+  $("rescan-copy").textContent = "Find " + cardTitle(card) + " · " + locateCard(card) + ". Include both sides of this card only.";
   $("rescan-feeder").hidden = !state.scanner;
   const draft = submitting || photos.length > 0;
   $("rescan-draft").hidden = !draft;
@@ -193,8 +192,8 @@ function showRescanSetup(card) {
   $("rescan-dialog").showModal();
 }
 function prepareRescan(source) {
-  const card = setupCard ? state.cards.find(c => c.card_id === setupCard) : current();
-  if (!card || submitting || photos.length) return;
+  const card = setupCard || current();
+  if (!card || isRescan(card) || submitting || photos.length) return;
   clearPreparedRescan();
   setupCard = null;
   centerState.returnTo = null;
@@ -208,7 +207,7 @@ function prepareRescan(source) {
   preparedRescan = {source, id: card.card_id, stamp: card.scanned_at, code: card.card_code,
     batch: card.batch, single: $("single").checked, resolution: $("resolution").value};
   $("prepared-card").hidden = false;
-  $("prepared-label").textContent = "Rescanning " + cardTitle(card) + " · " + card.card_id + ". One card only.";
+  $("prepared-label").textContent = "Rescanning " + centerCardLabel(card) + ". One card only.";
   if (source === "photos") {
     $("photo-second").checked = true;
     $("photo-rescan").hidden = false;
@@ -223,7 +222,7 @@ function prepareRescan(source) {
     $("resolution").value = "600";
   }
   updateScanMode();
-  $({folder:"folder", feeder:"resolution", photos:"choose-photos"}[source]).focus();
+  $({folder:"folder", feeder:"scan", photos:"choose-photos"}[source]).focus();
 }
 $("rescan-photos").onclick = () => prepareRescan("photos");
 $("rescan-feeder").onclick = () => prepareRescan("feeder");

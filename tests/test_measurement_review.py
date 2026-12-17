@@ -144,3 +144,39 @@ def test_review_transaction_rolls_back_and_rejects_bad_requests(collection, monk
     assert (api.library / "cards.csv").read_bytes() == original
     assert review.history(api.library, data["id"])["pending"] == 1
     assert json.dumps(data)
+
+
+def test_background_measure_does_not_overwrite_a_newer_decision_or_rescan(collection, monkeypatch):
+    api = collection
+    columns, rows = app.read_catalogue(api.library)
+    for row in rows:
+        row.update(dict.fromkeys(app.MEASURE_COLUMNS, ""))
+    app.write_catalogue(api.library, columns, rows)
+
+    def edit_while_measuring(library, source):
+        if source["card_id"] == "0":
+            cols, current = app.read_catalogue(library)
+            current[0].update(scan_grade="5", corners_seen="3", condition_grade="5", measurement_revision="new")
+            current[2].update(same_as="1", duplicate="rescan", card_code=current[1]["card_code"])
+            current[3]["own_grade"] = "9"
+            app.write_catalogue(library, cols, current)
+        return measured()
+
+    monkeypatch.setattr(app, "measured_row", edit_while_measuring)
+    assert api._measure_waiting(app.Job("Measure", False)) == 1
+    _, after = app.read_catalogue(api.library)
+    assert [row["scan_grade"] for row in after] == ["5", "", "", "8"]
+    assert after[3]["own_grade"] == "9"
+    assert [row["card_id"] for row in api.waiting(after)[app.STEP_MEASURE]] == ["1"]
+
+
+def test_a_more_severe_reading_still_cannot_erase_known_wear(collection, monkeypatch):
+    api = collection
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(condition_note="back bottom-left corner worn back 0.44 mm", corner_wear="0.44",
+                   back_corners_seen="unavailable")
+    app.write_catalogue(api.library, columns, rows)
+    monkeypatch.setattr(app, "measured_row", lambda *args: measured(condition_grade="4"))
+    report = run_review(api, scope="card", card_id="0")
+    assert report["protected"] == 1 and report["changes"][0]["new"] == 4
+    assert "back bottom-left corner" in report["changes"][0]["reason"]

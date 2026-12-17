@@ -1054,15 +1054,24 @@ def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path)
     card = call(server + "/api/state")[1]["cards"][0]
     assert rescan["request"]["rescan_target"] == card["card_id"]
     assert rescan["request"]["rescan_stamp"] == card["scanned_at"]
+    assert all(rescan["locked"]) and rescan["extraBlocked"] and rescan["completed"]
+    assert rescan["retryTarget"] == card["card_id"]
+    upload, retry = rescan["photos"]
+    assert upload == retry and len(upload["cards"]) == 1
+    for body in (rescan["folder"], upload):
+        assert body["second_look"] and body["rescan_target"] == card["card_id"]
+        assert body["rescan_stamp"] == card["scanned_at"]
     assert not rescan["request"]["single_sided"] and rescan["saved"] == "300"
     ordinary = ["300", True, False, False]
     assert rescan["afterScan"] == rescan["afterSwitch"] == rescan["afterBox"] == ordinary
+    assert rescan["controlsRestored"]
     assert rescan["photo"] == ["300", True, False, True] and rescan["promptHidden"]
 
 
 def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tmp_path):
     report = _load_page(server, tmp_path, "--center")
     assert not report["errors"]
+    assert report["center"]["faces"] == ["Scan limit 7 · 2/4 front corners", "Scan limit 7 · 0/4 back corners"]
     result = report["center"]
     card = call(server + "/api/state")[1]["cards"][0]
     assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
@@ -2395,6 +2404,50 @@ async function fetch(path, opts={}) {
         srv.server_close()
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+def test_older_duplicate_actions_cannot_pick_the_first_of_several_copies(server, library, bulk):
+    identity = {"player": "NOLAN RYAN", "card_number": "57", "year": "1981", "brand": "FLEER"}
+    ids = [f"box01-000{i}" for i in (1, 2, 3)]
+    for cid in ids:
+        assert call(server + "/api/card/" + cid, identity)[0] == 200
+    assert call(server + "/api/card/" + ids[1], {"duplicate": "copy"})[1]["copy_number"] == 2
+    assert call(server + "/api/card/" + ids[1], {"rarity": "Rare"})[1]["copy_count"] == 3
+    before = app.read_catalogue(library)[1]
+    if bulk:
+        status, answer = call(server + "/api/duplicates", {"duplicate": "rescan", "card_ids": [ids[2]]})
+        assert status == 200 and answer == {"changed": 0, "to_confirm": 1}
+    else:
+        status, answer = call(server + "/api/card/" + ids[2], {"duplicate": "rescan"})
+        assert status == 200 and answer["second_look"] == "review"
+    state = call(server + "/api/state")[1]
+    candidate = state["rescan_center"][0]
+    assert candidate["kind"] == "match" and candidate["candidates"] == ids[:2]
+    incoming = state["cards"][-1]
+    assert not incoming["duplicate"] and not incoming["same_as"]
+    _, rows = app.read_catalogue(library)
+    assert all((rows[i].get(key) or "") == (before[i].get(key) or "") for i in (0, 1) for key in app.MEASURE_COLUMNS)
+    choice = {"card_id": ids[2], "decision": "link", "code": incoming["card_code"],
+              "target_id": ids[1], "target_stamp": rows[1]["scanned_at"]}
+    assert call(server + "/api/rescans/match", choice)[0] == 409
+    assert call(server + "/api/rescans/match", choice | {"stamp": rows[-1]["scanned_at"]})[0] == 200
+    assert app.read_catalogue(library)[1][-1]["same_as"] == ids[1]
+
+
+def test_missing_back_requires_confirmation_even_for_one_matching_copy(library):
+    from card_grading import rescan_center
+
+    columns, rows = app.read_catalogue(library)
+    original, new, _ = rows
+    for row in (original, new):
+        row.update(card_code="1981-FLEER-57-RYAN", player="NOLAN RYAN")
+    new.update(second_look="yes", rescan_target=original["card_id"], back_file="")
+    app.write_catalogue(library, columns, rows)
+    rescan_center.join(app.CardApp(library), app.Job("Test", False))
+    _, held, _ = app.read_catalogue(library)[1]
+    assert held["second_look"] == "review" and not held.get("same_as")
+    assert "missing a side" in held["rescan_reason"] and held["rescan_target"] == original["card_id"]
+
+
 def test_prepared_photo_stays_separate_until_exact_copy_is_confirmed(server, library, monkeypatch):
     from card_grading import duplicates
     identity = {"player": "NOLAN RYAN", "card_number": "57", "year": "1981", "brand": "FLEER"}
@@ -2462,7 +2515,8 @@ def test_prepared_rescan_mismatch_never_redirects_to_other_copy(server, library,
     assert incoming["second_look"] == "review" and not incoming["duplicate"]
     item = state["rescan_center"][0]
     assert item["target_id"] == "box01-0001" and item["candidates"] == []
-    options = {"card_id": incoming["card_id"], "decision": "link", "code": incoming["card_code"],
+    options = {"card_id": incoming["card_id"], "stamp": incoming["scanned_at"],
+               "decision": "link", "code": incoming["card_code"],
                "target_id": "box01-0002", "target_stamp": state["cards"][1]["scanned_at"]}
     assert call(server + "/api/rescans/match", options)[0] == 409
     assert call(server + "/api/rescans/match", options | {"decision": "separate"})[0] == 200
@@ -2488,7 +2542,7 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     first = state["rescan_center"][0]
     assert first["locations"] == ["back bottom-left corner"] and not first["pulled"]
     assert first["priority"] == 0 and state["cards"][0]["grade_review"]["action"] == "rescan"
-    pull = {"card_id": "box01-0001", "pulled": True}
+    pull = {"card_id": "box01-0001", "pulled": True, "stamp": rows[0]["scanned_at"]}
     assert call(server + "/api/rescans/pull", pull)[0] == 200
     assert app.CardApp(library).state()["rescan_center"][0]["pulled"]
     assert call(server + "/api/rescans/pull", pull | {"pulled": "yes"})[0] == 400

@@ -27,6 +27,7 @@ from card_grading import (
     measurement_review,
     prices,
     print_frame,
+    rescan_center,
     scanner_bands,
     scans,
     severity,
@@ -364,7 +365,13 @@ class CardOpsMixin:
 
     # ---- changes to one card
 
-    def _edit(self, card_id: str, change, new_code: bool = False) -> dict:
+    def _card_result(self, row: dict, rows: list[dict]) -> dict:
+        """Keep the copy label and any protected findings when the UI replaces a single row."""
+        view = card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+        rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows)
+        return view
+
+    def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False) -> dict:
         """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
 
         ``new_code`` says that the card's code may have changed, and with it which cards are the same.
@@ -380,6 +387,11 @@ class CardOpsMixin:
             change(row)
             if new_code:
                 duplicates.mark_same_codes(rows)
+            if request_link:
+                joined = rescan_center.request_links(rows, [row])
+                if joined:
+                    run = rescan_center.commit_links(self, columns, rows, joined)
+                    return self._card_result(row, rows) | {"measurement_run": run}
             after = same_card(rows)
             recheck = set()
             if was_cut != capture.is_cut_off(row):
@@ -391,16 +403,21 @@ class CardOpsMixin:
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+            return self._card_result(row, rows)
 
     def update_card(self, card_id: str, changes: dict) -> dict:
         unknown = set(changes) - set(EDITABLE_FIELDS)
         if unknown or not changes:
             raise ApiError(f"Cannot change: {', '.join(sorted(unknown)) or 'nothing given'}")
         cleaned = {field: clean_field(field, value) for field, value in changes.items()}
+        request_link = cleaned.get("duplicate") == duplicates.RESCAN
+        if request_link:
+            del cleaned["duplicate"]
+            if any(field in cleaned for field in CODE_FIELDS):
+                raise ApiError("Save the corrected identity before marking this as a rescan.")
 
         def change(row: dict) -> None:
-            if "duplicate" in cleaned and duplicates.pending(row):
+            if "duplicate" in changes and duplicates.pending(row):
                 raise ApiError("Confirm this scan in Rescan Center.", HTTPStatus.CONFLICT)
             row.update(cleaned)
             if any(field in cleaned for field in prices.PRICE_FIELDS):
@@ -421,7 +438,8 @@ class CardOpsMixin:
                 # Immediately look up the corrected card in the local price guide if present
                 if row["card_code"] and not any(field in cleaned for field in prices.PRICE_FIELDS):
                     prices.price_row(row, self.library)
-        return self._edit(card_id, change, new_code=any(field in cleaned for field in CODE_FIELDS))
+        return self._edit(card_id, change, new_code=any(field in cleaned for field in CODE_FIELDS),
+                          request_link=request_link)
 
     def device_read_card(self, card_id: str, reading: dict) -> dict:
         """Save an on-device (iPhone/Mac) fallback read for one card.
@@ -481,7 +499,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
-                return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+                return self._card_result(row, rows)
 
             for side, deg in rotations.items():
                 rel = row.get(f"{side}_file") or ""
@@ -528,7 +546,7 @@ class CardOpsMixin:
             if rotated:
                 with self._thumbnails_lock:
                     self._thumbnails.clear()
-            result = card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+            result = self._card_result(row, rows)
         self._wake.set()
         return result
 
@@ -555,7 +573,7 @@ class CardOpsMixin:
             grader.clear_grade_from_row(row)
             measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+            return self._card_result(row, rows)
 
     def swap_card(self, card_id: str) -> dict:
         """Make the back image of a card its front image and the other way round."""
@@ -580,7 +598,7 @@ class CardOpsMixin:
                 to_measure.update(scan["card_id"] for scan in group)
             measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+            return self._card_result(row, rows)
 
     def measure_card(self, card_id: str) -> dict:
         """Re-measure the centring and condition of one card (together with any rescans of it)."""
@@ -592,7 +610,7 @@ class CardOpsMixin:
             _, run = measurement_review.measure(self, rows, {card_id}, f"One card · {card_id}", preview=False)
             _, rows = read_catalogue(self.library)
             row = next(r for r in rows if r["card_id"] == card_id)
-            return card_view(row, self.settings(), load_places(rows), finest_scans(rows)) | {"measurement_run": run}
+            return self._card_result(row, rows) | {"measurement_run": run}
 
     def ai_grade_card(self, card_id: str) -> dict:
         """Run the ConvNeXt-V2 PSA 1-10 ordinal grader on one card and persist its prediction."""
@@ -627,7 +645,7 @@ class CardOpsMixin:
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)
             write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+            return self._card_result(row, rows)
 
     def delete_card(self, card_id: str) -> dict:
         """Remove a card from the catalogue and delete its images."""
@@ -682,11 +700,20 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
-            changed = [row for row in rows if row["card_id"] in set(map(str, wanted))
+            wanted_ids = set(map(str, wanted))
+            changed = [row for row in rows if row["card_id"] in wanted_ids
                        and row.get(duplicates.SAME_AS_COLUMN)]
             # a rescan is measured together with the card that it is a scan of, and no longer when it is not one
             if any(duplicates.pending(row) for row in rows if row["card_id"] in wanted):
                 raise ApiError("Review pending matches in Rescan Center first.", HTTPStatus.CONFLICT)
+            if decision == duplicates.RESCAN:
+                joined = rescan_center.request_links(rows, changed)
+                if joined:
+                    rescan_center.commit_links(self, columns, rows, joined)
+                else:
+                    write_catalogue(self.library, columns, rows)
+                waiting = sum(duplicates.pending(row) for row in changed)
+                return {"changed": len(changed) - waiting} | ({"to_confirm": waiting} if waiting else {})
             together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
             before = same_card(rows)
             for row in changed:

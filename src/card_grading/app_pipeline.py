@@ -299,6 +299,7 @@ class PipelineMixin:
             return 0
         job.at(STEP_MEASURE, 0, len(todo))
         job.say(f"Measuring the centring and condition of {cards_of(len(todo))} ...")
+        sources = measurement_review.initial_sources(self.library, rows, {r["card_id"] for r in todo})
         done_count = 0
 
         def on_progress(index: int, total: int) -> None:
@@ -309,14 +310,19 @@ class PipelineMixin:
         measure_centering(self.library, todo, rows, stop=job.stop.is_set, on_progress=on_progress)
         processed = todo[:done_count]
         results = {row["card_id"]: {column: row.get(column, "") for column in MEASURE_COLUMNS} for row in processed}
-        # a card whose images cannot be opened is not tried go after go
-        self._gave_up[STEP_MEASURE] |= {row["card_id"] for row in processed if not row.get("corners_seen")}
         with self.lock:
             columns, rows = read_catalogue(self.library)
+            current = measurement_review.initial_sources(self.library, rows, set(results))
+            valid = {cid for cid in current if current[cid] == sources.get(cid)}
+            # An edit, a linked scan or a review may have finished while the images were being measured.
+            if not valid:
+                return 0
             for row in rows:
-                row.update(results.get(row["card_id"], {}))
+                if row["card_id"] in valid:
+                    row.update(results[row["card_id"]])
+            self._gave_up[STEP_MEASURE] |= {cid for cid in valid if not results[cid].get("corners_seen")}
             write_catalogue(self.library, columns, rows)
-        return len(processed)
+        return len(valid)
 
     def _grade_cards(self, job: Job, todo: list[dict], state: dict, give_way=lambda: False) -> tuple[int, list[str]]:
         """Have the AI grader grade cards, and save the grades as they come. Returns how many, and what failed.
@@ -770,7 +776,8 @@ class PipelineMixin:
             with self.lock:   # first of all: the rest is worked out from the fronts
                 columns, rows = read_catalogue(self.library)
                 scoped = [row for row in rows if batch is None or row["batch"] == batch]
-                fresh = [row for row in scoped if not any(row.get(k) for k in MEASURE_COLUMNS)]
+                fresh = [row for row in scoped if row.get("duplicate") != duplicates.RESCAN
+                         and not any(row.get(k) for k in MEASURE_COLUMNS)]
                 unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
                 if unchecked:
                     job.say(f"Checking which side of {cards_of(unchecked)} is the front ...")

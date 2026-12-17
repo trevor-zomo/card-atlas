@@ -15,6 +15,7 @@ function clearPreparedRescan() {
   if (source === "photos") {
     $("photo-second").checked = false;
     $("photo-rescan").hidden = true;
+    gateIntake();
   } else {
     $("second").checked = false;
     $("single").checked = single;
@@ -73,7 +74,8 @@ function renderProcessing() {
 function gateIntake() {
   const busyNow = submitting || busy("scan") || disconnected();
   const ready = state.scanner && ($("device").value || detectedScanners.some(item => item.preferred));
-  $("scan").disabled = $("closerscan").disabled = busyNow || !ready;
+  $("scan").disabled = busyNow || !ready;
+  $("closerscan").disabled = busyNow || !ready || !!preparedRescan;
   $("import").disabled = busyNow;
   $("upload").disabled = busyNow || !photos.length;
   $("upload").textContent = submitting && addSource === "photos" ? "Uploading…" : "Add " + cardsOf(photos.length);
@@ -81,7 +83,9 @@ function gateIntake() {
   const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
   $("batch").disabled = $("photo-second").disabled = $("prepared-cancel").disabled = !!locked;
   for (const source of sources) $("source-" + source).disabled = !!locked;
-  for (const option of ["second", "single", "resolution"]) $(option).disabled = submitting;
+  $("second").disabled = submitting;
+  $("single").disabled = submitting || !!preparedRescan;
+  $("resolution").disabled = submitting || preparedRescan?.source === "feeder";
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
   const hint = submitting ? "Sending to your library…"
     : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
@@ -188,7 +192,7 @@ function readPhoto(file) {
   });
 }
 
-$("prepared-cancel").onclick = () => { clearPreparedRescan(); gateIntake(); };
+$("prepared-cancel").onclick = clearPreparedRescan;
 for (const toggle of ["photo-second", "second"]) $(toggle).addEventListener("change", () => {
   if (preparedRescan && !$(toggle).checked) clearPreparedRescan();
 });
@@ -277,9 +281,6 @@ async function addCards(source) {
 }
 
 for (const source of sources) $("source-" + source).onclick = () => chooseSource(source);
-$("second").addEventListener("change", () => {
-  if (!$("second").checked) clearPreparedRescan();
-});
 $("batch").addEventListener("input", validateBox);
 $("folder").addEventListener("input", () => addError(""));
 $("choose-photos").onclick = $("more-photos").onclick = () => $("front-files").click();

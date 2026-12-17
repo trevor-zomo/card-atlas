@@ -14,7 +14,7 @@ const centerButton = (title, handler, kind = "") => reviewButton(title, handler,
 const centerText = text => h("p", {className: "center-note"}, text);
 const centerCardLabel = card => [cardTitle(card), copyName(card), card.card_id].filter(Boolean).join(" · ");
 const centerTime = date => new Date(date).toLocaleString(undefined, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
-const centerPriority = ["Rescan first", "Check the cut", "Check the earlier finding", "High priority", "Next scans", "When convenient"];
+const centerPriority = ["Rescan first", "Check the cut", "Check the evidence", "High priority", "Next scans", "When convenient"];
 
 function centerEntry() {
   const list = centerCaptures(), matches = centerMatches().length, pulled = list.filter(r => r.pulled).length;
@@ -191,6 +191,12 @@ function drawMatches() {
   if (linked.length) centerContent.append(h("h3", {className:"center-section"}, "Linked rescans"),
     ...linked.map(c => row(c, "Original · " + centerCardLabel(byId.get(c.same_as)), "Compare scans")));
 }
+function pairSummary(card, side) {
+  const seen = side === "back" ? card.back_corners_seen : card.corners_seen;
+  const count = seen === "" || seen == null ? card.grade_review?.[side + "_corners"] : seen;
+  const limit = card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
+  return [copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
+}
 function showPair(scan) {
   const byId = centerCards(), item = centerMatches().find(p => p.card_id === scan.card_id);
   const target = item?.target_id || scan.same_as, possible = item?.candidates || [target];
@@ -214,8 +220,7 @@ function showPair(scan) {
         h("img", {alt:label + " " + side, src:imageUrl(card, side, 780)}))
         : h("div", {className:"match-art"}, card ? "No " + side : "No original"),
       card && h("b", {}, cardTitle(card)), card && h("small", {}, card.card_id),
-      card && centerText([copyName(card), card.scan_grade ? "Limit " + card.scan_grade : "No limit",
-        card.corners_seen && card.corners_seen + "/4 front corners"].filter(Boolean).join(" · ")),
+      card && centerText(pairSummary(card, side)),
       card && centerButton("Open card", () => centerDetail(card)));
     results.replaceChildren(figure(original, "Original"), figure(scan, "New scan"));
     foot.replaceChildren();
@@ -326,9 +331,9 @@ function drawRun(data) {
   const ids = status => data.changes.filter(c => c.state === status).map(c => c.card_id);
   const pending = ids("pending"), saved = ids("saved");
   const controls = h("div", {className:"center-actions"});
-  if (pending.length) controls.append(centerButton("Apply " + pending.length + " changes", () => decide("apply", pending), "primary"),
+  if (pending.length > 1) controls.append(centerButton("Apply " + pending.length + " changes", () => decide("apply", pending), "primary"),
     centerButton("Keep all current", () => decide("dismiss", pending)));
-  if (saved.length) controls.append(centerButton("Undo " + saved.length + " saved", () => decide("undo", saved)));
+  if (saved.length > 1) controls.append(centerButton("Undo " + saved.length + " saved", () => decide("undo", saved)));
   const list = h("div", {className:"run-items"});
   const status = h("select", {ariaLabel:"Review status"}, h("option", {value:""}, "All results"),
     ...Object.keys(runStatus).filter(k => data[k]).map(k => h("option", {value:k}, runStatus[k] + " (" + data[k] + ")")));

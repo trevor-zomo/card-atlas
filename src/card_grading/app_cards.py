@@ -378,6 +378,13 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
     return measured
 
 
+def remeasure_groups(library: Path, rows: list[dict], changed: set[str]) -> None:
+    """Replace findings for changed scans and every scan still confirmed as the same physical card."""
+    groups = same_card(rows)
+    affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
+    measure_centering(library, [r for r in rows if r["card_id"] in affected], rows)
+
+
 def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
     """How far apart the borders of two scans are (millimetres): of two scans of one card, hardly at all.
 

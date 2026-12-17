@@ -141,27 +141,34 @@ def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> in
     return found
 
 
-def mark_same_codes(rows: list[dict]) -> None:
+def mark_same_codes(rows: list[dict]) -> set[str]:
     """Note which earlier card every identified row is the same card as, from the cards' codes.
 
     What a card's code says goes before what its fingerprint said: a card that was read as another
     card than the one it looks like is no longer a look-alike. Cards that could not be read keep
-    what their fingerprint said.
+    what their fingerprint said. Return the IDs of scans separated from a confirmed group so
+    callers can replace measurements that depended on a different physical card.
     """
     codes = {row["card_id"]: row.get("card_code") or "" for row in rows}
+    originals = {row["card_id"]: row for row in rows if original(row)}
+    detached = set()
     first: dict[str, str] = {}
     for row in rows:
         if pending(row):
             continue
         code = codes[row["card_id"]]
-        if not code:
-            continue
         if row.get(DUPLICATE_COLUMN) == RESCAN:
             # Correcting an identity must never silently transfer a rescan to another physical copy.
             target = row.get(SAME_AS_COLUMN)
-            if codes.get(target) != code:
-                row["rescan_target"] = target or ""
+            if target not in originals or codes.get(target) != code:
+                row.update(rescan_target=target or "", rescan_stamp=originals.get(target, {}).get("scanned_at") or "",
+                           rescan_code=codes.get(target) or "")
                 hold(row, "The card identity changed. Check both scans before linking them again.")
+                detached.add(row["card_id"])
+                if target in originals:
+                    detached.add(target)
+            continue
+        if not code:
             continue
         earliest = first.setdefault(code, row["card_id"])
         if earliest != row["card_id"]:
@@ -173,6 +180,7 @@ def mark_same_codes(rows: list[dict]) -> None:
             row[SAME_AS_COLUMN] = ""
         if not row.get(SAME_AS_COLUMN):
             row[DUPLICATE_COLUMN] = ""
+    return detached
 
 
 # A second look: cards that are in the catalogue already and go through the scanner once more, the

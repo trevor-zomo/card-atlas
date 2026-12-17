@@ -51,6 +51,12 @@ def _groups(rows: list[dict]) -> dict[str, list[dict]]:
             if r.get("duplicate") != duplicates.RESCAN}
 
 
+def initial_sources(library: Path, rows: list[dict], ids: set[str]) -> dict[str, tuple]:
+    """Bind background work to the same scan group and measurement revision it started with."""
+    return {cid: (_signature(library, scans), [_snapshot(r) for r in scans])
+            for cid, scans in _groups(rows).items() if cid in ids}
+
+
 def _limit(row: dict) -> int | None:
     value = row.get("scan_grade") or ""
     return prices.scan_grade(row) or (int(value) if str(value) in {str(n) for n in range(1, 11)} else None)
@@ -83,9 +89,10 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
         return "The saved images could not be measured. Check the files or capture both faces again.", lost
     if before and not after:
         return "The new scan cannot support a limit. The earlier measurement is preserved.", lost
-    if before and lost and (after >= before or review["level"] in ("low", "unrated")):
+    if before and lost:
         return "The earlier finding at the " + " and ".join(lost) + " is no longer measurable.", lost
-    if before and any(int(old.get(k) or 0) > int(new.get(k) or 0) for k in ("corners_seen", "back_corners_seen")):
+    if before and any((confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
+                      for k in ("corners_seen", "back_corners_seen")):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
     # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
     if (before or is_stale(old) or old.get("corners_seen")) and review["action"] == "rescan":
@@ -176,8 +183,9 @@ def _record_protected(db, run: dict, groups: dict) -> None:
         record = json.loads(existing[0]) if existing else {}
         if record.get("stamp") != row.get("scanned_at"):
             record = {"stamp": row.get("scanned_at")}
-        if record.get("manual"):
+        if record.get("manual") and active(row, record):
             continue
+        record.pop("manual", None)
         record.update(reason=c["reason"], locations=c["locations"], priority=0 if c["old"] and not c["new"] else 2,
                       limit=c["old"], revision=row.get(REVISION) or "")
         save_record(db, cid, record)

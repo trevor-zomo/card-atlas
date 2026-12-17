@@ -790,12 +790,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             if last:
                 for row in current:
                     row[ALERT_COLUMN] = alert(row)
-            duplicates.mark_same_codes(current)
+            to_measure.update(duplicates.mark_same_codes(current))
             if to_measure:
-                groups = app_cards.same_card(current)
-                for card_id in tuple(to_measure):
-                    to_measure.update(scan["card_id"] for scan in groups.get(card_id, ()))
-                app_cards.measure_centering(library, [r for r in current if r["card_id"] in to_measure], current)
+                app_cards.remeasure_groups(library, current, to_measure)
 
             def filled(row: dict) -> dict:
                 return {column: value for column, value in row.items() if value}

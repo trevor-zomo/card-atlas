@@ -88,6 +88,15 @@ def test_the_codes_of_cards_go_before_their_fingerprints():
     assert [row.get("duplicate", "") for row in rows] == ["", "", "", "copy", "rescan"]
 
 
+def test_an_unread_rescan_is_held_again_when_its_original_has_a_different_identity():
+    rows = [{"card_id": "a", "scanned_at": "first", "card_code": "1981-FLEER-6-CARLTON"},
+            {"card_id": "b", "card_code": "", "duplicate": "rescan", "same_as": "a"}]
+    assert duplicates.mark_same_codes(rows) == {"a", "b"}
+    assert duplicates.pending(rows[1]) and not rows[1]["same_as"]
+    assert (rows[1]["rescan_target"], rows[1]["rescan_stamp"]) == ("a", "first")
+    assert not duplicates.mark_same_codes(rows)
+
+
 def test_the_scan_is_kept_before_an_image_is_turned(tmp_path):
     library = tmp_path / "library"
     add_cards(tmp_path, library, "one", [picture_card(1)])

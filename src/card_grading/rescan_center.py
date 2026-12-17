@@ -6,8 +6,8 @@ from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, duplicates, measurement_review
-from card_grading.app_cards import borders_apart, cards_of
+from card_grading import catalogue, duplicates, identify, measurement_review
+from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
 
@@ -59,9 +59,46 @@ def _link(row: dict, target: str) -> None:
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
 
 
-def _commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:
+def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:
     _, result = measurement_review.measure(app, rows, ids, "Combined scans", preview=False, linked=(columns, rows))
     return result
+
+
+def _different_names(row: dict, other: dict) -> bool:
+    # The catalogue code only contains the surname. A different first name warrants a look.
+    return identify._words(row.get("player") or "") != identify._words(other.get("player") or "")
+
+
+def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
+    """Handle the legacy duplicate controls without turning a suggested copy into an implicit choice."""
+    by_id = {r["card_id"]: r for r in rows}
+    originals = _originals(rows)
+    selected_ids = {r["card_id"] for r in selected}
+    confirmed = {r.get("same_as") for r in rows if r.get("duplicate") == duplicates.RESCAN}
+    suggested = Counter(r.get("same_as") for r in rows if duplicates.original(r))
+    joined = set()
+    for row in selected:
+        cid = row["card_id"]
+        if row.get("duplicate") == duplicates.RESCAN:
+            continue
+        target = row.get("same_as")
+        other = by_id.get(target)
+        if (not other or not duplicates.original(other) or target in selected_ids or cid in confirmed
+                or duplicates.pending(row)):
+            raise ApiError("Check the original and its existing links before combining scans.", HTTPStatus.CONFLICT)
+        code = row.get("card_code") or ""
+        if code != (other.get("card_code") or ""):
+            raise ApiError("Check both card identities before marking a rescan.", HTTPStatus.CONFLICT)
+        # A single manually inspected fingerprint pair may predate identification. Multiple
+        # possibilities still require an identity and a deliberate selection in the center.
+        if (len(originals.get(code, [])) > 2 or (not code and suggested[target] > 1)
+                or _different_names(row, other)):
+            row["rescan_suggestion"] = target
+            duplicates.hold(row, "Compare the scans and choose the original physical card.")
+        else:
+            _link(row, target)
+            joined.add(cid)
+    return joined
 
 
 def join(app, job: Job) -> list[str]:
@@ -87,7 +124,10 @@ def join(app, job: Job) -> list[str]:
                 reason = "The original was edited after this scan was prepared. Confirm the identity."
             elif len(originals[code]) > 1 or counts[code] > 1:
                 reason = "Several copies could match. Compare both sides and confirm the physical copy."
-            elif any(_uncertain(r) for r in (row, originals[code][0])):
+            elif any(not (app.library / (r.get(face) or "")).is_file()
+                     for r in (row, originals[code][0]) for face in ("front_file", "back_file")):
+                reason = "A scan is missing a side. Compare the available images and confirm the copy."
+            elif _different_names(row, originals[code][0]) or any(_uncertain(r) for r in (row, originals[code][0])):
                 reason = "Check the scan and its identity before combining measurements."
             else:
                 _link(row, candidates[0])
@@ -97,7 +137,7 @@ def join(app, job: Job) -> list[str]:
                 row["rescan_suggestion"] = guesses[cid][0]
             duplicates.hold(row, reason)
         if joined:
-            result = _commit_links(app, columns, rows, joined)
+            result = commit_links(app, columns, rows, joined)
             job.run_id = result["id"]
         else:
             write_catalogue(app.library, columns, rows)
@@ -124,12 +164,14 @@ def resolve(app, options: dict) -> dict:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
         row = next((r for r in rows if r["card_id"] == cid and duplicates.pending(r)), None)
-        if row is None or (options.get("stamp") and row.get("scanned_at") != options["stamp"]):
+        if row is None or options.get("stamp") != (row.get("scanned_at") or ""):
             raise ApiError("This scan changed or was already reviewed. Refresh the list.", HTTPStatus.CONFLICT)
         if decision == "separate":
             row.update(second_look="", duplicate="", same_as="", rescan_target="", rescan_stamp="", rescan_code="",
                        rescan_reason="", rescan_suggestion="")
-            duplicates.mark_same_codes(rows)
+            detached = duplicates.mark_same_codes(rows)
+            if detached:
+                remeasure_groups(app.library, rows, detached)
             if row.get("same_as"):
                 row["duplicate"] = duplicates.COPY
             write_catalogue(app.library, columns, rows)
@@ -144,7 +186,7 @@ def resolve(app, options: dict) -> dict:
             raise ApiError("The original changed. Compare the scans again.", HTTPStatus.CONFLICT)
         _link(row, target)
         row["rescan_suggestion"] = ""
-        result = _commit_links(app, columns, rows, {cid})
+        result = commit_links(app, columns, rows, {cid})
         return {"card_id": target, "linked": True, "run_id": result["id"]}
 
 
@@ -155,7 +197,7 @@ def pull(app, options: dict) -> dict:
     with app.lock:
         _, rows = read_catalogue(app.library)
         row = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
-        if not row or (options.get("stamp") and row.get("scanned_at") != options["stamp"]):
+        if not row or options.get("stamp") != (row.get("scanned_at") or ""):
             raise ApiError("The card changed. Refresh the list.", HTTPStatus.CONFLICT)
         existing = measurement_review.queue_records(app.library).get(cid, {})
         if existing.get("stamp") != row.get("scanned_at"):
@@ -165,8 +207,8 @@ def pull(app, options: dict) -> dict:
     return {"card_id": cid, "pulled": pulled}
 
 
-def center(rows: list[dict], views: list[dict], records: dict[str, dict]) -> list[dict]:
-    originals = _originals(rows)
+def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, catalogue_rows=None) -> list[dict]:
+    originals = _originals(catalogue_rows if catalogue_rows is not None else rows)
     copies = {r["card_id"]: (i, len(group)) for group in originals.values() for i, r in enumerate(group, 1)}
     items = []
     for row, view in zip(rows, views, strict=True):

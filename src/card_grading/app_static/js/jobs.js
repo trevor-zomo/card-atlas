@@ -275,6 +275,7 @@ function renderPipeline() {
 // The cards of the closer-look list, through the feeder once more: at 600 dpi and as a second look, whatever
 // the options above say. The resolution that is remembered for scanning stacks is not touched
 $("closerscan").onclick = () => {
+  if (preparedRescan) return;
   if (!validateBox()) { $("batch").focus(); return; }
   return run("/api/scan", {
     batch: $("batch").value.trim(),

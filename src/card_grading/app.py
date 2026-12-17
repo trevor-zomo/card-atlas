@@ -338,6 +338,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
         return {
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
+                           and row.get("duplicate") != duplicates.RESCAN
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row)],
@@ -519,7 +520,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         with self.lock:
             columns, rows = read_catalogue(self.library)
             changed = sets.check_rows(rows, sets.load_checklist(self.library),
-                                      identify.load_watchlist(self.library))
+                                      identify.load_watchlist(self.library), library=self.library)
             if changed:
                 write_catalogue(self.library, columns, rows)
             return changed

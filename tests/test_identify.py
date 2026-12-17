@@ -381,6 +381,34 @@ def test_what_is_scanned_and_changed_meanwhile_is_kept(tmp_path, monkeypatch):
     assert rows[0]["note"] == "mine" and rows[0]["card_code"] and not rows[1]["card_code"]
 
 
+def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_scans(tmp_path, monkeypatch):
+    from card_grading import app
+
+    library, _ = make_library(tmp_path, cards=3)
+    fake_model(monkeypatch, upright_rotation=0)
+    path = library / capture.CATALOGUE_FILE
+    columns, rows = capture.read_catalogue(path)
+    for i, row in enumerate(rows):
+        row.update(card_code="1981-FLEER-200-SEAVER", player="TOM SEAVER", corners_seen="4", own_grade="7",
+                   read_by=identify.BY_HAND if i != 1 else "model")
+        if i:
+            row.update(duplicate="rescan", same_as=rows[0]["card_id"])
+    capture.write_catalogue(path, columns, rows)
+
+    def measure(library, row, others=()):
+        return {"corners_seen": str(len(others) + 1)}
+
+    monkeypatch.setattr(app, "measured_row", measure)
+    identify.identify_library(library, redo=True, turn_images=False)
+    original, held, linked = read_catalogue(library)
+    assert held["card_code"] == "1981-FLEER-371-NICOSIA"
+    assert held["second_look"] == "review" and held["rescan_target"] == original["card_id"]
+    assert not held["same_as"] and held["corners_seen"] == "1"
+    assert linked["same_as"] == original["card_id"] and linked["duplicate"] == "rescan"
+    assert original["corners_seen"] == linked["corners_seen"] == "2"
+    assert original["own_grade"] == linked["own_grade"] == held["own_grade"] == "7"
+
+
 def test_centring_is_measured_again_on_a_front_that_was_turned(tmp_path, monkeypatch):
     library, folder = tmp_path / "library", tmp_path / "scans"
     folder.mkdir()

@@ -145,6 +145,22 @@ def test_what_was_read_is_held_against_the_list_of_its_set(tmp_path):
     assert rows[1]["card_code"] == "1981-FLEER-574-FROST"
 
 
+def test_a_checklist_correction_separates_the_measurements_of_mismatched_scans(tmp_path, monkeypatch):
+    from card_grading import app
+
+    original = card("200", "TOM SEAVR", read_by=identify.BY_HAND, front_file="a.jpg", corners_seen="4")
+    rescan = card("200", "TOM SEAVR", "box01-0002", duplicate="rescan", same_as=original["card_id"],
+                  front_file="b.jpg", corners_seen="4")
+    library = make_library(tmp_path, [original, rescan])
+    sets.add_set(library, "1981", "Fleer", LIST)
+    monkeypatch.setattr(app, "measured_row", lambda lib, row: {"corners_seen": row["position"]})
+    assert app.CardApp(library)._check_sets() == 1
+    first, second = read(library / "cards.csv")
+    assert (first["player"], second["player"]) == ("TOM SEAVR", "TOM SEAVER")
+    assert second["second_look"] == "review" and second["rescan_target"] == first["card_id"]
+    assert (first["corners_seen"], second["corners_seen"]) == ("1", "2")
+
+
 def test_the_inventory_says_what_is_there_and_what_is_missing(tmp_path, capsys):
     rows = [card("650", "REGGIE JACKSON", "box01-0001", price_ungraded="1.86"),
             card("650", "REGGIE JACKSON", "box01-0002", price_ungraded="1.86"),
