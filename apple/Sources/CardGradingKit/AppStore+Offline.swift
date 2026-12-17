@@ -351,6 +351,19 @@ extension AppStore {
     /// remote VLM card reader is unavailable. Cards that cannot be read cleanly are left unread for
     /// the server's VLM reader.
     public func startDeviceRead(batch: String? = nil) {
+        beginReading(batch: batch, drafts: nil)
+    }
+
+    /// The identification workspace stages suggestions, even when only a title or
+    /// part of the number was legible. Check the version seen when the read started.
+    public func stageDeviceIdentities(batch: String = "", cardID: String? = nil) {
+        let available = state.identityQueue?.items.filter { item in
+            item.canRead && (cardID.map { $0 == item.cardID } ?? (item.status == .waiting))
+        } ?? []
+        beginReading(batch: batch, drafts: Dictionary(uniqueKeysWithValues: available.map { ($0.cardID, $0) }))
+    }
+
+    private func beginReading(batch: String?, drafts: [String: IdentityItem]?) {
         guard let client else {
             showToast("Offline \u{2014} connect to the server to read cards on \(deviceReaderName)")
             return
@@ -362,13 +375,16 @@ extension AppStore {
         }
 
         let scope = (batch ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let targets = state.cards.filter { $0.unread && (scope.isEmpty || $0.batch == scope) }
+        let targets = state.cards.filter {
+            (drafts?.keys.contains($0.cardId) ?? $0.unread) && (scope.isEmpty || $0.batch == scope)
+        }
         guard !targets.isEmpty else {
             showToast("No unread cards to read")
             return
         }
 
         let deviceName = deviceReaderName
+        let library = state.library
         isReadingOnDevice = true
         deviceReadProgress = (0, targets.count, 0, 0)
 
@@ -393,9 +409,10 @@ extension AppStore {
             var done = 0
             var identified = 0
             var skipped = 0
+            var lastError: String?
 
             for card in targets {
-                if Task.isCancelled { break }
+                if Task.isCancelled || self.state.library != library || self.client?.baseURL != client.baseURL { break }
                 let frontData = await self.fetchScanBytesForReading(card.frontFile, client: client)
                 let backData = await self.fetchScanBytesForReading(card.backFile, client: client)
                 if Task.isCancelled { break }
@@ -412,9 +429,18 @@ extension AppStore {
                     )
                 }.value
 
-                if Task.isCancelled { break }
+                if Task.isCancelled || self.state.library != library || self.client?.baseURL != client.baseURL { break }
 
-                if reading.isIdentifiable {
+                if let item = drafts?[card.cardId] {
+                    do {
+                        if frontData == nil && backData == nil { throw URLError(.resourceUnavailable) }
+                        _ = try await client.decideIdentity(item, decision: .stage(reading))
+                        identified += 1
+                    } catch {
+                        skipped += 1
+                        lastError = error.localizedDescription
+                    }
+                } else if reading.isIdentifiable {
                     do {
                         let updated = try await client.submitDeviceRead(card.cardId, reading: reading)
                         await self.invalidateRotatedImages(card: updated, reading: reading)
@@ -434,7 +460,10 @@ extension AppStore {
             let wasCancelled = Task.isCancelled
             await self.refresh()
 
-            if wasCancelled {
+            if drafts != nil {
+                let note = lastError.map { " \($0)" } ?? ""
+                self.showToast("\(wasCancelled ? "Stopped. " : "")\(identified) saved for review.\(note)")
+            } else if wasCancelled {
                 self.showToast("Stopped after reading \(identified) of \(done) cards on \(deviceName)")
             } else if identified == targets.count {
                 self.showToast("Read \(Activity.cards(identified)) on \(deviceName)")

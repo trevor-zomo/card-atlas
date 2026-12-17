@@ -115,6 +115,115 @@ struct CardGradingKitTests {
         }
     }
 
+    @Test("A guided capture stays on its own step after relaunch, even when a second device moved on")
+    func guidedUpload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let target = RescanTarget(Card(cardId: "box01-0001", batch: "box01"), library: "/cards", step: "once")
+        let pair = CapturedCard(front: Data([1, 2]), back: Data([3, 4]))
+        let queue = UploadQueue(directory: folder)
+        do {
+            _ = try await queue.add(batch: "box01", cards: [CapturedCard(front: pair.front)], singleSided: false,
+                                    secondLook: true, rescanTarget: target)
+            Issue.record("A guided rescan needs both faces")
+        } catch UploadQueueError.missingBack {}
+        let saved = try await queue.add(batch: "box01", cards: [pair], singleSided: false,
+                                        secondLook: true, rescanTarget: target)
+        let reopened = UploadQueue(directory: folder)
+        let capture = try #require(await reopened.captures().first)
+        #expect(capture.rescanTarget?.step == "once" && capture.id == saved.first?.id)
+        let items = try #require(await reopened.uploadItems(for: capture))
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        var supportsSteps = false
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body: String
+            switch url.path {
+            case "/api/ping":
+                body = #"{"targeted_rescans":true,"guided_rescans":\#(supportsSteps),"library":"/cards"}"#
+            case "/api/jobs": body = #"{"scan":null,"work":null}"#
+            case "/api/upload": body = #"{"error":"This session moved on."}"#
+            default: body = #"{"number":3,"state":"running"}"#
+            }
+            let code = url.path == "/api/upload" ? 412 : 200
+            return (HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        do {
+            _ = try await api.upload(capture, items: items)
+            Issue.record("A server without session support received a guided capture")
+        } catch APIError.httpError(412, _) {}
+        #expect(seen.last(path: "/api/upload") == nil)
+        supportsSteps = true
+        _ = try await api.startScan(batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false,
+                                    singleSided: false, secondLook: true, target: target)
+        _ = try await api.startImportFolder(batch: "box01", folder: "/in", singleSided: false,
+                                            secondLook: true, target: target)
+        let outcome = await UploadQueueRunner.run(queue: reopened, transport: api, retryFailed: false)
+        #expect(outcome == .finished)
+        for path in ["/api/scan", "/api/upload", "/api/import"] {
+            #expect(seen.last(path: path)?.json["rescan_step"] as? String == "once")
+        }
+        let retained = try #require(await reopened.captures().first)
+        #expect(!retained.failure.isEmpty && retained.rescanTarget == target)
+        #expect(await reopened.uploadItems(for: retained)?.first?.back == items[0].back)
+    }
+
+    @Test("Review suggestions round-trip offline and send only the chosen identity and exact revision")
+    func reviewSuggestions() async throws {
+        let item = #"{"card_id":"A","read":true,"can_read":true,"status":"suggested","version":"v1"}"#
+        let session = """
+        {"step":"one","version":"v2","total":2,"done":1,"accepted":0,"aside":1,"skipped":0,"retries":1,
+         "outcomes":[{"card_id":"B","action":"aside"}],
+         "current":{"card_id":"A","phase":"result","reason":"Check the cut","message":"Check both sides.",
+                    "old":6,"new":9,"old_front":"2","old_back":"","front":"4","back":"3","ok":false,
+                    "locations":["back top-left corner"],"missing":["back top-left corner"]}}
+        """
+        let state = try JSONDecoder().decode(AppState.self, from: Data("""
+        {"cards":[],"rescan_session":\(session),"identity_queue":{"items":[\(item)],"confirmed":4}}
+        """.utf8))
+        #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state)) == state)
+        #expect(state.rescanSession?.current?.ok == false && state.identityQueue?.confirmed == 4)
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        let fields = #"{"year":"1971","brand":"TOPPS","card_number":"72","player":"STRIKEOUT LEADERS"}"#
+        let detail = """
+        {"card_id":"A","read":true,"can_read":true,"status":"suggested","version":"v1","facts":[],
+         "fields":\(fields),"candidates":[{"year":"1971","brand":"TOPPS","card_number":"72",
+         "player":"STRIKEOUT LEADERS","ungraded":"2.61","reasons":["Number on back"]}],"back_rotation":180}
+        """
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let body: String
+            switch url.path {
+            case "/api/rescans/session": body = "{\"session\":\(session)}"
+            case "/api/identities": body = detail
+            default: body = #"{"confirmed":true,"price":"2.61","price_note":""}"#
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let current = try await api.changeSession(.start, cardIDs: ["B", "A"])
+        #expect(current == state.rescanSession)
+        #expect(seen.last(path: "/api/rescans/session")?.json["card_ids"] as? [String] == ["B", "A"])
+        try await api.changeSession(.aside, version: current?.version)
+        #expect(seen.last(path: "/api/rescans/session")?.json["version"] as? String == "v2")
+        let result = try await api.identityDetail("A", query: "#72")
+        #expect(result.backRotation == 180 && result.candidates.first?.fields == result.fields)
+        let saved = try await api.decideIdentity(result.item, decision: .confirm(result.fields))
+        #expect(saved.confirmed && saved.price == "2.61")
+        let request = try #require(seen.last(path: "/api/identities/decide")?.json)
+        #expect(request["version"] as? String == "v1")
+        #expect(request["fields"] as? [String: String] == result.fields.payload)
+    }
+
     @Test("Reviews preserve individual copy numbers and use the older-only scope and explicit match decision")
     func rescanReview() async throws {
         let state = try JSONDecoder().decode(AppState.self, from: Data("""

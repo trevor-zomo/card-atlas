@@ -267,13 +267,36 @@ extension AppStore {
     }
 
     /// Prepare the next capture without touching hardware or changing the usual scan resolution.
-    public func prepareRescan(for card: Card) {
+    public func prepareRescan(for card: Card, step: String? = nil) {
         guard CardLogic.boxNameError(card.batch) == nil, !CardLogic.isRescan(card) else { return }
         scanBatch = card.batch
-        preparedRescan = (RescanTarget(card, library: state.library), preparedRescan?.previousSingleSided ?? scanSingleSided)
+        preparedRescan = (RescanTarget(card, library: state.library, step: step),
+                          preparedRescan?.previousSingleSided ?? scanSingleSided)
         scanSingleSided = false
         scanSecondLook = true
         selectedTab = .scan
+    }
+
+    /// The one scan in the session does not change the next stack's resolution or box.
+    public func scanSessionCard(_ card: Card, step: String) async throws {
+        guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
+        guard !isScanLaneBusy, state.rescanSession?.step == step,
+              state.rescanSession?.current?.cardID == card.cardId,
+              state.rescanSession?.current?.phase == .ready else {
+            throw APIError.httpError(409, "Refresh the session to check the current card.")
+        }
+        let job = try await client.startScan(
+            batch: card.batch, resolution: Self.closerLookResolution, device: selectedDevice,
+            fullArea: scanFullArea, flip: scanFlip, singleSided: false, secondLook: true,
+            target: RescanTarget(card, library: state.library, step: step)
+        )
+        started(job, in: .scan)
+    }
+
+    public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
+        guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
+        let job = try await client.readMissingIdentities(batch: batch, cardID: cardID)
+        started(job, in: .work)
     }
 
     public func startScan() async {

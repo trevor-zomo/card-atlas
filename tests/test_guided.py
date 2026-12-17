@@ -73,6 +73,11 @@ def test_guided_capture_requires_both_faces_before_starting_a_job(library):
     with pytest.raises(app.ApiError, match="both sides"):
         library.upload_cards(options | {"cards": [{"front": "image"}]})
     assert current(library) == session
+    next_card = act(library, session, "skip")
+    with pytest.raises(app.ApiError, match="moved on") as stale:
+        library.upload_cards(options | {"cards": [{"front": "old", "back": "pair"}]})
+    assert stale.value.status == 412
+    assert current(library) == next_card
 
 
 def test_guided_resume_review_and_undo(library):

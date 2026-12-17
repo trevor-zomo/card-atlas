@@ -77,12 +77,14 @@ public struct CapturedCard: Sendable {
 public enum UploadQueueError: LocalizedError, Sendable {
     case nothingToKeep
     case invalidTarget
+    case missingBack
     case couldNotKeep(String)
 
     public var errorDescription: String? {
         switch self {
         case .nothingToKeep: "There is no photo to keep."
         case .invalidTarget: "Keep just the selected card in its original box, with Second look on."
+        case .missingBack: "Include both sides of the card for this session."
         case .couldNotKeep(let reason): "The capture could not be saved on this device: \(reason)"
         }
     }
@@ -214,6 +216,9 @@ public actor UploadQueue {
         guard !cards.isEmpty else { throw UploadQueueError.nothingToKeep }
         if let rescanTarget, !secondLook || cards.count != 1 || batch != rescanTarget.batch {
             throw UploadQueueError.invalidTarget
+        }
+        if rescanTarget?.step != nil, singleSided || cards.first?.back?.isEmpty != false {
+            throw UploadQueueError.missingBack
         }
         var kept: [QueuedCapture] = []
         do {

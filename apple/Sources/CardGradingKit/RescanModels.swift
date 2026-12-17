@@ -7,13 +7,16 @@ public struct RescanTarget: Codable, Sendable, Equatable {
     public let code: String
     public let stamp: String
     public let library: String
+    /// Omitted on an ordinary second look and on captures queued by older versions.
+    public let step: String?
 
-    public init(_ card: Card, library: String) {
+    public init(_ card: Card, library: String, step: String? = nil) {
         cardID = card.cardId
         batch = card.batch
         code = card.cardCode
         stamp = card.scannedAt
         self.library = library
+        self.step = step
     }
 }
 
@@ -29,9 +32,10 @@ public struct RescanItem: Codable, Sendable, Equatable, Identifiable {
     public let reason: String
     public let targetID: String
     public let candidates: [String]
+    public var facts: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case kind, pulled, requested, priority, locations, reason, candidates
+        case kind, pulled, requested, priority, locations, reason, candidates, facts
         case cardID = "card_id", targetID = "target_id"
     }
 
@@ -48,6 +52,10 @@ public struct RescanItem: Codable, Sendable, Equatable, Identifiable {
     }
 
     public var locationSummary: String {
+        Self.locationSummary(locations)
+    }
+
+    public static func locationSummary(_ locations: [String]) -> String {
         let sides = ["front", "back"].compactMap { side -> String? in
             let names = locations.filter { $0.hasPrefix(side + " ") }.map { String($0.dropFirst(side.count + 1)) }
             if names.isEmpty { return nil }
@@ -56,6 +64,43 @@ public struct RescanItem: Codable, Sendable, Equatable, Identifiable {
         }
         return sides.isEmpty ? locations.joined(separator: " · ") : sides.joined(separator: " / ")
     }
+}
+
+public enum RescanAction: String, Sendable { case start, accept, skip, aside, retry, end, close }
+
+/// A snapshot can be displayed offline. Actions must carry the version the collector saw.
+public struct RescanSession: Codable, Sendable, Equatable {
+    public struct Request: Codable, Sendable, Equatable {
+        public enum Phase: String, Codable, Sendable {
+            case ready, changed, multiple, identify, compare, separate, result
+        }
+        public let cardID: String
+        public let phase: Phase
+        public let reason, message, oldFront, oldBack: String
+        public let locations: [String]
+        public let old, new: Int?
+        public let front, back, level, state, scanID, runID: String?
+        public let missing: [String]?
+        public let ok: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case cardID = "card_id", oldFront = "old_front", oldBack = "old_back"
+            case scanID = "scan_id", runID = "run_id"
+            case phase, reason, message, locations, old, new, front, back, level, state, missing, ok
+        }
+    }
+
+    public struct Outcome: Codable, Sendable, Equatable, Identifiable {
+        public var id: String { cardID }
+        public let cardID, action: String
+        public let scanID: String?
+        public let old, new: Int?
+        enum CodingKeys: String, CodingKey { case cardID = "card_id", scanID = "scan_id", action, old, new }
+    }
+    public let step, version: String
+    public let total, done, accepted, skipped, aside, retries: Int
+    public let current: Request?
+    public let outcomes: [Outcome]
 }
 
 public struct PullResult: Decodable, Sendable {

@@ -506,6 +506,58 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/rescans/match", method: "POST", bodyDict: payload, timeout: 60)
     }
 
+    @discardableResult
+    public func changeSession(_ action: RescanAction, version: String? = nil, cardIDs: [String] = []) async throws -> RescanSession? {
+        struct Result: Decodable { let session: RescanSession? }
+        var payload: [String: Any] = ["action": action.rawValue]
+        if action == .start { payload["card_ids"] = cardIDs }
+        else { payload["version"] = version }
+        let result: Result = try await sendJSON(path: "/api/rescans/session", method: "POST",
+                                                bodyDict: payload, timeout: 90)
+        return result.session
+    }
+
+    public func identityDetail(_ cardID: String, query: String = "") async throws -> IdentityDetail {
+        try await sendJSON(path: "/api/identities", query: [
+            URLQueryItem(name: "card_id", value: cardID), URLQueryItem(name: "q", value: query)
+        ])
+    }
+
+    public func decideIdentity(_ item: IdentityItem, decision: IdentityDecision) async throws -> IdentityResult {
+        var payload: [String: Any] = ["card_id": item.cardID, "version": item.version]
+        switch decision {
+        case .later: payload["action"] = "later"
+        case .resume: payload["action"] = "resume"
+        case .confirm(let fields):
+            payload["action"] = "confirm"
+            payload["fields"] = fields.payload
+        case .stage(let reading):
+            payload["action"] = "stage"
+            var values: [String: Any] = [
+                "year": reading.year, "brand": reading.brand, "card_number": reading.cardNumber,
+                "player": reading.player, "team": reading.team, "player_position": reading.playerPosition,
+                "identify_note": reading.identifyNote, "read_by": reading.readBy
+            ]
+            if let evidence = reading.evidence {
+                values["evidence"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(evidence))
+            }
+            payload["reading"] = values
+            payload["front_rotation"] = reading.frontRotationCW
+            payload["back_rotation"] = reading.backRotationCW
+            payload["suggestions"] = reading.suggestions.prefix(5).map { candidate in
+                IdentityFields(year: candidate.year, brand: candidate.brand, number: candidate.card.number,
+                               player: candidate.card.names.first ?? candidate.card.player).payload
+            }
+        }
+        return try await sendJSON(path: "/api/identities/decide", method: "POST", bodyDict: payload, timeout: 90)
+    }
+
+    public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws -> JobStatus {
+        var payload = ["batch": batch]
+        payload["card_id"] = cardID
+        return try await sendJSON(path: "/api/identities/read", method: "POST", bodyDict: payload)
+    }
+
     /// Old servers silently ignore unknown fields. Never let them treat a selected copy as a generic second look.
     private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool) async throws {
         guard let target else { return }
@@ -515,6 +567,9 @@ public struct APIClient: Sendable {
         let info = try await ping()
         guard info.targetedRescans else {
             throw APIError.httpError(412, "Update the library server before sending a prepared rescan.")
+        }
+        if target.step != nil && !info.guidedRescans {
+            throw APIError.httpError(412, "Reconnect to the updated library before sending this session scan.")
         }
         guard target.library.isEmpty || info.library == target.library else {
             throw APIError.httpError(412, "Reconnect to the library where you selected this card.")
@@ -548,6 +603,7 @@ public struct APIClient: Sendable {
         payload["rescan_target"] = target?.cardID
         payload["rescan_stamp"] = target?.stamp
         payload["rescan_code"] = target?.code
+        payload["rescan_step"] = target?.step
         return try await sendJSON(path: "/api/scan", method: "POST", bodyDict: payload)
     }
 
@@ -564,6 +620,7 @@ public struct APIClient: Sendable {
         payload["rescan_target"] = target?.cardID
         payload["rescan_stamp"] = target?.stamp
         payload["rescan_code"] = target?.code
+        payload["rescan_step"] = target?.step
         return try await sendJSON(path: "/api/import", method: "POST", bodyDict: payload)
     }
 
@@ -589,6 +646,7 @@ public struct APIClient: Sendable {
             let rescan_target: String?
             let rescan_stamp: String?
             let rescan_code: String?
+            let rescan_step: String?
         }
         struct Answer: Decodable {
             let alreadyAdded: Bool
@@ -613,6 +671,9 @@ public struct APIClient: Sendable {
         if target != nil && cards.count != 1 {
             throw APIError.httpError(412, "Send just one card for a prepared rescan.")
         }
+        if target?.step != nil, singleSided || cards.first?.back?.isEmpty != false {
+            throw APIError.httpError(412, "Include both sides of the card for this session.")
+        }
         try await checkTarget(target, batch: batch, secondLook: secondLook)
         let answer: Answer = try await sendEncodable(
             path: "/api/upload",
@@ -625,7 +686,8 @@ public struct APIClient: Sendable {
                 upload_id: uploadId,
                 rescan_target: target?.cardID,
                 rescan_stamp: target?.stamp,
-                rescan_code: target?.code
+                rescan_code: target?.code,
+                rescan_step: target?.step
             ),
             timeout: 120
         )

@@ -104,12 +104,14 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var scanner: Bool
     public var authRequired: Bool
     public var targetedRescans = false
+    public var guidedRescans = false
 
     enum CodingKeys: String, CodingKey {
         case ok, app, version, library, host, cards, scanner
         case libraryName = "library_name"
         case authRequired = "auth_required"
         case targetedRescans = "targeted_rescans"
+        case guidedRescans = "guided_rescans"
     }
 
     public init(
@@ -141,6 +143,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         version = c.decodeFlexibleInt(.version) ?? 1
         libraryName = c.decodeFlexibleString(.libraryName)
         targetedRescans = c.decodeFlexibleBool(.targetedRescans, default: false)
+        guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: false)
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
         cards = c.decodeFlexibleInt(.cards) ?? 0

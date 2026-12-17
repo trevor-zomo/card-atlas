@@ -116,7 +116,9 @@ def capture_options(library: Path, rows: list[dict], cid: str, step: str) -> dic
     session = view(library, rows)
     current = (session or {}).get("current", {})
     if (current.get("card_id") != cid or current.get("phase") != "ready" or session["step"] != step):
-        raise ApiError("This session moved on. Reopen it to check the current copy.", HTTPStatus.CONFLICT)
+        # Offline clients retry 409 when another job has the scanner. A spent step
+        # cannot become current again and must keep the photos for manual review.
+        raise ApiError("This session moved on. Reopen it to check the current copy.", HTTPStatus.PRECONDITION_FAILED)
     return {"rescan_step": step, "rescan_sites": "|".join(current["locations"])}
 
 

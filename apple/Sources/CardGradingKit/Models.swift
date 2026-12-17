@@ -98,6 +98,8 @@ public struct AppState: Codable, Sendable, Equatable {
     public var staleMeasurements: Int
     /// Nil for a snapshot from an older library without a Rescan Center.
     public var rescanCenter: [RescanItem]?
+    public var rescanSession: RescanSession?
+    public var identityQueue: IdentityQueue?
     /// Which set lists and prices the server hands out at /api/guide; "" from a server that has none to hand out.
     public var guideVersion: String
 
@@ -120,6 +122,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case failedScans = "failed_scans"
         case staleMeasurements = "stale_measurements"
         case rescanCenter = "rescan_center"
+        case rescanSession = "rescan_session", identityQueue = "identity_queue"
         case guideVersion = "guide_version"
     }
 
@@ -180,6 +183,8 @@ public struct AppState: Codable, Sendable, Equatable {
         submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)
         staleMeasurements = c.decodeFlexibleInt(.staleMeasurements) ?? 0
         rescanCenter = try c.decodeIfPresent([RescanItem].self, forKey: .rescanCenter)
+        rescanSession = try c.decodeIfPresent(RescanSession.self, forKey: .rescanSession)
+        identityQueue = try c.decodeIfPresent(IdentityQueue.self, forKey: .identityQueue)
         guideVersion = c.decodeFlexibleString(.guideVersion)
     }
 }
