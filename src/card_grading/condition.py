@@ -126,6 +126,7 @@ class Condition:
     marks: float | None         # the largest share of the border at a corner or along an edge that is discoloured
     corners_seen: int = 0       # how many of the front's four corners a scan showed
     back_corners_seen: int | None = None  # None means that no back scan was available
+    observed: tuple[str, ...] = ()  # Exact sites, so a lost limiting corner cannot masquerade as less wear.
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -961,6 +962,9 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
             notes.append(f"only {corners_seen} of the front's {len(CORNERS)} corners were seen")
         if len(resolutions) > 1:
             notes.append(f"seen in {len(resolutions)} scans")
+    observed = tuple(f"{side} {site} {kind}" for side, look in seen.items()
+                     for kind, readings in (("corner", look.wear), ("border", look.edge_marks))
+                     for site in sorted(readings))
     return Condition(grade, tuple(notes), worst([look.wear for look in seen.values()]),
                      worst([look.corner_marks | {"edge " + name: value for name, value in look.edge_marks.items()}
-                            for look in seen.values()]), corners_seen, back_count)
+                            for look in seen.values()]), corners_seen, back_count, observed)

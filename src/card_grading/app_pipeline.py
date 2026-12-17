@@ -20,6 +20,7 @@ from card_grading import (
     duplicates,
     grader,
     identify,
+    measurement_review,
     pricedb,
     prices,
     sets,
@@ -828,48 +829,31 @@ class PipelineMixin:
             with self.lock:   # first of all: the rest is worked out from the fronts
                 columns, rows = read_catalogue(self.library)
                 scoped = [row for row in rows if batch is None or row["batch"] == batch]
-                unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in scoped)
+                fresh = [row for row in scoped if not any(row.get(k) for k in MEASURE_COLUMNS)]
+                unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
                 if unchecked:
                     job.say(f"Checking which side of {cards_of(unchecked)} is the front ...")
                     try:
-                        swapped = fix_sides(self.library, scoped)
+                        swapped = fix_sides(self.library, fresh)
                     finally:   # also when it fails halfway: images have changed places by then
                         write_catalogue(self.library, columns, rows)
                 else:
                     swapped = 0
             fronts = [row for row in scoped if row.get("front_file") and (self.library / row["front_file"]).is_file()]
-            # with ``redo`` every card: one whose front is gone loses what was measured on it
+            # Missing or incomplete evidence must never erase a previous measurement.
             todo = scoped if redo else [row for row in fronts if not row.get("centering_worst") or is_stale(row)]
             job.say(f"Measuring the centring and condition of {cards_of(len(todo))} ...")
-            done_count = 0
-
-            def on_progress(index: int, total: int) -> None:
-                nonlocal done_count
-                done_count = index
-                job.at(STEP_MEASURE, index, total)
-                if index == total or index % 25 == 0:
-                    job.say(f"Measured {index} of {total} ...")
-
-            measured = measure_centering(self.library, todo, rows, stop=job.stop.is_set, on_progress=on_progress)
+            measured, review = measurement_review.measure(
+                self, rows, {row["card_id"] for row in todo}, f"Assess · {batch or 'All boxes'}", job, preview=False)
             job.at("")
-            processed = todo[:done_count]
-            results = {row["card_id"]: {column: row[column] for column in MEASURE_COLUMNS} for row in processed}
-            stopped = "Stopped: " if job.stop.is_set() else ""
-            message = f"{stopped}Centring measured on {measured} of {cards_of(len(processed))}"
+            if not review:
+                return "Stopped. No measurement changes saved."
+            message = f"Centring measured on {measured} of {cards_of(review['total'])}"
             if swapped:
                 message = (f"{cards_of(swapped)} had the back as the front and were put right; "
                            + message[0].lower() + message[1:])
-            with self.lock:   # read again: measuring took a while
-                columns, rows = read_catalogue(self.library)
-                for row in rows:
-                    row.update(results.get(row["card_id"], {}))
-                same_before = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
-                duplicates.mark_look_alikes(self.library, rows)
-                duplicates.mark_same_codes(rows)
-                write_catalogue(self.library, columns, rows)
-            same = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
-            if same != same_before:
-                message += f"; {same} the same as an earlier card"
+            if review["protected"] or review["pending"]:
+                message += f". {review['protected']} protected, {review['pending']} waiting in Measurement history."
             return message
         name = f"Assess ({batch})" if batch else "Assess"
         return self.start(name, work, writes_catalogue=False)

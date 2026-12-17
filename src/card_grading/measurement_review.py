@@ -1,0 +1,304 @@
+"""Reversible measurement changes, grouped by physical card and bound to the exact scans."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import re
+import uuid
+from collections import Counter
+from http import HTTPStatus
+from pathlib import Path
+
+from card_grading import capture, catalogue, condition, confidence, duplicates, prices
+from card_grading.app_cards import MEASURE_COLUMNS, cards_of, finest_scans, is_stale, measure_centering, same_card
+from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogue
+
+REVISION = "measurement_revision"
+FIELDS = (*MEASURE_COLUMNS, REVISION)
+ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
+STATES = ("pending", "protected", "saved", "undone", "dismissed")
+SITE = re.compile(r"((?:front|back) (?:top|bottom|left|right)(?:-left|-right)? (?:corner|border)) ")
+SCOPES = {"stale": "Older measurements", "waiting": "Waiting cards", "all": "All cards", "card": "One card"}
+
+
+def _snapshot(row: dict) -> dict:
+    return {k: row.get(k) or "" for k in FIELDS}
+
+
+def _signature(library: Path, scans: list[dict]) -> str:
+    """Ignore prices, triage and personal grades. A different scan, even at the same path, invalidates review."""
+    digest = hashlib.sha256()
+    for row in scans:
+        info = [row.get(k) or "" for k in ("card_id", "scanned_at", "front_file", "back_file", "dpi", "card_code")]
+        digest.update(json.dumps([*info, capture.is_cut_off(row)]).encode())
+        for key in ("front_file", "back_file"):
+            try:
+                path = (library / (row.get(key) or "")).resolve()
+                if path.is_relative_to(library.resolve()) and path.is_file():
+                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+                    continue
+            except OSError:
+                pass
+            digest.update(b"missing")
+    return digest.hexdigest()
+
+
+def _groups(rows: list[dict]) -> dict[str, list[dict]]:
+    together = same_card(rows)
+    return {r["card_id"]: [r, *(s for s in together.get(r["card_id"], []) if s is not r)] for r in rows
+            if r.get("duplicate") != duplicates.RESCAN}
+
+
+def _limit(row: dict) -> int | None:
+    value = row.get("scan_grade") or ""
+    return prices.scan_grade(row) or (int(value) if str(value) in {str(n) for n in range(1, 11)} else None)
+
+
+def _limit_sites(row: dict) -> list[str]:
+    """Preserve both the first finding and the most worn corner, even if another defect leads."""
+    sites = []
+    for i, note in enumerate((row.get("condition_note") or "").split("; ")):
+        match = SITE.match(note)
+        if match and (i == 0 or (row.get("corner_wear") and f"worn back {row['corner_wear']} mm" in note)):
+            sites.append(match[1])
+    return sites
+
+
+def missing_sites(row: dict) -> list[str]:
+    """Only name a specific corner when its absence was actually measured."""
+    if not row.get("measured_sites"):
+        return []
+    seen = set(row["measured_sites"].split("|"))
+    return [f"{side} {site} corner" for side in ("front", "back") for site in condition.CORNERS
+            if f"{side} {site} corner" not in seen and (side == "front" or row.get("back_corners_seen"))]
+
+
+def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
+    before, after = _limit(old), _limit(new)
+    coverage = set((new.get("measured_sites") or "").split("|"))
+    lost = [site for site in _limit_sites(old) if site not in coverage]
+    if not new.get("corners_seen"):
+        return "The saved images could not be measured. Check the files or capture both faces again.", lost
+    if before and not after:
+        return "The new scan cannot support a limit. The earlier measurement is preserved.", lost
+    if before and lost and (after >= before or review["level"] in ("low", "unrated")):
+        return "The earlier finding at the " + " and ".join(lost) + " is no longer measurable.", lost
+    if before and any(int(old.get(k) or 0) > int(new.get(k) or 0) for k in ("corners_seen", "back_corners_seen")):
+        return "Fewer corners are visible than before. Keep the earlier measurement.", lost
+    # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
+    if (before or is_stale(old) or old.get("corners_seen")) and review["action"] == "rescan":
+        return review["advice"], lost
+    if before and after > before and review["level"] in ("low", "unrated"):
+        return "There is too little evidence to raise this limit.", lost
+    return "", []
+
+
+def _change(library: Path, scans: list[dict], dpi: float) -> dict | None:
+    row = scans[0]
+    signature = _signature(library, scans)
+    copies = [s.copy() for s in scans]
+    measure_centering(library, [copies[0]], copies)
+    new = copies[0]
+    after = {k: new.get(k) or "" for k in MEASURE_COLUMNS}
+    # New location metadata alone does not require a decision on a previously measured card.
+    if all(all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
+        return None
+    # A personal grade or model estimate does not strengthen or weaken physical evidence.
+    review = confidence.review(new | {"ai_grade": ""}, dpi, {})
+    blocked, lost = _protect(row, new, review)
+    sites = lost or missing_sites(new)
+    return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
+            "old": _limit(row), "new": _limit(new), "reason": blocked or review["limiter"],
+            "previous_reason": confidence.review(row, dpi, {})["limiter"],
+            "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
+            "front": new.get("corners_seen") or "", "back": new.get("back_corners_seen") or "",
+            "level": review["level"], "locations": sites, "state": "protected" if blocked else "pending",
+            "before": {s["card_id"]: _snapshot(s) for s in scans}, "after": after, "signature": signature}
+
+
+def _new_run(label: str, total: int, changes: list[dict]) -> dict:
+    return {"id": uuid.uuid4().hex, "label": label, "total": total, "unchanged": total - len(changes),
+            "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "changes": changes}
+
+
+def _summary(run: dict) -> dict:
+    counts = Counter(c["state"] for c in run["changes"])
+    return {k: v for k, v in run.items() if k != "changes"} | {state: counts[state] for state in STATES}
+
+
+def _store(run: dict, db) -> None:
+    db.execute("INSERT INTO measurement_runs VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE "
+               "SET summary=excluded.summary, changes=excluded.changes",
+               (run["id"], json.dumps(_summary(run)), json.dumps(run["changes"])))
+
+
+def _load(library: Path, run_id: str) -> dict:
+    rows = catalogue.review_data(library, "SELECT summary, changes FROM measurement_runs WHERE id=?", (run_id,))
+    if not rows:
+        raise ApiError("No such measurement review.", HTTPStatus.NOT_FOUND)
+    summary, changes = rows[0]
+    return json.loads(summary) | {"changes": json.loads(changes)}
+
+
+def history(library: Path, run_id: str = "") -> dict:
+    if not run_id:
+        rows = catalogue.review_data(library, "SELECT summary FROM measurement_runs ORDER BY rowid DESC")
+        return {"runs": [json.loads(row[0]) for row in rows]}
+    run = _load(library, run_id)
+    return _summary(run) | {"changes": [{k: v for k, v in c.items() if k not in ("signature", "before", "after")}
+                                        for c in run["changes"]]}
+
+
+def queue_records(library: Path) -> dict[str, dict]:
+    return {cid: json.loads(data) for cid, data in catalogue.review_data(library, "SELECT card_id, record "
+                                                                                "FROM rescan_queue")}
+
+
+def save_record(db, cid: str, record: dict) -> None:
+    db.execute("INSERT OR REPLACE INTO rescan_queue VALUES (?, ?)", (cid, json.dumps(record)))
+
+
+def _record_protected(db, run: dict, groups: dict) -> None:
+    for c in run["changes"]:
+        if c["state"] != "protected":
+            continue
+        cid = c["card_id"]
+        row = groups[cid][0]
+        existing = db.execute("SELECT record FROM rescan_queue WHERE card_id=?", (cid,)).fetchone()
+        record = json.loads(existing[0]) if existing else {}
+        if record.get("stamp") != row.get("scanned_at"):
+            record = {"stamp": row.get("scanned_at")}
+        if record.get("manual"):
+            continue
+        record.update(reason=c["reason"], locations=c["locations"], priority=0 if c["old"] and not c["new"] else 2,
+                      limit=c["old"], revision=row.get(REVISION) or "")
+        save_record(db, cid, record)
+
+
+def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") -> None:
+    expected = change["before"]
+    if undo_id:
+        expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
+    if ({r["card_id"]: _snapshot(r) for r in group} != expected
+            or _signature(library, group) != change["signature"]):
+        raise ApiError(f"{change['card_id']} changed since this review. No changes applied. Preview it again.",
+                       HTTPStatus.CONFLICT)
+
+
+def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) -> None:
+    for row in group:
+        if undo:
+            row.update(change["before"][row["card_id"]])
+            if not any(row[k] for k in MEASURE_COLUMNS):
+                row[REVISION] = "undone-" + run_id  # Do not auto-measure this card again on the next idle tick.
+        else:
+            row.update(change["after"], measurement_revision=run_id)
+    change["state"] = "undone" if undo else "saved"
+
+
+def decide(app, options: dict) -> dict:
+    """All selected changes succeed together. The client cannot supply grades, findings or undo values."""
+    action, ids = options.get("action"), options.get("card_ids")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise ApiError("Choose apply, dismiss or undo.")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+        raise ApiError("Choose at least one card to review.")
+    with app.lock:
+        app._require_idle_writer()
+        run = _load(app.library, str(options.get("run_id") or ""))
+        src, dst = ACTIONS[action]
+        wanted = set(ids)
+        chosen = [c for c in run["changes"] if c["card_id"] in wanted and c["state"] == src]
+        if len(chosen) != len(ids):
+            raise ApiError("The selection changed or includes a protected measurement. Refresh the review.",
+                           HTTPStatus.CONFLICT)
+        update = None
+        if action == "dismiss":
+            for c in chosen:
+                c["state"] = dst
+        else:
+            columns, rows = read_catalogue(app.library)
+            groups = _groups(rows)
+            for c in chosen:
+                group = groups.get(c["card_id"], [])
+                _check(app.library, c, group, run["id"] if action == "undo" else "")
+                _assign(c, group, run["id"], action == "undo")
+            update = columns, rows
+        catalogue.commit_review(app.library, lambda db: _store(run, db), update)
+        return _summary(run)
+
+
+def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None = None, *,
+            preview: bool = True, linked: tuple[list[str], list[dict]] | None = None) -> tuple[int, dict]:
+    """Measure copies only. Re-read the live rows under lock so edits made during a long job survive.
+
+    Legacy callers can populate a new scan. Replacing an existing limit needs an explicit decision.
+    A physical rescan link is committed with its review, never halfway through a join.
+    """
+    groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)]
+    dpi = finest_scans(rows)
+    changes, centred = [], 0
+    if job:
+        job.at(STEP_MEASURE, 0, len(groups))
+    for i, group in enumerate(groups, 1):
+        if job and job.stop.is_set():
+            return 0, {}
+        change = _change(app.library, group, dpi[group[0]["card_id"]])
+        if change:
+            changes.append(change)
+        centred += bool((change["after"] if change else group[0]).get("centering_worst"))
+        if job:
+            job.at(STEP_MEASURE, i, len(groups))
+    run = _new_run(label, len(groups), changes)
+    with app.lock:
+        if job and job.stop.is_set():
+            return 0, {}
+        columns, current = linked or read_catalogue(app.library)
+        fresh = _groups(current)
+        update = linked
+        for change in changes:
+            group = fresh.get(change["card_id"], [])
+            _check(app.library, change, group)
+            if not preview and change["state"] == "pending" and (
+                    change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
+                    or (linked and change["old"] is None)):
+                _assign(change, group, run["id"])
+                update = columns, current
+
+        def persist(db):
+            _store(run, db)
+            _record_protected(db, run, fresh)
+
+        catalogue.commit_review(app.library, persist, update)
+        if job:
+            job.run_id = run["id"]
+        return centred, _summary(run)
+
+
+def preview(app, options: dict) -> dict:
+    scope = options.get("scope")
+    batch = str(options.get("batch") or "").strip()
+    cid = str(options.get("card_id") or "")
+    if not isinstance(scope, str) or scope not in SCOPES or (scope == "card" and not cid):
+        raise ApiError("Choose older measurements, waiting cards, all cards or a single card.")
+    label = SCOPES[scope] + (" · " + (cid or batch) if cid or batch else "")
+
+    def work(job: Job) -> str:
+        job.stoppable = True
+        _, rows = read_catalogue(app.library)
+        wanted = {r["card_id"] for r in rows if (not batch or r["batch"] == batch) and (
+            scope == "all" or (scope == "card" and r["card_id"] == cid)
+            or (scope == "stale" and is_stale(r))
+            or (scope == "waiting" and (is_stale(r) or not r.get("corners_seen"))))}
+        if scope == "card" and not wanted:
+            raise ApiError("This card is no longer in the library.")
+        _, result = measure(app, rows, wanted, label, job)
+        job.at("")
+        if not result:
+            return "Preview cancelled. No measurements changed."
+        return (f"Checked {cards_of(result['total'])}. {result['pending']} to review, "
+                f"{result['protected']} protected, {result['unchanged']} unchanged.")
+
+    return app.start("Preview measurements", work, writes_catalogue=False, kind="preview")

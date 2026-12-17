@@ -1648,7 +1648,7 @@ def test_the_scores_that_were_not_measured_are_gone(server, library):
     assert not [path.name for path in library.iterdir() if path.name.startswith((".surface", "ai_", "embeddings"))]
 
 
-def test_cards_measured_before_the_corners_were_counted_are_measured_again(server, library):
+def test_legacy_assess_protects_measurements_when_evidence_disappears(server, library):
     """Their "looks like a 9" may be what is left when nothing was found, and nothing looked for."""
     columns, rows = app.read_catalogue(library)
     for row in rows:      # as the catalogue had them: a grade, and a note that the front was not looked at
@@ -1659,29 +1659,21 @@ def test_cards_measured_before_the_corners_were_counted_are_measured_again(serve
     assert state["stale_measurements"] == 3
     assert [(card["scan_grade"], card["corners_seen"]) for card in state["cards"]] == [("9", "")] * 3
 
-    # a front that is gone cannot be measured again: what was measured on it goes
+    # Blank new findings (or a missing front file) never erase an earlier limit, even on older clients.
     (library / "images/box01/box01-0003_front.jpg").unlink()
-    assert call(server + "/api/assess", {"redo": True})[0] == 200
-    assert wait_for_job(server)["state"] == "done"
-    state = call(server + "/api/state")[1]
-    assert state["stale_measurements"] == 0
-    # (a card that fills its image shows no corner: it is measured, and has no grade)
-    assert [(card["scan_grade"], card["condition_grade"], card["corners_seen"]) for card in state["cards"]] == [
-        ("", "", "0"), ("", "", "0"), ("", "", "")]
-    assert state["cards"][0]["condition_note"] == "the card's outline could not be told from what lies around it"
-    assert state["cards"][0]["centering_worst"] and not state["cards"][2]["centering_worst"]
-    assert "corners_seen" in app.read_catalogue(library)[0]
-
-    # without "redo", only what was not measured, or not since the corners are counted
-    columns, rows = app.read_catalogue(library)
-    rows[0].update(corners_seen="", condition_grade="9")
-    rows[1].update(note="untouched", condition_note="as it was")
-    app.write_catalogue(library, columns, rows)
-    call(server + "/api/assess", {})
-    assert wait_for_job(server)["state"] == "done"
-    _, rows = app.read_catalogue(library)
-    assert (rows[0]["corners_seen"], rows[0]["condition_grade"]) == ("0", "")
-    assert rows[1]["condition_note"] == "as it was"
+    for options, count in (({"redo": True}, 3), ({}, 2)):
+        assert call(server + "/api/assess", options)[0] == 200
+        job = wait_for_job(server)
+        assert job["state"] == "done"
+        run = call(server + "/api/measurements?run_id=" + job["run_id"])[1]
+        assert run["protected"] == count and run["saved"] == 0
+        assert all(c["old"] == 9 and c["new"] is None for c in run["changes"])
+        assert all(r["condition_grade"] == "9" and not r["corners_seen"] for r in app.read_catalogue(library)[1])
+        assert "corners_seen" in app.read_catalogue(library)[0]
+    # The single-card endpoint and the automatic pipeline cannot bypass this rule.
+    one = call(server + "/api/card/box01-0001/measure", {})[1]
+    assert one["scan_grade"] == "9" and one["measurement_run"]["protected"] == 1
+    assert call(server + "/api/state")[1]["queue"]["waiting"]["measure"] == 0
 
 
 def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(server, library):

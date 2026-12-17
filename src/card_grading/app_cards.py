@@ -157,7 +157,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     """
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items()
-            if column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN)}
+            if column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
+                              "measured_sites", "measurement_revision")}
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
@@ -263,7 +264,7 @@ def clean_field(field: str, value: object) -> str:
 
 # what is worked out from the images of a card about its condition, and the grade that all of it allows
 # (what the page shows as "looks 8": see ``prices.scan_grade``)
-MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN,
+MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN, "measured_sites",
                    prices.SCAN_GRADE_COLUMN]
 
 
@@ -289,7 +290,9 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
-    columns.update(condition.assess_scans(card_scans, dpi).columns())
+    assessed = condition.assess_scans(card_scans, dpi)
+    columns.update(assessed.columns())
+    columns["measured_sites"] = "|".join(assessed.observed)
     columns[confidence.EDGE_COLUMN] = confidence.check_edges(card_scans, dpi, prices.scan_grade(columns))
     return columns
 

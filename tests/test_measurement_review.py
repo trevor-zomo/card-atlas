@@ -1,0 +1,146 @@
+"""Measurement reviews operate on physical copies and only touch measurement fields."""
+
+import json
+import threading
+
+import pytest
+from PIL import Image
+
+from card_grading import app, capture, catalogue
+from card_grading import measurement_review as review
+
+
+@pytest.fixture()
+def collection(tmp_path, monkeypatch):
+    # Do not let a background reader or scanner participate in a review.
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    rows = []
+    for i in range(4):
+        path = f"{i}.png"
+        Image.new("RGB", (130, 180), (40, i, 180)).save(tmp_path / path)
+        rows.append(dict(card_id=str(i), front_file=path, batch="a" if i < 3 else "b",
+                         centering_worst="54", condition_grade="6", scan_grade="6", corners_seen="2",
+                         back_corners_seen="2", feed_edge_ceilings="" if i < 2 else "[]", own_grade="7",
+                         player="SAMPLE", price_ungraded="12.00", scanned_at="2026-02-01", card_code=f"code-{i}"))
+    app.write_catalogue(tmp_path, [], rows)
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured())
+    return app.CardApp(tmp_path)
+
+
+def measured(**kw):
+    return dict(centering_worst="53", condition_grade="8", corners_seen="4", back_corners_seen="4",
+                feed_edge_ceilings="[]", measured_sites="front top-left corner|back top-left corner",
+                condition_note="front top-left corner worn back 0.14 mm") | kw
+
+
+def run_review(api, **kwargs):
+    review.preview(api, kwargs)
+    job = api.jobs["work"]
+    for _ in range(400):
+        if job.state != "running":
+            break
+        threading.Event().wait(0.01)
+    assert job.state == "done", job.log
+    return review.history(api.library, job.run_id)
+
+
+def act(api, run, ids, action="apply"):
+    return review.decide(api, {"run_id": run["id"], "action": action, "card_ids": ids})
+
+
+def test_stale_preview_apply_partial_undo_and_restart(collection):
+    api = collection
+    csv = api.library / "cards.csv"
+    original = csv.read_bytes()
+    data = run_review(api, scope="stale")
+    assert data["total"] == data["pending"] == 2
+    assert csv.read_bytes() == original
+    assert all(c["old"] == 6 and c["new"] == 8 and "wear" in c["reason"] for c in data["changes"])
+    assert all("before" not in c and "signature" not in c for c in data["changes"])
+    api.update_card("0", {"own_grade": "5", "triage": "evaluate"})
+    api = app.CardApp(api.library)
+    assert review.history(api.library)["runs"][0]["id"] == data["id"]
+    assert act(api, data, ["0", "1"])["saved"] == 2
+    assert [r["scan_grade"] for r in app.read_catalogue(api.library)[1]] == ["8", "8", "6", "6"]
+    assert act(api, data, ["0"], "undo")["undone"] == 1
+    _, rows = app.read_catalogue(api.library)
+    assert [r["scan_grade"] for r in rows] == ["6", "8", "6", "6"]
+    assert rows[0]["own_grade"] == "5" and rows[0]["triage"] == "evaluate"
+    assert all(r["price_ungraded"] == "12.00" for r in rows)
+    assert act(api, data, ["1"], "undo")["saved"] == 0
+    assert catalogue._read_csv_raw(csv) == app.read_catalogue(api.library)
+
+
+def test_batch_undo_stale_image_and_other_copy_link(collection):
+    api = collection
+    data = run_review(api, scope="all", batch="a")
+    assert data["total"] == 3
+    original = (api.library / "2.png").read_bytes()
+    (api.library / "2.png").write_bytes(original[::-1])
+    with pytest.raises(app.ApiError, match="changed"):
+        act(api, data, ["0", "1", "2"])
+    assert all(r["scan_grade"] == "6" for r in app.read_catalogue(api.library)[1])
+    (api.library / "2.png").write_bytes(original)
+    act(api, data, ["0", "1", "2"])
+    assert act(api, data, ["0", "1", "2"], "undo")["undone"] == 3
+    assert all(r["scan_grade"] == "6" for r in app.read_catalogue(api.library)[1])
+    cols, rows = app.read_catalogue(api.library)
+    rows[1].update(same_as="0", duplicate="rescan", card_code="code-0")
+    app.write_catalogue(api.library, cols, rows)
+    linked = run_review(api, scope="card", card_id="1")
+    assert linked["total"] == 1 and linked["changes"][0]["card_id"] == "0"
+    act(api, linked, ["0"])
+    assert [r["scan_grade"] for r in app.read_catalogue(api.library)[1]] == ["8", "8", "6", "6"]
+    cols, rows = app.read_catalogue(api.library)
+    rows[1]["duplicate"] = "copy"
+    app.write_catalogue(api.library, cols, rows)
+    with pytest.raises(app.ApiError, match="changed"):
+        act(api, linked, ["0"], "undo")
+
+
+def test_weaker_evidence_is_never_saved(collection, monkeypatch):
+    api = collection
+    cols, rows = app.read_catalogue(api.library)
+    rows[0].update(condition_note="back bottom-left corner worn back 2.07 mm", corner_wear="2.07")
+    app.write_catalogue(api.library, cols, rows)
+
+    def scan(lib, r):
+        if r["card_id"] == "1":
+            return measured(corners_seen="0", condition_grade="")
+        if r["card_id"] == "2":
+            return measured(corners_seen="1", back_corners_seen="0")
+        return measured()
+
+    monkeypatch.setattr(app, "measured_row", scan)
+    run = run_review(api, scope="all")
+    assert run["protected"] == 3 and run["pending"] == 1
+    assert "back bottom-left corner" in run["changes"][0]["reason"]
+    assert "back bottom-left corner" in review.queue_records(api.library)["0"]["locations"]
+    with pytest.raises(app.ApiError):
+        act(api, run, ["0", "3"])
+    assert act(api, run, ["3"], "dismiss")["dismissed"] == 1
+    assert all(r["scan_grade"] == "6" for r in app.read_catalogue(api.library)[1])
+
+
+def test_review_transaction_rolls_back_and_rejects_bad_requests(collection, monkeypatch):
+    api = collection
+    data = run_review(api, scope="card", card_id="0")
+    original = (api.library / "cards.csv").read_bytes()
+    for ids in ([], ["0", "0"], ["4"], ["1"]):
+        with pytest.raises(app.ApiError):
+            act(api, data, ids)
+    with pytest.raises(app.ApiError):
+        review.preview(api, {})
+    with pytest.raises(app.ApiError):
+        review.history(api.library, "no-such-review")
+    with monkeypatch.context() as patch:
+        def fail(run, db):
+            db.execute("DELETE FROM measurement_runs")
+            raise RuntimeError("simulated failure")
+
+        patch.setattr(review, "_store", fail)
+        with pytest.raises(RuntimeError):
+            act(api, data, ["0"])
+    assert (api.library / "cards.csv").read_bytes() == original
+    assert review.history(api.library, data["id"])["pending"] == 1
+    assert json.dumps(data)

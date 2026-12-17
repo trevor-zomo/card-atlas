@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS upload_receipts (
     card_ids TEXT NOT NULL,
     added_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS measurement_runs (
+    id TEXT PRIMARY KEY,
+    summary TEXT NOT NULL,
+    changes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rescan_queue (
+    card_id TEXT PRIMARY KEY,
+    record TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cards (
     seq INTEGER PRIMARY KEY,
     card_id TEXT NOT NULL DEFAULT '',
@@ -238,6 +247,7 @@ def _replace_db_contents(
     csv_sig: tuple[int, int] | None,
     *,
     receipt: tuple[str, str, list[str], str] | None = None,
+    review: Callable[[sqlite3.Connection], None] | None = None,
 ) -> None:
     norm_rows = [_normalize_row(row, columns) for row in rows]
     conn.execute("BEGIN IMMEDIATE")
@@ -246,6 +256,8 @@ def _replace_db_contents(
             upload_id, batch, ids, added_at = receipt
             conn.execute("INSERT INTO upload_receipts VALUES (?, ?, ?, ?)",
                          (upload_id, batch, json.dumps(ids), added_at))
+        if review is not None:
+            review(conn)
         conn.execute("DELETE FROM cards")
         conn.executemany(
             """
@@ -371,6 +383,35 @@ def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: s
         _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt)
     if _csv_sync_enabled(None):
         export_csv(path.parent)
+
+
+def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
+                  catalogue: tuple[list[str], list[dict]] | None = None) -> None:
+    """Commit review metadata and any corresponding card changes as one locked transaction.
+
+    Like commit_upload, the caller holds the library lock. A preview never rewrites the CSV.
+    """
+    path = library / CATALOGUE_FILE
+    with contextlib.closing(_connect(db_path_for(path))) as conn:
+        if catalogue is None:
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                review(conn)
+            return
+        columns, rows = catalogue
+        columns = list(dict.fromkeys([*columns, *(key for row in rows for key in row if key)]))
+        _replace_db_contents(conn, columns, rows, _csv_signature(path), review=review)
+    if _csv_sync_enabled(None):
+        export_csv(library)
+
+
+def review_data(library: Path, query: str, args: tuple = ()) -> list[tuple]:
+    """Read a snapshot of the review tables, including libraries created before review history."""
+    db = library / CATALOGUE_DB_FILE
+    if not db.is_file():
+        return []
+    with contextlib.closing(_connect(db)) as conn:
+        return conn.execute(query, args).fetchall()
 
 
 def write_catalogue(

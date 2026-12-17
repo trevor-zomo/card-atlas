@@ -24,6 +24,7 @@ from card_grading import (
     grader,
     identify,
     line_evidence,
+    measurement_review,
     prices,
     print_frame,
     scanner_bands,
@@ -583,13 +584,13 @@ class CardOpsMixin:
         """Re-measure the centring and condition of one card (together with any rescans of it)."""
         with self.lock:
             self._require_idle_writer()
-            columns, rows = read_catalogue(self.library)
-            row = next((other for other in rows if other["card_id"] == card_id), None)
-            if row is None:
+            _, rows = read_catalogue(self.library)
+            if not any(r["card_id"] == card_id for r in rows):
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
-            write_catalogue(self.library, columns, rows)
-            return card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+            _, run = measurement_review.measure(self, rows, {card_id}, f"One card · {card_id}", preview=False)
+            _, rows = read_catalogue(self.library)
+            row = next(r for r in rows if r["card_id"] == card_id)
+            return card_view(row, self.settings(), load_places(rows), finest_scans(rows)) | {"measurement_run": run}
 
     def ai_grade_card(self, card_id: str) -> dict:
         """Run the ConvNeXt-V2 PSA 1-10 ordinal grader on one card and persist its prediction."""

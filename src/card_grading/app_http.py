@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from card_grading import calibration, grader, identify
+from card_grading import calibration, grader, identify, measurement_review
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
     DEFAULT_PORT,
@@ -69,6 +69,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+             "/api/measurements/preview": lambda options: measurement_review.preview(app, options),
+             "/api/measurements/decide": lambda options: measurement_review.decide(app, options),
              "/api/calibration": app.calibrate,
              "/api/calibration/inspect": app.inspect_scanner,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
@@ -195,6 +197,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
                     self._json(app.state())
+                elif url.path == "/api/measurements":
+                    run_id = urllib.parse.parse_qs(url.query).get("run_id", [""])[0]
+                    self._json(measurement_review.history(app.library, run_id))
                 elif url.path == "/api/job":
                     self._json(app.job.as_dict() if app.job else None)
                 elif url.path == "/api/jobs":
