@@ -59,6 +59,116 @@ struct CardGradingKitTests {
         #expect(!store.scanSecondLook && store.nextScanResolution == 300 && store.scanSingleSided)
     }
 
+    @Test("A prepared capture retains one immutable original across relaunch and all three intake paths")
+    @MainActor func rescanTarget() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(uploadQueue: UploadQueue(directory: folder), userDefaults: defaults)
+        let original = Card(cardId: "box01-0004", batch: "box01", scannedAt: "stamp", cardCode: "1975_310")
+        store.state.library = "/cards"
+        store.prepareRescan(for: original)
+        let target = try #require(store.preparedTarget)
+        let pair = CapturedCard(front: Data([1, 2]), back: Data([3, 4]))
+        let refused = await store.keepCapture(batch: "box01", cards: [pair, pair], singleSided: false, secondLook: true)
+        #expect(!refused && store.preparedTarget == target)
+        let saved = await store.keepCapture(batch: "box01", cards: [pair], singleSided: false, secondLook: true)
+        #expect(saved && store.preparedTarget == nil && !store.scanSecondLook)
+        let reopened = UploadQueue(directory: folder)
+        let captures = await reopened.captures()
+        let capture = try #require(captures.first)
+        #expect(captures.count == 1 && capture.rescanTarget == target)
+        let items = try #require(await reopened.uploadItems(for: capture))
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let client = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        var ping = #"{"ok":true,"library":"/cards"}"#
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = url.path == "/api/ping" ? ping : #"{"number":42,"state":"running"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        for response in [ping, #"{"targeted_rescans":true,"library":"/different"}"#] {
+            ping = response
+            do {
+                _ = try await client.upload(capture, items: items)
+                Issue.record("The wrong server accepted a selected physical card")
+            } catch APIError.httpError(412, _) {}
+            #expect(seen.last(path: "/api/upload") == nil)
+        }
+        ping = #"{"targeted_rescans":true,"library":"/cards"}"#
+        _ = try await client.upload(capture, items: items)
+        _ = try await client.startImportFolder(batch: "box01", folder: "/in", singleSided: false, secondLook: true, target: target)
+        _ = try await client.startScan(batch: "box01", resolution: 600, device: nil, fullArea: false,
+                                       flip: false, singleSided: false, secondLook: true, target: target)
+        for path in ["/api/import", "/api/upload", "/api/scan"] {
+            let body = try #require(seen.last(path: path)?.json)
+            #expect(body["rescan_target"] as? String == original.cardId)
+            #expect(body["rescan_stamp"] as? String == original.scannedAt)
+            #expect(body["rescan_code"] as? String == original.cardCode)
+            #expect(body["second_look"] as? Bool == true)
+        }
+    }
+
+    @Test("Reviews preserve individual copy numbers and use the older-only scope and explicit match decision")
+    func rescanReview() async throws {
+        let state = try JSONDecoder().decode(AppState.self, from: Data("""
+        {"cards":[{"card_id":"a","card_code":"C","scanned_at":"first","copy_count":4,"copy_number":3},
+        {"card_id":"b","card_code":"C","scanned_at":"later","second_look":"review"}],
+        "rescan_center":[{"card_id":"b","kind":"match","priority":-1,"pulled":false,"requested":false,
+        "locations":[],"target_id":"a","reason":"Compare scans","candidates":["a"]}]}
+        """.utf8))
+        #expect(state.cards[0].copyLabel == "Copy 3 of 4")
+        #expect(state.cards.filter { !CardLogic.isRescan($0) }.map(\.cardId) == ["a"])
+        #expect(state.rescanCenter?.first?.targetID == "a")
+        #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state)) == state)
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        let run = """
+        {"id":"r","total":1,"unchanged":0,"saved":0,"protected":1,"pending":0,"dismissed":0,"undone":0,
+        "created":"2026-12-17T04:00:00Z","label":"Older","changes":[{"card_id":"a","player":"P","batch":"box01",
+        "state":"protected","old":6,"new":9,"reason":"Check wear","previous_reason":"Corner wear","locations":[],
+        "old_front":"4","old_back":"","front":"2","back":"4","level":"low"}]}
+        """
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let body: String
+            switch url.path {
+            case "/api/measurements/preview": body = #"{"number":1,"state":"done","run_id":"r"}"#
+            case "/api/measurements" where url.query == nil: body = "{\"runs\":[\(run)]}"
+            case "/api/rescans/pull": body = #"{"card_id":"a","pulled":true}"#
+            case "/api/rescans/match": body = #"{"linked":true,"card_id":"a","run_id":"r"}"#
+            default: body = run
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let job = try await api.previewMeasurements(.stale)
+        #expect(job.runID == "r" && seen.last(path: "/api/measurements/preview")?.json as? [String:String] == ["scope":"stale"])
+        let history = try await api.measurementHistory()
+        #expect(history.first?.summary == "1 protected")
+        let result = try await api.measurementRun("r")
+        #expect(result.changes?.first?.limits == "Kept 6 · Proposed 9")
+        #expect(seen.last(path: "/api/measurements")?.query == "run_id=r")
+        _ = try await api.decideMeasurements(.undo, runID: "r", cardIDs: ["a", "c"])
+        let undo = try #require(seen.last(path: "/api/measurements/decide")?.json)
+        #expect(undo["action"] as? String == "undo" && undo["card_ids"] as? [String] == ["a", "c"])
+        _ = try await api.setPulled(true, card: state.cards[0])
+        #expect(seen.last(path: "/api/rescans/pull")?.json["stamp"] as? String == "first")
+        _ = try await api.resolveRescan(state.cards[1], original: state.cards[0])
+        let match = try #require(seen.last(path: "/api/rescans/match")?.json)
+        #expect(match["target_id"] as? String == "a" && match["target_stamp"] as? String == "first")
+        #expect(match["card_id"] as? String == "b" && match["decision"] as? String == "link")
+    }
+
     @Test("Finding markers, the original pixels and decisions all belong to one face")
     func scanEvidence() async throws {
         let config = URLSessionConfiguration.ephemeral

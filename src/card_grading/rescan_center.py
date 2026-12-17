@@ -24,10 +24,12 @@ def prepare(library: Path, options: dict) -> dict | None:
     _, rows = read_catalogue(library)
     row = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
     if not row or row["batch"].casefold() != str(options["batch"]).strip().casefold():
-        raise ApiError("That original is no longer available in this box. Select the card again.", HTTPStatus.CONFLICT)
+        raise ApiError("That original is no longer available in this box. Select the card again.",
+                       HTTPStatus.PRECONDITION_FAILED)
     if (options.get("rescan_stamp") and options["rescan_stamp"] != row.get("scanned_at")
             or options.get("rescan_code") and options["rescan_code"] != row.get("card_code")):
-        raise ApiError("The selected original changed. Check it before uploading again.", HTTPStatus.CONFLICT)
+        raise ApiError("The selected original changed. Check it before uploading again.",
+                       HTTPStatus.PRECONDITION_FAILED)
     return metadata | {"rescan_target": cid, "rescan_stamp": row.get("scanned_at") or "",
                        "rescan_code": row.get("card_code") or ""}
 

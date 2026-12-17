@@ -1175,6 +1175,7 @@ def test_ping_and_upload_cards(server, library):
     status, ping = call(server + "/api/ping")
     assert status == 200
     assert ping["ok"] is True and ping["app"] == "card-grading" and ping["cards"] == 3 and not ping["auth_required"]
+    assert ping["targeted_rescans"] is True
 
     # Reject bad uploads cleanly before starting a job
     assert call(server + "/api/upload", {"batch": "box02", "cards": []})[0] == 400

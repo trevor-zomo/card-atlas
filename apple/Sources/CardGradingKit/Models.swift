@@ -96,6 +96,8 @@ public struct AppState: Codable, Sendable, Equatable {
     public var totals: LibraryTotals?
     public var submission: SubmissionTotals?
     public var staleMeasurements: Int
+    /// Nil for a snapshot from an older library without a Rescan Center.
+    public var rescanCenter: [RescanItem]?
     /// Which set lists and prices the server hands out at /api/guide; "" from a server that has none to hand out.
     public var guideVersion: String
 
@@ -117,6 +119,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case priceDb = "price_db"
         case failedScans = "failed_scans"
         case staleMeasurements = "stale_measurements"
+        case rescanCenter = "rescan_center"
         case guideVersion = "guide_version"
     }
 
@@ -176,6 +179,7 @@ public struct AppState: Codable, Sendable, Equatable {
         totals = try? c.decodeIfPresent(LibraryTotals.self, forKey: .totals)
         submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)
         staleMeasurements = c.decodeFlexibleInt(.staleMeasurements) ?? 0
+        rescanCenter = try c.decodeIfPresent([RescanItem].self, forKey: .rescanCenter)
         guideVersion = c.decodeFlexibleString(.guideVersion)
     }
 }
@@ -385,6 +389,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var sameAs: String
     public var duplicate: String
     public var secondLook: String
+    public var copyNumber = 0
+    public var copyCount = 0
     public var cardSize: String
 
     // Identity
@@ -484,6 +490,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case scannedAt = "scanned_at"
         case sameAs = "same_as"
         case secondLook = "second_look"
+        case copyNumber = "copy_number", copyCount = "copy_count"
         case cardSize = "card_size"
         case cardCode = "card_code"
         case cardNumber = "card_number"
@@ -691,6 +698,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         sameAs = c.decodeFlexibleString(.sameAs)
         duplicate = c.decodeFlexibleString(.duplicate)
         secondLook = c.decodeFlexibleString(.secondLook)
+        copyNumber = c.decodeFlexibleInt(.copyNumber) ?? 0
+        copyCount = c.decodeFlexibleInt(.copyCount) ?? 0
         cardSize = c.decodeFlexibleString(.cardSize)
         cardCode = c.decodeFlexibleString(.cardCode)
         year = c.decodeFlexibleString(.year)

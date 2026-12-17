@@ -25,6 +25,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     public var batch: String
     public var singleSided: Bool
     public var secondLook: Bool
+    public var rescanTarget: RescanTarget?
     /// Set only for sides explicitly chosen by the collector. Older captures omit this flag.
     public var preserveSides: Bool?
     public var takenAt: Date
@@ -40,6 +41,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
         batch: String,
         singleSided: Bool,
         secondLook: Bool,
+        rescanTarget: RescanTarget? = nil,
         preserveSides: Bool? = nil,
         takenAt: Date,
         cards: [QueuedCard],
@@ -51,6 +53,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
         self.batch = batch
         self.singleSided = singleSided
         self.secondLook = secondLook
+        self.rescanTarget = rescanTarget
         self.preserveSides = preserveSides
         self.takenAt = takenAt
         self.cards = cards
@@ -73,11 +76,13 @@ public struct CapturedCard: Sendable {
 
 public enum UploadQueueError: LocalizedError, Sendable {
     case nothingToKeep
+    case invalidTarget
     case couldNotKeep(String)
 
     public var errorDescription: String? {
         switch self {
         case .nothingToKeep: "There is no photo to keep."
+        case .invalidTarget: "Keep just the selected card in its original box, with Second look on."
         case .couldNotKeep(let reason): "The capture could not be saved on this device: \(reason)"
         }
     }
@@ -202,10 +207,14 @@ public actor UploadQueue {
         cards: [CapturedCard],
         singleSided: Bool,
         secondLook: Bool,
+        rescanTarget: RescanTarget? = nil,
         preserveSides: Bool? = nil,
         takenAt: Date = Date()
     ) throws -> [QueuedCapture] {
         guard !cards.isEmpty else { throw UploadQueueError.nothingToKeep }
+        if let rescanTarget, !secondLook || cards.count != 1 || batch != rescanTarget.batch {
+            throw UploadQueueError.invalidTarget
+        }
         var kept: [QueuedCapture] = []
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -231,6 +240,7 @@ public actor UploadQueue {
                 // the parts of one capture keep their order: each is a moment later than the one before
                 let capture = QueuedCapture(
                     id: id, batch: batch, singleSided: singleSided, secondLook: secondLook,
+                    rescanTarget: rescanTarget,
                     preserveSides: preserveSides, takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
                 )
                 try write(capture, in: saving)

@@ -160,11 +160,11 @@ public enum CardLogic {
     }
 
     public static func isRescan(_ card: Card) -> Bool {
-        card.duplicate == "rescan"
+        card.duplicate == "rescan" || card.pendingMatch
     }
 
     public static func isUndecidedDuplicate(_ card: Card) -> Bool {
-        !card.sameAs.isEmpty && card.duplicate.isEmpty
+        !card.sameAs.isEmpty && card.duplicate.isEmpty && !card.pendingMatch
     }
 
     /// Reads a money string from the server ("12.00"); `nil` when it is empty.

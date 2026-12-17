@@ -53,6 +53,7 @@ struct CardCaptureSheet: View {
                     }
                     Toggle("Fronts only", isOn: $singleSided)
                         .tint(AppColors.accentFill)
+                        .disabled(store.preparedTarget != nil)
                     if singleSided && pairs.contains(where: { $0.back != nil }) {
                         Text("Back photos won’t be saved. Turn off Fronts only to include them.")
                             .font(.note)
@@ -60,6 +61,11 @@ struct CardCaptureSheet: View {
                     }
                     Toggle("Second look (cards already in the library)", isOn: $secondLook)
                         .tint(AppColors.accentFill)
+                    if let target = store.preparedTarget, secondLook {
+                        Text("Rescan for \(target.cardID). Select one front and add the back to that card.")
+                            .font(.note)
+                            .foregroundStyle(pairs.count > 1 ? AppColors.warn : AppColors.muted)
+                    }
                 }
 
                 Section("Photograph the cards") {
@@ -211,7 +217,8 @@ struct CardCaptureSheet: View {
                         : (store.connectionStatus.isOnline ? "Upload (\(pairs.count))" : "Keep (\(pairs.count))")) {
                         Task { await upload() }
                     }
-                    .disabled(pairs.isEmpty || CardLogic.boxNameError(batch) != nil || isUploading || isLoadingPhotos)
+                    .disabled(pairs.isEmpty || CardLogic.boxNameError(batch) != nil || isUploading || isLoadingPhotos ||
+                              (store.preparedTarget != nil && secondLook && pairs.count != 1))
                 }
             }
             .onAppear {
@@ -225,6 +232,9 @@ struct CardCaptureSheet: View {
             }
             .onChange(of: batch) { _, box in
                 if store.preparedRescanID != nil && box != store.scanBatch { secondLook = false }
+            }
+            .onChange(of: secondLook) { _, enabled in
+                if !enabled && store.preparedTarget != nil { store.scanSecondLook = false }
             }
             .photosPicker(isPresented: $showBackPicker, selection: $backPickerItem, matching: .images)
             .onChange(of: backPickerItem) { _, item in
@@ -317,7 +327,6 @@ struct CardCaptureSheet: View {
             secondLook: secondLook
         )
         if kept {
-            if store.preparedRescanID != nil { store.scanSecondLook = false }
             dismiss()
         } else {
             errorMessage = "The cards could not be saved on this device. They are still here: try again."

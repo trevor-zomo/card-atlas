@@ -103,11 +103,13 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var cards: Int
     public var scanner: Bool
     public var authRequired: Bool
+    public var targetedRescans = false
 
     enum CodingKeys: String, CodingKey {
         case ok, app, version, library, host, cards, scanner
         case libraryName = "library_name"
         case authRequired = "auth_required"
+        case targetedRescans = "targeted_rescans"
     }
 
     public init(
@@ -138,6 +140,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         app = c.decodeFlexibleString(.app)
         version = c.decodeFlexibleInt(.version) ?? 1
         libraryName = c.decodeFlexibleString(.libraryName)
+        targetedRescans = c.decodeFlexibleBool(.targetedRescans, default: false)
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
         cards = c.decodeFlexibleInt(.cards) ?? 0
@@ -162,6 +165,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var uploadId: String
     /// The IDs saved by this import. Older servers omit the field.
     public var cardIds: [String]
+    public var runID: String?
 
     // What a server with lanes says of the job besides. All of it is empty, false or 0 from a
     // server from before the lanes, and from a snapshot that was kept of one.
@@ -187,6 +191,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         case lane, kind, automatic, step, done, total
         case uploadId = "upload_id"
         case cardIds = "card_ids"
+        case runID = "run_id"
         case startedAt = "started_at"
         case finishedAt = "finished_at"
     }
@@ -275,6 +280,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         problem = c.decodeFlexibleString(.problem).trimmingCharacters(in: .whitespacesAndNewlines)
         uploadId = c.decodeFlexibleString(.uploadId)
         cardIds = (try? c.decode([String].self, forKey: .cardIds)) ?? []
+        runID = try c.decodeIfPresent(String.self, forKey: .runID)
         lane = c.decodeFlexibleString(.lane)
         kind = c.decodeFlexibleString(.kind)
         automatic = c.decodeFlexibleBool(.automatic, default: false)

@@ -268,9 +268,9 @@ extension AppStore {
 
     /// Prepare the next capture without touching hardware or changing the usual scan resolution.
     public func prepareRescan(for card: Card) {
-        guard CardLogic.boxNameError(card.batch) == nil else { return }
+        guard CardLogic.boxNameError(card.batch) == nil, !CardLogic.isRescan(card) else { return }
         scanBatch = card.batch
-        preparedRescan = (card.cardId, preparedRescan?.previousSingleSided ?? scanSingleSided)
+        preparedRescan = (RescanTarget(card, library: state.library), preparedRescan?.previousSingleSided ?? scanSingleSided)
         scanSingleSided = false
         scanSecondLook = true
         selectedTab = .scan
@@ -281,6 +281,7 @@ extension AppStore {
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
         if let error = CardLogic.boxNameError(batch) { showToast(error); return }
         let wasSecond = scanSecondLook
+        let target = preparedTarget
         do {
             let started = try await client.startScan(
                 batch: batch,
@@ -288,10 +289,10 @@ extension AppStore {
                 device: selectedDevice.isEmpty ? nil : selectedDevice,
                 fullArea: scanFullArea,
                 flip: scanFlip,
-                singleSided: scanSingleSided,
-                secondLook: wasSecond
+                singleSided: target == nil && scanSingleSided,
+                secondLook: wasSecond, target: target
             )
-            if wasSecond { scanSecondLook = false }
+            if wasSecond && target == preparedTarget { scanSecondLook = false }
             self.started(started, in: .scan)
         } catch {
             showToast(error.localizedDescription)
@@ -304,6 +305,7 @@ extension AppStore {
     /// Feeds the closer-look cards through once more at 600 dpi as a second look. The resolution
     /// saved for ordinary scans and the second-look switch stay as they are.
     public func startCloserLookScan() async {
+        if preparedTarget != nil { await startScan(); return }
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
         if let error = CardLogic.boxNameError(batch) { showToast(error); return }
@@ -314,7 +316,7 @@ extension AppStore {
                 device: selectedDevice.isEmpty ? nil : selectedDevice,
                 fullArea: scanFullArea,
                 flip: scanFlip,
-                singleSided: scanSingleSided,
+                singleSided: false,
                 secondLook: true
             )
             self.started(started, in: .scan)
@@ -332,6 +334,7 @@ extension AppStore {
         guard !folder.isEmpty else { showToast("Choose a folder of scans first"); return }
         importFolder = folder
         let wasSecond = scanSecondLook
+        let target = preparedTarget
 
         // A server on another computer (the NAS container, say) cannot see a folder of this one:
         // its scans are uploaded instead
@@ -341,8 +344,8 @@ extension AppStore {
             await uploadLocalScanFolder(
                 URL(fileURLWithPath: expandedPath),
                 batch: batch,
-                singleSided: scanSingleSided,
-                secondLook: wasSecond
+                singleSided: target == nil && scanSingleSided,
+                secondLook: wasSecond, target: target
             )
             return
         }
@@ -351,10 +354,10 @@ extension AppStore {
             let started = try await client.startImportFolder(
                 batch: batch,
                 folder: folder,
-                singleSided: scanSingleSided,
-                secondLook: wasSecond
+                singleSided: target == nil && scanSingleSided,
+                secondLook: wasSecond, target: target
             )
-            if wasSecond { scanSecondLook = false }
+            if wasSecond && target == preparedTarget { scanSecondLook = false }
             self.started(started, in: .scan)
         } catch {
             showToast(error.localizedDescription)
@@ -365,7 +368,8 @@ extension AppStore {
         _ folderURL: URL,
         batch: String,
         singleSided: Bool,
-        secondLook: Bool
+        secondLook: Bool,
+        target: RescanTarget?
     ) async {
         isPreparingFolder = true
         defer { isPreparingFolder = false }
@@ -378,9 +382,9 @@ extension AppStore {
             showToast(error.localizedDescription)
             return
         }
+        guard preparedTarget == target else { showToast("The selected card changed. Choose the folder again."); return }
         if await keepCapture(batch: batch, cards: cards, singleSided: singleSided, secondLook: secondLook,
                              preserveSides: false) {
-            if secondLook { scanSecondLook = false }
             showToast("Queued \(cards.count) card\(cards.count == 1 ? "" : "s") for \(batch).")
         }
     }
@@ -576,6 +580,23 @@ extension AppStore {
     public func startIdentify(redo: Bool) async {
         let batch = toolsBatch
         await startTool("read cards") { try await $0.startIdentify(redo: redo, batch: batch) }
+    }
+
+    public func startMeasurementPreview(_ scope: MeasurementScope) async throws -> JobStatus {
+        guard let client else { throw APIError.networkError("Connect to the library to preview scans.") }
+        let job = try await client.previewMeasurements(scope)
+        started(job, in: .work)
+        return job
+    }
+
+    public func setPulled(_ pulled: Bool, card: Card) async throws {
+        guard let client else { throw APIError.networkError("Connect to the library to save the pull list.") }
+        let result = try await client.setPulled(pulled, card: card)
+        guard self.client?.baseURL == client.baseURL,
+              self.card(withId: result.cardID)?.scannedAt == card.scannedAt,
+              let index = state.rescanCenter?.firstIndex(where: { $0.cardID == result.cardID })
+        else { return }
+        state.rescanCenter?[index].pulled = result.pulled
     }
 
     public func startAssess(redo: Bool) async {

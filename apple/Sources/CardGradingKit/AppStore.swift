@@ -156,8 +156,9 @@ public final class AppStore: ObservableObject {
             }
         }
     }
-    @Published var preparedRescan: (cardID: String, previousSingleSided: Bool)?
-    public var preparedRescanID: String? { preparedRescan?.cardID }
+    @Published var preparedRescan: (target: RescanTarget, previousSingleSided: Bool)?
+    public var preparedRescanID: String? { preparedRescan?.target.cardID }
+    public var preparedTarget: RescanTarget? { preparedRescan?.target }
     public var nextScanResolution: Int { preparedRescanID == nil ? scanResolution : Self.closerLookResolution }
     @Published public var scanSingleSided: Bool = false
     @Published public var importFolder: String {

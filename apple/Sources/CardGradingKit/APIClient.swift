@@ -465,6 +465,57 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/settings", method: "POST", bodyDict: changes)
     }
 
+    // MARK: - Measurement review and rescans
+
+    public func previewMeasurements(_ scope: MeasurementScope) async throws -> JobStatus {
+        try await sendJSON(path: "/api/measurements/preview", method: "POST", bodyDict: scope.parameters)
+    }
+
+    public func measurementHistory() async throws -> [MeasurementRun] {
+        struct History: Decodable { let runs: [MeasurementRun] }
+        let result: History = try await sendJSON(path: "/api/measurements")
+        return result.runs
+    }
+
+    public func measurementRun(_ id: String) async throws -> MeasurementRun {
+        try await sendJSON(path: "/api/measurements", query: [URLQueryItem(name: "run_id", value: id)])
+    }
+
+    public func decideMeasurements(_ action: MeasurementDecision, runID: String, cardIDs: [String]) async throws -> MeasurementRun {
+        try await sendJSON(path: "/api/measurements/decide", method: "POST",
+                           bodyDict: ["action": action.rawValue, "run_id": runID, "card_ids": cardIDs], timeout: 120)
+    }
+
+    public func setPulled(_ pulled: Bool, card: Card) async throws -> PullResult {
+        try await sendJSON(path: "/api/rescans/pull", method: "POST",
+                           bodyDict: ["card_id": card.cardId, "stamp": card.scannedAt, "pulled": pulled])
+    }
+
+    public func resolveRescan(_ scan: Card, original: Card?) async throws -> MatchResult {
+        var payload = ["card_id": scan.cardId, "stamp": scan.scannedAt, "code": scan.cardCode,
+                       "decision": original == nil ? "separate" : "link"]
+        if let original {
+            payload["target_id"] = original.cardId
+            payload["target_stamp"] = original.scannedAt
+        }
+        return try await sendJSON(path: "/api/rescans/match", method: "POST", bodyDict: payload, timeout: 60)
+    }
+
+    /// Old servers silently ignore unknown fields. Never let them treat a selected copy as a generic second look.
+    private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool) async throws {
+        guard let target else { return }
+        guard secondLook, target.batch == batch else {
+            throw APIError.httpError(412, "Keep Second look on and choose the original box.")
+        }
+        let info = try await ping()
+        guard info.targetedRescans else {
+            throw APIError.httpError(412, "Update the library server before sending a prepared rescan.")
+        }
+        guard target.library.isEmpty || info.library == target.library else {
+            throw APIError.httpError(412, "Reconnect to the library where you selected this card.")
+        }
+    }
+
     // MARK: - Jobs
 
     public func startScan(
@@ -474,8 +525,10 @@ public struct APIClient: Sendable {
         fullArea: Bool,
         flip: Bool,
         singleSided: Bool,
-        secondLook: Bool
+        secondLook: Bool,
+        target: RescanTarget? = nil
     ) async throws -> JobStatus {
+        try await checkTarget(target, batch: batch, secondLook: secondLook)
         var payload: [String: Any] = [
             "batch": batch,
             "resolution": resolution,
@@ -487,6 +540,9 @@ public struct APIClient: Sendable {
         if let device, !device.isEmpty {
             payload["device"] = device
         }
+        payload["rescan_target"] = target?.cardID
+        payload["rescan_stamp"] = target?.stamp
+        payload["rescan_code"] = target?.code
         return try await sendJSON(path: "/api/scan", method: "POST", bodyDict: payload)
     }
 
@@ -494,18 +550,16 @@ public struct APIClient: Sendable {
         batch: String,
         folder: String,
         singleSided: Bool,
-        secondLook: Bool
+        secondLook: Bool,
+        target: RescanTarget? = nil
     ) async throws -> JobStatus {
-        try await sendJSON(
-            path: "/api/import",
-            method: "POST",
-            bodyDict: [
-                "batch": batch,
-                "folder": folder,
-                "single_sided": singleSided,
-                "second_look": secondLook,
-            ]
-        )
+        try await checkTarget(target, batch: batch, secondLook: secondLook)
+        var payload: [String: Any] = ["batch": batch, "folder": folder,
+                                      "single_sided": singleSided, "second_look": secondLook]
+        payload["rescan_target"] = target?.cardID
+        payload["rescan_stamp"] = target?.stamp
+        payload["rescan_code"] = target?.code
+        return try await sendJSON(path: "/api/import", method: "POST", bodyDict: payload)
     }
 
     /// Uploads photographed cards. `uploadId` names the upload: the server takes an upload in
@@ -517,7 +571,8 @@ public struct APIClient: Sendable {
         singleSided: Bool = false,
         secondLook: Bool = false,
         preserveSides: Bool? = nil,
-        uploadId: String
+        uploadId: String,
+        target: RescanTarget? = nil
     ) async throws -> UploadAnswer {
         struct UploadBody: Encodable {
             let batch: String
@@ -526,6 +581,9 @@ public struct APIClient: Sendable {
             let second_look: Bool
             let preserve_sides: Bool?
             let upload_id: String
+            let rescan_target: String?
+            let rescan_stamp: String?
+            let rescan_code: String?
         }
         struct Answer: Decodable {
             let alreadyAdded: Bool
@@ -547,6 +605,10 @@ public struct APIClient: Sendable {
                 job = alreadyAdded ? nil : try? JobStatus(from: decoder)
             }
         }
+        if target != nil && cards.count != 1 {
+            throw APIError.httpError(412, "Send just one card for a prepared rescan.")
+        }
+        try await checkTarget(target, batch: batch, secondLook: secondLook)
         let answer: Answer = try await sendEncodable(
             path: "/api/upload",
             body: UploadBody(
@@ -555,7 +617,10 @@ public struct APIClient: Sendable {
                 single_sided: singleSided,
                 second_look: secondLook,
                 preserve_sides: preserveSides,
-                upload_id: uploadId
+                upload_id: uploadId,
+                rescan_target: target?.cardID,
+                rescan_stamp: target?.stamp,
+                rescan_code: target?.code
             ),
             timeout: 120
         )
@@ -686,7 +751,8 @@ extension APIClient: UploadTransport {
             singleSided: capture.singleSided,
             secondLook: capture.secondLook,
             preserveSides: capture.preserveSides,
-            uploadId: capture.id
+            uploadId: capture.id,
+            target: capture.rescanTarget
         )
     }
 

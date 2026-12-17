@@ -158,8 +158,10 @@ struct ScanView: View {
 
             if let id = store.preparedRescanID {
                 HStack {
-                    let name = store.card(withId: id).map(CardLogic.displayTitle) ?? id
-                    Text("Second look for \(name). Include both sides. Feed the opposite long edge first if using a scanner.")
+                    let selected = store.card(withId: id)
+                    let name = [selected.map(CardLogic.displayTitle) ?? "", selected?.copyLabel ?? "", id]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                    Text("Rescan \(name). Include both sides of this card only. Feed the opposite long edge first if using a scanner.")
                         .font(.note).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Cancel") { store.scanSecondLook = false }.buttonStyle(.tonal)
@@ -343,10 +345,11 @@ struct ScanView: View {
                         optionToggle("Flip fronts", note: "When the fronts come out upside down.", isOn: $store.scanFlip)
                         optionToggle(
                             "Second look",
-                            note: "These cards are in the library already: their new scans are joined to the first ones.",
+                            note: "Match these scans to existing cards. Check uncertain matches in Rescan Center.",
                             isOn: $store.scanSecondLook
                         )
                         optionToggle("Fronts only", note: "Scan one side of each card.", isOn: $store.scanSingleSided)
+                            .disabled(store.preparedRescanID != nil)
                     }
 
                     Divider()

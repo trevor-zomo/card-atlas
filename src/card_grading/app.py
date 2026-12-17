@@ -401,6 +401,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "ok": True,
             "app": "card-grading",
             "version": 1,
+            "targeted_rescans": True,
             "library_name": resolved.name,
             "library": str(resolved),
             "host": socket.gethostname(),

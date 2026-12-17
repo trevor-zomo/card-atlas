@@ -81,14 +81,16 @@ extension AppStore {
     ) async -> Bool {
         let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
         if let error = CardLogic.boxNameError(trimmed) { showToast(error); return false }
+        let target = secondLook ? preparedTarget : nil
         do {
             try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided,
-                                      secondLook: secondLook, preserveSides: preserveSides ? true : nil)
+                                      secondLook: secondLook, rescanTarget: target, preserveSides: preserveSides ? true : nil)
         } catch {
             showToast(error.localizedDescription)
             return false
         }
-        scanBatch = trimmed
+        if secondLook && target == preparedTarget { scanSecondLook = false }
+        if preparedTarget == nil { scanBatch = trimmed }
         waitingCaptures = await uploadQueue.captures()
         if connectionStatus.isOnline {
             uploadWaitingCaptures()
