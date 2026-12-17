@@ -18,13 +18,16 @@ const centerPriority = ["Rescan first", "Check the cut", "Check the evidence", "
 
 function centerEntry() {
   const list = centerCaptures(), matches = centerMatches().length, pulled = list.filter(r => r.pulled).length;
-  const hint = matches ? matches + " to match · " + list.length + " to rescan" :
+  const session = state.rescan_session;
+  const hint = session?.current ? "Resume · Card " + (session.done + 1) + " of " + session.total :
+    session ? "See session results · " + session.done + " reviewed" :
+    matches ? matches + " to match · " + list.length + " to rescan" :
     pulled ? pulled + " of " + list.length + " pulled" : list.length + " to check · " +
     (list.some(p => p.priority === 0) ? list.filter(p => p.priority === 0).length + " first" : "Find cards by box");
   const icon = svgEl("svg", {viewBox:"0 0 24 24", fill:"none", stroke:"currentColor", "stroke-width":"1.8",
     "stroke-linecap":"round", "stroke-linejoin":"round", "aria-hidden":"true"});
   icon.append(svgEl("path", {d:"M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M8 8h8v8H8zM3 12h18"}));
-  return h("button", {type:"button", className:"center-entry", onclick:() => openCenter(matches ? "matches" : "pull")},
+  return h("button", {type:"button", className:"center-entry", onclick:() => openCenter(session ? "session" : matches ? "matches" : "pull")},
     h("span", {className:"center-icon"}, icon), h("span", {}, h("strong", {}, "Rescan Center"), h("small", {}, hint)),
     h("span", {ariaHidden:"true"}, "›"));
 }
@@ -32,9 +35,12 @@ function centerEntry() {
 function renderCenterEntry() {
   $("tool-review").hidden = !state.cards.length;
   const entry = $("scan-center-entry");
-  entry.hidden = !centerRows().length;
+  entry.hidden = !centerRows().length && !state.rescan_session;
   if (!entry.hidden) entry.replaceChildren(centerEntry());
+  if (centerDialog.open) renderCenterTabs(centerState.page);
   if (centerDialog.open && !centerState.busy && centerState.page === "pull") drawPullList();
+  if (centerDialog.open && !centerState.busy && centerState.page === "session") drawSession();
+  refreshIdentities();
 }
 function renderCopyLinks(card, actions) {
   const copies = card.card_code && state.cards.filter(c => !isRescan(c) && c.card_code === card.card_code);
@@ -55,21 +61,26 @@ function centerPage(page, title = "Rescan Center") {
   const version = ++centerState.version;
   centerMessage();
   $("center-title").textContent = title;
-  const count = centerMatches().length;
-  $("center-tabs").replaceChildren(...[["pull", "Pull list"], ["matches", "Matches" + (count ? " (" + count + ")" : "")],
-    ["history", "History"]].map(([key, name]) => {
-    const b = centerButton(name, () => openCenter(key));
-    b.setAttribute("aria-pressed", String(page === key));
-    return b;
-  }));
+  renderCenterTabs(page);
   centerContent.replaceChildren();
   centerContent.scrollTop = 0;
   if (!centerDialog.open) centerDialog.showModal();
   return version;
 }
+function renderCenterTabs(page) {
+  const count = centerMatches().length;
+  $("center-tabs").replaceChildren(...[["pull", "Pull list"], ...(state.rescan_session ? [["session","Session"]] : []),
+    ["matches", "Matches" + (count ? " (" + count + ")" : "")],
+    ["history", "History"]].map(([key, name]) => {
+    const b = centerButton(name, () => openCenter(key));
+    b.setAttribute("aria-pressed", String(page === key));
+    return b;
+  }));
+}
 function openCenter(page = "pull") {
   if (page === "history") return openRun();
   centerPage(page);
+  if (page === "session") return drawSession();
   if (page === "matches") return drawMatches();
   const select = (name, values, key) => {
     const control = h("select", {ariaLabel:name}, ...values.map(([v,label]) => h("option", {value:v}, label)));
@@ -86,13 +97,14 @@ function openCenter(page = "pull") {
     select("Box", [["","All boxes"], ...boxes.map(b => [b,b])], "box"),
     select("List", [["","All cards"],["requested","Flagged in review"],["left","Still to pull"],["pulled","Pulled"]], "filter"),
     select("Order", [["priority","Priority"],["box","Box order"]], "order")),
-    h("div", {id:"pull-summary", role:"status"}), h("div", {id:"pull-list"}));
+    h("div", {id:"session-launch"}), h("div", {id:"pull-summary", role:"status"}), h("div", {id:"pull-list"}));
   drawPullList();
 }
 function centerDetail(card, edit = false) {
   const scroll = centerContent.scrollTop, page = centerState.page;
   centerDialog.close();
   centerState.returnTo = page === "pull" ? () => openCenter("pull") : page === "history" ? () => openRun(centerState.run)
+    : page === "session" || state.rescan_session?.current?.scan_id === card.card_id ? () => openCenter("session")
     : () => openCenter("matches");
   centerState.scroll = scroll;
   openDetail(card.card_id, [card.card_id]);
@@ -134,6 +146,7 @@ function drawPullList() {
       Number(x.position) - Number(y.position) || x.card_id.localeCompare(y.card_id);
   });
   const n = list.filter(r => r.pulled).length;
+  sessionLaunch(list);
   $("pull-summary").replaceChildren(h("strong", {}, cardsOf(list.length)), h("span", {}, n + " pulled"),
     h("progress", {value:n, max:Math.max(list.length, 1), ariaLabel:"Cards pulled"}));
   let heading = "";
@@ -170,6 +183,7 @@ function showCopies(card) {
   centerPage("matches", "Compare copies");
   const copies = state.cards.filter(c => !isRescan(c) && card.card_code && c.card_code === card.card_code);
   centerContent.append(centerText(cardTitle(card) + " · " + card.year + " " + nice(card.brand)),
+    copies.length > 1 && centerButton("Compare side by side", () => showPair(card, copies.filter(c => c !== card))),
     ...copies.map(c => h("article", {className:"pull-row"}, centerPhoto(c),
       h("div", {className:"pull-copy"}, h("strong", {}, copyName(c)), h("small", {}, c.card_id + " · " + place(c)),
         h("p", {}, [c.own_grade && "Your grade " + c.own_grade, c.ai_grade && "AI " + c.ai_grade,
@@ -197,36 +211,47 @@ function pairSummary(card, side) {
   const limit = card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
   return [copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
 }
-function showPair(scan) {
+function showPair(scan, otherCopies) {
   const byId = centerCards(), item = centerMatches().find(p => p.card_id === scan.card_id);
-  const target = item?.target_id || scan.same_as, possible = item?.candidates || [target];
+  const target = item?.target_id || scan.same_as, possible = otherCopies?.map(c => c.card_id) || item?.candidates || [target];
   const ids = [...new Set([target,...possible].filter(id => byId.has(id)))];
   const linked = scan.duplicate === "rescan";
-  centerPage("matches", linked ? "Compare rescans" : "Check match");
+  centerPage("matches", otherCopies ? "Compare copies" : linked ? "Compare rescans" : "Check match");
   const pick = h("select", {ariaLabel:"Original copy"}, ...ids.map(id =>
     h("option", {value:id}, centerCardLabel(byId.get(id)))));
   const results = h("div", {className:"match-pair"});
   const foot = h("div", {className:"center-actions"});
   const front = centerButton("Front", () => display("front")), back = centerButton("Back", () => display("back"));
+  const region = h("select", {ariaLabel:"Area to compare"},
+    h("option", {value:""}, "Whole card"), ...CORNERS.map(([code, , name]) => h("option", {value:code}, name + " corner")),
+    h("option", {value:"detail"}, "Print detail"));
+  const flipped = new Set();
+  const flip = centerButton("Turn right image", () => {
+    if (flipped.has(face)) flipped.delete(face); else flipped.add(face);
+    display(face);
+  });
   let face = "front";
   const display = side => {
     face = side;
     const original = byId.get(pick.value);
     front.setAttribute("aria-pressed", String(side === "front"));
     back.setAttribute("aria-pressed", String(side === "back"));
+    flip.setAttribute("aria-pressed", String(flipped.has(side)));
+    flip.textContent = flipped.has(side) ? "Reset right image" : "Turn right image";
     const figure = (card, label) => h("div", {className:"match-face"}, h("strong", {}, label),
-      card?.[side + "_file"] ? h("button", {type:"button", className:"match-art", ariaLabel:"Enlarge " + label,
-        onclick:() => openLightbox(imageUrl(card, side), centerCardLabel(card) + " · " + side)},
-        h("img", {alt:label + " " + side, src:imageUrl(card, side, 780)}))
+      card?.[side + "_file"] ? comparisonImage(card, side, region.value, label, card === scan && flipped.has(side))
         : h("div", {className:"match-art"}, card ? "No " + side : "No original"),
       card && h("b", {}, cardTitle(card)),
       card && h("div", {className:"match-set"}, [card.year, nice(card.brand)].filter(Boolean).join(" ") || "Set unknown"),
       card && h("small", {}, card.card_id),
       card && centerText(pairSummary(card, side)),
+      card && comparisonMeasurements(card, side, card === scan && flipped.has(side)),
       card && centerButton("Open card", () => centerDetail(card)));
-    results.replaceChildren(figure(original, "Original"), figure(scan, "New scan"));
+    results.replaceChildren(figure(original, otherCopies ? copyName(original) : "Original"), figure(scan, otherCopies ? copyName(scan) : "New scan"));
     foot.replaceChildren();
-    if (!linked) {
+    if (state.rescan_session?.current?.scan_id === scan.card_id)
+      foot.append(centerButton("Back to session", () => openCenter("session")));
+    if (!linked && !otherCopies) {
       const confirm = centerButton("Confirm same copy", () => resolveMatch(scan, original), "primary");
       confirm.disabled = !original || !possible.includes(original.card_id);
       foot.append(confirm, centerButton("Keep separate", () => resolveMatch(scan, null)));
@@ -234,9 +259,12 @@ function showPair(scan) {
     }
   };
   pick.onchange = () => display(face);
-  centerContent.append(centerText(linked ? "The two scans are linked to one card. Tap either image to enlarge it."
+  region.onchange = () => display(face);
+  centerContent.append(centerText(otherCopies ? "Compare wear and print marks on these separate copies."
+    : linked ? "The two scans are linked to one card. Tap either image to enlarge it."
     : item?.reason || "Check both sides before combining measurements."),
-    h("div", {className:"pair-controls"}, ids.length > 1 && pick, h("div", {className:"center-actions"}, front, back)),
+    ...(item?.facts?.length ? [h("div", {className:"reading-facts"}, item.facts.map(f => h("span", {}, f)))] : []),
+    h("div", {className:"pair-controls"}, ids.length > 1 && pick, h("div", {className:"center-actions"}, front, back), region, flip),
     results, foot);
   display("front");
 }
@@ -251,7 +279,9 @@ async function resolveMatch(scan, original) {
       code:scan.card_code});
     await refresh();
     if (!centerDialog.open || version !== centerState.version) return;
-    if (answer.run_id) await openRun(answer.run_id);
+    if (state.rescan_session?.current?.scan_id === scan.card_id || state.rescan_session?.current?.phase === "separate")
+      openCenter("session");
+    else if (answer.run_id) await openRun(answer.run_id);
     else { openCenter("matches"); centerMessage("Saved as a separate card."); }
   } catch (e) { if (version === centerState.version) centerMessage(e.message); }
   finally { centerState.busy = false; }

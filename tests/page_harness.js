@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
-//       [--review] [--rescan] [--center] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--review] [--rescan] [--center] [--workspace] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -298,6 +298,50 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
     await settled();
     result.review = content(getElementById("center-content"));
+    page.fetch = ordinaryFetch;
+  }
+  if (flags.includes("--workspace") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.workspace = {}, ordinaryFetch = page.fetch;
+    for (const name of ["identity-review", "scan-center"]) {
+      const dialog = getElementById(name);
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; };
+    }
+    const card = state.cards[0], id = card.card_id;
+    const candidate = {year:"1971", brand:"TOPPS", card_number:"72", player:"STRIKEOUT LEADERS",
+      ungraded:"2.61", reasons:["Number on back"]};
+    const entry = {card_id:id, status:"suggested", read:true, can_read:true, version:"photo-revision"};
+    state.identity_queue = {items:[entry], confirmed:0};
+    state.rescan_session = {step:"one-use", version:"v1", current:{card_id:id, old:6, old_front:"2", old_back:"3",
+      phase:"ready", message:"Feed the opposite long edge.", locations:["front top-left corner"], reason:"Check corner"},
+      total:1, done:0, accepted:0, aside:0, skipped:0};
+    const reply = json => ({ok:true, json:async () => json});
+    page.fetch = async (url, options) => {
+      if (url.startsWith("/api/identities?")) return reply({...entry, candidates:[candidate], fields:candidate,
+        facts:["Number on back"], front_rotation:0, back_rotation:180, size:"standard"});
+      if (url === "/api/identities/decide") {
+        result.decision = JSON.parse(options.body);
+        state.identity_queue = {items:[], confirmed:1};
+        return reply({confirmed:true, price:"2.61"});
+      }
+      if (url === "/api/scan") {
+        result.scan = JSON.parse(options.body);
+        return reply({lane:"scan", number:1, state:"done", log:[], message:"Saved"});
+      }
+      return ordinaryFetch(url, options);
+    };
+    await run("refresh()");
+    await run("openIdentities()");
+    result.matches = run("idReview.choices.length");
+    run('identityDialog.onkeydown({target:{tagName:"INPUT"}, key:"1"})');
+    result.typingSafe = !result.decision;
+    await run('identityDecision("confirm", idReview.choices[0])');
+    result.confirmed = run("identityQueue().confirmed");
+    run('identityDialog.close(); openCenter("session")');
+    await run("scanSession(state.cards[0], state.rescan_session.step)");
+    result.photo = run('prepareRescan("photos", state.cards[0], state.rescan_session.step); rescanFields(true)');
+    result.folder = run('prepareRescan("folder", state.cards[0], state.rescan_session.step); rescanFields(true)');
     page.fetch = ordinaryFetch;
   }
   if (flags.includes("--edits") && !errors.length) {

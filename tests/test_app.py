@@ -1016,11 +1016,28 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
                                  "js/review.js", "js/duplex.js", "js/precision.js", "js/recovery.js",
                                  "js/severity.js", "js/defects.js",
-                                 "js/workbench.js", "js/calibration.js", "js/intake.js", "js/rescans.js", "js/jobs.js"]
+                                 "js/workbench.js", "js/calibration.js", "js/intake.js", "js/rescans.js",
+                                 "js/workspace.js", "js/identities.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
+
+
+def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_path):
+    report = _load_page(server, tmp_path, "--workspace")
+    assert not report["errors"]
+    result = report["workspace"]
+    assert result["matches"] == result["confirmed"] == 1 and result["typingSafe"]
+    assert result["decision"]["version"] == "photo-revision"
+    assert result["decision"]["action"] == "confirm"
+    assert result["decision"]["fields"] == dict(year="1971", brand="TOPPS", card_number="72",
+                                                player="STRIKEOUT LEADERS")
+    for key in ("scan", "photo", "folder"):
+        assert result[key]["rescan_step"] == "one-use"
+        assert result[key]["rescan_target"] == result["decision"]["card_id"]
+    assert result["scan"]["resolution"] == 600
+    assert result["scan"]["second_look"] and not result["scan"]["single_sided"]
 
 
 def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server, tmp_path):
@@ -1185,6 +1202,7 @@ def test_ping_and_upload_cards(server, library):
     assert status == 200
     assert ping["ok"] is True and ping["app"] == "card-grading" and ping["cards"] == 3 and not ping["auth_required"]
     assert ping["targeted_rescans"] is True
+    assert ping["guided_rescans"] is True
 
     # Reject bad uploads cleanly before starting a job
     assert call(server + "/api/upload", {"batch": "box02", "cards": []})[0] == 400

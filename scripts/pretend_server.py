@@ -16,6 +16,9 @@ servers behave is read from ``<clone>/pretend.json`` at every call, so it can be
 
 "reader"/"grader" false: that server "does not answer". "scan_cards": how many cards a press of
 Scan feeder feeds (copies of cards of the library), one every "scan_seconds_per_card".
+For a deterministic second look, set "replay_card" to a known card ID in the clone. The
+stub feeds just that scan at the requested page scale and returns its saved identity.
+Resampling a test page cannot recover details that the original scan did not capture.
 """
 
 import argparse
@@ -80,9 +83,13 @@ def scan_pages(folder, resolution=capture.DEFAULT_RESOLUTION, device=None, duple
     how = pretend()
     _, rows = capture.read_catalogue(clone / capture.CATALOGUE_FILE)
     rows = [row for row in rows if row.get("front_file") and row.get("back_file")]
+    if how.get("replay_card"):
+        rows = [r for r in rows if r["card_id"] == how["replay_card"] and r.get("card_code")]
+        if not rows:
+            raise capture.CaptureError("Choose an identified two-sided card in the test library.")
     start = int(time.time()) % max(1, len(rows) - 50)
     pages = []
-    for index in range(int(how.get("scan_cards", 8))):
+    for index in range(1 if how.get("replay_card") else int(how.get("scan_cards", 8))):
         row = rows[(start + index * 7) % len(rows)]
         for side in ("front_file", "back_file") if duplex else ("front_file",):
             deadline = time.time() + float(how.get("scan_seconds_per_card", 1.0)) / 2
@@ -92,6 +99,9 @@ def scan_pages(folder, resolution=capture.DEFAULT_RESOLUTION, device=None, duple
                 time.sleep(0.05)
             with Image.open(clone / row[side]) as card:
                 card = card.convert("RGB").rotate(90, expand=True)
+                if how.get("replay_card") and row.get("dpi"):
+                    ratio = resolution / float(row["dpi"])
+                    card = card.resize(tuple(round(axis * ratio) for axis in card.size), Image.Resampling.LANCZOS)
                 width, height = round(110 / 25.4 * resolution), round(100 / 25.4 * resolution)
                 page = Image.new("RGB", (max(width, card.width + 80), max(height, card.height + 80)), (38, 38, 40))
                 page.paste(card, (40, 40))
@@ -120,6 +130,8 @@ def identify_row(row, library, url, model, back_rotation, turn_images, likely=No
         _, rows = capture.read_catalogue(clone / capture.CATALOGUE_FILE)
         _known = [other for other in rows if other.get("card_code")]
     pick = _known[int(hashlib.sha1(row["card_id"].encode()).hexdigest(), 16) % len(_known)]
+    if how.get("replay_card") and row.get("rescan_step"):
+        pick = next(r for r in _known if r["card_id"] == how["replay_card"])
     return {column: pick.get(column, "") for column in identify.IDENTITY_COLUMNS}, False, ""
 
 

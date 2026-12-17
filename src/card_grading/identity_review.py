@@ -10,6 +10,7 @@ from http import HTTPStatus
 from card_grading import (
     catalogue,
     duplicates,
+    grader,
     identify,
     identity_drafts,
     match_evidence,
@@ -17,7 +18,7 @@ from card_grading import (
     rescan_center,
     sets,
 )
-from card_grading.app_cards import CODE_FIELDS, clean_field, remeasure_groups
+from card_grading.app_cards import CODE_FIELDS, clean_field, measure_centering, remeasure_groups
 from card_grading.app_settings import (
     READER_MODEL,
     READER_URL,
@@ -326,6 +327,18 @@ def read_missing(app, options: dict) -> dict:
                     changed += 1
                 elif duplicates.pending(now):
                     # A targeted second scan has its own comparison screen and stays out of inventory.
+                    # The feeder's opposite edge can leave the new capture upside down.
+                    # Turn only this scan, after checking it has not changed since the read.
+                    turned = False
+                    for side, angle in zip(("front", "back"), found.get(key, (0, 0)), strict=True):
+                        if angle and now.get(side + "_file"):
+                            identify._turn_file(app.library, now[side + "_file"], angle)
+                            turned = True
+                    if turned:
+                        grader.clear_grade_from_row(now)
+                        measure_centering(app.library, [now], latest)
+                        with app._thumbnails_lock:
+                            app._thumbnails.clear()
                     now.update(reading)
                     now.update(sets.check_identity(now, sets.load_checklist(app.library)))
                     if now.get("card_code"):

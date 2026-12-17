@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/static/recovery.css">
   <link rel="stylesheet" href="/static/review.css">
   <link rel="stylesheet" href="/static/rescans.css">
+  <link rel="stylesheet" href="/static/workspace.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -352,6 +353,7 @@
   <div class="view" id="view-tools" hidden>
     <div class="toolwrap">
       <div class="review-actions" id="tool-review" hidden>
+        <button type="button" id="tool-identities">Identify cards</button>
         <button type="button" id="tool-center">Rescan Center</button>
         <button type="button" id="tool-history">Measurement history</button>
       </div>
@@ -685,6 +687,19 @@
   <div id="compare-result" aria-live="polite"></div>
 </dialog>
 
+<dialog id="identity-review" class="review-dialog" aria-labelledby="identity-title">
+  <header class="center-head">
+    <div class="center-run-title">
+      <h2 id="identity-title">Identify cards</h2>
+      <button type="button" id="identity-close" class="small">Done</button>
+    </div>
+    <div id="identity-progress"></div>
+    <div id="identity-filters"></div>
+  </header>
+  <div id="identity-message" role="status" hidden></div>
+  <div id="identity-body"></div>
+  <footer id="identity-nav"></footer>
+</dialog>
 <dialog id="scan-center" class="review-dialog" aria-labelledby="center-title">
   <header class="center-head">
     <div class="review-dialog-head">
@@ -840,6 +855,8 @@
 <script src="/static/js/calibration.js"></script>
 <script src="/static/js/intake.js"></script>
 <script src="/static/js/rescans.js"></script>
+<script src="/static/js/workspace.js"></script>
+<script src="/static/js/identities.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

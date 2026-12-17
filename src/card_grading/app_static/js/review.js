@@ -191,8 +191,8 @@ function showRescanSetup(card) {
   for (const kind of ["photos", "feeder", "folder"]) $("rescan-" + kind).disabled = draft;
   $("rescan-dialog").showModal();
 }
-function prepareRescan(source) {
-  const card = setupCard || current();
+function prepareRescan(source, sessionCard, step) {
+  const card = sessionCard || setupCard || current();
   if (!card || isRescan(card) || submitting || photos.length) return;
   clearPreparedRescan();
   setupCard = null;
@@ -204,7 +204,7 @@ function prepareRescan(source) {
   chooseSource(source);
   $("batch").value = card.batch;
   validateBox();
-  preparedRescan = {source, id: card.card_id, stamp: card.scanned_at, code: card.card_code,
+  preparedRescan = {source, step, id: card.card_id, stamp: card.scanned_at, code: card.card_code,
     batch: card.batch, single: $("single").checked, resolution: $("resolution").value};
   $("prepared-card").hidden = false;
   $("prepared-label").textContent = "Rescanning " + centerCardLabel(card) + ". One card only.";

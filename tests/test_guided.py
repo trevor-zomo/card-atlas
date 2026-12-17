@@ -65,6 +65,16 @@ def join(api):
     return current(api)
 
 
+def test_guided_capture_requires_both_faces_before_starting_a_job(library):
+    session = start(library)
+    options = dict(batch="a", second_look=True, rescan_target="2", rescan_step=session["step"])
+    with pytest.raises(app.ApiError, match="both sides"):
+        library.scan(options | {"single_sided": True})
+    with pytest.raises(app.ApiError, match="both sides"):
+        library.upload_cards(options | {"cards": [{"front": "image"}]})
+    assert current(library) == session
+
+
 def test_guided_resume_review_and_undo(library):
     api = library
     first = start(api)

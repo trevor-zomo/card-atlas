@@ -37,6 +37,8 @@ def prepare(library: Path, options: dict) -> dict | None:
                        HTTPStatus.PRECONDITION_FAILED)
     if options.get("rescan_step"):
         from card_grading import guided
+        if options.get("single_sided"):
+            raise ApiError("Include both sides of the card for this session.")
         metadata.update(guided.capture_options(library, rows, cid, options["rescan_step"]))
     return metadata | {"rescan_target": cid, "rescan_stamp": row.get("scanned_at") or "",
                        "rescan_code": row.get("card_code") or ""}

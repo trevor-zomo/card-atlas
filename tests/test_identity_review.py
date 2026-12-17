@@ -124,6 +124,32 @@ def test_device_draft_and_defer_across_restart(workspace):
         action(api, review.detail(api, "C"), "stage", **draft)
     assert action(api, review.detail(api, "D"), "confirm", fields=CARD)["price"] == "28.43"
     assert review.detail(api, "C")["fields"]["player"] == "OWNER"
+
+
+def test_targeted_read_turns_only_the_new_capture_and_keeps_the_raw_file(workspace, monkeypatch):
+    api = workspace
+    columns, rows = app.read_catalogue(api.library)
+    folder = api.library / "images" / "other"
+    folder.mkdir(parents=True)
+    original = (api.library / "front.jpg").read_bytes()
+    for side in ("front", "back"):
+        (folder / f"{side}.jpg").write_bytes(original)
+    scan = next(r for r in rows if r["card_id"] == "E")
+    scan.update(front_file="images/other/front.jpg", back_file="images/other/back.jpg", rescan_target="0")
+    app.write_catalogue(api.library, columns, rows)
+
+    def reader(row, *args, found, **kw):
+        found[row["card_id"]] = (90, 0)
+        return CARD | {"card_code": "1975-TOPPSMINI-320-ROSE"}, False, ""
+
+    monkeypatch.setattr(identify, "_identify_row", reader)
+    review.read_missing(api, {"card_id": "E"})
+    wait(api)
+    with Image.open(folder / "front.jpg") as image:
+        assert image.size == (950, 680)
+    assert (folder / "back.jpg").read_bytes() == original
+    assert (api.library / "front.jpg").read_bytes() == original
+    assert (api.library / "originals" / "other" / "front.jpg").read_bytes() == original
     assert json.loads(json.dumps(review.detail(api, "C")))["can_read"] is False
 
 

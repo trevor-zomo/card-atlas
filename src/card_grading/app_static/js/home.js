@@ -79,7 +79,10 @@ function renderHome() {
       attention ? "warn" : "", () => showCards("attention")));
 
   const children = [hero, funnel];
-  if (state.rescan_center?.length) children.splice(1, 0, centerEntry());
+  const tasks = [];
+  if (state.rescan_center?.length || state.rescan_session) tasks.push(centerEntry());
+  if (state.identity_queue?.items?.length) tasks.push(identityEntry());
+  if (tasks.length) children.splice(1, 0, h("div", {className:"review-entries"}, tasks));
   if (closerCards.length) {
     funnel.append(funnelCard("Closer look", String(closerCards.length), "Rescan at 600 dpi", "warn", () => showCards("closer")));
   }

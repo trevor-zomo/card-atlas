@@ -409,6 +409,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "app": "card-grading",
             "version": 1,
             "targeted_rescans": True,
+            "guided_rescans": True,
             "library_name": resolved.name,
             "library": str(resolved),
             "host": socket.gethostname(),
@@ -453,6 +454,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         rescan = rescan_center.prepare(self.library, options)
         if rescan and rescan.get("rescan_target") and len(raw_cards) != 1:
             raise ApiError("Upload only the selected card for a prepared rescan.")
+        if rescan and rescan.get("rescan_step") and (not isinstance(raw_cards[0], dict)
+                                                      or not raw_cards[0].get("back")):
+            raise ApiError("Include both sides of the card for this session.")
 
         def decode_image(encoded: object, label: str) -> bytes:
             if not isinstance(encoded, str) or not encoded.strip():

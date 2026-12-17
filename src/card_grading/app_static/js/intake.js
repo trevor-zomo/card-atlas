@@ -198,8 +198,8 @@ for (const toggle of ["photo-second", "second"]) $(toggle).addEventListener("cha
 });
 function rescanFields(second) {
   if (!second || !preparedRescan) return {};
-  const {id, stamp, code} = preparedRescan;
-  return {rescan_target: id, rescan_stamp: stamp, rescan_code: code};
+  const {id, stamp, code, step} = preparedRescan;
+  return {rescan_target: id, rescan_stamp: stamp, rescan_code: code, ...(step && {rescan_step:step})};
 }
 
 async function uploadPhotos(batch) {
@@ -208,9 +208,11 @@ async function uploadPhotos(batch) {
   const target = rescanFields(second);
   if (target.rescan_target && photos.length !== 1)
     throw new Error("Rescan one card at a time. Pair the front and back or remove extra cards.");
-  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second || uploadKey.target !== target.rescan_target) {
+  if (target.rescan_step && !photos[0]?.back) throw new Error("Include both sides of the card for this session.");
+  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second ||
+      uploadKey.target !== target.rescan_target || uploadKey.step !== target.rescan_step) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
-    uploadKey = {batch, id, second, target: target.rescan_target};
+    uploadKey = {batch, id, second, target: target.rescan_target, step:target.rescan_step};
   }
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
@@ -236,6 +238,7 @@ async function addCards(source) {
   submitting = true;
   gateIntake();
   try {
+    const guidedStep = preparedRescan?.step;
     const options = {batch, single_sided: $("single").checked, second_look: $("second").checked,
       ...rescanFields($("second").checked)};
     let job;
@@ -259,11 +262,15 @@ async function addCards(source) {
     }
     if (job.already_added) {
       toast("These photos are already in your library.");
-      if (job.card_ids?.length) await openAdded(job.card_ids);
+      if (!guidedStep && job.card_ids?.length) await openAdded(job.card_ids);
       else await refresh();
     } else {
       trackJob(job);
       $("activity").scrollIntoView({block: "nearest"});
+    }
+    if (guidedStep && state.rescan_session?.step === guidedStep) {
+      openCenter("session");
+      followGuidedJob(job);
     }
   } catch (error) {
     if (source === "folder" && error.message.startsWith("Not a folder")) {

@@ -91,12 +91,14 @@ function mountLightboxGuides(data, corner) {
   }
 }
 
-function openLightbox(src, caption, boundaryKey = "", corner = "") {
+function openLightbox(src, caption, boundaryKey = "", corner = "", angle = 0) {
   lbZoom = 1; lbX = 0; lbY = 0; lbDragging = false;
   $("lightbox-media").dataset.key = boundaryKey;
   $("lightbox-media").dataset.corner = corner;
   mountLightboxGuides(inspectCache[boundaryKey], corner);
   $("lightboximg").src = src;
+  $("lightboximg").style.rotate = angle + "deg";
+  $("lightbox-media").classList.toggle("turn-sideways", angle % 180 !== 0);
   $("lightboximg").alt = caption || "";
   $("lightboxcap").textContent = caption || "";
   applyLightboxTransform();

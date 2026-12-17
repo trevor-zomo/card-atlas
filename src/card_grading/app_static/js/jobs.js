@@ -145,6 +145,7 @@ function adopt(jobs) {
   queue = jobs.queue || queue;
   finishPhotos(lanes.scan);
   reviewProgress(lanes.work);
+  workspaceProgress();
   renderActivity();
   gate();
   return mark() !== before;
