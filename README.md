@@ -262,7 +262,7 @@ Check both scans against the player or title and the printed number. The candida
 
 Use **Suggestions** to work through readings without warnings. **Check details** includes uncertain names, checklists and multi-player titles. **Conflicts** narrows that list to readings that disagree. If the front and back name different players, pull the physical card and compare it with both images. Leave it in **Review later** if you cannot verify the pair.
 
-Choose **Confirm** to save the identity, update its local price and move on. Search by name or an exact number such as `#309`, or use **Edit details** to make a correction. In the web app and on Mac, the left and right arrows move between cards, **1–4** confirm a displayed candidate, **E** edits and **L** defers or returns a card. Shortcuts are inactive while typing. Conflicting scans require a separate check before confirmation.
+Choose **Confirm** to save the identity, update its local price and move on. Bulk price updates leave pending drafts and cards in **Review later** alone until you confirm them. Search by name or an exact number such as `#309`, or use **Edit details** to make a correction. In the web app and on Mac, the left and right arrows move between cards, **1–4** confirm a displayed candidate, **E** edits and **L** defers or returns a card. Shortcuts are inactive while typing. Conflicting scans require a separate check before confirmation.
 
 #### Rescan Center
 

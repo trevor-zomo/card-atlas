@@ -139,6 +139,33 @@ def test_manual_confirmation_checks_face_sizes_even_before_reading(workspace):
     assert action(api, shown, "confirm", fields=CARD, checked_pair=True)["confirmed"]
 
 
+def test_bulk_prices_skip_unconfirmed_numbers_and_resume_after_confirmation(workspace):
+    api = workspace
+    columns, rows = app.read_catalogue(api.library)
+    # An earlier read has a complete lookup key for a different player, but no verified code.
+    for row in rows:
+        if row["card_id"] in ("A", "B"):
+            row.update(CARD, card_number="1", identify_note="number disputed", price_ungraded="1.75",
+                       price_note="old reading", priced_at="2024-01-02")
+    app.write_catalogue(api.library, columns, rows)
+    action(api, review.detail(api, "A"), "stage", reading=CARD, suggestions=[CARD])
+    action(api, review.detail(api, "B"), "later")
+
+    def snapshot():
+        return {r["card_id"]: {k: r.get(k) or "" for k in prices.PRICE_COLUMNS}
+                for r in app.read_catalogue(api.library)[1]}
+
+    before = snapshot()
+    for redo in (False, True):
+        assert prices.price_library(api.library, redo=redo) == (1, 1)
+        after = snapshot()
+        assert after["0"]["price_ungraded"] == "2.50"
+        assert after["A"] == before["A"] and after["B"] == before["B"]
+    action(api, review.detail(api, "A"), "confirm", fields=CARD)
+    assert snapshot()["A"]["price_ungraded"] == "2.50"
+    assert snapshot()["B"] == before["B"]
+
+
 def test_a_checklist_does_not_offer_the_first_name_printed_on_it(workspace):
     api = workspace
     sets.add_set(api.library, "1971", "Topps", ["Checklist 133-263 #123|2.75|4|5"], "test")

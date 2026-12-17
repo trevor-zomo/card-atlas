@@ -42,7 +42,7 @@ import datetime
 import re
 from pathlib import Path
 
-from card_grading import pricedb
+from card_grading import identity_drafts, pricedb
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue, write_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words
 
@@ -461,7 +461,8 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None) -> t
 
     Every card whose year, maker and card number are known is looked up again, as the guide may
     have changed, but for the cards whose prices were typed into the app: those are only replaced
-    with ``redo``. A card that can no longer be looked up loses the prices of an earlier look-up.
+    with ``redo``. Cards in identity review retain their prices until confirmation. Other cards
+    that can no longer be looked up lose the prices of an earlier look-up.
     Returns the number of distinct cards that were looked up, and how many of them the guide has
     prices for.
     """
@@ -477,8 +478,12 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None) -> t
     with guide, catalogue_lock(library):
         columns, rows = read_catalogue(catalogue_path)
         before = [dict(row) for row in rows]
+        held = identity_drafts.held_ids(library, rows)
         looked_up, found, uncovered = set(), set(), set()
         for row in rows:
+            # A previous, disputed number can still be a valid key for a different player.
+            if row.get("card_id") in held:
+                continue
             if row.get("price_product") == BY_HAND and not redo:
                 continue
             key = _key(row)
