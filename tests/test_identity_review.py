@@ -112,12 +112,17 @@ def test_device_draft_and_defer_across_restart(workspace):
     with pytest.raises(app.ApiError, match="changed"):
         action(api, item, "stage", **draft)
     current = review.detail(api, "A")
-    assert current["status"] == "suggested" and current["warning"] == "Compare the back."
+    assert current["status"] == "review" and current["warning"] == "Compare the back."
+    assert current["candidates"][0]["player"] == "PETE ROSE"
     assert current["source"] == "Apple Vision"
     action(api, current, "later")
     current = review.detail(app.CardApp(api.library), "A")
     assert current["status"] == "later" and current["read"]
     action(api, current, "resume")
+    resumed = review.detail(api, "A")
+    assert resumed["status"] == "review"
+    action(api, resumed, "stage", reading=CARD | {"evidence": dict(front="PETE ROSE", number="320")},
+           suggestions=[CARD])
     assert review.detail(api, "A")["status"] == "suggested"
     assert "A" not in {c["card_id"] for c in api.state()["cards"] if c["unread"]}
     with pytest.raises(app.ApiError, match="hand-entered"):

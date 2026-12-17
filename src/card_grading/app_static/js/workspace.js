@@ -132,7 +132,7 @@ function drawSession() {
     const labels = {accept:"Accepted", aside:"Set aside", skip:"Skipped"};
     const left = session.total - session.done;
     centerContent.append(centerText(cardsOf(session.done) + " reviewed · " + session.retries + " retries" +
-      (left ? " · " + left + " left in the pull list" : "")),
+      (left ? " · " + left + " unreviewed" : "")),
       h("div", {className:"center-actions session-results"}, commit("Back to pull list", "close", true),
         centerButton("Measurement history", () => openRun())),
       ...session.outcomes.map(o => h("div", {className:"session-outcome"},
@@ -179,6 +179,8 @@ function drawSession() {
     centerMessage("Cards you haven’t reached stay in the pull list. Use Done to pause instead.");
   });
   aside.append(finish);
-  centerContent.append(instructions, actions, aside, centerText("Done pauses the session. You can resume on any connected device."));
+  centerContent.append(instructions, actions, aside,
+    centerText(item.phase === "changed" ? "The replacement card stays untouched. Done saves your place." :
+      "Set aside marks this card as pulled. Done saves your place across devices."));
   workspaceProgress();
 }

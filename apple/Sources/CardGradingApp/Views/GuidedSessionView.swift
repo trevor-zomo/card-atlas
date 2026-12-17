@@ -194,7 +194,9 @@ struct GuidedSessionView: View {
                 Button("Set aside") { decide(.aside) }
                 Button("End session") { ending = true }
             }.buttonStyle(.tonal).disabled(!canSave || waiting?.failure.isEmpty == true)
-            Text("Done pauses the session. Resume on any connected device.").font(.note).foregroundStyle(AppColors.muted)
+            Text(item.phase == .changed ? "The replacement card stays untouched. Done saves your place." :
+                 "Set aside marks this card as pulled. Done saves your place across devices.")
+                .font(.note).foregroundStyle(AppColors.muted)
         }
     }
 
@@ -250,7 +252,7 @@ struct GuidedSessionView: View {
 
     private var summary: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("\(session.retries) retries · \(session.total - session.done) left in the pull list").font(.note)
+            Text("\(session.retries) retries · \(session.total - session.done) unreviewed").font(.note)
             FlowLayout(spacing: 8) {
                 Button("Back to pull list") { decide(.close) }.buttonStyle(.primary).disabled(!canSave)
                 Button("Measurement history") { navigate(.history) }.buttonStyle(.tonal)

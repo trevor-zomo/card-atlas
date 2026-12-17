@@ -131,6 +131,7 @@ def update(app, options: dict) -> dict:
             raise ApiError("Wait for the current capture to finish.", HTTPStatus.CONFLICT)
         _, rows = read_catalogue(app.library)
         session = _load(app.library)
+        pulled = None
         if action == "start":
             if session and session["step"]:
                 raise ApiError("A session is already in progress. Resume it first.", HTTPStatus.CONFLICT)
@@ -167,5 +168,14 @@ def update(app, options: dict) -> dict:
                                                     "action": "apply" if action == "accept" else "dismiss"},
                                               on_commit=lambda db: _store(db, session))
                     return {"session": _view(app.library, rows, session)}
-        catalogue.commit_review(app.library, lambda db: _store(db, session))
+                if action == "aside" and current["phase"] != "changed":
+                    original = next(r for r in rows if r["card_id"] == current["card_id"])
+                    pulled = (original["card_id"], rescan_center.pull_record(app.library, original, True))
+
+        def save(db):
+            _store(db, session)
+            if pulled:
+                measurement_review.save_record(db, *pulled)
+
+        catalogue.commit_review(app.library, save)
         return {"session": _view(app.library, rows, session)}

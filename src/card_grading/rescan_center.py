@@ -230,6 +230,14 @@ def resolve(app, options: dict) -> dict:
         return {"card_id": target, "linked": True, "run_id": result["id"]}
 
 
+def pull_record(library: Path, row: dict, pulled: bool) -> dict:
+    """Record the physical pull independently of a card's grade and identification."""
+    existing = measurement_review.queue_records(library).get(row["card_id"], {})
+    if existing.get("stamp") != row.get("scanned_at"):
+        existing = {"stamp": row.get("scanned_at")}
+    return existing | {"pulled": pulled, "pulled_revision": row.get("measurement_revision") or ""}
+
+
 def pull(app, options: dict) -> dict:
     cid, pulled = _safe_card_id(options.get("card_id")), options.get("pulled")
     if not isinstance(pulled, bool):
@@ -239,10 +247,7 @@ def pull(app, options: dict) -> dict:
         row = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
         if not row or options.get("stamp") != (row.get("scanned_at") or ""):
             raise ApiError("The card changed. Refresh the list.", HTTPStatus.CONFLICT)
-        existing = measurement_review.queue_records(app.library).get(cid, {})
-        if existing.get("stamp") != row.get("scanned_at"):
-            existing = {"stamp": row.get("scanned_at")}
-        existing.update(pulled=pulled, pulled_revision=row.get("measurement_revision") or "")
+        existing = pull_record(app.library, row, pulled)
         catalogue.commit_review(app.library, lambda db: measurement_review.save_record(db, cid, existing))
     return {"card_id": cid, "pulled": pulled}
 

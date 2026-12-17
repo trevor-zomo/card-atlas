@@ -8,7 +8,8 @@ struct IdentityReviewLink: View {
     var body: some View {
         let items = store.state.identityQueue?.items ?? []
         let waiting = items.filter { $0.status == .waiting }.count
-        let suffix = waiting > 0 ? "\(waiting) unread" : "Compare both sides"
+        let check = items.filter { $0.status == .review }.count
+        let suffix = waiting > 0 ? "\(waiting) unread" : check > 0 ? "Check details on \(check)" : "Compare both sides"
         SectionCard(padding: 16) {
             Button { presented = true } label: {
                 HStack(spacing: 12) {

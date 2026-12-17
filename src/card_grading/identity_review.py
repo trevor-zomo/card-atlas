@@ -30,6 +30,7 @@ from card_grading.app_settings import (
 )
 
 CONFLICT = "This card changed. Refresh and check both sides before confirming."
+SIZE_WARNING = "The two faces give different measurements. Check the card size."
 READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_front", "read_back", "read_number",
                "read_warning")
 
@@ -38,12 +39,17 @@ def _eligible(row: dict) -> bool:
     return not row.get("card_code") and duplicates.original(row)
 
 
+def _warning(reading: dict) -> str:
+    return (match_evidence.face_conflict(reading) or reading.get("read_warning")
+            or reading.get("identify_note") or "")
+
+
 def _item(library, row: dict, record: dict) -> dict:
     status = "waiting"
     if record.get("later"):
         status = "later"
     elif record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND:
-        status = "suggested" if record.get("suggestions") else "review"
+        status = "suggested" if record.get("suggestions") and not _warning(record.get("reading") or row) else "review"
     return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
@@ -202,9 +208,9 @@ def detail(app, card_id: str, query: str = "") -> dict:
     reading = record.get("reading") or row
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
     options = _candidates(_index(app.guide()[0]), row, record, hint, size, query.strip()[:120])
-    warning = match_evidence.face_conflict(reading) or reading.get("read_warning") or reading.get("identify_note")
+    warning = _warning(reading)
     if size == "conflict":
-        warning = "The two faces give different measurements. Check the card size."
+        warning = SIZE_WARNING
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
@@ -216,6 +222,8 @@ def detail(app, card_id: str, query: str = "") -> dict:
 
 def _record(library, row: dict, reading: dict, source: str, suggestions: list, rotations: tuple = (0, 0)) -> dict:
     fields = {k: " ".join(str(reading.get(k) or "").split())[:200] for k in READ_FIELDS}
+    if match_evidence.scan_size(library, row) == "conflict":
+        fields["read_warning"] = SIZE_WARNING
     return {"signature": identity_drafts.signature(library, row), "reading": fields, "source": source,
             "suggestions": suggestions, "front_rotation": rotations[0], "back_rotation": rotations[1]}
 

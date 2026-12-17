@@ -109,6 +109,9 @@ def test_guided_resume_review_and_undo(library):
     assert not summary["step"] and summary["done"] == 3 and summary["skipped"] == summary["aside"] == 1
     assert current(app.CardApp(api.library)) == summary
     assert act(api, summary, "close") is None and current(api) is None
+    queue = measurement_review.queue_records(api.library)
+    assert not queue["1"].get("pulled") and queue["3"]["pulled"]
+    assert queue["3"]["locations"] == [SITE]
     measurement_review.decide(api, dict(run_id=result["run_id"], card_ids=["2"], action="undo"))
     row = app.read_catalogue(api.library)[1][1]
     assert row["scan_grade"] == "6" and row["own_grade"] == "7"
@@ -156,7 +159,9 @@ def test_guided_read_keep_separate_and_replaced_original(library):
     assert current(api)["current"]["phase"] == "changed"
     with pytest.raises(app.ApiError, match="moved on"):
         add(api, second)
-    assert not act(api, current(api), "end")["step"]
+    last = act(api, current(api), "aside")
+    assert not measurement_review.queue_records(api.library)["1"].get("pulled")
+    assert not act(api, last, "end")["step"]
 
 
 def test_guided_pending_update_is_atomic(library, monkeypatch):

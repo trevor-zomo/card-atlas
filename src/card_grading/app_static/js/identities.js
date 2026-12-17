@@ -8,8 +8,9 @@ const identityFields = ["year", "brand", "card_number", "player"];
 
 function identityEntry() {
   const queue = identityQueue(), left = queue.items.length, unread = queue.items.filter(i => i.status === "waiting").length;
+  const check = queue.items.filter(i => i.status === "review").length;
   const hint = [cardsOf(left) + " to review", unread ? unread + " unread" :
-    queue.confirmed ? queue.confirmed + " confirmed" : "Compare both sides"].join(" · ");
+    check ? "Check details on " + check : queue.confirmed ? queue.confirmed + " confirmed" : "Compare both sides"].join(" · ");
   const icon = svgEl("svg", {viewBox:"0 0 24 24", fill:"none", stroke:"currentColor", "stroke-width":"1.8",
     "stroke-linecap":"round", "stroke-linejoin":"round", "aria-hidden":"true"});
   icon.append(svgEl("path", {d:"M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v5M7 8h8M7 12h3m8.8 6.8L22 22"}));
@@ -61,11 +62,14 @@ function identityFilters() {
   };
   const here = identityItems(true), later = here.filter(item => item.status === "later").length;
   const waiting = here.filter(item => item.status === "waiting").length;
+  const check = here.filter(item => item.status === "review").length;
+  const suggested = here.filter(item => item.status === "suggested").length;
   const read = centerButton("Read " + waiting + " missing", () => readIdentities({batch:idReview.box}), "primary");
   read.dataset.read = "batch";
   $("identity-filters").replaceChildren(select("Box", "box", [["","All boxes"], ...batches.map(s => [s,s])]),
     select("Review list", "filter", [["active","To review (" + (here.length - later) + ")"],
-      ["waiting","Unread (" + waiting + ")"], ["suggested","Suggestions"], ["review","Check details"],
+      ["waiting","Unread (" + waiting + ")"], ["suggested","Suggestions (" + suggested + ")"],
+      ["review","Check details (" + check + ")"],
       ["later","Later (" + later + ")"]]), waiting ? read : "");
   identityProgress();
 }
