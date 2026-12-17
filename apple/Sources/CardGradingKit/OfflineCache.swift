@@ -1,6 +1,17 @@
 import CryptoKit
 import Foundation
 
+/// Keep images and their Vision fingerprints with the scan that produced them. A filename
+/// alone can be reused in another library, or when the last card of a load is replaced.
+struct ScanSource: Equatable, Sendable {
+    let server: String
+    let library: String
+
+    func key(_ path: String, stamp: String) -> String {
+        [server, library, stamp, path].joined(separator: "\0")
+    }
+}
+
 public struct CachedSnapshot: Codable, Sendable {
     public var savedAt: Date
     public var serverURL: String
@@ -100,7 +111,7 @@ public actor OfflineCache {
     }
 
     public func invalidateImage(relativePath: String) {
-        for width in [nil, 120, 360, 900] as [Int?] {
+        for width in [nil, 120, 180, 360, 720, 900, 960, 1600] as [Int?] {
             let key = cacheKey(relativePath: relativePath, width: width)
             memoryImages.removeValue(forKey: key)
             try? FileManager.default.removeItem(at: fileURL(forKey: key))

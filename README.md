@@ -262,6 +262,8 @@ Open **Rescan Center** from Home, Add cards or Tools. **Pull list** shows the re
 
 Check **Matches** after identification. The app can link a unique, verified match automatically. When more than one physical copy could match, compare **Front** and **Back**, then choose **Confirm same copy** or **Keep separate**. If the identities disagree, check the set and number before combining. Pending scans stay out of collection counts. A link retains both images, and changed limits appear in History for review.
 
+On Mac and iPhone, each saved picture and its visual match now belong to one server, library and scan. This keeps two scans with the same filename from appearing under the wrong card. If you downloaded pictures with an earlier version, reconnect once and open **Tools → Your cards, offline**. Fetch any missing pictures, then choose **Make the prints** for offline recognition. The original scans stay in your library.
+
 Open a card to see its AI prediction, scan ceiling, visible corners on each face, limiting measurement and recommended next step. **Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
 
 The confidence labels are rules for reviewing evidence. They have not been calibrated against human grades on this collection.

@@ -23,7 +23,7 @@ struct CachedCardImage: View {
     @State private var isLoading: Bool = false
 
     private var taskKey: String {
-        "\(relativePath)|\(width ?? 0)|\(version)|\(store.serverURLString)"
+        "\(store.imageCacheKey(relativePath))|\(width ?? 0)|\(version)"
     }
 
     var body: some View {
@@ -107,7 +107,7 @@ struct CachedCornerImage: View {
     @State private var loadFailed: Bool = false
 
     private var taskKey: String {
-        "\(cardId)|\(side)|\(corner.shortLabel)|\(version)|\(store.serverURLString)"
+        "\(store.cornerCacheKey(cardId: cardId, side: side, corner: corner))|\(version)"
     }
 
     var body: some View {

@@ -197,14 +197,24 @@ extension AppStore {
 
     // MARK: - Image Loading & Offline Prefetch
 
+    var scanSource: ScanSource { ScanSource(server: serverURLString, library: state.library) }
+
+    /// A local identifier only. The server still receives the original relative filename.
+    public func imageCacheKey(_ path: String) -> String {
+        scanSource.key(path, stamp: scanStamps[path] ?? "")
+    }
+
     public func loadImageData(relativePath: String, width: Int?, forceRefresh: Bool = false) async -> Data? {
         guard !relativePath.isEmpty else { return nil }
-        let cached = await cache.cachedImage(relativePath: relativePath, width: width)
+        let key = imageCacheKey(relativePath)
+        let cached = await cache.cachedImage(relativePath: key, width: width)
+        guard key == imageCacheKey(relativePath), !Task.isCancelled else { return nil }
         if !forceRefresh, let cached, !connectionStatus.isOnline {
             return cached.data
         }
-        if !forceRefresh, let cached, width != nil {
-            // Fast path: return cached thumbnail immediately, then silently revalidate ETag only if needed.
+        // The grid can open immediately. Revalidate comparison and inspection images in
+        // case another device rotated or corrected a scan without changing its filename.
+        if !forceRefresh, let cached, let width, width < 720 {
             return cached.data
         }
         guard let client else { return cached?.data }
@@ -214,24 +224,25 @@ extension AppStore {
                 width: width,
                 etag: forceRefresh ? nil : cached?.etag
             )
+            guard key == imageCacheKey(relativePath), !Task.isCancelled else { return nil }
             if let data = fetched.data {
-                await cache.saveImage(data, etag: fetched.etag, relativePath: relativePath, width: width)
+                await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: width)
                 return data
             }
             return cached?.data
         } catch {
-            return cached?.data
+            return key == imageCacheKey(relativePath) ? cached?.data : nil
         }
     }
 
-    private static func cornerCacheKey(cardId: String, side: String, corner: CornerPosition) -> String {
-        "corner/\(cardId)/\(side)/\(corner.rawValue)"
+    public func cornerCacheKey(cardId: String, side: String, corner: CornerPosition) -> String {
+        scanSource.key("corner/\(cardId)/\(side)/\(corner.rawValue)", stamp: card(withId: cardId)?.scannedAt ?? "")
     }
 
     func invalidateCornerImages(cardId: String, sides: [String]) async {
         for side in sides {
             for corner in CornerPosition.allCases {
-                let key = Self.cornerCacheKey(cardId: cardId, side: side, corner: corner)
+                let key = cornerCacheKey(cardId: cardId, side: side, corner: corner)
                 await cache.invalidateImage(relativePath: key)
             }
         }
@@ -244,8 +255,9 @@ extension AppStore {
         forceRefresh: Bool = false
     ) async -> Data? {
         guard !cardId.isEmpty else { return nil }
-        let key = Self.cornerCacheKey(cardId: cardId, side: side, corner: corner)
+        let key = cornerCacheKey(cardId: cardId, side: side, corner: corner)
         let cached = await cache.cachedImage(relativePath: key, width: nil)
+        guard key == cornerCacheKey(cardId: cardId, side: side, corner: corner), !Task.isCancelled else { return nil }
         if !forceRefresh, let cached, !connectionStatus.isOnline {
             return cached.data
         }
@@ -257,13 +269,14 @@ extension AppStore {
                 corner: corner,
                 etag: forceRefresh ? nil : cached?.etag
             )
+            guard key == cornerCacheKey(cardId: cardId, side: side, corner: corner), !Task.isCancelled else { return nil }
             if let data = fetched.data {
                 await cache.saveImage(data, etag: fetched.etag, relativePath: key, width: nil)
                 return data
             }
             return cached?.data
         } catch {
-            return cached?.data
+            return key == cornerCacheKey(cardId: cardId, side: side, corner: corner) ? cached?.data : nil
         }
     }
 
@@ -273,7 +286,7 @@ extension AppStore {
             return
         }
         prefetchTask?.cancel()
-        let paths = keptCards.map(\.frontFile).filter { !$0.isEmpty }
+        let paths = keptCards.map(\.frontFile).filter { !$0.isEmpty }.map { ($0, imageCacheKey($0)) }
         guard !paths.isEmpty else {
             showToast("No card images to download")
             return
@@ -281,12 +294,12 @@ extension AppStore {
         prefetchProgress = (0, paths.count)
         prefetchTask = Task {
             var done = 0
-            for path in paths {
-                if Task.isCancelled { break }
-                if await cache.cachedImage(relativePath: path, width: 360) == nil {
+            for (path, key) in paths {
+                if Task.isCancelled || key != imageCacheKey(path) { break }
+                if await cache.cachedImage(relativePath: key, width: 360) == nil {
                     if let res = try? await client.fetchImageData(relativePath: path, width: 360),
-                       let data = res.data {
-                        await cache.saveImage(data, etag: res.etag, relativePath: path, width: 360)
+                       let data = res.data, !Task.isCancelled, key == imageCacheKey(path) {
+                        await cache.saveImage(data, etag: res.etag, relativePath: key, width: 360)
                     }
                 }
                 done += 1
@@ -296,7 +309,7 @@ extension AppStore {
             }
             cacheStats = await cache.stats()
             await refreshVisionIndexStats()
-            let finished = !Task.isCancelled
+            let finished = !Task.isCancelled && done == paths.count
             prefetchProgress = nil
             if finished {
                 showToast("Saved \(done) card thumbnails for offline browsing")
@@ -503,12 +516,14 @@ extension AppStore {
 
     private func fetchScanBytesForReading(_ relativePath: String, client: APIClient) async -> Data? {
         guard !relativePath.isEmpty else { return nil }
+        let key = imageCacheKey(relativePath)
         if let fetched = try? await client.fetchImageData(relativePath: relativePath, width: 1600).data,
            !fetched.isEmpty {
-            return fetched
+            return key == imageCacheKey(relativePath) ? fetched : nil
         }
         for width: Int? in [1600, 900, nil, 360] {
-            if let hit = await cache.cachedImage(relativePath: relativePath, width: width), !hit.data.isEmpty {
+            if let hit = await cache.cachedImage(relativePath: key, width: width),
+               !hit.data.isEmpty, key == imageCacheKey(relativePath) {
                 return hit.data
             }
         }
@@ -518,11 +533,11 @@ extension AppStore {
     private func invalidateRotatedImages(card: Card, reading: DeviceCardReading) async {
         var sides: [String] = []
         if reading.frontRotationCW != 0 {
-            if !card.frontFile.isEmpty { await cache.invalidateImage(relativePath: card.frontFile) }
+            if !card.frontFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(card.frontFile)) }
             sides.append("front")
         }
         if reading.backRotationCW != 0 {
-            if !card.backFile.isEmpty { await cache.invalidateImage(relativePath: card.backFile) }
+            if !card.backFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(card.backFile)) }
             sides.append("back")
         }
         if !sides.isEmpty {
@@ -542,6 +557,7 @@ extension AppStore {
     // MARK: - On-Device Vision Index (Card Show Mode)
 
     public func refreshVisionIndexStats() async {
+        await visionEngine.selectSource(scanSource)
         visionIndexStats = await visionEngine.stats(for: keptCards, cache: cache)
     }
 
@@ -550,6 +566,7 @@ extension AppStore {
         let cardsSnapshot = keptCards
         let cacheRef = cache
         let engineRef = visionEngine
+        let source = scanSource
 
         isIndexingVision = true
         visionIndexProgress = (0, max(1, visionIndexStats.totalCachedCount))
@@ -562,6 +579,8 @@ extension AppStore {
         }
 
         visionIndexTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await engineRef.selectSource(source)
             let stats = await engineRef.indexThumbnails(
                 for: cardsSnapshot, cache: cacheRef, progress: onProgress
             )

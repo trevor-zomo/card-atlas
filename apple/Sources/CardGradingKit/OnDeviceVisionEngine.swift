@@ -161,6 +161,21 @@ public actor OnDeviceVisionEngine {
 
     private let storageURL: URL
     private var entries: [String: LoadedEntry] = [:]
+    private var source: ScanSource?
+
+    func selectSource(_ current: ScanSource) {
+        source = current
+    }
+
+    private func indexedIDs(for cards: [Card]) -> Set<String> {
+        Set(cards.compactMap { card in
+            guard !CardLogic.isRescan(card) else { return nil }
+            if let source, entries[card.cardId]?.frontFile != source.key(card.frontFile, stamp: card.scannedAt) {
+                return nil
+            }
+            return card.cardId
+        })
+    }
     private var loadedFromDisk: Bool = false
     private var isIndexingNow: Bool = false
 
@@ -277,17 +292,19 @@ public actor OnDeviceVisionEngine {
     /// Reports how many cached library thumbnails currently have indexed Neural Engine FeaturePrints.
     public func stats(for cards: [Card], cache: OfflineCache) async -> OnDeviceIndexStats {
         loadFromDiskIfNeeded()
+        let source = self.source
         let eligible = cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty }
         var totalCached = 0
         var indexed = 0
 
         for card in eligible {
-            let hasCached = await Self.cachedThumbnailData(for: card, cache: cache) != nil
+            let path = source?.key(card.frontFile, stamp: card.scannedAt) ?? card.frontFile
+            let hasCached = await Self.cachedThumbnailData(path: path, cache: cache) != nil
             if hasCached {
                 totalCached += 1
             }
             if let entry = entries[card.cardId],
-               entry.frontFile.isEmpty || entry.frontFile == card.frontFile {
+               (source == nil && entry.frontFile.isEmpty) || entry.frontFile == path {
                 indexed += 1
             }
         }
@@ -309,12 +326,14 @@ public actor OnDeviceVisionEngine {
         defer { isIndexingNow = false }
 
         let eligible = cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty }
-        var cachedCards: [(Card, Data)] = []
+        let source = self.source
+        var cachedCards: [(Card, String, Data)] = []
         cachedCards.reserveCapacity(eligible.count)
 
         for card in eligible {
-            if let data = await Self.cachedThumbnailData(for: card, cache: cache) {
-                cachedCards.append((card, data))
+            let path = source?.key(card.frontFile, stamp: card.scannedAt) ?? card.frontFile
+            if let data = await Self.cachedThumbnailData(path: path, cache: cache) {
+                cachedCards.append((card, path, data))
             }
         }
 
@@ -324,12 +343,12 @@ public actor OnDeviceVisionEngine {
         var done = 0
         var dirtyCount = 0
 
-        for (card, imageData) in cachedCards {
-            if Task.isCancelled { break }
+        for (card, path, imageData) in cachedCards {
+            if Task.isCancelled || source != self.source { break }
 
             let alreadyCurrent: Bool = {
                 guard let existing = entries[card.cardId] else { return false }
-                return existing.frontFile == card.frontFile
+                return existing.frontFile == path
             }()
 
             if !alreadyCurrent {
@@ -339,7 +358,7 @@ public actor OnDeviceVisionEngine {
                        requiringSecureCoding: true
                    ) {
                     entries[card.cardId] = LoadedEntry(
-                        frontFile: card.frontFile,
+                        frontFile: path,
                         observation: observation,
                         archivedData: archived
                     )
@@ -355,7 +374,7 @@ public actor OnDeviceVisionEngine {
             }
         }
 
-        if !eligible.isEmpty && !Task.isCancelled {
+        if !eligible.isEmpty && !Task.isCancelled && source == self.source {
             let validIds = Set(eligible.map(\.cardId))
             let beforeCount = entries.count
             entries = entries.filter { validIds.contains($0.key) }
@@ -370,7 +389,8 @@ public actor OnDeviceVisionEngine {
 
         let indexedCount = eligible.filter { card in
             guard let entry = entries[card.cardId] else { return false }
-            return entry.frontFile.isEmpty || entry.frontFile == card.frontFile
+            let path = source?.key(card.frontFile, stamp: card.scannedAt) ?? card.frontFile
+            return (source == nil && entry.frontFile.isEmpty) || entry.frontFile == path
         }.count
 
         return OnDeviceIndexStats(
@@ -451,7 +471,7 @@ public actor OnDeviceVisionEngine {
             queryPrints.append(cropPrint)
         }
         if !queryPrints.isEmpty {
-            let validIds = Set(cards.filter { !CardLogic.isRescan($0) }.map(\.cardId))
+            let validIds = indexedIDs(for: cards)
             for (cardId, entry) in entries where validIds.contains(cardId) {
                 var bestDist: Float?
                 for queryPrint in queryPrints {
@@ -503,7 +523,7 @@ public actor OnDeviceVisionEngine {
               let queryPrint = try? Self.computeFeaturePrint(from: cgImage) else {
             return [:]
         }
-        let validIds = Set(cards.filter { !CardLogic.isRescan($0) }.map(\.cardId))
+        let validIds = indexedIDs(for: cards)
         var visualDistances: [String: Float] = [:]
         for (cardId, entry) in entries where validIds.contains(cardId) {
             if let distance = Self.printDistance(queryPrint, entry.observation) {
@@ -930,10 +950,10 @@ public actor OnDeviceVisionEngine {
 
     // MARK: - ImageIO Decoding & Lightweight Centering Preview
 
-    private static func cachedThumbnailData(for card: Card, cache: OfflineCache) async -> Data? {
-        guard !card.frontFile.isEmpty else { return nil }
+    private static func cachedThumbnailData(path: String, cache: OfflineCache) async -> Data? {
+        guard !path.isEmpty else { return nil }
         for width in thumbnailWidths {
-            if let hit = await cache.cachedImage(relativePath: card.frontFile, width: width) {
+            if let hit = await cache.cachedImage(relativePath: path, width: width) {
                 return hit.data
             }
         }

@@ -87,7 +87,20 @@ public final class AppStore: ObservableObject {
 
     // MARK: - Core Library Data
 
-    @Published public internal(set) var state: AppState = .empty
+    @Published public internal(set) var state: AppState = .empty {
+        didSet {
+            if state.library != oldValue.library, preparedRescanID != nil { scanSecondLook = false }
+            // A new scan can reuse a filename after deletion or a library change.
+            var stamps = [String: String]()
+            stamps.reserveCapacity(state.cards.count * 2)
+            for card in state.cards {
+                if !card.frontFile.isEmpty { stamps[card.frontFile] = card.scannedAt }
+                if !card.backFile.isEmpty { stamps[card.backFile] = card.scannedAt }
+            }
+            scanStamps = stamps
+        }
+    }
+    private(set) var scanStamps: [String: String] = [:]
     @Published public internal(set) var scanners: [ScannerInfo] = []
     @Published public internal(set) var scannersLoaded: Bool = false
     @Published public internal(set) var isLoadingScanners: Bool = false
@@ -398,6 +411,8 @@ public final class AppStore: ObservableObject {
         lastRefreshAt = Date()
         do {
             let fetched = try await client.fetchState()
+            guard generation == refreshGeneration else { return }
+            await visionEngine.selectSource(ScanSource(server: serverURLString, library: fetched.library))
             guard generation == refreshGeneration else { return }
             state = fetched
             connectionStatus = .online

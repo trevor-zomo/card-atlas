@@ -320,6 +320,34 @@ struct OnDeviceVisionTests {
         #expect(badScan.ownershipStatus == .notInLibrary)
     }
 
+    @Test("The offline index ignores a different library or a replaced scan with the same filename")
+    func scopedVisionIndex() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = OfflineCache(directory: dir)
+        let image = try makeSyntheticCardPNG(variant: .emeraldChecker)
+        let card = Card(cardId: "card-a", frontFile: "images/a.jpg", scannedAt: "first")
+        let source = ScanSource(server: "local", library: "A")
+        let path = source.key(card.frontFile, stamp: card.scannedAt)
+        await cache.saveImage(image, etag: nil, relativePath: path, width: 360)
+        let indexURL = dir.appendingPathComponent("prints.bin")
+        let engine = OnDeviceVisionEngine(storageURL: indexURL)
+        await engine.selectSource(source)
+        let indexed = await engine.indexThumbnails(for: [card], cache: cache)
+        #expect(indexed.indexedCount == 1)
+        let reopened = OnDeviceVisionEngine(storageURL: indexURL)
+        await reopened.selectSource(ScanSource(server: "local", library: "B"))
+        let elsewhere = await reopened.stats(for: [card], cache: cache)
+        #expect(elsewhere.indexedCount == 0 && elsewhere.totalCachedCount == 0)
+        await reopened.selectSource(source)
+        var replacement = card
+        replacement.scannedAt = "second"
+        let replaced = await reopened.stats(for: [replacement], cache: cache)
+        #expect(replaced.indexedCount == 0 && replaced.totalCachedCount == 0)
+        let original = await reopened.stats(for: [card], cache: cache)
+        #expect(original.indexedCount == 1 && original.totalCachedCount == 1)
+    }
+
     // MARK: - Synthetic Card Graphic Generator (CoreGraphics + ImageIO)
 
     private enum SyntheticVariant {

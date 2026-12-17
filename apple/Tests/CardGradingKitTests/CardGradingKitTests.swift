@@ -880,9 +880,79 @@ struct CardGradingKitTests {
 
         // Corner image cache synthetic key round-trip while offline
         let cornerBytes = Data([0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9])
-        await cache.saveImage(cornerBytes, etag: "\"c1\"", relativePath: "corner/s1/front/tl", width: nil)
+        let key = store.cornerCacheKey(cardId: "s1", side: "front", corner: .tl)
+        await cache.saveImage(cornerBytes, etag: "\"c1\"", relativePath: key, width: nil)
         let loaded = await store.loadCornerImageData(cardId: "s1", side: "front", corner: .tl)
         #expect(loaded == cornerBytes)
+    }
+
+    @Test("Offline comparisons never borrow a photo from another library, server or capture")
+    @MainActor func imageIdentity() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CardGradingKitTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            MockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let server = "http://mock.local:8765"
+        let cache = OfflineCache(directory: dir)
+        let path = "images/box02/box02-0651_front.jpg"
+        let store = AppStore(defaultServerURL: server, cache: cache, userDefaults: defaults, session: session)
+        store.state.library = "/a"
+        let card = Card(cardId: "box02-0651", batch: "box02", frontFile: path, scannedAt: "one")
+        store.state.cards = [card]
+        store.connectionStatus = .online
+        // An older app stored a different card under just this path. It is unsafe to reuse it.
+        await cache.saveImage(Data([0]), etag: "legacy", relativePath: path, width: 960)
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/image/" + path)
+            #expect(request.value(forHTTPHeaderField: "If-None-Match") == nil)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "a"])!, Data([1]))
+        }
+        let first = await store.loadImageData(relativePath: path, width: 960)
+        #expect(first == Data([1]))
+        let keyA = store.imageCacheKey(path)
+        let cornerA = store.cornerCacheKey(cardId: card.cardId, side: "front", corner: .tl)
+        await cache.saveImage(Data([3]), etag: nil, relativePath: cornerA, width: nil)
+        store.prepareRescan(for: card)
+        store.state.library = "/b"
+        #expect(store.preparedTarget == nil)
+        #expect(store.imageCacheKey(path) != keyA)
+        MockURLProtocol.handler = { request in
+            #expect(request.value(forHTTPHeaderField: "If-None-Match") == nil)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data([2]))
+        }
+        let second = await store.loadImageData(relativePath: path, width: 960)
+        #expect(second == Data([2]))
+        MockURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
+        store.connectionStatus = .offline("Test")
+        let otherCorner = await store.loadCornerImageData(cardId: card.cardId, side: "front", corner: .tl)
+        #expect(otherCorner == nil)
+        store.state.library = "/a"
+        let restored = await store.loadImageData(relativePath: path, width: 960)
+        #expect(restored == first)
+        let restoredCorner = await store.loadCornerImageData(cardId: card.cardId, side: "front", corner: .tl)
+        #expect(restoredCorner == Data([3]))
+        store.state.cards[0].scannedAt = "two"
+        let replacement = await store.loadImageData(relativePath: path, width: 960)
+        #expect(replacement == nil)
+        store.state.cards = [card]
+        store.serverURLString = "http://other.local:8765"
+        let otherHost = await store.loadImageData(relativePath: path, width: 960)
+        #expect(otherHost == nil)
+        store.serverURLString = server
+        let disk = OfflineCache(directory: dir)
+        let saved = await disk.cachedImage(relativePath: store.imageCacheKey(path), width: 960)
+        #expect(saved?.data == first)
+        await disk.invalidateImage(relativePath: keyA)
+        let invalidated = await disk.cachedImage(relativePath: keyA, width: 960)
+        #expect(invalidated == nil)
     }
 
     @Test("APIClient endpoints for triage, inspect geometry, corner image ETag/304, and submission CSV")

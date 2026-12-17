@@ -200,7 +200,7 @@ extension AppStore {
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees)
             let path = side == "front" ? updated.frontFile : updated.backFile
-            if !path.isEmpty { await cache.invalidateImage(relativePath: path) }
+            if !path.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(path)) }
             await invalidateCornerImages(cardId: cardId, sides: [side])
             imageVersions[cardId, default: 0] += 1
             replaceCard(updated)
@@ -214,8 +214,8 @@ extension AppStore {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         do {
             let updated = try await client.swapCard(cardId)
-            if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: updated.frontFile) }
-            if !updated.backFile.isEmpty { await cache.invalidateImage(relativePath: updated.backFile) }
+            if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(updated.frontFile)) }
+            if !updated.backFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(updated.backFile)) }
             await invalidateCornerImages(cardId: cardId, sides: ["front", "back"])
             imageVersions[cardId, default: 0] += 1
             await refresh()
