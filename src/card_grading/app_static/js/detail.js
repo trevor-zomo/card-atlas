@@ -3,6 +3,7 @@ const current = () => (state.cards || []).find(card => card.card_id === selected
 let returnTarget = null;
 function openDetail(cardId, listIds) {
   if (!selected) returnTarget = document.activeElement;
+  resetCardReview();
   selected = cardId;
   if (Array.isArray(listIds) && listIds.length) detailList = listIds;
   else if (!detailList.includes(cardId)) detailList = view.map(card => card.card_id);
@@ -24,6 +25,7 @@ function openDetail(cardId, listIds) {
   $("close").focus({preventScroll: true});
 }
 function closeDetail() {
+  resetCardReview();
   selected = null;
   lastSidesKey = "";
   lastLoupeKey = "";
@@ -173,7 +175,7 @@ function renderInspection(card) {
   renderStageSwitcher(card);
   renderStage(card);
   renderLoupe(card);
-  if (stageMode !== "boundary") loadOverlay(card);
+  if (stageMode === "centering" && card.front_file) loadOverlay(card);
 }
 
 function setStageMode(mode) {
@@ -187,96 +189,78 @@ function setStageMode(mode) {
 
 function renderStageSwitcher(card) {
   const bar = $("stage-bar");
-  if (!bar) return;
-  const pills = h("div", { className: "stage-pills", role: "group", ariaLabel: "Inspection stage view" },
-    ...STAGE_MODES.map(mode => {
-      const btn = h("button", {
-        type: "button",
-        className: "stage-pill",
-        onclick: () => setStageMode(mode.key)
-      }, mode.label);
-      btn.setAttribute("aria-pressed", String(stageMode === mode.key));
-      return btn;
-    }));
-
-  let rightBadge = null;
-  if (stageMode === "boundary" || (stageMode === "card" && card.front_file && card.back_file)) {
-    rightBadge = h("div", { className: "stage-pills" + (stageMode === "card" ? " phone-faces" : ""), role: "group", ariaLabel: "Scan side" },
-      ...["front", "back"].map(side => {
-        const btn = h("button", { type: "button", className: "stage-pill", disabled: !card[side + "_file"],
-          onclick: () => setLoupeSide(side) }, side === "front" ? "Front" : "Back");
-        btn.setAttribute("aria-pressed", String(side === loupeSide));
-        return btn;
-      }));
-  } else if (stageMode === "centering") {
-    const geom = inspectCache[inspectCacheKey(card)];
-    const label = geom?.print_frame ? frameHeading(geom.print_frame) :
-      geom && !geom.measured ? "Border not detected" : "Centering overlay";
-    rightBadge = h("span", { className: "stage-method muted-pill" }, label);
-  }
-  bar.replaceChildren(...[pills, rightBadge].filter(Boolean));   // (a null would be shown as the word)
+  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file].join("|");
+  if (bar.dataset.key === key) return;
+  bar.dataset.key = key;
+  const toggles = STAGE_MODES.map(mode => {
+    const button = h("button", {
+      type: "button", className: "stage-pill",
+      disabled: mode.key === "centering" ? !card.front_file : !card.front_file && !card.back_file,
+      onclick: () => { setStageMode(mode.key); $(button.id)?.focus({preventScroll: true}); },
+      id: "stage-" + mode.key
+    }, mode.label);
+    button.setAttribute("aria-pressed", String(stageMode === mode.key));
+    return button;
+  });
+  bar.replaceChildren(h("div", {className: "stage-pills", role: "group", ariaLabel: "Inspect scan"}, ...toggles));
 }
 
 function renderStage(card) {
-  const inspecting = stageMode === "boundary";
-  const key = inspecting ? boundaryCacheKey(card) : "";
-  const sidesKey = [card.card_id, stageMode, card.front_file, card.back_file, turns[card.card_id], key].join("|");
-
-  if (sidesKey === lastSidesKey) {
-    for (const side of $("sides").children) side.classList.toggle("current-side", side.dataset.face === loupeSide);
-    return;
-  }
+  const inspecting = stageMode === "boundary", findings = stageMode === "findings";
+  const side = loupeSide, key = inspecting ? boundaryCacheKey(card) : "";
+  const sidesKey = [card.card_id, stageMode, side, card.front_file, card.back_file, turns[card.card_id],
+    card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as].join("|");
+  if (sidesKey === lastSidesKey) return;
   lastSidesKey = sidesKey;
-
+  resetEvidence();
+  const hasImg = !!card[side + "_file"];
   $("sides").classList.toggle("inspecting", inspecting);
+  $("sides").classList.toggle("checking", findings);
   $("boundary-info").hidden = !inspecting;
   $("boundary-info").replaceChildren();
-  const sides = inspecting ? [loupeSide] : ["front", "back"];
-  $("sides").replaceChildren(...sides.map(side => {
-    const hasImg = !!card[side + "_file"];
-    const media = hasImg
-      ? h("button", { className: "scan-wrap", type: "button", ariaLabel: `Enlarge ${side} scan`,
-          onclick: () => openLightbox(imageUrl(card, side), `${nice(card.player) || card.card_id} · ${side} (full resolution)`, key) },
-          h("img", {
-            alt: side,
-            title: "Click to view full resolution",
-            src: imageUrl(card, side, 900)
-          }),
-          !inspecting && side === "front" && svgEl("svg", { id: "center-svg", class: "center-svg", "aria-hidden": "true" }),
-          !inspecting && side === "front" && h("span", { id: "overlay-hud", className: "overlay-hud" }))
-      : h("div", { className: "none" }, `No ${side} scan`);
-    const tools = h("div", { className: "tools" },
-      h("span", { style: "text-transform:capitalize;font-weight:600;margin-right:2px" }, side),
-      !inspecting && hasImg && side === "front" && h("button", {
-        id: "overlaybtn",
-        type: "button",
-        title: "Show detected borders on the front scan",
-        onclick: () => setStageMode(stageMode === "centering" ? "card" : "centering")
-      }, "Centering overlay"),
-      hasImg && [
-        h("button", { type: "button", title: "Turn 90\u00b0 counter-clockwise", onclick: () => rotate(side, 270) }, "\u21ba 90\u00b0"),
-        h("button", { type: "button", title: "Turn 90\u00b0 clockwise", onclick: () => rotate(side, 90) }, "\u21bb 90\u00b0"),
-        h("button", { type: "button", title: "Turn upside down", onclick: () => rotate(side, 180) }, "180\u00b0"),
-        side === "front" && card.back_file && h("button", {
-          type: "button",
-          title: "Make the back image the front and vice versa",
-          onclick: swapSides
-        }, "\u21c4 Swap")
-      ]);
-    const face = h("div", { className: "side" + (side === loupeSide ? " current-side" : "") }, media, tools);
-    face.dataset.face = side;
-    return face;
-  }));
-  if (inspecting && card[loupeSide + "_file"]) loadBoundary(card, key);
+  const zoom = () => openLightbox(imageUrl(card, side), (nice(card.player) || card.card_id) + " · " + side, key);
+  const media = hasImg
+    ? h("button", {className: "scan-wrap", type: "button", ariaLabel: "Enlarge " + side + " scan", onclick: zoom},
+        h("img", {alt: side + " scan", title: "View full resolution", src: imageUrl(card, side, 900)}),
+        stageMode === "centering" && svgEl("svg", {id: "center-svg", class: "center-svg", "aria-hidden": "true"}),
+        stageMode === "centering" && h("span", {id: "overlay-hud", className: "overlay-hud"}))
+    : h("div", {className: "none"}, "No scan available");
+  const figure = findings ? h("div", {className: "finding-map"}, media) : media;
+  const face = h("div", {className: "side current-side"}, figure);
+  face.dataset.face = side;
+  $("sides").replaceChildren(face);
+  const faces = h("div", {className: "stage-pills phone-faces", role: "group", ariaLabel: "Scan side"},
+    ...["front", "back"].map(name => {
+      const btn = h("button", {type: "button", className: "stage-pill", disabled: !card[name + "_file"],
+        id: "face-" + name, onclick: () => {
+          setLoupeSide(name);
+          $("face-" + name)?.focus({preventScroll: true});
+        }}, name === "front" ? "Front" : "Back");
+      btn.setAttribute("aria-pressed", String(name === side));
+      return btn;
+    }));
+  const controls = h("div", {className: "scan-options"},
+    faces, h("button", {type: "button", className: "small", onclick: zoom}, "Zoom"),
+    h("button", {type: "button", id: "adjust-scan", className: "small", onclick: event => {
+      const tools = $("scan-adjustments");
+      tools.hidden = !tools.hidden;
+      event.currentTarget.setAttribute("aria-expanded", String(!tools.hidden));
+    }}, "Adjust"));
+  const tools = h("div", {id: "scan-adjustments", className: "tools", hidden: true},
+    ...[[270, "↶ 90°", "Rotate left"], [90, "↷ 90°", "Rotate right"], [180, "180°", "Turn upside down"]]
+      .map(([degrees, label, title]) => h("button", {type: "button", title, ariaLabel: title,
+        onclick: () => rotate(side, degrees)}, label)),
+    card.front_file && card.back_file && h("button", {type: "button", onclick: swapSides}, "Swap sides"));
+  $("scan-tools").replaceChildren(...(hasImg ? [controls, tools] : []));
+  if (hasImg) $("adjust-scan").setAttribute("aria-expanded", "false");
+  if (inspecting && hasImg) loadBoundary(card, key);
+  if (findings && hasImg) loadFindings(card, side, figure);
 }
 
 async function loadOverlay(card) {
   const svg = $("center-svg");
   const hud = $("overlay-hud");
-  const btn = $("overlaybtn");
-  if (!svg || !hud || !btn) return;
-  btn.classList.toggle("active", overlayOn);
-  btn.setAttribute("aria-pressed", String(overlayOn));
+  if (!svg || !hud) return;
   if (!overlayOn || !card.front_file) {
     svg.classList.remove("on");
     hud.classList.remove("on");
@@ -298,7 +282,7 @@ async function loadOverlay(card) {
       return;
     }
   }
-  if (selected !== card.card_id || !overlayOn) return;
+  if (selected !== card.card_id || !overlayOn || inspectCacheKey(current()) !== cacheKey) return;
   drawOverlay(data, card);
   renderStageSwitcher(card);
   renderCenteringBars(card);
@@ -343,7 +327,7 @@ function drawOverlay(data, card) {
       }
     }
     hud.textContent = frame.status === "provisional" ?
-      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centring unknown";
+      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centering unknown";
     svg.classList.add("on");
     hud.classList.add("on");
     return;
@@ -522,7 +506,7 @@ function renderLoupe(card) {
   const metaParts = [
     cornersSeen(card),
     card.corner_wear && `most worn corner ${card.corner_wear} mm`,
-    card.border_marks && `border marks ${card.border_marks} mm`
+    borderShare(card) && `border marks ${borderShare(card)}`
   ].filter(Boolean);
   const inspecting = stageMode === "boundary";
   const key = inspecting ? boundaryCacheKey(card) : "";
@@ -588,7 +572,7 @@ function parseRatio(text) {
   const first = (a / (a + b)) * 100;
   return { first, second: 100 - first, worst: Math.max(first, 100 - first), label: `${Math.round(first)} / ${Math.round(100 - first)}` };
 }
-function psaCentringBand(worst) {
+function psaCenteringBand(worst) {
   if (worst <= 60) return { label: "PSA 10 ok", tone: "emerald", needle: "" };
   if (worst <= 65) return { label: "PSA 9 max", tone: "gold", needle: "gold" };
   if (worst <= 70) return { label: "PSA 8 max", tone: "warn", needle: "warn" };
@@ -601,13 +585,13 @@ function renderCenteringBars(card) {
   const lr = parseRatio(card.centering_left_right);
   const tb = parseRatio(card.centering_top_bottom);
   const overall = !lr && !tb ? "No saved ratios" :
-    card.centring_grade ? `Centring allows ${allows(card.centring_grade)}` : "";
+    card.centring_grade ? `Centering allows ${allows(card.centring_grade)}` : "";
 
   const makeAxis = (title, ratio) => {
     if (!ratio) return h("div", { className: "balance-item" },
       h("div", { className: "balance-top" }, h("span", { className: "muted" }, title), h("span", { className: "muted" }, "Not measured")),
       h("div", { className: "balance-track" }, h("div", { className: "band-mid" })));
-    const band = psaCentringBand(ratio.worst);
+    const band = psaCenteringBand(ratio.worst);
     // Map 20..80% onto 0..100% track width so PSA 10 (40-60), PSA 9 (35-65), PSA 8 (30-70) read clearly
     const pos = Math.max(2, Math.min(98, ((ratio.first - 20) / 60) * 100));
     return h("div", { className: "balance-item" },
@@ -628,13 +612,13 @@ function renderCenteringBars(card) {
   const panel = $("centering-panel");
   panel.replaceChildren(
     h("div", { className: "icard-head" },
-      h("span", { className: "icard-title" }, "Centring"),
+      h("span", { className: "icard-title" }, "Centering"),
       h("span", { className: "muted", style: "font-size:12px" }, overall || "PSA 10 \u226460/40 \u00b7 PSA 9 \u226465/35 \u00b7 PSA 8 \u226470/30")));
   if (lr || tb) {
     panel.append(h("div", { className: "balance-grid" }, makeAxis("Left / Right", lr), makeAxis("Top / Bottom", tb)));
   } else if (!frame) {
     panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
-      "Centring unavailable. Open the centring overlay to check for a printed frame."));
+      "Centering unavailable. Open the centering overlay to check for a printed frame."));
   }
   if (frame) panel.append(frameSummary(frame));
 }
@@ -653,15 +637,16 @@ function renderGradeReview(card) {
     h("span", { className: "icard-title" }, r.prediction == null ? "Scan confidence" : "Grade confidence"),
     h("span", { className: "grade-level " + r.level }, label));
   const evidence = h("dl", { className: "review-metrics" },
-    metric("AI grade", r.prediction), metric("Scan ceiling", r.ceiling),
+    metric("AI estimate", r.prediction), metric("Scan limit", r.ceiling),
     metric("Front tips", count(r.front_corners)), metric("Back tips", count(r.back_corners)));
   const limits = h("div", { className: "review-limits" }, h("div", {}, r.limiter),
     ...r.warnings.map(text => h("div", { className: "review-warning" }, text)));
+  const range = modelRangeText(card.review_summary?.interval);
   const detail = h("details", { className: "review-detail" },
     h("summary", {}, "How to read this" + (r.dpi ? " · " + Math.round(r.dpi) + " dpi" : "")),
-    h("p", {}, "Confidence reflects corner visibility, resolution and feed-edge consistency" +
-        (r.prediction == null ? ". No AI prediction is available." : " plus the model’s grade distribution.") +
-        " The ceiling is the highest grade the measured defects allow. Check gloss and fine scratches in hand."),
+    h("p", {}, "Confidence depends on how many corners are visible, scan resolution and how much the result changes when a feed edge is excluded." +
+        (r.prediction == null ? " No AI estimate is available." : " It also accounts for how widely the model spreads its predictions.")),
+    range && h("p", {}, range + ". This is the narrowest range around the estimate containing at least 80% of the model’s probability. Actual grades can fall outside it."),
     card.condition_note ? h("p", {}, card.condition_note) : null);
   const next = h("div", { className: "review-next" },
     h("div", {}, h("b", {}, action), h("div", {}, r.advice)));
@@ -671,11 +656,14 @@ function renderGradeReview(card) {
       btn.disabled = true;
       try { await remeasureCard(); } finally { btn.disabled = false; }
     } }, "Re-measure"));
-  } else if (card.front_file && (r.edge_status === "sensitive" || r.conflict)) {
-    next.append(h("button", { type: "button", className: "small", onclick: () => setStageMode("boundary") },
-      "View edges"));
+  } else if (card.front_file && (r.edge_status === "sensitive" || r.conflict || r.action === "rescan")) {
+    next.append(reviewButton("See findings", () => inspectArea("findings")));
   }
-  panel.append(heading, evidence, limits, next, detail);
+  panel.append(heading, evidence,
+    h("p", {className: "review-note"}, r.prediction == null
+      ? "The scan limit comes from measurable wear, marks and centering. Check the surface under angled light."
+      : "The AI estimates a grade from the images. The scan checks wear, marks and centering separately. A marked area can explain the scan limit, but the model doesn’t report individual deductions."),
+    limits, next, detail);
 }
 
 function renderAiPanel(card) {
@@ -683,7 +671,7 @@ function renderAiPanel(card) {
   const hasAi = !!card.ai_grade && !!probs;
   const head = h("div", { className: "icard-head" },
     h("div", {},
-      h("span", { className: "icard-title" }, "AI grade"),
+      h("span", { className: "icard-title" }, "AI estimate"),
       card.ai_model ? h("span", { className: "muted", style: "font-size:11.5px;margin-left:8px" }, card.ai_model) : null),
     h("button", {
       id: "aigrade-card",
@@ -715,28 +703,27 @@ function renderAiPanel(card) {
   const maxP = Math.max(...pVals, 0.01);
 
   const hero = h("div", { className: "ai-hero" },
-    h("div", { className: "ai-grade-badge" + (gInt >= 9 ? " top" : "") },
-      h("span", { className: "lbl" }, "PSA"),
+    h("div", { className: "ai-grade-badge" },
+      h("span", { className: "lbl" }, "Grade"),
       h("span", { className: "val" }, String(gInt))),
     h("div", { className: "ai-summary" },
-      h("div", { className: "exp" }, `Expected PSA ${expVal}`),
+      h("div", { className: "exp" }, `Model average ${expVal}`),
       h("div", { className: "muted" },
-        `${Math.round(pModal * 100)}% a PSA ${gInt} \u00b7 ${Math.round(Math.min(1, pWithin1) * 100)}% within one grade of it`
-        + (card.scan_grade ? ` \u00b7 scan ceiling ${card.scan_grade}` : ""))));
+        `${Math.round(pModal * 100)}% at grade ${gInt} \u00b7 ${Math.round(Math.min(1, pWithin1) * 100)}% within one grade`)));
 
   const bars = h("div", { className: "ai-bars" }, ...pVals.map((p, idx) => {
     const g = idx + 1;
     const pct = Math.round(p * 100);
     const barH = p > 0 ? Math.max(4, Math.round((p / maxP) * 100)) : 0;
-    const cls = "ai-col" + (g === gInt ? " modal" : g >= 9 ? " upside" : "");
+    const cls = "ai-col" + (g === gInt ? " modal" : "");
     return h("div", { className: cls, title: `PSA ${g}: ${(p * 100).toFixed(1)}%` },
-      h("span", { className: "ai-pct" }, pct > 0 ? `${pct}%` : (p >= 0.003 ? "<1%" : "\u00b7")),
+      h("span", { className: "ai-pct" }, pct > 0 ? `${pct}%` : (p > 0 ? "<1%" : "\u00b7")),
       h("div", { className: "ai-track" }, h("div", { className: "ai-fill", style: `height:${barH}%` })),
       h("span", { className: "ai-g" }, String(g)));
   }));
 
   const ev = card.ai_ev;
-  const evNode = ev ? h("div", { className: "ai-ev" },
+  const evNode = ev && amount(card.price_ungraded) > 0 ? h("div", { className: "ai-ev" },
     h("div", { className: "ai-ev-item" },
       h("div", { className: "k" }, "Expected graded value"),
       h("div", { className: "v" }, money(ev.expected_value))),
@@ -749,7 +736,7 @@ function renderAiPanel(card) {
       h("div", { className: "muted" }, `Exact price coverage ${Math.round(ev.p_covered * 100)}%` +
         (ev.p_covered < .9995 ? ". Missing grades use lower-grade or raw prices." : "")),
       h("div", { className: "v" }, `${ev.p_covered >= .9995 ? Math.round(ev.p_profitable * 100) + "%" : "Unknown"} / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
-    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "With graded prices for this card (PSA 6 to 10, below), this also says what grading it is expected to earn.");
+    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "Add raw and graded prices to estimate the gain after fees.");
 
   $("ai-panel").replaceChildren(head, hero, bars, evNode);
 }
@@ -764,7 +751,7 @@ function renderLadder(card) {
     const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
     let netText = "\u2014", netCls = "";
     if (raw) netText = card.value ? `My ${moneyShort(card.value)}` : (price ? "Baseline" : "No raw");
-    else if (net !== null) {
+    else if (net !== null && amount(card.price_ungraded) > 0) {
       netText = (net > 0 ? "+" : "") + moneyShort(net) + " net";
       netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
     }
@@ -796,7 +783,12 @@ function renderLadder(card) {
       h("span", { className: "icard-title" }, "What it sells for, grade by grade"),
       h("span", { className: "muted num", style: "font-size:12px" }, `Net after ${moneyShort(settings.fee || 0)} fee`)),
     h("div", { className: "ladder-grid" }, rungs),
-    lookup);
+    lookup, reviewButton("Edit prices", () => {
+      $("edit-details").open = true;
+      const field = $("f_price_" + (amount(card.price_ungraded) > 0 ? "psa8" : "ungraded"));
+      field.scrollIntoView({block: "center"});
+      field.focus({preventScroll: true});
+    }));
 }
 
 function fillDetail(fields) {
@@ -823,6 +815,8 @@ function fillDetail(fields) {
 
   // the two sides of the card (the images are not made again at every poll)
   renderInspection(card);
+
+  renderCardReview(card);
 
   // Quick Triage Bar
   const curTriage = card.triage || "";
@@ -859,7 +853,7 @@ function fillDetail(fields) {
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
     (card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
-        ? `Lower of centring (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
+        ? `Lower of centering (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
       + "Found: " + scanLimits(card) + (cornersSeen(card) ? " (" + cornersSeen(card) + ")" : "") + ". A scan cannot show surface gloss or fine scratches.")
       : h("div", { className: "notice warn" }, h("b", {}, "From the scan: not measured. "),
         notMeasured(card)[0].toUpperCase() + notMeasured(card).slice(1) + "."
@@ -869,20 +863,21 @@ function fillDetail(fields) {
       h("button", { className: "small", onclick: editCard }, "Edit details")) : "",
     card.status === "needs_review" && card.note ? h("div", { className: "notice warn" },
       card.note === "no back image" ? "Front only. Check the back in person before deciding on a grade." : "Scan: " + card.note) : "",
-    worthGrading(card) ? h("div", { className: "notice good" }, `Worth grading if PSA ${card.judged_grade}: est. +${money(gain(card))} after fee.`
+    !card.review_summary && worthGrading(card) ? h("div", { className: "notice good" }, `Worth grading if PSA ${card.judged_grade}: est. +${money(gain(card))} after fee.`
       + (card.price_ungraded ? "" : " (No ungraded price on file.)")
       + (card.scan_grade ? " Inspect edges and surface in hand before submitting." : " Its scan says nothing of its condition: look at it in hand.")) : "",
-    longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
+    !card.review_summary && longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
-    card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
+    !card.review_summary && card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
     closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the other long edge first"
       + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as && !hasVisualDup ? sameNotice(card) : "");
 
   $("grades").replaceChildren(...Array.from({ length: 10 }, (_, i) => String(i + 1)).map(grade =>
-    h("button", { type: "button", className: card.own_grade === grade ? "on" : "", onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
-    h("button", { type: "button", title: "Remove my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "\u2013"));
+    h("button", { type: "button", className: card.own_grade === grade ? "on" : "", ariaPressed: String(card.own_grade === grade),
+      ariaLabel: "My grade " + grade, onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
+    h("button", { type: "button", title: "Remove my grade", ariaLabel: "Clear my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "\u2013"));
 
   for (const input of document.querySelectorAll("#detail [data-field]"))
     if (fields || document.activeElement !== input) input.value = editValue(card, input.dataset.field);
@@ -1064,8 +1059,10 @@ async function rotate(side, degrees) {
 }
 async function remeasureCard() {
   const cardId = selected;
-  if (!cardId) return;
+  if (!cardId || $("remeasure").disabled) return;
   $("remeasure").disabled = true;
+  const quick = $("condition-overview").querySelector("[data-measure]");
+  if (quick) { quick.disabled = true; quick.textContent = "Measuring…"; }
   try {
     const card = await api(`/api/card/${encodeURIComponent(cardId)}/measure`, {});
     turns[cardId] = (turns[cardId] || 0) + 1;
@@ -1074,23 +1071,29 @@ async function remeasureCard() {
     clearCardInspectCaches(cardId);
     replaceCard(card);
     if (isRescan(card) || state.cards.some(other => other.same_as === cardId && isRescan(other))) await refresh();
-    toast("Condition re-measured");
+    if (selected === cardId) showEditStatus(cardId, "Measured");
+    else toast("Condition re-measured");
   } catch (error) { toast(error.message); }
-  finally { $("remeasure").disabled = false; }
+  finally {
+    $("remeasure").disabled = false;
+    if (quick) { quick.disabled = false; quick.textContent = "Measure scans"; }
+  }
 }
 async function aiGradeCurrentCard() {
   const cardId = selected;
   if (!cardId || aiGradingCard) return;
   aiGradingCard = true;
+  renderCardReview(current());
   if ($("aigrade-card")) $("aigrade-card").disabled = true;
   try {
     const card = await api(`/api/card/${encodeURIComponent(cardId)}/ai_grade`, {});
     replaceCard(card);
-    toast(`AI grade: PSA ${card.ai_grade} (${card.ai_expected} expected)`);
+    if (selected === cardId) showEditStatus(cardId, "AI estimate " + card.ai_grade);
+    else toast((nice(card.player) || cardId) + " · AI estimate " + card.ai_grade);
   } catch (error) { toast(error.message); }
   finally {
     aiGradingCard = false;
-    if (selected === cardId) fillDetail(false);
+    if (current()) fillDetail(false);
   }
 }
 

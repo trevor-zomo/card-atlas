@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/static/severity.css">
   <link rel="stylesheet" href="/static/precision.css">
   <link rel="stylesheet" href="/static/recovery.css">
+  <link rel="stylesheet" href="/static/review.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -89,6 +90,11 @@
         </div>
 
         <div id="from-photos">
+          <div id="photo-rescan" hidden>
+            <label class="check"><input type="checkbox" id="photo-second">
+              <span>Second look for an existing card<small id="photo-rescan-note"></small></span>
+            </label>
+          </div>
           <input id="front-files" type="file" accept="image/jpeg,image/png" multiple hidden>
           <input id="back-file" type="file" accept="image/jpeg,image/png" hidden>
           <div id="photo-drop">
@@ -518,22 +524,15 @@
         <div class="showcase">
           <div class="stage-bar" id="stage-bar"></div>
           <div class="sides" id="sides"></div>
+          <div id="scan-tools"></div>
           <div id="boundary-info" role="status" hidden></div>
         </div>
-
-        <div class="icard" id="loupe-panel" hidden>
-          <div class="icard-head">
-            <div>
-              <span class="icard-title">Corners, up close</span>
-              <span id="loupe-meta" class="muted" style="font-size:12px;margin-left:8px"></span>
-            </div>
-            <div class="seg" id="loupe-toggle" role="group" aria-label="Loupe side"></div>
-          </div>
-          <div class="loupe-grid" id="loupe-grid"></div>
-        </div>
+        <section class="icard" id="findings-panel" aria-label="Scan findings" hidden></section>
       </div>
 
       <div class="detail-info">
+        <section class="icard" id="review-summary" aria-label="Grade and value"></section>
+        <section class="icard" id="condition-overview" aria-label="Condition breakdown"></section>
         <div class="icard triage-bar">
           <div class="triage-head">
             <span class="icard-title">Grading decision</span>
@@ -542,31 +541,49 @@
             </label>
           </div>
           <div class="triage-btns" id="triagebar"></div>
+          <div class="review-actions">
+            <button type="button" id="compare-card" class="small">Compare cards</button>
+            <button type="button" id="rescan-card" class="small">Prepare rescan</button>
+          </div>
           <p class="queue-help">The PSA queue is a shortlist. Adding a card here doesn’t submit it to PSA.</p>
           <div class="kbd-hints muted">Keys <kbd>E</kbd> evaluate &middot; <kbd>S</kbd> PSA queue &middot; <kbd>P</kbd> pass &middot; <kbd>C</kbd> centering &middot; <kbd>B</kbd> boundaries &middot; <kbd>F</kbd> flip side &middot; <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> browse</div>
         </div>
 
         <div class="icard dup-compare" id="dup-compare" hidden></div>
 
-        <div class="icard grade-review" id="grade-review" hidden></div>
+        <div class="icard" id="loupe-panel" hidden>
+          <div class="icard-head">
+            <span class="icard-title">Corners, up close</span>
+            <div class="seg" id="loupe-toggle" role="group" aria-label="Loupe side"></div>
+          </div>
+          <div class="loupe-grid" id="loupe-grid"></div>
+          <div id="loupe-meta" class="muted"></div>
+        </div>
+        <details class="review-fold" id="grade-details">
+          <summary>Grade details and confidence</summary>
+          <div class="icard grade-review" id="grade-review" hidden></div>
+          <div class="icard" id="ai-panel"></div>
+        </details>
+        <details class="review-fold" id="price-details">
+          <summary>All prices and grading fees</summary>
+          <div class="icard" id="ladder-panel"></div>
+        </details>
+        <details class="review-fold" id="centering-details">
+          <summary>Centering measurements</summary>
+          <div class="icard" id="centering-panel"></div>
+        </details>
 
-        <div class="icard" id="ai-panel"></div>
-
-        <div class="icard" id="ladder-panel"></div>
-
-        <div class="icard" id="centering-panel"></div>
-
-        <div class="facts" id="facts"></div>
-        <div id="notices"></div>
-
-        <div class="icard">
+        <div class="icard" id="owner-panel">
           <div class="icard-head" style="margin-bottom:8px">
             <span class="icard-title">My own grade</span>
             <span class="muted" style="font-size:11.5px">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
           </div>
           <div class="grades" id="grades"></div>
+          <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
         </div>
 
+        <div class="facts" id="facts"></div>
+        <div id="notices"></div>
         <details class="edit-drawer" id="edit-details">
           <summary>Edit card details &amp; prices</summary>
           <div class="edit-body">
@@ -616,6 +633,59 @@
     </div>
   </div>
 </section>
+
+<dialog id="finding-detail" class="review-dialog" aria-labelledby="finding-title">
+  <div class="review-dialog-head">
+    <div><div id="finding-context" class="muted"></div><h2 id="finding-title"></h2></div>
+    <button id="finding-close" class="small" type="button">Close</button>
+  </div>
+  <div class="magnifier"><canvas id="finding-crop" role="img"></canvas></div>
+  <div class="review-controls">
+    <button class="small" id="finding-guide" type="button" aria-pressed="true">Guide</button>
+    <button class="small" id="finding-zoom" type="button">Zoom in</button>
+    <button class="small" id="finding-prev" type="button" aria-label="Previous finding">←</button>
+    <button class="small" id="finding-next" type="button" aria-label="Next finding">→</button>
+  </div>
+  <div id="finding-explanation" aria-live="polite"></div>
+  <label for="finding-decision">Your assessment</label>
+  <select id="finding-decision">
+    <option value="">Unreviewed</option>
+    <option value="confirmed">I agree with this finding</option>
+    <option value="clear">No damage here</option>
+    <option value="print">Part of the print</option>
+    <option value="scan">Scanner artifact</option>
+    <option value="wear">Visible wear</option>
+    <option value="scratch">Scratch</option>
+    <option value="crease">Crease</option>
+  </select>
+  <div id="finding-save" role="status"></div>
+  <p class="review-note">This label stays with this scan. The measured limit and AI estimate stay separate. Use My own grade to change the value comparison.</p>
+</dialog>
+
+<dialog id="compare-dialog" class="review-dialog" aria-labelledby="compare-title">
+  <div class="review-dialog-head">
+    <h2 id="compare-title">Compare cards</h2>
+    <button type="button" class="small" id="compare-close">Close</button>
+  </div>
+  <input type="search" id="compare-search" placeholder="Player, #number, box…" aria-label="Find a card to compare">
+  <select id="compare-choice" aria-label="Comparison card"></select>
+  <div id="compare-result" aria-live="polite"></div>
+</dialog>
+
+<dialog id="rescan-dialog" class="review-dialog" aria-labelledby="rescan-title">
+  <div class="review-dialog-head">
+    <h2 id="rescan-title">Prepare a second scan</h2>
+    <button type="button" class="small" id="rescan-close">Cancel</button>
+  </div>
+  <p id="rescan-copy"></p>
+  <p>Include both sides and leave a little background around every edge. With a scanner, use 600 dpi and feed the opposite long edge first. Check the match after identification.</p>
+  <div class="review-actions">
+    <button type="button" id="rescan-photos" class="primary">Choose photos</button>
+    <button type="button" id="rescan-feeder">Set up scanner</button>
+    <button type="button" id="rescan-folder">Import folder</button>
+  </div>
+  <p class="review-note" id="rescan-draft" hidden>Finish or clear the current upload in Add cards first. Your selection is still there.</p>
+</dialog>
 
 <dialog id="missing">
   <h2 id="missingtitle" style="margin:0;font-size:15.5px"></h2>
@@ -736,6 +806,7 @@
 <script src="/static/js/home.js"></script>
 <script src="/static/js/views.js"></script>
 <script src="/static/js/detail.js"></script>
+<script src="/static/js/review.js"></script>
 <script src="/static/js/duplex.js"></script>
 <script src="/static/js/precision.js"></script>
 <script src="/static/js/recovery.js"></script>

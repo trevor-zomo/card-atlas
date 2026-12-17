@@ -61,6 +61,7 @@ function gateIntake() {
   for (const source of sources) $("source-" + source).disabled = submitting;
   // A draft belongs to its upload until the server finishes cropping it.
   const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
+  $("photo-second").disabled = !!locked;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
   const hint = submitting ? "Sending to your library…"
     : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
@@ -120,6 +121,10 @@ function setPhotos(next) {
   for (const url of previewUrls) URL.revokeObjectURL(url);
   previewUrls = [];
   const count = photos.length;
+  if (!count) {
+    $("photo-second").checked = false;
+    $("photo-rescan").hidden = true;
+  }
   $("photo-drop").hidden = count > 0;
   $("photo-review").hidden = !count;
   $("photo-count").textContent = cardsOf(count);
@@ -167,14 +172,15 @@ function readPhoto(file) {
 
 async function uploadPhotos(batch) {
   // Retrying the same selection after a lost response must not create another copy.
-  if (!uploadKey || uploadKey.batch !== batch) {
+  const second = $("photo-second").checked;
+  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
-    uploadKey = {batch, id};
+    uploadKey = {batch, id, second};
   }
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
-  return api("/api/upload", {batch, cards, upload_id: uploadKey.id, preserve_sides: true});
+  return api("/api/upload", {batch, cards, upload_id: uploadKey.id, preserve_sides: true, second_look: second});
 }
 
 function finishPhotos(job) {

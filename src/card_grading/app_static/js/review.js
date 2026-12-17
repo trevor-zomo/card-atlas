@@ -1,0 +1,459 @@
+// The saved judgment and the inspection of this particular scan are separate.
+// Looking at findings never changes a grade or a price.
+function resetCardReview() {
+  resetEvidence();
+  if (!selected) stageMode = "card";
+  for (const id of ["grade-details", "price-details", "centering-details"]) $(id).open = false;
+  for (const id of ["compare-dialog", "rescan-dialog"]) if ($(id).open) $(id).close();
+}
+
+function borderShare(card) {
+  const share = amount(card.border_marks);
+  return share == null || !Number.isFinite(share) ? "" : Math.round(100 * share) + "%";
+}
+
+function gradeSummary(card) {
+  return card.review_summary || {
+    source: card.own_grade ? "owner" : card.ai_grade ? "ai" : card.scan_grade ? "scan" : "none",
+    grade: card.own_grade || card.ai_grade || card.scan_grade || null,
+    recommendation: "Review before grading", reason: "Check the scans and available prices before deciding."
+  };
+}
+const gradeNames = {owner: "Your grade", ai: "AI estimate", scan: "Scan limit", none: "No grade yet"};
+const reviewPrice = price => amount(price) > 0 ? money(price) : "—";
+function modelRangeText(interval) {
+  if (!interval) return "";
+  const grades = interval.low === interval.high ? "Grade " + interval.low : "Grades " + interval.low + "–" + interval.high;
+  return grades + " · " + Math.round(interval.share * 100) + "% of model probability";
+}
+const reviewButton = (title, action, className = "small") =>
+  h("button", {type: "button", className, onclick: action}, title);
+
+function revealReview(id) {
+  const block = $(id);
+  if (block.tagName === "DETAILS") block.open = true;
+  block.scrollIntoView({block: "start"});
+  block.querySelector("summary, button:not(:disabled)")?.focus({preventScroll: true});
+}
+function inspectArea(mode, category = "all", preferredSide = "") {
+  const card = current();
+  if (!card) return;
+  const side = preferredSide && card[preferredSide + "_file"] ? preferredSide : loupeSide;
+  const already = stageMode === mode && side === loupeSide;
+  loupeSide = side;
+  setStageMode(mode);
+  if (mode === "findings" && activeEvidence) {
+    activeEvidence.category = category;
+    if (already && activeEvidence.report) drawFindings(activeEvidence);
+  }
+  $("stage-bar").closest(".showcase").scrollIntoView({block: "start"});
+  $("stage-" + mode).focus({preventScroll: true});
+}
+
+function renderCardReview(card) {
+  const summary = gradeSummary(card), r = card.grade_review || {};
+  const {grade, source, interval} = summary;
+  const explanation = source === "owner" ? "Used for the price comparison." :
+    source === "scan" ? "Highest grade the scan supports." :
+    source === "ai" ? modelRangeText(interval) || "Grade probabilities unavailable." : "Start with a condition check.";
+  const reference = [
+    source === "owner" && card.ai_grade && "AI estimate " + card.ai_grade,
+    source !== "scan" && card.scan_grade && "Scan limit " + card.scan_grade
+  ].filter(Boolean).join(" · ");
+  const canInspect = !!(card.front_file || card.back_file);
+  const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
+  const largePrices = quotes.some(([, value]) => reviewPrice(value).length > 7);
+  const heading = h("div", {className: "review-headline"},
+    h("div", {className: "review-score" + (!grade ? " pending" : "")},
+      h("strong", {}, grade ?? "—"), grade && h("span", {}, "/ 10")),
+    h("div", {className: "score-copy"}, h("h2", {}, gradeNames[source]),
+      h("p", {}, explanation), reference && h("p", {className: r.conflict ? "attention" : ""}, reference)),
+      reviewButton("Why?", () => revealReview("grade-details"), "small ghost"));
+  const hero = $("review-summary");
+  hero.replaceChildren(heading,
+    h("div", {className: "review-advice"},
+      h("h3", {}, summary.recommendation), h("p", {}, summary.reason)),
+    h("dl", {className: "review-quotes" + (largePrices ? " large" : "")},
+      ...quotes.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, reviewPrice(value))))),
+    h("div", {className: "review-quote-links"},
+      h("span", {className: "muted"}, amount(card.value) > 0 ? "Your value " + money(card.value) :
+        quotes.some(([, value]) => !(amount(value) > 0))
+        ? "— Price unavailable" : "Guide prices"),
+      reviewButton("All prices", () => revealReview("price-details"), "small ghost")));
+  const area = (label, value, open, key) => {
+    const button = reviewButton("", open, "condition-link");
+    button.dataset.area = key;
+    button.disabled = !canInspect || key === "centering" && !card.front_file;
+    button.replaceChildren(h("span", {}, label), h("strong", {}, value), h("span", {ariaHidden: "true"}, "›"));
+    return button;
+  };
+  const ratios = [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" · ");
+  const cornerText = card.corners_seen !== "" && card.corners_seen != null
+    ? card.corners_seen + "/4 front" + (card.corner_wear ? " · " + card.corner_wear + " mm max" : "")
+    : "Check tips";
+  const reason = r.limiter || card.condition_note || "Measure both scans to check the corners, edges and centering.";
+  const actions = h("div", {className: "review-actions"});
+  if (canInspect) actions.append(reviewButton("See findings", () => inspectArea("findings"), "small primary"));
+  if (card.front_file && (r.action === "measure" || !card.scan_grade && !card.condition_note)) {
+    const button = reviewButton("Measure scans", remeasureCard);
+    button.dataset.measure = "true";
+    actions.append(button);
+  } else if (card.front_file && !card.ai_grade && state.grader?.reachable !== false) {
+    const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
+    button.disabled = aiGradingCard;
+    actions.append(button);
+  } else actions.append(reviewButton("Set my grade", () => revealReview("owner-panel")));
+  const confidence = r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
+  $("condition-overview").replaceChildren(
+    h("div", {className: "icard-head"}, h("h3", {}, "Condition"), h("span", {className: "confidence-note"}, confidence)),
+    h("p", {className: "review-limit"}, reason),
+    r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
+    h("div", {className: "condition-links"},
+      area("Centering", ratios || "Check borders", () => inspectArea("centering"), "centering"),
+      area("Corners", cornerText, () => inspectArea("findings", "corners", "front"), "corners"),
+      area("Edges", borderShare(card) ? borderShare(card) + " max border marks" : "Check edges",
+        () => inspectArea("findings", "edges", "front"), "edges"),
+      area("Surface", "Check under light", () => inspectArea("findings", "surface", "front"), "surface")),
+    actions);
+  $("compare-card").disabled = !state.cards.some(c => c.card_id !== card.card_id);
+  $("rescan-card").disabled = !card.batch;
+}
+
+function compareName(card) {
+  return [nice(card.player), card.year, nice(card.brand), card.card_number && "#" + card.card_number,
+    card.card_id].filter(Boolean).join(" · ");
+}
+function compareDisplay() {
+  const card = current(), target = state.cards.find(c => c.card_id === $("compare-choice").value);
+  if (!target || !card) {
+    $("compare-result").replaceChildren(h("p", {className: "muted"}, "No other cards match this search."));
+    return;
+  }
+  const pair = [card, target];
+  const picture = c => {
+    const face = c.front_file ? "front" : "back";
+    return h("div", {className: "comparison-art"},
+      c[face + "_file"] ? h("button", {type: "button", ariaLabel: "Enlarge " + compareName(c),
+        onclick: () => openLightbox(imageUrl(c, face), compareName(c))},
+        h("img", {src: imageUrl(c, face, 490), alt: compareName(c)})) : h("p", {}, "No scan"),
+      h("strong", {}, nice(c.player) || c.card_id),
+      h("small", {className: "muted"}, [c.year, nice(c.brand), c.card_number && "#" + c.card_number].filter(Boolean).join(" ")));
+  };
+  const row = (title, get) => h("tr", {}, h("th", {scope: "row"}, title), ...pair.map(c => h("td", {}, get(c) || "—")));
+  $("compare-result").replaceChildren(h("div", {className: "comparison-pair"}, ...pair.map(picture)),
+    h("table", {ariaLabel: "Card measurements and prices"},
+      h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Card"), ...pair.map(c => h("th", {scope: "col"}, c.card_id)))),
+      h("tbody", {}, row("Your grade", c => c.own_grade), row("AI estimate", c => c.ai_grade),
+        row("Scan limit", c => c.scan_grade), row("Left / right", c => c.centering_left_right),
+        row("Top / bottom", c => c.centering_top_bottom), row("Max wear", c => c.corner_wear && c.corner_wear + " mm"),
+        row("Raw", c => reviewPrice(c.price_ungraded)), ...[8,9,10].map(g => row("PSA " + g, c => reviewPrice(c["price_psa" + g]))))));
+}
+function compareChoices() {
+  const card = current(), query = $("compare-search").value.trim().toLowerCase().split(/\s+/);
+  const candidates = state.cards.filter(c => c.card_id !== card.card_id &&
+    query.every(term => term.startsWith("#") ? String(c.card_number).replace(/^#/, "").toLowerCase() === term.slice(1)
+      : compareName(c).toLowerCase().includes(term)));
+  const rank = c => card.same_as === c.card_id || c.same_as === card.card_id ? 0
+    : card.card_code && c.card_code === card.card_code ? 1 : c.batch === card.batch ? 2 : 3;
+  candidates.sort((a,b) => rank(a) - rank(b));
+  $("compare-choice").replaceChildren(...candidates.map(c => h("option", {value: c.card_id}, compareName(c))));
+  $("compare-choice").disabled = !candidates.length;
+  compareDisplay();
+}
+$("compare-card").onclick = () => {
+  $("compare-search").value = "";
+  compareChoices();
+  $("compare-dialog").showModal();
+};
+$("compare-search").oninput = compareChoices;
+$("compare-choice").onchange = compareDisplay;
+$("compare-close").onclick = () => $("compare-dialog").close();
+
+$("rescan-card").onclick = () => {
+  const card = current();
+  if (!card) return;
+  $("rescan-copy").textContent = "Find " + (nice(card.player) || card.card_id) + " in " + card.batch +
+    (place(card) ? " · " + place(card) : "") + ". Keep the original scan for comparison.";
+  $("rescan-feeder").hidden = !state.scanner;
+  const draft = submitting || photos.length > 0;
+  $("rescan-draft").hidden = !draft;
+  for (const kind of ["photos", "feeder", "folder"]) $("rescan-" + kind).disabled = draft;
+  $("rescan-dialog").showModal();
+};
+function prepareRescan(source) {
+  const card = current();
+  if (!card || submitting || photos.length) return;
+  closeDetail();
+  showTab("scan");
+  chooseSource(source);
+  $("batch").value = card.batch;
+  validateBox();
+  if (source === "photos") {
+    $("photo-second").checked = true;
+    $("photo-rescan").hidden = false;
+    $("photo-rescan-note").textContent = "Choose only new photos of " + (nice(card.player) || card.card_id) +
+      ". The library checks the match after identification.";
+  } else {
+    $("second").checked = true;
+    $("single").checked = false;
+  }
+  if (source === "feeder") {
+    $("scanoptions").open = true;
+    $("resolution").value = "600";
+  }
+  updateScanMode();
+  $({folder:"folder", feeder:"resolution", photos:"choose-photos"}[source]).focus();
+}
+$("rescan-photos").onclick = () => prepareRescan("photos");
+$("rescan-feeder").onclick = () => prepareRescan("feeder");
+$("rescan-folder").onclick = () => prepareRescan("folder");
+$("rescan-close").onclick = () => $("rescan-dialog").close();
+
+// Only the open face owns the active report. Changes of card, side or image
+// invalidate late responses, including a crop that is still decoding.
+let activeEvidence = null;
+const findingNames = {all: "All", corners: "Corners", edges: "Edges", surface: "Surface"};
+const reviewLabels = {confirmed: "Confirmed", clear: "No damage", print: "Printed detail", scan: "Scan artifact",
+  wear: "Wear", scratch: "Scratch", crease: "Crease"};
+function resetEvidence() {
+  if ($("finding-detail").open) $("finding-detail").close();
+  activeEvidence?.observer?.disconnect();
+  activeEvidence?.layer?.remove();
+  activeEvidence = null;
+  $("findings-panel").hidden = true;
+  $("findings-panel").replaceChildren();
+}
+function findingUrl(session) {
+  return "/api/card/" + encodeURIComponent(session.card.card_id) + "/evidence";
+}
+async function loadFindings(card, side, figure, category = "all") {
+  resetEvidence();
+  const session = {card, side, figure, category, saving: false};
+  activeEvidence = session;
+  const panel = $("findings-panel");
+  panel.hidden = false;
+  panel.replaceChildren(h("p", {role: "status"}, "Checking the " + side + " scan…"));
+  try {
+    const report = await api(findingUrl(session) + "?side=" + side);
+    if (session !== activeEvidence) return;
+    if (report.side !== side) throw new Error("Scan side changed");
+    // Use the exact file that was inspected, including for the magnifier.
+    const image = new Image();
+    image.src = imageUrl(card, side) + "&sha256=" + report.image_sha256;
+    await image.decode();
+    if (session !== activeEvidence) return;
+    if (image.naturalWidth !== report.width || image.naturalHeight !== report.height)
+      throw new Error("Scan dimensions changed");
+    session.report = report;
+    session.image = image;
+    image.alt = nice(card.player) + " · " + side + " scan";
+    const wrap = figure.querySelector(".scan-wrap");
+    wrap.replaceChildren(image);
+    wrap.onclick = () => openLightbox(image.src, image.alt);
+    if (typeof ResizeObserver !== "undefined") {
+      session.observer = new ResizeObserver(() => positionMarkers(session));
+      session.observer.observe(figure);
+    }
+    drawFindings(session);
+  } catch (error) {
+    if (activeEvidence !== session) return;
+    panel.replaceChildren(h("p", {role: "alert"}, "Couldn’t load this scan’s findings. ",
+      reviewButton("Retry", () => loadFindings(card, side, figure, session.category))));
+  }
+}
+
+function drawFindings(session) {
+  if (session !== activeEvidence) return;
+  const {report, side, figure, category, card} = session;
+  const panel = $("findings-panel");
+  const list = report.findings.filter(f => category === "all" || f.category === category);
+  session.visible = list;
+  const reviewed = report.findings.filter(f => report.decisions[f.id]).length;
+  const header = h("div", {className: "icard-head"},
+    h("h3", {}, nice(side) + " findings"),
+    h("span", {className: "muted"}, reviewed + " of " + report.findings.length + " reviewed"));
+  const chooser = h("div", {className: "finding-filters", role: "group", ariaLabel: "Filter findings"},
+    ...Object.entries(findingNames).map(([key, label]) => {
+      const button = reviewButton(label, () => {
+        session.category = key;
+        drawFindings(session);
+        $("findings-panel").querySelector('[data-kind="' + key + '"]').focus({preventScroll: true});
+      });
+      button.dataset.kind = key;
+      button.setAttribute("aria-pressed", String(key === category));
+      return button;
+    }));
+  const other = side === "front" ? "back" : "front";
+  const opposite = report.other_limited && card[other + "_file"]
+    ? reviewButton("View limiting " + other + " scan", () => setLoupeSide(other)) : null;
+  const centering = report.centering_limited && side === "front"
+    ? reviewButton("See limiting centering", () => inspectArea("centering")) : null;
+  const discrepancy = report.ceiling != null && Number(card.scan_grade || 0) !== report.ceiling;
+  const note = discrepancy
+    ? "This capture supports up to " + report.ceiling + ". Saved measurements can include earlier scans."
+    : "Select a number to magnify the original pixels.";
+  const menu = h("div", {className: "finding-list"});
+  session.layer?.remove();
+  session.layer = h("div", {className: "marker-layer"});
+  figure.append(session.layer);
+  session.markers = list.map((finding, i) => {
+    const assessment = report.decisions[finding.id];
+    const select = () => openFinding(session, i);
+    const marker = reviewButton(String(i + 1), select, "finding-pin");
+    marker.setAttribute("aria-label", "Inspect " + (i + 1) + ". " + finding.title);
+    const status = assessment ? reviewLabels[assessment] : finding.limited ? "Limits grade" :
+      finding.confidence ? "Measured" : "Check in hand";
+    const row = reviewButton("", select, "finding-row");
+    row.replaceChildren(h("span", {className: "marker-number"}, String(i + 1)), h("span", {}, finding.title),
+      h("small", {}, status), h("span", {ariaHidden: "true"}, "›"));
+    row.classList.toggle("limiting", !assessment && finding.limited);
+    const dismissed = ["clear", "scan", "print"].includes(assessment);
+    for (const node of [marker, row]) node.classList.toggle("dismissed", dismissed);
+    menu.append(row);
+    session.layer.append(marker);
+    return marker;
+  });
+  const empty = category === "surface" ? side === "back" ? "Surface cues are checked on the front. Inspect the back in hand."
+    : "No surface cue to magnify. Gloss and fine scratches need angled light." :
+    category === "edges" && !report.edges_seen ? "No edge color measurements on this side. Check the cut edges in hand." :
+    category === "corners" && !report.corners_seen ? "No corner tips could be measured. Try a scan with more background." :
+    "No marked areas here. A scan can miss subtle damage.";
+  panel.replaceChildren(header, chooser, h("p", {className: "review-note", role: "status"}, list.length ? note : empty),
+    ...(list.length ? [menu] : []), ...[opposite, centering].filter(Boolean));
+  positionMarkers(session);
+}
+
+// Keep touch targets separate, with a leader back to the measured pixel.
+function positionMarkers(session) {
+  if (activeEvidence !== session || !session.layer) return;
+  const {report, layer, markers, visible} = session;
+  const w = layer.clientWidth, hgt = layer.clientHeight;
+  if (!(w && hgt)) return;
+  layer.querySelector("svg")?.remove();
+  const svg = svgEl("svg", {viewBox: "0 0 " + w + " " + hgt, "aria-hidden": "true"});
+  const point = ([x,y]) => [x * w / report.width, y * hgt / report.height];
+  const placed = [];
+  function position(x, y) {
+    for (let radius = 0; radius <= Math.max(w, hgt); radius += 33) {
+      const count = Math.max(1, Math.ceil(2 * Math.PI * radius / 26));
+      for (let i = 0; i < count; i++) {
+        const angle = i * Math.PI * 2 / count;
+        const px = Math.max(16, Math.min(w - 16, x + radius * Math.cos(angle)));
+        const py = Math.max(16, Math.min(hgt - 16, y + radius * Math.sin(angle)));
+        if (placed.every(([u,v]) => Math.hypot(u - px, v - py) >= 32)) return [px,py];
+      }
+    }
+    return [x,y];
+  }
+  markers.forEach((marker, index) => {
+    const finding = visible[index];
+    const [x,y] = point(finding.point), [u,v] = position(x,y);
+    placed.push([u,v]);
+    marker.style.left = u + "px";
+    marker.style.top = v + "px";
+    if (finding.path.length) svg.append(svgEl("polyline", {points: finding.path.map(point).join(" ")}));
+    svg.append(svgEl("line", {x1:x, y1:y, x2:u, y2:v}), svgEl("circle", {cx:x, cy:y, r:4}));
+  });
+  layer.prepend(svg);
+}
+
+function openFinding(session, index) {
+  if (session !== activeEvidence || session.saving) return;
+  session.index = index;
+  session.magnified = false;
+  session.guide = true;
+  const dialog = $("finding-detail");
+  if (!dialog.open) dialog.showModal();
+  const finding = session.visible[index];
+  $("finding-context").textContent = nice(session.side) + " · " + (index + 1) + " of " + session.visible.length;
+  $("finding-title").textContent = finding.title;
+  $("finding-prev").disabled = index === 0;
+  $("finding-next").disabled = index === session.visible.length - 1;
+  $("finding-explanation").replaceChildren(
+    h("strong", {}, finding.confidence ? nice(finding.confidence) + " measurement confidence" : "Check in hand"),
+    h("p", {}, finding.detail), h("p", {className: "finding-impact"}, finding.impact));
+  const decision = session.report.decisions[finding.id] || "";
+  $("finding-decision").value = decision;
+  $("finding-decision").disabled = false;
+  $("finding-save").textContent = decision ? "Saved for this scan" : "";
+  drawCrop();
+}
+
+function drawCrop() {
+  const session = activeEvidence;
+  if (!$("finding-detail").open || !session?.report) return;
+  const {index, visible, image, guide, magnified, report} = session;
+  const finding = visible[index], [x,y] = finding.point;
+  const canvas = $("finding-crop"), ctx = canvas.getContext("2d");
+  const w = canvas.width = Math.max(200, Math.round(canvas.clientWidth * 2));
+  const hgt = canvas.height = Math.max(160, Math.round(canvas.clientHeight * 2));
+  canvas.setAttribute("aria-label", "Magnified " + session.side + " · " + finding.title);
+  const xs = [x, ...finding.path.map(p => p[0])], ys = [y, ...finding.path.map(p => p[1])];
+  const span = Math.max(35, (Math.min(report.width, report.height) * .16), (Math.max(...xs) - Math.min(...xs)) * 1.24,
+    (Math.max(...ys) - Math.min(...ys)) * w / hgt * 1.24) / (magnified ? 2.5 : 1);
+  const scale = w / span;
+  const sx = Math.max(-span * .08, Math.min(x - span / 2, report.width - .92 * span));
+  const sy = Math.max(-hgt * .08 / scale, Math.min(y - hgt / (2 * scale), report.height - .92 * hgt / scale));
+  const screen = p => [(p[0]-sx)*scale, (p[1]-sy)*scale];
+  ctx.imageSmoothingEnabled = !magnified;
+  ctx.drawImage(image, -sx * scale, -sy * scale, report.width * scale, report.height * scale);
+  if (guide) {
+    ctx.beginPath();
+    if (finding.path.length) {
+      finding.path.forEach((p,i) => i ? ctx.lineTo(...screen(p)) : ctx.moveTo(...screen(p)));
+    } else {
+      const [px,py] = screen(finding.point);
+      ctx.arc(px, py, Math.min(w, hgt) * .115, 0, 2 * Math.PI);
+    }
+    ctx.lineWidth = 8; ctx.strokeStyle = "rgba(21,22,31,.8)"; ctx.stroke();
+    ctx.lineWidth = 4; ctx.strokeStyle = "#fff"; ctx.setLineDash([10,6]); ctx.stroke();
+  }
+  $("finding-guide").setAttribute("aria-pressed", String(guide));
+  $("finding-guide").textContent = guide ? "Hide guide" : "Show guide";
+  $("finding-zoom").textContent = magnified ? "Zoom out" : "Zoom in";
+}
+
+async function saveFinding(session, decision) {
+  if (session !== activeEvidence || session.saving) return;
+  const {report, index, visible} = session;
+  const finding = visible[index];
+  const field = $("finding-decision"), note = $("finding-save");
+  session.saving = true;
+  field.disabled = $("finding-prev").disabled = $("finding-next").disabled = true;
+  note.textContent = "Saving…";
+  try {
+    const saved = await api(findingUrl(session), {
+      side: session.side, image_sha256: report.image_sha256, revision: report.revision, finding_id: finding.id, decision
+    });
+    if (session !== activeEvidence) return;
+    Object.assign(report, saved);
+    drawFindings(session);
+    note.textContent = decision ? "Saved for this scan" : "Review cleared";
+  } catch (error) {
+    if (session !== activeEvidence) return;
+    field.value = report.decisions[finding.id] || "";
+    note.replaceChildren(h("span", {role: "alert"}, error.message + " "),
+      reviewButton("Retry", () => saveFinding(session, decision)),
+      reviewButton("Reload findings", () => loadFindings(session.card, session.side, session.figure, session.category)));
+    if (!$("finding-detail").open) toast("Review could not be saved. Reopen the finding to try again.");
+  } finally {
+    session.saving = false;
+    if (session === activeEvidence) {
+      field.disabled = false;
+      $("finding-prev").disabled = index === 0;
+      $("finding-next").disabled = index === visible.length - 1;
+    }
+  }
+}
+
+$("finding-close").onclick = () => $("finding-detail").close();
+$("finding-detail").addEventListener("close", () => {
+  if (activeEvidence?.markers && activeEvidence.index != null)
+    activeEvidence.markers[activeEvidence.index]?.focus({preventScroll: true});
+});
+$("finding-prev").onclick = () => openFinding(activeEvidence, activeEvidence.index - 1);
+$("finding-next").onclick = () => openFinding(activeEvidence, activeEvidence.index + 1);
+$("finding-zoom").onclick = () => { activeEvidence.magnified = !activeEvidence.magnified; drawCrop(); };
+$("finding-guide").onclick = () => { activeEvidence.guide = !activeEvidence.guide; drawCrop(); };
+$("finding-decision").onchange = event => saveFinding(activeEvidence, event.target.value);
+window.addEventListener("resize", drawCrop);

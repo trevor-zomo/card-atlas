@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
-//       [--boundary <responses.json>] [--inspection <history.json>]
+//       [--review] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -159,6 +159,46 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       return {number: find("Ryan #58"), suffix: find("#58a"), partial: find("58"),
         attention: find("", "attention"), unpriced: !valued(a), zero: valued({value:"0.00"})};
     })()`, page);
+  }
+  if (flags.includes("--review") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
+    const result = report.review = {posts: []};
+    run("selected = state.cards[0].card_id");
+    run('renderCardReview({...current(), review_summary: {source:"scan",grade:7,reason:"Check the corners."}})');
+    result.limit = words(getElementById("review-summary"));
+    run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
+    result.estimate = words(getElementById("review-summary"));
+    result.marks = run('borderShare({border_marks:"0.13"})');
+    const scan = {side:"front", width:400, height:600, image_sha256:"d".repeat(64), revision:"", decisions:{},
+      findings:[{id:"a".repeat(24), category:"corners", point:[20,30], path:[], title:"Top left", limited:true}]};
+    page.Image = class { naturalWidth=400; naturalHeight=600; async decode() {} };
+    const wrapper = element("scan-wrap");
+    page.figure = element("figure", {querySelector: () => wrapper});
+    let release;
+    const delay = new Promise(resolve => { release = resolve; });
+    page.fetch = async (url, options) => {
+      if (url.endsWith("side=back")) await delay;
+      if (options.method === "POST") {
+        const body = JSON.parse(options.body);
+        result.posts.push(body);
+        return {ok:true, json:async () => ({revision:"saved", decisions:body.decision ? {[body.finding_id]:body.decision} : {}})};
+      }
+      return {ok:true, json:async () => ({...scan, side:url.split("side=")[1]})};
+    };
+    const old = run('loadFindings(current(), "back", figure)');
+    await run('loadFindings(current(), "front", figure)');
+    release();
+    await old;
+    result.side = run('activeEvidence.report.side');
+    result.photo = wrapper.children[0].src;
+    run('openFinding(activeEvidence, 0)');
+    await run('saveFinding(activeEvidence, "print")');
+    result.saved = words(getElementById("findings-panel"));
+    await run('saveFinding(activeEvidence, "")');
+    result.cleared = words(getElementById("findings-panel"));
+    run('resetCardReview()');
+    result.closed = getElementById("findings-panel").hidden && run('activeEvidence === null');
   }
   if (flags.includes("--edits") && !errors.length) {
     const run = script => vm.runInContext(script, page);

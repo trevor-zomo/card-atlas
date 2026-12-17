@@ -393,7 +393,7 @@ for (const input of document.querySelectorAll("#detail [data-field]"))
   });
 
 document.addEventListener("keydown", event => {
-  if ($("boundary-workbench").open || $("sign-in").open) return;
+  if ($("boundary-workbench").open || $("sign-in").open || document.querySelector(".review-dialog[open]")) return;
   if ($("lightbox").open) {
     if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(lbZoom + 0.5); }
     else if (event.key === "-") { event.preventDefault(); setLightboxZoom(lbZoom - 0.5); }

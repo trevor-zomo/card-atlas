@@ -967,6 +967,7 @@ def test_static_assets_and_traversal_guard(server):
     for asset, mime in (
         ("/static/styles.css", "text/css"),
         ("/static/intake.css", "text/css"),
+        ("/static/review.css", "text/css"),
         ("/static/cards.svg", "image/svg+xml"),
         ("/static/js/intake.js", "application/javascript"),
         ("/static/severity.css", "text/css"),
@@ -979,6 +980,7 @@ def test_static_assets_and_traversal_guard(server):
         ("/static/js/home.js", "application/javascript"),
         ("/static/js/views.js", "application/javascript"),
         ("/static/js/detail.js", "application/javascript"),
+        ("/static/js/review.js", "application/javascript"),
         ("/static/js/duplex.js", "application/javascript"),
         ("/static/js/defects.js", "application/javascript"),
         ("/static/js/workbench.js", "application/javascript"),
@@ -1012,12 +1014,28 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     report = _load_page(server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
-                                 "js/duplex.js", "js/precision.js", "js/recovery.js", "js/severity.js", "js/defects.js",
+                                 "js/review.js", "js/duplex.js", "js/precision.js", "js/recovery.js",
+                                 "js/severity.js", "js/defects.js",
                                  "js/workbench.js", "js/calibration.js", "js/intake.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
+
+
+def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server, tmp_path):
+    report = _load_page(server, tmp_path, "--review")
+    assert not report["errors"]
+    review = report["review"]
+    assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
+    assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
+    assert review["marks"] == "13%"
+    assert review["side"] == "front" and review["photo"].endswith("&sha256=" + "d" * 64)
+    saved, cleared = review["posts"]
+    assert saved == dict(side="front", image_sha256="d" * 64, revision="", finding_id="a" * 24, decision="print")
+    assert cleared == saved | {"decision": "", "revision": "saved"}
+    assert "Printed detail" in review["saved"]
+    assert "Printed detail" not in review["cleared"] and "Limits grade" in review["cleared"] and review["closed"]
 
 
 def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):

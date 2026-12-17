@@ -86,14 +86,20 @@ def test_pricing_display_without_exact_prices():
     panel = source[source.index("function renderAiPanel("):source.index("function renderLadder(")]
     subprocess.run(["node"], input=panel + """
 const assert = require("node:assert/strict");
-const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String;
+const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String, amount = Number;
 let result;
 function h(tag, attrs, ...parts) { return parts.join(" "); }
 function $() { return {replaceChildren(...parts) { result = parts.join(" "); }}; }
 const card = {ai_grade:9, ai_prob_map:{"9":1}};
 renderAiPanel(card);
-assert.ok(result.includes("With graded prices"));
+assert.ok(result.includes("Add raw and graded prices"));
 card.ai_ev = {expected_net:70, expected_value:100, fee:20, p_profitable:1, p_covered:0, p_8_plus:1};
+renderAiPanel(card);
+assert.ok(!result.includes("Expected gain") && !result.includes("profit chance"));
+card.price_ungraded = "0.00";
+renderAiPanel(card);
+assert.ok(!result.includes("Expected gain") && !result.includes("profit chance"));
+card.price_ungraded = "10.00";
 renderAiPanel(card);
 assert.ok(result.includes("Exact price coverage 0%") && result.includes("Unknown / 100%"));
 card.ai_ev.p_covered = .7;

@@ -176,6 +176,7 @@ const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("
 const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${turns[card.card_id] || 0}`;
 const STAGE_MODES = [
   { key: "card", label: "Card" },
+  { key: "findings", label: "Findings" },
   { key: "centering", label: "Centering" },
   { key: "boundary", label: "Boundaries" }
 ];
