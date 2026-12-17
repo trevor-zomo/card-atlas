@@ -97,7 +97,7 @@ extension AppStore {
         }
         let cards = batch.isEmpty ? state.cards : state.cards.filter { $0.batch == batch }
         switch step {
-        case "measure": return cards.filter { !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
+        case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
         case "read": return cards.filter(\.unread).count
         case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.hasAIGrade }.count
         default: return 0
@@ -597,16 +597,6 @@ extension AppStore {
               let index = state.rescanCenter?.firstIndex(where: { $0.cardID == result.cardID })
         else { return }
         state.rescanCenter?[index].pulled = result.pulled
-    }
-
-    public func startAssess(redo: Bool) async {
-        let batch = toolsBatch
-        await startTool("measure cards") { try await $0.startAssess(batch: batch, redo: redo) }
-    }
-
-    /// Measures every card again by the server's current rules, from the scans it already holds.
-    public func measureAgain() async {
-        await startTool("measure cards") { try await $0.startAssess(batch: "", redo: true) }
     }
 
     public func startPrices(redo: Bool) async {

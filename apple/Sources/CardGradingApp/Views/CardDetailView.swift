@@ -44,7 +44,8 @@ struct CardDetailView: View {
     @State private var zoomedCorner: CornerPosition?
     @State private var showEditSheet: Bool = false
     @State private var confirmingDelete: Bool = false
-    @State private var isMeasuring: Bool = false
+    @State private var reviewPage: RescanPage?
+    private var isMeasuring: Bool { store.jobs.work?.kind == "preview" && store.jobs.work?.isRunning == true }
     @State private var saveLabel: String = ""
     @State private var showComparison = false
     @State private var preparingRescan = false
@@ -183,7 +184,7 @@ struct CardDetailView: View {
                             Button {
                                 measureCard(card.cardId)
                             } label: {
-                                Label(isMeasuring ? "Measuring\u{2026}" : "Measure again", systemImage: "ruler")
+                                Label(isMeasuring ? "Measuring\u{2026}" : "Preview measurements", systemImage: "ruler")
                             }
                             .disabled(isMeasuring)
 
@@ -251,6 +252,9 @@ struct CardDetailView: View {
             .sheet(isPresented: $showComparison) {
                 if let card { CompareCardsSheet(card: card) }
             }
+            .sheet(item: $reviewPage, onDismiss: reloadGeometry) { route in
+                RescanCenterView(initial: route) { dismiss() }
+            }
             .sheet(item: $findingTarget) { target in
                 if let card, card.cardId == target.cardID {
                     ScanFindingsView(card: card, initialSide: target.side, category: target.category)
@@ -265,7 +269,7 @@ struct CardDetailView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 if let card {
-                    Text("Find \(CardLogic.displayTitle(card)) in \(card.batch). Keep both sides for comparison. A feeder scan uses 600 dpi with the opposite long edge first. Check the match after identification.")
+                    Text("Find \(card.rescanTitle) · \(card.physicalLocation). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite long edge first.")
                 }
             }
             .sheet(item: Binding(
@@ -339,6 +343,7 @@ struct CardDetailView: View {
     private func reviewContent(_ card: Card, proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             cardHeaderStrip(card).id("identity")
+            copyActions(card)
             #if os(macOS)
             HStack(alignment: .top, spacing: 14) {
                 VStack(spacing: 14) {
@@ -422,6 +427,26 @@ struct CardDetailView: View {
 
     // MARK: - Header Strip
 
+    @ViewBuilder private func copyActions(_ card: Card) -> some View {
+        let linked = store.state.cards.last { $0.duplicate == "rescan" && $0.sameAs == card.cardId }
+        if card.pendingMatch || card.duplicate == "rescan" || card.copyCount > 1 || linked != nil {
+            FlowLayout(spacing: 8) {
+                if card.pendingMatch {
+                    Button("Check match") { reviewPage = .pair(card.cardId) }.buttonStyle(.primary)
+                } else if card.duplicate == "rescan" {
+                    Button("Compare rescans") { reviewPage = .pair(card.cardId) }.buttonStyle(.tonal)
+                } else {
+                    if card.copyCount > 1 {
+                        Button("Compare \(card.copyCount) copies") { reviewPage = .copies(card.cardId) }.buttonStyle(.tonal)
+                    }
+                    if let linked {
+                        Button("Compare rescans") { reviewPage = .pair(linked.cardId) }.buttonStyle(.tonal)
+                    }
+                }
+            }
+        }
+    }
+
     private func cardHeaderStrip(_ card: Card) -> some View {
         let triage = CardLogic.triageStatus(of: card)
         let meta = [
@@ -429,6 +454,7 @@ struct CardDetailView: View {
             card.team.isEmpty ? nil : CardLogic.nice(card.team),
             card.playerPosition.isEmpty ? nil : card.playerPosition,
             card.batch.isEmpty ? nil : card.batch,
+            card.copyLabel.isEmpty ? nil : card.copyLabel,
             CardLogic.placeText(card).isEmpty ? nil : CardLogic.placeText(card)
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
 
@@ -503,7 +529,7 @@ struct CardDetailView: View {
                 Button { showComparison = true } label: { Text("Compare cards").frame(maxWidth: .infinity) }
                     .disabled(store.state.cards.count < 2)
                 Button { preparingRescan = true } label: { Text("Prepare rescan").frame(maxWidth: .infinity) }
-                    .disabled(CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
+                    .disabled(CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
             }
             .buttonStyle(.tonal).controlSize(.small)
             Text("The PSA queue is a shortlist. Adding a card here doesn’t submit it to PSA.")
@@ -668,10 +694,13 @@ struct CardDetailView: View {
 
     private func measureCard(_ cardId: String) {
         guard !isMeasuring else { return }
-        isMeasuring = true
+        if card?.pendingMatch == true { reviewPage = .pair(cardId); return }
+        reviewPage = .preview(.card(cardId))
+    }
+
+    private func reloadGeometry() {
+        let cardId = currentId
         Task {
-            defer { isMeasuring = false }
-            await store.measureCard(cardId)
             let key = geometryTaskKey
             let geometry = await store.loadInspectGeometry(cardId: cardId)
             if currentId == cardId && key == geometryTaskKey { inspectGeometry = geometry }

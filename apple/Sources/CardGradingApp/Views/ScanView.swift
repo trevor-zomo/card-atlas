@@ -21,6 +21,7 @@ struct ScanView: View {
     @State private var confirmingDiscardId: String?
     @State private var isMarkingAside: Bool = false
     @State private var closerLookExpanded: Bool = false
+    @State private var reviewPage: RescanPage?
     #if os(iOS)
     @State private var showCaptureSheet: Bool = false
     #endif
@@ -30,6 +31,7 @@ struct ScanView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
+                if store.state.rescanCenter?.isEmpty == false { RescanCenterLink() }
                 if store.state.staleMeasurements > 0 {
                     staleMeasurementsNotice
                 }
@@ -51,6 +53,7 @@ struct ScanView: View {
             .padding(16)
         }
         .background(AppColors.pageBackground)
+        .sheet(item: $reviewPage) { RescanCenterView(initial: $0) }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
             if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
@@ -733,16 +736,14 @@ struct ScanView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(count) \(count == 1 ? "card was" : "cards were") measured by the older rules")
                         .font(.heading)
-                    Text("Measuring again applies the current rules to the scans already saved. Nothing is rescanned.")
+                    Text("Preview changes to these older scans. You decide what to save.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
 
                 Spacer(minLength: 6)
 
-                Button("Measure again") {
-                    Task { await store.measureAgain() }
-                }
+                Button("Preview") { reviewPage = .preview(.stale) }
                 .buttonStyle(.primary)
                 .controlSize(.small)
                 .disabled(!store.canRunTools)

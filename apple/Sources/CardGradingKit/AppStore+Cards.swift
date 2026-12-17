@@ -226,20 +226,6 @@ extension AppStore {
         }
     }
 
-    public func measureCard(_ cardId: String) async {
-        guard let client else { showToast("Offline — connect to the server to measure"); return }
-        do {
-            let updated = try await client.measureCard(cardId)
-            replaceCard(updated)
-            if CardLogic.isRescan(updated) || state.cards.contains(where: { $0.sameAs == cardId && CardLogic.isRescan($0) }) {
-                await refresh()
-            }
-            showToast("Condition re-measured")
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
     /// Has the AI grader grade one card now. Returns whether it did.
     @discardableResult
     public func aiGradeCard(_ cardId: String) async -> Bool {

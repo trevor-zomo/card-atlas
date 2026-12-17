@@ -13,6 +13,7 @@ struct HomeView: View {
                     firstCard
                 } else {
                     portfolioHeroCard
+                    if store.state.rescanCenter?.isEmpty == false { RescanCenterLink() }
                     gradingFunnelSection
                     setsAndBoxesSection
                 }

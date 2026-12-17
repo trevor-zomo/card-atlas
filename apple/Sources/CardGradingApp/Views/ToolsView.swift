@@ -25,6 +25,7 @@ struct ToolsView: View {
     @State private var apiToken: String = ""
     @State private var apiOnlyMissing: Bool = true
     @State private var showServerLogs: Bool = false
+    @State private var reviewPage: RescanPage?
     #if os(macOS)
     @StateObject private var macDiscovery = BonjourDiscovery()
     @State private var remoteURLDraft: String = ""
@@ -42,6 +43,7 @@ struct ToolsView: View {
                 #endif
 
                 group("Label & score", note: "What happens to every card after it is scanned.") {
+                    if !store.state.cards.isEmpty { RescanCenterLink(showHistory: true) }
                     pipelinePanel
                 }
 
@@ -77,6 +79,7 @@ struct ToolsView: View {
             .padding(16)
         }
         .background(AppColors.pageBackground)
+        .sheet(item: $reviewPage) { RescanCenterView(initial: $0) }
         .onAppear {
             syncSettingFields()
             #if os(macOS)
@@ -185,8 +188,8 @@ struct ToolsView: View {
     private static let steps: [PipelineStep] = [
         PipelineStep(
             id: "measure", number: 1, title: "Measure", icon: "ruler",
-            what: "L/R and T/B centring ratios and corner crops, from the scans.",
-            run: "Measure", redo: "Measure every card again"
+            what: "Preview centering, corner wear and changes to scan limits before saving.",
+            run: "Preview", redo: "Preview every card in this selection"
         ),
         PipelineStep(
             id: "read", number: 2, title: "Read", icon: "text.viewfinder",
@@ -246,7 +249,7 @@ struct ToolsView: View {
         case "measure":
             let stale = store.toolsBatch.isEmpty ? store.state.staleMeasurements : 0
             let stood = counted(
-                cards.filter { !$0.cornersSeen.isEmpty }.count, "measured",
+                kept.filter { !$0.cornersSeen.isEmpty }.count, "measured",
                 waiting: store.waitingCount(step: "measure", batch: store.toolsBatch)
             )
             return stale > 0 ? (stood.0 + " \u{00b7} \(stale.formatted()) by older rules", stood.1) : stood
@@ -268,9 +271,12 @@ struct ToolsView: View {
     }
 
     private func start(_ step: PipelineStep, redo: Bool) {
+        if step.id == "measure" {
+            reviewPage = .preview(redo ? .all(batch: store.toolsBatch) : .waiting(batch: store.toolsBatch))
+            return
+        }
         Task {
             switch step.id {
-            case "measure": await store.startAssess(redo: redo)
             case "read": await store.startIdentify(redo: redo)
             case "price": await store.startPrices(redo: redo)
             default: await store.startAIGrade(redo: redo)
