@@ -51,7 +51,7 @@ struct CardGradingApp: App {
             CommandMenu("View") {
                 Button("Discover") { store.selectedTab = .home }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("Scan") { store.selectedTab = .scan }
+                Button("Add cards") { store.selectedTab = .scan }
                     .keyboardShortcut("2", modifiers: .command)
                 Button("Cards") { store.selectedTab = .cards }
                     .keyboardShortcut("3", modifiers: .command)

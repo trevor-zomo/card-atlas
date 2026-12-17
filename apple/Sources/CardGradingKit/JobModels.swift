@@ -160,6 +160,8 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var problem: String
     /// The name of the upload that this job takes in (see `QueuedCapture.id`); "" for any other job.
     public var uploadId: String
+    /// The IDs saved by this import. Older servers omit the field.
+    public var cardIds: [String]
 
     // What a server with lanes says of the job besides. All of it is empty, false or 0 from a
     // server from before the lanes, and from a snapshot that was kept of one.
@@ -184,6 +186,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         case number, name, state, message, log, cancellable, problem
         case lane, kind, automatic, step, done, total
         case uploadId = "upload_id"
+        case cardIds = "card_ids"
         case startedAt = "started_at"
         case finishedAt = "finished_at"
     }
@@ -232,6 +235,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         cancellable: Bool,
         problem: String = "",
         uploadId: String = "",
+        cardIds: [String] = [],
         lane: String = "",
         kind: String = "",
         automatic: Bool = false,
@@ -249,6 +253,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         self.cancellable = cancellable
         self.problem = problem
         self.uploadId = uploadId
+        self.cardIds = cardIds
         self.lane = lane
         self.kind = kind
         self.automatic = automatic
@@ -269,6 +274,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         cancellable = (try? c.decode(Bool.self, forKey: .cancellable)) ?? false
         problem = c.decodeFlexibleString(.problem).trimmingCharacters(in: .whitespacesAndNewlines)
         uploadId = c.decodeFlexibleString(.uploadId)
+        cardIds = (try? c.decode([String].self, forKey: .cardIds)) ?? []
         lane = c.decodeFlexibleString(.lane)
         kind = c.decodeFlexibleString(.kind)
         automatic = c.decodeFlexibleBool(.automatic, default: false)

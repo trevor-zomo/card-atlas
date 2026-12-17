@@ -128,7 +128,7 @@ struct UploadQueueTests {
         let first = try await UploadQueue(directory: folder).add(
             batch: "box04",
             cards: [CapturedCard(front: photo(64, 1), back: photo(80, 2)), CapturedCard(front: photo(64, 3))],
-            singleSided: false, secondLook: true, takenAt: taken
+            singleSided: false, secondLook: true, preserveSides: true, takenAt: taken
         )
         try await UploadQueue(directory: folder).add(
             batch: "card-show", cards: [CapturedCard(front: photo(32, 4), back: photo(32, 5))],
@@ -141,6 +141,7 @@ struct UploadQueueTests {
         let kept = await queue.captures()
         #expect(kept.map(\.batch) == ["box04", "card-show"])   // the oldest first
         #expect(kept[0] == first[0] && kept[0].takenAt == taken && kept[0].secondLook && !kept[0].singleSided)
+        #expect(kept[0].preserveSides == true && kept[1].preserveSides == nil)
         #expect(kept[0].cards == [
             QueuedCard(front: "card-001-front.jpg", back: "card-001-back.jpg"), QueuedCard(front: "card-002-front.jpg"),
         ])
@@ -414,6 +415,10 @@ struct UploadAnswerTests {
         #expect(Answers.lastBody["upload_id"] as? String == capture.id && Answers.lastBody["batch"] as? String == "box04")
         #expect(Answers.lastBody["single_sided"] as? Bool == true && Answers.lastBody["second_look"] as? Bool == true)
         #expect(Set(Answers.lastBody.keys) == ["batch", "cards", "single_sided", "second_look", "upload_id"])
+        var chosen = capture
+        chosen.preserveSides = true
+        _ = try await client().upload(chosen, items: items)
+        #expect(Answers.lastBody["preserve_sides"] as? Bool == true)
         let sent = try #require(Answers.lastBody["cards"] as? [[String: Any]])
         #expect(sent.count == 1 && Set(sent[0].keys) == ["front"])
 

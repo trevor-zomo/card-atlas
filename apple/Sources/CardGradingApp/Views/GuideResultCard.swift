@@ -10,11 +10,7 @@ struct GuideResultCard: View {
     let match: GuideMatch
     /// The candidate that the owner picked; `nil` shows the first.
     @Binding var chosenId: String?
-    var hasBackPhoto: Bool
-    var isWaitingForBack: Bool
     var onClose: () -> Void
-    var onAddBack: () -> Void
-    var onCancelBack: () -> Void
     var onOpenCard: ((Card) -> Void)?
 
     private var chosen: GuideCandidate? {
@@ -93,18 +89,7 @@ struct GuideResultCard: View {
 
                 ownershipLine(ownership)
 
-                if isWaitingForBack {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.2.circlepath.camera")
-                            .foregroundStyle(AppColors.accent)
-                        Text("Turn the card over and photograph its back.")
-                            .font(.reading.weight(.medium))
-                        Spacer(minLength: 4)
-                        Button("Cancel", action: onCancelBack)
-                            .buttonStyle(.tonal)
-                            .controlSize(.small)
-                    }
-                } else if !match.note.isEmpty && !pickedByOwner && !(match.confidence == .sure && chosen.sizeTwin) {
+                if !match.note.isEmpty && !pickedByOwner && !(match.confidence == .sure && chosen.sizeTwin) {
                     // (a sure answer in two sizes has said so above)
                     Text(match.note)
                         .font(.note)
@@ -115,14 +100,6 @@ struct GuideResultCard: View {
                 let others = match.candidates.filter { $0.id != chosen.id && $0.id != twin(of: chosen)?.id }
                 if !others.isEmpty {
                     otherCandidates(others)
-                }
-
-                if !hasBackPhoto && !isWaitingForBack && match.confidence != .sure {
-                    Button(action: onAddBack) {
-                        Label("Add a photo of the back", systemImage: "arrow.triangle.2.circlepath.camera")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.tonal)
                 }
             }
         }

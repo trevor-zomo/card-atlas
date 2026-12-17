@@ -71,6 +71,10 @@ struct RootNavigationView: View {
         #endif
     }
 
+    private func openAddedCard(_ id: String) {
+        selectedDetail = CardDetailContext(initialCardId: id, cardIds: [id])
+    }
+
     private var cardShowScannerModal: some View {
         NavigationStack {
             CardShowScannerView(
@@ -210,7 +214,7 @@ struct RootNavigationView: View {
                     HStack(spacing: 6) {
                         StatusDot(tone: store.connectionStatus.isOnline ? .good : .warn)
                         Text(store.connectionStatus.isOnline
-                            ? "\(store.libraryCardCount.formatted()) cards"
+                            ? store.libraryCountLabel
                                 + (store.libraryValue.map { " \u{00b7} \(CollectorStyle.compactMoney($0))" } ?? "")
                             : server.status.description)
                             .font(.note.weight(.medium).monospacedDigit())
@@ -235,7 +239,7 @@ struct RootNavigationView: View {
                 if !store.connectionStatus.isOnline {
                     offlineBanner
                 }
-                ActivityStripView(horizontalPadding: 16)
+                ActivityStripView(horizontalPadding: 16, openCard: openAddedCard)
                 activeTabView
             }
             .navigationTitle(store.selectedTab.title)
@@ -346,7 +350,7 @@ struct RootNavigationView: View {
                 if !store.connectionStatus.isOnline {
                     offlineBanner
                 }
-                ActivityStripView(horizontalPadding: 12)
+                ActivityStripView(horizontalPadding: 12, openCard: openAddedCard)
                 content()
             }
             .navigationTitle(tab.title)
@@ -427,7 +431,8 @@ struct RootNavigationView: View {
             Image(systemName: "wifi.slash")
                 .foregroundStyle(AppColors.warn)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Offline \u{2014} this is the library as it was fetched last")
+                Text(store.connectionStatus == .connecting ? "Connecting to your library…"
+                    : (store.lastSyncedAt == nil ? "Connect to load your library" : "Offline · Showing your saved library"))
                     .font(.note.weight(.semibold))
                 if let synced = store.lastSyncedAt {
                     Text("Fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
@@ -453,6 +458,9 @@ struct RootNavigationView: View {
                 .buttonStyle(.tonal)
                 .controlSize(.mini)
             #else
+            Button("Server settings") { store.selectedTab = .tools }
+                .buttonStyle(.tonal)
+                .controlSize(.mini)
             Button("Retry") { Task { await server.ensureRunning(store: store); await store.refresh() } }
                 .buttonStyle(.tonal)
                 .controlSize(.mini)
@@ -461,13 +469,14 @@ struct RootNavigationView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(AppColors.warnSoft)
+        .background(AppColors.pageBackground)
     }
 
     private func badgeCount(for tab: AppTab) -> Int {
         switch tab {
         case .home: 0
         case .scan: store.setAsideCards.count
-        case .cards: store.needsLookCount + store.undecidedDuplicatesCount
+        case .cards: store.attentionCount
         case .sets: 0
         case .tools: 0
         }

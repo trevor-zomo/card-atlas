@@ -37,6 +37,10 @@ struct ToolsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                #if os(macOS)
+                if !store.connectionStatus.isOnline { macServerPanel }
+                #endif
+
                 group("Label & score", note: "What happens to every card after it is scanned.") {
                     pipelinePanel
                 }
@@ -59,7 +63,7 @@ struct ToolsView: View {
                     panelGrid {
                         appearancePanel
                         #if os(macOS)
-                        macServerPanel
+                        if store.connectionStatus.isOnline { macServerPanel }
                         #else
                         iosConnectionPanel
                         #endif

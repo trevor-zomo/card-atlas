@@ -7,6 +7,11 @@ extension AppStore {
         state.cards.filter { !CardLogic.isRescan($0) }
     }
 
+    /// A connection failure on first launch tells us nothing about the size of the library.
+    public var hasLibrarySnapshot: Bool {
+        connectionStatus.isOnline || lastSyncedAt != nil || !state.cards.isEmpty
+    }
+
     public var submissionQueueCards: [Card] {
         keptCards.filter { CardLogic.triageStatus(of: $0) == .submit }
     }
@@ -47,6 +52,25 @@ extension AppStore {
             }
     }
 
+    /// A box can contain several imports. Resolve a joined rescan to the card in the collection.
+    public func showAddedCards(_ ids: [String], openSingle: ((String) -> Void)? = nil) async {
+        let added = Set(ids)
+        if !added.isSubset(of: Set(state.cards.map(\.cardId))) { await refresh() }
+        let matches = state.cards.filter { added.contains($0.cardId) }
+        let targets = Set(matches.map { CardLogic.isRescan($0) && !$0.sameAs.isEmpty ? $0.sameAs : $0.cardId })
+        let visible = targets.intersection(keptCards.map(\.cardId))
+        guard !visible.isEmpty else {
+            showToast("These cards are no longer in the library.")
+            return
+        }
+        if let openSingle, visible.count == 1, let id = visible.first {
+            openSingle(id)
+            return
+        }
+        showCards(filter: .all, sort: .scan,
+                  setFilter: ActiveSetFilter(year: "", brand: "", name: "Recently added", cardIds: visible))
+    }
+
     public var lastLoadCards: [Card] {
         guard let newest = state.cards.max(by: { $0.scannedAt < $1.scannedAt }), !newest.scannedAt.isEmpty else {
             return []
@@ -59,9 +83,22 @@ extension AppStore {
 
     // The library's totals and the submission's sums are the server's own figures.
 
-    /// The library's value as the server adds it up; `nil` when the server does not say.
+    /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        state.totals.flatMap { CardLogic.amount($0.value) }
+        guard let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
+        return value == 0 && valuedCardCount == 0 ? nil : value
+    }
+
+    public var libraryCountLabel: String {
+        let count = libraryCardCount
+        return "\(count.formatted()) \(count == 1 ? "card" : "cards")"
+    }
+
+    /// Only count prices that can contribute to collection value. A graded sale is not a raw value.
+    public var valuedCardCount: Int {
+        keptCards.filter { card in
+            [card.worth, card.value, card.priceUngraded].contains { CardLogic.amount($0) != nil }
+        }.count
     }
 
     public var libraryCardCount: Int {
@@ -78,11 +115,15 @@ extension AppStore {
     }
 
     public var needsLookCount: Int {
-        state.cards.filter(\.needsLook).count
+        keptCards.filter(\.needsLook).count
     }
 
     public var undecidedDuplicatesCount: Int {
-        state.cards.filter(CardLogic.isUndecidedDuplicate).count
+        keptCards.filter(CardLogic.isUndecidedDuplicate).count
+    }
+
+    public var attentionCount: Int {
+        keptCards.filter { $0.needsLook || CardLogic.isUndecidedDuplicate($0) }.count
     }
 
     public var worthGradingCount: Int {
@@ -90,7 +131,7 @@ extension AppStore {
     }
 
     public var unreadCount: Int {
-        state.cards.filter(\.unread).count
+        keptCards.filter(\.unread).count
     }
 
     public var availableRarities: [String] {

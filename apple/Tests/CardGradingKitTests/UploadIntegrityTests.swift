@@ -33,23 +33,56 @@ struct UploadIntegrityTests {
         #expect(remaining.count == original.count)
     }
 
-    @Test func oversizedValidJPEGIsReducedOnlyForSending() async throws {
+    private func encodedImage(_ type: UTType = .jpeg) throws -> Data {
         let context = try #require(CGContext(data: nil, width: 80, height: 120, bitsPerComponent: 8,
                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         let image = try #require(context.makeImage())
         let encoded = NSMutableData()
         let destination = try #require(CGImageDestinationCreateWithData(
-            encoded, UTType.jpeg.identifier as CFString, 1, nil))
+            encoded, type.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, image, nil)
         try #require(CGImageDestinationFinalize(destination))
+        return encoded as Data
+    }
+
+    @Test func folderChecksEverySideBeforeQueuing() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let jpeg = try encodedImage()
+        try jpeg.write(to: folder.appendingPathComponent("Scan1.jpg"))
+        try jpeg.write(to: folder.appendingPathComponent("Scan2.jpg"))
+        try Data([1]).write(to: folder.appendingPathComponent("Scan1_a.jpg"))
+        let back = folder.appendingPathComponent("Scan1_b.png")
+        try Data([2]).write(to: back)
+        do {
+            _ = try ScanFolder.read(folder, singleSided: false)
+            Issue.record("An unreadable back should stop the whole import")
+        } catch let error as ScanFolder.ReadError {
+            #expect(error.localizedDescription.contains(back.lastPathComponent))
+        }
+        let fronts = try ScanFolder.read(folder, singleSided: true)
+        #expect(fronts.count == 2 && fronts.allSatisfy { $0.back == nil })
+        try encodedImage(.png).write(to: back)
+        let cards = try ScanFolder.read(folder, singleSided: false)
+        try #require(cards.count == 2)
+        #expect(cards[0].front == jpeg)
+        #expect(cards[1].back == nil)
+        let converted = try #require(cards[0].back)
+        let source = try #require(CGImageSourceCreateWithData(converted as CFData, nil))
+        #expect(CGImageSourceGetType(source) as String? == UTType.jpeg.identifier)
+    }
+
+    @Test func oversizedValidJPEGIsReducedOnlyForSending() async throws {
+        let encoded = try encodedImage()
         // Padding after the JPEG end marker avoids allocating a huge bitmap on CI.
-        var bytes = encoded as Data
+        var bytes = encoded
         bytes.append(Data(repeating: 0, count: 35_000_000))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let queue = UploadQueue(directory: folder)
-        let saved = try await queue.add(batch: "box", cards: [CapturedCard(front: bytes, back: encoded as Data)],
+        let saved = try await queue.add(batch: "box", cards: [CapturedCard(front: bytes, back: encoded)],
                                         singleSided: false, secondLook: false)
         let items = await queue.uploadItems(for: saved[0])
         let sent = try #require(items?.first)

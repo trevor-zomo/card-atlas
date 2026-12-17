@@ -13,7 +13,7 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .home: "Discover"
-        case .scan: "Scan"
+        case .scan: "Add cards"
         case .cards: "Cards"
         case .sets: "Sets"
         case .tools: "Tools"
@@ -23,7 +23,7 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     public var systemImage: String {
         switch self {
         case .home: "sparkles"
-        case .scan: "scanner"
+        case .scan: "plus.rectangle.on.rectangle"
         case .cards: "rectangle.grid.2x2"
         case .sets: "books.vertical"
         case .tools: "wrench.and.screwdriver"
@@ -88,6 +88,7 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var scanners: [ScannerInfo] = []
     @Published public internal(set) var scannersLoaded: Bool = false
     @Published public internal(set) var isLoadingScanners: Bool = false
+    @Published public internal(set) var isPreparingFolder = false
     @Published public internal(set) var isCheckingReader: Bool = false
     @Published public internal(set) var isCheckingGrader: Bool = false
     /// The cards that the AI grader is grading one by one right now, by their ids.
@@ -129,7 +130,11 @@ public final class AppStore: ObservableObject {
     // MARK: - Persisted Scan / Tools Inputs
 
     @Published public var scanBatch: String {
-        didSet { defaults.set(scanBatch, forKey: Keys.scanBatch) }
+        didSet {
+            if CardLogic.boxNameError(scanBatch) == nil {
+                defaults.set(scanBatch.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.scanBatch)
+            }
+        }
     }
     @Published public var scanResolution: Int {
         didSet { defaults.set(scanResolution, forKey: Keys.scanResolution) }
@@ -199,6 +204,7 @@ public final class AppStore: ObservableObject {
     var uploadRetryTask: Task<Void, Never>?
     private var didBootstrap: Bool = false
     private var lastRefreshAt: Date = .distantPast
+    private var refreshGeneration = 0
     /// How long until the next look whether the server can take the waiting captures (seconds).
     var uploadRetryDelay: Double = AppStore.firstUploadRetry
     static let firstUploadRetry: Double = 20
@@ -252,7 +258,8 @@ public final class AppStore: ObservableObject {
         self.serverURLString = storedURL ?? defaultServerURL
         #endif
         self.authToken = userDefaults.string(forKey: Keys.authToken) ?? ""
-        self.scanBatch = userDefaults.string(forKey: Keys.scanBatch) ?? ""
+        let storedBox = userDefaults.string(forKey: Keys.scanBatch) ?? ""
+        self.scanBatch = CardLogic.boxNameError(storedBox) == nil ? storedBox : ""
         let storedRes = userDefaults.integer(forKey: Keys.scanResolution)
         self.scanResolution = storedRes > 0 ? storedRes : 300
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
@@ -332,6 +339,7 @@ public final class AppStore: ObservableObject {
         waitingCaptures = await uploadQueue.captures()
         await refreshVisionIndexStats()
         await refresh()
+        if scanBatch.isEmpty { scanBatch = batches.last ?? "box01" }
         didBootstrap = true
         await refreshVisionIndexStats()
         if connectionStatus.isOnline && state.scanner {
@@ -364,6 +372,10 @@ public final class AppStore: ObservableObject {
     }
 
     public func refresh() async {
+        // A manual refresh, an edit and the job watcher can overlap. Only the latest request
+        // may update the displayed library, its cached copy or the connection banner.
+        refreshGeneration += 1
+        let generation = refreshGeneration
         guard let client else {
             connectionStatus = .offline("Invalid server address")
             return
@@ -371,6 +383,7 @@ public final class AppStore: ObservableObject {
         lastRefreshAt = Date()
         do {
             let fetched = try await client.fetchState()
+            guard generation == refreshGeneration else { return }
             state = fetched
             connectionStatus = .online
             pollErrors = 0
@@ -388,7 +401,9 @@ public final class AppStore: ObservableObject {
             }
 
             await cache.saveSnapshot(fetched, serverURL: serverURLString)
-            cacheStats = await cache.stats()
+            let stats = await cache.stats()
+            guard generation == refreshGeneration else { return }
+            cacheStats = stats
             takeLanes(of: fetched)
             // the server is in reach: bring the set lists up to date, and send what was waiting for it
             if !fetched.guideVersion.isEmpty, fetched.guideVersion != guideInfo?.version, !isFetchingGuide {
@@ -398,9 +413,11 @@ public final class AppStore: ObservableObject {
             uploadNote = failedCapturesNote
             uploadWaitingCaptures()
         } catch {
+            guard generation == refreshGeneration else { return }
             let msg = error.localizedDescription
             connectionStatus = .offline(msg)
             if state.cards.isEmpty, let cached = await cache.loadSnapshot() {
+                guard generation == refreshGeneration else { return }
                 state = cached.state
                 lastSyncedAt = cached.savedAt
             }
@@ -413,6 +430,7 @@ public final class AppStore: ObservableObject {
 
     func replaceCard(_ updated: Card) {
         if let idx = state.cards.firstIndex(where: { $0.cardId == updated.cardId }) {
+            refreshGeneration += 1
             state.cards[idx] = updated
         }
     }

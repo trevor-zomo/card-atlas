@@ -33,6 +33,23 @@ struct CardsView: View {
     }
 
     var body: some View {
+        if store.state.cards.isEmpty {
+            ContentUnavailableView {
+                Label(store.hasLibrarySnapshot ? "No cards yet" : "Connect to see your cards", systemImage: "rectangle.grid.2x2")
+            } description: {
+                Text(store.hasLibrarySnapshot ? "Start with a photo or scan. Your cards will appear here after upload."
+                     : "You can save new photos on this device while you’re offline.")
+            } actions: {
+                Button(store.waitingCaptures.isEmpty ? "Add cards" : "Check uploads") { store.selectedTab = .scan }
+                    .buttonStyle(.primary)
+            }
+            .background(AppColors.pageBackground)
+        } else {
+            library
+        }
+    }
+
+    private var library: some View {
         let filtered = store.filteredCards
         let totalPool = store.state.cards.filter {
             store.selectedFilter == .rescans ? CardLogic.isRescan($0) : !CardLogic.isRescan($0)
@@ -51,7 +68,7 @@ struct CardsView: View {
             : filtered.reduce(0) { $0 + $1.worthAmount }
         let viewIds = filtered.map(\.cardId)
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 // Search Bar
                 HStack(spacing: 8) {
@@ -141,7 +158,8 @@ struct CardsView: View {
 
                 if let activeSet = store.activeSetFilter {
                     HStack(spacing: 8) {
-                        PillBadge(text: "Set: \(activeSet.label)", tone: .accent, systemImage: "books.vertical")
+                        PillBadge(text: activeSet.label, tone: .accent,
+                                  systemImage: activeSet.year.isEmpty ? "tray.full" : "books.vertical")
                         Button {
                             store.activeSetFilter = nil
                         } label: {
@@ -149,7 +167,8 @@ struct CardsView: View {
                                 .foregroundStyle(AppColors.muted)
                         }
                         .buttonStyle(.plain)
-                        .help("Clear set filter")
+                        .accessibilityLabel("Clear filter")
+                        .help("Clear filter")
                     }
                 }
 
@@ -167,19 +186,12 @@ struct CardsView: View {
 
             if filtered.isEmpty {
                 ContentUnavailableView {
-                    Label(store.state.cards.isEmpty ? "No cards yet" : "No cards match", systemImage: "rectangle.grid.2x2")
+                    Label("No cards match", systemImage: "rectangle.grid.2x2")
                 } description: {
-                    Text(store.state.cards.isEmpty
-                        ? "Scan a stack to start the library."
-                        : "Clear a filter or change the search.")
+                    Text("Clear a filter or change the search.")
                 } actions: {
-                    if store.state.cards.isEmpty {
-                        Button("Go to Scan") { store.selectedTab = .scan }
-                            .buttonStyle(.primary)
-                    } else {
-                        Button("Show all cards") { store.showCards(filter: .all) }
-                            .buttonStyle(.tonal)
-                    }
+                    Button("Show all cards") { store.showCards(filter: .all) }
+                        .buttonStyle(.tonal)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(AppColors.pageBackground)

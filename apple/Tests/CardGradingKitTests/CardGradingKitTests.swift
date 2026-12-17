@@ -4,6 +4,132 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("Box corrections work before an upload and a bad draft never replaces the saved name")
+    @MainActor func boxNames() async throws {
+        for (typed, suggested) in [("1981 Fleer", "1981-Fleer"), ("../base..ball", "base.ball"),
+                                   ("!?", "box01"), ("", "box01"), ("A/B", "A-B")] {
+            #expect(CardLogic.boxNameError(typed) != nil)
+            #expect(CardLogic.suggestedBoxName(typed) == suggested)
+            #expect(CardLogic.boxNameError(suggested) == nil)
+        }
+        #expect(CardLogic.boxNameError(" Set_01-4.b ") == nil)
+        #expect(CardLogic.boxNameError(String(repeating: "x", count: 121)) != nil)
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = UploadQueue(directory: folder)
+        let store = AppStore(uploadQueue: queue, userDefaults: defaults)
+        store.scanBatch = "1981-Fleer"
+        store.scanBatch = "1981 Fleer"
+        #expect(AppStore(userDefaults: defaults).scanBatch == "1981-Fleer")
+        let ok = await store.keepCapture(batch: store.scanBatch, cards: [CapturedCard(front: Data([1]))],
+                                         singleSided: true, secondLook: false)
+        #expect(!ok)
+        #expect(await queue.captures().isEmpty)
+    }
+
+    @Test("A photo drop never resolves to its parent and FastFoto copies never become new cards")
+    func scanFolders() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func page(_ file: String) -> URL { folder.appendingPathComponent(file) }
+        try Data([1]).write(to: page("a.jpg"))
+        #expect(ScanFolder.droppedFolder(folder) == folder)
+        #expect(ScanFolder.droppedFolder(page("a.jpg")) == nil)
+        #expect(ScanFolder.droppedFolder(page("missing.jpg")) == nil)
+        #expect(ScanFolder.droppedFolder(URL(string: "https://example.org/scans")!) == nil)
+        let fastFoto = ["10.jpg", "2_b.png", "2.jpg", "2_a.jpg", "2_b.jpg", "10_a.jpg"].map(page)
+        let pairs = ScanFolder.pairs(in: fastFoto, singleSided: false)
+        #expect(pairs.map { $0.front.lastPathComponent } == ["2.jpg", "10.jpg"])
+        #expect(pairs.map { $0.back?.lastPathComponent } == ["2_b.jpg", nil])
+        let fronts = ScanFolder.pairs(in: fastFoto, singleSided: true)
+        #expect(fronts.count == 2 && fronts.allSatisfy { $0.back == nil })
+        let pages = ["p10.jpg", "p2.jpg", "p1.jpg"].map(page)
+        let alternate = ScanFolder.pairs(in: pages, singleSided: false)
+        #expect(alternate.map { $0.front.lastPathComponent } == ["p1.jpg", "p10.jpg"])
+        #expect(alternate.map { $0.back?.lastPathComponent } == ["p2.jpg", nil])
+        #expect(ScanFolder.pairs(in: pages, singleSided: true).count == 3)
+    }
+
+    @Test("Scanner discovery, missing prices and explicit zero are different states")
+    @MainActor func intakeReadiness() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        #expect(!store.hasLibrarySnapshot)
+        store.connectionStatus = .online
+        #expect(store.hasLibrarySnapshot)
+        store.scanBatch = "box01"
+        store.state.scanner = true
+        store.scannersLoaded = true
+        #expect(!store.canScan && store.canTakeCardsIn)
+        store.scanners = [ScannerInfo(device: "scanner1", label: "Device", preferred: false)]
+        #expect(!store.canScan)
+        store.selectedDevice = "scanner1"
+        #expect(store.canScan)
+        store.scanBatch = "invalid box"
+        #expect(!store.canScan)
+        store.state.cards = [Card(cardId: "blank"), Card(cardId: "graded", pricePsa10: "30.00")]
+        store.state.totals = LibraryTotals(cards: 2, value: "0.00")
+        #expect(store.valuedCardCount == 0 && store.libraryValue == nil)
+        store.state.cards += [Card(cardId: "zero", value: "0"), Card(cardId: "raw", priceUngraded: "3.00"),
+                              Card(cardId: "copy", duplicate: "rescan", worth: "2.00")]
+        #expect(store.valuedCardCount == 2)
+        store.state.cards = [Card(cardId: "zero", value: "0")]
+        store.state.totals = LibraryTotals(cards: 1, value: "0.00")
+        #expect(store.libraryValue == 0 && store.libraryCountLabel == "1 card")
+        store.state.cards = [
+            Card(cardId: "both", sameAs: "first", unread: true, needsLook: true),
+            Card(cardId: "duplicate", sameAs: "first"),
+            Card(cardId: "scan", sameAs: "first", duplicate: "rescan", unread: true, needsLook: true),
+        ]
+        #expect(store.needsLookCount == 1 && store.unreadCount == 1)
+        #expect(store.undecidedDuplicatesCount == 2 && store.attentionCount == 2)
+    }
+
+    @Test("A completed import opens its exact cards even in an existing box and resolves rescans")
+    @MainActor func showAdded() async throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        store.state.cards = [Card(cardId: "old", batch: "box01"), Card(cardId: "same", batch: "box01"),
+                             Card(cardId: "new", batch: "box01"),
+                             Card(cardId: "again", batch: "box01", sameAs: "same", duplicate: "rescan")]
+        let job = try JSONDecoder().decode(JobStatus.self, from: Data(#"{"state":"done","card_ids":["new","again"]}"#.utf8))
+        #expect(job.cardIds == ["new", "again"])
+        store.searchText = "old"
+        var opened: String?
+        await store.showAddedCards(["again"]) { opened = $0 }
+        #expect(opened == "same" && store.searchText == "old")
+        opened = nil
+        await store.showAddedCards(job.cardIds) { opened = $0 }
+        #expect(opened == nil)
+        #expect(store.selectedTab == .cards)
+        #expect(store.filteredCards.map(\.cardId) == ["same", "new"])
+        let legacy = try JSONDecoder().decode(JobStatus.self, from: Data(#"{"state":"done"}"#.utf8))
+        #expect(legacy.cardIds.isEmpty)
+    }
+
+    @Test("A number prefixed by # is exact, even when mixed with ordinary words")
+    func exactCardNumbers() {
+        let cards = [Card(cardId: "a", cardNumber: "58", player: "Ryan"),
+                     Card(cardId: "b", cardNumber: "558", player: "Ryan"),
+                     Card(cardId: "c", cardNumber: "#58A", player: "Jones")]
+        func ids(_ query: String) -> [String] {
+            CardLogic.filterAndSort(cards: cards, search: query, batch: "", filter: .all,
+                                    sort: .scan, activeSet: nil).map(\.cardId)
+        }
+        #expect(ids("ryan #58") == ["a"])
+        #expect(ids("#58a") == ["c"])
+        #expect(ids("58") == ["a", "b", "c"])
+        #expect(ids("#") == ids(""))
+    }
+
     @Test("Grade review survives offline caching and drives the confidence filters")
     func gradeReview() throws {
         let json = """

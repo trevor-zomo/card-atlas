@@ -14,7 +14,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Card Grading")
                         .font(.heading)
-                    Text("\(store.libraryCardCount.formatted()) cards"
+                    Text(store.libraryCountLabel
                          + (store.libraryValue.map { " \u{00b7} \(CardLogic.formatMoney($0))" } ?? ""))
                         .font(.note.weight(.medium).monospacedDigit())
                         .foregroundStyle(AppColors.muted)

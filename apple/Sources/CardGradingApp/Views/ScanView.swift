@@ -13,7 +13,11 @@ struct ScanView: View {
     @Binding var showWaitingCaptures: Bool
 
     @State private var optionsExpanded: Bool = false
-    @State private var isDropTargeted: Bool = false
+    #if os(macOS)
+    @State private var isDropTargeted = false
+    @State private var chosenFolder: URL?
+    @State private var dropError: String?
+    #endif
     @State private var confirmingDiscardId: String?
     @State private var isMarkingAside: Bool = false
     @State private var closerLookExpanded: Bool = false
@@ -24,10 +28,8 @@ struct ScanView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
-                if !store.waitingCaptures.isEmpty {
-                    waitingCapturesCard
-                }
                 if store.state.staleMeasurements > 0 {
                     staleMeasurementsNotice
                 }
@@ -43,17 +45,19 @@ struct ScanView: View {
                 if !store.lastLoadCards.isEmpty {
                     lastLoadCard
                 }
-                if store.state.cards.isEmpty {
-                    welcomeCard
-                }
             }
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
             .padding(16)
         }
         .background(AppColors.pageBackground)
+        .onAppear {
+            // A first-time user can save a photo even while the initial connection is pending.
+            if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
+        }
         .refreshable {
             await store.refresh()
+            await store.loadScanners(notify: false)
         }
         #if os(iOS)
         .sheet(isPresented: $showCaptureSheet) {
@@ -69,24 +73,27 @@ struct ScanView: View {
         SectionCard(spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Scan a stack")
+                    Text(store.hasLibrarySnapshot && store.state.cards.isEmpty && store.waitingCaptures.isEmpty
+                         ? "Add your first card" : "Add cards")
                         .font(.sectionTitle)
-                    Text("Feed cards sideways, long edge first. Which way up they are and which side is the front is worked out for you.")
+                    Text("Use a box to keep related cards together. You can use the suggested name, choose an existing box or enter a new one.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                PillBadge(
-                    text: "\(store.scanResolution) dpi",
-                    tone: .neutral,
-                    systemImage: store.scanResolution >= 600 ? "scope" : "dial.medium"
-                )
+                if store.connectionStatus.isOnline && store.scannerAvailable {
+                    PillBadge(
+                        text: "\(store.scanResolution) dpi",
+                        tone: .neutral,
+                        systemImage: store.scanResolution >= 600 ? "scope" : "dial.medium"
+                    )
+                }
             }
 
-            // Box Selector cleanly stacked above primary Scan CTA
+            // Every source uses the same destination.
             VStack(alignment: .leading, spacing: 6) {
-                Text("Box the cards go into")
+                Text("Box name")
                     .font(.note.weight(.semibold))
                     .foregroundStyle(AppColors.muted)
 
@@ -147,79 +154,76 @@ struct ScanView: View {
                 }
             }
 
-            // The phone's camera leads on iOS, the feeder on the Mac
-            VStack(spacing: 10) {
-                #if os(iOS)
-                Button {
-                    showCaptureSheet = true
-                } label: {
-                    // works without the server too: what is captured waits on the device until it is in reach
-                    Label("Scan with the camera or from Photos", systemImage: "camera.viewfinder")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.primary)
-                .controlSize(.large)
+            BoxNameHelp(name: $store.scanBatch)
 
-                cardShowButton
-
-                Button {
-                    Task { await store.startScan() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "scanner")
-                        Text("Scan the feeder")
-                        Spacer(minLength: 0)
-                        if let reason = scanBlockedWord {
-                            Text(reason)
-                                .font(.fine.weight(.semibold))
-                                .foregroundStyle(AppColors.muted)
-                        }
-                    }
-                    .font(.item.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+            #if os(iOS)
+            Button {
+                showCaptureSheet = true
+            } label: {
+                Label("Camera or Photos", systemImage: "camera.viewfinder")
                     .frame(maxWidth: .infinity)
-                    .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    .foregroundStyle(AppColors.ink)
-                    .opacity(store.canScan ? 1 : 0.5)
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.canScan)
+            }
+            .buttonStyle(.primary)
+            .controlSize(.large)
+            cardShowButton
+            #else
+            if !store.connectionStatus.isOnline || !store.scannerAvailable {
+                cardShowButton
+            }
+            #endif
 
-                nextStackLine
-                #else
+            if store.connectionStatus.isOnline && store.scannerAvailable {
                 Button {
                     Task { await store.startScan() }
                 } label: {
-                    Label(store.isScanLaneBusy ? "Scanning\u{2026}" : "Scan feeder", systemImage: "scanner")
+                    Label(store.isScanLaneBusy ? "Scanning…" : "Scan feeder", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
+                #if os(iOS)
+                .buttonStyle(.tonal)
+                #else
                 .buttonStyle(.primary)
+                #endif
                 .controlSize(.large)
-                .disabled(!store.canScan)
+                .disabled(!store.canScan || store.isLoadingScanners)
 
                 nextStackLine
-
+                #if os(macOS)
                 cardShowButton
                 #endif
             }
 
+            #if os(macOS)
+            if store.connectionStatus.isOnline { macDropZone }
+            #endif
+
+            if store.connectionStatus.isOnline && store.state.scanner && !store.scannerAvailable {
+                HStack {
+                    Text(store.isLoadingScanners ? "Checking for a scanner…" :
+                        (store.scanners.isEmpty ? "No scanner found. Connect the feeder and try again."
+                            : "Select a scanner in Scan options below."))
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                    Spacer()
+                    Button(store.isLoadingScanners ? "Looking…" : "Find scanner") {
+                        Task { await store.loadScanners(notify: true) }
+                    }
+                    .buttonStyle(.tonal)
+                    .controlSize(.small)
+                    .disabled(store.isLoadingScanners)
+                }
+            }
+
             // What the next scan goes by, in a word each
             FlowLayout(spacing: 6) {
-                if !store.selectedDevice.isEmpty {
+                if store.connectionStatus.isOnline && store.scannerAvailable && !store.selectedDevice.isEmpty {
                     PillBadge(text: store.selectedDevice, tone: .neutral, systemImage: "scanner", compact: true)
-                } else if store.scannersLoaded {
-                    let ready = store.scanners.contains(where: \.preferred)
-                    PillBadge(
-                        text: ready ? "Card scanner ready" : "Scanner not connected",
-                        tone: ready ? .good : .warn,
-                        systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
-                        compact: true
-                    )
+                } else if store.connectionStatus.isOnline && store.scannersLoaded && store.scannerAvailable {
+                    PillBadge(text: "Card scanner ready", tone: .good, systemImage: "checkmark.circle.fill", compact: true)
                 }
                 if store.connectionStatus.isOnline {
                     PillBadge(
-                        text: store.state.settings.auto ? "Labels and scores by itself" : "Automatic labelling off",
+                        text: store.state.settings.auto ? "Automatic identification and grading on" : "Automatic identification and grading off",
                         tone: .neutral,
                         systemImage: store.state.settings.auto ? "sparkles" : "pause.circle",
                         compact: true
@@ -245,15 +249,7 @@ struct ScanView: View {
                 }
             }
 
-            modelServerNotices
-
-            if store.connectionStatus.isOnline && !store.state.scanner {
-                NoticeBanner(text: noScannerText, tone: .warn)
-            }
-
-            #if os(macOS)
-            macDropZone
-            #endif
+            if store.state.settings.auto { modelServerNotices }
 
             Divider()
 
@@ -369,7 +365,7 @@ struct ScanView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.tonal)
-                        .disabled(!store.canTakeCardsIn)
+                        .disabled(!store.canTakeCardsIn || CardLogic.boxNameError(store.scanBatch) != nil)
                     }
                 }
                 .padding(.top, 10)
@@ -406,42 +402,21 @@ struct ScanView: View {
         Button {
             showCardShowScanner = true
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "viewfinder")
-                    .foregroundStyle(AppColors.accent)
-                Text("Card Show Mode")
-                Spacer(minLength: 0)
-                Text(store.guideInfo.map { "\($0.cards.formatted()) cards listed" }
-                    ?? (store.visionIndexStats.indexedCount > 0
-                        ? "\(store.visionIndexStats.indexedCount) of your cards"
-                        : "Works offline"))
-                    .font(.note.monospacedDigit())
-                    .foregroundStyle(AppColors.muted)
-                Image(systemName: "chevron.right")
-                    .font(.fine.weight(.semibold))
-                    .foregroundStyle(AppColors.muted)
-            }
-            .font(.item.weight(.semibold))
-            .padding(.horizontal, 14)
             #if os(macOS)
-            .padding(.vertical, 9)
+            Label("Add from a card photo", systemImage: "photo.badge.plus")
+                .frame(maxWidth: .infinity)
             #else
-            .padding(.vertical, 12)
+            Label("Check a card in Card Show Mode", systemImage: "viewfinder")
+                .frame(maxWidth: .infinity)
             #endif
-            .frame(maxWidth: .infinity)
-            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .foregroundStyle(AppColors.ink)
-            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
-        .buttonStyle(.plain)
-    }
-
-    /// Why the feeder cannot be started right now, in a word; `nil` when it can.
-    private var scanBlockedWord: String? {
-        if !store.connectionStatus.isOnline { return "Offline" }
-        if !store.state.scanner { return "No scanner" }
-        if store.isScanLaneBusy { return "Busy" }
-        return nil
+        #if os(macOS)
+        .buttonStyle(store.connectionStatus.isOnline && store.scannerAvailable ? AppButtonStyle.tonal : AppButtonStyle.primary)
+        .help("Choose a photo in Card Show Mode, check the result and select Add to Library.")
+        #else
+        .buttonStyle(.tonal)
+        #endif
+        .disabled(CardLogic.boxNameError(store.scanBatch) != nil)
     }
 
     /// Scanning does not wait for the cards of the last stack: this says so, right under the button.
@@ -454,25 +429,13 @@ struct ScanView: View {
         } else if labelling {
             text = "The last stack is still being labelled and scored. The next one can go in now."
         } else {
-            text = "The next stack can go in while the last one is still being labelled and scored."
+            text = "Feed cards sideways, long edge first. The scanner checks which side is the front."
         }
         return Label(text, systemImage: labelling ? "checkmark.circle.fill" : "square.stack.3d.up")
             .font(.note)
             .foregroundStyle(labelling ? AnyShapeStyle(AppColors.good) : AnyShapeStyle(AppColors.muted))
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// What to say when the server has no scanner: it may be this Mac, a NAS or another computer.
-    private var noScannerText: String {
-        #if os(macOS)
-        if !store.isRemoteServer {
-            return "The scanning software (SANE) was not found on this Mac, so the feeder cannot be started from here. Import a folder of scans instead."
-        }
-        return "This server has no scanner: its scanning software (SANE) was not found. Scan with the Mac that the scanner is connected to, or import a folder of scans."
-        #else
-        return "This server has no scanner: its scanning software (SANE) was not found. Scan with the camera, or with the Mac that the scanner is connected to."
-        #endif
     }
 
     /// Where the folder to import is looked for.
@@ -488,73 +451,83 @@ struct ScanView: View {
 
     #if os(macOS)
     private var macDropZone: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isDropTargeted ? AppColors.accentSoft : AppColors.chipBackground)
-                    .frame(width: 38, height: 38)
-                Image(systemName: isDropTargeted ? "folder.badge.plus" : "arrow.down.doc")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(isDropTargeted ? AppColors.accent : AppColors.muted)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.title2)
+                    .foregroundStyle(AppColors.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(chosenFolder?.lastPathComponent ?? "Drop a folder of scans here")
+                        .font(.item.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(chosenFolder?.path ?? "FastFoto or other scans in JPEG, PNG or TIFF.")
+                        .font(.note)
+                        .foregroundStyle(AppColors.muted)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Button(chosenFolder == nil ? "Choose folder…" : "Change…") {
+                    if let path = pickFolderMac(title: "Choose a folder of card scans") {
+                        selectFolder([URL(fileURLWithPath: path)])
+                    }
+                }
+                .buttonStyle(.tonal)
+                .controlSize(.small)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isDropTargeted
-                     ? "Drop the folder to import it into \(store.scanBatch.isEmpty ? "box01" : store.scanBatch)"
-                     : "Drop a folder of scans here")
-                    .font(.item.weight(.medium))
-                Text("From FastFoto or any other scanner: JPEG, PNG or TIFF.")
+            if store.isPreparingFolder { ProgressView("Preparing scans…").controlSize(.small) }
+            if let dropError {
+                Text(dropError).font(.note).foregroundStyle(AppColors.alert)
+            }
+            if let folder = chosenFolder {
+                Picker("Files", selection: $store.scanSingleSided) {
+                    Text("Front then back").tag(false)
+                    Text("Fronts only").tag(true)
+                }
+                .pickerStyle(.segmented)
+                Text(store.scanSingleSided
+                    ? "Each image starts a card. FastFoto backs and enhanced copies are skipped."
+                    : "FastFoto backs are matched by name. Other scans are paired in filename order, front then back.")
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
-            }
-            Spacer()
-            Button("Choose folder\u{2026}") {
-                if let folder = pickFolderMac(title: "Import a folder of scans") {
-                    Task { await store.startImportFolder(folder) }
+                HStack {
+                    Button(store.scanSecondLook ? "Import as second looks" : "Import into \(store.scanBatch)") {
+                        guard ScanFolder.droppedFolder(folder) != nil else {
+                            dropError = "This folder isn’t available. Choose it again."
+                            return
+                        }
+                        chosenFolder = nil
+                        Task { await store.startImportFolder(folder.path) }
+                    }
+                    .buttonStyle(.primary)
+                    .disabled(!store.canTakeCardsIn || CardLogic.boxNameError(store.scanBatch) != nil)
+                    Button("Cancel") { chosenFolder = nil; dropError = nil }
+                        .buttonStyle(.tonal)
                 }
             }
-            .buttonStyle(.tonal)
-            .controlSize(.small)
-            .disabled(!store.canTakeCardsIn)
         }
         .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(isDropTargeted ? AppColors.accentSoft : Color.clear)
-        )
+        .background(isDropTargeted ? AppColors.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 13))
         .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(
-                    isDropTargeted ? AppColors.accent : AppColors.hairlineStrong,
-                    style: StrokeStyle(lineWidth: 1, dash: [5, 4])
-                )
+            RoundedRectangle(cornerRadius: 13)
+                .strokeBorder(isDropTargeted ? AppColors.accent : AppColors.hairlineStrong,
+                              style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
         }
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleFolderDrop(providers)
-        }
+        .dropDestination(for: URL.self) { urls, _ in
+            selectFolder(urls)
+            return chosenFolder != nil
+        } isTargeted: { isDropTargeted = $0 }
     }
 
-    private func handleFolderDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
+    private func selectFolder(_ urls: [URL]) {
+        guard urls.count == 1, let url = urls.first, let folder = ScanFolder.droppedFolder(url) else {
+            chosenFolder = nil
+            dropError = "Drop one folder here. For a single image, choose Add from a card photo."
+            return
         }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL?
-            if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else if let u = item as? URL {
-                url = u
-            } else {
-                url = nil
-            }
-            guard let url else { return }
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
-            let folderPath = isDir.boolValue ? url.path : url.deletingLastPathComponent().path
-            Task { @MainActor in
-                await store.startImportFolder(folderPath)
-            }
-        }
-        return true
+        chosenFolder = folder
+        dropError = nil
     }
     #endif
 
@@ -635,10 +608,10 @@ struct ScanView: View {
         if store.connectionStatus.isOnline {
             if let reader = store.state.reader, reader.reachable == false {
                 modelServerNotice(
-                    title: "The card reader does not answer",
+                    title: "Card reader offline",
                     note: store.unreadCount > 0
-                        ? "Cards scanned now are saved. You can read them on this \(store.deviceReaderName) with Apple Vision meanwhile."
-                        : "Cards scanned now are saved, and read once it answers again.",
+                        ? "Your cards are saved. You can identify them on this \(store.deviceReaderName) with Apple Vision."
+                        : "You can still add cards and edit their details in Cards.",
                     detail: reader.detail,
                     checking: store.isCheckingReader,
                     fallbackTitle: store.unreadCount > 0 ? (store.isReadingOnDevice ? "Reading\u{2026}" : "Read on \(store.deviceReaderName)") : nil,
@@ -648,8 +621,8 @@ struct ScanView: View {
             }
             if let grader = store.state.grader, grader.reachable == false {
                 modelServerNotice(
-                    title: "The AI grader does not answer",
-                    note: "Cards scanned now are saved, and AI graded once it answers again.",
+                    title: "AI grader offline",
+                    note: "You can still save and measure cards. Run grading later in Tools.",
                     detail: grader.detail,
                     checking: store.isCheckingGrader
                 ) { await store.checkGrader(notify: true) }
@@ -682,10 +655,13 @@ struct ScanView: View {
                     .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 if !detail.isEmpty {
-                    Text(detail)
-                        .font(.fine)
-                        .foregroundStyle(AppColors.muted)
-                        .lineLimit(2)
+                    DisclosureGroup("Connection details") {
+                        Text(detail)
+                            .font(.fine)
+                            .foregroundStyle(AppColors.muted)
+                            .textSelection(.enabled)
+                    }
+                    .font(.fine)
                 }
             }
         }
@@ -1097,7 +1073,7 @@ struct ScanView: View {
         return SectionCard {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Last stack")
+                    Text("Recently added")
                         .font(.heading)
                     Text(info)
                         .font(.note)
@@ -1105,7 +1081,7 @@ struct ScanView: View {
                 }
                 Spacer()
                 Button(cards.count > 12 ? "See all \(cards.count)" : "Open in Cards") {
-                    store.showCards(filter: .all, batch: newest.batch, sort: .newest)
+                    Task { await store.showAddedCards(ids) }
                 }
                 .buttonStyle(.tonal)
                 .controlSize(.small)
@@ -1124,28 +1100,22 @@ struct ScanView: View {
         }
     }
 
-    private var welcomeCard: some View {
-        SectionCard {
-            Text("How scanning works")
-                .font(.heading)
-            VStack(alignment: .leading, spacing: 8) {
-                stepRow("1", "Name the box the cards go into, and load a stack into the feeder (or photograph cards with the phone).")
-                stepRow("2", "Press Scan feeder. The cards are in the library as soon as they are through, and the next stack can go in.")
-                stepRow("3", "Behind the scenes each card is measured, read, priced and AI graded. Cards worth setting aside are listed here, by their place in the stack.")
-            }
-        }
-    }
+}
 
-    private func stepRow(_ num: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(num)
-                .font(.fine.weight(.bold))
-                .foregroundStyle(AppColors.accent)
-                .frame(width: 22, height: 22)
-                .background(AppColors.accentSoft, in: Circle())
-            Text(text)
-                .font(.reading)
-                .foregroundStyle(AppColors.muted)
+/// Keep the correction beside the field on both the intake screen and the iOS capture sheet.
+struct BoxNameHelp: View {
+    @Binding var name: String
+
+    var body: some View {
+        if let error = CardLogic.boxNameError(name) {
+            let suggestion = CardLogic.suggestedBoxName(name)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(error).font(.note).foregroundStyle(AppColors.alert)
+                Button("Use \(suggestion)") { name = suggestion }
+                    .lineLimit(1)
+                    .buttonStyle(.tonal)
+                    .controlSize(.small)
+            }
         }
     }
 }

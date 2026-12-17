@@ -28,12 +28,17 @@ extension AppStore {
     /// Cards can be taken in from a folder, an upload or a saved scan: the server is in reach and
     /// nothing else is coming in.
     public var canTakeCardsIn: Bool {
-        connectionStatus.isOnline && !isScanLaneBusy
+        connectionStatus.isOnline && !isScanLaneBusy && !isPreparingFolder
     }
 
-    /// The feeder can be started: cards can be taken in, and the server has a scanner.
+    /// SANE being installed does not imply a feeder was found. A non-Epson scanner must be selected.
+    public var scannerAvailable: Bool {
+        state.scanner && ((!scannersLoaded && !isLoadingScanners)
+            || scanners.contains { $0.preferred || $0.device == selectedDevice })
+    }
+
     public var canScan: Bool {
-        canTakeCardsIn && state.scanner
+        canTakeCardsIn && scannerAvailable && CardLogic.boxNameError(scanBatch) == nil
     }
 
     /// A tool of the Tools view can be started: the server is in reach and the work lane is free.
@@ -239,7 +244,7 @@ extension AppStore {
     // MARK: - Scanners, Scan, Import & Failed Scans
 
     public func loadScanners(notify: Bool) async {
-        guard let client, state.scanner else { return }
+        guard let client, state.scanner, !isLoadingScanners else { return }
         isLoadingScanners = true
         defer { isLoadingScanners = false }
         do {
@@ -255,6 +260,8 @@ extension AppStore {
                     : "Found \(scanners.count) scanner\(scanners.count == 1 ? "" : "s")")
             }
         } catch {
+            scanners = []
+            scannersLoaded = true
             if notify { showToast(error.localizedDescription) }
         }
     }
@@ -262,7 +269,7 @@ extension AppStore {
     public func startScan() async {
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !batch.isEmpty else { showToast("Enter a box name first"); return }
+        if let error = CardLogic.boxNameError(batch) { showToast(error); return }
         let wasSecond = scanSecondLook
         do {
             let started = try await client.startScan(
@@ -289,7 +296,7 @@ extension AppStore {
     public func startCloserLookScan() async {
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !batch.isEmpty else { showToast("Enter a box name first"); return }
+        if let error = CardLogic.boxNameError(batch) { showToast(error); return }
         do {
             let started = try await client.startScan(
                 batch: batch,
@@ -307,9 +314,10 @@ extension AppStore {
     }
 
     public func startImportFolder(_ folderOverride: String? = nil) async {
+        guard !isPreparingFolder else { return }
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !batch.isEmpty else { showToast("Enter a box name first"); return }
+        if let error = CardLogic.boxNameError(batch) { showToast(error); return }
         let folder = (folderOverride ?? importFolder).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !folder.isEmpty else { showToast("Choose a folder of scans first"); return }
         importFolder = folder
@@ -326,7 +334,6 @@ extension AppStore {
                 singleSided: scanSingleSided,
                 secondLook: wasSecond
             )
-            if wasSecond { scanSecondLook = false }
             return
         }
 
@@ -350,76 +357,22 @@ extension AppStore {
         singleSided: Bool,
         secondLook: Bool
     ) async {
-        let allowedExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "heic"]
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: folderURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            showToast("Could not read folder \(folderURL.lastPathComponent)")
+        isPreparingFolder = true
+        defer { isPreparingFolder = false }
+        let cards: [CapturedCard]
+        do {
+            cards = try await Task.detached(priority: .userInitiated) {
+                try ScanFolder.read(folderURL, singleSided: singleSided)
+            }.value
+        } catch {
+            showToast(error.localizedDescription)
             return
         }
-        let imageURLs = entries
-            .filter { allowedExts.contains($0.pathExtension.lowercased()) }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-
-        guard !imageURLs.isEmpty else {
-            showToast("No JPEG/PNG/TIFF scan images found in \(folderURL.lastPathComponent)")
-            return
+        if await keepCapture(batch: batch, cards: cards, singleSided: singleSided, secondLook: secondLook,
+                             preserveSides: false) {
+            if secondLook { scanSecondLook = false }
+            showToast("Queued \(cards.count) card\(cards.count == 1 ? "" : "s") for \(batch).")
         }
-
-        let jpegList: [Data] = imageURLs.compactMap { Self.jpegData(from: $0) }
-        guard !jpegList.isEmpty else {
-            showToast("Could not decode scan images in \(folderURL.lastPathComponent)")
-            return
-        }
-
-        var cards: [CapturedCard] = []
-        if singleSided {
-            cards = jpegList.map { CapturedCard(front: $0, back: nil) }
-        } else {
-            var idx = 0
-            while idx < jpegList.count {
-                let front = jpegList[idx]
-                let back = (idx + 1 < jpegList.count) ? jpegList[idx + 1] : nil
-                cards.append(CapturedCard(front: front, back: back))
-                idx += 2
-            }
-        }
-
-        let chunkSize = max(1, min(UploadQueue.mostCards, 20))
-        var queued = 0
-        for start in stride(from: 0, to: cards.count, by: chunkSize) {
-            let end = min(start + chunkSize, cards.count)
-            let ok = await keepCapture(
-                batch: batch,
-                cards: Array(cards[start ..< end]),
-                singleSided: singleSided,
-                secondLook: secondLook
-            )
-            if ok { queued += (end - start) }
-        }
-        if queued > 0 {
-            showToast("Uploading \(queued) card\(queued == 1 ? "" : "s") to the server (\(batch))")
-        }
-    }
-
-    private static func jpegData(from url: URL) -> Data? {
-        let ext = url.pathExtension.lowercased()
-        if (ext == "jpg" || ext == "jpeg"), let raw = try? Data(contentsOf: url), !raw.isEmpty {
-            return raw
-        }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return out as Data
     }
 
     public func retryFailedScan(_ failed: FailedScan) async {
@@ -652,5 +605,103 @@ extension AppStore {
         backupFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
         let destination = backupFolder
         await startTool("back the library up") { try await $0.startBackup(folder: destination) }
+    }
+}
+
+/// A folder drop never implies permission to take other files from a photo’s parent folder.
+public enum ScanFolder {
+    public static func droppedFolder(_ url: URL) -> URL? {
+        guard url.isFileURL,
+              let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]),
+              values.isDirectory == true, values.isPackage != true, values.isSymbolicLink != true else { return nil }
+        return url
+    }
+
+    struct ReadError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    static func read(_ folderURL: URL, singleSided: Bool) throws -> [CapturedCard] {
+        let allowedExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "heic"]
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            throw ReadError("Couldn’t open \(folderURL.lastPathComponent). Choose the folder again.")
+        }
+        let imageURLs = entries.filter { url in
+            guard allowedExts.contains(url.pathExtension.lowercased()),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }
+        guard !imageURLs.isEmpty else {
+            throw ReadError("No JPEG, PNG, TIFF or HEIC images in \(folderURL.lastPathComponent).")
+        }
+
+        // Pair by filename before decoding. Skipping a bad page would attach every subsequent
+        // back to the wrong front. Queue the whole selection atomically; UploadQueue splits it.
+        let pairs = ScanFolder.pairs(in: imageURLs, singleSided: singleSided)
+        var cards: [CapturedCard] = []
+        for pair in pairs {
+            guard let front = Self.jpegData(from: pair.front) else {
+                throw ReadError("Couldn’t read \(pair.front.lastPathComponent). No cards were added.")
+            }
+            var back: Data?
+            if let url = pair.back {
+                guard let data = Self.jpegData(from: url) else {
+                    throw ReadError("Couldn’t read \(url.lastPathComponent). No cards were added.")
+                }
+                back = data
+            }
+            cards.append(CapturedCard(front: front, back: back))
+        }
+        return cards
+    }
+
+    /// The upload queue stores JPEGs. Preserve scan resolution and orientation when converting.
+    public static func jpegData(from url: URL) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+            return nil
+        }
+        if CGImageSourceGetType(source) as String? == UTType.jpeg.identifier {
+            return try? Data(contentsOf: url)
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        var options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.92]
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            for key in [kCGImagePropertyOrientation, kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] {
+                options[key] = props[key]
+            }
+        }
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    /// Match capture.pair_scans on the server, including FastFoto's enhanced copies and missing backs.
+    static func pairs(in urls: [URL], singleSided: Bool) -> [(front: URL, back: URL?)] {
+        let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        func stem(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+        let byName = Dictionary(grouping: sorted, by: stem)
+        let copies = Set(byName.keys.filter { name in
+            (name.hasSuffix("_a") || name.hasSuffix("_b")) && byName[String(name.dropLast(2))] != nil
+        })
+        if !copies.isEmpty {
+            return sorted.filter { !copies.contains(stem($0)) }.map { front in
+                let backs = byName[stem(front) + "_b"] ?? []
+                let matching = backs.first { $0.pathExtension.lowercased() == front.pathExtension.lowercased() }
+                return (front, singleSided ? nil : (matching ?? backs.first))
+            }
+        }
+        return stride(from: 0, to: sorted.count, by: singleSided ? 1 : 2).map { index in
+            (sorted[index], !singleSided && index + 1 < sorted.count ? sorted[index + 1] : nil)
+        }
     }
 }

@@ -25,9 +25,17 @@ struct SetsView: View {
                 if store.state.sets.isEmpty {
                     SectionCard {
                         ContentUnavailableView {
-                            Label("No sets yet", systemImage: "books.vertical")
+                            Label(store.hasLibrarySnapshot ? "No sets yet" : "Connect to see your sets", systemImage: "books.vertical")
                         } description: {
-                            Text("Once cards are scanned and read, their sets show up here: how complete each one is, which cards are missing, and which you have twice.")
+                            Text("Once cards are identified, see how complete each set is, which cards are missing and which you have twice.")
+                        } actions: {
+                            if store.state.cards.isEmpty {
+                                Button("Add cards") { store.selectedTab = .scan }
+                                    .buttonStyle(.primary)
+                            } else {
+                                Button("Review cards") { store.showCards(filter: .all) }
+                                    .buttonStyle(.tonal)
+                            }
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)

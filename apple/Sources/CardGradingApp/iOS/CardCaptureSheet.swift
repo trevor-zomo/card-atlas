@@ -24,7 +24,10 @@ struct CardCaptureSheet: View {
     @State private var pairs: [CapturedCardPair] = []
     @State private var showDocScanner: Bool = false
     @State private var frontPickerItems: [PhotosPickerItem] = []
-    @State private var pendingBackIndex: Int?
+    @State private var pendingBackID: UUID?
+    @State private var showBackPicker = false
+    @State private var isLoadingPhotos = false
+    @State private var confirmDiscard = false
     @State private var backPickerItem: PhotosPickerItem?
     @State private var isUploading: Bool = false
     @State private var errorMessage: String?
@@ -32,10 +35,11 @@ struct CardCaptureSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Box the cards go into") {
+                Section("Box name") {
                     TextField("Box name (e.g. box04)", text: $batch)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    BoxNameHelp(name: $batch)
                     if !store.batches.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -49,6 +53,11 @@ struct CardCaptureSheet: View {
                     }
                     Toggle("Fronts only", isOn: $singleSided)
                         .tint(AppColors.accentFill)
+                    if singleSided && pairs.contains(where: { $0.back != nil }) {
+                        Text("Back photos won’t be saved. Turn off Fronts only to include them.")
+                            .font(.note)
+                            .foregroundStyle(AppColors.warn)
+                    }
                     Toggle("Second look (cards already in the library)", isOn: $secondLook)
                         .tint(AppColors.accentFill)
                 }
@@ -71,28 +80,31 @@ struct CardCaptureSheet: View {
                     PhotosPicker(
                         selection: $frontPickerItems,
                         maxSelectionCount: 20,
+                        selectionBehavior: .ordered,
                         matching: .images
                     ) {
-                        Label("Add photos from the photo library", systemImage: "photo.on.rectangle.angled")
+                        Label("Choose front photos", systemImage: "photo.on.rectangle.angled")
                     }
                     .onChange(of: frontPickerItems) { _, items in
+                        guard !items.isEmpty else { return }
                         Task { await loadPickedFronts(items) }
                     }
 
+                    if isLoadingPhotos { ProgressView("Loading photos…") }
                     Text(singleSided
-                        ? "Each scanned page becomes one card front."
-                        : "When using the camera scanner, scan front then back for each card (pairs are grouped automatically).")
+                        ? "Each page or photo becomes a separate card."
+                        : "In Photos, choose one front per card. Add each back below. With the camera, scan front then back for each card.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
 
                 if !pairs.isEmpty {
-                    Section("Queued (\(pairs.count) \(pairs.count == 1 ? "card" : "cards"))") {
+                    Section("Review (\(pairs.count) \(pairs.count == 1 ? "card" : "cards"))") {
                         ForEach(Array(pairs.enumerated()), id: \.element.id) { index, pair in
                             HStack(spacing: 12) {
                                 Image(uiImage: pair.front)
                                     .resizable()
-                                    .aspectRatio(contentMode: .fill)
+                                    .aspectRatio(contentMode: .fit)
                                     .frame(width: 48, height: 66)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
 
@@ -100,21 +112,23 @@ struct CardCaptureSheet: View {
                                     if let back = pair.back {
                                         Image(uiImage: back)
                                             .resizable()
-                                            .aspectRatio(contentMode: .fill)
+                                            .aspectRatio(contentMode: .fit)
                                             .frame(width: 48, height: 66)
                                             .clipShape(RoundedRectangle(cornerRadius: 6))
                                     } else {
-                                        PhotosPicker(selection: $backPickerItem, matching: .images) {
+                                        Button {
+                                            pendingBackID = pair.id
+                                            showBackPicker = true
+                                        } label: {
                                             VStack(spacing: 3) {
                                                 Image(systemName: "plus")
                                                 Text("Back").font(.fine)
                                             }
                                             .frame(width: 48, height: 66)
-                                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8))
                                         }
-                                        .simultaneousGesture(TapGesture().onEnded {
-                                            pendingBackIndex = index
-                                        })
+                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel("Add back for card \(index + 1)")
                                     }
                                 }
 
@@ -124,13 +138,32 @@ struct CardCaptureSheet: View {
                                     Text(pair.back != nil && !singleSided ? "Front & Back ready" : "Front ready")
                                         .font(.note)
                                         .foregroundStyle(AppColors.muted)
+                                    if !singleSided && pair.back != nil {
+                                        Menu("Edit sides") {
+                                            Button("Swap front and back") {
+                                                guard let idx = pairs.firstIndex(where: { $0.id == pair.id }),
+                                                      let back = pairs[idx].back else { return }
+                                                pairs[idx].back = pairs[idx].front
+                                                pairs[idx].front = back
+                                            }
+                                            Button("Remove back", role: .destructive) {
+                                                if let idx = pairs.firstIndex(where: { $0.id == pair.id }) {
+                                                    pairs[idx].back = nil
+                                                }
+                                            }
+                                        }
+                                        .font(.note)
+                                        .buttonStyle(.borderless)
+                                    }
                                 }
                                 Spacer()
                                 Button(role: .destructive) {
-                                    pairs.remove(at: index)
+                                    pairs.removeAll { $0.id == pair.id }
                                 } label: {
                                     Image(systemName: "trash")
                                 }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Remove card \(index + 1)")
                             }
                         }
                     }
@@ -155,13 +188,22 @@ struct CardCaptureSheet: View {
                     }
                 }
             }
+            .disabled(isLoadingPhotos || isUploading)
+            .interactiveDismissDisabled(!pairs.isEmpty || isLoadingPhotos || isUploading)
             .scrollContentBackground(.hidden)
             .background(AppColors.pageBackground)
-            .navigationTitle("Scan with the camera")
+            .navigationTitle("Add cards")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if pairs.isEmpty { dismiss() } else { confirmDiscard = true }
+                    }
+                    .disabled(isLoadingPhotos || isUploading)
+                    .confirmationDialog("Discard these photos?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                        Button("Discard", role: .destructive) { dismiss() }
+                        Button("Keep editing", role: .cancel) {}
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isUploading
@@ -169,7 +211,7 @@ struct CardCaptureSheet: View {
                         : (store.connectionStatus.isOnline ? "Upload (\(pairs.count))" : "Keep (\(pairs.count))")) {
                         Task { await upload() }
                     }
-                    .disabled(pairs.isEmpty || batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUploading)
+                    .disabled(pairs.isEmpty || CardLogic.boxNameError(batch) != nil || isUploading || isLoadingPhotos)
                 }
             }
             .onAppear {
@@ -177,8 +219,10 @@ struct CardCaptureSheet: View {
                     batch = store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch
                 }
             }
+            .photosPicker(isPresented: $showBackPicker, selection: $backPickerItem, matching: .images)
             .onChange(of: backPickerItem) { _, item in
-                Task { await loadPickedBack(item) }
+                guard let item, let id = pendingBackID else { return }
+                Task { await loadPickedBack(item, for: id) }
             }
             .sheet(isPresented: $showDocScanner) {
                 DocumentCameraView(
@@ -214,21 +258,32 @@ struct CardCaptureSheet: View {
     }
 
     private func loadPickedFronts(_ items: [PhotosPickerItem]) async {
-        defer { frontPickerItems = [] }
-        for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self),
-               let img = UIImage(data: data) {
-                pairs.append(CapturedCardPair(front: img, back: nil))
+        isLoadingPhotos = true
+        errorMessage = nil
+        defer { frontPickerItems = []; isLoadingPhotos = false }
+        var loaded: [CapturedCardPair] = []
+        for (index, item) in items.enumerated() {
+            guard let data = try? await item.loadTransferable(type: Data.self),
+                  let image = UIImage(data: data) else {
+                errorMessage = "Couldn’t load photo \(index + 1). None of this selection was added. Select the fronts again."
+                return
             }
+            loaded.append(CapturedCardPair(front: image, back: nil))
         }
+        pairs.append(contentsOf: loaded)
     }
 
-    private func loadPickedBack(_ item: PhotosPickerItem?) async {
-        defer { backPickerItem = nil; pendingBackIndex = nil }
-        guard let item, let idx = pendingBackIndex, pairs.indices.contains(idx),
-              let data = try? await item.loadTransferable(type: Data.self),
-              let img = UIImage(data: data) else { return }
-        pairs[idx].back = img
+    private func loadPickedBack(_ item: PhotosPickerItem, for id: UUID) async {
+        isLoadingPhotos = true
+        errorMessage = nil
+        defer { backPickerItem = nil; pendingBackID = nil; isLoadingPhotos = false }
+        guard let data = try? await item.loadTransferable(type: Data.self),
+              let image = UIImage(data: data) else {
+            errorMessage = "Couldn’t load that back photo. Choose another image."
+            return
+        }
+        guard let index = pairs.firstIndex(where: { $0.id == id }) else { return }
+        pairs[index].back = image
     }
 
     private func upload() async {
@@ -236,14 +291,16 @@ struct CardCaptureSheet: View {
         errorMessage = nil
         defer { isUploading = false }
 
-        let cards: [CapturedCard] = pairs.compactMap { pair in
-            guard let frontData = pair.front.jpegData(compressionQuality: 0.92) else { return nil }
-            let backData = singleSided ? nil : pair.back?.jpegData(compressionQuality: 0.92)
-            return CapturedCard(front: frontData, back: backData)
-        }
-        guard !cards.isEmpty else {
-            errorMessage = "Could not encode captured images."
-            return
+        var cards: [CapturedCard] = []
+        for (index, pair) in pairs.enumerated() {
+            let back = singleSided ? nil : pair.back
+            let backData = back?.jpegData(compressionQuality: 0.92)
+            guard let frontData = pair.front.jpegData(compressionQuality: 0.92),
+                  back == nil || backData != nil else {
+                errorMessage = "Couldn’t prepare card \(index + 1). Replace that photo and try again. Nothing was uploaded."
+                return
+            }
+            cards.append(CapturedCard(front: frontData, back: backData))
         }
         // kept on the device before anything is sent: nothing is lost when the server does not answer
         let kept = await store.keepCapture(

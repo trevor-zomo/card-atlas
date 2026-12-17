@@ -76,12 +76,14 @@ extension AppStore {
         batch: String,
         cards: [CapturedCard],
         singleSided: Bool,
-        secondLook: Bool
+        secondLook: Bool,
+        preserveSides: Bool = true
     ) async -> Bool {
         let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { showToast("Enter a box name first"); return false }
+        if let error = CardLogic.boxNameError(trimmed) { showToast(error); return false }
         do {
-            try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided, secondLook: secondLook)
+            try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided,
+                                      secondLook: secondLook, preserveSides: preserveSides ? true : nil)
         } catch {
             showToast(error.localizedDescription)
             return false

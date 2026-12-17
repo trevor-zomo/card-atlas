@@ -46,6 +46,7 @@ struct CardShowScannerView: View {
     @State private var lastAutoScanAt: Date = .distantPast
     #elseif os(macOS)
     @State private var showFileImporter: Bool = false
+    @State private var showBackImporter = false
     @State private var isDropTargeted: Bool = false
     #endif
 
@@ -77,6 +78,9 @@ struct CardShowScannerView: View {
         }
         .task(id: "\(store.keptCards.count)|\(store.cacheStats.cachedImages)") {
             indexStats = await engine.stats(for: store.keptCards, cache: store.cache)
+        }
+        .onAppear {
+            if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
         }
     }
 
@@ -133,12 +137,19 @@ struct CardShowScannerView: View {
                 Spacer(minLength: 8)
 
                 if let result = scanResult {
-                    resultCard(result)
-                        .padding(.horizontal, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    ViewThatFits(in: .vertical) {
+                        resultCard(result).fixedSize(horizontal: false, vertical: true)
+                        ScrollView {
+                            resultCard(result)
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                    }
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 iosBottomControlsBar
+                    .disabled(isScanning || isUploadingNewCard)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
             }
@@ -232,13 +243,13 @@ struct CardShowScannerView: View {
             if needsIndexing && !isIndexingNow {
                 HStack(spacing: 8) {
                     StatusDot(tone: .warn)
-                    Text("\(indexStats.totalCachedCount - indexStats.indexedCount) cached cards not visually indexed yet")
+                    Text("Prepare saved card photos for offline matching.")
                         .font(.fine.weight(.medium))
                         .foregroundStyle(.white.opacity(0.92))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button("Index Offline Prints") {
+                    Button("Prepare offline matches") {
                         Task { await runOfflineIndexing() }
                     }
                     .font(.fine.weight(.bold))
@@ -324,7 +335,7 @@ struct CardShowScannerView: View {
     }
 
     private func handleCardLockTransition(locked: Bool) {
-        guard autoScanEnabled, locked, !isScanning, camera.cameraAvailable else {
+        guard autoScanEnabled, locked, !isScanning, !isUploadingNewCard, camera.cameraAvailable else {
             lockStartedAt = nil
             return
         }
@@ -337,7 +348,7 @@ struct CardShowScannerView: View {
             guard !Task.isCancelled,
                   autoScanEnabled,
                   camera.isCardLocked,
-                  !isScanning,
+                  !isScanning, !isUploadingNewCard,
                   lockStartedAt == now else {
                 return
             }
@@ -369,7 +380,10 @@ struct CardShowScannerView: View {
             errorMessage = "Could not load selected photo."
             return
         }
-        let jpeg = UIImage(data: raw)?.jpegData(compressionQuality: 0.90) ?? raw
+        guard let jpeg = UIImage(data: raw)?.jpegData(compressionQuality: 0.90) else {
+            errorMessage = "Couldn’t open that photo. Choose another image."
+            return
+        }
         await analyzeImageBytes(jpeg)
     }
     #endif
@@ -381,6 +395,7 @@ struct CardShowScannerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 macHeaderBar
+                    .disabled(isUploadingNewCard)
                 macStageCard
 
                 if let errorMessage {
@@ -410,6 +425,14 @@ struct CardShowScannerView: View {
                 errorMessage = error.localizedDescription
             }
         }
+        .fileImporter(isPresented: $showBackImporter, allowedContentTypes: [.image]) { result in
+            switch result {
+            case .success(let url):
+                Task { await analyzeMacFileURL(url, asBack: true) }
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private var macHeaderBar: some View {
@@ -425,9 +448,9 @@ struct CardShowScannerView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Card-Show Offline Scanner")
+                    Text("Check a card photo")
                         .font(.sectionTitle)
-                    Text("100% on-device Apple Vision OCR + Neural Engine FeaturePrint matching against your cached library & set checklists.")
+                    Text("Choose the front of a card. Check the match, add the back if you have it, then select Add to Library.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -441,7 +464,7 @@ struct CardShowScannerView: View {
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label("Choose Card Image\u{2026}", systemImage: "photo.badge.magnifyingglass")
+                    Label("Choose card photo\u{2026}", systemImage: "photo.badge.magnifyingglass")
                 }
                 .buttonStyle(.primary)
                 .disabled(isScanning)
@@ -450,7 +473,7 @@ struct CardShowScannerView: View {
                     Button {
                         Task { await runOfflineIndexing() }
                     } label: {
-                        Label("Index Offline Prints", systemImage: "cpu")
+                        Label("Prepare offline matches", systemImage: "cpu")
                     }
                     .buttonStyle(.tonal)
                     .disabled(isIndexingNow)
@@ -458,7 +481,7 @@ struct CardShowScannerView: View {
                     Button {
                         Task { await runOfflineIndexing() }
                     } label: {
-                        Label("Rebuild Prints", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Refresh matches", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .buttonStyle(.tonal)
                     .disabled(isIndexingNow)
@@ -468,7 +491,7 @@ struct CardShowScannerView: View {
                     Button {
                         Task { await testCachedLibraryCard() }
                     } label: {
-                        Label("Test Cached Card", systemImage: "sparkles")
+                        Label("Try a saved card", systemImage: "sparkles")
                     }
                     .buttonStyle(.tonal)
                     .disabled(isScanning)
@@ -481,7 +504,7 @@ struct CardShowScannerView: View {
                 if isScanning {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("Running Vision\u{2026}")
+                        Text("Reading card\u{2026}")
                             .font(.note.weight(.medium))
                             .foregroundStyle(AppColors.muted)
                     }
@@ -522,7 +545,7 @@ struct CardShowScannerView: View {
                     .frame(maxWidth: 220, maxHeight: 280)
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("On-Device Vision Telemetry")
+                        Text("Details found on this card")
                             .font(.heading)
                             .foregroundStyle(AppColors.ink)
 
@@ -539,18 +562,18 @@ struct CardShowScannerView: View {
                                     PillBadge(text: "#\(result.extractedCardNumber)", tone: .neutral, compact: true)
                                 }
                                 if result.detectedQuadNormalized != nil {
-                                    PillBadge(text: "Card Quad Locked", tone: .good, systemImage: "viewfinder", compact: true)
+                                    PillBadge(text: "Edges found", tone: .good, systemImage: "viewfinder", compact: true)
                                 }
                             }
 
                             if !result.extractedPlayer.isEmpty {
-                                Text("OCR Player: \(result.extractedPlayer)")
+                                Text("Player \(result.extractedPlayer)")
                                     .font(.item.weight(.semibold))
                                     .foregroundStyle(AppColors.ink)
                             }
 
                             if !result.recognizedLines.isEmpty {
-                                Text("Raw OCR: \(result.recognizedLines.prefix(6).joined(separator: " \u{00b7} "))")
+                                Text("Text found \(result.recognizedLines.prefix(6).joined(separator: " \u{00b7} "))")
                                     .font(.note)
                                     .foregroundStyle(AppColors.muted)
                                     .lineLimit(3)
@@ -559,7 +582,7 @@ struct CardShowScannerView: View {
 
                         Spacer(minLength: 4)
 
-                        Text("Drop another card photo here anytime to test instant offline lookup.")
+                        Text("Dropping a new front here replaces this preview.")
                             .font(.fine)
                             .foregroundStyle(AppColors.muted)
                     }
@@ -571,10 +594,10 @@ struct CardShowScannerView: View {
                     Image(systemName: isDropTargeted ? "viewfinder.circle.fill" : "photo.badge.arrow.down")
                         .font(.largeTitle.weight(.medium))
                         .foregroundStyle(isDropTargeted ? AppColors.accent : AppColors.muted)
-                    Text(isDropTargeted ? "Drop card photo to scan offline" : "Drag & Drop Any Trading Card Photo")
+                    Text(isDropTargeted ? "Drop to check this card" : "Drop a photo of the front here")
                         .font(.heading)
                         .foregroundStyle(AppColors.ink)
-                    Text("Runs native Apple Vision OCR, quadrilateral detection, border centering preview, and Neural Engine FeaturePrint matching completely offline.")
+                    Text("Keep all four corners visible. Your Mac checks the photo against the cards and checklists saved on this device.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                         .multilineTextAlignment(.center)
@@ -584,33 +607,19 @@ struct CardShowScannerView: View {
             }
         }
         .frame(minHeight: 240)
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleMacDrop(providers)
-        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !isScanning && !isUploadingNewCard else { return false }
+            guard urls.count == 1, let url = urls.first, url.isFileURL else {
+                errorMessage = "Drop one card photo at a time. Use Add cards to import a folder."
+                return false
+            }
+            Task { await analyzeMacFileURL(url) }
+            return true
+        } isTargeted: { isDropTargeted = $0 }
     }
 
-    private func handleMacDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL?
-            if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else if let direct = item as? URL {
-                url = direct
-            } else {
-                url = nil
-            }
-            guard let url else { return }
-            Task { @MainActor in
-                await analyzeMacFileURL(url)
-            }
-        }
-        return true
-    }
-
-    private func analyzeMacFileURL(_ url: URL) async {
+    private func analyzeMacFileURL(_ url: URL, asBack: Bool = false) async {
+        guard !isScanning && !isUploadingNewCard else { return }
         isScanning = true
         errorMessage = nil
         defer { isScanning = false }
@@ -618,10 +627,13 @@ struct CardShowScannerView: View {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
-        guard let data = try? Data(contentsOf: url) else {
+        guard let data = await Task.detached(priority: .userInitiated, operation: {
+            ScanFolder.jpegData(from: url)
+        }).value else {
             errorMessage = "Could not read image file \(url.lastPathComponent)."
             return
         }
+        isWaitingForBack = asBack
         await analyzeImageBytes(data)
     }
 
@@ -721,11 +733,7 @@ struct CardShowScannerView: View {
                 GuideResultCard(
                     match: match,
                     chosenId: $chosenCandidateId,
-                    hasBackPhoto: backPhotoData != nil,
-                    isWaitingForBack: isWaitingForBack,
                     onClose: { clearResult() },
-                    onAddBack: { isWaitingForBack = true },
-                    onCancelBack: { isWaitingForBack = false },
                     onOpenCard: onSelectOwnedCard
                 )
                 addToLibraryRow(primary: ownership == .notInLibrary)
@@ -745,35 +753,108 @@ struct CardShowScannerView: View {
                 .foregroundStyle(AppColors.good)
                 .fixedSize(horizontal: false, vertical: true)
         } else if let imageData = lastScannedImageData, let onUploadNewCard {
-            Button {
-                Task {
-                    isUploadingNewCard = true
-                    defer { isUploadingNewCard = false }
-                    if await onUploadNewCard(imageData, backPhotoData) {
-                        keptNote = store.connectionStatus.isOnline
-                            ? "Sent to the server to be added to the library."
-                            : "Kept on this device. It is added to the library when the server is in reach."
+            VStack(spacing: 8) {
+                backControls
+                HStack {
+                    Text("Box").font(.note.weight(.medium))
+                    TextField("Box name", text: $store.scanBatch)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("Box name")
+                    if !store.batches.isEmpty {
+                        Menu("Boxes") {
+                            ForEach(store.batches, id: \.self) { box in
+                                Button(box) { store.scanBatch = box }
+                            }
+                        }
+                        .fixedSize()
                     }
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    if isUploadingNewCard {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "plus.circle.fill")
-                    }
-                    Text(isUploadingNewCard
-                        ? "Saving\u{2026}"
-                        : (backPhotoData == nil ? "Add to Library" : "Add to Library (Front and Back)"))
-                }
-                .frame(maxWidth: .infinity)
+                BoxNameHelp(name: $store.scanBatch)
+                addPhotoButton(imageData, primary: primary, upload: onUploadNewCard)
+                    .disabled(isWaitingForBack || CardLogic.boxNameError(store.scanBatch) != nil)
             }
-            .buttonStyle(primary ? AppButtonStyle.primary : AppButtonStyle.tonal)
-            .disabled(isUploadingNewCard)
+            .disabled(isUploadingNewCard || isScanning)
         }
     }
 
+    // Adding a back is independent of how confident the reader is, or whether a guide is installed.
+    @ViewBuilder private var backControls: some View {
+        if let data = backPhotoData {
+            HStack(spacing: 8) {
+                #if os(macOS)
+                if let image = NSImage(data: data) {
+                    Image(nsImage: image).resizable().scaledToFit().frame(width: 44, height: 54)
+                }
+                #else
+                if let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFit().frame(width: 44, height: 54)
+                }
+                #endif
+                Text(backLines.isEmpty ? "Back attached. No text found." : "Back attached")
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
+                Spacer(minLength: 0)
+                Button("Remove back") {
+                    backPhotoData = nil
+                    backLines = []
+                    Task { await matchAgainstLists() }
+                }
+                .buttonStyle(.tonal)
+                .controlSize(.small)
+            }
+        } else if isWaitingForBack {
+            HStack {
+                Text("Photograph the back or choose it from Photos.").font(.note)
+                Button("Cancel") { isWaitingForBack = false }.buttonStyle(.tonal)
+            }
+        } else {
+            Button {
+                #if os(macOS)
+                showBackImporter = true
+                #else
+                isWaitingForBack = true
+                #endif
+            } label: {
+                Label("Add a photo of the back", systemImage: "photo.badge.plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.tonal)
+        }
+    }
+
+    private func addPhotoButton(_ imageData: Data, primary: Bool, upload: @escaping (Data, Data?) async -> Bool) -> some View {
+        Button {
+            Task {
+                isUploadingNewCard = true
+                defer { isUploadingNewCard = false }
+                if await upload(imageData, backPhotoData) {
+                    keptNote = store.connectionStatus.isOnline
+                        ? "Queued for \(store.scanBatch). Check the upload in Add cards."
+                        : "Saved on this device. It will upload to \(store.scanBatch) when you reconnect."
+                } else {
+                    errorMessage = store.toastMessage ?? "Couldn’t save this card. Check the box name in Add cards and try again."
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if isUploadingNewCard {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "plus.circle.fill")
+                }
+                Text(isUploadingNewCard
+                    ? "Saving\u{2026}"
+                    : (backPhotoData == nil ? "Add to Library" : "Add to Library (Front and Back)"))
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(primary ? AppButtonStyle.primary : AppButtonStyle.tonal)
+    }
+
     private func clearResult() {
+        lastScannedImageData = nil
+        errorMessage = nil
         scanResult = nil
         guideMatch = nil
         chosenCandidateId = nil
@@ -811,11 +892,11 @@ struct CardShowScannerView: View {
             if let progress = indexingProgress {
                 indexPill("Indexing \(progress.done)/\(progress.total)", tone: .accent)
             } else if indexStats.indexedCount > 0 && !needsIndexing {
-                indexPill("Offline Ready \u{00b7} \(indexStats.indexedCount) prints", tone: .good)
+                indexPill("Offline matching ready", tone: .good)
             } else if indexStats.totalCachedCount > 0 {
-                indexPill("Offline \(indexStats.indexedCount)/\(indexStats.totalCachedCount) prints", tone: .warn)
+                indexPill("\(indexStats.indexedCount) of \(indexStats.totalCachedCount) ready offline", tone: .warn)
             } else {
-                indexPill("Offline OCR Ready", tone: .neutral)
+                indexPill("Works offline", tone: .neutral)
             }
         }
     }
@@ -917,8 +998,7 @@ struct CardShowScannerView: View {
                 }
             }
 
-            // 1-Tap Action Row
-            HStack(spacing: 10) {
+            VStack(spacing: 10) {
                 if let ownedCard = resolvedOwnedCard, let onSelectOwnedCard {
                     Button {
                         onSelectOwnedCard(ownedCard)
@@ -933,7 +1013,7 @@ struct CardShowScannerView: View {
             }
 
             if store.guideMatcher == nil {
-                Text("No set lists on this device: it only knows your own cards. Connect to the server once to fetch the lists (Tools).")
+                Text("Offline matches use your saved cards. Connect in Tools to download set checklists.")
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1112,19 +1192,13 @@ struct CardShowScannerView: View {
             }.value
             isWaitingForBack = false
             keptNote = nil
-            if backLines.isEmpty {
-                errorMessage = "No text could be read on the photo of the back. Try once more, closer and without glare."
-                backPhotoData = nil
-            }
             await matchAgainstLists()
             signalResult()
             return
         }
 
+        clearResult()
         lastScannedImageData = data
-        backPhotoData = nil
-        backLines = []
-        keptNote = nil
         let result = await engine.analyzeCardImage(
             data,
             cards: store.keptCards,

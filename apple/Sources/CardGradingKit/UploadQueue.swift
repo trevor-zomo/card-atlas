@@ -25,6 +25,8 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     public var batch: String
     public var singleSided: Bool
     public var secondLook: Bool
+    /// Set only for sides explicitly chosen by the collector. Older captures omit this flag.
+    public var preserveSides: Bool?
     public var takenAt: Date
     public var cards: [QueuedCard]
     /// How large its photos are together, in bytes.
@@ -38,6 +40,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
         batch: String,
         singleSided: Bool,
         secondLook: Bool,
+        preserveSides: Bool? = nil,
         takenAt: Date,
         cards: [QueuedCard],
         bytes: Int,
@@ -48,6 +51,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
         self.batch = batch
         self.singleSided = singleSided
         self.secondLook = secondLook
+        self.preserveSides = preserveSides
         self.takenAt = takenAt
         self.cards = cards
         self.bytes = bytes
@@ -198,6 +202,7 @@ public actor UploadQueue {
         cards: [CapturedCard],
         singleSided: Bool,
         secondLook: Bool,
+        preserveSides: Bool? = nil,
         takenAt: Date = Date()
     ) throws -> [QueuedCapture] {
         guard !cards.isEmpty else { throw UploadQueueError.nothingToKeep }
@@ -226,7 +231,7 @@ public actor UploadQueue {
                 // the parts of one capture keep their order: each is a moment later than the one before
                 let capture = QueuedCapture(
                     id: id, batch: batch, singleSided: singleSided, secondLook: secondLook,
-                    takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
+                    preserveSides: preserveSides, takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
                 )
                 try write(capture, in: saving)
                 // only a capture that is whole gets its name

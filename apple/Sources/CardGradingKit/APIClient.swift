@@ -480,6 +480,7 @@ public struct APIClient: Sendable {
         cards: [CardUploadItem],
         singleSided: Bool = false,
         secondLook: Bool = false,
+        preserveSides: Bool? = nil,
         uploadId: String
     ) async throws -> UploadAnswer {
         struct UploadBody: Encodable {
@@ -487,6 +488,7 @@ public struct APIClient: Sendable {
             let cards: [CardUploadItem]
             let single_sided: Bool
             let second_look: Bool
+            let preserve_sides: Bool?
             let upload_id: String
         }
         struct Answer: Decodable {
@@ -516,6 +518,7 @@ public struct APIClient: Sendable {
                 cards: cards,
                 single_sided: singleSided,
                 second_look: secondLook,
+                preserve_sides: preserveSides,
                 upload_id: uploadId
             ),
             timeout: 120
@@ -646,6 +649,7 @@ extension APIClient: UploadTransport {
             cards: items,
             singleSided: capture.singleSided,
             secondLook: capture.secondLook,
+            preserveSides: capture.preserveSides,
             uploadId: capture.id
         )
     }

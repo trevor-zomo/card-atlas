@@ -7,6 +7,7 @@ import SwiftUI
 struct ActivityStripView: View {
     @EnvironmentObject private var store: AppStore
     var horizontalPadding: CGFloat = 16
+    var openCard: ((String) -> Void)?
 
     var body: some View {
         // (the seconds until the server asks a model server again are counted down between two looks at it)
@@ -15,7 +16,7 @@ struct ActivityStripView: View {
             if !rows.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(rows, id: \.lane) { row in
-                        ActivityRowView(row: row)
+                        ActivityRowView(row: row, openCard: openCard)
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
@@ -65,6 +66,7 @@ struct ActivityRowView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dynamicTypeSize) private var typeSize
     let row: ActivityRow
+    var openCard: ((String) -> Void)?
 
     @State private var logExpanded: Bool = false
     @State private var openedLogOf: String = ""
@@ -84,18 +86,40 @@ struct ActivityRowView: View {
         row.actions.filter { $0 == .stop || $0 == .stopDeviceRead || $0 == .dismiss }
     }
 
+    private var sourceName: String {
+        guard row.lane == .scan else { return row.lane.title }
+        switch store.jobs.scan?.kind {
+        case "upload": return "Photo upload"
+        case "import": return "Folder import"
+        default: return row.lane.title
+        }
+    }
+
+    @ViewBuilder private var addedCardsButton: some View {
+        if row.lane == .scan, let job = store.jobs.scan, job.isDone, !job.cardIds.isEmpty {
+            Button(job.cardIds.count == 1 ? "View card" : "View added cards") {
+                Task { await store.showAddedCards(job.cardIds, openSingle: openCard) }
+            }
+            .buttonStyle(.tonal)
+            .controlSize(.small)
+            .fixedSize()
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if row.tone == .done {
                 // what went well is said in a line or two, and takes no more room than that
                 HStack(alignment: .center, spacing: 10) {
                     symbol
-                    (Text(row.title).font(.item.weight(.semibold)).foregroundStyle(AppColors.ink)
-                        + Text(row.detail.isEmpty ? "" : "   " + row.detail).font(.note).foregroundStyle(AppColors.muted))
+                    let title = Text(row.title).font(.item.weight(.semibold)).foregroundStyle(AppColors.ink)
+                    let detail = Text(row.detail.isEmpty ? "" : "   " + row.detail).font(.note).foregroundStyle(AppColors.muted)
+                    Text("\(title)\(detail)")
                         .lineLimit(typeSize.isAccessibilitySize ? 8 : (stacked ? 3 : 2))
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("\(row.lane.title): \(row.title). \(row.detail)")
+                        .accessibilityLabel("\(sourceName). \(row.title). \(row.detail)")
                     Spacer(minLength: 4)
+                    if !stacked { addedCardsButton }
                     buttons(row.actions)
                 }
             } else {
@@ -113,6 +137,7 @@ struct ActivityRowView: View {
                 }
             }
 
+            if stacked || row.tone != .done { addedCardsButton }
             if let fraction = row.fraction {
                 ThinProgressBar(fraction: fraction)
                     .padding(.leading, 30)
@@ -169,12 +194,16 @@ struct ActivityRowView: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(row.lane.title)
+            Text(sourceName)
                 .font(.fine.weight(.semibold))
                 .foregroundStyle(AppColors.muted)
+                .lineLimit(1)
             Text(row.title)
                 .font(.item.weight(.semibold))
                 .foregroundStyle(AppColors.ink)
+                // A split view measures its minimum with a very narrow column. An unbounded
+                // title there can push the sidebar and the entire activity strip offscreen.
+                .lineLimit(typeSize.isAccessibilitySize ? 8 : 4)
                 .fixedSize(horizontal: false, vertical: true)
             if !row.detail.isEmpty {
                 Text(row.detail)

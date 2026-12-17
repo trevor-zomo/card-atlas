@@ -125,6 +125,26 @@ public struct ActiveSetFilter: Equatable, Sendable {
 }
 
 public enum CardLogic {
+    /// A box becomes part of a file name and the card ID used by the server.
+    public static func boxNameError(_ input: String) -> String? {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "Enter a box name to keep these cards together." }
+        if name.count > 120 { return "Use at most 120 characters for the box name." }
+        if name.contains("..") { return "Use single dots in the box name." }
+        if name.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"#, options: .regularExpression) == nil {
+            return "Start with a letter or number. Use only A–Z, 0–9, dots, dashes and underscores."
+        }
+        return nil
+    }
+
+    public static func suggestedBoxName(_ input: String) -> String {
+        let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^[^0-9a-zA-Z]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"[^0-9a-zA-Z_.-]+"#, with: "-", options: .regularExpression)
+            .replacingOccurrences(of: #"\.{2,}"#, with: ".", options: .regularExpression)
+        return cleaned.isEmpty ? "box01" : String(cleaned.prefix(120))
+    }
+
     public static let wellKnownReason = "well-known player: check what this card sells for"
     public static let starterRarities = ["Common", "Uncommon", "Rare", "Very rare", "One of a kind"]
     public static let starterCategories = ["Keep", "Sell", "Send for grading", "Rookie card", "Error card", "Duplicate"]
@@ -358,11 +378,8 @@ public enum CardLogic {
         let words = search
             .lowercased()
             .split(whereSeparator: { $0.isWhitespace })
-            .map { word -> String in
-                let s = String(word)
-                return s.hasPrefix("#") ? String(s.dropFirst()) : s
-            }
-            .filter { !$0.isEmpty }
+            .filter { $0 != "#" }
+            .map(String.init)
 
         var result = cards.filter { card in
             if filter != .rescans && isRescan(card) { return false }
@@ -403,7 +420,11 @@ public enum CardLogic {
                 card.category, card.rarity, card.note,
             ].map { $0.lowercased() }
             return words.allSatisfy { word in
-                haystack.contains { $0.contains(word) }
+                if word.hasPrefix("#") {
+                    let number = card.cardNumber.lowercased()
+                    return (number.hasPrefix("#") ? number.dropFirst() : number[...]) == word.dropFirst()
+                }
+                return haystack.contains { $0.contains(word) }
             }
         }
 

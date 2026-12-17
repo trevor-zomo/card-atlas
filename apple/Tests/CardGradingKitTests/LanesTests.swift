@@ -7,6 +7,12 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((String, String, [String: Any]) -> (Int, String))?
     private static let lock = NSLock()
     nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any])] = []
+    typealias Reply = @Sendable (Int, String) -> Void
+    nonisolated(unsafe) private static var delayed: AsyncStream<Reply>.Continuation?
+
+    static func delayNextState() -> AsyncStream<Reply> {
+        AsyncStream { continuation in lock.withLock { delayed = continuation } }
+    }
 
     static func requests(to path: String) -> [[String: Any]] {
         lock.lock()
@@ -47,8 +53,19 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
         let path = request.url?.path ?? ""
         Self.lock.lock()
         Self.asked.append((method, path, body))
+        let pending = path == "/api/state" ? Self.delayed : nil
+        if pending != nil { Self.delayed = nil }
         Self.lock.unlock()
+        if let pending {
+            pending.yield { [self] status, answer in respond(status, answer) }
+            pending.finish()
+            return
+        }
         let (status, answer) = Self.handler?(method, path, body) ?? (404, "{\"error\": \"Not found\"}")
+        respond(status, answer)
+    }
+
+    private func respond(_ status: Int, _ answer: String) {
         let response = HTTPURLResponse(
             url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
         )!
@@ -102,6 +119,37 @@ private func state(jobs: String?, queue waiting: String?, legacy: String = "null
 
 @Suite("Lanes: the scanner does not wait for the cards to be read", .serialized)
 struct LanesTests {
+    @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
+    @MainActor
+    func overlappingRefreshes() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = AppStore(
+            defaultServerURL: "http://lanes.local:8765",
+            cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+            guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+            uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+            userDefaults: defaults, session: LaneServer.session()
+        )
+        LaneServer.handler = { _, _, _ in (200, state(jobs: nil, queue: nil, unread: false)) }
+        var held = LaneServer.delayNextState().makeAsyncIterator()
+        let earlier = Task { await store.refresh() }
+        let pending = try #require(await held.next())
+        await store.refresh()
+        #expect(store.unreadCount == 0)
+        pending(200, state(jobs: nil, queue: nil, unread: true))
+        await earlier.value
+        #expect(store.unreadCount == 0)
+        let cached = await store.cache.loadSnapshot()
+        #expect(cached?.state.cards.first?.unread == false)
+    }
+
     @Test("Decodes the jobs of both lanes, the waiting cards, the AI grader and a card's AI grade")
     func decoding() throws {
         let json = """

@@ -9,9 +9,13 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                portfolioHeroCard
-                gradingFunnelSection
-                setsAndBoxesSection
+                if store.state.cards.isEmpty {
+                    firstCard
+                } else {
+                    portfolioHeroCard
+                    gradingFunnelSection
+                    setsAndBoxesSection
+                }
             }
             .frame(maxWidth: 1100)
             .frame(maxWidth: .infinity)
@@ -24,12 +28,46 @@ struct HomeView: View {
         }
     }
 
+    private var firstCard: some View {
+        let waiting = store.waitingCardCount
+        let title = store.hasLibrarySnapshot ? "Start your card library" : "Save photos on this device"
+        let action = store.hasLibrarySnapshot ? "Add your first card" : "Add cards"
+        return SectionCard(spacing: 16) {
+            Image(systemName: waiting > 0 ? "tray.and.arrow.up" : "rectangle.stack.badge.plus")
+                .font(.largeTitle)
+                .foregroundStyle(AppColors.accent)
+            Text(waiting > 0 ? "Cards waiting to upload" : title)
+                .font(.title2.bold())
+            Group {
+                if waiting > 0 {
+                    Text("\(waiting) \(waiting == 1 ? "card is" : "cards are") saved on this device. Check the upload before adding the same cards again.")
+                } else if !store.connectionStatus.isOnline {
+                    Text("You can save card photos on this device now. They’ll upload when you connect to your library.")
+                } else {
+                    Text("Start with one card. Choose a box, add a photo of the front and include the back if you have it. Open Cards to check the scans, centering and corners.")
+                }
+            }
+            .font(.reading)
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(AppColors.muted)
+            Button {
+                store.selectedTab = .scan
+            } label: {
+                Label(waiting > 0 ? "Check uploads" : action, systemImage: waiting > 0 ? "tray" : "plus")
+            }
+            .buttonStyle(.primary)
+            .controlSize(.large)
+        }
+    }
+
     // MARK: - Portfolio Hero Card
 
     private var portfolioHeroCard: some View {
         // Value, card count and queue size are the server's own totals.
         let totalValue = store.libraryValue
         let cardCount = store.libraryCardCount
+        let valued = store.valuedCardCount
+        let hasPrices = valued > 0 || (totalValue ?? 0) > 0
         let queuedCount = store.submissionCount
 
         return SectionCard(spacing: 16) {
@@ -39,12 +77,21 @@ struct HomeView: View {
                         .font(.note.weight(.semibold))
                         .foregroundStyle(AppColors.muted)
 
-                    Text(totalValue.map(CardLogic.formatMoney) ?? "\u{2014}")
+                    Text(hasPrices ? (totalValue.map(CardLogic.formatMoney) ?? "Unavailable") : "No prices yet")
                         .font(.largeTitle.weight(.bold))
                         .monospacedDigit()
                         .foregroundStyle(AppColors.ink)
                         .minimumScaleFactor(0.75)
                         .lineLimit(1)
+                    if !hasPrices {
+                        Text("Enter a value on a card or match it to a price guide.")
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
+                    } else if valued > 0 && valued < cardCount {
+                        Text("Based on \(valued.formatted()) of \(cardCount.formatted()) cards with a value.")
+                            .font(.note)
+                            .foregroundStyle(AppColors.muted)
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -82,7 +129,7 @@ struct HomeView: View {
                     Button {
                         store.selectedTab = .scan
                     } label: {
-                        Label("Scan a stack", systemImage: "scanner")
+                        Label("Add cards", systemImage: "plus")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.primary)
@@ -120,7 +167,7 @@ struct HomeView: View {
                                 .foregroundStyle(AppColors.ink)
                             Text(store.visionIndexStats.indexedCount > 0
                                  ? "Works offline \u{00b7} \(store.visionIndexStats.indexedCount.formatted()) of your cards ready"
-                                 : "Names and prices a card, even offline")
+                                 : "Check a card photo on this device")
                                 .font(.note)
                                 .foregroundStyle(AppColors.muted)
                                 .lineLimit(1)
