@@ -51,6 +51,15 @@ def test_opposite_edge_view_aligns_each_side_without_touching_files_or_decisions
         rescan_center.alignment(twins, "new", "unavailable")
 
 
+def test_ordinary_device_read_with_conflicting_names_cannot_replace_or_rotate_a_card(twins):
+    root = twins.library
+    before = (root / "a.jpg").read_bytes(), app.read_catalogue(root)
+    proof = EVIDENCE | {"back": "HANK AARON"}
+    with pytest.raises(app.ApiError, match="different names"):
+        twins.device_read_card("original", READING | {"evidence": proof, "front_rotation": 180})
+    assert ((root / "a.jpg").read_bytes(), app.read_catalogue(root)) == before
+
+
 def test_device_read_two_sizes_verified_independent_of_original(twins):
     result = twins.device_read_card("new", READING)
     assert result["brand"] == "TOPPS MINI" and result["read_size"] == "mini"

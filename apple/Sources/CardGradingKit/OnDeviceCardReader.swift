@@ -311,6 +311,17 @@ public enum OnDeviceCardReader {
                 return reading
             }
 
+            if matched.conflictingFaces, let top = matched.candidates.first {
+                let proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
+                var reading = DeviceCardReading(
+                    confidence: .unreadable, year: top.year, brand: top.brand, cardNumber: proof.number,
+                    identifyNote: matched.note, readBy: deviceName, frontRotationCW: front.rotationDegreesCW,
+                    backRotationCW: back.rotationDegreesCW
+                )
+                reading.suggestions = Array(matched.candidates.prefix(5))
+                reading.evidence = proof
+                return reading
+            }
             if let top = matched.candidates.first, matched.confidence == .sure || matched.confidence == .likely {
                 let isTwin = matched.answer.count > 1
                 let confidence: DeviceReadConfidence = (matched.confidence == .sure && !isTwin) ? .sure : .likely

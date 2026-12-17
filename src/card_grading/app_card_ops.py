@@ -512,6 +512,11 @@ class CardOpsMixin:
             if card_id in identity_drafts.held_ids(self.library, [row]):
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
                                HTTPStatus.CONFLICT)
+            if proof and not duplicates.pending(row):
+                conflict = match_evidence.face_conflict(cleaned | {
+                    "read_front": proof["front"], "read_back": proof["back"], "read_number": proof["number"]})
+                if conflict:
+                    raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
 
             for side, deg in rotations.items():
                 rel = row.get(f"{side}_file") or ""

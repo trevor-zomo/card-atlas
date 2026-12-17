@@ -142,6 +142,7 @@ public struct GuideMatch: Sendable, Equatable {
     /// What would make the answer sure, or why nothing was found; "" when it is sure.
     public var note: String
     public var isChecklist: Bool = false
+    public var conflictingFaces: Bool = false
 
     public static let nothing = GuideMatch(
         confidence: .none, candidates: [], readName: "", readNumber: "", readYear: "", readMaker: "", note: ""
@@ -439,6 +440,8 @@ public struct GuideMatcher: Sendable {
     private struct Side {
         var isBack = false
         var names: [Int: GuideEvidence.Name] = [:]
+        /// The complete name appears on a line of its own, separate from stories and trivia.
+        var nameHeadings: Set<Int> = []
         var listed: [Int: Set<String>] = [:]
         var listedOf: [Int: Int] = [:]
         var surnames: Set<Int> = []
@@ -556,6 +559,7 @@ public struct GuideMatcher: Sendable {
             let key = words.joined()
             for hit in byName[key] ?? [] {
                 side.names[hit] = .exact
+                side.nameHeadings.insert(hit)
                 named.insert(hit)
             }
             if words.count > 2 {
@@ -695,6 +699,20 @@ public struct GuideMatcher: Sendable {
 
     // MARK: - Matching
 
+    private func singlePlayer(on side: Side) -> String? {
+        let names = Set(side.names.compactMap { index, level -> String? in
+            guard level == .exact, entries[index].isPerson else { return nil }
+            let entry = entries[index]
+            if side.isBack && !side.nameHeadings.contains(index) && !side.numberBesideName.contains(index)
+                && !side.printedNumbers.contains(entry.numberKey) { return nil }
+            // Team headings can look like two-word names alongside the manager's name.
+            guard let name = guide.sets[entry.set].cards[entry.card].names.first,
+                  Self.clubs.isDisjoint(with: Self.words(name)) else { return nil }
+            return name
+        })
+        return names.count == 1 ? names.first : nil
+    }
+
     /// Examine the designated front and back independently. A name taken from the back
     /// alone cannot corroborate a front, and a season statistic cannot stand in for a number.
     func faceEvidence(front: [ReadLine], back: [ReadLine], match: GuideMatch) -> FaceEvidence {
@@ -714,16 +732,8 @@ public struct GuideMatcher: Sendable {
             || indices.contains(where: { reverse.numberBesideName.contains($0) })) {
             evidence.number = top.card.number
         }
-        func otherName(_ side: Side) -> String? {
-            let names = Set(side.names.compactMap { index, level -> String? in
-                guard level == .exact, entries[index].isPerson else { return nil }
-                let entry = entries[index]
-                return guide.sets[entry.set].cards[entry.card].names.first
-            })
-            return names.count == 1 ? names.first : nil
-        }
-        if evidence.front.isEmpty { evidence.front = otherName(face) ?? "" }
-        if evidence.back.isEmpty && !title { evidence.back = otherName(reverse) ?? "" }
+        if evidence.front.isEmpty { evidence.front = singlePlayer(on: face) ?? "" }
+        if evidence.back.isEmpty && !title { evidence.back = singlePlayer(on: reverse) ?? "" }
         if !evidence.front.isEmpty && !evidence.back.isEmpty && Self.words(evidence.front) != Self.words(evidence.back) {
             evidence.warning = "The names on the front and back differ. Check both images."
         } else if top.evidence.year == .conflict || top.evidence.maker == .conflict {
@@ -926,6 +936,16 @@ public struct GuideMatcher: Sendable {
             match.note = !otherMaker.isEmpty
                 ? "This reads as a \(otherMaker) card: no set of your lists."
                 : (read.isEmpty ? "No text could be read on the photo." : "No card of your lists has this name or number.")
+            return match
+        }
+
+        // A complete name and number on one back can still be paired with a different front.
+        // Keep the ranking for review, even when the collector narrowed the set in advance.
+        if read.count == 2, entryIsPerson(top), let left = singlePlayer(on: read[0]),
+           let right = singlePlayer(on: read[1]), Self.words(left) != Self.words(right) {
+            match.confidence = .unsure
+            match.conflictingFaces = true
+            match.note = "The names on the front and back differ. Check both images."
             return match
         }
 

@@ -169,6 +169,35 @@ struct OnDeviceCardReaderTests {
         #expect(reading.suggestions.first?.card.number == "320")
     }
 
+    @Test("An exact name and number on the back cannot overrule the other player on the front")
+    func disagreeingNamesRequireReview() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        let front = SideOCRResult(lines: [ReadLine("NOLAN RYAN")])
+        let back = SideOCRResult(lines: [
+            ReadLine("320", x: 0.05, y: 0.04, width: 0.14, height: 0.08),
+            ReadLine("PETE ROSE", x: 0.22, y: 0.05, width: 0.45, height: 0.06),
+            ReadLine("1974 659 185 45 .284"), ReadLine("© 1975 TOPPS CHEWING GUM, INC.")
+        ])
+        for order in [[front.lines, back.lines], [back.lines, front.lines]] {
+            let match = matcher.match(sides: order, hints: GuideHints(lookingThrough: "1975|topps"))
+            #expect(match.conflictingFaces && match.confidence == .unsure)
+        }
+        let reading = OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+        #expect(!reading.isIdentifiable && !reading.suggestions.isEmpty)
+        #expect(reading.evidence?.front == "NOLAN RYAN")
+        #expect(reading.evidence?.back == "PETE ROSE")
+        #expect(reading.evidence?.sure == false)
+
+        // A trivia question or a trade note can mention a different player in running text.
+        var trivia = back.lines
+        trivia[1] = ReadLine("PETER EDWARD ROSE", x: 0.22, y: 0.05, width: 0.45, height: 0.06)
+        trivia.append(ReadLine("How many strikeouts did Nolan Ryan record?"))
+        let correct = OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine("PETE ROSE")]),
+                                                   back: SideOCRResult(lines: trivia), matcher: matcher)
+        #expect(correct.isIdentifiable && correct.player == "PETE ROSE")
+        #expect(correct.evidence?.back != "NOLAN RYAN")
+    }
+
     @Test("Size-twin checklist match (Topps vs Topps Mini) keeps caveat note and marks likely")
     func sizeTwinAddsCaveatNote() {
         let matcher = GuideMatcher(guide: Self.makeGuide(includeMiniTwin: true))
