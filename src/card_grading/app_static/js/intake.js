@@ -11,6 +11,7 @@ function clearPreparedRescan() {
   if (!preparedRescan) return;
   const {source, single, resolution} = preparedRescan;
   preparedRescan = null;
+  $("prepared-card").hidden = true;
   if (source === "photos") {
     $("photo-second").checked = false;
     $("photo-rescan").hidden = true;
@@ -78,7 +79,7 @@ function gateIntake() {
   $("upload").textContent = submitting && addSource === "photos" ? "Uploading…" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
   const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
-  $("batch").disabled = $("photo-second").disabled = !!locked;
+  $("batch").disabled = $("photo-second").disabled = $("prepared-cancel").disabled = !!locked;
   for (const source of sources) $("source-" + source).disabled = !!locked;
   for (const option of ["second", "single", "resolution"]) $(option).disabled = submitting;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
@@ -187,17 +188,30 @@ function readPhoto(file) {
   });
 }
 
+$("prepared-cancel").onclick = () => { clearPreparedRescan(); gateIntake(); };
+for (const toggle of ["photo-second", "second"]) $(toggle).addEventListener("change", () => {
+  if (preparedRescan && !$(toggle).checked) clearPreparedRescan();
+});
+function rescanFields(second) {
+  if (!second || !preparedRescan) return {};
+  const {id, stamp, code} = preparedRescan;
+  return {rescan_target: id, rescan_stamp: stamp, rescan_code: code};
+}
+
 async function uploadPhotos(batch) {
   // Retrying the same selection after a lost response must not create another copy.
   const second = $("photo-second").checked;
-  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second) {
+  const target = rescanFields(second);
+  if (target.rescan_target && photos.length !== 1)
+    throw new Error("Rescan one card at a time. Pair the front and back or remove extra cards.");
+  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second || uploadKey.target !== target.rescan_target) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
-    uploadKey = {batch, id, second};
+    uploadKey = {batch, id, second, target: target.rescan_target};
   }
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
-  return api("/api/upload", {batch, cards, upload_id: uploadKey.id, preserve_sides: true, second_look: second});
+  return api("/api/upload", {batch, cards, upload_id: uploadKey.id, preserve_sides: true, second_look: second, ...target});
 }
 
 function finishPhotos(job) {
@@ -218,7 +232,8 @@ async function addCards(source) {
   submitting = true;
   gateIntake();
   try {
-    const options = {batch, single_sided: $("single").checked, second_look: $("second").checked};
+    const options = {batch, single_sided: $("single").checked, second_look: $("second").checked,
+      ...rescanFields($("second").checked)};
     let job;
     if (source === "photos") {
       job = await uploadPhotos(batch);

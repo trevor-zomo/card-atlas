@@ -182,7 +182,8 @@ const STAGE_MODES = [
 ];
 
 // ---- card helpers ----
-const isRescan = card => card.duplicate === "rescan";
+const awaitingMatch = card => ["yes", "review"].includes(card.second_look);
+const isRescan = card => card.duplicate === "rescan" || awaitingMatch(card);
 const undecided = card => !!card.same_as && !card.duplicate;
 // What a card is worth, what grading it earns and whether that is enough are worked out by the server, once
 // (see card_view in app.py): the page only shows them. An amount comes as text, and as "" when there is none
@@ -354,7 +355,7 @@ function renderReader() {
 function renderStale() {
   const stale = state.stale_measurements || 0;
   const text = `${stale} ${stale === 1 ? "card needs" : "cards need"} updated measurements. `
-    + "Recheck both faces and possible feed edges using the saved scans.";
+    + "Preview the changes from saved scans before choosing what to keep.";
   $("stalenote").hidden = !stale || busy("work");
   $("staletext").textContent = text;
   $("stalenote2").hidden = !stale;

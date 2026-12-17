@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
-//       [--review] [--rescan] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--review] [--rescan] [--center] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -238,6 +238,38 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('$("batch").value = "another-box"; validateBox()');
     result.afterBox = options();
     result.promptHidden = getElementById("photo-rescan").hidden;
+  }
+  if (flags.includes("--center") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const dialog = getElementById("scan-center");
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    const result = report.center = {}, ordinaryFetch = page.fetch;
+    const card = state.cards[0], cardID = card.card_id;
+    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
+    page.fetch = async (url, options) => {
+      if (url === "/api/rescans/pull") {
+        result.pull = JSON.parse(options.body);
+        return {ok:true, json:async () => result.pull};
+      }
+      if (url === "/api/measurements/preview") {
+        result.preview = JSON.parse(options.body);
+        return {ok:true, json:async () => ({lane:"work", number:37, state:"running", kind:"preview", log:[], done:0})};
+      }
+      if (url === "/api/measurements?run_id=older") {
+        return {ok:true, json:async () => ({id:"older", label:"Older", created:card.scanned_at, protected:1,
+          changes:[{card_id:cardID, old:6, new:9, reason:"Missing back corner", state:"protected", level:"low"}]})};
+      }
+      return ordinaryFetch(url, options);
+    };
+    run('state.rescan_center = [{kind:"capture", card_id:state.cards[0].card_id, priority:1, pulled:false, locations:[], reason:"Check the cut"}];openCenter()');
+    await run('togglePulled(centerRows()[0], state.cards[0], {})');
+    result.pulled = run('centerRows()[0].pulled');
+    await getElementById("remeasureall").onclick();
+    run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
+    await settled();
+    result.review = content(getElementById("center-content"));
+    page.fetch = ordinaryFetch;
   }
   if (flags.includes("--edits") && !errors.length) {
     const run = script => vm.runInContext(script, page);

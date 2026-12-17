@@ -71,6 +71,8 @@ function laneRow(lane) {
       line.append(h("button", {type: "button", className: "small primary", onclick: () => openAdded(job.card_ids)},
         job.card_ids.length === 1 ? "View card" : "View added cards"));
     }
+    if (job.state === "done" && job.run_id)
+      line.append(h("button", {type: "button", className: "small", onclick: () => openRun(job.run_id)}, "Review results"));
     body.append(line);
     if (running && pipeline) {
       // the steps of the go, with the one that it is at
@@ -142,6 +144,7 @@ function adopt(jobs) {
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
   queue = jobs.queue || queue;
   finishPhotos(lanes.scan);
+  reviewProgress(lanes.work);
   renderActivity();
   gate();
   return mark() !== before;
@@ -294,12 +297,11 @@ for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_m
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
 $("gradercheck").onclick = () => checkGrader(true);
 $("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
-$("assess").onclick = () => run("/api/assess", { batch: $("tbatch").value });
-$("assessall").onclick = () => run("/api/assess", { batch: $("tbatch").value, redo: true });
+$("assess").onclick = () => previewMeasurements("waiting", {batch: $("tbatch").value});
+$("assessall").onclick = () => previewMeasurements("all", {batch: $("tbatch").value});
 $("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value });
 confirmed($("aigradeall"), () => run("/api/ai_grade", { batch: $("tbatch").value, redo: true }));
-// every card, of every box: that is what brings the count of the notice to nothing
-$("remeasureall").onclick = $("remeasureall2").onclick = () => run("/api/assess", { redo: true });
+$("remeasureall").onclick = $("remeasureall2").onclick = () => previewMeasurements("stale");
 $("prices").onclick = () => run("/api/prices", {});
 confirmed($("pricesall"), () => run("/api/prices", { redo: true }));
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });

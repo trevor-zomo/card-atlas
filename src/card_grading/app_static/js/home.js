@@ -79,6 +79,7 @@ function renderHome() {
       attention ? "warn" : "", () => showCards("attention")));
 
   const children = [hero, funnel];
+  if (state.rescan_center?.length) children.splice(1, 0, centerEntry());
   if (closerCards.length) {
     funnel.append(funnelCard("Closer look", String(closerCards.length), "Rescan at 600 dpi", "warn", () => showCards("closer")));
   }

@@ -117,7 +117,8 @@ function renderCardReview(card) {
       area("Surface", "Check under light", () => inspectArea("findings", "surface", "front"), "surface")),
     actions);
   $("compare-card").disabled = !state.cards.some(c => c.card_id !== card.card_id);
-  $("rescan-card").disabled = !card.batch;
+  $("rescan-card").disabled = !card.batch || isRescan(card);
+  renderCopyLinks(card, actions);
 }
 
 function compareName(card) {
@@ -178,27 +179,36 @@ $("compare-front").onclick = () => compareDisplay("front");
 $("compare-back").onclick = () => compareDisplay("back");
 $("compare-close").onclick = () => $("compare-dialog").close();
 
-$("rescan-card").onclick = () => {
-  const card = current();
-  if (!card) return;
-  $("rescan-copy").textContent = "Find " + (nice(card.player) || card.card_id) + " in " + card.batch +
+let setupCard = null;
+$("rescan-card").onclick = () => showRescanSetup(current());
+function showRescanSetup(card) {
+  if (!card || isRescan(card)) return;
+  setupCard = card.card_id;
+  $("rescan-copy").textContent = "Find " + cardTitle(card) + " (" + card.card_id + ") in " + card.batch +
     (place(card) ? " · " + place(card) : "") + ". Keep the original scan for comparison.";
   $("rescan-feeder").hidden = !state.scanner;
   const draft = submitting || photos.length > 0;
   $("rescan-draft").hidden = !draft;
   for (const kind of ["photos", "feeder", "folder"]) $("rescan-" + kind).disabled = draft;
   $("rescan-dialog").showModal();
-};
+}
 function prepareRescan(source) {
-  const card = current();
+  const card = setupCard ? state.cards.find(c => c.card_id === setupCard) : current();
   if (!card || submitting || photos.length) return;
   clearPreparedRescan();
-  closeDetail();
+  setupCard = null;
+  centerState.returnTo = null;
+  if ($("rescan-dialog").open) $("rescan-dialog").close();
+  if ($("scan-center").open) $("scan-center").close();
+  if (selected) closeDetail();
   showTab("scan");
   chooseSource(source);
   $("batch").value = card.batch;
   validateBox();
-  preparedRescan = {source, batch: card.batch, single: $("single").checked, resolution: $("resolution").value};
+  preparedRescan = {source, id: card.card_id, stamp: card.scanned_at, code: card.card_code,
+    batch: card.batch, single: $("single").checked, resolution: $("resolution").value};
+  $("prepared-card").hidden = false;
+  $("prepared-label").textContent = "Rescanning " + cardTitle(card) + " · " + card.card_id + ". One card only.";
   if (source === "photos") {
     $("photo-second").checked = true;
     $("photo-rescan").hidden = false;
@@ -219,6 +229,7 @@ $("rescan-photos").onclick = () => prepareRescan("photos");
 $("rescan-feeder").onclick = () => prepareRescan("feeder");
 $("rescan-folder").onclick = () => prepareRescan("folder");
 $("rescan-close").onclick = () => $("rescan-dialog").close();
+$("rescan-dialog").onclose = () => { setupCard = null; };
 
 // Only the open face owns the active report. Changes of card, side or image
 // invalidate late responses, including a crop that is still decoding.

@@ -35,6 +35,7 @@ function render() {
   for (const id of [...selectedIds]) if (!validIds.has(id)) selectedIds.delete(id);
 
   renderHome();
+  renderCenterEntry();
   renderFailedScans();
   renderAside();
   renderCloser();
@@ -136,6 +137,7 @@ async function openAdded(ids, openSingle = true) {
     try { await refresh(); } catch (error) { toast(error.message); return; }
   }
   const cards = state.cards.filter(card => added.has(card.card_id));
+  if (cards.some(awaitingMatch)) { openCenter("matches"); return; }
   const keptIds = new Set(cards.map(card => isRescan(card) && card.same_as ? card.same_as : card.card_id));
   const found = state.cards.filter(card => keptIds.has(card.card_id)).map(card => card.card_id);
   if (!found.length) { toast("These cards are no longer in the library."); return; }

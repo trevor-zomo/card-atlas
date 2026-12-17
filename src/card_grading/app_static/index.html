@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/static/precision.css">
   <link rel="stylesheet" href="/static/recovery.css">
   <link rel="stylesheet" href="/static/review.css">
+  <link rel="stylesheet" href="/static/rescans.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -58,6 +59,7 @@
   <!-- SCAN TAB -->
   <div class="view" id="view-scan" hidden>
     <div class="column">
+      <div id="scan-center-entry" hidden></div>
       <section class="panel" id="intake" aria-labelledby="add-title">
         <div class="intake-head">
           <div>
@@ -71,6 +73,9 @@
             <datalist id="batches"></datalist>
             <span id="box-help">Use a name like 1981-Fleer to group cards.</span>
           </div>
+        </div>
+        <div id="prepared-card" class="prepared-card" hidden>
+          <span id="prepared-label"></span><button type="button" class="small" id="prepared-cancel">Cancel rescan</button>
         </div>
         <div id="box-error" class="field-error" role="alert" hidden></div>
 
@@ -232,7 +237,7 @@
 
       <div class="notice warn row" id="stalenote" hidden>
         <span class="grow" id="staletext"></span>
-        <button class="small primary" id="remeasureall" type="button">Measure them again</button>
+        <button class="small primary" id="remeasureall" type="button">Preview older measurements</button>
       </div>
 
       <section class="panel" id="failedscans" hidden>
@@ -249,7 +254,7 @@
 
       <section class="panel" id="closer" hidden>
         <div class="head"><h2>Closer look</h2><span class="grow" id="closercount"></span><button id="closerscan" class="small primary" type="button">Scan feeder at 600 dpi as a second look</button></div>
-        <p>Grading these could pay, and their scans have not shown enough to say: a corner of the front was not seen, or the scan is too coarse to tell a sharp corner. Pull them (the big number is the card's place in its stack), put them in the feeder turned so that the other long edge goes in first, and scan them once more. Each is joined to its first scan and measured on both; it leaves this list once all four corners are seen at 600 dpi, or its scans rule the grade out. The resolution that you scan stacks at stays as it is.</p>
+        <p>Grading these could pay, and their scans have not shown enough to say: a corner of the front was not seen, or the scan is too coarse to tell a sharp corner. Pull them (the big number is the card's place in its stack), put them in the feeder turned so that the other long edge goes in first, and scan them once more. Check uncertain matches in Rescan Center. Once linked, a card is measured on both scans leaves this list once all four corners are seen at 600 dpi, or its scans rule the grade out. The resolution that you scan stacks at stays as it is.</p>
         <div id="closerlist"></div>
       </section>
 
@@ -346,6 +351,10 @@
   <!-- TOOLS TAB -->
   <div class="view" id="view-tools" hidden>
     <div class="toolwrap">
+      <div class="review-actions" id="tool-review" hidden>
+        <button type="button" id="tool-center">Rescan Center</button>
+        <button type="button" id="tool-history">Measurement history</button>
+      </div>
       <section class="panel" id="pipeline">
         <div class="pipehead">
           <div class="grow">
@@ -363,19 +372,19 @@
         </div>
         <div class="notice warn row" id="stalenote2" style="margin:12px 0 0" hidden>
           <span class="grow" id="staletext2"></span>
-          <button class="small primary" id="remeasureall2" type="button">Measure them again</button>
+          <button class="small primary" id="remeasureall2" type="button">Preview older measurements</button>
         </div>
         <ol class="pipe">
           <li class="pstep" id="pstep-measure">
             <span class="pnum">1</span>
             <div class="pbody">
               <h3>Measure</h3>
-              <p>Check centering, inspect corners and look for duplicates. This works without the card reader or AI grader.</p>
+              <p>Preview centering, corner and border changes before saving. Your grades and AI estimates stay separate.</p>
               <div class="pstat" id="pstat-measure"></div>
             </div>
             <div class="pact">
-              <button id="assess" type="button">Measure waiting cards</button>
-              <button class="small ghost" id="assessall" type="button">Measure all again</button>
+              <button id="assess" type="button">Preview waiting cards</button>
+              <button class="small ghost" id="assessall" type="button">Preview all measurements</button>
             </div>
           </li>
           <li class="pstep" id="pstep-read">
@@ -676,6 +685,17 @@
   <div id="compare-result" aria-live="polite"></div>
 </dialog>
 
+<dialog id="scan-center" class="review-dialog" aria-labelledby="center-title">
+  <header class="center-head">
+    <div class="review-dialog-head">
+      <h2 id="center-title">Rescan Center</h2>
+      <button type="button" class="small" id="center-close">Done</button>
+    </div>
+    <nav id="center-tabs" aria-label="Rescan Center views"></nav>
+  </header>
+  <div id="center-message" role="status" hidden></div>
+  <div id="center-content"></div>
+</dialog>
 <dialog id="rescan-dialog" class="review-dialog" aria-labelledby="rescan-title">
   <div class="review-dialog-head">
     <h2 id="rescan-title">Prepare a second scan</h2>
@@ -819,6 +839,7 @@
 <script src="/static/js/workbench.js"></script>
 <script src="/static/js/calibration.js"></script>
 <script src="/static/js/intake.js"></script>
+<script src="/static/js/rescans.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

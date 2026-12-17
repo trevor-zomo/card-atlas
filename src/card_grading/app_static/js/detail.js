@@ -40,6 +40,7 @@ function closeDetail() {
       item.dataset.cardId === returnTarget?.dataset.cardId);
   (restored || document.querySelector("#tabs [aria-selected=true]"))?.focus({preventScroll: true});
   returnTarget = null;
+  resumeCenter();
 }
 function editCard() {
   $("edit-details").open = true;
@@ -845,7 +846,7 @@ function fillDetail(fields) {
   const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code && !isRescan(other)).length : 0;
   const facts = [
     card.card_size && card.card_size !== "standard" && `${card.card_size} card`,
-    copies > 1 && `${copies} copies in library`,
+    copies > 1 && (copyName(card) || `${copies} copies in library`),
     card.dpi && `${card.dpi} dpi scan`,
     card.rarity && `Rarity: ${card.rarity}`,
     card.category && `Category: ${card.category}`
@@ -1062,26 +1063,8 @@ async function rotate(side, degrees) {
   } catch (error) { toast(error.message); }
 }
 async function remeasureCard() {
-  const cardId = selected;
-  if (!cardId || $("remeasure").disabled) return;
-  $("remeasure").disabled = true;
-  const quick = $("condition-overview").querySelector("[data-measure]");
-  if (quick) { quick.disabled = true; quick.textContent = "Measuring…"; }
-  try {
-    const card = await api(`/api/card/${encodeURIComponent(cardId)}/measure`, {});
-    turns[cardId] = (turns[cardId] || 0) + 1;
-    lastLoupeKey = "";
-    lastSidesKey = "";
-    clearCardInspectCaches(cardId);
-    replaceCard(card);
-    if (isRescan(card) || state.cards.some(other => other.same_as === cardId && isRescan(other))) await refresh();
-    if (selected === cardId) showEditStatus(cardId, "Measured");
-    else toast("Condition re-measured");
-  } catch (error) { toast(error.message); }
-  finally {
-    $("remeasure").disabled = false;
-    if (quick) { quick.disabled = false; quick.textContent = "Measure scans"; }
-  }
+  if (!selected || $("remeasure").disabled) return;
+  await previewMeasurements("card", {card_id: selected});
 }
 async function aiGradeCurrentCard() {
   const cardId = selected;

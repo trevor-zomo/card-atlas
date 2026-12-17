@@ -1016,7 +1016,7 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
                                  "js/review.js", "js/duplex.js", "js/precision.js", "js/recovery.js",
                                  "js/severity.js", "js/defects.js",
-                                 "js/workbench.js", "js/calibration.js", "js/intake.js", "js/jobs.js"]
+                                 "js/workbench.js", "js/calibration.js", "js/intake.js", "js/rescans.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
@@ -1051,10 +1051,24 @@ def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path)
     rescan = report["rescan"]
     assert rescan["prepared"] == ["600", False, True, False]
     assert rescan["request"]["resolution"] == 600 and rescan["request"]["second_look"]
+    card = call(server + "/api/state")[1]["cards"][0]
+    assert rescan["request"]["rescan_target"] == card["card_id"]
+    assert rescan["request"]["rescan_stamp"] == card["scanned_at"]
     assert not rescan["request"]["single_sided"] and rescan["saved"] == "300"
     ordinary = ["300", True, False, False]
     assert rescan["afterScan"] == rescan["afterSwitch"] == rescan["afterBox"] == ordinary
     assert rescan["photo"] == ["300", True, False, True] and rescan["promptHidden"]
+
+
+def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tmp_path):
+    report = _load_page(server, tmp_path, "--center")
+    assert not report["errors"]
+    result = report["center"]
+    card = call(server + "/api/state")[1]["cards"][0]
+    assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
+    assert result["pulled"] and result["preview"] == {"scope": "stale"}
+    assert "Kept 6 · Proposed 9" in result["review"] and "Missing back corner" in result["review"]
+    assert "Apply" not in result["review"] and "Prepare rescan" in result["review"]
 
 
 def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):
