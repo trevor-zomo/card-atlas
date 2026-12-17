@@ -1,7 +1,7 @@
 // Only an explicit confirmation changes a card. Loading, searching and reading create no inventory entries.
 const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
-  choices:[], timer:null, readJob:null, library:null};
+  choices:[], timer:null, readJob:null, library:null, checkedPair:false};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + state.library;
 const identityFields = ["year", "brand", "card_number", "player"];
@@ -27,7 +27,8 @@ function identityMessage(message = "") {
 function identityItems(boxOnly = false) {
   const cards = centerCards();
   return identityQueue().items.filter(item => (!idReview.box || cards.get(item.card_id)?.batch === idReview.box) &&
-    (boxOnly || (idReview.filter === "active" ? item.status !== "later" : item.status === idReview.filter)));
+    (boxOnly || (idReview.filter === "active" ? item.status !== "later" :
+      idReview.filter === "pairs" ? item.check_pair && item.status !== "later" : item.status === idReview.filter)));
 }
 function identityProgress() {
   const {items, confirmed} = identityQueue(), total = items.length + confirmed;
@@ -64,12 +65,14 @@ function identityFilters() {
   const waiting = here.filter(item => item.status === "waiting").length;
   const check = here.filter(item => item.status === "review").length;
   const suggested = here.filter(item => item.status === "suggested").length;
+  const pairs = here.filter(item => item.check_pair && item.status !== "later").length;
   const read = centerButton("Read " + waiting + " missing", () => readIdentities({batch:idReview.box}), "primary");
   read.dataset.read = "batch";
   $("identity-filters").replaceChildren(select("Box", "box", [["","All boxes"], ...batches.map(s => [s,s])]),
     select("Review list", "filter", [["active","To review (" + (here.length - later) + ")"],
       ["waiting","Unread (" + waiting + ")"], ["suggested","Suggestions (" + suggested + ")"],
       ["review","Check details (" + check + ")"],
+      ["pairs","Conflicts (" + pairs + ")"],
       ["later","Later (" + later + ")"]]), waiting ? read : "");
   identityProgress();
 }
@@ -109,7 +112,7 @@ function moveIdentity(delta) {
 async function showIdentity(preferred = "") {
   const serial = ++idReview.serial;
   clearTimeout(idReview.timer);
-  Object.assign(idReview, {data:null, choices:[], editing:false});
+  Object.assign(idReview, {data:null, choices:[], editing:false, checkedPair:false});
   identityFilters();
   const items = identityItems(), item = items.find(i => i.card_id === preferred) || items[0];
   const host = $("identity-body"), nav = $("identity-nav");
@@ -195,9 +198,16 @@ function renderIdentity(card, data) {
   const defer = centerButton(later ? "Return to list" : "Review later", () => identityDecision(later ? "resume" : "later"));
   defer.dataset.decision = "defer";
   $("identity-nav").append(defer);
+  const checked = h("input", {type:"checkbox", checked:false});
+  checked.onchange = () => {
+    idReview.checkedPair = checked.checked;
+    for (const button of identityDialog.querySelectorAll('[data-decision="confirm"]'))
+      button.disabled = !checked.checked;
+  };
   const controls = h("section", {className:"identity-controls"},
     h("div", {className:"identity-label"}, h("h3", {}, "Checklist matches"), edit),
-    data.warning && h("p", {className:"identity-warning"}, data.warning),
+    data.warning && h("div", {className:"identity-warning"}, data.warning,
+      data.check_pair && h("label", {className:"identity-pair"}, checked, "I verified these scans belong to one card.")),
     search, choices, h("div", {id:"id-editor"}), data.can_read && actions,
     h("small", {className:"id-shortcuts"}, "1–4 confirm · ← → move · E edit · L review later · / search"));
   $("identity-body").replaceChildren(h("div", {className:"identity-layout"}, metadata, controls));
@@ -211,6 +221,7 @@ function renderCandidates(host, candidates) {
     const name = nice(c.player), set = [c.year, nice(c.brand), "#" + c.card_number].join(" ");
     const pick = centerButton("Confirm", () => identityDecision("confirm", c), i === 0 ? "primary" : "");
     pick.dataset.decision = "confirm";
+    pick.disabled = !!idReview.data.check_pair && !idReview.checkedPair;
     pick.setAttribute("aria-label", "Confirm " + name + ", " + set);
     const key = i < 4 ? h("kbd", {}, String(i + 1)) : null;
     return h("article", {className:"identity-choice"}, h("div", {},
@@ -253,7 +264,10 @@ function editIdentity(fields) {
     e.preventDefault();
     identityDecision("confirm", Object.fromEntries(identityFields.map(k => [k, inputs[k].value.trim()])));
   };
-  form.append(h("div", {className:"center-actions"}, h("button", {type:"submit", className:"small primary"}, "Save & continue"),
+  const save = h("button", {type:"submit", className:"small primary",
+    disabled:!!idReview.data.check_pair && !idReview.checkedPair}, "Save & continue");
+  save.dataset.decision = "confirm";
+  form.append(h("div", {className:"center-actions"}, save,
     centerButton("Cancel", () => {
       idReview.editing = false;
       $("id-editor").replaceChildren();
@@ -268,6 +282,10 @@ function editIdentity(fields) {
 async function identityDecision(action, fields) {
   const data = idReview.data;
   if (!data || idReview.writing) return;
+  if (action === "confirm" && data.check_pair && !idReview.checkedPair) {
+    identityMessage("Check both sides of the physical card, or choose Review later.");
+    return;
+  }
   const items = identityItems(), index = items.findIndex(i => i.card_id === data.card_id);
   const next = items[index + 1] || items[index - 1];
   idReview.writing = true;
@@ -279,6 +297,7 @@ async function identityDecision(action, fields) {
   let saved = false;
   try {
     const result = await api("/api/identities/decide", {card_id:data.card_id, version:data.version, action,
+      checked_pair:action === "confirm" && data.check_pair && idReview.checkedPair || undefined,
       fields:fields && Object.fromEntries(identityFields.map(k => [k,fields[k]]))});
     saved = true;
     await refresh();

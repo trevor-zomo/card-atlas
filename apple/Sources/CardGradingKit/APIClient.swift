@@ -534,7 +534,8 @@ public struct APIClient: Sendable {
         ])
     }
 
-    public func decideIdentity(_ item: IdentityItem, decision: IdentityDecision) async throws -> IdentityResult {
+    public func decideIdentity(_ item: IdentityItem, decision: IdentityDecision,
+                               checkedPair: Bool = false) async throws -> IdentityResult {
         var payload: [String: Any] = ["card_id": item.cardID, "version": item.version]
         switch decision {
         case .later: payload["action"] = "later"
@@ -542,6 +543,7 @@ public struct APIClient: Sendable {
         case .confirm(let fields):
             payload["action"] = "confirm"
             payload["fields"] = fields.payload
+            if item.checkPair == true && checkedPair { payload["checked_pair"] = true }
         case .stage(let reading):
             payload["action"] = "stage"
             var values: [String: Any] = [

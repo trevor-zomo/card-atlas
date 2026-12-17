@@ -175,7 +175,7 @@ struct CardGradingKitTests {
 
     @Test("Review suggestions round-trip offline and send only the chosen identity and exact revision")
     func reviewSuggestions() async throws {
-        let item = #"{"card_id":"A","read":true,"can_read":true,"status":"suggested","version":"v1"}"#
+        let item = #"{"card_id":"A","read":true,"can_read":true,"check_pair":true,"status":"review","version":"v1"}"#
         let session = """
         {"step":"one","version":"v2","total":2,"done":1,"accepted":0,"aside":1,"skipped":0,"retries":1,
          "outcomes":[{"card_id":"B","action":"aside"}],
@@ -198,7 +198,7 @@ struct CardGradingKitTests {
         let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
         let fields = #"{"year":"1971","brand":"TOPPS","card_number":"72","player":"STRIKEOUT LEADERS"}"#
         let detail = """
-        {"card_id":"A","read":true,"can_read":true,"status":"suggested","version":"v1","facts":[],
+        {"card_id":"A","read":true,"can_read":true,"check_pair":true,"status":"review","version":"v1","facts":[],
          "fields":\(fields),"candidates":[{"year":"1971","brand":"TOPPS","card_number":"72",
          "player":"STRIKEOUT LEADERS","ungraded":"2.61","reasons":["Number on back"]}],"back_rotation":180}
         """
@@ -223,10 +223,12 @@ struct CardGradingKitTests {
         #expect(try await api.comparisonHalfTurns(scan: "B", original: "A") == ["front"])
         let result = try await api.identityDetail("A", query: "#72")
         #expect(result.backRotation == 180 && result.candidates.first?.fields == result.fields)
-        let saved = try await api.decideIdentity(result.item, decision: .confirm(result.fields))
+        #expect(result.item.checkPair == true)
+        let saved = try await api.decideIdentity(result.item, decision: .confirm(result.fields), checkedPair: true)
         #expect(saved.confirmed && saved.price == "2.61")
         let request = try #require(seen.last(path: "/api/identities/decide")?.json)
         #expect(request["version"] as? String == "v1")
+        #expect(request["checked_pair"] as? Bool == true)
         #expect(request["fields"] as? [String: String] == result.fields.payload)
     }
 

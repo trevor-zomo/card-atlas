@@ -29,13 +29,15 @@ struct IdentityReviewLink: View {
 }
 
 private enum ReviewList: String, CaseIterable {
-    case active = "To review", waiting = "Unread", suggested = "Suggestions", review = "Check details", later = "Later"
+    case active = "To review", waiting = "Unread", suggested = "Suggestions", review = "Check details"
+    case pairs = "Conflicts", later = "Later"
     func includes(_ item: IdentityItem) -> Bool {
         switch self {
         case .active: item.status != .later
         case .waiting: item.status == .waiting
         case .suggested: item.status == .suggested
         case .review: item.status == .review
+        case .pairs: item.checkPair == true && item.status != .later
         case .later: item.status == .later
         }
     }
@@ -56,6 +58,7 @@ struct IdentityReviewView: View {
     @State private var search = ""
     @State private var choices: [IdentityCandidate] = []
     @State private var correction: IdentityFields?
+    @State private var checkedVersion: String?
     @State private var notice = ""
     @State private var problem = ""
     @State private var busy = false
@@ -87,6 +90,9 @@ struct IdentityReviewView: View {
         store.connectionStatus.isOnline && !busy && !loading && detail?.item == current && problem.isEmpty
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
+    private var canConfirm: Bool {
+        canSave && (detail?.item.checkPair != true || detail?.item.version == checkedVersion)
+    }
 
     var body: some View {
         NavigationStack {
@@ -229,9 +235,17 @@ struct IdentityReviewView: View {
                 }
             }
             if !info.warning.isEmpty {
-                Text(info.warning).font(.note).fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(11).background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(info.warning).font(.note).fixedSize(horizontal: false, vertical: true)
+                    if info.item.checkPair == true {
+                        Toggle("I verified these scans belong to one card.", isOn: Binding(
+                            get: { checkedVersion == info.item.version },
+                            set: { checkedVersion = $0 ? info.item.version : nil }
+                        )).font(.note.weight(.semibold)).tint(AppColors.accent)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(11).background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 10))
             }
             if let fields = Binding($correction) {
                 correctionForm(fields)
@@ -272,8 +286,8 @@ struct IdentityReviewView: View {
             Spacer(minLength: 0)
             VStack(spacing: 5) {
                 Button("Confirm") { decide(.confirm(fields)) }
-                    .reviewKey(KeyEquivalent(Character(String(min(9, index + 1)))), when: shortcut && index < 4)
-                    .buttonStyle(index == 0 ? AppButtonStyle.primary : .tonal).disabled(!canSave)
+                    .reviewKey(KeyEquivalent(Character(String(min(9, index + 1)))), when: canConfirm && shortcut && index < 4)
+                    .buttonStyle(index == 0 ? AppButtonStyle.primary : .tonal).disabled(!canConfirm)
                     .accessibilityLabel("Confirm \(name), \(fields.year) \(fields.brand) number \(fields.number)")
                 Button("Edit") { correction = fields }.buttonStyle(.plain).foregroundStyle(AppColors.accent).padding(6)
             }.fixedSize(horizontal: true, vertical: false)
@@ -288,7 +302,7 @@ struct IdentityReviewView: View {
             LabeledContent("Player or title") { TextField("Player or title", text: fields.player) }
             FlowLayout(spacing: 8) {
                 Button("Save & continue") { decide(.confirm(fields.wrappedValue)) }
-                    .buttonStyle(.primary).disabled(!canSave)
+                    .buttonStyle(.primary).disabled(!canConfirm)
                 Button("Cancel") { correction = nil }.buttonStyle(.tonal)
             }
         }.textFieldStyle(.roundedBorder).autocorrectionDisabled()
@@ -326,6 +340,7 @@ struct IdentityReviewView: View {
 
     private func reset() {
         attempt += 1
+        checkedVersion = nil
         detail = nil
         choices = []
         correction = nil
@@ -367,6 +382,8 @@ struct IdentityReviewView: View {
 
     private func decide(_ decision: IdentityDecision) {
         guard canSave, let item = detail?.item, let client = store.client else { return }
+        if case .confirm = decision, !canConfirm { return }
+        let checkedPair = checkedVersion == item.version
         let list = items
         let index = list.firstIndex(of: item) ?? 0
         let next = index + 1 < list.count ? list[index + 1].cardID : index > 0 ? list[index - 1].cardID : ""
@@ -374,7 +391,7 @@ struct IdentityReviewView: View {
         Task {
             defer { busy = false }
             do {
-                let saved = try await client.decideIdentity(item, decision: decision)
+                let saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
                 reset()
                 selection = next
                 await store.refresh()

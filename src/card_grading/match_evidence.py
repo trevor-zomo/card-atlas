@@ -125,6 +125,8 @@ def facts(row: dict) -> list[str]:
     facts = []
     if row.get("read_front"):
         facts.append("Front name · " + row["read_front"].title())
+    if row.get("read_back") and identify._words(row["read_back"]) != identify._words(row.get("read_front") or ""):
+        facts.append("Back name · " + row["read_back"].title())
     if row.get("read_number"):
         facts.append("Back number · #" + row["read_number"])
     if row.get("read_size"):

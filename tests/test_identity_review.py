@@ -103,6 +103,26 @@ def test_a_checklist_does_not_offer_the_first_name_printed_on_it(workspace):
     assert review.detail(api, "B", "rose")["candidates"][0]["player"] == "PETE ROSE"
 
 
+def test_mismatched_faces_cannot_be_confirmed_by_a_shortcut_or_an_old_client(workspace):
+    api = workspace
+    before = (api.library / "cards.csv").read_bytes()
+    action(api, review.detail(api, "A"), "stage",
+           reading=CARD | {"evidence": dict(front="HANK AARON", back="PETE ROSE", number="320")},
+           suggestions=[CARD])
+    shown = review.detail(api, "A", "#320")
+    assert shown["check_pair"] and shown["status"] == "review"
+    assert "Front name · Hank Aaron" in shown["facts"] and "Back name · Pete Rose" in shown["facts"]
+    assert [i["card_id"] for i in api.state()["identity_queue"]["items"] if i["check_pair"]] == ["A"]
+    for extra in ({}, {"checked_pair": "false"}, {"checked_pair": False}):
+        with pytest.raises(app.ApiError, match="physical card"):
+            action(api, shown, "confirm", fields=CARD, **extra)
+    assert before == (api.library / "cards.csv").read_bytes()
+    action(api, shown, "later")
+    with pytest.raises(app.ApiError, match="changed"):
+        action(api, shown, "confirm", fields=CARD, checked_pair=True)
+    assert action(api, review.detail(api, "A"), "confirm", fields=CARD, checked_pair=True)["confirmed"]
+
+
 def test_device_draft_and_defer_across_restart(workspace):
     api = workspace
     draft = dict(reading=CARD | {"evidence": dict(front="PETE ROSE", number="320", warning="Compare the back.")},

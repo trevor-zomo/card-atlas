@@ -11,8 +11,9 @@ public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
     public let cardID, version: String
     public let status: Status
     public let read, canRead: Bool
+    public let checkPair: Bool?
     enum CodingKeys: String, CodingKey {
-        case cardID = "card_id", canRead = "can_read", version, status, read
+        case cardID = "card_id", canRead = "can_read", checkPair = "check_pair", version, status, read
     }
 }
 

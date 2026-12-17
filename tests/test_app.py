@@ -1029,6 +1029,7 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
     assert not report["errors"]
     result = report["workspace"]
     assert result["matches"] == result["confirmed"] == 1 and result["typingSafe"]
+    assert result["conflictSafe"] and result["decision"]["checked_pair"] is True
     assert result["decision"]["version"] == "photo-revision"
     assert result["decision"]["action"] == "confirm"
     assert result["decision"]["fields"] == dict(year="1971", brand="TOPPS", card_number="72",

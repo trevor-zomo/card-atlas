@@ -39,18 +39,26 @@ def _eligible(row: dict) -> bool:
     return not row.get("card_code") and duplicates.original(row)
 
 
+def _pair_problem(reading: dict) -> str:
+    """A conflict needs an explicit check even if a checklist entry fits one of the scans."""
+    if reading.get("read_warning") == SIZE_WARNING:
+        return SIZE_WARNING
+    return match_evidence.face_conflict(reading)
+
+
 def _warning(reading: dict) -> str:
-    return (match_evidence.face_conflict(reading) or reading.get("read_warning")
-            or reading.get("identify_note") or "")
+    return _pair_problem(reading) or reading.get("read_warning") or reading.get("identify_note") or ""
 
 
 def _item(library, row: dict, record: dict) -> dict:
+    reading = record.get("reading") or row
     status = "waiting"
     if record.get("later"):
         status = "later"
     elif record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND:
-        status = "suggested" if record.get("suggestions") and not _warning(record.get("reading") or row) else "review"
+        status = "suggested" if record.get("suggestions") and not _warning(reading) else "review"
     return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
+            "check_pair": bool(_pair_problem(reading)),
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
@@ -264,6 +272,8 @@ def decide(app, options: dict) -> dict:
         elif action in ("later", "resume"):
             record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
         elif action == "confirm":
+            if _pair_problem(record.get("reading") or row) and options.get("checked_pair") is not True:
+                raise ApiError("Check that both scans belong to this physical card before confirming.")
             fields = options.get("fields")
             if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
                 raise ApiError("Enter year, maker, number and player.")
