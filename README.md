@@ -236,6 +236,18 @@ A card gets a `scan_grade`: the highest PSA grade that nothing measured on its s
 
 ### Grade confidence and rescanning
 
+**Cards → open a card** shows the original scan, the source of the displayed number and a comparison of raw, PSA 8, 9 and 10 prices. A dash means the price is unavailable. **All prices** shows the rest of the price ladder and the grading fee. **My own grade** takes priority in the comparison. Clear it to return to the AI estimate or scan limit. **PSA queue** adds the card to a shortlist. It does not send a submission.
+
+Choose **Why?** to compare the model prediction with the measured scan limit. When all ten probabilities are available, the range is the shortest consecutive set of grades that includes the prediction and accounts for at least 80% of the model probability. This describes the model's uncertainty. Actual grades can fall outside it. The model does not report individual deductions.
+
+Older measurements can predate the current corner and edge checks. **Measure scans** updates them using the existing images. Findings describe one capture, while the saved limit can combine linked scans. The app flags any difference between the two.
+
+Choose **Findings** to see where the scan checks found something worth inspecting. Select a number or a row to magnify the original pixels. Use **Hide guide** to check the spot unobstructed. **Limits grade** identifies measurements that set the scan limit. Several measurements can tie. A possible crease, scratch or print detail calls for a check in hand and does not automatically lower the limit.
+
+Use **Your assessment** to confirm a finding or label what you see. **Unreviewed** clears the label. Reviews are saved in the library's `finding-reviews/` folder by card, side, image digest and finding. They leave the JPEGs, machine grades and training labels unchanged. If another reviewer saved first, reload the findings before deciding again.
+
+**Compare cards** searches the library by player, box or exact number such as `#58`. Linked scans appear first. Switch between Front and Back to compare the same side of both cards. **Prepare rescan** opens Add cards for a second look in the same box. You choose when to capture or import the new scans. The 600 dpi setting applies to this capture only. Include both sides, leave background around the card and check the match after identification.
+
 Open a card to see its AI prediction, scan ceiling, visible corners on each face, limiting measurement and recommended next step. **Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
 
 The confidence labels are rules for reviewing evidence. They have not been calibrated against human grades on this collection.

@@ -3,8 +3,27 @@ const sources = ["photos", "feeder", "folder"];
 let addSource, submitting = false;
 let photos = [], backTarget = null, uploadKey = null;
 let previewUrls = [];
+let preparedRescan = null;
+
+// A shortcut from a card only applies to that box, source and next upload.
+// Returning to a regular stack must also restore its usual scan settings.
+function clearPreparedRescan() {
+  if (!preparedRescan) return;
+  const {source, single, resolution} = preparedRescan;
+  preparedRescan = null;
+  if (source === "photos") {
+    $("photo-second").checked = false;
+    $("photo-rescan").hidden = true;
+  } else {
+    $("second").checked = false;
+    $("single").checked = single;
+    if (source === "feeder") $("resolution").value = resolution;
+    updateScanMode();
+  }
+}
 
 function chooseSource(source) {
+  if (preparedRescan && source !== preparedRescan.source) clearPreparedRescan();
   addSource = source;
   for (const name of sources) {
     $("source-" + name).setAttribute("aria-pressed", String(source === name));
@@ -57,11 +76,11 @@ function gateIntake() {
   $("import").disabled = busyNow;
   $("upload").disabled = busyNow || !photos.length;
   $("upload").textContent = submitting && addSource === "photos" ? "Uploading…" : "Add " + cardsOf(photos.length);
-  $("batch").disabled = submitting;
-  for (const source of sources) $("source-" + source).disabled = submitting;
   // A draft belongs to its upload until the server finishes cropping it.
   const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
-  $("photo-second").disabled = !!locked;
+  $("batch").disabled = $("photo-second").disabled = !!locked;
+  for (const source of sources) $("source-" + source).disabled = !!locked;
+  for (const option of ["second", "single", "resolution"]) $(option).disabled = submitting;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
   const hint = submitting ? "Sending to your library…"
     : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
@@ -88,6 +107,7 @@ function boxError(name) {
 
 function validateBox() {
   const name = $("batch").value.trim(), message = boxError(name);
+  if (preparedRescan && name !== preparedRescan.batch) clearPreparedRescan();
   const ok = !message;
   $("batch").setAttribute("aria-invalid", String(!ok));
   $("box-error").hidden = ok;
@@ -121,10 +141,7 @@ function setPhotos(next) {
   for (const url of previewUrls) URL.revokeObjectURL(url);
   previewUrls = [];
   const count = photos.length;
-  if (!count) {
-    $("photo-second").checked = false;
-    $("photo-rescan").hidden = true;
-  }
+  if (!count && preparedRescan?.source === "photos") clearPreparedRescan();
   $("photo-drop").hidden = count > 0;
   $("photo-review").hidden = !count;
   $("photo-count").textContent = cardsOf(count);
@@ -212,12 +229,15 @@ async function addCards(source) {
     } else {
       job = await api("/api/scan", {...options, resolution: Number($("resolution").value),
         device: $("device").value || undefined, full_area: $("fullarea").checked, flip: $("flip").checked});
-      store("resolution", $("resolution").value);
+      if (!preparedRescan) store("resolution", $("resolution").value);
       store("device", $("device").value);
     }
     store("batch", batch);
     store("source", source);
-    if (source !== "photos" && options.second_look) { $("second").checked = false; updateScanMode(); }
+    if (source !== "photos" && options.second_look) {
+      if (preparedRescan) clearPreparedRescan();
+      else { $("second").checked = false; updateScanMode(); }
+    }
     if (job.already_added) {
       toast("These photos are already in your library.");
       if (job.card_ids?.length) await openAdded(job.card_ids);
@@ -242,6 +262,9 @@ async function addCards(source) {
 }
 
 for (const source of sources) $("source-" + source).onclick = () => chooseSource(source);
+$("second").addEventListener("change", () => {
+  if (!$("second").checked) clearPreparedRescan();
+});
 $("batch").addEventListener("input", validateBox);
 $("folder").addEventListener("input", () => addError(""));
 $("choose-photos").onclick = $("more-photos").onclick = () => $("front-files").click();

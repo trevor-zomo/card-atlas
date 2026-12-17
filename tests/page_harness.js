@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
-//       [--review] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--review] [--rescan] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -170,7 +170,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
     result.estimate = words(getElementById("review-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
-    const scan = {side:"front", width:400, height:600, image_sha256:"d".repeat(64), revision:"", decisions:{},
+    const scan = {side:"front", width:400, height:600, ceiling:6, image_sha256:"d".repeat(64), revision:"", decisions:{},
       findings:[{id:"a".repeat(24), category:"corners", point:[20,30], path:[], title:"Top left", limited:true}]};
     page.Image = class { naturalWidth=400; naturalHeight=600; async decode() {} };
     const wrapper = element("scan-wrap");
@@ -187,18 +187,49 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       return {ok:true, json:async () => ({...scan, side:url.split("side=")[1]})};
     };
     const old = run('loadFindings(current(), "back", figure)');
-    await run('loadFindings(current(), "front", figure)');
+    await run('loadFindings({...current(), scan_grade:"8", grade_review:{action:"measure"}}, "front", figure)');
     release();
     await old;
     result.side = run('activeEvidence.report.side');
     result.photo = wrapper.children[0].src;
     run('openFinding(activeEvidence, 0)');
-    await run('saveFinding(activeEvidence, "print")');
+    const saving = run('saveFinding(activeEvidence, "print")');
+    result.saving = getElementById("finding-close").disabled;
+    getElementById("finding-detail").oncancel({preventDefault() { result.stayed = true; }});
+    await saving;
+    result.canClose = !getElementById("finding-close").disabled;
     result.saved = words(getElementById("findings-panel"));
     await run('saveFinding(activeEvidence, "")');
     result.cleared = words(getElementById("findings-panel"));
     run('resetCardReview()');
     result.closed = getElementById("findings-panel").hidden && run('activeEvidence === null');
+  }
+  if (flags.includes("--rescan") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.rescan = {};
+    const ordinaryFetch = page.fetch;
+    page.document.querySelector = selector => selector === "main" ? getElementById("main") : null;
+    page.fetch = async (url, options) => {
+      if (url !== "/api/scan") return ordinaryFetch(url, options);
+      result.request = JSON.parse(options.body);
+      return {ok:true, json:async () => ({already_added:true})};
+    };
+    const setup = source => run('selected = state.cards[0].card_id; prepareRescan("' + source + '")');
+    const options = () => run('[$("resolution").value, $("single").checked, $("second").checked, $("photo-second").checked]');
+    run('store("resolution", "300"); $("resolution").value = "300"; $("single").checked = true');
+    setup("feeder");
+    result.prepared = options();
+    await getElementById("scan").onclick();
+    result.saved = kept["cards.resolution"];
+    result.afterScan = options();
+    setup("feeder");
+    run('chooseSource("folder")');
+    result.afterSwitch = options();
+    setup("photos");
+    result.photo = options();
+    run('$("batch").value = "another-box"; validateBox()');
+    result.afterBox = options();
+    result.promptHidden = getElementById("photo-rescan").hidden;
   }
   if (flags.includes("--edits") && !errors.length) {
     const run = script => vm.runInContext(script, page);

@@ -68,7 +68,8 @@ function renderCardReview(card) {
       h("strong", {}, grade ?? "—"), grade && h("span", {}, "/ 10")),
     h("div", {className: "score-copy"}, h("h2", {}, gradeNames[source]),
       h("p", {}, explanation), reference && h("p", {className: r.conflict ? "attention" : ""}, reference)),
-      reviewButton("Why?", () => revealReview("grade-details"), "small ghost"));
+    h("button", {type: "button", className: "small ghost", ariaLabel: "Why? Explain the grade",
+      onclick: () => revealReview("grade-details")}, "Why?"));
   const hero = $("review-summary");
   hero.replaceChildren(heading,
     h("div", {className: "review-advice"},
@@ -123,19 +124,24 @@ function compareName(card) {
   return [nice(card.player), card.year, nice(card.brand), card.card_number && "#" + card.card_number,
     card.card_id].filter(Boolean).join(" · ");
 }
-function compareDisplay() {
+function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed") === "true" ? "back" : "front") {
   const card = current(), target = state.cards.find(c => c.card_id === $("compare-choice").value);
   if (!target || !card) {
+    $("compare-side").hidden = true;
     $("compare-result").replaceChildren(h("p", {className: "muted"}, "No other cards match this search."));
     return;
   }
   const pair = [card, target];
+  const fronts = pair.some(c => !!c.front_file), backs = pair.some(c => !!c.back_file);
+  const face = !fronts || preferred === "back" && backs ? "back" : "front";
+  $("compare-side").hidden = !fronts || !backs;
+  for (const side of ["front", "back"]) $("compare-" + side).setAttribute("aria-pressed", String(side === face));
   const picture = c => {
-    const face = c.front_file ? "front" : "back";
+    const label = compareName(c) + " · " + face;
     return h("div", {className: "comparison-art"},
-      c[face + "_file"] ? h("button", {type: "button", ariaLabel: "Enlarge " + compareName(c),
-        onclick: () => openLightbox(imageUrl(c, face), compareName(c))},
-        h("img", {src: imageUrl(c, face, 490), alt: compareName(c)})) : h("p", {}, "No scan"),
+      c[face + "_file"] ? h("button", {type: "button", ariaLabel: "Enlarge " + label,
+        onclick: () => openLightbox(imageUrl(c, face), label)},
+        h("img", {src: imageUrl(c, face, 490), alt: label})) : h("p", {}, "No " + face + " scan"),
       h("strong", {}, nice(c.player) || c.card_id),
       h("small", {className: "muted"}, [c.year, nice(c.brand), c.card_number && "#" + c.card_number].filter(Boolean).join(" ")));
   };
@@ -162,11 +168,14 @@ function compareChoices() {
 }
 $("compare-card").onclick = () => {
   $("compare-search").value = "";
+  $("compare-back").setAttribute("aria-pressed", String(loupeSide === "back"));
   compareChoices();
   $("compare-dialog").showModal();
 };
 $("compare-search").oninput = compareChoices;
-$("compare-choice").onchange = compareDisplay;
+$("compare-choice").onchange = () => compareDisplay();
+$("compare-front").onclick = () => compareDisplay("front");
+$("compare-back").onclick = () => compareDisplay("back");
 $("compare-close").onclick = () => $("compare-dialog").close();
 
 $("rescan-card").onclick = () => {
@@ -183,11 +192,13 @@ $("rescan-card").onclick = () => {
 function prepareRescan(source) {
   const card = current();
   if (!card || submitting || photos.length) return;
+  clearPreparedRescan();
   closeDetail();
   showTab("scan");
   chooseSource(source);
   $("batch").value = card.batch;
   validateBox();
+  preparedRescan = {source, batch: card.batch, single: $("single").checked, resolution: $("resolution").value};
   if (source === "photos") {
     $("photo-second").checked = true;
     $("photo-rescan").hidden = false;
@@ -288,10 +299,14 @@ function drawFindings(session) {
     ? reviewButton("View limiting " + other + " scan", () => setLoupeSide(other)) : null;
   const centering = report.centering_limited && side === "front"
     ? reviewButton("See limiting centering", () => inspectArea("centering")) : null;
-  const discrepancy = report.ceiling != null && Number(card.scan_grade || 0) !== report.ceiling;
+  const savedLimit = Number(card.scan_grade) || null;
+  const discrepancy = report.ceiling !== savedLimit;
   const note = discrepancy
-    ? "This capture supports up to " + report.ceiling + ". Saved measurements can include earlier scans."
-    : "Select a number to magnify the original pixels.";
+    ? (report.ceiling == null ? "This capture alone gives no limit." : "This capture supports up to " + report.ceiling + ".") +
+      (savedLimit ? " The saved limit is " + savedLimit + "." : " There is no saved limit.") +
+      (card.grade_review?.action === "measure" ? " Use Measure scans to refresh the saved result." :
+        " Saved measurements can include other scans of this card.")
+    : "";
   const menu = h("div", {className: "finding-list"});
   session.layer?.remove();
   session.layer = h("div", {className: "marker-layer"});
@@ -318,7 +333,8 @@ function drawFindings(session) {
     category === "edges" && !report.edges_seen ? "No edge color measurements on this side. Check the cut edges in hand." :
     category === "corners" && !report.corners_seen ? "No corner tips could be measured. Try a scan with more background." :
     "No marked areas here. A scan can miss subtle damage.";
-  panel.replaceChildren(header, chooser, h("p", {className: "review-note", role: "status"}, list.length ? note : empty),
+  panel.replaceChildren(header, chooser, h("p", {className: "review-note", role: "status"},
+    [note, list.length ? (note ? "" : "Select a number to magnify the original pixels.") : empty].filter(Boolean).join(" ")),
     ...(list.length ? [menu] : []), ...[opposite, centering].filter(Boolean));
   positionMarkers(session);
 }
@@ -363,7 +379,12 @@ function openFinding(session, index) {
   session.magnified = false;
   session.guide = true;
   const dialog = $("finding-detail");
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    session.fromRow = document.activeElement.classList.contains("finding-row");
+    $("finding-close").disabled = false;
+    dialog.showModal();
+  }
+  dialog.scrollTop = 0;
   const finding = session.visible[index];
   $("finding-context").textContent = nice(session.side) + " · " + (index + 1) + " of " + session.visible.length;
   $("finding-title").textContent = finding.title;
@@ -419,7 +440,7 @@ async function saveFinding(session, decision) {
   const finding = visible[index];
   const field = $("finding-decision"), note = $("finding-save");
   session.saving = true;
-  field.disabled = $("finding-prev").disabled = $("finding-next").disabled = true;
+  field.disabled = $("finding-close").disabled = $("finding-prev").disabled = $("finding-next").disabled = true;
   note.textContent = "Saving…";
   try {
     const saved = await api(findingUrl(session), {
@@ -439,7 +460,7 @@ async function saveFinding(session, decision) {
   } finally {
     session.saving = false;
     if (session === activeEvidence) {
-      field.disabled = false;
+      field.disabled = $("finding-close").disabled = false;
       $("finding-prev").disabled = index === 0;
       $("finding-next").disabled = index === visible.length - 1;
     }
@@ -447,10 +468,16 @@ async function saveFinding(session, decision) {
 }
 
 $("finding-close").onclick = () => $("finding-detail").close();
-$("finding-detail").addEventListener("close", () => {
-  if (activeEvidence?.markers && activeEvidence.index != null)
-    activeEvidence.markers[activeEvidence.index]?.focus({preventScroll: true});
-});
+$("finding-detail").oncancel = event => {
+  if (activeEvidence?.saving) event.preventDefault();
+};
+$("finding-detail").onclose = () => {
+  // Saving replaces the row and pin. Return keyboard users to the new control.
+  const session = activeEvidence;
+  if (!session?.report || $("finding-detail").open) return;
+  const items = session.fromRow ? $("findings-panel").querySelectorAll(".finding-row") : session.markers;
+  items[session.index]?.focus({preventScroll: !session.fromRow});
+};
 $("finding-prev").onclick = () => openFinding(activeEvidence, activeEvidence.index - 1);
 $("finding-next").onclick = () => openFinding(activeEvidence, activeEvidence.index + 1);
 $("finding-zoom").onclick = () => { activeEvidence.magnified = !activeEvidence.magnified; drawCrop(); };

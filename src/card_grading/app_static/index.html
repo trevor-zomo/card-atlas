@@ -551,6 +551,15 @@
 
         <div class="icard dup-compare" id="dup-compare" hidden></div>
 
+        <div class="icard" id="owner-panel">
+          <div class="icard-head" style="margin-bottom:8px">
+            <span class="icard-title">My own grade</span>
+            <span class="muted kbd-hints">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
+          </div>
+          <div class="grades" id="grades"></div>
+          <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
+        </div>
+
         <div class="icard" id="loupe-panel" hidden>
           <div class="icard-head">
             <span class="icard-title">Corners, up close</span>
@@ -572,15 +581,6 @@
           <summary>Centering measurements</summary>
           <div class="icard" id="centering-panel"></div>
         </details>
-
-        <div class="icard" id="owner-panel">
-          <div class="icard-head" style="margin-bottom:8px">
-            <span class="icard-title">My own grade</span>
-            <span class="muted" style="font-size:11.5px">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
-          </div>
-          <div class="grades" id="grades"></div>
-          <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
-        </div>
 
         <div class="facts" id="facts"></div>
         <div id="notices"></div>
@@ -669,6 +669,10 @@
   </div>
   <input type="search" id="compare-search" placeholder="Player, #number, box…" aria-label="Find a card to compare">
   <select id="compare-choice" aria-label="Comparison card"></select>
+  <div class="seg" id="compare-side" role="group" aria-label="Compare scan sides">
+    <button type="button" id="compare-front" aria-pressed="true">Front</button>
+    <button type="button" id="compare-back" aria-pressed="false">Back</button>
+  </div>
   <div id="compare-result" aria-live="polite"></div>
 </dialog>
 

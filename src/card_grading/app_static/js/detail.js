@@ -877,7 +877,7 @@ function fillDetail(fields) {
   $("grades").replaceChildren(...Array.from({ length: 10 }, (_, i) => String(i + 1)).map(grade =>
     h("button", { type: "button", className: card.own_grade === grade ? "on" : "", ariaPressed: String(card.own_grade === grade),
       ariaLabel: "My grade " + grade, onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
-    h("button", { type: "button", title: "Remove my grade", ariaLabel: "Clear my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "\u2013"));
+    h("button", { type: "button", title: "Remove my grade", ariaLabel: "Clear my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "Clear"));
 
   for (const input of document.querySelectorAll("#detail [data-field]"))
     if (fields || document.activeElement !== input) input.value = editValue(card, input.dataset.field);

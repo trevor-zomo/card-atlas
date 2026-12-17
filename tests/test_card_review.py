@@ -46,6 +46,8 @@ def test_recommendation_uses_fees_missing_quotes_and_model_coverage():
     weighted = report(ai_grade="8", ai_probs=probs, price_psa7="60", value="12.50")
     assert weighted["recommendation"] == "Consider grading" and "$52.50" in weighted["reason"]
     assert report(own_grade="8", status="needs_review")["recommendation"] == "Review the scan"
+    assert report(feed_edge_ceilings="")["recommendation"] == "Check saved scans"
+    assert report(own_grade="8", feed_edge_ceilings="")["recommendation"] == "Consider grading"
 
 
 def example():

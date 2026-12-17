@@ -40,7 +40,10 @@
 #detail .rung-tag.upside { color: var(--ink); background: var(--chip); }
 #detail .rung.upside .rung-bar i { background: var(--accent); }
 #detail .review-fold summary:focus-visible { border-radius: 12px; outline: 3px solid var(--accent); }
-#detail .grades { flex-wrap: wrap; }
+#detail .grades { grid-template-columns: repeat(10,minmax(0,1fr)) auto; }
+#detail .grades button { min-height: 42px; }
+#detail .grades button:last-child { padding-inline: 8px; font-size: 13px; }
+#owner-panel .queue-help { margin-bottom: 0; }
 #detail #facts:empty, #detail #notices:empty { display: none; }
 #detail .queue-help, .review-note { color: var(--muted); font-size: 13px; line-height: 1.47; }
 #detail .review-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: stretch; }
@@ -136,7 +139,9 @@
 #finding-save { font-size: 13px; color: var(--muted); margin: 6px 0 0; }
 #finding-save:empty { display: none; }
 #finding-save [role=alert] { color: var(--alert); display: block; margin-bottom: 6px; }
-#compare-choice { margin: 8px 0 14px; }
+#compare-choice { margin: 8px 0 12px; }
+#compare-side { display: flex; margin-bottom: 12px; }
+#compare-side button { flex: 1; min-height: 34px; font-size: 14px; }
 #photo-rescan { padding: 10px 12px; border-radius: 12px; background: var(--accent-soft); margin-bottom: 12px; }
 .comparison-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; text-align: center; }
 .comparison-art { display: grid; gap: 4px; align-content: start; overflow-wrap: anywhere; }
@@ -182,6 +187,8 @@
   .review-quotes dt { font-size: 12px; }
   #detail .review-quotes { margin-top: 12px; }
   #detail .loupe-grid { gap: 5px; }
+  #detail #grades { grid-template-columns: repeat(5,minmax(0,1fr)); }
+  #detail #grades button:last-child { grid-column: 1 / -1; }
   .review-dialog { width: calc(100vw - 20px); padding: 14px; }
   .review-dialog-head h2 { font-size: 18px; }
   .review-controls { gap: 5px; }

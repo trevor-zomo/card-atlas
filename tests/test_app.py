@@ -1030,12 +1030,27 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
     assert review["marks"] == "13%"
+    assert review["saving"] and review["stayed"] and review["canClose"]
     assert review["side"] == "front" and review["photo"].endswith("&sha256=" + "d" * 64)
     saved, cleared = review["posts"]
     assert saved == dict(side="front", image_sha256="d" * 64, revision="", finding_id="a" * 24, decision="print")
     assert cleared == saved | {"decision": "", "revision": "saved"}
     assert "Printed detail" in review["saved"]
+    assert "supports up to 6" in review["saved"] and "saved limit is 8" in review["saved"]
+    assert "Measure scans" in review["saved"]
     assert "Printed detail" not in review["cleared"] and "Limits grade" in review["cleared"] and review["closed"]
+
+
+def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path):
+    report = _load_page(server, tmp_path, "--rescan")
+    assert not report["errors"]
+    rescan = report["rescan"]
+    assert rescan["prepared"] == ["600", False, True, False]
+    assert rescan["request"]["resolution"] == 600 and rescan["request"]["second_look"]
+    assert not rescan["request"]["single_sided"] and rescan["saved"] == "300"
+    ordinary = ["300", True, False, False]
+    assert rescan["afterScan"] == rescan["afterSwitch"] == rescan["afterBox"] == ordinary
+    assert rescan["photo"] == ["300", True, False, True] and rescan["promptHidden"]
 
 
 def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):

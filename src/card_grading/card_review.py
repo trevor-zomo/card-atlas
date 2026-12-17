@@ -38,6 +38,8 @@ def _recommendation(card: dict, settings: dict, own: int | None) -> tuple[str, s
                                    f"{review['ceiling']}. Check the marked areas before deciding.")
     if card.get("needs_look") or review["edge_status"] in ("sensitive", "incomplete"):
         return "Review the scan", "Check both sides and any cropped edges before relying on the grade."
+    if own is None and review["action"] == "measure":
+        return "Check saved scans", "Choose Measure scans to update the corner and edge checks using your saved images."
     raw = prices._price(card, "price_ungraded")
     if not raw:
         return "Raw price needed", "Add an ungraded price to compare the card with its value after fees."
