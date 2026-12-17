@@ -41,8 +41,10 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
     ? "The scan has too little backing for a safe crop. Only the preview and download rotate."
     : "Positive angles turn clockwise. The copy keeps the full scan without guides.";
   $("wb-auto").disabled = auto == null;
-  $("wb-frame").disabled = !data.print_path;
-  $("wb-frame").title = data.print_path ? "Estimated printed picture frame" : "A complete printed frame was not measured";
+  const candidate = data.defects?.print_frame?.paths;
+  $("wb-frame").disabled = !data.print_path && !candidate;
+  $("wb-frame").title = data.print_path ? "Estimated printed picture frame" :
+    candidate ? "Show supported print strokes from the alternate fit" : "A complete printed frame was not measured";
   const pct = n => n == null ? "—" : n + "%";
   const warning = feedEdgeWarning(data);
   $("wb-feed-warning").textContent = warning;
@@ -138,6 +140,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
     if (inspecting) inspector.draw(ctx, transform, zoom);
     if (edges) for (const paths of Object.values(data.edges)) for (const points of paths) line(points, "#52f0c5");
     if (frame && data.print_path) line(data.print_path, "#88baff", true);
+    else if (frame && candidate) for (const segment of Object.values(candidate).flat()) line(segment, "#81f9f1", true);
     if (inspecting) return;
     for (const [a, b] of [["tl","tr"],["tr","br"],["br","bl"],["bl","tl"]]) {
       if (labels[a] && labels[b]) line([labels[a], labels[b]], "#ffc35a", true);

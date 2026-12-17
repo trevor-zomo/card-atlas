@@ -555,6 +555,11 @@ a { color: var(--accent); }
   font-variant-numeric: tabular-nums; pointer-events: none; text-align: center;
 }
 .overlay-hud.on { display: block; }
+.frame-preview { margin-top: 9px; padding: 10px 12px; background: var(--accent-soft); border-radius: 8px;
+  color: var(--ink); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.frame-preview strong { color: var(--accent); }
+.frame-preview div { margin-top: 4px; }
+.frame-preview div:last-child { color: var(--muted); }
 .sides.inspecting { grid-template-columns: minmax(0, 1fr); }
 .inspecting .scan-wrap {
   margin: 8px 0 7px; max-width: calc(100% - 16px); border-radius: 0; overflow: visible;

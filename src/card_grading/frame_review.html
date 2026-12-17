@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Print frame review</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f6;--ink:#172638;--muted:#536376;--panel:white;--line:#d9e1e8;
+  --accent:#066758;--soft:#e2f4ee;--warn:#8a4f08;--tint:#fff2df}
+@media(prefers-color-scheme:dark){:root{--bg:#12191f;--ink:#edf1f6;--muted:#b4c0cc;--panel:#1c262e;--line:#374652;
+  --accent:#71dec2;--soft:#193e39;--warn:#ffca74;--tint:#3f3221}}
+*{box-sizing:border-box}
+body{max-width:1330px;margin:auto;padding:24px;background:var(--bg);color:var(--ink);
+  font:14px/1.46 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.7px}h2{font-size:19px}p,small{color:var(--muted)}
+button,input,select{font:inherit;background:var(--panel);border:1px solid var(--line);padding:8px 11px;
+  border-radius:7px;color:inherit;min-width:0}button,select,summary{cursor:pointer}
+button:hover,button:focus-visible{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}
+nav{display:flex;gap:8px;margin:16px 0}nav input{flex:1}nav select{max-width:100%}
+main{display:grid;grid-template-columns:minmax(210px,25%) 1fr;gap:16px;align-items:start}
+aside,article{border:1px solid var(--line);border-radius:12px;background:var(--panel);min-width:0}
+aside{overflow:hidden;position:sticky;top:10px}#count{display:block;padding:11px 14px}
+#list{overflow-y:auto;max-height:min(72vh,740px)}
+#list button{display:block;width:100%;text-align:left;border-radius:0;border:0;border-top:1px solid var(--line);
+  padding:10px 14px;overflow-wrap:anywhere}#list b,#list small{display:block}
+#list button[aria-current=true],#list button:hover{background:var(--soft);color:var(--accent)}
+#list button[aria-current=true]{box-shadow:inset 3px 0 var(--accent)}
+article{padding:18px}#meta{margin:2px 0 14px}
+.content{display:grid;grid-template-columns:minmax(0,1.24fr) minmax(286px,1fr);gap:20px;align-items:start}
+#viewer{position:relative;line-height:0;background:#17202a;border-radius:6px;overflow:hidden}
+#viewer img{display:block;width:100%;height:auto}svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#viewer.off svg{display:none}
+.tools{display:flex;justify-content:center;align-items:center;gap:6px;flex-wrap:wrap;margin:10px 0}
+.tools button{font-size:12px;padding:6px 10px}
+#status{font-size:16px;color:var(--accent);font-weight:660}
+#status.check{color:var(--warn)}
+#reason{margin:5px 0 12px}
+#reading{padding:12px;background:var(--soft);border-radius:8px;margin:10px 0;line-height:1.6}
+#reading b{display:block;font-size:17px;color:var(--accent)}#reading p{font-size:13px}
+#trial{padding:10px 12px;color:var(--warn);background:var(--tint);border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}
+td,th{border-bottom:1px solid var(--line);padding:7px 4px;text-align:right}
+th:first-child,td:first-child{text-align:left}td:first-child{text-transform:capitalize}
+th{font-size:12px;color:var(--muted)}#notes{font-size:13px}#notes p{margin:7px 0}
+details{margin-top:18px;max-width:920px}summary{font-weight:620}details p{margin-top:8px}
+#empty{padding:20px}
+@media(max-width:950px){.content{grid-template-columns:1fr}#viewer{max-width:440px;margin:auto}}
+@media(max-width:640px){body{padding:12px}main{grid-template-columns:1fr;gap:10px}aside{position:static}article{padding:13px}
+  #list{max-height:139px}#list button{font-size:13px;padding:7px 12px}nav{display:grid;grid-template-columns:1fr auto}
+  nav input{grid-column:1/-1}h1{font-size:22px}.content{gap:6px}}
+</style>
+</head>
+<body>
+<header><h1>Print frame review</h1><p id="summary"></p></header>
+<nav aria-label="Filter scans">
+  <input type="search" id="find" placeholder="Player, set or card ID" aria-label="Search scans">
+  <select id="filter" aria-label="Evidence">
+    <option value="missing">Previously unmeasured</option><option value="provisional">Provisional centring</option>
+    <option value="trial">Ceiling previews</option><option value="frame">Frame only</option>
+    <option value="unresolved">Unresolved</option><option value="compare">Disagreements over 5 points</option>
+    <option value="conflict">Header conflicts</option><option value="all">All review cases</option>
+  </select>
+  <button id="clear">Reset</button>
+</nav>
+<main>
+  <aside><small id="count" aria-live="polite"></small><div id="list"></div></aside>
+  <p id="empty" hidden>No matching scans. Try a different filter.</p>
+  <article id="card" aria-live="polite">
+    <h2 id="player"></h2><p id="meta"></p>
+    <div class="content">
+      <section>
+        <div id="viewer"><img id="photo" alt="Front scan"><svg id="overlay" aria-hidden="true" preserveAspectRatio="none"></svg></div>
+        <div class="tools"><button id="prev">Previous</button><button id="toggle">Hide guides</button><button id="next">Next</button></div>
+      </section>
+      <section>
+        <div id="status"></div><p id="reason"></p>
+        <div id="reading"></div><div id="trial"></div>
+        <table><thead><tr><th>Edge</th><th>Visible margin</th><th>Line support</th></tr></thead><tbody id="edges"></tbody></table>
+        <div id="notes"></div>
+      </section>
+    </div>
+  </article>
+</main>
+<details><summary>Method and limitations</summary>
+  <p>Dashed lines mark supported stretches of the inner print frame on the source scan. Line support is the share of sampled rows or columns that agree with that stroke. Gaps can come from captions, separate portraits or damage. Visible margins run from the estimated outer edge to each stroke at its midpoint.</p>
+  <p>The four checks reduce or increase contrast by 5%, resize to 90%, or turn the aligned scan by 180°. Each starts from the same original. Frame positions must agree to within 0.6% of the short image dimension. A provisional reading also requires a recognized layout and both centring axes to agree within three percentage points.</p>
+  <p>Portrait designs can have an intentionally tall header. The adjusted vertical split measures displacement from that reference in units of the average side margin. A split of 0/100 means that displacement reached the model limit. Both visible margins can still be positive.</p>
+  <p>The ceiling preview changes only the centring input. It requires original front wear evidence and excludes uncertain edges beyond the identified feed edge. A physical grade still requires inspection. The application keeps the original measurements and grades.</p>
+  <p id="controls"></p>
+  <p>This private file includes the previously unmeasured fronts and selected comparison cases. The companion CSV covers every checked pair. No data is sent or written by this page.</p>
+</details>
+<script type="application/json" id="payload">@@DATA@@</script>
+<script>
+const $ = id => document.getElementById(id);
+const {records,summary:s} = JSON.parse($("payload").textContent);
+const counts = s.outcomes;
+$("summary").textContent = s.cards + " checked pairs · " + s.missing + " missing print measurements · " +
+  (counts.provisional || 0) + " provisional · " + (counts.frame || 0) + " frame only · " + (counts.unresolved || 0) + " unresolved";
+$("controls").textContent = s.compared ? "On " + s.compared + " of " + s.controls + " originally measurable cards, both methods produced ratios. The median absolute difference in worst centring was " + s.median_pp + " percentage points. " + s.above_five_points + " differed by over five points. Both methods use the same scans. Independent measurements are still needed to assess accuracy." : "No comparable controls.";
+const titles = {provisional:"Provisional centring", frame:"Frame only", unresolved:"Unresolved"};
+const reasons = {
+  design:"The lines are repeatable. The intended offset for this design is unknown.",
+  feed:"The possible feed edges are tied. Recheck the physical margins.",
+  variation:"The frame held, but the adjusted ratios did not repeat.",
+  stock:"The cut could not be separated from the scanner backing.",
+  size:"The image size or aspect ratio is outside the supported range.",
+  incomplete:"At least one printed line lacks enough support. Check the original or rescan with backing visible.",
+  extent:"The detected lines do not enclose a plausible picture area.",
+  skew:"The slopes of the four lines disagree.",
+  unstable:"The printed rectangle moved or disappeared during a repeat check."
+};
+const layouts = {panels:"Split panels",landscape:"Landscape",plain:"Plain border",black:"Black border",color:"Two-color portrait",other:"Special layout"};
+const title = r => r.conflict ? "Check header orientation" : r.original != null ? "Compare measurements" : titles[r.result.status];
+const node = (tag,text) => Object.assign(document.createElement(tag),{textContent:text});
+let selection = [], index = 0;
+function show(i, scroll=false) {
+  index = i;
+  const r = selection[i], f = r.result;
+  $("list").querySelector("[aria-current]")?.removeAttribute("aria-current");
+  const current = $("list").children[i];
+  current.setAttribute("aria-current","true");
+  if(scroll) current.scrollIntoView({block:"nearest"});
+  $("player").textContent = r.player || r.card_id;
+  $("meta").textContent = [[r.year,r.brand,r.number && "#"+r.number].filter(Boolean).join(" "),r.card_id,
+    r.dpi+" dpi",layouts[f.layout]].filter(Boolean).join(" · ");
+  $("photo").src = "data:image/jpeg;base64,"+r.photo;
+  $("photo").alt = (r.player || r.card_id) + " front";
+  const svg = $("overlay");
+  svg.replaceChildren();
+  svg.setAttribute("viewBox","0 0 "+r.width+" "+r.height);
+  for(const [a,b] of Object.values(f.paths||{}).flat()) {
+    for(const [color,width] of [["#192831",5],["#79ffe1",2.5]]) {
+      const line = document.createElementNS("http://www.w3.org/2000/svg","line");
+      const scale = Math.min(r.width,r.height)/700;
+      for(const [key,value] of Object.entries({x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:color,
+        "stroke-width":width*scale,"stroke-dasharray":12*scale+" "+6*scale})) line.setAttribute(key,value);
+      svg.append(line);
+    }
+  }
+  $("viewer").classList.remove("off");
+  $("toggle").disabled = !f.paths;
+  $("toggle").textContent = f.paths ? "Hide guides" : "No guides";
+  $("prev").disabled = i===0;
+  $("next").disabled = i===selection.length-1;
+  $("status").textContent = title(r);
+  $("status").classList.toggle("check",r.original!=null || f.status==="unresolved");
+  $("reason").textContent = r.conflict ? "The border color change places the header at the opposite end from the original fit. Verify the scan." :
+    reasons[f.reason] || "Both adjusted axes repeated on all four checks. Confirm the physical card before grading.";
+  $("reading").hidden = f.worst == null;
+  $("reading").replaceChildren();
+  if(f.worst!=null){
+    if(r.original!=null) $("reading").append(node("p","Original · "+r.original_lr+" and "+r.original_tb));
+    $("reading").append(node("b","L/R "+f.left_right+" · T/B "+f.top_bottom),
+      node("p","Adjusted worst side "+f.worst.toFixed(1)+"%"));
+    if(r.difference!=null) $("reading").append(node("p","Difference "+r.difference.toFixed(1)+" percentage points"));
+    if(f.top_share!==.5) $("reading").append(node("p","The design puts "+Math.round(f.top_share*100)+"% of the combined top and bottom margins above the photo. The adjusted split measures the shift from that position."));
+  }
+  $("trial").hidden = r.trial==null;
+  $("trial").textContent = r.trial==null ? "" : "If this centring holds, the scan ceiling would be "+r.trial+". No grade was saved.";
+  $("edges").replaceChildren();
+  for(const side of ["left","right","top","bottom"]){
+    const tr = document.createElement("tr");
+    tr.append(node("td",side),node("td",f.margins ? f.margins[side].toFixed(1)+" px":"—"),
+      node("td",f.support?.[side] == null ? "—" : f.support[side]+"%"));
+    $("edges").append(tr);
+  }
+  const notes = $("notes");
+  notes.replaceChildren(node("p",r.front_corners+" of 4 front corners measured on the original scan."));
+  if(f.uncertain?.length) notes.append(node("p","Possible clipping · "+f.uncertain.join(", ")));
+  if(f.inferred) notes.append(node("p","The "+f.inferred+" margin was estimated using the design proportions."));
+  if(f.checks) notes.append(node("p",Object.values(f.checks).filter(c=>c.frame).length+" of 4 frame checks passed."));
+}
+function filter(){
+  const q=$("find").value.trim().toLowerCase(), category=$("filter").value;
+  selection=records.filter(r=>{
+    const missing=r.original==null;
+    const match=category==="all" || (category==="missing" && missing) || (category==="trial" && r.trial!=null) ||
+      (category==="compare" && !missing && r.difference>5) || (category==="conflict" && r.conflict) ||
+      (missing && category===r.result.status);
+    return match && [r.player,r.year,r.brand,r.card_id,r.number].join(" ").toLowerCase().includes(q);
+  });
+  $("count").textContent=selection.length+(selection.length===1?" scan":" scans");
+  $("list").replaceChildren(...selection.map((r,i)=>{
+    const button=document.createElement("button");
+    button.append(node("b",r.player||r.card_id),node("small",r.card_id+" · "+title(r)));
+    button.onclick=()=>show(i);
+    return button;
+  }));
+  $("list").scrollTop=0;
+  $("card").hidden=!selection.length;
+  $("empty").hidden=!!selection.length;
+  if(selection.length)show(0);
+}
+$("toggle").onclick=()=>{$("toggle").textContent=$("viewer").classList.toggle("off")?"Show guides":"Hide guides"};
+$("prev").onclick=()=>show(index-1,true);
+$("next").onclick=()=>show(index+1,true);
+$("filter").onchange=$("find").oninput=filter;
+$("clear").onclick=()=>{$("find").value="";$("filter").value="missing";filter()};
+filter();
+</script>
+</body></html>

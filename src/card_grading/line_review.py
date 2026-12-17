@@ -80,7 +80,7 @@ def _controls(front, back, dpi, report, digest):
     return records
 
 
-def _inspect(item, *, include_tracks):
+def _inspect(item, *, include_tracks, with_severity=False):
     row, pair = item
     lib = reader.library
     dpi = float(row["dpi"])
@@ -95,7 +95,8 @@ def _inspect(item, *, include_tracks):
                 if original.resolve().is_relative_to(lib.resolve() / capture.ORIGINALS_DIR) else None)
         tracks[side] = line_tracks.profiles(image, dpi, turn)
     front, back = photos.values()
-    report = defects.inspect(front, dpi, "front", capture.is_cut_off(row), back)["defects"]
+    report = defects.inspect(front, dpi, "front", capture.is_cut_off(row), back,
+                             with_severity=with_severity)["defects"]
     duplex_index.apply_hint(lib, row, hashes, report["duplex"])
     copies = list(reader._printed_copies(reader.rows, row, hashes["front"]))
     result = line_evidence.inspect(front, back, dpi, report, copies)

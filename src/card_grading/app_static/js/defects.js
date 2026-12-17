@@ -83,6 +83,16 @@ function defectInspector(data, refresh, photos = {}) {
       ...(profile ? [text("The profile checks the middle of the same edge against other designs from separate " +
         "scanner loads. Green marks also match that band in depth and color. Both previews leave grades unchanged.")] : [])),
     ...(warning ? [text(warning)] : []));
+  cornerPrecision($("wb-precision"), report.precision, r => pick(r.key));
+  recoveryPanel($("wb-recovery"), report.recovery, {photos, dpi: data.dpi, pick: key => {
+    if (!on.has("recovery")) $("wb-layers").querySelector('[data-layer="recovery"]').click();
+    pick(key);
+  }});
+  if (report.print_frame) $("wb-recovery").append(frameSummary(report.print_frame));
+  $("wb-severity").hidden = !report.severity;
+  $("wb-severity").open = false;
+  $("wb-trials").replaceChildren();
+  if (report.severity) severityPanel($("wb-trials"), report.severity, pick);
   $("wb-coverage").textContent = data.corners_seen + " of 4 measured";
   $("wb-edge-title").textContent = front ? "Marked area" : "Outline support";
 
@@ -123,6 +133,7 @@ function defectInspector(data, refresh, photos = {}) {
     ...(hasProfilePixels ? { profile: ["Profile", "#33dc91", true] } : {}),
     excluded: ["Excluded", "#6dafff", hasMarks],
     support: ["Support", "#52f0c5", true],
+    ...(report.recovery ? { recovery: ["Edge recovery", "#ffcf5c", true] } : {}),
   };
   const on = new Set(["wear", "marks", "edge", "shadow", "profile", "chip", "surface", "crease"]);
   if (lines.length) on.add("line");
@@ -256,7 +267,8 @@ function defectInspector(data, refresh, photos = {}) {
     if (selectedMark) return [...map(...selectedMark.focus), Math.max(7, selectedMark.length_mm * 1.6) * px];
     if (data.corners[active]) {
       const dx = active[1] === "l" ? 1 : -1, dy = active[0] === "t" ? 1 : -1;
-      const [tx, ty] = data.corners[active].point || [dx === 1 ? 0 : w, dy === 1 ? 0 : hgt];
+      const estimate = on.has("recovery") && report.recovery.faces.front.corners[active].point;
+      const [tx, ty] = data.corners[active].point || estimate || [dx === 1 ? 0 : w, dy === 1 ? 0 : hgt];
       const span = Math.max(45, 5.4 * px);
       return [tx + dx * .15 * span, ty + dy * .15 * span, span];
     }
@@ -298,6 +310,7 @@ function defectInspector(data, refresh, photos = {}) {
   function draw(ctx, transform, zoom) {
     ctx.save();
     ctx.transform(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
+    if (on.has("recovery")) drawRecovery(ctx, report.recovery.faces.front, Math.hypot(transform.a, transform.b));
     if (on.has("texture")) {
       ctx.save();
       const unit = Math.hypot(transform.a, transform.b);

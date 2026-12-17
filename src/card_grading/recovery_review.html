@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Edge recovery · Card review</title>
+<style>
+:root { color-scheme:light dark; --ink:#18232f; --muted:#546476; --bg:#f3f5f7; --panel:#fff; --line:#dfe5eb;
+  --accent:#116362; --accent-soft:#e1f3f0; --gold:#8c4a09; --gold-soft:#fff0d8; }
+@media(prefers-color-scheme:dark) {
+  :root { --ink:#e9edf2; --muted:#b0bfce; --bg:#151a20; --panel:#1d252d; --line:#3a4552;
+    --accent:#89dfcf; --accent-soft:#183d3c; --gold:#ffca7c; --gold-soft:#46331e; }
+}
+* { box-sizing:border-box }
+body { margin:0 auto; padding:24px; background:var(--bg); color:var(--ink); font:14px/1.45 system-ui,sans-serif;
+  max-width:1200px; font-variant-numeric:tabular-nums }
+h1,h2,p { margin:0 } h1 { font-size:25px; letter-spacing:-.7px } h2 { font-size:18px; line-height:1.3; }
+header p, article p, small, #total { color:var(--muted); }
+header p { margin:3px 0 15px; } a { color:var(--accent) }
+input,select,button { font:inherit; background:var(--panel); color:inherit; border-radius:7px; border:1px solid var(--line);
+  padding:8px 10px; min-width:0; max-width:100% }
+button,summary,select { cursor:pointer; } button:hover { border-color:var(--accent); }
+nav { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin:14px 0; }
+nav input { flex:1; min-width:158px; } nav button[aria-pressed="true"] { color:var(--gold); background:var(--gold-soft);
+  border-color:currentColor; }
+main { display:grid; grid-template-columns:minmax(235px, .8fr) minmax(0,2fr); gap:14px; align-items:start }
+aside, article { background:var(--panel); border-radius:12px; border:1px solid var(--line); min-width:0; }
+aside { overflow:hidden; position:sticky; top:12px; }
+#total { display:block; padding:10px 14px; font-size:12px; font-weight:600; }
+#list { overflow-y:auto; max-height:min(74vh,830px); }
+#list button { width:100%; border-radius:0; text-align:left; padding:11px 14px; display:block; border:none;
+  border-top:1px solid var(--line); overflow-wrap:anywhere; }
+#list strong { display:block; font-size:13px; }
+#list button:hover, #list button[aria-current="true"] { color:var(--accent); background:var(--accent-soft); }
+#list button[aria-current="true"] { box-shadow:inset 3px 0 var(--accent); }
+article { padding:20px; } article>p { margin:4px 0 15px; }
+#report { font-size:14px; } #report summary { border-top:1px solid var(--line); padding-top:12px; }
+#report .er-grid { gap:15px; } #report .er-tip { padding:7px 9px; }
+#report .er-crop canvas { max-width:230px; border-radius:4px; }
+#report .er-crop button { padding:5px 10px; font-size:13px; }
+#edges,footer { border-top:1px solid var(--line); margin-top:15px; padding-top:12px; color:var(--muted); font-size:13px; }
+#edges summary,footer summary { font-weight:640; color:var(--ink); }
+table { width:100%; border-collapse:collapse; margin:8px 0; }
+td,th { padding:5px; text-align:left; border-bottom:1px solid var(--line); }
+td i { display:inline-block; height:10px; width:10px; margin-right:6px; border-radius:3px; }
+footer p { margin:9px 0; max-width:840px; }
+@media(max-width:720px) {
+  body { padding:12px; } main { grid-template-columns:1fr; } aside { position:static; } #list { max-height:170px; }
+  #list button { padding:8px 12px; } article { padding:14px; }
+  nav { display:grid; grid-template-columns:1fr 1fr; } nav input { grid-column:1/-1; }
+  nav select { width:100%; } td,th { font-size:12px; padding:4px; }
+  #report .er-grid { gap:6px; } #report .er-tip { padding:6px; } #report { font-size:13px; }
+}
+@@CSS@@
+</style>
+</head>
+<body>
+<header><h1>Edge recovery</h1><p id="summary"></p></header>
+<nav aria-label="Filter scans">
+  <input type="search" id="search" placeholder="Player, card ID or set" aria-label="Search scans">
+  <select id="queue" aria-label="Capture priority">
+    <option value="">All priorities</option><option value="first">Rescan first</option>
+    <option value="next">Rescan next</option><option value="inspect">Check in hand</option><option value="defer">Lower priority</option>
+  </select>
+  <select id="status" aria-label="Existing evidence">
+    <option value="">All evidence</option><option value="unavailable">No ceiling</option>
+    <option value="limited">Limited</option><option value="borderline">Borderline</option><option value="stable">Stable</option>
+  </select>
+  <button id="provisional" aria-pressed="false">Provisional only</button>
+  <button id="clear">Clear</button>
+</nav>
+<main>
+  <aside><span id="total" aria-live="polite"></span><div id="list"></div></aside>
+  <article id="detail" aria-live="polite">
+    <h2 id="name"></h2><p id="info"></p><section id="report" class="recovery"></section>
+    <details id="edges"><summary>Edge support and backing</summary><div id="edgeTable"></div></details>
+  </article>
+</main>
+<footer>
+<details><summary>How to read the evidence</summary>
+<p>Each scan contributes four front and four back locations. Two faces can show the same physical corner. The original ceiling uses only the original measurements. No provisional result changes a grade.</p>
+<p>Each strip uses nearby scanner backing to distinguish the transition to paper or ink. Straight sections on adjacent sides predict where the edges meet. The ring marks that intersection, which can fall outside the crop. A visible tip also needs real backing on both sides, consistent fits, and a stable paper setback. A possible feed edge always excludes provisional wear.</p>
+<p id="controls"></p>
+<p>Rescan priority favors missing front corners when centering is already measurable, low-resolution borderline readings, and weak fits where one unseen setback could change the ceiling. The 0.26 mm example sits just above the software’s grade 7 threshold. It tests sensitivity after the one-corner allowance. It does not estimate the actual damage.</p>
+<p>These private crops stay in this file. No scan, grade or catalogue entry is edited here.</p>
+</details>
+</footer>
+<script type="application/json" id="payload">@@DATA@@</script>
+<script>
+function h(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  for (const child of children.flat()) if (child != null) node.append(child);
+  return node;
+}
+@@SCRIPT@@
+const $ = id => document.getElementById(id);
+const {records, summary} = JSON.parse($("payload").textContent);
+const {states, coverage} = summary;
+$("summary").textContent = records.length + " cards · " + coverage.all.with_positions + " with additional locations · " +
+  (states.projected || 0) + " projections · " + (states.candidate || 0) + " provisional readings";
+const hidden = summary.controls.all.hidden_error_mm;
+$("controls").textContent = hidden.n ? "After hiding the first " + summary.hidden_mm + " mm at both ends of each edge, " +
+  hidden.n + " of " + states.measured + " previously measured locations could be projected. Median distance from the original fit was " +
+  hidden.median_mm.toFixed(3) + " mm. The 95th percentile was " + hidden.p95_mm.toFixed(3) +
+  " mm. Both tests use the same scan and material model. They do not establish physical accuracy." : "No masked reference fits available.";
+const priorities = {first:"Rescan first",next:"Rescan next",inspect:"Check in hand",defer:"Lower priority"};
+function select(r, button) {
+  $("list").querySelector('[aria-current="true"]')?.removeAttribute("aria-current");
+  button.setAttribute("aria-current","true");
+  $("name").textContent = r.player || r.card_id;
+  const design = [r.year, r.brand, r.number && "#" + r.number].filter(Boolean).join(" ");
+  $("info").textContent = [design, r.card_id, r.dpi + " dpi",
+    r.baseline == null ? "No ceiling" : "Ceiling " + r.baseline + " · " + r.status,
+    r.measured + "/8 measured"].filter(Boolean).join("  ·  ");
+  recoveryPanel($("report"), r, {offline:true, dpi:r.dpi});
+  const table = h("table", {}, h("thead", {}, h("tr", {}, ["Edge","Border","Support","Backing"].map(t => h("th", {}, t)))));
+  const body = h("tbody", {});
+  for (const [side, face] of Object.entries(r.faces)) for (const [name,e] of Object.entries(face.edges)) {
+    const swatch = h("i");
+    if (e.backing) swatch.style.background = "rgb(" + e.backing.join(",") + ")";
+    body.append(h("tr", {}, h("td", {}, side + " " + name), h("td", {}, e.style || "—"),
+      h("td", {}, e.support + "%"), h("td", {}, swatch, e.backing?.join(" ") || "—")));
+  }
+  table.append(body);
+  $("edgeTable").replaceChildren(table, h("p", {}, "Support is the share of sampled lines with an accepted transition. The swatch shows median backing RGB."));
+}
+function filter() {
+  const q = $("search").value.trim().toLowerCase(), priority = $("queue").value, status = $("status").value;
+  const filtered = records.filter(r => (!priority || r.priority === priority) && (!status || r.status === status) &&
+    ($("provisional").getAttribute("aria-pressed") === "false" || r.candidates) &&
+    [r.player,r.card_id,r.year,r.brand,r.number].join(" ").toLowerCase().includes(q));
+  $("total").textContent = filtered.length + " of " + records.length + " cards";
+  $("list").replaceChildren(...filtered.map(r => {
+    const button = h("button", {}, h("strong", {}, r.player || r.card_id),
+      h("small", {}, r.card_id + " · " + priorities[r.priority]));
+    button.onclick = () => select(r, button);
+    return button;
+  }));
+  $("list").scrollTop = 0;
+  $("detail").hidden = !filtered.length;
+  $("list").firstElementChild?.click();
+}
+$("provisional").onclick = () => {
+  $("provisional").setAttribute("aria-pressed", String($("provisional").getAttribute("aria-pressed") !== "true"));
+  filter();
+};
+$("clear").onclick = () => {
+  $("search").value = $("status").value = $("queue").value = "";
+  $("provisional").setAttribute("aria-pressed","false");
+  filter();
+};
+$("search").oninput = $("queue").onchange = $("status").onchange = filter;
+filter();
+</script>
+</body>
+</html>

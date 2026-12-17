@@ -340,6 +340,100 @@ These are rule-based suggestions for review. A corner can have several findings.
 
 The workbench recomputes this capture from its images and uses the same condition rules as the grader. A catalogue grade may include other rescans. Neither the preview nor the overlays change grades, the AI, or the image files. The additional evidence is opt-in on the boundary endpoint with `?side=front&defects=1`.
 
+### How much do corner measurements vary?
+
+Open **Cards → Boundaries → Inspect defects** on the front of a checked scan pair. The corner panel shows the ceiling range obtained by refitting nearby edges. Expand **Corner wear by location** to see each original setback, the measured span in millimetres, and which tips can move the ceiling on their own. The inspector reports both faces in their saved orientations. Selecting a front corner focuses it in the workbench.
+
+| Result | Interpretation |
+| --- | --- |
+| Stable on measured tips | Every measured tip passed the checks and the tested setbacks gave the same ceiling. Unseen tips and surface defects can still matter. |
+| Borderline ceiling | The fits cross a grade threshold. Check the indicated corners in hand. Below 500 dpi, the review also suggests a 600 dpi rescan with visible backing. |
+| Limited edge evidence | One or more measured tips lack reliable alternate fits, or removing the last firm limit can leave too little evidence for a ceiling. |
+| No scan ceiling | The baseline grade is missing. Individual corner readings may still be available. |
+
+Each adjacent edge is divided into six sections between 1.5 and 12 mm from the corner. Two fits use complementary alternating sections. Six others each leave out one section. Each fit needs 55% visible backing, at least ten samples and a median residual within the existing line-fit tolerance. Both complementary fits and at least six fits in total must pass per edge. The grader remeasures five rays at up to 64 intersections, interpolating the first sustained stock crossing between pixels. Weak support, ambiguous feed edges, out-of-frame intersections and readings at the search limit cannot establish a range.
+
+The span includes the original reading and the extremes of the accepted fits. The grader replays the least and most wear across measured corners together, preserving centering, marks, coverage, resolution and the allowance for one worn corner. These are sensitivity bounds from one image. They do not establish physical grading accuracy, a confidence interval or the effect of a future scan. The median is diagnostic only. Saved grades and the separate one-pixel sensitivity check stay unchanged.
+
+To build the offline report from the verified duplex sample, use a fresh output directory. Repeat `--exclude` for each reserved pull list you want omitted from all processing and outputs.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.precision_review \
+  --library my_cards --sample scan-pairs.csv --exclude logs/severity/pull-list.csv \
+  --out logs/corner-precision --workers 4
+```
+
+Open `review.html` for the full study. When lower-resolution borderline cards qualify, `rescan.html` and `rescan.csv` list those copies with the widest spans first. The report includes local image crops and should stay private. Every card has an unchanged repeat, extra backing, contrast changes of ±5%, rotations of ±0.6°, a 0.2 mm trim per side and a resize to 90% of the original resolution. Scans at 600 dpi or above also have a half-resolution test. Every variant starts from the original images and uses the corresponding physical scale.
+
+The **Ceiling** column uses all measurements from the changed images. **Wear only** transfers just their setbacks into the original measurement, requiring the same measured corners and excluded feed edge. The summary counts a card once if any of the six common image changes moved that isolated ceiling. It excludes the two controls, the separate half-resolution exercise and comparisons that lack two numeric results. Physical verification remains necessary before adopting different grading rules.
+
+### Recovering edge positions and choosing rescans
+
+Open **Inspect defects** on the front of a checked pair and expand **Edge recovery**. Select a highlighted corner to see its original pixels. On the front, the **Edge recovery** layer draws dashed yellow sections where the detector found an edge. The ring is the projected intersection of two straight sections. It can fall outside the scan. Hide the marker to inspect the paper underneath.
+
+The detector samples up to 4 mm inward from each side. It interpolates the color of the visible scanner backing along each side and tests for white stock, colored ink and sustained black ink separately. It checks that the transition agrees with the existing paper mask and rejects flat digital borders. Each side normally uses the segment 2.5–16 mm from the image end. A missing end can use 7–21 mm. Fits from alternating 1 mm sections must agree near the tip.
+
+**Position only** means wear remains unknown. A **provisional** setback also requires real backing and paper within the tip area, stable measurements across the fitted intersections, and a location inside the scan away from every possible feed edge. Existing measurements stay intact. All results here are diagnostic and leave grades, training data and saved reference points alone.
+
+To build the searchable offline report, supply a verified duplex sample and an empty output directory. Repeat `--exclude` for every reserved pull list.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.recovery_review \
+  --library my_cards --sample scan-pairs.csv --exclude logs/severity/pull-list.csv \
+  --out logs/edge-recovery --workers 4
+```
+
+Keep the report private because `review.html` contains original scan crops. Use **Provisional only** to check new readings or open `rescan.csv` for the ranked list. The first group includes missing front evidence with readable centering, lower-resolution borderline scans, and limited fits where one unseen tip with 0.26 mm of wear could lower the ceiling after the one-corner allowance. The 0.26 mm example tests sensitivity just beyond the software’s grade 7 threshold. It is never assigned to a card. Missing print frames and borderline scans already at fine resolution go to **Check in hand**.
+
+`cards.csv` retains the original hashes and ceilings. `edges.csv` lists local border types, median backing RGB and support. In `corners.csv`, `original_mm` is the existing reading, `wear_mm` is provisional only, and `x` and `y` locate a new fit in source pixels. Missing values stay blank. `summary.json` compares new positions with the original measured tips, including a control that hides 7 mm at both ends of each edge before fitting. The control reuses the original alignment and material model. It measures agreement on a single scan. Physical accuracy still needs an independent check.
+
+### Checking a missing print frame
+
+Open a card’s **Centring** overlay. If the original measurement is missing, dashed lines show the parts of the printed frame the detector could follow in the source image. A checked front also has a **Print frame** layer under **Boundaries → Inspect defects**. The detector fits straight strokes through gaps in the artwork and checks that all four sides agree on the angle and size of the frame.
+
+- **Print frame only** shows the visible margin widths. A team photo or split portrait can have an intentional offset. Without a design reference, or when the scan cannot support a repeatable estimate, the ratios stay blank.
+- **Provisional centring** shows both adjusted ratios. The portrait models allow extra room for the title. For example, the 1975 two-color design expects 66% of the combined end margins at the header. The vertical adjustment scales the displacement by the side margins, so 0/100 can occur with two visible end margins. The preview identifies any margin estimated from design proportions.
+- **Check orientation** flags a disagreement between the original header assignment and the color change beside the picture. The original measurement stays in place.
+
+The check repeats on the same scan with contrast raised and lowered by 5%, at 90% size and after a half turn. Every side must stay within 0.6% of the shorter image dimension. For a provisional estimate, each adjusted ratio must also stay within three percentage points in the original orientation. These checks measure repeatability on one image. Confirm the layout and physical edges before using a result for grading.
+
+For a private offline report, supply a verified duplex sample and an empty output directory. Repeat `--exclude` for each reserved pull list.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.frame_review \
+  --library my_cards --sample scan-pairs.csv --exclude logs/severity/pull-list.csv \
+  --out logs/print-frame --workers 4
+```
+
+`review.html` embeds front images for the missed cases, header conflicts and disagreements over five percentage points in the worst adjusted share. Use **Ceiling previews** to try the existing grading rules with provisional centering where the original front has measured wear and there is no additional uncertain edge. `cards.csv` contains all eligible comparisons and scan hashes. `missed.csv` contains only the originally unmeasured fronts. The report leaves saved measurements, grades and source scans unchanged.
+
+### Explaining a scan ceiling and checking severity
+
+On a checked pair, open **Cards → Boundaries → Inspect defects** on the front and expand **What limits this grade?**. The trial uses the original scan measurements. It leaves the catalogue, AI prediction, owner grade, prices and image files unchanged.
+
+- **Try** shows the smallest combinations of locations that could permit a higher ceiling. The selected readings are set to an ideal value for the trial. You can also select locations individually. Every combination reuses the condition and centering rules, including the one-step allowance for a single worn tip on each face. Two worn tips at the same limit can sometimes be resolved by ignoring either one. Distinct marks or centering can still bind together.
+- **Inspect** focuses the front reading. A location groups tip wear and discoloration. Opposite tips share a location only with an independent reflection, at least two consistent point matches and compatible shapes. Each face keeps its own cap. An inferred scanner load alone cannot establish a shared tip. A shared location does not establish a shared physical cause.
+- **Sensitive to one pixel of wear** varies each measured setback separately by one pixel in either direction at the scan's resolution. It tests sensitivity to the threshold, without estimating scanner error. Missing corners stay missing. A dash means the evidence cannot support a ceiling, including when removing the last firm limit leaves no usable estimate.
+- **Surface checks** group each trace with its nearby flecks and any spot whose radius reaches within 0.35 mm of it. Each spot goes to the closest eligible trace. Repeated patterns and possible print rings stay separate from damage candidates. Hypothetical caps are optional. Only the lowest selected cap can constrain the trial and a missing ceiling stays blank.
+
+For an offline review, use the same verified pair CSV as the duplex study. Keep reserved cards out of the input. The tool checks both image hashes, the identifying metadata and any supplied scan ceilings. It refuses to overwrite a populated output directory. Use `--exclude prior-pull-list.csv` to omit previously exposed IDs from the new physical pass only.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.severity_review prepare \
+  --library my_cards --sample scan-pairs.csv --out logs/severity --workers 4
+```
+
+Open `review.html` to search the scans, test locations and inspect the effect of the corner allowance. Its counts initially exclude the physical pass. Keep those cards hidden until you finish the pass. The separate `in-hand.html` contains identification thumbnails and a grading form with no answers. The selection takes up to four distinct, uniquely identifiable ungraded cards per category, in order of front image hash, without replacement. The categories cover surface candidates, print controls, large or unavailable one-pixel results, matched tips, interacting limits and stable single limits. If none qualify, the tool writes only the general review, card CSV and summary.
+
+Use `pull-list.csv` to find the copies. Record an overall grade and the primary issue's severity in hand. Skip unmatched, unsure or previously seen copies. Save a backup before changing browsers. **Lock & export** downloads the completed review. Score it with the matching frozen study.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m card_grading.severity_review score \
+  --study logs/severity/frozen.json --reviews ~/Downloads/severity-grades.json
+```
+
+The scorer checks the study ID, card identities, scan hashes and completion state. It reports grades above, at and below the scan ceiling by primary issue, severity and selection group. A physical grade below the ceiling is consistent with it. A new conflict means a proposed rule would exclude an in-hand grade that the current rule allows. The stricter corner trial removes the one-step allowance. The surface trials apply one hypothetical cap per flagged card across the range 1–10. These comparisons are exploratory. They cannot verify a specific defect location, establish professional accuracy or justify new penalties without fresh independent examples.
+
 ### Checking the evidence for a defect
 
 In **Inspect defects**, the shortcut below the ceiling jumps to a limiting measurement worth checking on this face. Select a corner to see **Defect evidence**. Each finding gets its own assessment, so a rounded tip and a patch of color on the same corner can have different levels of support.

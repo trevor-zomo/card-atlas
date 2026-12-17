@@ -474,35 +474,36 @@ def _sample(field: np.ndarray, columns: np.ndarray, rows: np.ndarray) -> np.ndar
     return upper * (1 - bottom_share) + lower * bottom_share
 
 
-def _corner_wear(field: np.ndarray, points: dict, dpi: float) -> dict[str, float | None]:
-    """Per corner: how far (mm) the card is worn back from the point where its two edges meet.
-
-    From that point into the card, along the diagonal and a few directions beside it: the
-    distance at which the card begins and goes on. The median of the directions.
-    """
+def _setbacks(field: np.ndarray, name: str, points: np.ndarray, dpi: float) -> np.ndarray:
+    """Measure the same five inward rays from each fractional intersection, in mm."""
     step = 0.2
     steps = np.arange(0, CORNER_REACH_MM / 25.4 * dpi, step)
     stay = max(3, round(CORNER_STAY_MM / 25.4 * dpi / step))
-    wear: dict[str, float | None] = {}
-    for name, point in points.items():
-        if point is None:
-            wear[name] = None
-            continue
-        diagonal = np.degrees(np.arctan2(1 if "top" in name else -1, 1 if "left" in name else -1))
-        found = []
-        for turn in CORNER_FAN:
-            angle = np.radians(diagonal + turn)
-            profile = _sample(field, point[0] + np.cos(angle) * steps, point[1] + np.sin(angle) * steps)
-            goes_on = np.convolve(profile <= TOLERANCE, np.ones(stay), "valid") == stay
-            if not goes_on.any():
-                found.append(steps[-1])
-                continue
-            begins = float(goes_on.argmax())
-            if begins > 0 and profile[int(begins) - 1] > TOLERANCE >= profile[int(begins)]:
-                begins -= (TOLERANCE - profile[int(begins)]) / (profile[int(begins) - 1] - profile[int(begins)])
-            found.append(begins * step)
-        wear[name] = float(np.median(found) / dpi * 25.4)
-    return wear
+    if len(steps) < stay:
+        return np.full(len(points), steps[-1] / dpi * 25.4)
+    diagonal = np.degrees(np.arctan2(1 if "top" in name else -1, 1 if "left" in name else -1))
+    angles = np.radians(diagonal + np.asarray(CORNER_FAN))[:, None]
+    x = points[:, 0, None, None] + np.cos(angles) * steps
+    y = points[:, 1, None, None] + np.sin(angles) * steps
+    profiles = _sample(field, x, y).reshape(-1, len(steps))
+    # First sustained stock on each ray. Interpolate the threshold crossing,
+    # retaining the search limit when a ray never reaches the card.
+    total = np.zeros((len(profiles), len(steps) + 1), dtype=np.int32)
+    np.cumsum(profiles <= TOLERANCE, axis=1, out=total[:, 1:])
+    sustained = total[:, stay:] - total[:, :-stay] == stay
+    first = np.where(sustained.any(axis=1), sustained.argmax(axis=1), len(steps) - 1)
+    starts = first.astype(float)
+    idx = np.flatnonzero((first > 0) & sustained.any(axis=1))
+    before, there = profiles[idx, first[idx] - 1], profiles[idx, first[idx]]
+    crossing = (before > TOLERANCE) & (there <= TOLERANCE)
+    starts[idx[crossing]] -= (TOLERANCE - there[crossing]) / (before[crossing] - there[crossing])
+    return np.median((starts * step).reshape(len(points), -1), axis=1) / dpi * 25.4
+
+
+def _corner_wear(field: np.ndarray, points: dict, dpi: float) -> dict[str, float | None]:
+    """Distance from the fitted intersection to sustained stock along the corner fan."""
+    return {name: None if point is None else float(_setbacks(field, name, np.asarray([point]), dpi)[0])
+            for name, point in points.items()}
 
 
 @dataclass

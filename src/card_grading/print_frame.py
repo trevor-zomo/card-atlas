@@ -1,0 +1,358 @@
+"""Read-only detection of printed frames. Keep artwork, physical edges and design assumptions separate."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from PIL import Image, ImageEnhance
+
+from card_grading import centering, condition
+
+SIDES = ("left", "right", "top", "bottom")
+
+
+@dataclass(frozen=True)
+class _Stroke:
+    slope: float
+    intercept: float
+    support: float
+    span: float
+    runs: tuple
+
+    def at(self, position):
+        return self.slope * position + self.intercept
+
+
+def _stroke(rows, changes, scale):
+    """Vote for a long straight transition. Ignore short runs through lettering and portraits."""
+    row, depth = np.nonzero(changes)
+    if len(row) < .28 * len(rows):
+        return None
+    x = rows[row]
+    mid = rows.mean()
+    radius = max(1, round(1.6 * scale))
+    # Allow the printed image to slope relative to the cut even on a deskewed card.
+    best = 0
+    for slope in np.linspace(-.045, .045, 13):
+        projected = np.rint(depth - slope * (x - mid)).astype(int)
+        base = projected.min()
+        counts = np.bincount(projected - base)
+        votes = np.convolve(counts, np.ones(2 * radius + 1), mode="full")
+        peak = votes.argmax()
+        if votes[peak] > best:
+            best = votes[peak]
+            use = np.abs(projected - (peak + base - radius)) <= radius
+    if best < .28 * len(rows):
+        return None
+    for _ in range(2):
+        if len(np.unique(row[use])) < .25 * len(rows):
+            return None
+        m, b = condition._line(x[use], depth[use], 10)
+        error = np.abs(depth - (m * x + b))
+        # A scan line may vote at most once, even across closely spaced stripes.
+        nearest = np.full(len(rows), np.inf)
+        np.minimum.at(nearest, row, error)
+        use = (error == nearest[row]) & (error <= max(1.5, 2 * scale))
+    if abs(m) > .05 or not use.any():
+        return None
+    hits = np.unique(row[use])
+    groups = np.split(hits, np.flatnonzero(np.diff(hits) > 4) + 1)
+    runs = tuple((int(rows[g[0]]), int(rows[g[-1]])) for g in groups if len(g) >= 6)
+    return _Stroke(m, b, len(hits) / len(rows), float(np.ptp(x[use]) / np.ptp(rows)), runs)
+
+
+def _strips(rgb):
+    depth = min(rgb.shape[:2])
+    scale = depth / 700
+    crops = {}
+    for side, pixels in zip(SIDES, (rgb, rgb[:, ::-1], rgb.swapaxes(0, 1), rgb[::-1].swapaxes(0, 1)), strict=True):
+        length, width = pixels.shape[:2]
+        rows = np.linspace(.12 * length, .88 * length, 161, dtype=int)
+        crops[side] = rows, pixels[rows, :round(.33 * width)].astype(np.int16)
+    return crops, scale
+
+
+def _style(strips, scale):
+    # Vote near the stock, outside the frame. Exclude the center of the design.
+    ring = np.concatenate([v[:, round(21 * scale):round(31 * scale)].reshape(-1, 3)
+                           for _, v in strips.values()])
+    if ((ring.max(axis=1) <= 90) & (np.ptp(ring, axis=1) < 17)).mean() > .42:
+        return "black"
+    if ((ring.min(axis=1) >= 175) & (np.ptp(ring, axis=1) < 43)).mean() > .65:
+        return "plain"
+    return "color"
+
+
+def _profile(rows, rgb, scale, kind):
+    hi, lo = rgb.max(axis=2), rgb.min(axis=2)
+    chroma = hi - lo
+    if kind == "plain":
+        stock = np.median(rgb[:, round(20 * scale):round(30 * scale)], axis=(0, 1))
+        paper = np.abs(rgb - stock).max(axis=2) <= centering.COLOR_TOLERANCE
+        target = ~paper
+        border = paper
+    else:
+        if kind == "black":
+            paper = (hi < centering.DARK_BORDER_MAX) & (chroma < centering.CARD_COLOUR)
+            border = paper
+        else:
+            paper = ((chroma > centering.CARD_COLOUR) | (hi < centering.CARD_DARK)) & (hi >= centering.FILL_DARK)
+            # Burgundy ink can be darker than the fill cutoff.
+            paper |= (hi < 90) & (chroma > 13)
+            border = (hi < 140) | (chroma > 30)
+        # The bright ink can be aged or locally shaded. Require a neutral stroke
+        # just inside a darker or saturated border, with more than one bright pixel.
+        neutral = (chroma < 50) & (rgb[:, :, 2] - rgb[:, :, 0] < 13)
+        level = np.clip(np.percentile(lo, 96) - 30, 163, 195)
+        target = neutral & (lo >= level)
+
+    step = max(1, round(1.2 * scale))
+    prior = max(3, round(5 * scale))
+
+    # Measure the outside separately. A white letter near a title must not move the cut.
+    cap = round(55 * scale)
+    start = paper[:, :cap].mean(axis=0) >= .5
+    # A black wedge followed by a visible neutral band is warp fill. Otherwise
+    # a black border touching the scan and fill can be indistinguishable.
+    if kind == "black" and (hi[:, 0] <= centering.DARK_FILL_MAX).mean() >= .3:
+        backing = (lo[:, :cap] >= centering.DARK_BACKING_MIN) & (chroma[:, :cap] < centering.CARD_COLOUR)
+        visible = (backing & ~target[:, :cap]).mean(axis=0) >= .5
+        visible[round(20 * scale):] = False
+        if visible.any():
+            start[:visible.argmax() + 1] = False
+    edge = int(start.argmax()) if start.any() else None
+    # Ignore bright scanner backing near the outer edge and look past the
+    # narrow white strip of another card on a severely shifted print.
+    def fit(mask, outside):
+        change = mask & np.roll(mask, -step, axis=1) & ~np.roll(mask, 1, axis=1)
+        change &= outside
+        change[:, :max(2 * prior, (edge or 0) + round((3 if kind == "black" else 14) * scale))] = False
+        change[:, -step:] = False
+        return _stroke(rows, change, scale)
+
+    line = fit(target, np.roll(border, prior, axis=1) | np.roll(border, 2 * prior, axis=1))
+    if kind == "color" and (not line or line.support < .65):
+        # Some lines are yellow, or separate the border from a pastel checklist.
+        # Require a real color step across the boundary and broad agreement.
+        pastel = (lo > 158) & (hi >= 200) & (chroma < 85)
+        yellow = (rgb[:, :, 0] > 190) & (rgb[:, :, 1] > 182) & (rgb[:, :, 2] < 155)
+        contrast = np.abs(rgb - np.roll(rgb, prior, axis=1)).max(axis=2)
+        alternate = fit(pastel | yellow, contrast > 55)
+        if alternate and alternate.support >= .55 and (not line or alternate.support > line.support):
+            line = alternate
+    return line, edge
+
+
+def _detect(rgb):
+    strips, scale = _strips(rgb)
+    kind = _style(strips, scale)
+    profiles = {s: _profile(*strip, scale, kind) for s, strip in strips.items()}
+    return kind, profiles
+
+
+def _ink_split(rgb, lines, edges):
+    """Locate the two-color seam relative to the picture, independent of the cut.
+
+    On the portrait design the header ink continues past the middle of the
+    photograph. The wider outside margin can be the wrong end on a miscut.
+    """
+    h, w = rgb.shape[:2]
+    positions = []
+    for side, axis in (("left", rgb), ("right", rgb[:, ::-1])):
+        edge, frame = edges[side], lines[side].at(h / 2)
+        if frame - edge < 7:
+            continue
+        lo, hi = (round(edge + (frame - edge) * p) for p in (.35, .70))
+        strip = np.median(axis[:, lo:hi], axis=1)
+        a, b = [np.median(strip[int(h * (p - .04)):int(h * (p + .04))], axis=0) for p in (.15, .85)]
+        if np.max(np.abs(a - b)) < 45:
+            continue
+        da, db = (np.max(np.abs(strip - c), axis=1) for c in (a, b))
+        if (np.minimum(da, db) < 45).mean() < .74:
+            continue
+        # Find the single split minimizing the number of out-of-place rows.
+        first = da < db
+        seam = int(np.argmin(np.cumsum(~first) - np.cumsum(first))) + 1
+        if first[:seam].sum() + (~first[seam:]).sum() >= .88 * h:
+            top = lines["top"].at(w / 2)
+            positions.append((seam - top) / (h - lines["bottom"].at(w / 2) - top))
+    if not positions or np.ptp(positions) > .055:
+        return None
+    return float(np.median(positions))
+
+
+def _layout(rgb, kind, lines, edges, widths):
+    """Only assign an intended offset to a design with a known reference."""
+    h, w = rgb.shape[:2]
+    sides = (widths["left"] + widths["right"]) / w
+    ends = (widths["top"] + widths["bottom"]) / h
+    if kind == "plain":
+        if .055 <= sides <= .15 and .035 <= ends <= .115:
+            return "plain", .5
+        return "other", None
+    if w > h:
+        # Both horizontal strokes break at the central gutter of a paired portrait.
+        split = all(any(a < .35 * w < b < .49 * w for a, b in lines[s].runs) and
+                    any(.51 * w < a < .65 * w < b for a, b in lines[s].runs) for s in ("top", "bottom"))
+        return ("panels" if split else "landscape"), None
+    if kind == "black":
+        if .053 <= sides <= .086 and .195 <= ends <= .252:
+            share = centering.DARK_FRAMED_TOP_SHARE
+            if max(widths["top"], widths["bottom"]) >= .72 * ends * h:
+                return "black", share if widths["top"] > widths["bottom"] else 1 - share
+        return "other", None
+    if .09 <= sides <= .14 and .211 <= ends <= .266:
+        seam = _ink_split(rgb, lines, edges)
+        if seam is not None and .54 <= seam <= .70:
+            return "color", centering.FRAMED_TOP_SHARE
+        if seam is not None and .30 <= seam <= .46:
+            return "color", 1 - centering.FRAMED_TOP_SHARE
+    return "other", None
+
+
+def _estimate(widths, layout, share, start):
+    """Use the same one-edge reconstruction and asymmetric ratios as the grader."""
+    values = widths.copy()
+    inferred = ""
+    if start and layout in ("color", "black"):
+        sides, ends = values["left"] + values["right"], values["top"] + values["bottom"]
+        ratio = centering.FRAMED_SIDES_TO_ENDS if layout == "color" else centering.DARK_FRAMED_SIDES_TO_ENDS
+        extra = ratio * ends - sides if start in ("left", "right") else sides / ratio - ends
+        if extra > 0:
+            inferred = start
+            values[start] += extra
+    return centering.Centering(*(round(values[s]) for s in SIDES), top_share=share, made_up=inferred)
+
+
+def _paths(lines, size, plan):
+    """Map only supported stretches of each stroke back to source pixel coordinates."""
+    w, h = size
+    paths = {}
+    for side, line in lines.items():
+        def point(along, side=side, line=line):
+            depth = line.at(along)
+            if side in ("right", "bottom"):
+                depth = (w if side == "right" else h) - depth
+            x, y = (depth, along + .5) if side in ("left", "right") else (along + .5, depth)
+            return plan.source_point(x, y) if plan else [round(x, 2), round(y, 2)]
+        paths[side] = [[point(a), point(b)] for a, b in line.runs]
+    return paths
+
+
+def inspect(image, plan=None, candidates=()):
+    """Find a coherent printed rectangle without consulting the catalogue or original ratios."""
+    aligned = plan.apply(image) if plan else image
+    w, h = aligned.size
+    if min(w, h) < 240 or not .58 <= min(w, h) / max(w, h) <= .89:
+        return {"status": "unresolved", "reason": "size"}
+    rgb = np.asarray(aligned.convert("RGB"))
+    kind, profiles = _detect(rgb)
+    lines = {s: line for s, (line, _) in profiles.items() if line and line.support >= .4
+             and line.span >= .55 and line.runs}
+    edges = {s: edge for s, (_, edge) in profiles.items()}
+    result = dict(status="unresolved", reason="incomplete", kind=kind,
+                  support={s: round(100 * line.support) for s, line in lines.items()})
+    if len(lines) < 4:
+        return result
+    # Measured in inward distances, the slopes have opposite signs on opposing edges.
+    a, b, c, d = (lines[s].slope for s in SIDES)
+    if np.ptp([a, -b, -c, d]) > .021:
+        return result | {"reason": "skew"}
+    positions = {s: line.at((h if s in ("left", "right") else w) / 2) for s, line in lines.items()}
+    if not (.65 * w < w - positions["left"] - positions["right"] < .965 * w and
+            .65 * h < h - positions["top"] - positions["bottom"] < .965 * h):
+        return result | {"reason": "extent"}
+    widths = {s: positions[s] - edge for s, edge in edges.items() if edge is not None}
+    if len(widths) < 4 or min(widths.values()) <= 0:
+        return result | {"reason": "stock"}
+    layout, share = _layout(rgb, kind, lines, edges, widths)
+    uncertain = [s for s in SIDES if edges[s] < 1 or s in candidates]
+    result.update(layout=layout, paths=_paths(lines, aligned.size, plan), uncertain=uncertain,
+                  positions={s: round(p, 2) for s, p in positions.items()},
+                  margins={s: round(v, 2) for s, v in widths.items()},
+                  status="frame", reason="design", inferred=None)
+    if share is None:
+        return result
+    if len(candidates) > 1:
+        return result | {"reason": "feed"}
+    start = candidates[0] if candidates else ""
+    if layout == "black" and start and edges[start] > 0:
+        start = ""
+    estimate = _estimate(widths, layout, share, start)
+    result.update(status="provisional", reason=None, inferred=estimate.made_up or None,
+                  borders=[getattr(estimate, side) for side in SIDES],
+                  left_right=estimate.left_right, top_bottom=estimate.top_bottom,
+                  worst=round(estimate.worst, 3), top_share=round(share, 3))
+    return result
+
+
+_OPPOSITE = dict(left="right", right="left", top="bottom", bottom="top")
+
+
+def _variants(image, candidates):
+    for name, factor in (("softer", .95), ("stronger", 1.05)):
+        yield name, ImageEnhance.Contrast(image).enhance(factor), candidates
+    smaller = tuple(round(n * .9) for n in image.size)
+    yield "reduced", image.resize(smaller, Image.Resampling.LANCZOS), candidates
+    yield "inverted", image.transpose(Image.Transpose.ROTATE_180), tuple(_OPPOSITE[s] for s in candidates)
+
+
+def _compare(original, trial, size, changed, invert):
+    """Check signed axes separately. A flipped offset can have the same worst share."""
+    if "paths" not in trial:
+        return {"frame": False, "centering": False}
+    delta = []
+    for side in SIDES:
+        axis = 0 if side in SIDES[:2] else 1
+        other = _OPPOSITE[side] if invert else side
+        scale = size[axis] / changed[axis]
+        delta.append(abs(original["positions"][side] - trial["positions"][other] * scale))
+    frame = max(delta) <= .006 * min(size) and trial["kind"] == original["kind"]
+    result = dict(frame=frame, centering=False, max_px=round(max(delta), 2))
+    if frame and original["status"] == trial["status"] == "provisional" and original["layout"] == trial["layout"]:
+        shifts = []
+        for key in ("left_right", "top_bottom"):
+            ref = int(original[key].split("/")[0])
+            value = int(trial[key].split("/")[int(invert)])
+            shifts.append(abs(ref - value))
+        result.update(centering=max(shifts) <= 3, shift=max(shifts))
+    return result
+
+
+def review(image, plan=None, candidates=()):
+    """Validate new frame candidates before displaying them. Never replace measured ratios."""
+    initial = inspect(image, plan, candidates)
+    if "paths" not in initial:
+        return initial
+    aligned = (plan.apply(image) if plan else image).convert("RGB")
+    checks = {}
+    for name, variant, feed in _variants(aligned, candidates):
+        trial = inspect(variant, candidates=feed)
+        checks[name] = _compare(initial, trial, aligned.size, variant.size, name == "inverted")
+    if not all(c["frame"] for c in checks.values()):
+        return dict(status="unresolved", kind=initial["kind"], reason="unstable", checks=checks,
+                    support=initial["support"])
+    initial["checks"] = checks
+    if initial["status"] == "provisional" and not all(c["centering"] for c in checks.values()):
+        for key in ("left_right", "top_bottom", "top_share", "worst", "borders"):
+            initial.pop(key)
+        initial.update(status="frame", reason="variation", inferred=None)
+    return initial
+
+
+def check_front(image, plan, candidates, reference):
+    """Keep established measurements. Flag conflicting header orientation for inspection."""
+    if reference is None:
+        return review(image, plan, candidates)
+    if not np.isclose(abs(reference.top_share - .5), centering.FRAMED_TOP_SHARE - .5):
+        return None
+    check = inspect(image, plan, candidates)
+    if (check.get("layout") != "color"
+            or (check.get("top_share", reference.top_share) > .5) == (reference.top_share > .5)):
+        return None
+    checked = review(image, plan, candidates)
+    if checked["status"] == "provisional" and (reference.top_share > .5) != (checked["top_share"] > .5):
+        checked["conflict"] = True
+        return checked
+    return None

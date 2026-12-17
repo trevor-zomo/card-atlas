@@ -1,0 +1,18 @@
+.recovery { font-size: 13px; line-height: 1.45; color: var(--ink); font-variant-numeric: tabular-nums; }
+.recovery p { margin: 5px 0; color: var(--muted); }
+.recovery .er-advice { color: var(--ink); margin: 4px 0 9px; }
+.recovery .er-title { color: var(--accent); }
+.recovery[data-priority="first"] .er-title { color: var(--gold); }
+.recovery summary { cursor: pointer; font-weight: 650; }
+.recovery small { display: block; color: var(--muted); font-weight: 450; font-size: .88em; }
+.er-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; margin: 12px 0; }
+.er-grid strong { display: block; margin: 0 5px 4px; }
+.er-grid .er-tip { display: block; text-align: left; box-sizing: border-box; width: 100%; line-height: 1.4;
+  font-size: .95em; font-family: inherit; padding: 6px; margin: 3px 0; border: 1px solid transparent; }
+.er-grid button.er-tip { color: var(--accent); background: var(--accent-soft); border-radius: 6px; cursor: pointer; }
+.er-grid button.er-tip[data-state="candidate"] { color: var(--gold); background: var(--gold-soft); }
+.er-grid button.er-tip:is(:hover, [aria-pressed="true"]) { border-color: currentColor; }
+.er-focus:not(:empty) { padding-top: 10px; border-top: 1px solid var(--line); }
+.er-crop { text-align: center; margin: 10px 0; }
+.er-crop canvas { display: block; width: 100%; max-width: 245px; margin: 0 auto 7px; }
+.er-crop button { cursor: pointer; }

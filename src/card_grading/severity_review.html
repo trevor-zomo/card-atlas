@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>What limits the grade?</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f3ef;--panel:#fff;--line:#d9e0dc;--accent:#08645b;--accent-soft:#e4f3ec;--ink:#142e32;--muted:#52686c;--stage:#18282a;--flag:#a45521}
+@media(prefers-color-scheme:dark){:root{--bg:#131c1e;--panel:#1c292d;--line:#39484b;--accent:#83dec7;--accent-soft:#243e3a;--ink:#eff5f1;--muted:#b2c2c0;--stage:#10181a;--flag:#ffb679}}
+*{box-sizing:border-box}body{margin:0;padding:22px 18px 40px;background:var(--bg);color:var(--ink);font:15px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}
+main{width:min(1160px,100%);margin:auto}h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.6px}h2{font-size:25px;letter-spacing:-.5px}
+header,.row,nav,.stats,.fields{display:flex;align-items:center;gap:9px;flex-wrap:wrap}header,.row,nav{justify-content:space-between}
+.eyebrow{color:var(--accent);font-size:11px;font-weight:720;text-transform:uppercase;letter-spacing:1.25px}
+small,.sub{color:var(--muted);font-size:13px}.stats{gap:5px;margin:18px 0}
+button,select,input{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 11px;max-width:100%;font-size:14px}
+button{cursor:pointer;font-weight:550}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:3px solid #d6863a;outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}.stats button{flex:1 0 auto;display:grid;gap:1px;text-align:left;min-width:105px;padding:12px 15px}
+.stats b{font-size:23px;line-height:1.2}.stats span{font-size:13px}.stats [aria-pressed=true]{color:white;background:#106257;border-color:#106257}
+#flag{font-size:13px;max-width:385px}#reveal{margin-top:6px;padding:4px 7px;font-size:12px}#find{width:235px}
+#layout{display:grid;grid-template-columns:minmax(0,1.17fr) minmax(360px,1fr);gap:17px;align-items:start;margin-top:15px}
+#identity,#summary{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:19px;min-width:0}
+#identity{position:sticky;top:12px}.badge{background:var(--accent-soft);padding:8px 14px;text-align:center;border-radius:10px;color:var(--accent)}
+.badge span{display:block;font-weight:700;font-size:26px;line-height:1.12}
+.faces{background:var(--stage);border-radius:10px;padding:14px;display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:17px 0 12px}
+figure{margin:0;align-self:center;min-width:0}figcaption{text-align:center;color:#d7e0dc;font-size:12px;margin-top:7px}
+img{display:block;width:100%;height:auto}.face{position:relative}.face svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#evidence{font-weight:580;color:var(--accent);margin-bottom:5px}#summary>.eyebrow{margin-bottom:5px}
+#empty{margin:18px 0;padding:18px;background:var(--panel);border-radius:10px}#sensitivity{color:var(--flag);font-weight:600;margin-top:6px}
+#back,#next{padding:8px 13px}#next{background:#11655b;color:white;border-color:#11655b}
+#summary button{font-size:13px}.severity{font-size:14px!important}#summary .sev-test{margin-top:5px}
+[hidden]{display:none!important}
+@media(max-width:830px){body{padding:15px 11px}#layout{grid-template-columns:1fr;gap:10px}#identity{position:static}
+#identity,#summary{padding:14px}.fields{width:100%}#find,#filter{flex:1 1 150px;width:100%}
+#flag{max-width:none}h1{font-size:23px}h2{font-size:20px}.stats button{min-width:0;flex:1 1 29%;padding:8px}
+.stats b{font-size:19px}.stats span{font-size:12px}.faces{margin:12px 0;gap:9px;padding:10px}}
+@media(max-height:720px){#identity{position:static}}
+@@CSS@@
+</style>
+</head>
+<body>
+<main>
+<header><div><p class="eyebrow">Card condition · Scan review</p><h1>What limits the grade?</h1>
+<p class="sub">Explore measured limits and hypothetical changes. Saved grades stay unchanged.</p></div>
+<div id="flag" class="sub"><div id="reserved"></div><button id="reveal">Include physical review cards</button></div></header>
+<div class="stats" id="stats" aria-label="Quick filters"></div>
+<nav><div class="fields"><input type="search" id="find" placeholder="Player, number or scan ID" aria-label="Find a card">
+<select id="filter" aria-label="Select a review group"></select></div>
+<div class="row"><small id="pos"></small><button id="back">← Previous</button><button id="next">Next →</button></div></nav>
+<div id="empty" hidden>No matching cards. Try another filter or clear the search.</div>
+<div id="layout">
+<section id="identity">
+<div class="row"><div><div class="eyebrow" id="id"></div><h2 id="name"></h2><p class="sub" id="set"></p></div>
+<div class="badge">Scan ceiling<span id="ceiling"></span></div></div>
+<div class="faces"><figure><div class="face"><img id="photo" alt="Card front"><svg id="map" aria-hidden="true"></svg></div><figcaption>Front</figcaption></figure>
+<figure><div class="face"><img id="reverse" alt="Card back"><svg id="backmap" aria-hidden="true"></svg></div><figcaption>Back · original orientation</figcaption></figure></div>
+<p id="evidence"></p><p class="sub" id="info"></p><p id="sensitivity"></p>
+</section>
+<section id="summary"><div class="eyebrow">Test the limits</div><div class="severity" id="severity"></div></section>
+</div>
+</main>
+<script type="application/json" id="payload">@@DATA@@</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+function h(tag,props,...children){
+ const node=Object.assign(document.createElement(tag),props);
+ for(const child of children)if(child!=null)node.append(child);
+ return node;
+}
+@@SCRIPT@@
+const {cards,held}=JSON.parse($("payload").textContent), reserved=new Set(held);
+const count=e=>e.minimum.length?e.groups.filter((g,i)=>e.minimum[0]&(1<<i)).length:0;
+const paired=e=>e.groups.some(g=>g.key&&g.measures.some(m=>m.side==="back"));
+const large=e=>e.sensitive.some(t=>[t.less,t.more].some(n=>n!=null&&Math.abs(n-e.baseline)>=2));
+const filters=[
+ ["All cards",()=>true],["One location",e=>count(e)===1],["Several together",e=>count(e)>1],
+ ["No higher ceiling",e=>e.baseline!=null&&!count(e)],["No ceiling",e=>e.baseline==null],
+ ["Pixel-sensitive",e=>e.sensitive.length>0],["Two-grade shifts",large],
+ ["Limit disappears",e=>e.sensitive.some(t=>t.less==null||t.more==null)],["Alternate paths",e=>e.minimum.length>1],
+ ["Paired tips",paired],["Surface checks",e=>e.sites.some(s=>s.priority==="both"||s.priority==="check")],
+ ["Print controls",e=>e.sites.some(s=>s.repeat)],["Allowance changes limit",e=>e.without_allowance!==e.baseline]];
+let all=[],list=[],index=0,expose=false;
+function controls(){
+ all=cards.filter(c=>expose||!reserved.has(c.card_id));
+ $("flag").hidden=!held.length;
+ $("reserved").textContent=expose?"Physical review cards are visible. Skip any scores you see here when grading in hand.":
+  held.length+" cards are hidden for blind grading. Finish the in-hand review before revealing them.";
+ $("reveal").textContent=expose?"Hide physical review cards":"Include physical review cards";
+ const prev=$("filter").value||"0";$("stats").replaceChildren();$("filter").replaceChildren();
+ filters.forEach(([label,test],i)=>{
+  const n=all.filter(c=>test(c.effects)).length;
+  $("filter").add(new Option(label+" ("+n.toLocaleString()+")",i));
+  if(i<6)$("stats").append(h("button",{onclick:()=>{$("filter").value=i;select()}},
+   h("b",{},n.toLocaleString()),h("span",{},label)));
+ });
+ $("filter").value=prev;select();
+}
+function select(){
+ const group=Number($("filter").value),term=$("find").value.trim().toLowerCase();
+ list=all.filter(c=>filters[group][1](c.effects)&&[c.card_id,c.player,c.year,c.brand,"#"+c.number].join(" ").toLowerCase().includes(term));
+ [...$("stats").children].forEach((el,i)=>el.setAttribute("aria-pressed",i===group));
+ index=0;render();
+}
+function locate(key,n,i){
+ const c=list[index], e=c.effects, svg=$("map");
+ svg.replaceChildren();svg.setAttribute("viewBox","0 0 "+c.size.join(" "));
+ $("backmap").replaceChildren();$("backmap").setAttribute("viewBox","0 0 "+c.back_size.join(" "));
+ function guide(tag,values,layer=svg){
+  for(const [color,width] of [["#172126",6],["#91fff1",3]]){
+   const el=document.createElementNS("http://www.w3.org/2000/svg",tag);
+   for(const [k,v] of Object.entries({...values,fill:"none",stroke:color,"stroke-width":width,"vector-effect":"non-scaling-stroke"}))el.setAttribute(k,v);
+   layer.append(el);
+  }
+ }
+ if(i!=null){
+  const site=e.sites[i], cue=site.cues[key==="line"?0:site.spots.indexOf(n)+Number(site.line!=null)];
+  const types={pressure:"Possible impression",abrasion:"Rough texture",ink:"Possible ink loss",ring:"Print ring",color:"Color change"};
+  if(cue.path){
+   const [[x1,y1],[x2,y2]]=cue.path;guide("line",{x1,y1,x2,y2});
+   $("evidence").textContent="Line "+(n+1)+" · "+cue.length+" mm";
+  }else{
+   guide("circle",{cx:cue.point[0],cy:cue.point[1],r:c.dpi*2.5/25.4});
+   $("evidence").textContent="Spot "+(n+1)+" · "+types[cue.kind]+" · "+cue.area+" mm²";
+  }
+ }else{
+  const g=e.groups.find(g=>g.key===key);
+  const pt=c.tips.front?.[key], back=g.measures.find(m=>m.side==="back");
+  if(back){
+   const code=back.place.split("-").map(word=>word[0]).join("");
+   const other=c.tips.back?.[code];
+   if(other)guide("circle",{cx:other[0],cy:other[1],r:c.dpi*3.5/25.4},$("backmap"));
+  }
+  if(pt)guide("circle",{cx:pt[0],cy:pt[1],r:c.dpi*3.5/25.4});
+  else if(["top","right","bottom","left"].includes(key)){
+   const [w,h]=c.size;const x=key==="left"?w*.02:key==="right"?w*.98:w/2,y=key==="top"?h*.02:key==="bottom"?h*.98:h/2;
+   guide("circle",{cx:x,cy:y,r:c.dpi*3.5/25.4});
+  }
+  $("evidence").textContent=g.name+" · "+(back?"paired with back "+back.place:pt?"measured tip":"see measurements");
+ }
+ if(matchMedia("(max-width:830px)").matches)$("identity").scrollIntoView({block:"start"});
+}
+function render(){
+ const c=list[index];
+ $("back").disabled=index===0;$("next").disabled=index+1>=list.length;
+ $("pos").textContent=list.length?(index+1)+" of "+list.length.toLocaleString():"No matches";
+ $("layout").hidden=!c;$("empty").hidden=!!c;if(!c)return;
+ const e=c.effects;
+ $("photo").src="data:image/jpeg;base64,"+c.front;$("reverse").src="data:image/jpeg;base64,"+c.back;
+ $("id").textContent=c.card_id+" · "+c.dpi+" dpi";$("name").textContent=c.player||"Unidentified card";
+ $("set").textContent=[c.year,c.brand,c.number?"#"+c.number:""].filter(Boolean).join(" ");
+ $("ceiling").textContent=e.baseline??"—";$("map").replaceChildren();$("backmap").replaceChildren();
+ $("evidence").textContent=e.baseline==null?"Insufficient evidence for an overall ceiling":
+  e.minimum.length>1?"More than one path to a higher ceiling":count(e)>1?"Several locations limit this scan":
+  count(e)===1?"One location can change this ceiling":"This scan cannot support a higher ceiling";
+ $("info").textContent="A ceiling is the highest grade the measurements allow. A physical grade can be lower.";
+ $("sensitivity").textContent=large(e)?"A one-pixel change at one tip moves this limit by at least two grades.":
+  e.sensitive.length?"One pixel of measured wear can change the result. See the tip check below.":"";
+ severityPanel($("severity"),e,locate);
+}
+$("filter").onchange=select;$("find").oninput=select;
+$("next").onclick=()=>{index++;render()};$("back").onclick=()=>{index--;render()};
+$("reveal").onclick=()=>{
+ if(!expose&&!confirm("Reveal the reserved scan results? Skip any card you see here in a future blind pass."))return;
+ expose=!expose;controls();
+};
+controls();
+</script>
+</body></html>

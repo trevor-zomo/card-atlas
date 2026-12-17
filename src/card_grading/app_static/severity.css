@@ -1,0 +1,29 @@
+.severity { font-size: 13px; line-height: 1.45; color: var(--ink); font-variant-numeric: tabular-nums; }
+.severity summary { cursor: pointer; font-weight: 650; color: var(--accent); }
+.severity h4 { margin: 16px 0 4px; font-size: 1.06em; }
+.severity p { margin: 7px 0; color: var(--muted); line-height: 1.45; }
+.severity small { display: block; color: var(--muted); font-size: .94em; }
+.sev-test, .sev-head, .sev-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sev-test { gap: 10px; padding: 10px 12px; background: var(--accent-soft); border-radius: 10px; margin-top: 10px; }
+.sev-test span { flex: 1 1 95px; }
+.sev-value { display: block; color: var(--accent); font-size: 24px; line-height: 1.15; font-weight: 700; }
+.sev-place { border-top: 1px solid var(--line); padding: 9px 0; }
+.sev-place small { margin-top: 3px; }
+.sev-head { justify-content: space-between; }
+.sev-head label { display: flex; align-items: center; gap: 7px; cursor: pointer; color: inherit; font-weight: 620; font-size: inherit; }
+.sev-head input { flex: none; accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+.sev-head select { min-width: 0; width: auto; max-width: 100%; font-size: .96em; padding: 5px; }
+.sev-actions button, .sev-head button { max-width: 100%; color: var(--accent); font-weight: 600; white-space: normal; line-height: 1.4; }
+.sev-head button { padding: 3px 7px; }
+.sev-bound { color: var(--accent); }
+.sev-off label { color: var(--accent); text-decoration: line-through; }
+.sev-pixel { margin: 12px 0; }
+.sev-test {
+  position: sticky; top: 8px; z-index: 1; scroll-margin-top: 12px;
+  background: linear-gradient(var(--accent-soft),var(--accent-soft)), var(--panel);
+  box-shadow: 0 0 0 3px var(--panel);
+}
+#wb-trials .sev-test { top: 56px; scroll-margin-top: 60px; }
+#wb-severity summary { scroll-margin-top: 60px; }
+@media (max-width: 720px) { #wb-trials .sev-test { top: 50px; padding: 6px 9px; } }
+@media (max-height: 540px) { #wb-trials .sev-test { position: static; } }

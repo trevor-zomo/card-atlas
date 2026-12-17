@@ -965,6 +965,12 @@ def test_index_html_api_and_field_contract():
 def test_static_assets_and_traversal_guard(server):
     for asset, mime in (
         ("/static/styles.css", "text/css"),
+        ("/static/severity.css", "text/css"),
+        ("/static/precision.css", "text/css"),
+        ("/static/recovery.css", "text/css"),
+        ("/static/js/precision.js", "application/javascript"),
+        ("/static/js/recovery.js", "application/javascript"),
+        ("/static/js/severity.js", "application/javascript"),
         ("/static/js/core.js", "application/javascript"),
         ("/static/js/home.js", "application/javascript"),
         ("/static/js/views.js", "application/javascript"),
@@ -1002,7 +1008,8 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     report = _load_page(server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
-                                 "js/duplex.js", "js/defects.js", "js/workbench.js", "js/calibration.js", "js/jobs.js"]
+                                 "js/duplex.js", "js/precision.js", "js/recovery.js", "js/severity.js", "js/defects.js",
+                                 "js/workbench.js", "js/calibration.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
@@ -1200,6 +1207,14 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
         assert analysis["scope"] == "pair" and analysis["ceiling"] is not None
         assert ("lines" in analysis) == (side == "front")
         assert ("texture" in analysis) == (side == "front")
+        assert ("severity" in analysis) == (side == "front")
+        assert ("precision" in analysis) == (side == "front")
+        assert ("recovery" in analysis) == (side == "front")
+        if side == "front":
+            assert analysis["severity"]["scores"][0] == analysis["ceiling"]
+            assert analysis["precision"]["baseline"] == analysis["ceiling"]
+            assert len(analysis["precision"]["corners"]) == 8
+            assert analysis["recovery"]["measured"] == analysis["precision"]["measured"]
         pair = analysis["duplex"]
         assert set(pair["options"]) == {"diagonal", "anti_diagonal"}
         other = back if side == "front" else front
@@ -1220,6 +1235,9 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert status == 200 and same["defects"]["duplex"] == {"status": "pair_warning"}
     assert "lines" not in same["defects"]
     assert "texture" not in same["defects"]
+    assert "severity" not in same["defects"]
+    assert "precision" not in same["defects"]
+    assert "recovery" not in same["defects"]
 
     rows[0].update(dpi="300", note=capture.NOTE_CUT_OFF)
     app.write_catalogue(library, columns, rows)

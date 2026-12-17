@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cards</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/severity.css">
+  <link rel="stylesheet" href="/static/precision.css">
+  <link rel="stylesheet" href="/static/recovery.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -570,6 +573,12 @@
       </div>
       <section id="wb-inspection" hidden>
         <div class="wb-group" id="wb-impact"></div>
+        <div class="wb-group precision" id="wb-precision" hidden></div>
+        <div class="wb-group recovery" id="wb-recovery" hidden></div>
+        <details class="wb-group severity" id="wb-severity" hidden>
+          <summary>What limits this grade?</summary>
+          <div id="wb-trials"></div>
+        </details>
         <div class="wb-group" id="wb-duplex" hidden></div>
         <div class="wb-group" id="wb-lines" aria-live="polite" hidden></div>
         <div class="wb-group" id="wb-texture" aria-live="polite" hidden></div>
@@ -646,6 +655,9 @@
 <script src="/static/js/views.js"></script>
 <script src="/static/js/detail.js"></script>
 <script src="/static/js/duplex.js"></script>
+<script src="/static/js/precision.js"></script>
+<script src="/static/js/recovery.js"></script>
+<script src="/static/js/severity.js"></script>
 <script src="/static/js/defects.js"></script>
 <script src="/static/js/workbench.js"></script>
 <script src="/static/js/calibration.js"></script>

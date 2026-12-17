@@ -12,11 +12,15 @@ from card_grading import (
     centering,
     condition,
     corner_analysis,
+    corner_precision,
     defect_evidence,
     duplex,
+    edge_recovery,
     ink_analysis,
     prices,
+    print_frame,
     scanner_bands,
+    severity,
     surface,
 )
 
@@ -183,10 +187,13 @@ def _limiters(ceiling: int | None, caps: dict, centre, looks: dict, dpi: float, 
 
 
 def _measure(image: Image.Image, dpi: float, side: str, cut_off: bool, *, compare_marks: bool = False,
-             profile: dict | None = None, copies: Iterable[tuple[str, Image.Image]] | None = None):
+             profile: dict | None = None, copies: Iterable[tuple[str, Image.Image]] | None = None,
+             recovery: dict | None = None):
     """Measure each face once, including color evidence on the front only."""
     samples = condition.MarkSamples()
     view, outline, plan, look = condition.measure_boundary(image, dpi, side, cut_off, samples)
+    if recovery is not None:
+        recovery[side] = edge_recovery.face(image, view, outline, plan)
     corners, analysis = {}, {}
     caps = condition.measurement_caps(side, look) if look else {}
     printed = (copies is not None and side == "front" and dpi >= ink_analysis.MIN_DPI and outline is not None
@@ -220,24 +227,28 @@ def _measure(image: Image.Image, dpi: float, side: str, cut_off: bool, *, compar
             "edges": edges,
             "surface": surface.inspect(rgb, dpi, copies),
         }
-    return view, outline, look, samples, caps
+    return view, outline, look, samples, caps, plan
 
 
 def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             other: Image.Image | None = None, *, missing_pair: bool = False, suspect_pair: bool = False,
             rescans: Iterable[tuple[Image.Image, float, bool] | None] | None = None,
-            profile: dict | None = None, copies: Iterable[tuple[str, Image.Image]] = ()) -> dict:
+            profile: dict | None = None, copies: Iterable[tuple[str, Image.Image]] = (),
+            with_severity: bool = False, with_recovery: bool = False) -> dict:
     """Explain a capture without changing grades or using rescans as the opposite face."""
     if side != "front" or missing_pair or suspect_pair:
         profile = None
-    view, outline, look, samples, limits = _measure(
+    checked = side == "front" and other is not None and not missing_pair and not suspect_pair
+    recovery = {} if checked and with_recovery else None
+    view, outline, look, samples, limits, plan = _measure(
         image, dpi, side, cut_off, compare_marks=rescans is not None, profile=profile,
-        copies=() if missing_pair or suspect_pair else copies)
+        copies=() if missing_pair or suspect_pair else copies, recovery=recovery)
     opposite = "back" if side == "front" else "front"
     looks, caps = {side: look}, {side: limits}
     pairing = {"status": "missing_pair" if missing_pair else "single"}
     if other is not None:
-        other_view, other_outline, looks[opposite], _, caps[opposite] = _measure(other, dpi, opposite, cut_off)
+        other_view, other_outline, looks[opposite], _, caps[opposite], _ = _measure(
+            other, dpi, opposite, cut_off, recovery=recovery)
         if suspect_pair or missing_pair:
             pairing = {"status": "pair_warning"}
         else:
@@ -251,10 +262,9 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
         centre = centering.measure_centering(source, start)
 
     def ceiling(trial: condition.Look | None) -> int | None:
-        if missing_pair or centre is None:
+        if missing_pair:
             return None
-        result = condition.assess_looks(looks | {side: trial}, [dpi], cut_off)
-        return prices.scan_grade(result.columns() | {"centering_worst": f"{centre.worst:.0f}"})
+        return severity.scan_ceiling(looks | {side: trial}, centre, dpi, cut_off)
 
     baseline = ceiling(look)
     report = view["defects"]
@@ -293,6 +303,17 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
         "limiters": _limiters(baseline, caps, centre, looks, dpi, cut_off),
         "edges": edges, "duplex": pairing,
     })
+    if checked and with_severity:
+        report["severity"] = severity.explain(looks, centre, dpi, cut_off, pairing, baseline)
+    if checked and (with_severity or with_recovery):
+        report["precision"] = corner_precision.inspect(
+            {side: view, opposite: other_view}, {side: outline, opposite: other_outline}, looks, centre, dpi, cut_off)
+    if recovery is not None:
+        report["recovery"] = edge_recovery.combine(recovery, report["precision"], looks, centre)
+        # Compare with the same front reference used for the ceiling, even if the outline failed.
+        check = print_frame.check_front(image, plan, view["cut_edge_candidates"], centre)
+        if check and check.get("paths"):
+            report["print_frame"] = check
     # Only the evidence assessment sees repeats. Do not fold them into the
     # capture's grade, duplex orientation, isolated trials or grade limiters.
     linked, repeats = 0, []

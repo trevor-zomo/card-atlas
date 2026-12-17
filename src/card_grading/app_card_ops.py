@@ -23,8 +23,10 @@ from card_grading import (
     identify,
     line_evidence,
     prices,
+    print_frame,
     scanner_bands,
     scans,
+    severity,
     texture,
 )
 from card_grading.app_cards import (
@@ -52,7 +54,7 @@ from card_grading.app_settings import (
     read_catalogue,
     write_catalogue,
 )
-from card_grading.centering import Centering, measure_scan, scan_start
+from card_grading.centering import Centering, measure_scan, scan_start_candidates
 
 
 def _corner_size(image: Image.Image) -> int:
@@ -241,16 +243,22 @@ class CardOpsMixin:
                     copies = list(self._printed_copies(rows, row, digest)) if checked else []
                     result = defects.inspect(image, dpi, side, capture.is_cut_off(row), other,
                                              missing_pair=paired and other is None, suspect_pair=suspect,
-                                             rescans=rescans, profile=profile, copies=copies)
+                                             rescans=rescans, profile=profile, copies=copies,
+                                             with_severity=checked, with_recovery=checked)
                     pair = result["defects"]["duplex"]
-                    if other is not None and "options" in pair:
+                    # Recovery shows native back crops even when there is too little
+                    # evidence to register the two faces against each other.
+                    if other is not None and ("options" in pair or "recovery" in result["defects"]):
                         pair["other_sha256"] = hashlib.sha256(other_source).hexdigest()
+                    if other is not None and "options" in pair:
                         hashes = {side: digest, opposite: pair["other_sha256"]}
                         duplex_index.apply_hint(self.library, row, hashes, pair)
                     if checked:
                         report = result["defects"]
                         report["lines"] = line_evidence.inspect(image, other, dpi, report, copies)
                         report["texture"] = texture.inspect(image, other, dpi, pair, report["lines"], copies)
+                        if "severity" in report:
+                            report["severity"]["sites"] = severity.review_sites(report["lines"], report["texture"], dpi)
             else:
                 result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
             review = boundary_reviews.load(self.library, card_id, side, digest, image.size)
@@ -273,8 +281,11 @@ class CardOpsMixin:
         row, path = self._resolve_card_image(rows, card_id, "front")
         with Image.open(path) as front:
             width, height = front.size
-            start = scan_start(front) if capture.is_cut_off(row) else ""
+            candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
+            start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start)
+            check = print_frame.check_front(front, plan, candidates, measured)
+            extra = {"print_frame": check} if check and check.get("paths") else {}
             if measured is not None:
                 left_ratio = round(Centering._shares(measured.left, measured.right)[0], 1)
                 top_ratio = round(Centering._shares(*measured._ends())[0], 1)
@@ -295,8 +306,8 @@ class CardOpsMixin:
                     result["alignment"] = {"width": plan.size[0] - 2 * plan.guard,
                                            "height": plan.size[1] - 2 * plan.guard,
                                            "matrix": [a, c, b, d, x, y]}
-                return result
-        return {"measured": False, "width": width, "height": height}
+                return result | extra
+        return {"measured": False, "width": width, "height": height, **extra}
 
     def submission_csv(self) -> bytes:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""

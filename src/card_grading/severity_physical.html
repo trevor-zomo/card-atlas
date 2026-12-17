@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>In-hand grading · Defect severity</title>
+<style>
+:root{color-scheme:light dark;--bg:#f1f3ee;--paper:white;--fg:#182f33;--sub:#526661;--line:#c9d6d1;--accent:#086358;--soft:#e6f3ed}
+@media(prefers-color-scheme:dark){:root{--bg:#141d20;--paper:#1c292b;--fg:#f3f5ec;--sub:#b5c6bf;--line:#425258;--accent:#85dcc6;--soft:#233d39}}
+*{box-sizing:border-box}body{margin:0;padding:24px 14px;background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:880px;margin:auto}h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:-.5px}h2{font-size:23px}
+nav,header,footer,.controls{display:flex;gap:9px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+header{margin-bottom:20px}.muted,small{color:var(--sub)}.eyebrow{color:var(--accent);font-size:11px;letter-spacing:1.3px;text-transform:uppercase;font-weight:750}
+section{background:var(--paper);border-radius:16px;padding:22px;margin:14px 0;border:1px solid var(--line)}
+#form{display:grid;grid-template-columns:195px auto;align-items:start;gap:20px}img{width:100%;border-radius:7px}
+button,select,textarea{font:inherit;color:inherit;border-radius:8px;border:1px solid var(--line);padding:8px 11px;background:var(--paper);max-width:100%}
+button{font-size:14px;font-weight:550;cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.55;cursor:default}
+.primary{background:#086358;color:white;border-color:#086358}label{display:block;font-weight:570;margin-top:13px}select,textarea{display:block;width:100%;margin-top:5px}
+#go{width:auto;min-width:0;flex:1;margin:0}#confirm{display:flex;gap:9px;font-weight:500;align-items:flex-start;background:var(--soft);padding:10px;border-radius:9px}
+input{accent-color:var(--accent);width:18px;height:18px;flex:none;margin:1px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+progress{display:block;width:100%;height:7px;margin:9px 0 15px;accent-color:var(--accent)}footer{margin-top:13px}
+#msg{margin-bottom:8px;color:var(--accent)}#instructions{margin-top:10px}#skips{margin-top:10px}#status{font-weight:650}
+#save{cursor:pointer}.controls{justify-content:start}#load{margin:0}#grade{font-weight:650}#note{font-weight:400}
+@media(max-width:630px){body{padding:14px 10px}#form{display:block;padding:15px}img{float:right;width:24%;margin:0 0 6px 10px}
+h2{font-size:19px}.pair{display:block}#confirm{clear:both}button,select,textarea{font-size:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="eyebrow">Physical review</div><h1>Grade each copy in hand</h1></div>
+<div class="controls"><button id="restore">Restore</button><input id="file" type="file" accept=".json" hidden><button id="save">Save backup</button></div></header>
+<div id="msg" role="alert"></div>
+<nav><strong id="count"></strong><small id="saved" role="status"></small></nav>
+<progress id="progress" value="0"></progress>
+<nav><button id="prev">Previous</button><select id="go" aria-label="Select card"></select><button id="next">Next →</button></nav>
+<section id="form">
+<img id="photo" alt="Front scan for matching the physical copy">
+<div>
+<div id="position" class="eyebrow"></div><h2 id="name"></h2><p class="muted" id="design"></p>
+<p id="instructions">Match the copy by scan position and number. Inspect both faces, tilt under a light, then grade the whole card. Skip any copy whose scan ceiling or prediction you already know.</p>
+<label id="confirm"><input type="checkbox" id="check">I examined this physical copy without seeing its score.</label>
+<div class="pair"><label>Overall grade<select id="grade"><option value="">Choose 1–10</option></select></label>
+<label>Primary issue<select id="kind"><option value="">Choose an issue</option></select></label></div>
+<label>Severity of the primary issue<select id="level"><option value="">Choose severity</option></select></label>
+<label for="note">Notes <small>Optional · face, location and other defects</small></label>
+<textarea rows="2" id="note" maxlength="800"></textarea>
+<div class="controls" id="skips">Skip
+<button data-skip="seen">Score seen</button><button data-skip="unsure">Unsure</button><button data-skip="missing">Can’t match</button></div>
+<footer><span id="status"></span><button class="primary" id="continue">Next unfinished →</button></footer>
+</div>
+</section>
+<footer><small>Save a backup before switching browsers. Locking ends edits and downloads the results for scoring.</small>
+<button class="primary" id="lock">Lock &amp; export</button></footer>
+</main>
+<script type="application/json" id="payload">@@DATA@@</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), study=JSON.parse($("payload").textContent), cards=study.cards;
+const storage=study.schema+"-"+study.study, skips={seen:"Score seen",unsure:"Unsure",missing:"Unmatched"};
+const labels={none:"None",centering:"Centering",corner:"Corner wear",edge:"Edge damage",marks:"Marks or staining",
+ crease:"Crease or fold",dent:"Dent or impression",abrasion:"Abrasion or scratch",other:"Other",
+ minor:"Minor · visible on close inspection",moderate:"Moderate · readily visible",severe:"Severe · dominates condition"};
+let data={schema:study.schema,study:study.study,locked:false,reviews:cards.map(c=>({
+ card_id:c.card_id,front_sha256:c.front_sha256,back_sha256:c.back_sha256,in_hand:false,decision:"draft",
+ grade:null,kind:null,level:null,notes:""}))},index=0;
+for(let i=10;i>=1;i--)$("grade").add(new Option(i,i));
+for(const k of study.kinds)$("kind").add(new Option(labels[k],k));
+for(const l of study.levels)$("level").add(new Option(labels[l],l));
+cards.forEach((c,i)=>$("go").add(new Option(c.card_id,i)));
+const skipped=r=>Object.hasOwn(skips,r.decision);
+function decision(r){
+ return r.in_hand&&r.grade&&r.kind&&r.level&&((r.kind==="none")===(r.level==="none"))?"graded":"draft";
+}
+function restore(d){
+ if(!d||d.study!==study.study||d.schema!==study.schema||typeof d.locked!=="boolean"||
+  !Array.isArray(d.reviews)||d.reviews.length!==cards.length||!d.reviews.every((r,i)=>
+   r&&["card_id","front_sha256","back_sha256"].every(k=>r[k]===cards[i][k])&&
+   typeof r.notes==="string"&&r.notes.length<=800&&typeof r.in_hand==="boolean"&&
+   (r.grade===null||Number.isInteger(r.grade)&&r.grade>=1&&r.grade<=10)&&
+   (r.kind===null||study.kinds.includes(r.kind))&&(r.level===null||study.levels.includes(r.level))&&
+   (skipped(r)?!r.in_hand&&r.grade===null&&r.level===null&&r.kind===null:r.decision===decision(r)&&(!d.locked||r.decision==="graded"))))
+  throw Error("Invalid review");
+ data=d;index=Math.max(0,data.reviews.findIndex(r=>r.decision==="draft"));
+}
+function progress(){
+ const completed=data.reviews.filter(r=>r.decision!=="draft").length;
+ $("count").textContent=completed+" of "+cards.length+" reviewed · "+data.reviews.filter(skipped).length+" skipped";
+ $("progress").max=cards.length;$("progress").value=completed;
+ $("lock").disabled=data.locked||completed!==cards.length;
+ $("continue").disabled=data.locked||completed===cards.length;
+ $("save").textContent=data.locked?"Export results":"Save backup";
+ const r=data.reviews[index];
+ $("status").textContent=data.locked?"Locked":skipped(r)?skips[r.decision]:r.decision==="draft"?"Incomplete":"Grade recorded";
+ data.reviews.forEach((r,i)=>$("go").options[i].textContent=cards[i].card_id+" · "+cards[i].player+
+   (skipped(r)?" · Skip":r.decision==="graded"?" ✓":""));
+}
+function save(){
+ try{localStorage.setItem(storage,JSON.stringify(data));$("saved").textContent="Saved in this browser"}
+ catch{$("saved").textContent="Storage unavailable. Save a backup."}
+ progress();
+}
+function display(){
+ const c=cards[index],r=data.reviews[index];
+ $("go").value=index;$("prev").disabled=index===0;$("next").disabled=index===cards.length-1;
+ $("photo").src="data:image/jpeg;base64,"+c.front;
+ $("position").textContent=c.card_id+" · "+(index+1)+" / "+cards.length;
+ $("name").textContent=c.player;$("design").textContent=[c.year,c.brand,"#"+c.number].join(" ");
+ $("check").checked=r.in_hand;$("note").value=r.notes;
+ for(const k of ["grade","kind","level"])$(k).value=r[k]??"";
+ for(const el of document.querySelectorAll("#form input,#form select,#form textarea,#skips button,#restore"))el.disabled=data.locked;
+ $("level").disabled=data.locked||r.kind==="none";
+ progress();
+}
+function capture(){
+ if(data.locked)return;
+ const r=data.reviews[index];r.in_hand=$("check").checked;r.grade=Number($("grade").value)||null;
+ r.kind=$("kind").value||null;
+ if(r.kind==="none")$("level").value="none";else if($("level").value==="none")$("level").value="";
+ r.level=$("level").value||null;$("level").disabled=r.kind==="none";r.decision=decision(r);save();
+}
+for(const id of ["check","kind","level","grade"])$(id).onchange=capture;
+$("note").oninput=()=>{data.reviews[index].notes=$("note").value;save()};
+for(const el of document.querySelectorAll("[data-skip]"))el.onclick=()=>{
+ Object.assign(data.reviews[index],{decision:el.dataset.skip,in_hand:false,grade:null,kind:null,level:null});save();display()};
+$("go").onchange=()=>{index=Number($("go").value);display()};
+$("next").onclick=()=>{index++;display()};$("prev").onclick=()=>{index--;display()};
+$("continue").onclick=()=>{
+ for(let i=1;i<=cards.length;i++){
+  const n=(index+i)%cards.length;if(data.reviews[n].decision==="draft"){index=n;display();return}
+ }
+};
+function download(){
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+ a.download=data.locked?"severity-grades.json":"severity-draft.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+}
+$("save").onclick=download;
+$("lock").onclick=()=>{
+ if(!confirm("Finish this review and lock all decisions?"))return;
+ data.locked=true;save();display();download();
+};
+$("restore").onclick=()=>$("file").click();
+$("file").onchange=async()=>{
+ const file=$("file").files[0];if(!file||data.locked)return;
+ try{const d=JSON.parse(await file.text());if(confirm("Replace the current draft with this backup?")){
+  restore(d);save();display();$("msg").textContent=""}}
+ catch{$("msg").textContent="Could not restore this file. Check the study and the saved decisions."}
+ $("file").value="";
+};
+try{const s=localStorage.getItem(storage);if(s)restore(JSON.parse(s))}
+catch{$("msg").textContent="Could not load browser storage. Restore a backup if available."}
+display();
+</script>
+</body></html>

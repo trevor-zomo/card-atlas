@@ -184,7 +184,9 @@ function renderStageSwitcher(card) {
       }));
   } else if (stageMode === "centering") {
     const geom = inspectCache[inspectCacheKey(card)];
-    rightBadge = h("span", { className: "stage-method muted-pill" }, geom && !geom.measured ? "Border not detected" : "Centring overlay");
+    const label = geom?.print_frame ? frameHeading(geom.print_frame) :
+      geom && !geom.measured ? "Border not detected" : "Centring overlay";
+    rightBadge = h("span", { className: "stage-method muted-pill" }, label);
   }
   bar.replaceChildren(...[pills, rightBadge].filter(Boolean));   // (a null would be shown as the word)
 }
@@ -268,6 +270,29 @@ async function loadOverlay(card) {
   if (selected !== card.card_id || !overlayOn) return;
   drawOverlay(data, card);
   renderStageSwitcher(card);
+  renderCenteringBars(card);
+}
+
+function frameHeading(f) {
+  return f.conflict ? "Check orientation" : f.status === "provisional" ? "Provisional centring" : "Print frame only";
+}
+
+function frameSummary(f) {
+  const {left, right, top, bottom} = f.margins;
+  const split = [left, right, top, bottom].map(v => Math.round(v));
+  const widths = "Visible margins · L/R " + split[0] + "/" + split[1] + " px · T/B " + split[2] + "/" + split[3] + " px";
+  const note = f.conflict ? "The two border colors suggest the opposite header end. Verify the orientation before relying on the saved ratios." :
+    f.reason === "feed" ? "Several edges could have entered the scanner first." :
+    f.reason === "variation" ? "The frame held but the margin ratios changed during repeat checks." :
+    f.status === "frame" ? "The intended offset for this layout is unknown." :
+    f.kind === "plain" ? "This preview assumes equal opposing margins." :
+    "The design puts " + Math.round(100 * f.top_share) + "% of the combined top and bottom margins above the photo. The adjusted split reaches its limit at 0/100 or 100/0.";
+  return h("div", {className: "frame-preview"},
+    h("strong", {}, frameHeading(f), f.status === "provisional" ? " · L/R " + f.left_right + " · T/B " + f.top_bottom : ""),
+    h("div", {}, widths), h("div", {}, note),
+    f.uncertain.length ? h("div", {}, "Possible clipping · " + f.uncertain.join(", ")) : null,
+    f.inferred ? h("div", {}, "Estimated from the design · " + f.inferred + " margin") : null,
+    h("div", {}, "Preview only. Saved ratios and grades are unchanged."));
 }
 
 function drawOverlay(data, card) {
@@ -275,6 +300,23 @@ function drawOverlay(data, card) {
   const hud = $("overlay-hud");
   if (!svg || !hud) return;
   svg.replaceChildren();
+  const frame = data?.print_frame;
+  if (frame?.paths && !data.measured) {
+    svg.setAttribute("viewBox", "0 0 " + data.width + " " + data.height);
+    svg.setAttribute("preserveAspectRatio", "none");
+    const width = Math.max(1.5, Math.min(data.width, data.height) / 200);
+    for (const [from, to] of Object.values(frame.paths).flat()) {
+      for (const [stroke, size] of [["#17232e", width * 1.9], ["#81f9f1", width]]) {
+        svg.append(svgEl("line", {x1: from[0], y1: from[1], x2: to[0], y2: to[1],
+          stroke, "stroke-width": size, "stroke-dasharray": (4 * width) + " " + (2 * width)}));
+      }
+    }
+    hud.textContent = frame.status === "provisional" ?
+      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centring unknown";
+    svg.classList.add("on");
+    hud.classList.add("on");
+    return;
+  }
   if (!data || !data.measured || !data.width || !data.height) {
     svg.classList.remove("on");
     hud.textContent = "Border lines could not be detected on this front scan";
@@ -526,7 +568,8 @@ function psaCentringBand(worst) {
 function renderCenteringBars(card) {
   const lr = parseRatio(card.centering_left_right);
   const tb = parseRatio(card.centering_top_bottom);
-  const overall = card.centring_grade ? `Centring allows ${allows(card.centring_grade)}` : "";
+  const overall = !lr && !tb ? "No saved ratios" :
+    card.centring_grade ? `Centring allows ${allows(card.centring_grade)}` : "";
 
   const makeAxis = (title, ratio) => {
     if (!ratio) return h("div", { className: "balance-item" },
@@ -549,13 +592,19 @@ function renderCenteringBars(card) {
       h("div", { className: "balance-legend" }, h("span", {}, "20/80"), h("span", {}, "50/50"), h("span", {}, "80/20")));
   };
 
-  $("centering-panel").replaceChildren(
+  const frame = inspectCache[inspectCacheKey(card)]?.print_frame;
+  const panel = $("centering-panel");
+  panel.replaceChildren(
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Centring"),
-      h("span", { className: "muted", style: "font-size:12px" }, overall || "PSA 10 \u226460/40 \u00b7 PSA 9 \u226465/35 \u00b7 PSA 8 \u226470/30")),
-    (lr || tb)
-      ? h("div", { className: "balance-grid" }, makeAxis("Left / Right", lr), makeAxis("Top / Bottom", tb))
-      : h("div", { className: "muted", style: "font-size:12.5px" }, "Centring has not been measured for this front scan yet."));
+      h("span", { className: "muted", style: "font-size:12px" }, overall || "PSA 10 \u226460/40 \u00b7 PSA 9 \u226465/35 \u00b7 PSA 8 \u226470/30")));
+  if (lr || tb) {
+    panel.append(h("div", { className: "balance-grid" }, makeAxis("Left / Right", lr), makeAxis("Top / Bottom", tb)));
+  } else if (!frame) {
+    panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
+      "Centring unavailable. Open the centring overlay to check for a printed frame."));
+  }
+  if (frame) panel.append(frameSummary(frame));
 }
 
 function renderGradeReview(card) {
