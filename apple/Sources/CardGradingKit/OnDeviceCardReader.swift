@@ -27,8 +27,20 @@ public struct SideOCRResult: Sendable, Equatable {
     }
 }
 
+/// Evidence from each face, kept separate even when the two sets share a checklist.
+public struct FaceEvidence: Codable, Sendable, Equatable {
+    public var front = ""
+    public var back = ""
+    public var number = ""
+    public var warning = ""
+    public var sure = false
+    public var twin = false
+}
+
 /// The result of reading a scanned library card on-device via Apple Vision + GuideMatcher.
 public struct DeviceCardReading: Sendable, Equatable {
+    public var evidence: FaceEvidence?
+    public var suggestions: [GuideCandidate] = []
     public var confidence: DeviceReadConfidence
     public var year: String
     public var brand: String
@@ -305,7 +317,7 @@ public enum OnDeviceCardReader {
                     note = ""
                 }
                 let playerName = (top.card.names.first ?? top.card.player).trimmingCharacters(in: .whitespacesAndNewlines)
-                return DeviceCardReading(
+                var reading = DeviceCardReading(
                     confidence: confidence,
                     year: top.year.trimmingCharacters(in: .whitespacesAndNewlines),
                     brand: top.brand.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -318,6 +330,9 @@ public enum OnDeviceCardReader {
                     frontRotationCW: front.rotationDegreesCW,
                     backRotationCW: back.rotationDegreesCW
                 )
+                reading.evidence = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
+                reading.suggestions = Array(matched.candidates.prefix(5))
+                return reading
             }
         }
 
@@ -331,23 +346,25 @@ public enum OnDeviceCardReader {
         let number = firstNonEmpty([backParsed.cardNumber, guideMatch?.readNumber ?? "", combinedParsed.cardNumber, frontParsed.cardNumber])
         let player = bestPlayerName([frontParsed.player, backParsed.player, guideMatch?.readName ?? "", combinedParsed.player])
 
-        if !year.isEmpty && !brand.isEmpty && !number.isEmpty && !player.isEmpty {
-            return DeviceCardReading(
-                confidence: .ocrOnly,
-                year: year,
-                brand: brand,
-                cardNumber: number,
-                player: player,
-                team: team,
-                playerPosition: position,
-                identifyNote: "Read on \(deviceName) (not in set lists) \u{2014} check before grading",
-                readBy: deviceName,
-                frontRotationCW: front.rotationDegreesCW,
-                backRotationCW: back.rotationDegreesCW
-            )
-        }
-
-        return DeviceCardReading(confidence: .unreadable, readBy: deviceName)
+        let complete = !year.isEmpty && !brand.isEmpty && !number.isEmpty && !player.isEmpty
+        var reading = DeviceCardReading(
+            confidence: complete ? .ocrOnly : .unreadable,
+            year: year,
+            brand: brand,
+            cardNumber: number,
+            player: player,
+            team: team,
+            playerPosition: position,
+            identifyNote: complete ? "Read on \(deviceName) (not in set lists). Check before grading."
+                                   : "Only part of the card was read.",
+            readBy: deviceName,
+            frontRotationCW: front.rotationDegreesCW,
+            backRotationCW: back.rotationDegreesCW
+        )
+        reading.suggestions = Array((guideMatch?.candidates ?? []).prefix(5))
+        reading.evidence = FaceEvidence(front: frontParsed.player, back: backParsed.player,
+                                        number: backParsed.cardNumber, warning: reading.identifyNote)
+        return reading
     }
 
     // MARK: - Field Helpers

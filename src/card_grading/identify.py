@@ -665,7 +665,12 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
                 front_way = upright_rotation(front, FRONT_UPRIGHT_PROMPT, url, model)
             if again_back:
                 back_way = upright_rotation(back, UPRIGHT_PROMPT, url, model)
-            result = blank | identity(*read(front_way, back_way))
+            readings = read(front_way, back_way)
+            result = blank | identity(*readings)
+        if row.get("second_look") or row.get("_review_only"):
+            result.update(read_source="reader", read_front=str(readings[0].get("player") or "").strip()[:200],
+                          read_back=str(readings[1].get("player") or "").strip()[:200],
+                          read_number=result.get("card_number") or "", read_warning="", read_size="")
     except (json.JSONDecodeError, KeyError, IndexError, TypeError):
         return blank | {"identify_note": "the model's answer could not be understood"}, False, ""
     except _Unread as error:

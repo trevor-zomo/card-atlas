@@ -161,6 +161,12 @@ struct OnDeviceCardReaderTests {
         #expect(reading.readBy == "iPhone")
         #expect(reading.frontRotationCW == 0)
         #expect(reading.backRotationCW == 180)
+        #expect(reading.evidence?.front == "PETE ROSE")
+        #expect(reading.evidence?.back == "PETE ROSE")
+        #expect(reading.evidence?.number == "320")
+        #expect(reading.evidence?.sure == true)
+        #expect(reading.evidence?.warning.isEmpty == true)
+        #expect(reading.suggestions.first?.card.number == "320")
     }
 
     @Test("Size-twin checklist match (Topps vs Topps Mini) keeps caveat note and marks likely")
@@ -190,6 +196,17 @@ struct OnDeviceCardReaderTests {
         #expect(reading.year == "1975")
         #expect(reading.cardNumber == "320")
         #expect(reading.identifyNote.contains("two sizes"))
+        #expect(reading.evidence?.twin == true)
+        #expect(reading.evidence?.front.isEmpty == true)
+        #expect(reading.evidence?.warning.isEmpty == false)
+
+        let both = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: [ReadLine("PETE ROSE")]), back: back, matcher: matcher
+        )
+        #expect(both.evidence?.twin == true)
+        #expect(both.evidence?.sure == true)
+        #expect(both.evidence?.warning.isEmpty == true)
+        #expect(both.confidence == .likely) // Only the server has the scanner measurements.
     }
 
     @Test("Falls back to general OCR parsing for cards outside cached set lists")

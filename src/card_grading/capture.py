@@ -1050,7 +1050,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  turned_sides: tuple[str, ...] = (), odd_pages: bool = False,
                  stop_event: threading.Event | None = None,
                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
-                 preserve_sides: bool = False, rescan: dict | None = None) -> list[dict]:
+                 preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1067,7 +1067,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     check_batch_name(batch)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
-                             Path(crops), upload_id, preserve_sides, rescan)
+                             Path(crops), upload_id, preserve_sides, rescan, photo)
 
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
@@ -1100,7 +1100,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
-                  preserve_sides: bool = False, rescan: dict | None = None) -> list[dict]:
+                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
@@ -1184,6 +1184,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             row["status"] = STATUS_REVIEW if notes else STATUS_OK
             row["note"] = "; ".join([*notes, *([NOTE_CUT_OFF] if cut_off else [])])
             row[SIDES_COLUMN] = SIDES_CHECKED
+            if photo:
+                # A camera's JPEG resolution is a print preference, not a physical measurement.
+                row.update(capture_source="photo", card_size="")
             if rescan:
                 # Save the intended physical card in the same transaction as the scan and upload receipt.
                 row.update(rescan)
@@ -1210,7 +1213,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = False,
                   stop_event: threading.Event | None = None,
                   on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
-                  preserve_sides: bool = False, rescan: dict | None = None) -> list[dict]:
+                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False) -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
     paths = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in scans.SCAN_SUFFIXES]
@@ -1236,7 +1239,7 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
-                        preserve_sides=preserve_sides, rescan=rescan)
+                        preserve_sides=preserve_sides, rescan=rescan, photo=photo)
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,

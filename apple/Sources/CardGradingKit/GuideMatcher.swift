@@ -651,6 +651,45 @@ public struct GuideMatcher: Sendable {
 
     // MARK: - Matching
 
+    /// Examine the designated front and back independently. A name taken from the back
+    /// alone cannot corroborate a front, and a season statistic cannot stand in for a number.
+    func faceEvidence(front: [ReadLine], back: [ReadLine], match: GuideMatch) -> FaceEvidence {
+        let face = read(front), reverse = read(back)
+        var evidence = FaceEvidence()
+        evidence.twin = match.answer.count == 2
+        evidence.sure = match.confidence == .sure
+        guard let top = match.candidates.first else { return evidence }
+        let number = GuideSet.numberKey(top.card.number)
+        let indices = (byNumber[number] ?? []).filter { entries[$0].setId == top.setId }
+        let name = top.card.names.first ?? top.card.player
+        if indices.contains(where: { face.names[$0] == .exact }) { evidence.front = name }
+        if indices.contains(where: { reverse.names[$0] == .exact }) { evidence.back = name }
+        if reverse.isBack && (reverse.printedNumbers.contains(number)
+            || indices.contains(where: { reverse.numberBesideName.contains($0) })) {
+            evidence.number = top.card.number
+        }
+        func otherName(_ side: Side) -> String? {
+            let names = Set(side.names.compactMap { index, level -> String? in
+                guard level == .exact, entries[index].isPerson else { return nil }
+                let entry = entries[index]
+                return guide.sets[entry.set].cards[entry.card].names.first
+            })
+            return names.count == 1 ? names.first : nil
+        }
+        if evidence.front.isEmpty { evidence.front = otherName(face) ?? "" }
+        if evidence.back.isEmpty { evidence.back = otherName(reverse) ?? "" }
+        if !evidence.front.isEmpty && !evidence.back.isEmpty && Self.words(evidence.front) != Self.words(evidence.back) {
+            evidence.warning = "The names on the front and back differ. Check both images."
+        } else if top.evidence.year == .conflict || top.evidence.maker == .conflict {
+            evidence.warning = "The maker or year conflicts with the checklist."
+        } else if evidence.front.isEmpty || evidence.number.isEmpty {
+            evidence.warning = "Check the name on the front and the printed number on the back."
+        } else if !evidence.sure {
+            evidence.warning = match.note.isEmpty ? "Other identities could fit this reading." : match.note
+        }
+        return evidence
+    }
+
     /// The cards of the lists that fit the text read on one or two sides of a card, the best first.
     ///
     /// Which side is the front does not have to be said: a side that has statistics is a back.

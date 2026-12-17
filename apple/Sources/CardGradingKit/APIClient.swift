@@ -384,6 +384,9 @@ public struct APIClient: Sendable {
         ]
         if !reading.team.isEmpty { payload["team"] = reading.team }
         if !reading.playerPosition.isEmpty { payload["player_position"] = reading.playerPosition }
+        if let evidence = reading.evidence {
+            payload["evidence"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(evidence))
+        }
         if reading.frontRotationCW != 0 { payload["front_rotation"] = reading.frontRotationCW }
         if reading.backRotationCW != 0 { payload["back_rotation"] = reading.backRotationCW }
 

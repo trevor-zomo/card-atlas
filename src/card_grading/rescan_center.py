@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, duplicates, identify, measurement_review
+from card_grading import catalogue, duplicates, identify, match_evidence, measurement_review
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
@@ -109,16 +109,17 @@ def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
     return joined
 
 
-def join(app, job: Job) -> list[str]:
+def join(app, job: Job, *, only: str = "") -> list[str]:
     """A unique verified copy can join automatically. Border and feeder matches are suggestions only."""
     with app.lock:
         columns, rows = read_catalogue(app.library)
-        waiting = [r for r in rows if r.get("second_look") == duplicates.SECOND_LOOK_WAITING and r.get("card_code")]
+        waiting = [r for r in rows if r.get("second_look") == duplicates.SECOND_LOOK_WAITING and r.get("card_code")
+                   and (not only or r["card_id"] == only)]
         if not waiting:
             return []
         job.say(f"Checking {cards_of(len(waiting))} against their original scans ...")
         originals = _originals(rows)
-        counts = Counter(r["card_code"] for r in waiting)
+        counts = Counter(r.get("card_code") for r in rows if duplicates.pending(r))
         # A prepared scan can only belong to the selected copy. Loading and comparing images
         # of every other copy would delay confirmation and cannot change that selection.
         unassigned = [r for r in waiting if not r.get("rescan_target")]
@@ -137,8 +138,10 @@ def join(app, job: Job) -> list[str]:
             elif any(not (app.library / (r.get(face) or "")).is_file()
                      for r in (row, originals[code][0]) for face in ("front_file", "back_file")):
                 reason = "A scan is missing a side. Compare the available images and confirm the copy."
+            elif warning := match_evidence.blocker(app.library, row, originals[code][0]):
+                reason = warning
             elif _different_names(row, originals[code][0]) or any(_uncertain(r) for r in (row, originals[code][0])):
-                reason = "Check the scan and its identity before combining measurements."
+                reason = (row.get("identify_note") or "Check the scan and its identity before combining measurements.")
             else:
                 _link(row, candidates[0])
                 joined.add(cid)
@@ -247,7 +250,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             elif reason in (TARGET_MISMATCH, NO_ORIGINAL):
                 reason = "The set and number now match. Compare both sides before confirming the copy."
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
-                                 "reason": reason, "candidates": candidates})
+                                 "reason": reason, "candidates": candidates, "facts": match_evidence.facts(row)})
             continue
         review = view["grade_review"]
         record = records.get(cid, {})

@@ -24,6 +24,7 @@ from card_grading import (
     grader,
     identify,
     line_evidence,
+    match_evidence,
     measurement_review,
     prices,
     print_frame,
@@ -54,6 +55,7 @@ from card_grading.app_settings import (
     MAX_FIELD_LENGTH,
     THUMBNAIL_CACHE_SIZE,
     ApiError,
+    Job,
     _safe_card_id,
     read_catalogue,
     write_catalogue,
@@ -448,7 +450,7 @@ class CardOpsMixin:
         preserves an optional ``identify_note`` for uncertain matches, never overwrites a card
         already corrected by hand, and optionally turns scans upright in one atomic step.
         """
-        allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by",
+        allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by", "evidence",
                    "front_rotation", "back_rotation")
         unknown = set(reading) - set(allowed)
         if unknown or not reading:
@@ -458,7 +460,13 @@ class CardOpsMixin:
         for field in (*CODE_FIELDS, "team", "player_position"):
             if field in reading:
                 cleaned[field] = clean_field(field, reading[field])
-
+        proof = reading.get("evidence", {})
+        if not isinstance(proof, dict) or (proof and (
+                not all(isinstance(proof.get(k), str) and len(proof[k]) <= MAX_FIELD_LENGTH
+                        for k in ("front", "back", "number", "warning"))
+                or not all(isinstance(proof.get(k), bool) for k in ("sure", "twin"))
+                or not all(cleaned.get(k) for k in CODE_FIELDS))):
+            raise ApiError("Check the front and back readings.")
         raw_note = reading.get("identify_note")
         note = ""
         if raw_note is not None:
@@ -522,6 +530,9 @@ class CardOpsMixin:
             tidied = identify.tidy(row)
             if tidied:
                 row.update(tidied)
+            if proof:
+                row["read_source"] = "device"
+                note = match_evidence.apply_device(self.library, row, proof, note)
             new_code = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
             row["card_code"] = new_code
             missing_msg = "year, maker, card number or player is missing"
@@ -546,6 +557,10 @@ class CardOpsMixin:
             if rotated:
                 with self._thumbnails_lock:
                     self._thumbnails.clear()
+            if proof and duplicates.pending(row) and new_code:
+                rescan_center.join(self, Job("Check device read", False), only=card_id)
+                _, rows = read_catalogue(self.library)
+                row = next(r for r in rows if r["card_id"] == card_id)
             result = self._card_result(row, rows)
         self._wake.set()
         return result

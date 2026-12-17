@@ -494,7 +494,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         (folder / f"card_{idx:04d}_b.jpg").write_bytes(back_bytes)
                 rows = capture.import_folder(
                     folder, self.library, batch, single_sided=single_sided, upload_id=upload_id,
-                    preserve_sides=options.get("preserve_sides") is True, rescan=rescan,
+                    preserve_sides=options.get("preserve_sides") is True, rescan=rescan, photo=True,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: self._cropping(job, done, total))
             if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
