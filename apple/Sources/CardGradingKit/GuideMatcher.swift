@@ -442,6 +442,7 @@ public struct GuideMatcher: Sendable {
         var numberBesideName: Set<Int> = []
         /// The figures that are printed as a card number is: large, and in a corner.
         var printedNumbers: Set<String> = []
+        var headingNumbers: Set<String> = []
         var seenNumbers: Set<String> = []
         var copyrightYear: Int?
         var latestSeason: Int?
@@ -451,6 +452,15 @@ public struct GuideMatcher: Sendable {
         var nameLine = ""
         /// The side has a title of a card of several players ("'74 VICTORY LEADERS", "MOST VALUABLE PLAYERS").
         var hasOtherTitle = false
+        var titleWords: Set<String> = []
+
+        func showsTitle(_ name: String) -> Bool {
+            guard hasOtherTitle else { return false }
+            let required = Set(GuideMatcher.words(name).map { $0 == "LEADER" ? "LEADERS" : $0 })
+            return required.count >= 3 && (required.contains("LEADERS") || required.contains("STARS"))
+                && years.isSuperset(of: GuideMatcher.years(in: name))
+                && required.isSubset(of: titleWords)
+        }
     }
 
     private func read(_ lines: [ReadLine]) -> Side {
@@ -472,6 +482,15 @@ public struct GuideMatcher: Sendable {
             let words = Self.words(text)
             let upper = text.uppercased()
             let hasDigits = text.contains(where: \.isNumber)
+            side.titleWords.formUnion(words)
+            // Vision can put the number and the heading in a single line, for example
+            // "309 74 STOLEN BASE LDRS". A statistic in the rows below is not a card number.
+            if line.y <= 0.2, line.x <= 0.32, line.height >= 0.035, words.count >= 3,
+               words.contains("LDRS") || words.contains("LEADERS"),
+               let number = Self.leadingNumber(text), number.count <= 3 {
+                side.headingNumbers.insert(number)
+                side.seenNumbers.insert(number)
+            }
 
             // figures, and what the side is
             if Self.isFigure(text) {
@@ -609,8 +628,12 @@ public struct GuideMatcher: Sendable {
         let usual = figureSizes.sorted().dropFirst(figureSizes.count / 2).first ?? 0
         let left = lines.map(\.x).min() ?? 0, right = lines.map { $0.x + $0.width }.max() ?? 1
         let top = lines.map(\.y).min() ?? 0, bottom = lines.map { $0.y + $0.height }.max() ?? 1
+        // A numbered leaders heading identifies the table. Its ranks and totals may be
+        // large and stand right beside a name, even in the corner of the card.
+        side.printedNumbers = side.headingNumbers
         for (number, line, marked) in lone {
             side.seenNumbers.insert(number)
+            if !marked && !side.headingNumbers.isEmpty { continue }
             let large = usual > 0 && Self.printSize(line) >= Self.largerThanStatistics * usual
             // where the figure stands in what is printed on the side, from 0 to 1 each way
             let x = right > left ? (line.x + line.width / 2 - left) / (right - left) : 0.5
@@ -642,6 +665,7 @@ public struct GuideMatcher: Sendable {
                     beside.insert(number)
                 }
             }
+            if !side.headingNumbers.isEmpty { beside.formIntersection(side.printedNumbers) }
             for entry in mentioned where beside.contains(entries[entry].numberKey) {
                 side.numberBesideName.insert(entry)
             }
@@ -662,7 +686,9 @@ public struct GuideMatcher: Sendable {
         let number = GuideSet.numberKey(top.card.number)
         let indices = (byNumber[number] ?? []).filter { entries[$0].setId == top.setId }
         let name = top.card.names.first ?? top.card.player
+        let title = face.showsTitle(name)
         if indices.contains(where: { face.names[$0] == .exact }) { evidence.front = name }
+        if title { evidence.front = name }
         if indices.contains(where: { reverse.names[$0] == .exact }) { evidence.back = name }
         if reverse.isBack && (reverse.printedNumbers.contains(number)
             || indices.contains(where: { reverse.numberBesideName.contains($0) })) {
@@ -677,13 +703,15 @@ public struct GuideMatcher: Sendable {
             return names.count == 1 ? names.first : nil
         }
         if evidence.front.isEmpty { evidence.front = otherName(face) ?? "" }
-        if evidence.back.isEmpty { evidence.back = otherName(reverse) ?? "" }
+        if evidence.back.isEmpty && !title { evidence.back = otherName(reverse) ?? "" }
         if !evidence.front.isEmpty && !evidence.back.isEmpty && Self.words(evidence.front) != Self.words(evidence.back) {
             evidence.warning = "The names on the front and back differ. Check both images."
         } else if top.evidence.year == .conflict || top.evidence.maker == .conflict {
             evidence.warning = "The maker or year conflicts with the checklist."
         } else if evidence.front.isEmpty || evidence.number.isEmpty {
             evidence.warning = "Check the name on the front and the printed number on the back."
+        } else if title {
+            evidence.warning = "This card lists several players. Check the title and printed number."
         } else if !evidence.sure {
             evidence.warning = match.note.isEmpty ? "Other identities could fit this reading." : match.note
         }
@@ -723,6 +751,11 @@ public struct GuideMatcher: Sendable {
 
         func yearEvidence(_ entry: Entry) -> GuideEvidence.Year {
             guard let year = entry.year else { return .unknown }
+            if listsPlayers, !entry.isPerson, !frontYears.isEmpty {
+                let title = guide.sets[entry.set].cards[entry.card].player
+                let seasons = Self.years(in: title)
+                if !seasons.isEmpty && frontYears.isDisjoint(with: seasons) { return .conflict }
+            }
             if copyrightYear == year { return .printed }
             if let latestSeason, latestSeason + 1 == year { return .fits }
             if copyrightYear != nil { return .conflict }
@@ -759,9 +792,13 @@ public struct GuideMatcher: Sendable {
             }
         }
         for number in printed {
-            for index in byNumber[number] ?? [] where chosen[index] == nil && !entries[index].isPerson {
-                let year = yearEvidence(entries[index])
-                if year == .printed || year == .fits, makerEvidence(entries[index]) != .conflict {
+            for index in byNumber[number] ?? [] where !entries[index].isPerson {
+                let entry = entries[index]
+                let year = yearEvidence(entry)
+                let title = guide.sets[entry.set].cards[entry.card].player
+                if read.contains(where: { !$0.isBack && $0.showsTitle(title) }) {
+                    chosen[index] = GuideEvidence(name: .exact)
+                } else if chosen[index] == nil, year == .printed || year == .fits, makerEvidence(entry) != .conflict {
                     chosen[index] = GuideEvidence(name: GuideEvidence.Name.none)
                 }
             }

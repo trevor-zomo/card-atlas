@@ -185,6 +185,31 @@ struct GuideMatcherTests {
         #expect(own.confidence == .likely && own.answer.map(\.card.number) == ["659", "659"])
     }
 
+    @Test("Use the number beside a leaders heading and the full title across both faces")
+    func leadersHeading() {
+        let list = OfflineGuide(version: "leaders", sets: [
+            GuideSet(year: "1975", brand: "TOPPS MINI", cards: [
+                card("309", "1974 STOLEN BASE LEADERS"), card("54", "ERIC SODERHOLM"),
+                card("2", "LOU BROCK"), card("121", "BILL NORTH")
+            ])
+        ])
+        let front = [line("STOLEN BASE LEADERS-1974"), line("BILL NORTH"), line("LOU BROCK")]
+        let back = [line("309 74 STOLEN BASE LDRS", 0.07, 0.05, 0.82, 0.059),
+                    line("1. Bill North"), line("54", 0.9, 0.23, 0.04, 0.02),
+                    line("2"), line("38"), line("36"), line("© 1975 TOPPS CHEWING GUM")]
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: front), back: SideOCRResult(lines: back), matcher: GuideMatcher(guide: list)
+        )
+        #expect(reading.cardNumber == "309")
+        #expect(reading.player == "1974 STOLEN BASE LEADERS")
+        #expect(reading.evidence?.number == "309")
+        #expect(reading.evidence?.front == reading.player)
+        #expect(reading.evidence?.warning.contains("several players") == true)
+        let differentSeason = [line("STOLEN BASE LEADERS-1972"), line("BILL NORTH"), line("LOU BROCK")]
+        let conflicting = GuideMatcher(guide: list).match(sides: [differentSeason, back])
+        #expect(conflicting.confidence != .sure)
+    }
+
     @Test("A figure of the statistics is not taken for the card number")
     func statisticsAreNotCardNumbers() {
         // the number was not read; "287" among the statistics is Sakata's number in 1981 Topps
