@@ -18,30 +18,28 @@ function stepLine(job) {
   if (STEP_DOING[job.step]) return STEP_DOING[job.step] + (job.total > 0 ? ` ${job.done.toLocaleString()} of ${job.total.toLocaleString()}` : " …");
   return (job.log[job.log.length - 1] || "Starting …").split("\n")[0];
 }
-// what waits, in words: "149 to read, 1,234 to AI grade"
-const waitingWords = waiting => [[waiting.measure, "to measure"], [waiting.read, "to read"], [waiting.grade, "to AI grade"]]
-  .filter(([count]) => count).map(([count, what]) => `${count.toLocaleString()} ${what}`).join(", ");
-// The cards that a model server keeps waiting: "172 cards wait for the card reader and 1,251 for the AI grader;
-// neither answers."
-function heldUp(q) {
-  const server = { read: "the card reader", grade: "the AI grader" };
-  const held = q.blocked.filter(entry => q.waiting[entry.step]).map((entry, index) =>
-    `${index ? q.waiting[entry.step].toLocaleString() : cardsOf(q.waiting[entry.step]) + (q.waiting[entry.step] === 1 ? " waits" : " wait")} for ${server[entry.step] || entry.step}`);
-  return held;
+function blockedSteps(q) {
+  return (q.blocked || []).filter(entry => q.waiting?.[entry.step]).map(entry =>
+    entry.step === "read" ? "card reader" : entry.step === "grade" ? "AI grader" : entry.step);
 }
-// the cards that wait while nothing works on them: why, and the button that starts on them
 function waitingNote() {
   const q = queue;
   if (!q || !q.cards || busy("work")) return null;
+  const count = cardsOf(q.cards);
   if (q.state === "waiting") {
-    const held = heldUp(q);
-    const again = q.retry_in == null ? "" : q.retry_in > 90 ? ` Asked again in ${Math.round(q.retry_in / 60)} min.`
-      : q.retry_in > 3 ? ` Asked again in ${q.retry_in} s.` : " Asking again \u2026";
-    return { tone: "warned", text: held.join(" and ") + (held.length > 1 ? "; neither answers." : ", which does not answer.") + again, action: "Try now" };
+    const held = blockedSteps(q);
+    const again = q.retry_in == null ? "" : q.retry_in > 90 ? ` Retrying in ${Math.round(q.retry_in / 60)} min.`
+      : q.retry_in > 3 ? ` Retrying in ${q.retry_in} s.` : " Retrying…";
+    const reason = held.length ? " for the " + held.join(" and ") : "";
+    return {tone: "warned", text: `${count} waiting${reason}.${again}`, action: "Try now"};
   }
-  const what = `${cardsOf(q.cards)} ${q.cards === 1 ? "waits" : "wait"}: ${waitingWords(q.waiting)}.`;
-  if (q.state === "paused") return { tone: "warned", text: `${what} Labelling and scoring automatically is switched off.`, action: "Run now" };
-  if (q.state === "queued") return { tone: "", text: what, action: "Run now" };
+  const steps = [["measure", "measurement"], ["read", "identification"], ["grade", "AI grading"]]
+    .filter(([step]) => q.waiting?.[step]);
+  const detail = steps.length === 1 && q.waiting[steps[0][0]] === q.cards ? " for " + steps[0][1]
+    : steps.length ? " · " + steps.map(([step, label]) => q.waiting[step].toLocaleString() + " for " + label).join(", ") : "";
+  const waiting = count + " waiting" + detail + ".";
+  if (q.state === "paused") return {tone: "warned", text: `Automatic identification and grading are off. ${waiting}`, action: "Run now"};
+  if (q.state === "queued") return {tone: "", text: waiting, action: "Run now"};
   return null;
 }
 
@@ -56,7 +54,8 @@ function laneRow(lane) {
   const failed = show && job.state === "failed", warned = show && job.state === "done" && !!job.problem;
   const tone = failed ? "failed" : warned || (!show && note.tone) ? "warned" : running ? "running" : "quiet";
   const pipeline = show && job.kind === "pipeline";
-  const kicker = lane === "scan" ? "Scanner" : !show || pipeline ? "Label & score" : job.name;
+  const kicker = lane === "scan" ? ({upload: "Photo upload", import: "Folder import"}[job.kind] || "Scanner")
+    : !show || pipeline ? "Label & score" : job.name;
   const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
   const body = h("div", { className: "lane-body" }, h("div", { className: "lane-kicker" }, kicker));
@@ -66,8 +65,13 @@ function laneRow(lane) {
   if (show) {
     const lost = pollErrors >= 3 ? "Lost the connection to the server — trying again …" : "";
     const text = running ? lost || (lane === "scan" ? `${job.name}: ${stepLine(job)}` : stepLine(job))
-      : (failed ? "Failed: " : "") + job.message;
-    body.append(h("div", { className: "lane-text" }, text));
+      : failed ? "Failed: " + job.message : (job.message || job.name).replaceAll("; ", " · ");
+    const line = h("div", { className: "lane-text" }, text);
+    if (job.state === "done" && job.card_ids?.length) {
+      line.append(h("button", {type: "button", className: "small primary", onclick: () => openAdded(job.card_ids)},
+        job.card_ids.length === 1 ? "View card" : "View added cards"));
+    }
+    body.append(line);
     if (running && pipeline) {
       // the steps of the go, with the one that it is at
       const at = PIPE_STEPS.findIndex(([step]) => step === job.step);
@@ -77,10 +81,9 @@ function laneRow(lane) {
     }
     if (warned) body.append(h("div", { className: "lane-sub problem" }, job.problem));
     // while the cards are worked through: what a server that does not answer keeps from being done
-    if (running && pipeline && queue && queue.blocked.length) {
-      const held = heldUp(queue);
-      if (held.length) body.append(h("div", { className: "lane-sub problem" },
-        held.join(" and ") + (held.length > 1 ? "; neither answers." : ", which does not answer.")));
+    if (running && pipeline && queue?.blocked?.length) {
+      const held = blockedSteps(queue);
+      if (held.length) body.append(h("div", {className: "lane-sub problem"}, "Waiting for the " + held.join(" and ") + "."));
     }
     if (running) {
       const progress = progressOf(job);
@@ -120,17 +123,12 @@ function renderActivity(force) {
 
 // which buttons can be pressed: the scanner's while no stack is coming in, the tools' while no tool is at work
 function gate() {
-  const scanBusy = busy("scan"), workBusy = busy("work");
+  const scanBusy = busy("scan") || disconnected(), workBusy = busy("work") || disconnected();
   gateCalibration();
-  $("scan").disabled = $("closerscan").disabled = scanBusy || !state.scanner;
-  $("import").disabled = scanBusy;
+  gateIntake();
   for (const button of document.querySelectorAll("#failedlist button.primary")) button.disabled = scanBusy;
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
-  $("scanhint").textContent = scanBusy && lanes.scan.kind === "inspection" ? "Reading scanner settings. Leave the feeder empty."
-    : scanBusy && lanes.scan.kind === "calibration" ? "Calibration is using the feeder. Test scans stay outside the catalogue."
-    : scanBusy ? "This stack is labelled and scored behind the scenes once it is in: no need to wait for that."
-    : workBusy && lanes.work.kind === "pipeline" ? "The last stack is still being labelled and scored. Load the next one and scan: it does not have to wait."
-    : "Cards are labelled and scored behind the scenes, so stacks can go through one after the other.";
+  for (const id of ["auto", "auto2", "notify"]) $(id).disabled = disconnected();
   renderStale();
   renderPipeline();
 }
@@ -143,38 +141,66 @@ function adopt(jobs) {
   const before = mark();
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
   queue = jobs.queue || queue;
+  finishPhotos(lanes.scan);
   renderActivity();
   gate();
   return mark() !== before;
 }
-// Asked every second while something runs, and every few seconds otherwise: the app also starts on the
-// cards by itself, and another device may be scanning
-async function tick() {
+function renderConnection() {
+  $("connection-notice").hidden = !disconnected();
+  $("connection-notice").classList.toggle("initial", awaitingState);
+  $("connection-status").textContent = signInPaused ? "Sign in to open your library."
+    : awaitingState ? "Can’t reach your library. Check that Card Grading is running. We’ll keep trying."
+    : "Connection lost. You’re seeing the last saved library. We’ll keep trying.";
+  $("reconnect").textContent = signInPaused ? "Sign in" : "Retry";
+  gateIntake();
+}
+
+// A successful jobs poll alone cannot recover the library if the previous state request failed.
+let refreshPending = false, polling = false;
+async function tick(retry = false) {
+  if (polling || signInPaused) return;
+  polling = true;
   clearTimeout(pollTimer);
   try {
-    const changed = adopt(await api("/api/jobs"));
-    pollErrors = 0;
-    if (awaitingState || changed || ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) await refresh();
-    if (awaitingState) {
-      // the first answer, late: what the page could not know when it opened, unless it was chosen meanwhile
-      awaitingState = false;
-      if (!remember("resolution", "")) { $("resolution").value = String(state.defaults.resolution || 300); updateScanMode(); }
-      if (!tabChosen && !remember("tab", "")) showTab(homeTab());
+    const first = awaitingState;
+    if (retry || disconnected() || refreshPending || adopt(await api("/api/jobs")) ||
+        ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) {
+      refreshPending = true;
+      await refresh();
+      refreshPending = false;
+      if (first) {
+        if (!remember("resolution", "")) { $("resolution").value = String(state.defaults.resolution || 300); updateScanMode(); }
+        showTab(namedTab() || (photos.length ? "scan" : homeTab()));
+      }
     }
+    pollErrors = 0;
   } catch {
     pollErrors++;
-    renderActivity();
+    if (disconnected()) { renderConnection(); renderActivity(); gate(); }
+  } finally {
+    polling = false;
+    clearTimeout(pollTimer);
+    if (!signInPaused) pollTimer = setTimeout(tick, busy("scan") || busy("work") ? 1000 : 5000);
   }
-  pollTimer = setTimeout(tick, busy("scan") || busy("work") ? 1000 : 5000);
+}
+$("reconnect").onclick = async () => {
+  signInPaused = false;
+  $("reconnect").disabled = true;
+  try { await tick(true); } finally { $("reconnect").disabled = false; }
+};
+function trackJob(job) {
+  if (job && job.lane) lanes[job.lane] = job;
+  renderActivity();
+  gate();
+  clearTimeout(pollTimer);
+  // A small import can finish before the POST returns, leaving no state change for tick to observe.
+  if (job?.state === "done") refresh().catch(() => { refreshPending = true; });
+  pollTimer = setTimeout(tick, 500);
 }
 async function run(path, options) {
   try {
-    const job = await api(path, options);
-    if (job && job.lane) lanes[job.lane] = job;
-    renderActivity();
-    gate();
-    clearTimeout(pollTimer);
-    pollTimer = setTimeout(tick, 500);
+    trackJob(await api(path, options));
     return true;
   } catch (error) {
     toast(error.message);
@@ -243,42 +269,17 @@ function renderPipeline() {
 }
 
 // ---- event wiring ----
-$("scan").onclick = async () => {
-  store("batch", $("batch").value.trim());
-  store("resolution", $("resolution").value);
-  store("device", $("device").value);
-  const wasSecond = $("second").checked;
-  const started = await run("/api/scan", {
-    batch: $("batch").value,
-    resolution: Number($("resolution").value),
-    device: $("device").value || undefined,
-    full_area: $("fullarea").checked,
-    flip: $("flip").checked,
-    single_sided: $("single").checked,
-    second_look: wasSecond
-  });
-  if (started && wasSecond) { $("second").checked = false; updateScanMode(); }
-};
 // The cards of the closer-look list, through the feeder once more: at 600 dpi and as a second look, whatever
 // the options above say. The resolution that is remembered for scanning stacks is not touched
-$("closerscan").onclick = () => run("/api/scan", {
-  batch: $("batch").value,
-  resolution: 600,
-  device: $("device").value || undefined,
-  full_area: $("fullarea").checked,
-  second_look: true
-});
-$("import").onclick = async () => {
-  store("batch", $("batch").value.trim());
-  store("folder", $("folder").value.trim());
-  const wasSecond = $("second").checked;
-  const started = await run("/api/import", {
-    batch: $("batch").value,
-    folder: $("folder").value,
-    single_sided: $("single").checked,
-    second_look: wasSecond
+$("closerscan").onclick = () => {
+  if (!validateBox()) { $("batch").focus(); return; }
+  return run("/api/scan", {
+    batch: $("batch").value.trim(),
+    resolution: 600,
+    device: $("device").value || undefined,
+    full_area: $("fullarea").checked,
+    second_look: true
   });
-  if (started && wasSecond) { $("second").checked = false; updateScanMode(); }
 };
 $("refreshscanners").onclick = () => loadScanners(true);
 for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"])
@@ -287,7 +288,7 @@ $("process").onclick = () => run("/api/process", { batch: $("tbatch").value });
 $("identify").onclick = () => run("/api/identify", { batch: $("tbatch").value });
 confirmed($("identifyall"), () => run("/api/identify", { redo: true, batch: $("tbatch").value }));
 $("tbatch").addEventListener("change", renderPipeline);
-$("readercheck").onclick = $("readercheck2").onclick = () => checkReader(true);
+$("readercheck2").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
 for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
@@ -309,7 +310,23 @@ for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue",
 for (const id of ["auto", "notify"]) $(id).addEventListener("change", () => setting(id, $(id).checked));
 $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked));
 $("asidedone").onclick = () => keptApart(state.cards.filter(toSetAside), "yes");
-for (const button of document.querySelectorAll("#tabs button")) button.onclick = () => showTab(button.dataset.tab);
+const tabButtons = Array.from(document.querySelectorAll("#tabs button"));
+tabButtons.forEach((button, index) => {
+  const name = button.dataset.tab;
+  button.id = "tab-" + name;
+  button.setAttribute("aria-controls", "view-" + name);
+  $("view-" + name).setAttribute("role", "tabpanel");
+  $("view-" + name).setAttribute("aria-labelledby", button.id);
+  button.onclick = () => showTab(name);
+  button.onkeydown = event => {
+    const end = tabButtons.length;
+    const next = {ArrowLeft: (index + end - 1) % end, ArrowRight: (index + 1) % end, Home: 0, End: end - 1}[event.key];
+    if (next === undefined || event.metaKey || event.ctrlKey || event.altKey) return;
+    event.preventDefault();
+    tabButtons[next].click();
+    tabButtons[next].focus();
+  };
+});
 $("missingclose").onclick = () => $("missing").close();
 $("lightboxclose").onclick = () => $("lightbox").close();
 $("lightbox").addEventListener("click", event => { if (event.target === $("lightbox")) $("lightbox").close(); });
@@ -351,6 +368,10 @@ $("remeasure").onclick = remeasureCard;
 for (const btn of document.querySelectorAll("#viewmode button"))
   btn.onclick = () => setDisplayMode(btn.dataset.mode);
 $("selecttoggle").onclick = () => toggleSelectMode();
+$("filter-toggle").onclick = () => {
+  const open = $("filter-toggle").getAttribute("aria-expanded") !== "true";
+  $("filter-toggle").setAttribute("aria-expanded", String(open));
+};
 $("autonext").addEventListener("change", () => {
   autoNext = $("autonext").checked;
   store("autonext", autoNext ? "1" : "0");
@@ -366,10 +387,13 @@ $("close").onclick = $("shade").onclick = closeDetail;
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 for (const input of document.querySelectorAll("#detail [data-field]"))
-  input.addEventListener("change", () => { const card = current(); if (card && (card[input.dataset.field] || "") !== input.value.trim()) save({ [input.dataset.field]: input.value }); });
+  input.addEventListener("change", () => {
+    const card = current(), field = input.dataset.field;
+    if (card && editValue(card, field) !== input.value.trim()) save({[field]: input.value});
+  });
 
 document.addEventListener("keydown", event => {
-  if ($("boundary-workbench").open) return;
+  if ($("boundary-workbench").open || $("sign-in").open) return;
   if ($("lightbox").open) {
     if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(lbZoom + 0.5); }
     else if (event.key === "-") { event.preventDefault(); setLightboxZoom(lbZoom - 0.5); }
@@ -416,15 +440,21 @@ refresh().then(() => {
   settle();
   showTab(namedTab() || homeTab());
   pollTimer = setTimeout(tick, 1000);
-}).catch(error => {
-  // The server did not answer. A tab is shown all the same (every one starts hidden): the page fills in
-  // and settles when the server answers again
-  toast(error.message);
+}).catch(() => {
   awaitingState = true;
-  const tab = namedTab();
-  tabChosen = !!tab;
+  renderConnection();
   settle();
-  showTab(tab || "scan", false);
-  pollTimer = setTimeout(tick, 5000);
+  gate();
+  showTab(namedTab() || "scan", false);
+  if (!signInPaused) pollTimer = setTimeout(tick, 5000);
 });
-window.addEventListener("hashchange", () => { if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1)); });
+window.addEventListener("hashchange", () => {
+  if (selected) closeDetail();
+  if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1));
+});
+window.addEventListener("beforeunload", event => {
+  if (photos.length || cardEdits.size) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});

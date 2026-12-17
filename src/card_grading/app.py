@@ -403,7 +403,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         }
 
     def upload_cards(self, options: dict) -> dict:
-        """Import base64-encoded front/back card images uploaded from iOS or Mac.
+        """Import base64-encoded front/back card images from a browser or native app.
 
         With an ``upload_id`` (a name that the sender gave this upload), the upload is taken in
         once: when its cards are in the library already, the answer says so (``already_added``)
@@ -452,8 +452,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
                     out = io.BytesIO()
                     normalized.save(out, "JPEG", quality=95, **({"dpi": dpi} if dpi else {}))
                     return out.getvalue()
+            except Image.DecompressionBombError as error:
+                raise ApiError(f"The {label} is too large to open. Choose a smaller image.") from error
             except (OSError, ValueError) as error:
-                raise ApiError(f"{label}: unreadable image ({error})") from error
+                raise ApiError(f"Could not open the {label}. Choose a valid JPG or PNG.") from error
 
         decoded: list[tuple[bytes, bytes | None]] = []
         for idx, item in enumerate(raw_cards, start=1):
@@ -477,6 +479,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         (folder / f"card_{idx:04d}_b.jpg").write_bytes(back_bytes)
                 rows = capture.import_folder(
                     folder, self.library, batch, single_sided=single_sided, upload_id=upload_id,
+                    preserve_sides=options.get("preserve_sides") is True,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: self._cropping(job, done, total))
             if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
@@ -488,7 +491,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
                     except OSError as error:
                         job.say(f"Upload committed. Could not update legacy upload history ({error}).")
-            return self._added(rows, bool(options.get("second_look")))
+            return self._added(job, rows, bool(options.get("second_look")))
         return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
                           lane=SCAN_LANE, kind="upload")
 

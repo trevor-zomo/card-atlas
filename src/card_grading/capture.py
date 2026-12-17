@@ -311,7 +311,7 @@ def _sleeve_card_mask(scan: np.ndarray) -> np.ndarray:
 
 
 def _visible_part(scan: np.ndarray, mask: np.ndarray, dpi: float | None = None,
-                  margin: int = 0) -> Image.Image | None:
+                  margin: int = 0, *, portrait: bool = True) -> Image.Image | None:
     """What a feeder page shows of its card (see ``feeder_card_mask``), straightened; None when that is nothing."""
     contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
     if not contours:
@@ -322,7 +322,7 @@ def _visible_part(scan: np.ndarray, mask: np.ndarray, dpi: float | None = None,
                 if dpi else MIN_VISIBLE_SCAN_SHARE * scan.shape[0] * scan.shape[1])
     if area < min_area:
         return None
-    return Image.fromarray(scans.extract_card(scan, cv2.minAreaRect(largest), margin=margin))
+    return Image.fromarray(scans.extract_card(scan, cv2.minAreaRect(largest), margin=margin, portrait=portrait))
 
 
 def is_cut_off(row: dict) -> bool:
@@ -342,8 +342,8 @@ def _is_oversized_for_card(rectangle: tuple, dpi: float | None) -> bool:
     return best > 0.04
 
 
-def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
-    """Crop an image to the card it shows and turn it upright.
+def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Image, str]:
+    """Crop an image to the card it shows. Keep a photo's orientation with portrait=False.
 
     Returns the image and a note. The note is empty when the result shows exactly one card;
     otherwise the note says what needs a look, and the image is returned whole, or cropped to
@@ -358,7 +358,7 @@ def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
         plan = boundary.alignment(image, margin)
         if plan and _is_one_card(*plan.size, dpi):
             image = plan.apply(image)
-        return (image.rotate(-90, expand=True) if image.width > image.height else image), ""
+        return (image.rotate(-90, expand=True) if portrait and image.width > image.height else image), ""
 
     scan = np.asarray(image)
     backing_info = _backing(scan)
@@ -390,11 +390,11 @@ def isolate_card(image: Image.Image) -> tuple[Image.Image, str]:
 
     cut_off = fed_mask is not None and _cut_off(scan, fed_mask, dpi)
     if len(rectangles) == 1:
-        return (Image.fromarray(scans.extract_card(scan, rectangles[0], margin=surround_margin)),
+        return (Image.fromarray(scans.extract_card(scan, rectangles[0], margin=surround_margin, portrait=portrait)),
                 NOTE_CUT_OFF if cut_off else "")
     if not rectangles:
         if cut_off:
-            visible = _visible_part(scan, fed_mask, dpi=dpi, margin=surround_margin)
+            visible = _visible_part(scan, fed_mask, dpi=dpi, margin=surround_margin, portrait=portrait)
             if visible is not None:
                 return visible, NOTE_CUT_OFF
         return image, "no card could be told apart from the background"
@@ -809,6 +809,11 @@ def keep_original(library: Path, file: str) -> None:
 
 def check_batch_name(batch: str) -> None:
     """Batch names become folder and file names, so they are kept simple."""
+    # Card IDs also contain the hyphen and position. Leave room in the app's 128-character ID.
+    if len(batch) > 120:
+        raise CaptureError("Use at most 120 characters for a batch name")
+    if ".." in batch:
+        raise CaptureError("Use single dots in a batch name")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", batch):
         raise CaptureError("A batch name may only hold letters, digits, dots, dashes and underscores")
 
@@ -1044,14 +1049,15 @@ def _load_failed_meta(library: Path, folder: Path) -> dict:
 def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: float | None = None,
                  turned_sides: tuple[str, ...] = (), odd_pages: bool = False,
                  stop_event: threading.Event | None = None,
-                 on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "") -> list[dict]:
+                 on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
+                 preserve_sides: bool = False) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
     ("front", "back") are turned by 180 degrees once they are cropped to the card.
 
-    Which image of a card is its front is told from the images (see ``backs_first``), so the
-    cards may be loaded face up or face down. A page that cannot be read (a jam cuts the last one
+    The feeder may be loaded face up or down (see ``backs_first``). Pass ``preserve_sides``
+    to keep the order and orientation of explicitly paired photos. A page that cannot be read (a jam cuts the last one
     short) costs its card that side, not the load. ``odd_pages`` says that the load has an odd
     number of pages although its cards have two sides: a page is missing (see ``_mispaired_from``).
 
@@ -1061,11 +1067,11 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     check_batch_name(batch)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
-                             Path(crops), upload_id)
+                             Path(crops), upload_id, preserve_sides)
 
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
-               stop_event: threading.Event | None) -> tuple:
+               stop_event: threading.Event | None, *, portrait: bool = True) -> tuple:
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
 
     Returns the file, a note on the scan, its resolution, how much the card looks like a front
@@ -1083,7 +1089,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             if not dpi and fallback_dpi:
                 dpi = fallback_dpi
                 image.info["dpi"] = (dpi, dpi)
-            card, note = isolate_card(image)
+            card, note = isolate_card(image, portrait=portrait)
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         return None, f"the scan could not be read ({error})", source, None, ""
     score, size = picture_score(card), size_of(card, dpi)
@@ -1093,7 +1099,8 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
 
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
-                  on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "") -> list[dict]:
+                  on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
+                  preserve_sides: bool = False) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
@@ -1103,7 +1110,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     pool = ThreadPoolExecutor(max_workers=CROP_WORKERS)
     try:
         cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
-            page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event), pages)
+            page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
+            portrait=not preserve_sides), pages)
         for (index, side, _), result in zip(pages, cropped, strict=True):
             loaded[index][side] = result
             if side == 1 and on_progress is not None:
@@ -1132,7 +1140,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         scanned_at = datetime.datetime.now().isoformat(timespec="seconds")
 
         rows = []
-        for index, (sides, swapped) in enumerate(zip(loaded, backs_first(margins), strict=True)):
+        swaps = [False] * len(loaded) if preserve_sides else backs_first(margins)
+        for index, (sides, swapped) in enumerate(zip(loaded, swaps, strict=True)):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
                    "back_file": "", "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
@@ -1185,7 +1194,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
 def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = False,
                   stop_event: threading.Event | None = None,
-                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "") -> list[dict]:
+                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
+                  preserve_sides: bool = False) -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
     paths = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in scans.SCAN_SUFFIXES]
@@ -1206,7 +1216,8 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                 for stem in stems for suffix in (BACK_SUFFIX, ENHANCED_SUFFIX))
     return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
-                        stop_event=stop_event, on_progress=on_progress, upload_id=upload_id)
+                        stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
+                        preserve_sides=preserve_sides)
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,

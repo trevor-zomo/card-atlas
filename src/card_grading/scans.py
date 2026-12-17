@@ -144,8 +144,8 @@ def _in_reading_order(rectangles: list[tuple]) -> list[tuple]:
     return [rect for row in rows for rect in sorted(row, key=lambda rect: rect[0][0])]
 
 
-def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0) -> np.ndarray:
-    """Cut a rotated rectangle out of the scan, straightened and turned upright (portrait).
+def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrait: bool = True) -> np.ndarray:
+    """Straighten and extract a card. Scanner pages are turned to portrait by default.
 
     When ``margin`` is positive, each side that does not already touch the scan boundary is
     expanded outward by up to ``margin`` pixels (clamped to stay inside the scan) so the
@@ -193,7 +193,7 @@ def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0) -> np.ndar
     target = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
     transform = cv2.getPerspectiveTransform(np.float32([top_left, top_right, bottom_right, bottom_left]), target)
     card = cv2.warpPerspective(scan, transform, (width, height), flags=cv2.INTER_CUBIC)
-    return cv2.rotate(card, cv2.ROTATE_90_CLOCKWISE) if width > height else card
+    return cv2.rotate(card, cv2.ROTATE_90_CLOCKWISE) if portrait and width > height else card
 
 
 def stated_dpi(image: Image.Image) -> float | None:

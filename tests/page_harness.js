@@ -2,7 +2,8 @@
 // stand-in for the page, and reports what came of it as JSON. Used by tests/test_app.py: no test opened the
 // page before, and a script that stopped while it loaded went unnoticed.
 //
-//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--boundary <responses.json>] [--inspection <history.json>]
+//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
+//       [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -16,6 +17,11 @@ const [staticDir, stateFile, ...flags] = process.argv.slice(2);
 const failFirst = flags.includes("--fail-first");
 const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 const errors = [];
+if (flags.includes("--first-card")) {
+  state.cards = [];
+  state.totals = {cards: 0, value: "0.00"};
+  state.scanner = false;
+}
 
 function element(id, given) {
   const kept = Object.assign({
@@ -60,7 +66,10 @@ const page = {
     addEventListener() {},
   },
   location: { hash: "" },
-  history: { replaceState(data, title, hash) { page.location.hash = hash; } },
+  history: {
+    replaceState(data, title, hash) { page.location.hash = hash; },
+    pushState(data, title, hash) { page.location.hash = hash; }
+  },
   localStorage: { getItem: key => key in kept ? kept[key] : null, setItem(key, value) { kept[key] = String(value); } },
   // the page's polling is not left to run: the timers are kept, and the test runs the ones that it wants
   setTimeout(action) { timers.push(action); return timers.length; },
@@ -93,12 +102,105 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   await settled();
   const report = { scripts, shown: shown(), toast: getElementById("toast").textContent, cards: null };
   if (failFirst && !errors.length) {
+    report.offline = !getElementById("connection-notice").hidden && getElementById("import").disabled;
+    report.retry = getElementById("reconnect").textContent;
     // the page asks again a little later (the last timer that it set): the server answers now
     try { await timers[timers.length - 1](); } catch (error) { errors.push("poll: " + (error && error.stack || error)); }
     await settled();
     report.shownAfter = shown();
+    report.reconnected = getElementById("connection-notice").hidden && !getElementById("import").disabled;
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
+  if (flags.includes("--first-card") && !errors.length) {
+    page.crypto = require("crypto").webcrypto;
+    page.URL = {createObjectURL: file => "blob:" + file.name, revokeObjectURL() {}};
+    page.FileReader = class {
+      readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
+    };
+    const run = script => vm.runInContext(script, page);
+    const box = getElementById("batch"), error = getElementById("box-error"), posts = [];
+    const first = report.first = {source: run("addSource"), box: box.value, posts};
+    getElementById("source-feeder").onclick();
+    first.feederDisabled = getElementById("scan").disabled;
+    getElementById("source-photos").onclick();
+    run('addFronts(["front", "back"].map(name => ({type:"image/jpeg", size:300, name})))');
+    first.separate = run("photos.length");
+    getElementById("pair-photos").onclick();
+    first.paired = run("photos.length");
+    box.value = "1981 Fleer";
+    await getElementById("upload").onclick();
+    first.invalid = !error.hidden;
+    error.children[1].onclick();
+    first.fixed = box.value;
+    const ordinaryFetch = page.fetch;
+    page.fetch = async (url, options) => {
+      if (url !== "/api/upload") return ordinaryFetch(url, options);
+      const body = JSON.parse(options.body);
+      posts.push(body);
+      if (posts.length === 1) throw new TypeError("lost response");
+      return {ok: true, json: async () => ({already_added: true, upload_id: body.upload_id})};
+    };
+    await getElementById("upload").onclick();
+    first.afterFailure = run("photos.length");
+    await getElementById("upload").onclick();
+    first.afterRetry = run("photos.length");
+  }
+  if (flags.includes("--library") && !errors.length) {
+    getElementById("filter").selectedOptions = [{textContent: "Needs attention"}];
+    report.library = vm.runInContext(`(() => {
+      const [a, b, c] = state.cards;
+      Object.assign(a, {card_number: "58", player: "RYAN", needs_look: true, same_as: "earlier", duplicate: ""});
+      Object.assign(b, {card_number: "558", player: "RYAN", needs_look: true});
+      Object.assign(c, {card_number: "#58A", player: "JONES", needs_look: false});
+      const find = (search, filter = "") => {
+        showCards(filter, search);
+        return view.map(card => card.card_id);
+      };
+      return {number: find("Ryan #58"), suffix: find("#58a"), partial: find("58"),
+        attention: find("", "attention"), unpriced: !valued(a), zero: valued({value:"0.00"})};
+    })()`, page);
+  }
+  if (flags.includes("--edits") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const posts = [], ordinaryFetch = page.fetch;
+    let release;
+    const delay = new Promise(resolve => { release = resolve; });
+    page.fetch = async (url, options) => {
+      if (!url.startsWith("/api/card/")) return ordinaryFetch(url, options);
+      const change = JSON.parse(options.body);
+      posts.push(change.value);
+      if (posts.length === 1) await delay;
+      if (posts.length === 3) throw new TypeError("connection lost");
+      Object.assign(state.cards[0], change);
+      return {ok: true, json: async () => ({...state.cards[0]})};
+    };
+    run("selected = state.cards[0].card_id");
+    const first = run('save({value: "24.12"})');
+    const next = run('save({value: "12.34"})');
+    const result = report.edits = {inFlight: posts.length, visible: run('editValue(current(), "value")'), posts};
+    release();
+    await Promise.all([first, next]);
+    result.saved = state.cards[0].value;
+    await run('save({value: "42.00"})');
+    result.unsaved = !getElementById("unsaved").hidden && run('editValue(current(), "value")');
+    getElementById("retry-edits").onclick();
+    await settled();
+    result.retried = getElementById("unsaved").hidden && state.cards[0].value;
+    const previous = JSON.stringify(state);
+    const stale = new Promise(resolve => { release = resolve; });
+    page.fetch = async url => {
+      if (url !== "/api/state") return ordinaryFetch(url);
+      await stale;
+      return {ok: true, json: async () => JSON.parse(previous)};
+    };
+    const slow = run("refresh()");
+    state.cards[0].value = "18.00";
+    page.fetch = ordinaryFetch;
+    await run("refresh()");
+    release();
+    await slow;
+    result.afterSlowRefresh = run("current().value");
+  }
   if (flags.includes("--inspection") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--inspection") + 1], "utf8"));
     const posts = [];

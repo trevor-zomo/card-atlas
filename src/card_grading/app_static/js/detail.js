@@ -1,6 +1,8 @@
 const current = () => (state.cards || []).find(card => card.card_id === selected);
 
+let returnTarget = null;
 function openDetail(cardId, listIds) {
+  if (!selected) returnTarget = document.activeElement;
   selected = cardId;
   if (Array.isArray(listIds) && listIds.length) detailList = listIds;
   else if (!detailList.includes(cardId)) detailList = view.map(card => card.card_id);
@@ -12,8 +14,14 @@ function openDetail(cardId, listIds) {
   $("detail").style.display = "flex";
   $("shade").style.display = "block";
   $("saved").textContent = "";
+  showEditStatus(cardId);
   resetDeleteButton();
   fillDetail(true);
+  document.body.classList.add("detail-open");
+  $("top").inert = true;
+  document.querySelector("main").inert = true;
+  $("detail").querySelector(".body").scrollTop = 0;
+  $("close").focus({preventScroll: true});
 }
 function closeDetail() {
   selected = null;
@@ -21,7 +29,22 @@ function closeDetail() {
   lastLoupeKey = "";
   $("detail").style.display = "none";
   $("shade").style.display = "none";
+  document.body.classList.remove("detail-open");
+  $("top").inert = false;
+  document.querySelector("main").inert = false;
+  // Refreshing after an edit may have replaced the original tile.
+  const restored = returnTarget?.isConnected ? returnTarget :
+    [...document.querySelectorAll(".view:not([hidden]) button.card")].find(item =>
+      item.dataset.cardId === returnTarget?.dataset.cardId);
+  (restored || document.querySelector("#tabs [aria-selected=true]"))?.focus({preventScroll: true});
+  returnTarget = null;
 }
+function editCard() {
+  $("edit-details").open = true;
+  $("edit-details").scrollIntoView({block: "start"});
+  $("f_player").focus({preventScroll: true});
+}
+$("edit-card").onclick = editCard;
 function step(by) {
   const list = detailList.length ? detailList : view.map(card => card.card_id);
   const index = list.indexOf(selected);
@@ -108,10 +131,10 @@ async function setTriage(cardId, value, fromDetail = false) {
   const card = (state.cards || []).find(c => c.card_id === cardId);
   const prev = card ? (card.triage || "") : "";
   if (card) { card.triage = value; render(); }
-  if (selected === cardId) $("saved").textContent = "Saving ...";
+  showEditStatus(cardId, "Saving…");
   try {
     await api("/api/triage", { card_ids: [cardId], triage: value });
-    if (selected === cardId) $("saved").textContent = value ? triageLabel(value) : "Cleared";
+    showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
     const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
     await refresh();
     // (the card may have been closed or left while the answer was on its way: then there is nothing to move on from)
@@ -122,7 +145,7 @@ async function setTriage(cardId, value, fromDetail = false) {
     }
   } catch (error) {
     if (card) { card.triage = prev; render(); }
-    if (selected === cardId) $("saved").textContent = "Not saved";
+    showEditStatus(cardId, "Not saved");
     toast(error.message);
   }
 }
@@ -140,7 +163,9 @@ function setLoupeSide(side) {
   const card = current();
   if (!card || !card[side + "_file"] || side === loupeSide) return;
   loupeSide = side;
-  renderInspection(card);
+  // The centering overlay is measured on the front only.
+  if (side === "back" && stageMode === "centering") setStageMode("card");
+  else renderInspection(card);
 }
 
 function renderInspection(card) {
@@ -153,6 +178,7 @@ function renderInspection(card) {
 
 function setStageMode(mode) {
   stageMode = STAGE_MODES.some(m => m.key === mode) ? mode : "card";
+  if (stageMode === "centering") loupeSide = "front";
   overlayOn = stageMode === "centering";
   const card = current();
   if (!card) return;
@@ -174,8 +200,8 @@ function renderStageSwitcher(card) {
     }));
 
   let rightBadge = null;
-  if (stageMode === "boundary") {
-    rightBadge = h("div", { className: "stage-pills", role: "group", ariaLabel: "Scan side" },
+  if (stageMode === "boundary" || (stageMode === "card" && card.front_file && card.back_file)) {
+    rightBadge = h("div", { className: "stage-pills" + (stageMode === "card" ? " phone-faces" : ""), role: "group", ariaLabel: "Scan side" },
       ...["front", "back"].map(side => {
         const btn = h("button", { type: "button", className: "stage-pill", disabled: !card[side + "_file"],
           onclick: () => setLoupeSide(side) }, side === "front" ? "Front" : "Back");
@@ -185,7 +211,7 @@ function renderStageSwitcher(card) {
   } else if (stageMode === "centering") {
     const geom = inspectCache[inspectCacheKey(card)];
     const label = geom?.print_frame ? frameHeading(geom.print_frame) :
-      geom && !geom.measured ? "Border not detected" : "Centring overlay";
+      geom && !geom.measured ? "Border not detected" : "Centering overlay";
     rightBadge = h("span", { className: "stage-method muted-pill" }, label);
   }
   bar.replaceChildren(...[pills, rightBadge].filter(Boolean));   // (a null would be shown as the word)
@@ -196,7 +222,10 @@ function renderStage(card) {
   const key = inspecting ? boundaryCacheKey(card) : "";
   const sidesKey = [card.card_id, stageMode, card.front_file, card.back_file, turns[card.card_id], key].join("|");
 
-  if (sidesKey === lastSidesKey) return;
+  if (sidesKey === lastSidesKey) {
+    for (const side of $("sides").children) side.classList.toggle("current-side", side.dataset.face === loupeSide);
+    return;
+  }
   lastSidesKey = sidesKey;
 
   $("sides").classList.toggle("inspecting", inspecting);
@@ -221,9 +250,9 @@ function renderStage(card) {
       !inspecting && hasImg && side === "front" && h("button", {
         id: "overlaybtn",
         type: "button",
-        title: "Overlay detected centring borders on the front scan",
+        title: "Show detected borders on the front scan",
         onclick: () => setStageMode(stageMode === "centering" ? "card" : "centering")
-      }, "Centring Overlay"),
+      }, "Centering overlay"),
       hasImg && [
         h("button", { type: "button", title: "Turn 90\u00b0 counter-clockwise", onclick: () => rotate(side, 270) }, "\u21ba 90\u00b0"),
         h("button", { type: "button", title: "Turn 90\u00b0 clockwise", onclick: () => rotate(side, 90) }, "\u21bb 90\u00b0"),
@@ -234,7 +263,9 @@ function renderStage(card) {
           onclick: swapSides
         }, "\u21c4 Swap")
       ]);
-    return h("div", { className: "side" }, media, tools);
+    const face = h("div", { className: "side" + (side === loupeSide ? " current-side" : "") }, media, tools);
+    face.dataset.face = side;
+    return face;
   }));
   if (inspecting && card[loupeSide + "_file"]) loadBoundary(card, key);
 }
@@ -525,7 +556,8 @@ function renderLoupe(card) {
     const explanation = reason ? reason[1] : wear ? `Measured wear · ${wear}` : "";
     const caption = [nice(card.player) || card.card_id, `${loupeSide} ${fullLbl} corner`, explanation].filter(Boolean).join(" · ");
     const cell = h("button", { type: "button", className: "loupe-cell" + (inspecting ? " inspected" : ""),
-      title: explanation || `Click to zoom ${loupeSide} ${fullLbl} corner`, ariaLabel: caption,
+      title: explanation || `Click to zoom ${loupeSide} ${fullLbl} corner`,
+      ariaLabel: [shortLbl, inspecting && (reason ? reason[0] : wear), caption].filter(Boolean).join(" · "),
       onclick: () => openLightbox(src, caption, key, code) });
     const img = h("img", {
       loading: "lazy",
@@ -666,7 +698,9 @@ function renderAiPanel(card) {
       head,
       h("div", { className: "muted", style: "font-size:12.5px" },
         card.front_file
-          ? "Not graded by the AI grader yet. It gives the card its odds of every PSA grade from 1 to 10; cards are graded by themselves after a scan, or with the button."
+          ? state.grader?.reachable === false
+            ? "The AI grader is offline. You can still inspect the scan and record your own grade."
+            : "The AI grader estimates the chance of each PSA grade from 1 to 10."
           : "This card has no front scan to grade."));
     return;
   }
@@ -768,7 +802,9 @@ function renderLadder(card) {
 function fillDetail(fields) {
   const card = current();
   if (!card) return;
-  $("dcode").textContent = nice(card.player) || "Not identified";
+  $("dcode").textContent = nice(card.player) || "Unidentified card";
+  $("edit-card").textContent = card.card_code ? "Edit" : "Add details";
+  $("edit-card").setAttribute("aria-label", card.card_code ? "Edit card details and prices" : "Add details and prices");
   $("did").textContent = [[card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" "), nice(card.team),
     card.batch, place(card) && place(card) + " in its stack"].filter(Boolean).join(" \u00b7 ");
   $("dmeta").textContent = [
@@ -830,8 +866,9 @@ function fillDetail(fields) {
         + (cornersSeen(card) ? " " + cornersSeen(card)[0].toUpperCase() + cornersSeen(card).slice(1) + "." : ""))),
     watched(card) ? h("div", { className: "notice alert" }, "Watchlist: " + watched(card)) : "",
     card.identify_note ? h("div", { className: "notice warn" }, "Reading: " + card.identify_note, " ",
-      h("button", { className: "small", onclick: () => { $("edit-details").open = true; $("f_player").focus(); } }, "Edit details")) : "",
-    card.status === "needs_review" && card.note ? h("div", { className: "notice warn" }, "Scan: " + card.note) : "",
+      h("button", { className: "small", onclick: editCard }, "Edit details")) : "",
+    card.status === "needs_review" && card.note ? h("div", { className: "notice warn" },
+      card.note === "no back image" ? "Front only. Check the back in person before deciding on a grade." : "Scan: " + card.note) : "",
     worthGrading(card) ? h("div", { className: "notice good" }, `Worth grading if PSA ${card.judged_grade}: est. +${money(gain(card))} after fee.`
       + (card.price_ungraded ? "" : " (No ungraded price on file.)")
       + (card.scan_grade ? " Inspect edges and surface in hand before submitting." : " Its scan says nothing of its condition: look at it in hand.")) : "",
@@ -848,7 +885,7 @@ function fillDetail(fields) {
     h("button", { type: "button", title: "Remove my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "\u2013"));
 
   for (const input of document.querySelectorAll("#detail [data-field]"))
-    if (fields || document.activeElement !== input) input.value = card[input.dataset.field] || (input.dataset.field === "status" ? "ok" : "");
+    if (fields || document.activeElement !== input) input.value = editValue(card, input.dataset.field);
 }
 
 function renderDuplicateCompare(card) {
@@ -928,20 +965,71 @@ async function decideAll(ids, duplicate) {
 
 const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value",
   "price_ungraded", "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10"];
+// Keep the most recent input visible during background refreshes. Serializing writes per card
+// also keeps a slow earlier edit from overwriting a correction made a moment later.
+const cardEdits = new Map();
+function editValue(card, field) {
+  const edits = cardEdits.get(card.card_id);
+  return edits?.pending.findLast(change => field in change)?.[field] ?? edits?.failed[field]?.value ??
+    card[field] ?? (field === "status" ? "ok" : "");
+}
+function showEditStatus(cardId, status = "") {
+  if (selected !== cardId) return;
+  const edits = cardEdits.get(cardId), failed = edits?.failed || {};
+  const issue = Object.values(failed)[0];
+  $("saved").textContent = edits?.pending.length ? "Saving…" : issue ? "Not saved" : status;
+  $("unsaved").hidden = !issue;
+  $("edit-error").textContent = issue?.message || "";
+  for (const input of document.querySelectorAll("#detail [data-field]"))
+    input.setAttribute("aria-invalid", String(input.dataset.field in failed));
+}
+$("retry-edits").onclick = () => {
+  for (const [field, edit] of Object.entries(cardEdits.get(selected)?.failed || {})) save({[field]: edit.value});
+};
+$("discard-edits").onclick = () => {
+  const edits = cardEdits.get(selected);
+  if (edits?.pending.length) edits.failed = {};
+  else cardEdits.delete(selected);
+  showEditStatus(selected);
+  fillDetail(true);
+};
+
 async function save(changes) {
   const cardId = selected;
-  $("saved").textContent = "Saving ...";
-  try {
-    replaceCard(await api("/api/card/" + encodeURIComponent(cardId), changes));
-    if (selected === cardId) $("saved").textContent = "Saved";
-    if (REFRESH_FIELDS.some(field => field in changes)) await refresh();
-  } catch (error) {
-    if (selected === cardId) $("saved").textContent = "Not saved";
-    toast(error.message);
-    if (selected === cardId) fillDetail(true);
+  const edits = cardEdits.get(cardId) || {pending: [], failed: {}};
+  cardEdits.set(cardId, edits);
+  for (const field of Object.keys(changes)) delete edits.failed[field];
+  edits.pending.push(changes);
+  showEditStatus(cardId);
+  if (edits.pending.length > 1) return;
+  let updateLibrary = false;
+  while (edits.pending.length) {
+    const next = edits.pending[0];
+    let card;
+    try {
+      card = await api("/api/card/" + encodeURIComponent(cardId), next);
+      updateLibrary ||= REFRESH_FIELDS.some(field => field in next);
+    } catch (error) {
+      const message = error instanceof TypeError ? "Couldn’t confirm this edit. Check your connection and retry." : error.message;
+      for (const [field, value] of Object.entries(next)) {
+        if (!edits.pending.slice(1).some(later => field in later)) edits.failed[field] = {value, message};
+      }
+      toast(message);
+    }
+    edits.pending.shift();
+    if (card) replaceCard(card);
+    showEditStatus(cardId, "Saved");
+    if (selected === cardId && !card && Object.keys(edits.failed).length) $("edit-details").open = true;
   }
+  if (!Object.keys(edits.failed).length) cardEdits.delete(cardId);
+  if (updateLibrary) await refresh().catch(() => { refreshPending = true; });
 }
 function replaceCard(card) {
+  if (stateRequest > appliedRequest) {
+    // A library fetch was in flight when this card changed. Ask for a fresh snapshot on the next poll.
+    appliedRequest = ++stateRequest;
+    refreshPending = true;
+  }
   const index = state.cards.findIndex(other => other.card_id === card.card_id);
   if (index >= 0) state.cards[index] = card;
   render();

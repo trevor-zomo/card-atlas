@@ -91,7 +91,7 @@ def test_state_and_page(server, library):
     assert status == 200
     assert [card["card_id"] for card in state["cards"]] == ["box01-0001", "box01-0002", "box01-0003"]
     with urllib.request.urlopen(server + "/") as response:
-        assert b"<title>Cards</title>" in response.read()
+        assert b"<title>Card Grading</title>" in response.read()
 
 
 def test_update_card_gives_it_a_code_and_an_alert(server, library):
@@ -159,6 +159,7 @@ def test_scan_adds_cards(server, library, monkeypatch):
     job = wait_for_job(server, "scan")
     assert job["state"] == "done" and job["message"].startswith("1 card added to box01")
     assert (job["lane"], job["kind"]) == ("scan", "scan")
+    assert job["card_ids"] == ["box01-0004"]
     # the cards are measured behind the scenes, in the other lane: the scan does not wait for that
     measuring = call(server + "/api/jobs")[1]["work"]
     assert (measuring["name"], measuring["state"], measuring["automatic"]) == ("Measure", "done", True)
@@ -965,6 +966,9 @@ def test_index_html_api_and_field_contract():
 def test_static_assets_and_traversal_guard(server):
     for asset, mime in (
         ("/static/styles.css", "text/css"),
+        ("/static/intake.css", "text/css"),
+        ("/static/cards.svg", "image/svg+xml"),
+        ("/static/js/intake.js", "application/javascript"),
         ("/static/severity.css", "text/css"),
         ("/static/precision.css", "text/css"),
         ("/static/recovery.css", "text/css"),
@@ -1009,11 +1013,47 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
                                  "js/duplex.js", "js/precision.js", "js/recovery.js", "js/severity.js", "js/defects.js",
-                                 "js/workbench.js", "js/calibration.js", "js/jobs.js"]
+                                 "js/workbench.js", "js/calibration.js", "js/intake.js", "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
+
+
+def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):
+    report = _load_page(server, tmp_path, "--first-card")
+    assert report["errors"] == [] and report["toast"] == ""
+    assert report["shown"] == ["scan"]
+    first = report["first"]
+    assert (first["source"], first["box"], first["feederDisabled"]) == ("photos", "box01", True)
+    assert (first["separate"], first["paired"]) == (2, 1)
+    assert first["invalid"] and first["fixed"] == "1981-Fleer"
+    assert first["afterFailure"] == 1 and first["afterRetry"] == 0
+    attempt, retry = first["posts"]
+    assert attempt == retry and attempt["upload_id"] and attempt["preserve_sides"]
+    assert attempt["batch"] == "1981-Fleer"
+    assert attempt["cards"] == [{"front": "data:image/jpeg;base64,front", "back": "data:image/jpeg;base64,back"}]
+
+
+def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path):
+    report = _load_page(server, tmp_path, "--edits")
+    assert report["errors"] == []
+    edits = report["edits"]
+    assert edits["inFlight"] == 1
+    assert edits["saved"] == edits["visible"] == "12.34"
+    assert edits["unsaved"] == edits["retried"] == "42.00"
+    assert edits["posts"] == ["24.12", "12.34", "42.00", "42.00"]
+    assert edits["afterSlowRefresh"] == "18.00"
+
+
+def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
+    report = _load_page(server, tmp_path, "--library")
+    assert report["errors"] == []
+    result = report["library"]
+    assert result["number"] == ["box01-0001"] and result["suffix"] == ["box01-0003"]
+    assert len(result["partial"]) == 3
+    assert result["attention"] == ["box01-0001", "box01-0002"]
+    assert result["unpriced"] and result["zero"]
 
 
 def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, tmp_path, monkeypatch):
@@ -1068,10 +1108,10 @@ def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, libra
 def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(server, tmp_path):
     report = _load_page(server, tmp_path, "--fail-first")
     assert report["errors"] == [], "\n".join(report["errors"])
-    assert report["toast"] == "Failed to fetch"
+    assert report["offline"] and report["retry"] == "Retry"
     assert report["shown"] == ["scan"]          # (every tab starts hidden: one is shown all the same)
     # ... and once the server answers, the page fills in and opens where it would have
-    assert report["cards"] == 3 and report["shownAfter"] == ["home"]
+    assert report["reconnected"] and report["cards"] == 3 and report["shownAfter"] == ["home"]
 
 
 def _encode_card(color):
@@ -1106,6 +1146,67 @@ def test_ping_and_upload_cards(server, library):
     assert wait_for_job(server, "scan")["state"] == "done"
     _, rows = app.read_catalogue(library)
     assert len([row for row in rows if row["batch"] == "ios01"]) == 2
+
+
+def test_explicit_upload_sides_and_receipt_match_the_saved_cards(server, library, monkeypatch):
+    # A feeder can be loaded backwards. A user who reviewed the pairs has the final say.
+    monkeypatch.setattr(capture, "backs_first", lambda margins: [margin is not None for margin in margins])
+    pair = {"front": _encode_card((190, 50, 60)), "back": _encode_card((60, 80, 150))}
+    upload = {"batch": "box01", "upload_id": "first-photos", "preserve_sides": True,
+              "cards": [pair, {"front": _encode_card((50, 160, 80))}]}
+    assert call(server + "/api/upload", upload)[0] == 200
+    job = wait_for_job(server, "scan")
+    assert job["state"] == "done"
+    assert job["card_ids"] == ["box01-0004", "box01-0005"]
+    assert "1 front only" in job["message"]
+    first, second = app.read_catalogue(library)[1][-2:]
+    assert first["back_file"] and not second["back_file"] and second["front_file"]
+    with Image.open(library / first["front_file"]) as front, Image.open(library / first["back_file"]) as back:
+        assert front.getpixel((300, 300))[0] > 150 and back.getpixel((300, 300))[2] > 125
+    _, receipt = call(server + "/api/upload", upload)
+    assert receipt["already_added"] and receipt["card_ids"] == job["card_ids"]
+    assert len(app.read_catalogue(library)[1]) == 5
+
+    # An ordinary folder still uses automatic front/back detection and reports just this load.
+    status, _ = call(server + "/api/import", {"batch": "box01", "folder": str(library.parent / "scans")})
+    assert status == 200
+    assert wait_for_job(server, "scan")["card_ids"] == [f"box01-{n:04d}" for n in range(6, 9)]
+    with Image.open(library / app.read_catalogue(library)[1][-1]["front_file"]) as front:
+        assert front.getpixel((300, 300))[1] < 115
+
+
+def test_photo_upload_keeps_horizontal_backs_as_previewed(server, library):
+    # The same landscape back, photographed edge-to-edge and on a dark table.
+    # The phone encoded the second one sideways and set its EXIF orientation.
+    back = make_card((50, 80, 160), size=(1050, 750))
+    back.paste((200, 50, 40), (60, 60, 240, 220))
+    table = Image.new("RGB", (1500, 1200), (20, 20, 20))
+    table.paste(back, (225, 225))
+    cards = []
+    for image, orientation in [(back, 1), (table.transpose(Image.Transpose.ROTATE_90), 6)]:
+        buf = io.BytesIO()
+        exif = Image.Exif()
+        exif[274] = orientation
+        image.save(buf, "JPEG", quality=95, dpi=(300, 300), exif=exif)
+        cards.append({"front": _encode_card((40, 150, 50)), "back": base64.b64encode(buf.getvalue()).decode()})
+    upload = {"batch": "horizontal", "preserve_sides": True, "cards": cards}
+    assert call(server + "/api/upload", upload)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    for card in app.read_catalogue(library)[1][-2:]:
+        with Image.open(library / card["back_file"]) as stored:
+            assert stored.size == pytest.approx(back.size, abs=8)
+            assert stored.getpixel((100, 100))[0] > 150
+            assert stored.getpixel((900, 600))[2] > 120
+
+
+def test_box_and_photo_errors_prevent_an_unusable_upload(server, library):
+    for box in ["bad name", "bad..name", "a" * 121]:
+        status, body = call(server + "/api/upload", {"batch": box, "cards": [{"front": "AA=="}]})
+        assert status == 400 and "box name" in body["error"]
+    bad = {"batch": "box01", "cards": [{"front": _encode_card((180, 50, 90)), "back": "AA=="}]}
+    status, body = call(server + "/api/upload", bad)
+    assert status == 400 and "card 1 back" in body["error"] and "JPG" in body["error"]
+    assert len(app.read_catalogue(library)[1]) == 3
 
 
 def test_optional_bearer_token_protects_lan_server(library):
@@ -2188,7 +2289,7 @@ const dialog = {close() {}, showModal() {
     input.value = "fixture-token";
     queueMicrotask(() => form.onsubmit({preventDefault() {}}));
 }};
-const elements = {"server-token": input, "sign-in-form": form, "sign-in": dialog, "sign-in-error": {}};
+const elements = {"server-token": input, "sign-in-form": form, "sign-in": dialog, "sign-in-error": {}, later: {}};
 const $ = id => elements[id];
 async function fetch(path, opts={}) {
     const headers = {...opts.headers, Origin: process.argv[2]};

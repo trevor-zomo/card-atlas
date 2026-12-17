@@ -1,3 +1,4 @@
+let boxInitialized = false;
 function render() {
   const cards = state.cards || [];
   $("library").textContent = state.library || "";
@@ -6,7 +7,11 @@ function render() {
 
   const batches = [...new Set(cards.map(card => card.batch).filter(Boolean))];
   $("batches").replaceChildren(...batches.map(batch => h("option", { value: batch })));
-  if (!$("batch").value) $("batch").value = remember("batch", "") || batches[batches.length - 1] || "box01";
+  if (!boxInitialized && !$("batch").value) {
+    const saved = remember("batch", "").trim();
+    $("batch").value = boxError(saved) ? batches.findLast(name => !boxError(name)) || "box01" : saved;
+  }
+  boxInitialized = true;
   fillBatchSelect("fbatch", batches, cards);
   fillBatchSelect("tbatch", batches, cards);
   const options = (field, starters) => [...new Set([...starters, ...cards.map(card => card[field]).filter(Boolean)])]
@@ -14,8 +19,7 @@ function render() {
   $("rarities").replaceChildren(...options("rarity", RARITIES));
   $("categories").replaceChildren(...options("category", CATEGORIES));
 
-  $("noscanner").hidden = !!state.scanner;
-  updateScanMode();
+  renderIntake();
   renderReader();
   renderStale();
 
@@ -35,7 +39,6 @@ function render() {
   renderAside();
   renderCloser();
   renderLastLoad();
-  $("welcome").hidden = cards.length > 0;
   renderSets();
   renderGrid();
   if (selected) cards.some(card => card.card_id === selected) ? fillDetail(false) : closeDetail();
@@ -43,13 +46,15 @@ function render() {
 
 function renderSummary(kept) {
   const totals = state.totals || { cards: kept.length, value: "" };
-  $("summary").textContent = totals.cards ? `${totals.cards.toLocaleString()} ${totals.cards === 1 ? "card" : "cards"} \u00b7 ${money(totals.value)}` : "No cards yet";
+  const priced = kept.filter(valued).length;
+  $("summary").textContent = totals.cards ? cardsOf(totals.cards) + (priced ? " · " + money(totals.value) : "") : "No cards yet";
+  $("summary").title = priced < totals.cards ? `${priced} of ${totals.cards} cards have a value` : "";
   const pills = [
     [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").scrollIntoView({ block: "start" }); }],
     [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "psa10")],
-    [state.cards.filter(needsLook).length, count => count === 1 ? "needs look" : "need look", "warn", () => showCards("review")],
-    [state.cards.filter(undecided).length, count => count === 1 ? "duplicate?" : "duplicates?", "warn", () => showCards("undecided")],
-    [state.cards.filter(isUnread).length, () => "unread", "", () => showCards("unread")]
+    [kept.filter(needsLook).length, count => count === 1 ? "needs review" : "need review", "warn", () => showCards("review")],
+    [kept.filter(undecided).length, count => count === 1 ? "duplicate?" : "duplicates?", "warn", () => showCards("undecided")],
+    [kept.filter(isUnread).length, () => "unread", "", () => showCards("unread")]
   ];
   $("stats").replaceChildren(...pills.filter(([count]) => count).map(([count, label, kind, onclick]) =>
     h("button", { className: "pill " + kind, onclick }, h("b", {}, String(count)), " " + label(count))));
@@ -124,6 +129,20 @@ function renderCloser() {
   $("closerlist").replaceChildren(...rows);
 }
 
+// An upload can share a box (and even a timestamp) with other imports. Use its own receipt.
+async function openAdded(ids, openSingle = true) {
+  const added = new Set(ids);
+  if (state.cards.filter(card => added.has(card.card_id)).length !== added.size) {
+    try { await refresh(); } catch (error) { toast(error.message); return; }
+  }
+  const cards = state.cards.filter(card => added.has(card.card_id));
+  const keptIds = new Set(cards.map(card => isRescan(card) && card.same_as ? card.same_as : card.card_id));
+  const found = state.cards.filter(card => keptIds.has(card.card_id)).map(card => card.card_id);
+  if (!found.length) { toast("These cards are no longer in the library."); return; }
+  if (openSingle && found.length === 1) openDetail(found[0], found);
+  else showCards("", "", "", "scan", {ids: new Set(found), label: "Recently added", added: true});
+}
+
 function renderLastLoad() {
   const newest = (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
   $("lastload").hidden = !newest;
@@ -136,7 +155,7 @@ function renderLastLoad() {
   const lastIds = cards.map(card => card.card_id);
   $("lastgrid").replaceChildren(...cards.slice(0, 18).map(card => tile(card, lastIds, false)));
   $("lastall").textContent = cards.length > 18 ? `See all ${cards.length} in Cards` : "Open in Cards";
-  $("lastall").onclick = () => showCards("", "", newest.batch, "newest");
+  $("lastall").onclick = () => openAdded(lastIds, false);
 }
 
 async function keptApart(cards, value) {
@@ -183,8 +202,10 @@ function renderSets() {
         set.unknown.length && `${set.unknown.length} with a number not in the set`].filter(Boolean).join(" \u00b7 ")),
       h("div", { className: "actions" }, actions));
   }));
-  if (!(state.sets || []).length) $("sets").replaceChildren(h("section", { className: "panel" }, h("h2", {}, "Sets"),
-    h("p", {}, "Once cards are scanned and read, this shows how much of each set you have and which cards are still missing.")));
+  if (!(state.sets || []).length) $("sets").replaceChildren(state.cards.length
+    ? libraryPrompt("No sets identified yet", "Open a card and enter its year, maker and number. A checklist lets you see what’s missing.",
+      "Review cards", () => showCards(""))
+    : libraryPrompt("Track your sets", "Add and identify cards to see which sets you’ve started and what’s still missing."));
 }
 function showMissing(set, name) {
   $("missingtitle").textContent = `${name}: ${set.missing.length} of ${set.cards} cards are missing`;
@@ -318,8 +339,7 @@ async function bulkDelete(btn, ids) {
   }
 }
 
-function renderFilterChips(batch) {
-  const pool = (state.cards || []).filter(c => !isRescan(c) && (!batch || c.batch === batch));
+function renderFilterChips(pool) {
   const active = $("filter").value;
   $("filterchips").replaceChildren(...FILTER_CHIPS.map(chip => {
     const cnt = chip.key ? pool.filter(FILTER_TESTS[chip.key]).length : pool.length;
@@ -339,10 +359,13 @@ function renderFilterChips(batch) {
 }
 
 function renderGrid() {
-  const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean).map(word => word.startsWith("#") ? word.slice(1) : word).filter(Boolean);
+  const words = $("search").value.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
   const batch = $("fbatch").value, filter = $("filter").value;
-  renderFilterChips(batch);
-
+  const hasCards = state.cards.length > 0;
+  $("card-toolbar").hidden = $("filterchips").hidden = !hasCards;
+  const filtersOn = Boolean(batch || filter || activeSet);
+  $("filter-toggle").classList.toggle("active", filtersOn);
+  $("filter-toggle").textContent = filtersOn ? "Filtered" : "Filters";
   const matchesSet = card => {
     if (!activeSet) return true;
     if (activeSet.ids) return activeSet.ids.has(card.card_id);
@@ -350,17 +373,16 @@ function renderGrid() {
     if (activeSet.numbers) return activeSet.numbers.has((card.card_number || "").toUpperCase());
     return true;
   };
+  const matchesWord = (card, word) => word.startsWith("#")
+    ? String(card.card_number || "").toLowerCase().replace(/^#/, "") === word.slice(1)
+    : [card.card_id, card.card_code, card.card_number, card.player, card.player_position,
+        card.team, card.brand, card.year, card.category, card.rarity, card.note, card.triage]
+      .some(text => (text || "").toLowerCase().includes(word));
+  const pool = state.cards.filter(card =>
+    (!batch || card.batch === batch) && matchesSet(card) && words.every(word => matchesWord(card, word)));
+  renderFilterChips(pool.filter(card => !isRescan(card)));
   const test = FILTER_TESTS[filter];
-  view = (state.cards || []).filter(card =>
-    (filter === "rescans" || !isRescan(card))
-    && (!batch || card.batch === batch)
-    && (!filter || (test ? test(card) : true))
-    && matchesSet(card)
-    && words.every(word => [
-      card.card_id, card.card_code, card.card_number, card.player, card.player_position,
-      card.team, card.brand, card.year, card.category, card.rarity, card.note,
-      card.triage
-    ].some(text => (text || "").toLowerCase().includes(word))));
+  view = pool.filter(card => (filter === "rescans" || !isRescan(card)) && (!test || test(card)));
 
   // what is selected is always among the cards that the filter lists: Delete, triage and AI Grade act on
   // the selection, and must not reach a card that another filter or search has taken out of sight
@@ -400,10 +422,19 @@ function renderGrid() {
   };
   if (sorts[$("sort").value]) view.sort(sorts[$("sort").value]);
 
-  $("setchip").hidden = !activeSet;
-  $("setchip").replaceChildren(...(activeSet ? [
-    h("span", { className: "pill good" }, "Set: " + (activeSet.label || activeSet.name)),
-    h("button", { className: "small", onclick: () => { activeSet = null; renderGrid(); } }, "Clear set filter")] : []));
+  const chips = [];
+  if (activeSet) {
+    chips.push(h("span", {className: "pill good"}, activeSet.added ? activeSet.label : "Set · " + (activeSet.label || activeSet.name)),
+      h("button", {className: "small", onclick: () => { activeSet = null; renderGrid(); }},
+        activeSet.added ? "Show all cards" : "Clear set filter"));
+  }
+  if (batch || filter || words.length) {
+    if (batch) chips.push(h("span", {className: "pill mobile-filter"}, batch));
+    if (filter) chips.push(h("span", {className: "pill mobile-filter"}, $("filter").selectedOptions[0].textContent));
+    chips.push(h("button", {className: "small", onclick: () => showCards("")}, "Clear filters"));
+  }
+  $("setchip").hidden = !chips.length;
+  $("setchip").replaceChildren(...chips);
 
   const totalPool = (state.cards || []).filter(card => filter === "rescans" ? isRescan(card) : !isRescan(card)).length;
   const unit = filter === "rescans" ? (totalPool === 1 ? "rescan" : "rescans") : (totalPool === 1 ? "card" : "cards");
@@ -450,9 +481,21 @@ function renderGrid() {
 
   $("more").style.display = view.length > shown ? "inline-flex" : "none";
   $("empty").hidden = view.length > 0;
-  $("empty").replaceChildren(...((state.cards || []).length
-    ? ["No card matches. ", h("button", { onclick: () => showCards("") }, "Show all cards")]
-    : ["No cards yet.", h("button", { className: "primary", onclick: () => showTab("scan") }, "Scan a stack")]));
+  if (!view.length) {
+    const hints = {
+      submit: "Your PSA queue is empty. Open a card and choose PSA queue to put it on your shortlist.",
+      aside: "There are no cards to set aside right now.",
+      attention: "All caught up. No scans or possible duplicates need your attention.",
+      worth: "No cards meet your grading gain target. You can adjust it under Grading rules in Tools.",
+      review: "No scans need review right now.",
+      undecided: "There are no possible duplicates to check.",
+      closer: "No cards need a closer look right now."
+    };
+    const hint = (!batch && !activeSet && !words.length && hints[filter]) || "No matching cards. Try another search or clear the filters.";
+    $("empty").replaceChildren(...(hasCards
+      ? [h("p", {}, hint), h("button", {onclick: () => showCards("")}, "Show all cards")]
+      : [libraryPrompt("Your library is empty", "Add a card to see its scans, record your own grade and track its value.", "Add your first card")]));
+  }
 }
 
 function renderTable(slice, viewIds) {
@@ -539,7 +582,7 @@ function renderTable(slice, viewIds) {
       h("div", { className: "tbl-card" },
         card.front_file ? h("img", { className: "tbl-thumb", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null,
         h("div", {},
-          h("div", { className: "tbl-title" }, nice(card.player) || card.card_id),
+          h("button", { type: "button", className: "tbl-title" }, nice(card.player) || card.card_id),
           h("div", { className: "tbl-sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number, card.batch].filter(Boolean).join(" \u00b7 "))))),
     h("td", {}, gradeCell, review && !card.own_grade
       ? h("span", { className: "grade-hint " + review.level, title: review.advice },
@@ -570,7 +613,7 @@ function tile(card, listIds, selectable = true) {
           title: `AI grade: PSA ${card.ai_grade} (${card.ai_expected || card.ai_grade} expected)`
         }, `AI ${card.ai_grade}`)
       : card.scan_grade
-        ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, estimate(card))
+        ? h("span", { className: "float-grade" + (Number(card.scan_grade) >= 9 ? " top" : ""), title: [scanLimits(card), cornersSeen(card)].filter(Boolean).join(" \u00b7 ") }, "Scan " + estimate(card))
         : null;
 
   if (floatGrade && !card.own_grade && review) {
@@ -592,9 +635,9 @@ function tile(card, listIds, selectable = true) {
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));
-  else if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "Needs look"));
+  else if (needsLook(card)) badges.push(h("span", { className: "badge warn", title: card.note || card.identify_note }, "Needs review"));
   else if (watched(card)) badges.push(h("span", { className: "badge alert", title: watched(card) }, "Watchlist"));
-  else if (longShot(card)) badges.push(h("span", { className: "badge", title: `Pays only as PSA ${card.long_grade}` }, `PSA ${card.long_grade} play`));
+  else if (longShot(card)) badges.push(h("span", { className: "badge", title: `Pays only as PSA ${card.long_grade}` }, `Needs PSA ${card.long_grade}`));
   else if (net !== null && net > 0) badges.push(h("span", { className: "badge emerald" }, `+${moneyShort(net)} net`));
 
   const raw = worth(card);
@@ -605,6 +648,7 @@ function tile(card, listIds, selectable = true) {
   const isSel = selectable && selectedIds.has(card.card_id);
   const cardBtn = h("button", {
     className: "card",
+    type: "button",
     onclick: event => {
       if (selectable && (selectMode || event.metaKey || event.ctrlKey || event.shiftKey)) {
         event.preventDefault();
@@ -619,17 +663,18 @@ function tile(card, listIds, selectable = true) {
     floatLeft,
     floatGrade),
   h("div", { className: "info" },
-    h("div", { className: "name" }, nice(card.player) || card.card_id),
+    h("div", { className: "name" }, nice(card.player) || (isUnread(card) && state.settings?.auto ? "Awaiting ID" : "Unidentified card")),
     h("div", { className: "sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ") || card.card_id),
     h("div", { className: "badges" }, badges.slice(0, 2))));
 
+  cardBtn.dataset.cardId = card.card_id;
   if (!selectable) return cardBtn;
   const check = h("label", {
     className: "card-check",
     title: "Select card (Shift-click for range)",
     onclick: event => event.stopPropagation()
   }, h("input", {
-    type: "checkbox", checked: isSel,
+    type: "checkbox", checked: isSel, ariaLabel: "Select " + (nice(card.player) || card.card_id),
     onclick: event => { event.stopPropagation(); toggleCardSelection(card.card_id, event.shiftKey); }
   }));
   return h("div", { className: "card-wrap" + (isSel ? " selected" : "") }, check, cardBtn);

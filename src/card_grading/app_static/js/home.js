@@ -1,17 +1,30 @@
 // ---- Home / Portfolio Dashboard ----
+function libraryPrompt(title, description, label = "Add cards", action = () => showTab("scan")) {
+  return h("section", {className: "panel library-prompt"},
+    h("img", {src: "/static/cards.svg", alt: "", width: 44, height: 44}),
+    h("h2", {}, title), h("p", {}, description),
+    h("button", {type: "button", className: "primary", onclick: action}, label));
+}
+
 function renderHome() {
   const host = $("home-content");
   if (!host) return;
   const all = state.cards || [];
+  if (!all.length) {
+    host.replaceChildren(libraryPrompt("Start your card library",
+      "Add a photo or scan to inspect a card’s corners and centering. As you build your collection, you’ll see its value, sets and grading decisions here.",
+      "Add your first card"));
+    return;
+  }
   const kept = all.filter(card => !isRescan(card));
+  const priced = kept.filter(valued).length;
   const totals = state.totals || { cards: kept.length, value: "" };
   const sub = state.submission || { cards: 0 };
 
   const asideCards = kept.filter(toSetAside);
   const worthCards = kept.filter(worthGrading);
   const closerCards = kept.filter(closerLook);
-  const reviewCards = all.filter(needsLook);
-  const dupCards = all.filter(undecided);
+  const attention = kept.filter(needsAttention).length;
   const aiGraded = kept.filter(card => !!card.ai_grade).length;
   const aiPct = kept.length ? Math.round((aiGraded / kept.length) * 100) : 0;
 
@@ -29,10 +42,13 @@ function renderHome() {
     h("div", { className: "hero-top" },
       h("div", {},
         h("div", { className: "hero-kicker" }, "Estimated collection value"),
-        h("div", { className: "hero-value" }, totals.cards ? money(totals.value) : "$0.00")),
+        h("div", { className: "hero-value" }, priced ? money(totals.value) : "No prices yet"),
+        priced < kept.length && h("div", {className: "valuation-note"}, priced
+          ? `Based on ${priced.toLocaleString()} of ${cardsOf(kept.length)} with a value.`
+          : "Enter a value on a card or match it to a price guide.")),
       h("div", { className: "hero-servers" },
-        serverPill("Reader", reader, () => showTab("tools")),
-        serverPill("AI Grader", graderNow, () => showTab("tools")))),
+        serverPill("Reader", reader, () => openModelSettings("readerurl")),
+        serverPill("AI Grader", graderNow, () => openModelSettings("graderurl")))),
     h("div", { className: "hero-meta" },
       h("span", { className: "pill" }, h("b", {}, kept.length.toLocaleString()), kept.length === 1 ? " card" : " cards"),
       sub.cards > 0 && h("span", { className: "pill good" },
@@ -46,24 +62,26 @@ function renderHome() {
       h("div", { className: "coverage-track" }, h("i", { style: `width:${aiPct}%` }))),
     h("div", { className: "hero-actions" },
       h("button", { type: "button", className: "primary", onclick: () => showCards("") }, "Browse all cards"),
-      h("button", { type: "button", onclick: () => showTab("scan") }, "Scan a stack"),
+      h("button", { type: "button", onclick: () => showTab("scan") }, "Add cards"),
       sub.cards > 0 && h("button", { type: "button", onclick: () => showCards("submit", "", "", "psa10") }, `Open PSA queue (${sub.cards})`),
       sub.cards > 0 && h("a", { className: "btn", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV")));
 
   const funnel = h("div", { className: "funnel-grid" },
     funnelCard("Set aside", String(asideCards.length), asideCards.length ? "Pull from stack" : "Nothing waiting",
-      asideCards.length ? "alert" : "", () => asideCards.length ? showCards("aside") : showTab("scan")),
+      asideCards.length ? "alert" : "", () => showCards("aside")),
     funnelCard("PSA submit queue", String(sub.cards || 0),
       sub.cards ? `${amount(sub.net) >= 0 ? "+" : "-"}${moneyShort(Math.abs(amount(sub.net)))} est. net after fees` : "Mark cards to submit",
       sub.cards ? "accent" : "", () => showCards("submit", "", "", "psa10")),
     funnelCard("Worth grading", String(worthCards.length),
-      closerCards.length ? `${closerCards.length} also need a 600 dpi closer look` : "Judged profitable after fee",
+      worthCards.length ? "Meets your gain target" : "None meet your target yet",
       worthCards.length ? "good" : "", () => showCards("worth", "", "", "psa10")),
-    funnelCard("Needs attention", String(reviewCards.length + dupCards.length),
-      [reviewCards.length && `${reviewCards.length} to review`, dupCards.length && `${dupCards.length} duplicate?`].filter(Boolean).join(" \u00b7 ") || "All clear",
-      (reviewCards.length + dupCards.length) ? "warn" : "", () => showCards(dupCards.length && !reviewCards.length ? "undecided" : "review")));
+    funnelCard("Needs attention", String(attention), attention ? "Review scans and duplicates" : "All clear",
+      attention ? "warn" : "", () => showCards("attention")));
 
   const children = [hero, funnel];
+  if (closerCards.length) {
+    funnel.append(funnelCard("Closer look", String(closerCards.length), "Rescan at 600 dpi", "warn", () => showCards("closer")));
+  }
 
   // Top grading candidates by expected net / grading gain
   const candidates = kept
@@ -77,6 +95,13 @@ function renderHome() {
         h("h2", {}, "Top grading candidates"),
         h("button", { type: "button", className: "small", onclick: () => showCards("", "", "", "psa10") }, "See all by gain")),
       h("div", { className: "top-cards-grid" }, ...candidates.map(c => tile(c, ids, false)))));
+  } else if (kept.length) {
+    const recent = [...kept].sort((a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "")).slice(0, 6);
+    const ids = recent.map(card => card.card_id);
+    children.push(h("section", { className: "panel" },
+      h("div", {className: "home-section-head"}, h("h2", {}, "Recently added"),
+        h("button", {type: "button", className: "small", onclick: () => showCards("", "", "", "newest")}, "View all")),
+      h("div", {className: "top-cards-grid"}, ...recent.map(card => tile(card, ids, false)))));
   }
 
   // Sets & Boxes overview
@@ -117,12 +142,6 @@ function renderHome() {
         : h("p", { className: "muted" }, "Scan your first stack to create a box."));
 
     children.push(h("div", { className: "home-cols" }, setsCard, boxesCard));
-  }
-
-  if (!all.length) {
-    children.push(h("section", { className: "panel" },
-      h("h2", {}, "Welcome to Card Grading"),
-      h("p", {}, "Load a stack into the feeder or import a folder of scans on the Scan tab to start cataloging, measuring, pricing, and AI grading your collection.")));
   }
 
   host.replaceChildren(...children);

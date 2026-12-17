@@ -18,9 +18,19 @@ pip install -e ".[train,scrape,scan,dev]"
 
 Add `pip install -e ".[vision]"` for the PyTorch and Transformers tests. See the [v7 training guide](docs/training_v7.md) for the queue, checkpoint recovery and frozen model checks. The base install stays lightweight.
 
-Direct USB scanning uses SANE's `scanimage` (`brew install sane-backends` on macOS, or `sane-backends` on Linux). Without `scanimage`, scan using Epson's software and import the output folder from the app or `--from_folder`.
+Direct USB scanning uses SANE's `scanimage` (`brew install sane-backends` on macOS, or `sane-backends` on Linux). You can also use photos or import an existing folder of scans without `scanimage`.
 
 ## Quick Start
+
+### Try one card in a browser
+
+1. Run `card-grading-app --library ./my_cards` and open **Add cards**. An empty library starts there.
+2. Keep **box01** or enter a name such as **1981-Fleer**. Use letters, digits, single dots, dashes and underscores. Start with a letter or digit.
+3. Select **Photos** and choose a JPG or PNG of the front. Keep the edges and all four corners visible. Choose **Add back** to attach a back. Each selected photo starts a separate card unless you use **Pair fronts and backs**. Check the preview before saving.
+4. Select **Add 1 card**, then **View card**. Check the scans and magnify a corner. **Add details** lets you enter the player, year, maker and card number by hand. **Edit** opens the same fields on an identified card. Changes save when you leave each field.
+5. Find it again in **Cards**. For example, `#58` matches the exact card number and `Ryan #58` adds a player search.
+
+Photos stay in the browser until you choose to add them. A browser selection can contain up to 40 cards and 37 MB of images. If the connection drops, retry the same selection in the same tab. The server recognizes the upload ID and avoids adding the same cards twice. Closing or reloading the page clears the selection.
 
 ### Native Mac & iOS Apps (`apple/`)
 
@@ -31,13 +41,13 @@ A native multiplatform SwiftUI app for **macOS 14+** and **iOS / iPadOS 17+** li
   ./apple/scripts/build_macos_app.sh
   open apple/build/CardGrading.app
   ```
-  Automatically starts and manages the local Python/OpenCV/SANE scanning engine, drives your Epson FF-680W feeder scanner, supports drag-and-drop folder import, includes a native menu bar extra (`MenuBarExtra`) with quick **Scan Feeder** and set-aside badges, keyboard shortcuts (`⌘1`–`⌘4`, `⌘⇧S`, `⌘R`), and advertises your library on local Wi-Fi over **Bonjour (`_cardgrading._tcp`)** so your iPhone pairs with zero configuration.
+  The Mac defaults to a network server. Open **Tools → Server** to enter its address or choose **This Mac** to run the local engine. **Add cards** offers a photo, a folder of scans and a connected feeder. For a single image, choose **Add from a card photo**, check the image in Card Show Mode and select **Add to Library**. For a folder, choose or drop one folder, check the path and pairing order and confirm the import. Dropping one image never selects the rest of its folder.
 
 - **iPhone & iPad App (`apple/CardGrading.xcodeproj`):**
   1. Install Xcode from the Mac App Store (if not installed yet) and open `apple/CardGrading.xcodeproj`.
   2. Select the **`CardGrading-iOS`** scheme, pick your iPhone, iPad, or Simulator, set your Signing Team in *Signing & Capabilities*, and press **Run (`⌘R`)**.
-  3. On launch, tap **Mac / Offline** in the top-left corner to pair automatically with your Mac over **Bonjour Wi-Fi** (or enter a LAN/Tailscale URL such as `http://192.168.1.25:8765` and optional access token).
-  4. Use **Scan Card with iPhone Camera or Photos** (VisionKit document scanner + PhotosPicker) to capture fronts & backs and upload them to `POST /api/upload`, or tap **Download All Thumbnails for Card Show** to browse your entire library, prices, and missing-card want lists completely offline.
+  3. Tap the connection status or **Connect** to choose a server. Select a discovered Mac or enter a network address and the server's access token if required.
+  4. Open **Add cards → Camera or Photos**. With the camera, scan front then back for each card or turn on **Fronts only**. In Photos, choose the fronts and attach backs to individual cards. Review the pairs, then upload or keep them for later.
 
   **Without the Mac** (at a card show, or when the Mac is asleep) the iPhone app does two things:
 
@@ -91,31 +101,26 @@ The image carries SANE, and the container is on the host's network (`docker-comp
 
 The app does two things at a time, each in a lane of its own:
 
-- **The scanner.** *Scan feeder*, a folder of scans and an upload from the phone bring cards in. That job ends as soon as the cards are cropped and in the library, and the next stack can go through at once.
+- **The scanner.** *Scan feeder*, a folder of scans and photo uploads bring cards in. That job ends as soon as the cards are cropped and in the library, and the next stack can go through at once.
 - **Label & score.** Behind the scenes, every card that waits is measured (centring, corners, borders), read by the vision model, held against its set, priced, listed when it is to be set aside, and graded by the AI grader. It starts by itself when cards come in, takes the stack that was scanned last first, and lets the AI grading (the slowest step) give way to a stack that comes in meanwhile.
 
 Cards that wait for a model server that does not answer are tried again by themselves (after a minute, then at growing pauses), also after the app was started again. The page and the apps say how many cards wait for what, and why. The tools of **Tools** run in the second lane too, one at a time.
 
 ### Web App Views
 
-The top bar shows how many cards the library holds and what they are worth (a rescan is no further card), and a pill for everything that needs doing: *set aside*, *PSA queue*, *needs look*, *duplicates?*, *unread*.
+**Home** shows the collection total and how many cards have a value. Rescans count once. The activity strip tracks imports separately from measurement, identification and grading. You can add another group while the previous one is being processed.
 
-At the top of every view an activity strip says what the app is doing: a **Scanner** row (how many cards have left the feeder, then what was added) and a **Label & score** row (the step that the cards are at and how far, or how many cards wait and why, with **Try now** / **Run now**). Each row has its own **Stop**.
-
-- **Scan** — Pick a box and press **Scan feeder** (or import a folder under *More options*, where the scanner, the resolution, *Full scan area*, *Flip fronts*, *Second look* and *Fronts only* are). The button is only held back by another scan: the next stack can go in while the last one is being read. Under it the page says whether the card reader answers, with **Check again**, and **Label and score new cards automatically** switches the second lane's own start on and off. Below:
-  - **Measure them again**, when cards were measured before the corners of the front were counted.
-  - **Saved scans waiting to retry**: the pages of a load that was interrupted, so that the cards need not be fed again.
-  - The AI expected gain and chance of profit use the same price for each outcome. Missing graded prices use the nearest available lower grade, then raw value. Grades below 6 also use raw value. Price coverage shows the probability assigned to grades with an exact price. When coverage is incomplete, the clients show the estimated gain and mark the profit chance as unknown.
-- **Set aside**: the cards to pull from the stack, each with its place in it, and **All done**.
-  - **Closer look**: the cards that grading could pay for and whose scans have not shown enough (see [Closer look](#closer-look)), with one button that scans the feeder at 600 dpi as a second look.
-  - **Last stack**.
-- **Cards** — Search by player, `#card_number`, team, position, year, maker, category, rarity or note; filter by box, by set and by state (*To set aside*, *PSA submit queue*, *Closer look*, *Marked to evaluate*, *Needs a look*, *Possible duplicates*, *Kept apart*, *Not read yet*, *Not identified*, *Looks like a 9 or 10*, *Not measured*, *Worth grading*, *Pays only in a top grade*, *On the watchlist*, *Has prices*, *Passed*, *Rescans* and more); sort by scan order, newest stack, value, gain from grading, player, year, grade, or centring (best or worst first). With the *PSA submit queue* filter a bar adds up the cards that are marked to be sent in (fees, ungraded value, graded value as each card is judged, and what is left) and exports them as a CSV.
+- **Add cards** accepts **Photos**, **Scanner** or **Folder**. The box name applies to all three. Scan a stack long edge first. **Scanner settings** contains resolution and feed options. Calibration is available under **Scanner**. **Folder** expects a path on the computer running the library. Use **Fronts only** for separate fronts, or pair `card.jpg` with `card_b.jpg` for FastFoto. Otherwise scans are paired in filename order.
+- **Automatically identify and grade cards** controls the background reader, pricing and AI grading. New cards are still measured when it is off. If a model is offline, the scans are saved and you can enter details yourself. **Recently added**, **Set aside**, **Closer look** and saved scans that need a retry appear on this tab when relevant.
+- **Cards** supports exact `#number` searches, ordinary text search, box and set filters, grade and condition filters, and sorting. On small screens, open **Filters** for box, filter and sort. Use the PSA queue to see estimated fees and proceeds and export a CSV.
 - **Sets** — Set completion, extra copies, what the set is worth, card numbers that are not in the set, and the missing cards as a want list (copy or download CSV), with a filter into **Cards** for each.
 - **Tools** — **Label & score** lists the four steps that every card goes through, in their order: **Measure**, **Read**, **Price**, **AI grade**. Each says what it does, how many cards are done and how many wait, and whether the model server that it needs answers; each has a button that runs it on the waiting cards and one that does all cards again (pressed twice). **Run everything now** runs them all, on the box picked at the top or on all boxes. Below it: **Model servers** (the card reader and the AI grader: address, model, whether they answer), **Grading rules** (the three amounts of the settings), **Price data** (SportsCardsPro / PriceCharting CSV import and API) and **Library** (backup).
 
 Clicking a card opens its drawer: both sides (click for full resolution; turn by 90° or 180°, swap front and back), the **Centring** view that draws the measured borders on the front, **Triage** (*Evaluate*, *PSA Submit*, *Pass*), the four corners magnified with how many of the front's corners a scan showed, the centring balance against PSA's limits, the **Value & Profit Ladder**, the notices (set aside, what the scan says, what was read, worth grading or why nothing is said of it, closer look, prices), your own grade (keys `1`–`9`, `0` for 10, `←`/`→` to step), the card's details and prices to edit (a corrected identity is looked up in `prices.db` at once), re-measure, and delete.
 
 Choose **Boundaries** in the drawer or press `B` to [inspect the physical edges](#inspecting-physical-edges). Press `F` to switch faces and `B` again to return to the card.
+
+Expected gain and profit chance use the same price for each outcome. Missing graded prices use the nearest available lower grade, then raw value. Grades below 6 also use raw value. Price coverage shows the probability assigned to grades with an exact price. With incomplete coverage, the apps still show estimated gain and mark the chance of profit as unknown.
 
 The server calculates the card's grade and what grading it earns from the measurements (`condition.py`, `prices.py`). The page and the native apps display the results.
 
@@ -610,7 +615,7 @@ card-grading-prices --library ./my_cards --db_stats
 
 ## Settings
 
-A library keeps its settings in `<library>/settings.json`; the app's **Scan** and **Tools** tabs change them.
+A library keeps its settings in `<library>/settings.json`. Use **Add cards** and **Tools** to change them.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

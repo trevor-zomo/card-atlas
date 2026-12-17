@@ -264,6 +264,7 @@ class Job:
         self.writes_catalogue = writes_catalogue
         # the name that the phone gave the upload that this job takes in; empty for any other job
         self.upload_id = upload_id
+        self.card_ids: list[str] = []  # cards saved by this job, even if another stack arrives in the same second
         self.lane = lane
         # what the job is: "scan", "import" or "upload" in the scan lane; in the work lane "pipeline" (the
         # cards that wait are worked through: see ``CardApp._work_through``) or "tool" (a tool of Tools)
@@ -313,6 +314,7 @@ class Job:
                 "lane": self.lane, "kind": self.kind, "automatic": self.automatic,
                 "step": self.step, "done": self.done, "total": self.total,
                 "started_at": self.started_at, "finished_at": self.finished_at,
+                **({"card_ids": self.card_ids} if self.card_ids and self.state == "done" else {}),
                 **({"upload_id": self.upload_id} if self.upload_id else {})}
 
 
@@ -361,4 +363,4 @@ def _check_batch(batch: str) -> None:
     try:
         capture.check_batch_name(batch)
     except capture.CaptureError as error:
-        raise ApiError(str(error)) from error
+        raise ApiError(str(error).replace("batch name", "box name")) from error

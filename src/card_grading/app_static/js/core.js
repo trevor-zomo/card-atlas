@@ -19,16 +19,16 @@ const CATEGORIES = ["Keep", "Sell", "Send for grading", "Rookie card", "Error ca
 const TABS = ["home", "scan", "cards", "sets", "tools"];
 const TRIAGE_OPTIONS = [
   { value: "evaluate", label: "Evaluate" },
-  { value: "submit", label: "PSA Submit" },
+  { value: "submit", label: "PSA queue" },
   { value: "pass", label: "Pass" },
   { value: "", label: "Clear" }
 ];
 const FILTER_CHIPS = [
   { key: "", label: "All", tone: "" },
-  { key: "aside", label: "Set Aside", tone: "crimson" },
-  { key: "submit", label: "PSA Submit", tone: "" },
-  { key: "closer", label: "Closer Look", tone: "amber" },
-  { key: "review", label: "Needs Look", tone: "amber" },
+  { key: "aside", label: "Set aside", tone: "crimson" },
+  { key: "submit", label: "PSA queue", tone: "" },
+  { key: "closer", label: "Closer look", tone: "amber" },
+  { key: "review", label: "Needs review", tone: "amber" },
   { key: "undecided", label: "Duplicates", tone: "amber" }
 ];
 const CORNERS = [
@@ -58,10 +58,11 @@ let stageMode = "card";
 let overlayOn = false;
 let inspectCache = {};
 let turns = {};
-let scannersLoaded = false, detectedScanners = [];
+let scannersLoaded = false, detectedScanners = [], scannerError = "";
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
-let awaitingState = false, tabChosen = true;
+let awaitingState = false;
+const disconnected = () => awaitingState || signInPaused || pollErrors >= 3;
 // the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
 let lanes = { scan: null, work: null }, queue = null, activityShown = "";
 const dismissedJobs = { scan: 0, work: 0 }, openLogs = { scan: false, work: false }, openedFailed = { scan: 0, work: 0 };
@@ -75,13 +76,20 @@ let aiGradingCard = false;
 function showTab(name, keep = true) {
   name = TABS.includes(name) ? name : "home";
   if (keep) store("tab", name);
-  if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
+  if (keep && location.hash.slice(1) !== name) {
+    if (TABS.includes(location.hash.slice(1))) history.pushState(null, "", "#" + name);
+    else history.replaceState(null, "", "#" + name);
+  }
   for (const panel of document.querySelectorAll(".view")) panel.hidden = panel.id !== "view-" + name;
-  for (const button of document.querySelectorAll("#tabs button")) button.setAttribute("aria-selected", String(button.dataset.tab === name));
+  for (const button of document.querySelectorAll("#tabs button")) {
+    const active = button.dataset.tab === name;
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+  }
   if (name === "scan" && state.scanner && !scannersLoaded) loadScanners(false);
   // what is known of the card reader is from the last look at it: look again when that was a while ago
   if ((name === "home" || name === "scan" || name === "tools") && state.reader && Date.now() - readerAsked > 30000) checkReader(false);
-  if ((name === "home" || name === "tools") && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
+  if ((name === "home" || name === "scan" || name === "tools") && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
   window.scrollTo(0, 0);
 }
 function showCards(filter, search = "", batch = "", sort, setFilter = null) {
@@ -97,11 +105,19 @@ function showCards(filter, search = "", batch = "", sort, setFilter = null) {
 
 // One sign-in covers concurrent polling, API requests and ordinary image elements.
 let signingIn;
+let signInPaused = false;
 function signIn() {
+  if (signInPaused) return Promise.reject(new Error("Sign in to open the library."));
   if (signingIn) return signingIn;
   const dialog = $("sign-in"), form = $("sign-in-form"), input = $("server-token");
   signingIn = new Promise((resolve, reject) => {
-    dialog.oncancel = () => { form.reset(); reject(new Error("Sign in to open the library.")); };
+    dialog.oncancel = () => {
+      form.reset();
+      signInPaused = true;
+      renderConnection();
+      reject(new Error("Sign in to open the library."));
+    };
+    $("later").onclick = () => { dialog.close(); dialog.oncancel(); };
     form.onsubmit = async event => {
       event.preventDefault();
       const token = input.value.trim();
@@ -171,6 +187,7 @@ const undecided = card => !!card.same_as && !card.duplicate;
 // (see card_view in app.py): the page only shows them. An amount comes as text, and as "" when there is none
 const amount = text => text === "" || text == null ? null : Number(text);
 const worth = card => amount(card.worth) || 0;
+const valued = card => [card.worth, card.value, card.price_ungraded].some(field => amount(field) !== null);
 const hasPrices = card => (card.ladder || []).some(rung => rung.price !== "");
 const gain = card => amount(card.grading_gain);
 const worthGrading = card => !!card.worth_grading;
@@ -178,6 +195,7 @@ const gain10 = card => amount(card.long_gain);
 const longShot = card => !!card.long_shot;
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
+const needsAttention = card => needsLook(card) || undecided(card);
 const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isRescan(card);
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
 // A name as it is written: the catalogue keeps players, makers and teams in capitals ("JOHN O'DONOGHUE")
@@ -200,7 +218,7 @@ const watched = card => (card.alert || "").split("; ").filter(reason => reason &
 
 // the graded price that says most about a card without an ungraded one: the grade it is judged by, else its long shot
 const gradedPrice = card => (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
-const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA Submit", pass: "Pass" }[val] || "");
+const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA queue", pass: "Pass" }[val] || "");
 // the cards to scan once more for a closer look: the server says which, and why (closer_look in app.py)
 const closerLook = card => !!card.closer_look;
 // what grading the card could earn: as it is judged when that is enough, else as its long shot
@@ -221,6 +239,7 @@ const FILTER_TESTS = {
   closer: closerLook,
   evaluate: card => card.triage === "evaluate",
   pass: card => card.triage === "pass",
+  attention: needsAttention,
   review: needsLook,
   unread: isUnread,
   unidentified: card => !card.card_code,
@@ -244,9 +263,17 @@ const FILTER_TESTS = {
   priced: hasPrices
 };
 
+// Polling and edits can both fetch the library. An older response must never undo a newer save.
+let stateRequest = 0, appliedRequest = 0;
 async function refresh() {
-  state = await api("/api/state");
+  const request = ++stateRequest;
+  const snapshot = await api("/api/state");
+  if (request < appliedRequest) return;
+  appliedRequest = request;
+  state = snapshot;
   pollErrors = 0;
+  awaitingState = false;
+  renderConnection();
   const settings = state.settings || {};
   for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
@@ -288,6 +315,7 @@ function renderGrader() {
   $("gradertext").textContent = text;
   $("gradertext").title = [g.detail, g.checked_at && "checked " + g.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
   $("gradercheck").disabled = graderAsking;
+  renderProcessing();
   renderPipeline();
   if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
 }
@@ -313,14 +341,12 @@ function renderReader() {
   const text = unknown ? "Checking the card reader \u2026"
     : down ? "The card reader does not answer. Scanned cards wait for it, and are read once it does."
     : "The card reader answers" + (reader.url ? ` (${reader.url})` : "");
-  for (const suffix of ["", "2"]) {
-    $("readerline" + suffix).className = "readerline" + (down && !unknown ? " down" : "");
-    $("readerdot" + suffix).className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
-    // (why it does not answer is said where its address is set)
-    $("readertext" + suffix).textContent = text + (suffix && down && !unknown && reader.detail ? " " + reader.detail : "");
-    $("readertext" + suffix).title = [reader.detail, reader.model && "model " + reader.model, reader.checked_at && "checked " + reader.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
-    $("readercheck" + suffix).disabled = readerAsking;
-  }
+  $("readerline2").className = "readerline" + (down && !unknown ? " down" : "");
+  $("readerdot2").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
+  $("readertext2").textContent = text + (down && !unknown && reader.detail ? " " + reader.detail : "");
+  $("readertext2").title = [reader.detail, reader.model, reader.checked_at].filter(Boolean).join(" · ");
+  $("readercheck2").disabled = readerAsking;
+  renderProcessing();
   renderPipeline();
   if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
 }
@@ -337,8 +363,10 @@ async function setting(name, value) {
   try { await api("/api/settings", { [name]: value }); await refresh(); return true; } catch (error) { toast(error.message); await refresh().catch(() => {}); return false; }
 }
 async function loadScanners(notifyUser) {
-  if (!state.scanner) return;
+  if (!state.scanner || $("refreshscanners").disabled) return;
   $("refreshscanners").disabled = true;
+  scannerError = "";
+  updateScanMode();
   try {
     const info = await api("/api/scanners");
     detectedScanners = info.scanners || [];
@@ -349,28 +377,41 @@ async function loadScanners(notifyUser) {
       ...detectedScanners.map(item => h("option", { value: item.device },
         item.label + (item.preferred ? " (card scanner)" : ""))));
     $("device").value = detectedScanners.some(item => item.device === prev) ? prev : "";
-    updateScanMode();
-    if (notifyUser) toast(detectedScanners.length ? `Found ${detectedScanners.length} scanner${detectedScanners.length === 1 ? "" : "s"}` : "No scanners detected");
+    if (notifyUser && detectedScanners.length) toast(`Found ${detectedScanners.length} scanner${detectedScanners.length === 1 ? "" : "s"}`);
   } catch (error) {
+    scannerError = "Couldn’t check for scanners. Try again or choose Photos.";
     if (notifyUser) toast(error.message);
   } finally {
     $("refreshscanners").disabled = false;
+    updateScanMode();
     showCalibrationDevices();
   }
 }
 function updateScanMode() {
   const chips = [h("span", { className: "pill" }, `${$("resolution").value} dpi`)];
-  const chosenDevice = $("device").value;
-  if (chosenDevice) chips.push(h("span", { className: "pill" }, chosenDevice));
-  else if (scannersLoaded) {
-    const pref = detectedScanners.find(item => item.preferred);
-    chips.push(h("span", { className: "pill " + (pref ? "good" : "warn") }, pref ? "Card scanner ready" : "Card scanner not connected"));
-  }
+  const device = detectedScanners.find(item => item.device === $("device").value);
+  const ready = state.scanner && (device || detectedScanners.some(item => item.preferred));
+  const checking = state.scanner && $("refreshscanners").disabled;
+  $("refreshscanners").hidden = !state.scanner;
+  $("refreshscanners").textContent = checking ? "Looking…" : ready ? "Refresh" : "Find scanner";
+  $("scanner-dot").hidden = !ready;
+  $("scanner-dot").className = "dot emerald";
+  $("source-feeder").title = ready ? "Scanner ready" : "Scanner setup";
+  const help = !state.scanner ? "This server doesn’t have scanner software (SANE). Choose Photos or Folder to add existing scans."
+    : checking ? "" : scannerError || (ready ? "" : detectedScanners.length
+      ? "Choose your scanner in Scanner settings, or connect an Epson card scanner."
+      : "Connect the scanner by USB or Wi-Fi, then select Find scanner. You can also add photos or a folder of scans.");
+  $("noscanner").textContent = help;
+  $("noscanner").hidden = !help;
+  $("scanoptions").hidden = !state.scanner;
+  chips.push(h("span", {className: "pill" + (ready ? " good" : "")},
+    checking ? "Checking for scanners…" : ready ? device?.label || "Scanner ready" : "No scanner connected"));
   if ($("second").checked) chips.push(h("span", { className: "pill warn" }, "Second look active"));
   if ($("fullarea").checked) chips.push(h("span", { className: "pill" }, "Full scan area"));
   if ($("single").checked) chips.push(h("span", { className: "pill" }, "Fronts only"));
   if ($("flip").checked) chips.push(h("span", { className: "pill" }, "Flip fronts"));
   $("scanmode").replaceChildren(...chips);
+  gateIntake();
 }
 function beep() {
   try {

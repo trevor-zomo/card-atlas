@@ -108,7 +108,7 @@ class PipelineMixin:
             job.process.terminate()
         return job.as_dict()
 
-    def _added(self, rows: list[dict], second_look: bool = False) -> str:
+    def _added(self, job: Job, rows: list[dict], second_look: bool = False) -> str:
         """Say what was added, and have the new cards measured, read and priced behind the scenes.
 
         That is no part of the scan: the scanner is free for the next stack as soon as the cards
@@ -129,16 +129,25 @@ class PipelineMixin:
                     if row["card_id"] in added:
                         row[duplicates.SECOND_LOOK_COLUMN] = duplicates.SECOND_LOOK_WAITING
                 write_catalogue(self.library, columns, catalogue)
+        job.card_ids = [row["card_id"] for row in rows]
         to_review = sum(row["status"] == capture.STATUS_REVIEW for row in rows)
+        fronts_only = sum(row.get("note") == "no back image" for row in rows)
         look_alikes = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
         cut_off = sum(capture.is_cut_off(row) for row in rows)
         with self._pipeline_lock:
             self._new_cards |= {row["card_id"]: batch for row in rows}
         self._go_on()
-        return (f"{cards_of(len(rows))} added to {batch}"
-                + (f"; {to_review} to look at" if to_review else "")
-                + (f"; the scans of {cut_off} begin at the card's leading edge or after it" if cut_off else "")
-                + (f"; {look_alikes} look like a card that is already in the library" if look_alikes else ""))
+        summary = [f"{cards_of(len(rows))} added to {batch}"]
+        if fronts_only:
+            summary.append(f"{fronts_only} front only")
+        if to_review > fronts_only:
+            summary.append(f"{to_review - fronts_only} to review")
+        if cut_off:
+            summary.append(f"{cut_off} with a possibly cropped edge")
+        if look_alikes:
+            summary.append(f"{look_alikes} possible duplicate{'s' if look_alikes != 1 else ''}")
+        # Native clients split the headline and the additional information at semicolons.
+        return "; ".join(summary)
 
     # ---- the cards that wait: measured, read, priced and graded behind the scenes
 
@@ -438,7 +447,7 @@ class PipelineMixin:
                 on_progress=lambda done, total, _: self._cropping(job, done, total),
                 # how many cards have left the feeder so far (how many there are in it is not known)
                 on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
-            return self._added(rows, bool(options.get("second_look")))
+            return self._added(job, rows, bool(options.get("second_look")))
         return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
 
     @staticmethod
@@ -509,7 +518,7 @@ class PipelineMixin:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop,
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            return self._added(rows, bool(options.get("second_look")))
+            return self._added(job, rows, bool(options.get("second_look")))
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -553,7 +562,7 @@ class PipelineMixin:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop,
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            summary = self._added(rows, bool(options.get("second_look")))
+            summary = self._added(job, rows, bool(options.get("second_look")))
             shutil.rmtree(folder, ignore_errors=True)
             self._remove_failed_meta(folder.name)
             return summary

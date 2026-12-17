@@ -1,0 +1,268 @@
+// The three ways into the library share a box and the server's scan lane.
+const sources = ["photos", "feeder", "folder"];
+let addSource, submitting = false;
+let photos = [], backTarget = null, uploadKey = null;
+let previewUrls = [];
+
+function chooseSource(source) {
+  addSource = source;
+  for (const name of sources) {
+    $("source-" + name).setAttribute("aria-pressed", String(source === name));
+    $("from-" + name).hidden = source !== name;
+  }
+  $("scan-flags").hidden = source === "photos";
+  $("scan").hidden = source !== "feeder";
+  $("import").hidden = source !== "folder";
+  $("calibration").hidden = source !== "feeder" && location.search !== "?calibration=1";
+  addError("");
+  gateIntake();
+}
+
+function renderIntake() {
+  const first = !state.cards.length;
+  $("add-title").textContent = first ? "Add your first card" : "Add cards";
+  $("welcome").hidden = !first;
+  if (!addSource) {
+    const last = remember("source", "");
+    chooseSource(sources.includes(last) && (last !== "feeder" || state.scanner) ? last : "photos");
+  }
+  updateScanMode();
+  renderProcessing();
+}
+
+function openModelSettings(field) {
+  showTab("tools");
+  $("servers").scrollIntoView({block: "start"});
+  $(field).focus({preventScroll: true});
+}
+
+function renderProcessing() {
+  const auto = $("auto").checked;
+  const offline = [];
+  if (state.reader?.reachable === false) offline.push("Card reader");
+  if (state.grader?.reachable === false) offline.push("AI grader");
+  $("auto-help").textContent = auto
+    ? "Check the scans, grades and available prices in Cards."
+    : "New cards are still measured. Run identification and grading later in Tools.";
+  $("readerline").hidden = !auto || !offline.length;
+  $("readerdot").className = "dot amber";
+  $("readertext").textContent = offline.join(" and ") + " offline. You can still add cards and edit their details.";
+  $("readercheck").disabled = readerAsking || graderAsking;
+}
+
+function gateIntake() {
+  const busyNow = submitting || busy("scan") || disconnected();
+  const ready = state.scanner && ($("device").value || detectedScanners.some(item => item.preferred));
+  $("scan").disabled = $("closerscan").disabled = busyNow || !ready;
+  $("import").disabled = busyNow;
+  $("upload").disabled = busyNow || !photos.length;
+  $("upload").textContent = submitting && addSource === "photos" ? "Uploading…" : "Add " + cardsOf(photos.length);
+  $("batch").disabled = submitting;
+  for (const source of sources) $("source-" + source).disabled = submitting;
+  // A draft belongs to its upload until the server finishes cropping it.
+  const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
+  for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
+  const hint = submitting ? "Sending to your library…"
+    : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
+    : busy("scan") ? "You can add more cards when the current job finishes."
+    : busy("work") && lanes.work.kind === "pipeline" ? "You can add more cards while the last ones are being graded." : "";
+  $("scanhint").hidden = !hint;
+  $("scanhint").textContent = hint;
+}
+
+function addError(message) {
+  $("add-error").textContent = message;
+  $("add-error").hidden = !message;
+  $("folder").setAttribute("aria-invalid", "false");
+}
+
+function boxError(name) {
+  if (!name) return "Enter a box name to keep these cards together.";
+  if (name.length > 120) return "Use at most 120 characters for the box name.";
+  if (name.includes("..")) return "Use single dots in the box name.";
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name))
+    return "Start with a letter or number. Use only A–Z, 0–9, dots, dashes and underscores.";
+  return "";
+}
+
+function validateBox() {
+  const name = $("batch").value.trim(), message = boxError(name);
+  const ok = !message;
+  $("batch").setAttribute("aria-invalid", String(!ok));
+  $("box-error").hidden = ok;
+  if (!ok) {
+    const suggestion = name.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9_.-]+/g, "-")
+      .replace(/\.{2,}/g, ".").slice(0, 120) || "box01";
+    $("box-error").replaceChildren(
+      h("span", {}, message),
+      h("button", {type: "button", className: "small", onclick: () => {
+        $("batch").value = suggestion;
+        validateBox();
+        $("batch").focus();
+      }}, "Use " + suggestion));
+  }
+  return ok;
+}
+
+// A front always starts a card. Never infer that the second file is the back of the first.
+function setPhotos(next) {
+  const files = next.flatMap(item => item.back ? [item.front, item.back] : [item.front]);
+  const bad = files.find(file => !file.size || !(file.type ? /^image\/(jpeg|png)$/i.test(file.type) : /\.(jpe?g|png)$/i.test(file.name)));
+  if (bad) return addError("Choose a JPG or PNG file. “" + bad.name + "” could not be added.");
+  if (next.length > 40) return addError("Add up to 40 cards at a time. Choose fewer photos.");
+  // Leave room for base64 and the JSON envelope under the server's 50 MB request limit.
+  if (files.reduce((sum, file) => sum + file.size, 0) > 37000000)
+    return addError("Choose fewer or smaller photos. The total must be 37 MB or less.");
+  photos = next;
+  uploadKey = null;
+  backTarget = null;
+  addError("");
+  for (const url of previewUrls) URL.revokeObjectURL(url);
+  previewUrls = [];
+  const count = photos.length;
+  $("photo-drop").hidden = count > 0;
+  $("photo-review").hidden = !count;
+  $("photo-count").textContent = cardsOf(count);
+  const paired = photos.every(item => item.back);
+  $("pair-photos").hidden = paired ? count * 2 > 40 : count % 2 !== 0 || photos.some(item => item.back);
+  $("pair-photos").textContent = paired ? "Separate photos" : "Pair fronts and backs";
+  $("more-photos").hidden = count >= 40;
+
+  function side(file, index, label) {
+    if (!file) return h("button", {type: "button", className: "add-back", ariaLabel: "Add back for card " + (index + 1),
+      onclick: () => { backTarget = photos[index]; $("back-file").click(); }}, "+ Add back");
+    const src = URL.createObjectURL(file);
+    previewUrls.push(src);
+    return h("div", {className: "photo-side"},
+      h("img", {src, alt: label + " of card " + (index + 1), onerror: () => {
+        if (previewUrls.includes(src)) addError("Could not preview “" + file.name + "”. Check that it’s a valid JPG or PNG.");
+      }}),
+      h("div", {}, h("b", {}, label), h("div", {className: "photo-name", title: file.name}, file.name),
+        label === "Back" && h("button", {type: "button", className: "small ghost", ariaLabel: "Remove back for card " + (index + 1),
+          onclick: () => setPhotos(photos.map((item, i) => i === index ? {front: item.front} : item))}, "Remove back")));
+  }
+
+  $("photo-list").replaceChildren(...photos.map(({front, back}, index) =>
+    h("div", {className: "photo-row"}, side(front, index, "Front"), side(back, index, "Back"),
+      h("div", {className: "photo-tools"},
+        back && h("button", {type: "button", className: "small", ariaLabel: "Swap sides of card " + (index + 1),
+          onclick: () => setPhotos(photos.map((item, i) => i === index ? {front: back, back: front} : item))}, "Swap"),
+        h("button", {type: "button", className: "small ghost", ariaLabel: "Remove card " + (index + 1),
+          onclick: () => setPhotos(photos.filter((_, i) => i !== index))}, "Remove")))));
+  gateIntake();
+}
+
+function addFronts(files) {
+  if (files.length && !$("choose-photos").disabled) setPhotos(photos.concat(Array.from(files, front => ({front}))));
+}
+
+function readPhoto(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("Could not read “" + file.name + "”. Choose the file again."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadPhotos(batch) {
+  // Retrying the same selection after a lost response must not create another copy.
+  if (!uploadKey || uploadKey.batch !== batch) {
+    const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
+    uploadKey = {batch, id};
+  }
+  const cards = await Promise.all(photos.map(async item => ({
+    front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
+  })));
+  return api("/api/upload", {batch, cards, upload_id: uploadKey.id, preserve_sides: true});
+}
+
+function finishPhotos(job) {
+  if (uploadKey && job?.upload_id === uploadKey.id && (job.already_added || job.state === "done")) setPhotos([]);
+}
+
+async function addCards(source) {
+  if (disconnected() || busy("scan") || submitting || (source === "photos" && !photos.length)) return;
+  if (!validateBox()) { $("batch").focus(); return; }
+  const batch = $("batch").value.trim(), folder = $("folder").value.trim();
+  if (source === "folder" && !folder) {
+    addError("Enter a folder path or choose Photos to pick files on this device.");
+    $("folder").setAttribute("aria-invalid", "true");
+    $("folder").focus();
+    return;
+  }
+  addError("");
+  submitting = true;
+  gateIntake();
+  try {
+    const options = {batch, single_sided: $("single").checked, second_look: $("second").checked};
+    let job;
+    if (source === "photos") {
+      job = await uploadPhotos(batch);
+      finishPhotos(job);
+    } else if (source === "folder") {
+      job = await api("/api/import", {...options, folder});
+      store("folder", folder);
+    } else {
+      job = await api("/api/scan", {...options, resolution: Number($("resolution").value),
+        device: $("device").value || undefined, full_area: $("fullarea").checked, flip: $("flip").checked});
+      store("resolution", $("resolution").value);
+      store("device", $("device").value);
+    }
+    store("batch", batch);
+    store("source", source);
+    if (source !== "photos" && options.second_look) { $("second").checked = false; updateScanMode(); }
+    if (job.already_added) {
+      toast("These photos are already in your library.");
+      if (job.card_ids?.length) await openAdded(job.card_ids);
+      else await refresh();
+    } else {
+      trackJob(job);
+      $("activity").scrollIntoView({block: "nearest"});
+    }
+  } catch (error) {
+    if (source === "folder" && error.message.startsWith("Not a folder")) {
+      addError("Folder not found on the library computer. Check the path or choose Photos for files on this device.");
+      $("folder").setAttribute("aria-invalid", "true");
+      $("folder").focus();
+    } else {
+      addError(error instanceof TypeError && source === "photos"
+        ? "Couldn’t confirm the upload. Try again with the same selection to avoid adding it twice." : error.message);
+    }
+  } finally {
+    submitting = false;
+    gateIntake();
+  }
+}
+
+for (const source of sources) $("source-" + source).onclick = () => chooseSource(source);
+$("batch").addEventListener("input", validateBox);
+$("folder").addEventListener("input", () => addError(""));
+$("choose-photos").onclick = $("more-photos").onclick = () => $("front-files").click();
+$("front-files").onchange = event => { addFronts(event.target.files); event.target.value = ""; };
+$("back-file").onchange = event => {
+  const back = event.target.files[0];
+  if (back && photos.includes(backTarget)) setPhotos(photos.map(item => item === backTarget ? {...item, back} : item));
+  event.target.value = "";
+};
+$("pair-photos").onclick = () => setPhotos(photos.every(item => item.back)
+  ? photos.flatMap(item => [{front: item.front}, {front: item.back}])
+  : photos.filter((_, i) => i % 2 === 0).map((item, i) => ({front: item.front, back: photos[i * 2 + 1].front})));
+$("clear-photos").onclick = () => { setPhotos([]); $("choose-photos").focus(); };
+$("from-photos").ondragover = event => {
+  event.preventDefault();
+  $("from-photos").classList.add("dragging");
+};
+$("from-photos").ondragleave = event => {
+  if (!$("from-photos").contains(event.relatedTarget)) $("from-photos").classList.remove("dragging");
+};
+$("from-photos").ondrop = event => {
+  event.preventDefault();
+  $("from-photos").classList.remove("dragging");
+  addFronts(event.dataTransfer.files);
+};
+$("upload").onclick = () => addCards("photos");
+$("scan").onclick = () => addCards("feeder");
+$("import").onclick = () => addCards("folder");
+$("configure-models").onclick = () => openModelSettings(state.reader?.reachable === false ? "readerurl" : "graderurl");
+$("readercheck").onclick = () => Promise.all([checkReader(false), checkGrader(false)]);
