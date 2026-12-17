@@ -695,6 +695,11 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
     return result, turned, ""
 
 
+def needs_read(row: dict, *, redo: bool = False) -> bool:
+    """Even a partial hand entry belongs to the collector. Do not send or rotate its scans."""
+    return row.get(READ_BY_COLUMN) != BY_HAND and (redo or not (row.get("card_code") or row.get("identify_note")))
+
+
 def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT_MODEL, batch: str | None = None,
                      redo: bool = False, workers: int | None = None,
                      back_rotation: int | None = None, turn_images: bool = True,
@@ -735,8 +740,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     held = identity_drafts.held_ids(library, rows)
     todo = [row for row in rows
             if row["card_id"] not in held and (batch is None or row["batch"] == batch)
-            and (not (row.get("card_code") or row.get("identify_note"))
-                 or (redo and row.get(READ_BY_COLUMN) != BY_HAND))]
+            and needs_read(row, redo=redo)]
     if newest_first:   # (the cards of a load stay in their order)
         todo.sort(key=lambda row: row.get("scanned_at") or "", reverse=True)
 

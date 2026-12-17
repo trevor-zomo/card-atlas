@@ -451,6 +451,22 @@ def test_reading_the_cards_again_leaves_alone_what_was_put_right_by_hand(tmp_pat
     assert read_catalogue(library)[0]["player"] == "TOM SEAVER"
 
 
+@pytest.mark.parametrize("redo", [False, True])
+def test_partial_hand_entry_stays_in_review_and_its_scans_are_not_read(tmp_path, monkeypatch, redo):
+    from card_grading import app_cards
+
+    library, _ = make_library(tmp_path, cards=1)
+    path = library / capture.CATALOGUE_FILE
+    columns, rows = capture.read_catalogue(path)
+    rows[0].update(player="TOM SEAVER", read_by=identify.BY_HAND)
+    capture.write_catalogue(path, columns + [k for k in identify.IDENTITY_COLUMNS if k not in columns], rows)
+    questions = fake_model(monkeypatch)
+    assert not app_cards.is_unread(rows[0]) and app_cards.needs_look(rows[0])
+    assert not identify.identify_library(library, redo=redo)[0]
+    assert not questions
+    assert read_catalogue(library)[0]["player"] == "TOM SEAVER"
+
+
 def test_a_run_can_be_stopped_and_an_image_that_cannot_be_opened_is_the_cards_problem(tmp_path, monkeypatch):
     library, _ = make_library(tmp_path, cards=5)
     fake_model(monkeypatch)

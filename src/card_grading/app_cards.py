@@ -44,8 +44,8 @@ EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "o
 
 
 def is_unread(row: dict) -> bool:
-    """Whether a card has not been read yet: it has no code, and nothing says why it has none."""
-    return not (row.get("card_code") or row.get("identify_note"))
+    """Whether a card still needs its first automatic reading."""
+    return identify.needs_read(row)
 
 
 def load_places(rows: list[dict]) -> dict[str, tuple[int, int]]:
@@ -77,7 +77,7 @@ def worth(row: dict) -> float:
 
 def needs_look(row: dict) -> bool:
     """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
-    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and bool(row.get("identify_note")))
+    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and not is_unread(row))
 
 
 def ladder(row: dict, fee: float) -> list[dict]:
