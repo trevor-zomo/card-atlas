@@ -103,12 +103,19 @@ struct RescanCenterView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                #if os(macOS)
+                HStack {
+                    Text(page.title).font(.title2.bold())
+                    Spacer()
+                    Button("Done") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction)
+                }.padding(.horizontal, 18).padding(.top, 14)
+                #endif
                 Picker("Section", selection: Binding(get: { page.section }, set: { page = $0 })) {
                     Text("Pull list").tag(RescanPage.pull)
                     Text(pending.isEmpty ? "Matches" : "Matches (\(pending.count))").tag(RescanPage.matches)
                     Text("History").tag(RescanPage.history)
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.segmented).labelsHidden()
                 .padding(.horizontal).padding(.vertical, 10)
                 if !store.connectionStatus.isOnline {
                     NoticeBanner(text: "Showing the saved library. Reconnect to save decisions.", tone: .warn)
@@ -129,15 +136,15 @@ struct RescanCenterView: View {
                 .refreshable { await store.refresh() }
             }
             .background(AppColors.pageBackground)
-            .navigationTitle(page.title)
             #if os(iOS)
+            .navigationTitle(page.title)
             .navigationBarTitleDisplayMode(.inline)
-            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
+            #endif
             .onChange(of: page) { _, _ in errorMessage = nil }
             .onChange(of: store.serverURLString) { _, _ in dismiss() }
             .sheet(item: $detail) { context in
@@ -256,7 +263,7 @@ struct RescanCenterView: View {
                     Text(card.physicalLocation).font(.fine).foregroundStyle(AppColors.muted)
                     Text(item.reason).font(.note).fixedSize(horizontal: false, vertical: true)
                     if !item.locations.isEmpty {
-                        Text(item.locations.joined(separator: " · ")).font(.note.weight(.medium))
+                        Text(item.locationSummary).font(.note.weight(.medium))
                             .foregroundStyle(AppColors.accent).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -334,7 +341,7 @@ struct RescanCenterView: View {
                         RescanThumb(card: card, open: open)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(card.copyLabel.isEmpty ? card.cardId : card.copyLabel).font(.heading)
-                            Text(card.physicalLocation).font(.fine).foregroundStyle(AppColors.muted)
+                            Text(card.boxLocation).font(.fine).foregroundStyle(AppColors.muted)
                             Text(card.scanSummary).font(.item.weight(.medium))
                             Text(card.gradeReview?.limiter ?? card.conditionNote).font(.note)
                         }
@@ -358,9 +365,14 @@ extension Card {
         [batch, CardLogic.placeText(self), copyLabel, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    var boxLocation: String {
+        [batch, CardLogic.placeText(self), cardId].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     var scanSummary: String {
         var facts = [String]()
-        if let grade = review.grade, review.source != .scan { facts.append("\(review.source.title) \(grade)") }
+        if !ownGrade.isEmpty { facts.append("Your grade \(ownGrade)") }
+        if !aiGrade.isEmpty { facts.append("AI estimate \(aiGrade)") }
         facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
         if !cornersSeen.isEmpty { facts.append("\(cornersSeen)/4 front corners") }
         if let back = gradeReview?.backCorners { facts.append("\(back)/4 back corners") }

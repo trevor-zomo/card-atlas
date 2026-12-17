@@ -420,7 +420,8 @@ extension AppStore {
         guard let client, !cardIds.isEmpty else { return }
         do {
             let res = try await client.decideDuplicates(cardIds: cardIds, duplicate: duplicate)
-            showToast("\(res.changed) card(s) updated")
+            if let count = res.toConfirm, count > 0 { showToast("\(count) to confirm in Rescan Center") }
+            else { showToast("\(res.changed) card(s) updated") }
             await refresh()
         } catch {
             showToast(error.localizedDescription)

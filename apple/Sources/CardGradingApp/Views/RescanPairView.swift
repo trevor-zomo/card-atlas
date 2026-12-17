@@ -42,7 +42,7 @@ struct RescanPairView: View {
             Picker("Face", selection: $back) {
                 Text("Front").tag(false)
                 Text("Back").tag(true)
-            }.pickerStyle(.segmented)
+            }.pickerStyle(.segmented).labelsHidden()
             HStack(alignment: .top, spacing: 14) {
                 face(original, label: "Original")
                 face(scan, label: "New scan")
@@ -77,6 +77,9 @@ struct RescanPairView: View {
                     CachedCardImage(relativePath: path(card), width: 960, version: store.imageVersions[card.cardId] ?? 0)
                         .id(path(card))
                         .aspectRatio(5 / 7, contentMode: .fit)
+                        #if os(macOS)
+                        .frame(maxHeight: 322)
+                        #endif
                         .clipShape(RoundedRectangle(cornerRadius: 9))
                 }
                 .buttonStyle(.plain)

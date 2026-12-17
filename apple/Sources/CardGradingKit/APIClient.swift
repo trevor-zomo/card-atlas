@@ -23,6 +23,8 @@ private struct ErrorEnvelope: Decodable {
 
 public struct ChangedResponse: Codable, Sendable {
     public let changed: Int
+    public let toConfirm: Int?
+    enum CodingKeys: String, CodingKey { case changed, toConfirm = "to_confirm" }
 }
 
 public struct DeletedResponse: Codable, Sendable {

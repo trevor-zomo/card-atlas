@@ -52,12 +52,13 @@ struct CachedCardImage: View {
             }
         }
         .task(id: taskKey) {
+            // An unavailable comparison face must never keep showing the previous image.
+            image = nil
             guard !relativePath.isEmpty else {
-                image = nil
                 isLoading = false
                 return
             }
-            isLoading = (image == nil)
+            isLoading = true
             let data = await store.loadImageData(
                 relativePath: relativePath,
                 width: width,

@@ -46,6 +46,16 @@ public struct RescanItem: Codable, Sendable, Equatable, Identifiable {
         default: "Check match"
         }
     }
+
+    public var locationSummary: String {
+        let sides = ["front", "back"].compactMap { side -> String? in
+            let names = locations.filter { $0.hasPrefix(side + " ") }.map { String($0.dropFirst(side.count + 1)) }
+            if names.isEmpty { return nil }
+            let allFour = names.count == 4 && names.allSatisfy { $0.hasSuffix(" corner") }
+            return side.capitalized + " · " + (allFour ? "all four corners" : names.joined(separator: ", "))
+        }
+        return sides.isEmpty ? locations.joined(separator: " · ") : sides.joined(separator: " / ")
+    }
 }
 
 public struct PullResult: Decodable, Sendable {

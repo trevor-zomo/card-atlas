@@ -204,9 +204,7 @@ extension AppStore {
             await invalidateCornerImages(cardId: cardId, sides: [side])
             imageVersions[cardId, default: 0] += 1
             replaceCard(updated)
-            if CardLogic.isRescan(updated) || state.cards.contains(where: { $0.sameAs == cardId && CardLogic.isRescan($0) }) {
-                await refresh()
-            }
+            await refresh()
         } catch {
             showToast(error.localizedDescription)
         }
