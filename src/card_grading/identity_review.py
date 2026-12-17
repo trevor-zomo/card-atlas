@@ -39,9 +39,9 @@ def _eligible(row: dict) -> bool:
     return not row.get("card_code") and duplicates.original(row)
 
 
-def _pair_problem(reading: dict) -> str:
+def _pair_problem(reading: dict, size: str = "") -> str:
     """A conflict needs an explicit check even if a checklist entry fits one of the scans."""
-    if reading.get("read_warning") == SIZE_WARNING:
+    if size == "conflict" or reading.get("read_warning") == SIZE_WARNING:
         return SIZE_WARNING
     return match_evidence.face_conflict(reading)
 
@@ -50,15 +50,19 @@ def _warning(reading: dict) -> str:
     return _pair_problem(reading) or reading.get("read_warning") or reading.get("identify_note") or ""
 
 
-def _item(library, row: dict, record: dict) -> dict:
+def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
     reading = record.get("reading") or row
+    # Staged readings already carry the size check. A collector can also search
+    # and confirm a card manually before a reader has ever seen it.
+    if size is None and not record.get("reading"):
+        size = match_evidence.scan_size(library, row)
     status = "waiting"
     if record.get("later"):
         status = "later"
     elif record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND:
         status = "suggested" if record.get("suggestions") and not _warning(reading) else "review"
     return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
-            "check_pair": bool(_pair_problem(reading)),
+            "check_pair": bool(_pair_problem(reading, size or "")),
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
@@ -122,6 +126,23 @@ class _Index:
 @lru_cache(maxsize=2)
 def _index(data: bytes) -> _Index:
     return _Index(data)
+
+
+def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
+    """A connected reader supplies text, not a ranked list. Require an exact local match."""
+    if _warning(reading) or not reading["read_front"] or not reading["read_number"]:
+        return []
+    year, brand, number, name = _key(reading)
+    guide = _index(app.guide()[0]).by_key
+    base = brand.removesuffix(sets.MINI_SET)
+    mini = (year, base + sets.MINI_SET, number, name)
+    if brand.endswith(sets.MINI_SET) and size != "mini":
+        return []
+    if mini in guide and not size:
+        # A photograph cannot distinguish the standard set from its Mini edition.
+        return []
+    match = guide.get(mini if size == "mini" else (year, base, number, name))
+    return [{field: match[field] for field in CODE_FIELDS}] if match else []
 
 
 def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, query: str) -> list[dict]:
@@ -222,17 +243,20 @@ def detail(app, card_id: str, query: str = "") -> dict:
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
-    return _item(app.library, row, record) | {
+    return _item(app.library, row, record, size) | {
         "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
         "warning": warning or "", "source": record.get("source", ""), "facts": match_evidence.facts(reading),
         "front_rotation": record.get("front_rotation", 0), "back_rotation": record.get("back_rotation", 0)}
 
 
-def _record(library, row: dict, reading: dict, source: str, suggestions: list, rotations: tuple = (0, 0)) -> dict:
+def _record(app, row: dict, reading: dict, source: str, suggestions: list | None, rotations: tuple = (0, 0)) -> dict:
     fields = {k: " ".join(str(reading.get(k) or "").split())[:200] for k in READ_FIELDS}
-    if match_evidence.scan_size(library, row) == "conflict":
+    size = match_evidence.scan_size(app.library, row)
+    if size == "conflict":
         fields["read_warning"] = SIZE_WARNING
-    return {"signature": identity_drafts.signature(library, row), "reading": fields, "source": source,
+    if suggestions is None:
+        suggestions = _reader_suggestions(app, fields, size)
+    return {"signature": identity_drafts.signature(app.library, row), "reading": fields, "source": source,
             "suggestions": suggestions, "front_rotation": rotations[0], "back_rotation": rotations[1]}
 
 
@@ -256,7 +280,7 @@ def _stage(app, options: dict, row: dict) -> dict:
         raise ApiError("Check the scan orientation.")
     observed = reading | {"read_front": proof.get("front"), "read_back": proof.get("back"),
                           "read_number": proof.get("number"), "read_warning": proof.get("warning")}
-    return _record(app.library, row, observed, "Apple Vision", candidates, angles)
+    return _record(app, row, observed, "Apple Vision", candidates, angles)
 
 
 def decide(app, options: dict) -> dict:
@@ -272,7 +296,8 @@ def decide(app, options: dict) -> dict:
         elif action in ("later", "resume"):
             record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
         elif action == "confirm":
-            if _pair_problem(record.get("reading") or row) and options.get("checked_pair") is not True:
+            size = match_evidence.scan_size(app.library, row)
+            if _pair_problem(record.get("reading") or row, size) and options.get("checked_pair") is not True:
                 raise ApiError("Check that both scans belong to this physical card before confirming.")
             fields = options.get("fields")
             if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
@@ -366,7 +391,7 @@ def read_missing(app, options: dict) -> dict:
                     kept += 1
                 else:
                     angles = tuple((-(angle or 0)) % 360 for angle in found.get(key, (0, 0)))
-                    draft = _record(app.library, now, reading, "Card reader", [], angles)
+                    draft = _record(app, now, reading, "Card reader", None, angles)
                     catalogue.commit_review(app.library, lambda db, k=key, d=draft: identity_drafts.store(db, k, d))
                     kept += 1
             job.at(STEP_READ, index + 1, len(todo))

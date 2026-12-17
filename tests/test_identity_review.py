@@ -69,6 +69,7 @@ def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace
     assert calls == ["A"]
     assert (api.library / "cards.csv").read_bytes() == original
     detail = review.detail(app.CardApp(api.library), "A")
+    assert detail["status"] == "suggested"
     assert detail["front_rotation"] == 270 and detail["back_rotation"] == 180
     assert detail["box_hint"]["count"] == 7
     assert detail["size"] == "mini"
@@ -89,6 +90,53 @@ def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace
     assert catalogue._read_csv_raw(api.library / "cards.csv") == app.read_catalogue(api.library)
     with pytest.raises(app.ApiError, match="changed"):
         action(api, detail, "confirm", fields=CARD)
+
+
+@pytest.mark.parametrize(("change", "status"), [
+    ("measured-mini", "suggested"), ("photo", "review"), ("wrong-name", "review"), ("wrong-number", "review"),
+    ("no-front", "review"), ("different-names", "review"), ("different-size", "review"),
+])
+def test_connected_reader_only_suggests_a_verified_checklist_match(workspace, monkeypatch, change, status):
+    api = workspace
+    reading = CARD | dict(brand="TOPPS", read_front="PETE ROSE", read_number="320")
+    if change == "photo":
+        columns, rows = app.read_catalogue(api.library)
+        next(r for r in rows if r["card_id"] == "A")["capture_source"] = "photo"
+        app.write_catalogue(api.library, columns, rows)
+    elif change == "wrong-name":
+        reading.update(player="OTHER PLAYER", read_front="OTHER PLAYER")
+    elif change == "wrong-number":
+        reading.update(card_number="1", read_number="1")
+    elif change == "no-front":
+        reading.update(read_front="")
+    elif change == "different-names":
+        reading.update(read_back="HANK AARON")
+    elif change == "different-size":
+        Image.new("RGB", (750, 1050)).save(api.library / "back.jpg", dpi=(300, 300))
+    monkeypatch.setattr(identify, "_identify_row", lambda *a, **kw: (reading, False, ""))
+    before = (api.library / "cards.csv").read_bytes()
+    review.read_missing(api, {"card_id": "A"})
+    wait(api)
+    shown = review.detail(api, "A")
+    assert shown["status"] == status
+    assert shown["check_pair"] == (change in {"different-size", "different-names"})
+    assert next(i for i in api.state()["identity_queue"]["items"] if i["card_id"] == "A")["status"] == status
+    if status == "suggested":
+        assert shown["candidates"][0]["brand"] == "TOPPS MINI"
+        assert "Measured size matches" in shown["candidates"][0]["reasons"]
+    assert before == (api.library / "cards.csv").read_bytes()
+
+
+def test_manual_confirmation_checks_face_sizes_even_before_reading(workspace):
+    api = workspace
+    Image.new("RGB", (750, 1050)).save(api.library / "back.jpg", dpi=(300, 300))
+    shown = review.detail(api, "A")
+    assert shown["check_pair"] and shown["warning"] == review.SIZE_WARNING
+    queued = next(i for i in api.state()["identity_queue"]["items"] if i["card_id"] == "A")
+    assert all(shown[field] == value for field, value in queued.items())
+    with pytest.raises(app.ApiError, match="physical card"):
+        action(api, shown, "confirm", fields=CARD)
+    assert action(api, shown, "confirm", fields=CARD, checked_pair=True)["confirmed"]
 
 
 def test_a_checklist_does_not_offer_the_first_name_printed_on_it(workspace):
