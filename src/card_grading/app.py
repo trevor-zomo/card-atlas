@@ -298,6 +298,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "library": str(self.library.resolve()),
             "cards": cards,
             "rescan_center": rescan_center.center(rows, cards, records),
+            "guided_rescans": True,
             "rescan_session": guided.view(self.library, rows),
             "identity_queue": identity_review.queue(self.library, rows, cards),
             "settings": settings,

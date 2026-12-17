@@ -407,6 +407,7 @@ struct ZoomableImageSheet: View {
     let version: Int
     let geometry: CardInspectGeometry?
     let initialShowOverlay: Bool
+    let rotation: Int
 
     @State private var scale: CGFloat = 1.0
     @State private var baseScale: CGFloat = 1.0
@@ -417,13 +418,15 @@ struct ZoomableImageSheet: View {
         title: String,
         version: Int,
         geometry: CardInspectGeometry?,
-        initialShowOverlay: Bool
+        initialShowOverlay: Bool,
+        rotation: Int = 0
     ) {
         self.relativePath = relativePath
         self.title = title
         self.version = version
         self.geometry = geometry
         self.initialShowOverlay = initialShowOverlay
+        self.rotation = rotation
         _showOverlay = State(initialValue: initialShowOverlay)
     }
 
@@ -453,6 +456,7 @@ struct ZoomableImageSheet: View {
                         )
                     }
                 }
+                .rotationEffect(.degrees(Double(rotation)))
                 .scaleEffect(scale)
                 .gesture(
                     MagnifyGesture()

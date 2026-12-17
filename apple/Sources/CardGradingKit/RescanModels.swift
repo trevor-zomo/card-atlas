@@ -1,7 +1,8 @@
 import Foundation
 
 /// The original chosen by the collector, frozen before capture and retained through offline retries.
-public struct RescanTarget: Codable, Sendable, Equatable {
+public struct RescanTarget: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { step ?? cardID }
     public let cardID: String
     public let batch: String
     public let code: String

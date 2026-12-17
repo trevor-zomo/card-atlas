@@ -1,0 +1,352 @@
+import CardGradingKit
+import SwiftUI
+
+#if os(macOS)
+import AppKit
+import UniformTypeIdentifiers
+#endif
+
+struct SessionLaunch: View {
+    @EnvironmentObject private var store: AppStore
+    let items: [RescanItem]
+    let navigate: (RescanPage) -> Void
+    @State private var starting = false
+    @State private var error: String?
+
+    var body: some View {
+        let urgent = items.filter { $0.priority == 0 }
+        SectionCard(padding: 14) {
+            if let session = store.state.rescanSession, session.current != nil {
+                Text("Guided rescan · \(session.done) of \(session.total) done").font(.heading)
+                Button("Resume session") { navigate(.session) }.buttonStyle(.primary)
+            } else {
+                Text("Guided rescan").font(.heading)
+                Text("One card at a time. Your place is saved.").font(.note).foregroundStyle(AppColors.muted)
+                FlowLayout(spacing: 8) {
+                    if !urgent.isEmpty {
+                        Button("Start with \(urgent.count) urgent") { start(urgent) }.buttonStyle(.primary)
+                    }
+                    if items.count > urgent.count {
+                        Button("Start \(Activity.cards(items.count))") { start(items) }
+                            .buttonStyle(urgent.isEmpty ? AppButtonStyle.primary : .tonal)
+                    }
+                    if starting { ProgressView().controlSize(.small) }
+                }
+                .disabled(starting || !store.connectionStatus.isOnline || store.isScanLaneBusy)
+                if store.state.rescanSession != nil {
+                    Button("See results") { navigate(.session) }.buttonStyle(.tonal)
+                }
+            }
+            if let error { NoticeBanner(text: error, tone: .alert) }
+        }
+    }
+
+    private func start(_ entries: [RescanItem]) {
+        guard !starting, let client = store.client else { return }
+        starting = true
+        Task {
+            defer { starting = false }
+            do {
+                try await client.changeSession(.start, cardIDs: entries.map(\.cardID))
+                await store.refresh()
+                navigate(.session)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+struct GuidedSessionView: View {
+    @EnvironmentObject private var store: AppStore
+    let session: RescanSession
+    let open: (Card) -> Void
+    let edit: (Card) -> Void
+    let navigate: (RescanPage) -> Void
+    @State private var busy = false
+    @State private var ending = false
+    @State private var photoTarget: RescanTarget?
+    @State private var error: String?
+    @State private var startedJob: Int?
+
+    private var busyJob: JobStatus? {
+        [store.jobs.scan, store.jobs.work].compactMap { $0 }.first { $0.isRunning }
+    }
+    private var canSave: Bool {
+        store.connectionStatus.isOnline && !busy && busyJob == nil && !store.isReadingOnDevice
+    }
+    private var waiting: QueuedCapture? {
+        store.waitingCaptures.first { $0.rescanTarget?.step == session.step && $0.rescanTarget?.library == store.state.library }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ProgressView(value: Double(session.done), total: Double(max(session.total, 1))) {
+                Text(session.current == nil ? "Session results" : "Card \(session.done + 1) of \(session.total)")
+                    .font(.heading)
+            }.tint(AppColors.accent)
+            Text("\(session.accepted) accepted · \(session.aside) set aside · \(session.skipped) skipped")
+                .font(.note).foregroundStyle(AppColors.muted)
+            if let error { NoticeBanner(text: error, tone: .alert) }
+            if let job = busyJob {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(job.latestLogLine.isEmpty ? job.name : job.latestLogLine).font(.note)
+                    if job.cancellable {
+                        Spacer()
+                        Button("Stop") { Task { await store.cancelJob(in: job.lane == "scan" ? .scan : .work) } }
+                            .buttonStyle(.tonal)
+                    }
+                }
+            } else if let job = [store.jobs.scan, store.jobs.work].compactMap({ $0 }).first(where: { $0.number == startedJob }),
+                      job.isFailed || job.finishedWithProblem {
+                NoticeBanner(text: job.problem.isEmpty ? job.message : job.problem, tone: .alert)
+            }
+            if let item = session.current { request(item) }
+            else { summary }
+        }
+        .sheet(item: $photoTarget) { target in
+            #if os(iOS)
+            CardCaptureSheet(sessionTarget: target)
+            #else
+            SessionPhotoPair(target: target)
+            #endif
+        }
+        .confirmationDialog("End this session?", isPresented: $ending, titleVisibility: .visible) {
+            Button("End session") { decide(.end) }
+            Button("Keep going", role: .cancel) {}
+        } message: {
+            Text("Cards you haven’t reached stay in the pull list. Use Done to pause instead.")
+        }
+    }
+
+    private func request(_ item: RescanSession.Request) -> some View {
+        let original = store.card(withId: item.cardID)
+        let scan = item.scanID.flatMap { store.card(withId: $0) }
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionCard(padding: 16) {
+                if let original {
+                    HStack(alignment: .center, spacing: 14) {
+                        RescanThumb(card: original, open: open)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(original.rescanTitle).font(.heading)
+                            let set = SetInventory.title(year: original.year, brand: original.brand)
+                            if !set.isEmpty { Text(set).font(.item) }
+                            Text(original.physicalLocation).font(.note).foregroundStyle(AppColors.muted)
+                        }
+                    }
+                } else { Text(item.cardID).font(.heading) }
+                Text(item.reason).font(.reading)
+                if !item.locations.isEmpty {
+                    Text(RescanItem.locationSummary(item.locations)).font(.item.weight(.medium)).foregroundStyle(AppColors.accent)
+                }
+                HStack(alignment: .top) {
+                    coverage("Saved", item.old, item.oldFront, item.oldBack)
+                    if item.phase == .result { coverage("Combined", item.new, item.front, item.back) }
+                }
+            }
+            SectionCard(padding: 16) {
+                Text(phaseTitle(item)).font(.heading)
+                Text(item.message).font(.reading)
+                if item.ok == false, let missing = item.missing, !missing.isEmpty {
+                    Text("Still missing · " + RescanItem.locationSummary(missing)).font(.note).foregroundStyle(AppColors.muted)
+                }
+                if let waiting {
+                    NoticeBanner(text: waiting.failure.isEmpty ? "Both photos are saved on this device and waiting to upload."
+                        : waiting.failure, tone: waiting.failure.isEmpty ? .neutral : .warn)
+                } else if item.phase == .ready, let original {
+                    capture(original)
+                }
+                FlowLayout(spacing: 8) {
+                    if item.phase == .identify, let scan {
+                        Button("Read on \(store.deviceReaderName)") {
+                            perform {
+                                if !(await store.readCardOnDevice(scan.cardId)) {
+                                    error = store.toastMessage ?? "Check the card details or use the library reader."
+                                }
+                            }
+                        }.buttonStyle(.primary).disabled(!canSave)
+                        Button("Use library reader") {
+                            perform {
+                                try await store.readMissingIdentities(cardID: scan.cardId)
+                                startedJob = store.jobs.work?.number
+                            }
+                        }.buttonStyle(.tonal).disabled(!canSave)
+                        Button("Enter details") { edit(scan) }.buttonStyle(.tonal).disabled(!canSave)
+                    }
+                    if item.ok == true {
+                        Button("Accept & continue") { decide(.accept) }.buttonStyle(.primary).disabled(!canSave)
+                    }
+                    if let scan {
+                        Button("Compare scans") { navigate(.pair(scan.cardId)) }
+                            .buttonStyle(item.phase == .compare ? AppButtonStyle.primary : .tonal)
+                    }
+                    if item.phase == .multiple {
+                        Button("Check matches") { navigate(.matches) }.buttonStyle(.primary)
+                    }
+                    if item.phase != .ready && item.phase != .changed {
+                        Button("Scan again") { decide(.retry) }
+                            .buttonStyle(item.ok == false ? AppButtonStyle.primary : .tonal).disabled(!canSave)
+                    }
+                    if busy { ProgressView().controlSize(.small) }
+                }
+            }
+            FlowLayout(spacing: 8) {
+                Button("Skip") { decide(.skip) }
+                Button("Set aside") { decide(.aside) }
+                Button("End session") { ending = true }
+            }.buttonStyle(.tonal).disabled(!canSave || waiting?.failure.isEmpty == true)
+            Text("Done pauses the session. Resume on any connected device.").font(.note).foregroundStyle(AppColors.muted)
+        }
+    }
+
+    private func capture(_ card: Card) -> some View {
+        let target = RescanTarget(card, library: store.state.library, step: session.step)
+        return FlowLayout(spacing: 8) {
+            if store.scannerAvailable {
+                Button("Scan at 600 dpi") {
+                    perform {
+                        try await store.scanSessionCard(card, step: session.step)
+                        startedJob = store.jobs.scan?.number
+                    }
+                }.buttonStyle(.primary).disabled(!canSave)
+            }
+            #if os(iOS)
+            Button("Camera or Photos") { photoTarget = target }
+                .buttonStyle(store.scannerAvailable ? AppButtonStyle.tonal : .primary)
+            #else
+            Button("Choose photos") { photoTarget = target }.buttonStyle(.tonal)
+            Button("Import folder") {
+                if let path = pickFolderMac(title: "Select the front and back of \(card.rescanTitle)") {
+                    perform {
+                        try await store.importSessionFolder(path, target: target)
+                        startedJob = store.jobs.scan?.number
+                    }
+                }
+            }.buttonStyle(.tonal)
+            #endif
+        }.disabled(busy || store.isScanLaneBusy || store.isPreparingFolder)
+    }
+
+    private func coverage(_ label: String, _ limit: Int?, _ front: String?, _ back: String?) -> some View {
+        func count(_ value: String?) -> String { if let value, !value.isEmpty { return value + "/4" }; return "—" }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.note).foregroundStyle(AppColors.muted)
+            Text(limit.map { "Scan limit \($0)" } ?? "No limit measured").font(.item.weight(.semibold))
+            Text("Front \(count(front)) · Back \(count(back))").font(.note)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .padding(11).background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func phaseTitle(_ item: RescanSession.Request) -> String {
+        switch item.phase {
+        case .ready: "Load this card only"
+        case .identify: "Check the new scan"
+        case .compare: "Confirm the copy"
+        case .changed: "Original changed"
+        case .separate: "Scans kept separate"
+        case .multiple: "More than one card arrived"
+        case .result: item.ok == true ? "Requested areas visible" : "Keep the saved measurements"
+        }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("\(session.retries) retries · \(session.total - session.done) left in the pull list").font(.note)
+            FlowLayout(spacing: 8) {
+                Button("Back to pull list") { decide(.close) }.buttonStyle(.primary).disabled(!canSave)
+                Button("Measurement history") { navigate(.history) }.buttonStyle(.tonal)
+            }
+            ForEach(session.outcomes) { outcome in
+                HStack {
+                    let card = store.card(withId: outcome.cardID)
+                    VStack(alignment: .leading) {
+                        Text(card?.rescanTitle ?? outcome.cardID).font(.item.weight(.semibold))
+                        Text(outcome.cardID).font(.note).foregroundStyle(AppColors.muted)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing) {
+                        Text(outcome.action == "accept" ? "Accepted" : outcome.action == "aside" ? "Set aside" : "Skipped")
+                        if outcome.action == "accept", let old = outcome.old, let new = outcome.new {
+                            Text("Limit \(old) → \(new)").font(.note)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func decide(_ action: RescanAction) {
+        guard canSave, let client = store.client else { return }
+        perform {
+            try await client.changeSession(action, version: session.version)
+            await store.refresh()
+            if action == .close { navigate(.pull) }
+        }
+    }
+}
+
+#if os(macOS)
+private struct SessionPhotoPair: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let target: RescanTarget
+    @State private var front: Data?
+    @State private var back: Data?
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Photos for \(target.cardID)").font(.heading)
+            HStack(spacing: 12) { choose("Front", $front); choose("Back", $back) }
+            if let error { NoticeBanner(text: error, tone: .alert) }
+            HStack {
+                Button("Cancel") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Save both photos") {
+                    guard let front, let back else { return }
+                    saving = true
+                    Task {
+                        if await store.keepCapture(batch: target.batch, cards: [CapturedCard(front: front, back: back)],
+                                                   singleSided: false, secondLook: true, sessionTarget: target) {
+                            dismiss()
+                        } else { error = store.toastMessage ?? "The photos could not be saved." }
+                        saving = false
+                    }
+                }.buttonStyle(.primary).disabled(front == nil || back == nil || saving)
+            }
+        }.padding(20).frame(width: 520)
+    }
+
+    private func choose(_ side: String, _ photo: Binding<Data?>) -> some View {
+        Button {
+            let panel = NSOpenPanel()
+            panel.title = "Select the \(side.lowercased()) of \(target.cardID)"
+            panel.allowedContentTypes = [.jpeg, .png, .heic, .tiff]
+            if panel.runModal() == .OK, let url = panel.url {
+                guard let data = ScanFolder.jpegData(from: url) else { error = "Choose a readable image."; return }
+                photo.wrappedValue = data
+                error = nil
+            }
+        } label: {
+            VStack {
+                if let data = photo.wrappedValue, let image = NSImage(data: data) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                } else { Image(systemName: "photo.badge.plus").font(.title) }
+                Text(side)
+            }.frame(maxWidth: .infinity).frame(height: 245).padding(12)
+                .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(.plain).disabled(saving)
+    }
+}
+#endif

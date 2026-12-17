@@ -13,7 +13,8 @@ struct HomeView: View {
                     firstCard
                 } else {
                     portfolioHeroCard
-                    if store.state.rescanCenter?.isEmpty == false { RescanCenterLink() }
+                    if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
+                    if store.state.identityQueue?.items.isEmpty == false { IdentityReviewLink() }
                     gradingFunnelSection
                     setsAndBoxesSection
                 }

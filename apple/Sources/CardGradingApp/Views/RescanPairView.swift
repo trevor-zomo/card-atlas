@@ -8,14 +8,24 @@ struct RescanPairView: View {
     let open: (Card) -> Void
     let edit: (Card) -> Void
     let navigate: (RescanPage) -> Void
+    var compareCopies = false
     @State private var selection = ""
     @State private var back = false
     @State private var saving = false
     @State private var errorMessage: String?
     @State private var enlarged: Card?
+    @State private var region = ""
+    @State private var turnedFaces = Set<String>()
 
     private var linked: Bool { scan.duplicate == "rescan" }
+    private var side: String { back ? "back" : "front" }
+    private var inSession: Bool { store.state.rescanSession?.current?.scanID == scan.cardId }
     private var originals: [Card] {
+        if compareCopies {
+            return store.keptCards.filter {
+                !scan.cardCode.isEmpty && $0.cardCode == scan.cardCode && $0.cardId != scan.cardId
+            }
+        }
         let preferred = item?.targetID ?? scan.sameAs
         let ids = [preferred] + (item?.candidates ?? []).filter { $0 != preferred }
         return ids.filter { !$0.isEmpty }.compactMap { store.card(withId: $0) }
@@ -28,10 +38,20 @@ struct RescanPairView: View {
         let original = choices.first(where: { $0.cardId == selection }) ?? choices.first
         let eligible = original.map { item?.candidates.contains($0.cardId) == true } ?? false
         VStack(alignment: .leading, spacing: 14) {
-            Button("All matches") { navigate(.matches) }.buttonStyle(.tonal)
-            Text(linked ? "These scans are linked to one card. Select an image to enlarge it."
+            if inSession {
+                Button("Back to session") { navigate(.session) }.buttonStyle(.tonal)
+            } else if compareCopies {
+                Button("All copies") { navigate(.copies(scan.cardId)) }.buttonStyle(.tonal)
+            } else {
+                Button("All matches") { navigate(.matches) }.buttonStyle(.tonal)
+            }
+            Text(compareCopies ? "Compare wear and print marks on these separate copies." :
+                 linked ? "These scans are linked to one card. Select an image to enlarge it."
                  : item?.reason ?? "Check the front and back before combining measurements.")
                 .font(.reading)
+            if let facts = item?.facts, !facts.isEmpty {
+                Text(facts.joined(separator: " · ")).font(.note).foregroundStyle(AppColors.muted)
+            }
             if choices.count > 1 {
                 Picker("Original copy", selection: Binding(get: { original?.cardId ?? "" }, set: { selection = $0 })) {
                     ForEach(choices) { card in
@@ -43,12 +63,24 @@ struct RescanPairView: View {
                 Text("Front").tag(false)
                 Text("Back").tag(true)
             }.pickerStyle(.segmented).labelsHidden()
+            FlowLayout(spacing: 10) {
+                Picker("Area", selection: $region) {
+                    Text("Whole card").tag("")
+                    ForEach(CornerPosition.allCases) { corner in
+                        Text("\(corner.label) corner").tag(corner.rawValue)
+                    }
+                    Text("Print detail").tag("detail")
+                }.pickerStyle(.menu).labelsHidden()
+                Button(turnedFaces.contains(side) ? "Reset right image" : "Turn right image") {
+                    if !turnedFaces.insert(side).inserted { turnedFaces.remove(side) }
+                }.buttonStyle(.tonal)
+            }
             HStack(alignment: .top, spacing: 14) {
-                face(original, label: "Original")
-                face(scan, label: "New scan")
+                face(original, label: compareCopies ? original?.copyLabel ?? "Copy" : "Original")
+                face(scan, label: compareCopies ? scan.copyLabel : "New scan")
             }
             if let errorMessage { NoticeBanner(text: errorMessage, tone: .alert) }
-            if !linked {
+            if !linked && !compareCopies {
                 FlowLayout(spacing: 10) {
                     if eligible, let original {
                         Button("Confirm same copy") { Task { await resolve(original) } }.buttonStyle(.primary)
@@ -65,7 +97,8 @@ struct RescanPairView: View {
         }
         .sheet(item: $enlarged) { card in
             ZoomableImageSheet(relativePath: path(card), title: "\(card.rescanTitle) · \(card.cardId)",
-                               version: store.imageVersions[card.cardId] ?? 0, geometry: nil, initialShowOverlay: false)
+                               version: store.imageVersions[card.cardId] ?? 0, geometry: nil, initialShowOverlay: false,
+                               rotation: card.cardId == scan.cardId && turnedFaces.contains(side) ? 180 : 0)
         }
     }
 
@@ -73,9 +106,10 @@ struct RescanPairView: View {
         VStack(spacing: 8) {
             Text(label).font(.heading)
             if let card {
+                let rotated = card.cardId == scan.cardId && turnedFaces.contains(side)
                 Button { enlarged = card } label: {
-                    CachedCardImage(relativePath: path(card), width: 960, version: store.imageVersions[card.cardId] ?? 0)
-                        .id(path(card))
+                    comparisonImage(card, turned: rotated)
+                        .rotationEffect(.degrees(rotated ? 180 : 0))
                         .aspectRatio(5 / 7, contentMode: .fit)
                         #if os(macOS)
                         .frame(maxHeight: 322)
@@ -89,8 +123,9 @@ struct RescanPairView: View {
                 let setName = SetInventory.title(year: card.year, brand: card.brand)
                 Text(setName.isEmpty ? "Set unknown" : setName).font(.note.weight(.medium))
                 Text(card.cardId).font(.fine).textSelection(.enabled)
-                if !card.copyLabel.isEmpty { Text(card.copyLabel).font(.note).foregroundStyle(AppColors.accent) }
+                if !compareCopies && !card.copyLabel.isEmpty { Text(card.copyLabel).font(.note).foregroundStyle(AppColors.accent) }
                 Text(card.scanSummary).font(.note).foregroundStyle(AppColors.muted)
+                if !back { metrics(card, turned: rotated) }
                 Button("Open card") { open(card) }.buttonStyle(.tonal)
             } else {
                 Text("No matching original").font(.note).foregroundStyle(AppColors.muted)
@@ -100,14 +135,42 @@ struct RescanPairView: View {
         .frame(maxWidth: .infinity)
     }
 
+    @ViewBuilder private func comparisonImage(_ card: Card, turned: Bool) -> some View {
+        let version = store.imageVersions[card.cardId] ?? 0
+        if let corner = CornerPosition(rawValue: region) {
+            let opposite: [CornerPosition: CornerPosition] = [.tl: .br, .tr: .bl, .bl: .tr, .br: .tl]
+            CachedCornerImage(cardId: card.cardId, side: side, corner: turned ? opposite[corner] ?? corner : corner,
+                              version: version, contentMode: .fit)
+                .id("\(card.cardId)-\(side)-\(region)-\(turned)")
+        } else {
+            CachedCardImage(relativePath: path(card), width: region == "detail" ? 1600 : 960, version: version)
+                .id(path(card)).scaleEffect(region == "detail" ? 2.8 : 1)
+        }
+    }
+
+    private func metrics(_ card: Card, turned: Bool) -> some View {
+        func ratio(_ value: String) -> String {
+            turned ? value.split(separator: "/").reversed().joined(separator: "/") : value
+        }
+        return VStack(spacing: 3) {
+            if !card.cardSize.isEmpty { Text("\(CardLogic.nice(card.cardSize)) size") }
+            if !card.centeringLeftRight.isEmpty { Text("Left/right \(ratio(card.centeringLeftRight))") }
+            if !card.centeringTopBottom.isEmpty { Text("Top/bottom \(ratio(card.centeringTopBottom))") }
+            if !card.cornerWear.isEmpty { Text("Corner wear \(card.cornerWear) mm") }
+            if let marks = card.borderShare { Text("Border marks \(marks)") }
+        }.font(.note).foregroundStyle(AppColors.muted).monospacedDigit()
+    }
+
     private func resolve(_ card: Card?) async {
         guard !saving, let client = store.client else { return }
         saving = true
+        let fromSession = inSession
         defer { saving = false }
         do {
             let result = try await client.resolveRescan(scan, original: card)
             await store.refresh()
-            if let run = result.runID { navigate(.run(run)) }
+            if fromSession { navigate(.session) }
+            else if let run = result.runID { navigate(.run(run)) }
             else { navigate(.matches); store.showToast("Saved as a separate card.") }
         } catch { errorMessage = error.localizedDescription }
     }

@@ -17,6 +17,8 @@ struct CapturedCardPair: Identifiable {
 struct CardCaptureSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    var sessionTarget: RescanTarget? = nil
+    private var target: RescanTarget? { sessionTarget ?? store.preparedTarget }
 
     @State private var batch: String = ""
     @State private var singleSided: Bool = false
@@ -39,8 +41,9 @@ struct CardCaptureSheet: View {
                     TextField("Box name (e.g. box04)", text: $batch)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(sessionTarget != nil)
                     BoxNameHelp(name: $batch)
-                    if !store.batches.isEmpty {
+                    if sessionTarget == nil, !store.batches.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(store.batches, id: \.self) { existing in
@@ -53,7 +56,7 @@ struct CardCaptureSheet: View {
                     }
                     Toggle("Fronts only", isOn: $singleSided)
                         .tint(AppColors.accentFill)
-                        .disabled(store.preparedTarget != nil)
+                        .disabled(target != nil)
                     if singleSided && pairs.contains(where: { $0.back != nil }) {
                         Text("Back photos won’t be saved. Turn off Fronts only to include them.")
                             .font(.note)
@@ -61,7 +64,8 @@ struct CardCaptureSheet: View {
                     }
                     Toggle("Second look (cards already in the library)", isOn: $secondLook)
                         .tint(AppColors.accentFill)
-                    if let target = store.preparedTarget, secondLook {
+                        .disabled(sessionTarget != nil)
+                    if let target, secondLook {
                         Text("Rescan for \(target.cardID). Select one front and add the back to that card.")
                             .font(.note)
                             .foregroundStyle(pairs.count > 1 ? AppColors.warn : AppColors.muted)
@@ -218,23 +222,24 @@ struct CardCaptureSheet: View {
                         Task { await upload() }
                     }
                     .disabled(pairs.isEmpty || CardLogic.boxNameError(batch) != nil || isUploading || isLoadingPhotos ||
-                              (store.preparedTarget != nil && secondLook && pairs.count != 1))
+                              (target != nil && secondLook && pairs.count != 1) ||
+                              (target?.step != nil && pairs.first?.back == nil))
                 }
             }
             .onAppear {
                 if batch.isEmpty {
-                    batch = store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch
-                    if store.preparedRescanID != nil {
+                    batch = sessionTarget?.batch ?? (store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch)
+                    if target != nil {
                         secondLook = true
                         singleSided = false
                     }
                 }
             }
             .onChange(of: batch) { _, box in
-                if store.preparedRescanID != nil && box != store.scanBatch { secondLook = false }
+                if sessionTarget == nil && store.preparedRescanID != nil && box != store.scanBatch { secondLook = false }
             }
             .onChange(of: secondLook) { _, enabled in
-                if !enabled && store.preparedTarget != nil { store.scanSecondLook = false }
+                if sessionTarget == nil && !enabled && store.preparedTarget != nil { store.scanSecondLook = false }
             }
             .photosPicker(isPresented: $showBackPicker, selection: $backPickerItem, matching: .images)
             .onChange(of: backPickerItem) { _, item in
@@ -324,7 +329,8 @@ struct CardCaptureSheet: View {
             batch: batch,
             cards: cards,
             singleSided: singleSided,
-            secondLook: secondLook
+            secondLook: secondLook,
+            sessionTarget: sessionTarget
         )
         if kept {
             dismiss()

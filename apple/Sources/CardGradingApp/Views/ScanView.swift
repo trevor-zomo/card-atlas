@@ -31,7 +31,7 @@ struct ScanView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
-                if store.state.rescanCenter?.isEmpty == false { RescanCenterLink() }
+                if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
                 if store.state.staleMeasurements > 0 {
                     staleMeasurementsNotice
                 }

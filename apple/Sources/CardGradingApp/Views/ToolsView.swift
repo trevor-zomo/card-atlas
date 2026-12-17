@@ -43,6 +43,7 @@ struct ToolsView: View {
                 #endif
 
                 group("Label & score", note: "What happens to every card after it is scanned.") {
+                    if store.state.identityQueue != nil && !store.state.cards.isEmpty { IdentityReviewLink() }
                     if !store.state.cards.isEmpty { RescanCenterLink(showHistory: true) }
                     pipelinePanel
                 }

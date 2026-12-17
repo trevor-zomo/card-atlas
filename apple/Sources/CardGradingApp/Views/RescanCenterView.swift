@@ -2,12 +2,12 @@ import CardGradingKit
 import SwiftUI
 
 enum RescanPage: Hashable, Identifiable {
-    case pull, matches, history, pair(String), copies(String), preview(MeasurementScope), run(String)
+    case pull, session, matches, history, pair(String), copies(String), compareCopies(String), preview(MeasurementScope), run(String)
 
     var id: Self { self }
     var section: Self {
         switch self {
-        case .pair, .copies: .matches
+        case .pair, .copies, .compareCopies: .matches
         case .preview, .run: .history
         default: self
         }
@@ -16,7 +16,7 @@ enum RescanPage: Hashable, Identifiable {
     var title: String {
         switch self {
         case .pair: "Compare scans"
-        case .copies: "Physical copies"
+        case .copies, .compareCopies: "Physical copies"
         case .preview: "Measurement preview"
         case .history: "Measurement history"
         case .run: "Review measurements"
@@ -36,19 +36,22 @@ struct RescanCenterLink: View {
         let matches = items.count - pulls.count
         let pulled = pulls.filter(\.pulled).count
         let first = pulls.filter { $0.priority == 0 }.count
+        let sessionNote = store.state.rescanSession.map {
+            $0.current == nil ? "Session results · \($0.done) reviewed" : "Resume · Card \($0.done + 1) of \($0.total)"
+        }
         let note = matches > 0 ? "\(matches) to match · \(pulls.count) to rescan" :
             pulled > 0 ? "\(pulled) of \(pulls.count) pulled" :
             first > 0 ? "\(pulls.count) to check · \(first) first" : "\(pulls.count) to check · Find cards by box"
         SectionCard(padding: 16) {
             Button {
-                page = matches > 0 ? .matches : .pull
+                page = sessionNote != nil ? .session : matches > 0 ? .matches : .pull
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "viewfinder").font(.title2).foregroundStyle(AppColors.accent)
                         .frame(width: 42, height: 42).background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Rescan Center").font(.heading).foregroundStyle(AppColors.ink)
-                        Text(items.isEmpty ? "No cards waiting" : note).font(.note).foregroundStyle(AppColors.muted)
+                        Text(sessionNote ?? (items.isEmpty ? "No cards waiting" : note)).font(.note).foregroundStyle(AppColors.muted)
                     }
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(AppColors.muted)
@@ -112,6 +115,7 @@ struct RescanCenterView: View {
                 #endif
                 Picker("Section", selection: Binding(get: { page.section }, set: { page = $0 })) {
                     Text("Pull list").tag(RescanPage.pull)
+                    if store.state.rescanSession != nil || page == .session { Text("Session").tag(RescanPage.session) }
                     Text(pending.isEmpty ? "Matches" : "Matches (\(pending.count))").tag(RescanPage.matches)
                     Text("History").tag(RescanPage.history)
                 }
@@ -132,7 +136,7 @@ struct RescanCenterView: View {
                     .frame(maxWidth: .infinity)
                     .padding(16)
                 }
-                .id(page)
+                .id(page == .session ? store.state.rescanSession?.step ?? "" : String(describing: page))
                 .refreshable { await store.refresh() }
             }
             .background(AppColors.pageBackground)
@@ -163,8 +167,19 @@ struct RescanCenterView: View {
     @ViewBuilder private var content: some View {
         switch page {
         case .pull: pullList
+        case .session:
+            if let session = store.state.rescanSession {
+                GuidedSessionView(session: session, open: open, edit: { editing = $0 }, navigate: { page = $0 })
+            } else {
+                Button("Return to pull list") { page = .pull }.buttonStyle(.tonal)
+            }
         case .matches: matches
         case .copies(let id): copies(of: id)
+        case .compareCopies(let id):
+            if let card = store.card(withId: id) {
+                RescanPairView(scan: card, item: nil, open: open, edit: { editing = $0 },
+                               navigate: { page = $0 }, compareCopies: true)
+            }
         case .pair(let id):
             if let scan = store.card(withId: id), CardLogic.isRescan(scan) {
                 RescanPairView(scan: scan, item: pending.first { $0.cardID == id }, open: open,
@@ -232,6 +247,9 @@ struct RescanCenterView: View {
             .pickerStyle(.menu).labelsHidden()
             .onChange(of: boxes) { _, available in
                 if !available.contains(box) { box = "" }
+            }
+            if store.state.guidedRescans, !rows.isEmpty || store.state.rescanSession != nil {
+                SessionLaunch(items: rows.map(\.entry)) { page = $0 }
             }
             if rows.isEmpty {
                 ContentUnavailableView(all.isEmpty ? "No cards need a rescan" : "No cards match this filter",
@@ -335,6 +353,9 @@ struct RescanCenterView: View {
         if let chosen = store.card(withId: id), !chosen.cardCode.isEmpty {
             let copies = store.keptCards.filter { $0.cardCode == chosen.cardCode }
             Text("\(chosen.rescanTitle) · \(copies.count) physical cards").font(.heading)
+            if copies.count > 1 {
+                Button("Compare side by side") { page = .compareCopies(id) }.buttonStyle(.tonal)
+            }
             ForEach(copies) { card in
                 SectionCard(padding: 14) {
                     HStack(alignment: .top, spacing: 12) {

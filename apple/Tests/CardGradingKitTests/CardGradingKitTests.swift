@@ -188,6 +188,10 @@ struct CardGradingKitTests {
         """.utf8))
         #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state)) == state)
         #expect(state.rescanSession?.current?.ok == false && state.identityQueue?.confirmed == 4)
+        #expect(state.guidedRescans)
+        let beforeStart = try JSONDecoder().decode(AppState.self, from: Data(#"{"guided_rescans":true}"#.utf8))
+        #expect(beforeStart.guidedRescans && beforeStart.rescanSession == nil)
+        #expect(!AppState.empty.guidedRescans)
         let seen = RequestLog()
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]

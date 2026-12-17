@@ -299,6 +299,32 @@ extension AppStore {
         started(job, in: .work)
     }
 
+    public func importSessionFolder(_ path: String, target: RescanTarget) async throws {
+        guard !isPreparingFolder else { return }
+        isPreparingFolder = true
+        defer { isPreparingFolder = false }
+        let folder = URL(fileURLWithPath: path)
+        let images = try await Task.detached(priority: .userInitiated) {
+            try ScanFolder.read(folder, singleSided: false)
+        }.value
+        guard images.count == 1, images.first?.back != nil else {
+            throw APIError.httpError(412, "Choose a folder with the front and back of this card only.")
+        }
+        guard target.library == state.library, target.step == state.rescanSession?.step else {
+            throw APIError.httpError(412, "The session changed. Check the selected copy before importing.")
+        }
+        if isRemoteServer || !connectionStatus.isOnline {
+            let kept = await keepCapture(batch: target.batch, cards: images, singleSided: false,
+                                         secondLook: true, preserveSides: false, sessionTarget: target)
+            if !kept { throw APIError.httpError(412, toastMessage ?? "The capture could not be saved.") }
+        } else {
+            guard let client else { throw URLError(.notConnectedToInternet) }
+            let job = try await client.startImportFolder(batch: target.batch, folder: path,
+                singleSided: false, secondLook: true, target: target)
+            started(job, in: .scan)
+        }
+    }
+
     public func startScan() async {
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
