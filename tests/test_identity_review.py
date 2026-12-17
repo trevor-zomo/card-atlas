@@ -1,0 +1,183 @@
+"""The identification workspace holds suggestions separately from verified catalogue rows."""
+
+import json
+import threading
+
+import pytest
+from PIL import Image
+
+from card_grading import app, capture, catalogue, identify, prices, sets
+from card_grading import identity_review as review
+
+CARD = dict(year="1975", brand="TOPPS MINI", card_number="320", player="PETE ROSE")
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    for brand in ("Topps", "Topps Mini"):
+        sets.add_set(tmp_path, "1975", brand, ["Pete Rose #320|2.50|4|5", "Hank Aaron #1|5.00|7|8"], "test")
+    for side in ("front", "back"):
+        Image.new("RGB", (680, 950), (80, 42, 12)).save(tmp_path / (side + ".jpg"), dpi=(300, 300))
+    blank = dict(front_file="front.jpg", back_file="back.jpg", dpi="300", card_size="mini", scanned_at="old",
+                 batch="box", status="ok", own_grade="7")
+    known = blank | CARD | {"card_code": "1975-TOPPSMINI-320-ROSE"}
+    rows = [known | {"card_id": str(i)} for i in range(7)]
+    rows += [blank | {"card_id": "A"}, blank | {"card_id": "B", "identify_note": "uncertain", "player": "PETE ROSE"},
+             blank | {"card_id": "C", "read_by": "hand", "player": "OWNER", "identify_note": "partial details"},
+             blank | {"card_id": "D", "batch": "other", "price_ungraded": "28.43", "price_product": prices.BY_HAND},
+             blank | {"card_id": "E", "second_look": "review", "batch": "other"}]
+    app.write_catalogue(tmp_path, [], rows)
+    api = app.CardApp(tmp_path)
+    monkeypatch.setattr(api, "reader_state", lambda **kw: dict(reachable=True))
+    monkeypatch.setattr(api, "grader_state", lambda **kw: dict(reachable=False))
+    return api
+
+
+def wait(api):
+    for _ in range(400):
+        if api.job.state != "running":
+            break
+        threading.Event().wait(0.01)
+    assert api.job.state == "done", api.job.log
+    return api.job
+
+
+def action(api, item, name, **kw):
+    return review.decide(api, dict(action=name, card_id=item["card_id"], version=item["version"], **kw))
+
+
+def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace, monkeypatch):
+    api = workspace
+    original = (api.library / "cards.csv").read_bytes()
+    calls = []
+
+    def reader(row, library, url, model, back_rotation, turn_images, found):
+        assert not turn_images
+        calls.append(row["card_id"])
+        found[row["card_id"]] = (90, 180)
+        return CARD | dict(read_front="PETE ROSE", read_number="320"), False, ""
+
+    monkeypatch.setattr(identify, "_identify_row", reader)
+    first = api.state()["identity_queue"]
+    assert [i["card_id"] for i in first["items"]] == ["A", "B", "C", "D"]
+    review.read_missing(api, {"batch": "box"})
+    wait(api)
+    assert calls == ["A"]
+    review.read_missing(api, {"batch": "box"})
+    wait(api)
+    assert calls == ["A"]
+    assert (api.library / "cards.csv").read_bytes() == original
+    detail = review.detail(app.CardApp(api.library), "A")
+    assert detail["front_rotation"] == 270 and detail["back_rotation"] == 180
+    assert detail["box_hint"]["count"] == 7
+    assert detail["size"] == "mini"
+    match = detail["candidates"][0]
+    assert match["brand"] == CARD["brand"] and match["player"] == CARD["player"]
+    assert "Name on front" in match["reasons"] and "Number on back" in match["reasons"]
+    assert review.detail(api, "A", "#1")["candidates"][0]["player"] == "HANK AARON"
+    assert review.detail(api, "B", "aaron")["candidates"][0]["card_number"] == "1"
+    assert "A" not in [r["card_id"] for r in api.waiting(app.read_catalogue(api.library)[1])["read"]]
+    with pytest.raises(app.ApiError, match="Identification"):
+        api.device_read_card("A", CARD)
+    result = action(api, detail, "confirm", fields=CARD)
+    assert result["price"] == "2.50"
+    saved = {r["card_id"]: r for r in app.read_catalogue(api.library)[1]}["A"]
+    assert saved["read_by"] == identify.BY_HAND and saved["own_grade"] == "7"
+    assert saved["card_code"] and saved["same_as"] == "0"
+    assert api.state()["identity_queue"]["confirmed"] == 1
+    assert catalogue._read_csv_raw(api.library / "cards.csv") == app.read_catalogue(api.library)
+    with pytest.raises(app.ApiError, match="changed"):
+        action(api, detail, "confirm", fields=CARD)
+
+
+def test_a_checklist_does_not_offer_the_first_name_printed_on_it(workspace):
+    api = workspace
+    sets.add_set(api.library, "1971", "Topps", ["Checklist 133-263 #123|2.75|4|5"], "test")
+    item = review.detail(api, "B")
+    checklist = dict(year="1971", brand="TOPPS", card_number="123", player="CHECKLIST 133-263")
+    action(api, item, "stage", reading=dict(player="CHECKLIST", brand="TOPPS"), suggestions=[checklist])
+    options = review.detail(api, "B")["candidates"]
+    assert [c["card_number"] for c in options] == ["123"]
+    assert "Checklist series" in options[0]["reasons"]
+    assert review.detail(api, "B", "rose")["candidates"][0]["player"] == "PETE ROSE"
+
+
+def test_device_draft_and_defer_across_restart(workspace):
+    api = workspace
+    draft = dict(reading=CARD | {"evidence": dict(front="PETE ROSE", number="320", warning="Compare the back.")},
+                 suggestions=[CARD], back_rotation=90)
+    item = review.detail(api, "A")
+    action(api, item, "stage", **draft)
+    with pytest.raises(app.ApiError, match="changed"):
+        action(api, item, "stage", **draft)
+    current = review.detail(api, "A")
+    assert current["status"] == "suggested" and current["warning"] == "Compare the back."
+    assert current["source"] == "Apple Vision"
+    action(api, current, "later")
+    current = review.detail(app.CardApp(api.library), "A")
+    assert current["status"] == "later" and current["read"]
+    action(api, current, "resume")
+    assert review.detail(api, "A")["status"] == "suggested"
+    assert "A" not in {c["card_id"] for c in api.state()["cards"] if c["unread"]}
+    with pytest.raises(app.ApiError, match="hand-entered"):
+        action(api, review.detail(api, "C"), "stage", **draft)
+    assert action(api, review.detail(api, "D"), "confirm", fields=CARD)["price"] == "28.43"
+    assert review.detail(api, "C")["fields"]["player"] == "OWNER"
+    assert json.loads(json.dumps(review.detail(api, "C")))["can_read"] is False
+
+
+@pytest.mark.parametrize("change", ["photo", "hand", "partial", "replace"])
+def test_stale_suggestions_cannot_overwrite_edits_or_new_scans(workspace, change):
+    api = workspace
+    action(api, review.detail(api, "A"), "stage", reading=CARD)
+    item = review.detail(api, "A")
+    if change == "photo":
+        with (api.library / "front.jpg").open("ab") as f:
+            f.write(b"edited")
+    elif change == "hand":
+        api.update_card("A", CARD)
+    elif change == "partial":
+        api.update_card("A", {"player": "SOMEONE ELSE"})
+    else:
+        columns, rows = app.read_catalogue(api.library)
+        next(r for r in rows if r["card_id"] == "A")["scanned_at"] = "new"
+        app.write_catalogue(api.library, columns, rows)
+    before = (api.library / "cards.csv").read_bytes()
+    with pytest.raises(app.ApiError, match="changed"):
+        action(api, item, "confirm", fields=CARD)
+    assert (api.library / "cards.csv").read_bytes() == before
+    if change != "hand":
+        assert not review.detail(api, "A")["read"]
+
+
+def test_cancellation_and_reader_preserve_concurrent_corrections(workspace, monkeypatch):
+    api = workspace
+    calls = []
+
+    def reader(row, *a, **kw):
+        calls.append(row["card_id"])
+        api.update_card(row["card_id"], CARD | {"player": "OWNER"})
+        api.cancel("work")
+        return CARD, False, ""
+
+    monkeypatch.setattr(identify, "_identify_row", reader)
+    review.read_missing(api, {})
+    job = wait(api)
+    assert calls == ["A"] and "Stopped" in job.message
+    assert not review.identity_drafts.records(api.library)
+    assert app.read_catalogue(api.library)[1][7]["player"] == "OWNER"
+
+
+def test_queue_rejects_bad_input_and_does_not_reprocess_established_cards(workspace):
+    api = workspace
+    with pytest.raises(app.ApiError):
+        review.detail(api, "1")
+    item = review.detail(api, "A")
+    for extra in [dict(suggestions=[CARD] * 6), dict(back_rotation=45), dict(suggestions=[1])]:
+        with pytest.raises(app.ApiError):
+            action(api, item, "stage", reading=CARD, **extra)
+    for invalid in [dict(player="NAME"), CARD | {"year": "75"}, CARD | {"own_grade": "9"}]:
+        with pytest.raises(app.ApiError):
+            action(api, item, "confirm", fields=invalid)
+    assert not review.identity_drafts.records(api.library)

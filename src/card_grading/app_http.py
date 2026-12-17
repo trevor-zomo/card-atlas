@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from card_grading import calibration, grader, guided, identify, measurement_review, rescan_center
+from card_grading import calibration, grader, guided, identify, identity_review, measurement_review, rescan_center
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
     DEFAULT_PORT,
@@ -74,6 +74,8 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/rescans/match": lambda options: rescan_center.resolve(app, options),
              "/api/measurements/preview": lambda options: measurement_review.preview(app, options),
              "/api/measurements/decide": lambda options: measurement_review.decide(app, options),
+             "/api/identities/read": lambda options: identity_review.read_missing(app, options),
+             "/api/identities/decide": lambda options: identity_review.decide(app, options),
              "/api/calibration": app.calibrate,
              "/api/calibration/inspect": app.inspect_scanner,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
@@ -200,6 +202,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
                     self._json(app.state())
+                elif url.path == "/api/identities":
+                    args = urllib.parse.parse_qs(url.query)
+                    self._json(identity_review.detail(app, args.get("card_id", [""])[0], args.get("q", [""])[0]))
                 elif url.path == "/api/measurements":
                     run_id = urllib.parse.parse_qs(url.query).get("run_id", [""])[0]
                     self._json(measurement_review.history(app.library, run_id))

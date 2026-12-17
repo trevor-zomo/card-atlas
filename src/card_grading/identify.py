@@ -46,7 +46,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import duplicates
+from card_grading import duplicates, identity_drafts
 from card_grading.capture import (
     CATALOGUE_FILE,
     catalogue_exists,
@@ -732,8 +732,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         raise IdentifyError(f"{library} has no catalogue: scan or import cards first")
     rules = load_watchlist(library)
     _, rows = read_catalogue(catalogue_path)
+    held = identity_drafts.held_ids(library, rows)
     todo = [row for row in rows
-            if (batch is None or row["batch"] == batch)
+            if row["card_id"] not in held and (batch is None or row["batch"] == batch)
             and (not (row.get("card_code") or row.get("identify_note"))
                  or (redo and row.get(READ_BY_COLUMN) != BY_HAND))]
     if newest_first:   # (the cards of a load stay in their order)
@@ -780,10 +781,11 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         with catalogue_lock(library):
             columns, current = read_catalogue(catalogue_path)
             before = [dict(row) for row in current]
+            held_now = identity_drafts.held_ids(library, current)
             to_measure = set()
             for row in current:
                 result, turned = results.get(row["card_id"], (None, False))
-                if result is not None and row.get(READ_BY_COLUMN) != BY_HAND:
+                if result is not None and row.get(READ_BY_COLUMN) != BY_HAND and row["card_id"] not in held_now:
                     row.update(result)
                     row[ALERT_COLUMN] = alert(row)
                 if turned:

@@ -1,0 +1,67 @@
+"""Saved suggestions stay separate from the catalogue until a collector confirms a card."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from functools import lru_cache
+from pathlib import Path
+
+from card_grading import catalogue
+
+FIELDS = ("card_id", "scanned_at", "batch", "front_file", "back_file", "year", "brand", "card_number", "player",
+          "team", "player_position", "card_code", "read_by", "identify_note", "card_size", "dpi", "second_look")
+
+
+@lru_cache(maxsize=4096)
+def _digest(path: Path, changes: tuple) -> str:
+    """Stat keys invalidate the in-memory cache. Only the digest travels with a backup."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 512), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def signature(library: Path, row: dict) -> str:
+    fields = [str(row.get(k) or "") for k in FIELDS]
+    root = library.resolve()
+    for key in ("front_file", "back_file"):
+        path = (root / (row.get(key) or "")).resolve()
+        try:
+            if path.is_relative_to(root) and path.is_file():
+                st = path.stat()
+                fields.append(_digest(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+                continue
+        except OSError:
+            pass
+        fields.append("")
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def records(library: Path) -> dict[str, dict]:
+    return {cid: json.loads(data) for cid, data in catalogue.review_data(
+        library, "SELECT card_id, record FROM identity_reviews")}
+
+
+def current(library: Path, row: dict, saved: dict) -> dict:
+    record = saved.get(row["card_id"])
+    return record if record and record.get("signature") == signature(library, row) else {}
+
+
+def held_ids(library: Path, rows: list[dict]) -> set[str]:
+    """Background work must not rewrite cards in the collector's review queue."""
+    saved = records(library)
+    if not saved:
+        return set()
+    return {r["card_id"] for r in rows if not r.get("card_code") and current(library, r, saved)}
+
+
+def version(library: Path, row: dict, record: dict) -> str:
+    return signature(library, row) + "-" + record.get("revision", "")
+
+
+def store(db, cid: str, record: dict) -> None:
+    data = record | {"revision": uuid.uuid4().hex}
+    db.execute("INSERT OR REPLACE INTO identity_reviews VALUES (?, ?)", (cid, json.dumps(data)))

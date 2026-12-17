@@ -38,7 +38,7 @@ import difflib
 import re
 from pathlib import Path
 
-from card_grading import capture, duplicates, identify, pricedb, prices, scans
+from card_grading import capture, duplicates, identify, identity_drafts, pricedb, prices, scans
 from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue, write_catalogue
 
 CHECKLIST_FILE = pricedb.CHECKLIST_FILE
@@ -445,7 +445,10 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
     """
     changed = 0
     of_loads = load_sets(rows, checklist)
+    held = identity_drafts.held_ids(library, rows) if library else set()
     for row in rows:
+        if row.get("card_id") in held:
+            continue
         if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
                                                                          or row.get("identify_note")):
             continue

@@ -1,0 +1,348 @@
+"""Review unassigned cards against the local checklist without changing saved identities."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from functools import lru_cache
+from http import HTTPStatus
+
+from card_grading import (
+    catalogue,
+    duplicates,
+    identify,
+    identity_drafts,
+    match_evidence,
+    prices,
+    rescan_center,
+    sets,
+)
+from card_grading.app_cards import CODE_FIELDS, clean_field, remeasure_groups
+from card_grading.app_settings import (
+    READER_MODEL,
+    READER_URL,
+    STEP_READ,
+    ApiError,
+    Job,
+    _safe_card_id,
+    read_catalogue,
+)
+
+CONFLICT = "This card changed. Refresh and check both sides before confirming."
+READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_front", "read_back", "read_number",
+               "read_warning")
+
+
+def _eligible(row: dict) -> bool:
+    return not row.get("card_code") and duplicates.original(row)
+
+
+def _item(library, row: dict, record: dict) -> dict:
+    status = "waiting"
+    if record.get("later"):
+        status = "later"
+    elif record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND:
+        status = "suggested" if record.get("suggestions") else "review"
+    return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
+            "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
+
+
+def queue(library, rows: list[dict], views: list[dict]) -> dict:
+    saved = identity_drafts.records(library)
+    items, confirmed = [], 0
+    for row, view in zip(rows, views, strict=True):
+        if not _eligible(row):
+            rec = saved.get(row["card_id"], {})
+            if rec.get("confirmed") and rec["confirmed"] == row.get("card_code") and (
+                    rec.get("stamp") == row.get("scanned_at") and duplicates.original(row)):
+                confirmed += 1
+            continue
+        record = identity_drafts.current(library, row, saved)
+        items.append(_item(library, row, record))
+        if record:
+            view.update(unread=False, needs_look=True)
+    return {"confirmed": confirmed, "items": items}
+
+
+def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tuple[dict, dict]:
+    row = next((r for r in rows if r["card_id"] == cid and _eligible(r)), None)
+    if not row:
+        raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+    record = identity_drafts.current(app.library, row, identity_drafts.records(app.library))
+    if version is not None and version != identity_drafts.version(app.library, row, record):
+        raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+    return row, record
+
+
+def _name(value: str) -> str:
+    return " ".join(identify._words(value))
+
+
+def _key(card: dict) -> tuple:
+    return (*prices._key(card), _name(card["player"]))
+
+
+class _Index:
+    def __init__(self, data: bytes):
+        self.by_key = {}
+        self.by_number = defaultdict(list)
+        self.by_name = defaultdict(list)
+        self.by_last = defaultdict(list)
+        self.search = {}
+        for entry in json.loads(data)["sets"]:
+            for card in entry["cards"]:
+                for name in card["player"].split(sets.NAMES_SEPARATOR):
+                    row = {"year": entry["year"], "brand": entry["brand"], "card_number": card["number"],
+                           "player": name, "ungraded": card.get("ungraded") or ""}
+                    key = _key(row)
+                    if not key[3]:
+                        continue
+                    self.by_key[key] = row
+                    self.by_name[key[3]].append(key)
+                    self.by_last[key[3].split()[-1]].append(key)
+                    self.by_number[key[2]].append(key)
+                    self.search[key] = _name(" ".join((name, row["year"], row["brand"], row["card_number"])))
+
+
+@lru_cache(maxsize=2)
+def _index(data: bytes) -> _Index:
+    return _Index(data)
+
+
+def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, query: str) -> list[dict]:
+    """A name and a printed number outweigh box context. Always return the source of the suggestion."""
+    reading = record.get("reading") or row
+    front = _name(reading.get("read_front") or "")
+    back = _name(reading.get("read_back") or "")
+    number = (reading.get("read_number") or "").strip().lstrip("#").lower()
+    names = {front, back, *(_name(s) for s in sets._names_read(row)), _name(reading.get("player") or "")} - {""}
+    numbers = {number, prices._key(row)[2], prices._key(reading)[2]} - {""}
+    year, maker, _ = prices._key(reading)
+    context = prices._key(hint)[:2]
+    listed = {_key(s): i for i, s in enumerate(record.get("suggestions") or [])}
+    is_list = _name(reading.get("player") or "") == "CHECKLIST" and not query
+    possible = set()
+    if query:
+        terms = _name(query).split()
+        exact = [q[1:].lower() for q in query.split() if q.startswith("#") and len(q) > 1]
+        possible = {k for k, text in index.search.items()
+                    if terms and all(t in text for t in terms) and (not exact or k[2] in exact)}
+    else:
+        possible.update(listed)
+        for value in numbers:
+            possible.update(index.by_number[value])
+        for name in names:
+            possible.update(index.by_name[name])
+            if len(name.split()) > 1:
+                possible.update(index.by_last[name.split()[-1]])
+    ranked = []
+    for key in possible:
+        candidate = index.by_key.get(key)
+        if not candidate:
+            continue
+        if is_list and ("CHECKLIST" not in key[3].split() or (listed and key not in listed)):
+            # A previously saved name may be the first athlete printed in the list.
+            continue
+        points, reasons = 0, []
+        if key[3] == front:
+            points += 52
+            reasons.append("Name on front")
+        if key[3] == back:
+            points += 17
+            reasons.append("Name on back")
+        if key[3] in names and key[3] not in (front, back) and not is_list:
+            points += 38
+            reasons.append("Name matches")
+        if key[2] == number:
+            points += 52
+            reasons.append("Number on back")
+        elif key[2] in numbers:
+            points += 29
+            reasons.append("Number matches")
+        if key in listed:
+            points += [29, 13, 9, 5, 3][min(listed[key], 4)]
+            reasons.append("Checklist series" if is_list else "Reader suggestion")
+        if not query and not points:
+            if any(sets._same_card_name(name, key[3]) for name in names):
+                points += 15
+                reasons.append("Similar name")
+            else:
+                continue
+        if year == key[0]:
+            points += 12
+            reasons.append("Year matches")
+        if maker and maker.removesuffix("mini") == key[1].removesuffix("mini"):
+            points += 6
+            reasons.append("Maker matches")
+        if key[:2] == context:
+            points += 10
+            reasons.append("Common set in this box")
+        if size in ("mini", "standard"):
+            if key[1].endswith("mini") != (size == "mini"):
+                points -= 40
+                reasons.append("Size differs")
+            elif size == "mini" or (key[0], key[1] + "mini", key[2], key[3]) in index.by_key:
+                points += 16 if size == "mini" else 0
+                reasons.append("Measured size matches")
+        if query:
+            if key[3] == _name(query):
+                points += 100
+            if key[2] == query.lower().lstrip("#"):
+                points += 60
+        ranked.append((-points, key, candidate | {"reasons": reasons or ["Checklist search"]}))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [result for _, _, result in ranked[:(16 if query else 4)]]
+
+
+def detail(app, card_id: str, query: str = "") -> dict:
+    cid = _safe_card_id(card_id)
+    _, rows = read_catalogue(app.library)
+    row, record = _find(app, rows, cid)
+    reading = record.get("reading") or row
+    hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
+    options = _candidates(_index(app.guide()[0]), row, record, hint, size, query.strip()[:120])
+    warning = match_evidence.face_conflict(reading) or reading.get("read_warning") or reading.get("identify_note")
+    if size == "conflict":
+        warning = "The two faces give different measurements. Check the card size."
+    if not warning and not options and not query:
+        warning = "No checklist match yet. Search by player or #number, or enter the identity."
+    fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
+    return _item(app.library, row, record) | {
+        "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
+        "warning": warning or "", "source": record.get("source", ""), "facts": match_evidence.facts(reading),
+        "front_rotation": record.get("front_rotation", 0), "back_rotation": record.get("back_rotation", 0)}
+
+
+def _record(library, row: dict, reading: dict, source: str, suggestions: list, rotations: tuple = (0, 0)) -> dict:
+    fields = {k: " ".join(str(reading.get(k) or "").split())[:200] for k in READ_FIELDS}
+    return {"signature": identity_drafts.signature(library, row), "reading": fields, "source": source,
+            "suggestions": suggestions, "front_rotation": rotations[0], "back_rotation": rotations[1]}
+
+
+def _stage(app, options: dict, row: dict) -> dict:
+    if row.get("read_by") == identify.BY_HAND:
+        raise ApiError("Keep the hand-entered fields. Edit them directly to finish.", HTTPStatus.CONFLICT)
+    reading = options.get("reading")
+    suggestions = options.get("suggestions", [])
+    if not isinstance(reading, dict) or not isinstance(suggestions, list) or len(suggestions) > 5:
+        raise ApiError("Choose up to five checklist suggestions.")
+    proof = reading.get("evidence") or {}
+    if not isinstance(proof, dict):
+        raise ApiError("Check the two face readings.")
+    candidates = []
+    for option in suggestions:
+        if not isinstance(option, dict):
+            raise ApiError("A checklist card was expected.")
+        candidates.append({k: clean_field(k, option.get(k) or "") for k in CODE_FIELDS})
+    angles = tuple(options.get(f"{s}_rotation", 0) for s in ("front", "back"))
+    if any(n not in (0, 90, 180, 270) for n in angles):
+        raise ApiError("Check the scan orientation.")
+    observed = reading | {"read_front": proof.get("front"), "read_back": proof.get("back"),
+                          "read_number": proof.get("number"), "read_warning": proof.get("warning")}
+    return _record(app.library, row, observed, "Apple Vision", candidates, angles)
+
+
+def decide(app, options: dict) -> dict:
+    action = options.get("action")
+    cid = _safe_card_id(options.get("card_id"))
+    with app.lock:
+        app._require_idle_writer()
+        columns, rows = read_catalogue(app.library)
+        row, record = _find(app, rows, cid, version=options.get("version") or "")
+        update = None
+        if action == "stage":
+            record = _stage(app, options, row)
+        elif action in ("later", "resume"):
+            record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
+        elif action == "confirm":
+            fields = options.get("fields")
+            if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
+                raise ApiError("Enter year, maker, number and player.")
+            cleaned = {key: clean_field(key, fields[key]) for key in CODE_FIELDS}
+            code = identify.card_code(*(cleaned[key] for key in CODE_FIELDS))
+            if not code:
+                raise ApiError("Enter year, maker, number and player.")
+            row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
+            prices.forget_prices(row)
+            prices.price_row(row, app.library)
+            row["alert"] = identify.alert_for(row, identify.load_watchlist(app.library))
+            detached = duplicates.mark_same_codes(rows)
+            if detached:
+                remeasure_groups(app.library, rows, detached)
+            record = {"confirmed": code, "stamp": row.get("scanned_at")}
+            update = columns, rows
+        else:
+            raise ApiError("Choose a suggestion, edit details or review later.")
+        catalogue.commit_review(app.library, lambda db: identity_drafts.store(db, cid, record), update)
+        return {"card_id": cid, "confirmed": bool(update), "price": row.get("price_ungraded") or "",
+                "price_note": row.get("price_note") or ""}
+
+
+def read_missing(app, options: dict) -> dict:
+    """Generate drafts only. Recheck each identity, both scans and the collector's latest decision at commit."""
+    batch = str(options.get("batch") or "").strip()
+    cid = _safe_card_id(options["card_id"]) if options.get("card_id") else ""
+
+    def work(job: Job) -> str:
+        _, rows = read_catalogue(app.library)
+        saved = identity_drafts.records(app.library)
+        todo = []
+        for row in rows:
+            if ((cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
+                    or row.get("read_by") == identify.BY_HAND or row.get("card_code")):
+                continue
+            if not _eligible(row) and not (cid and duplicates.pending(row)):
+                continue
+            record = identity_drafts.current(app.library, row, saved)
+            if not cid and (record or row.get("identify_note")):
+                continue
+            todo.append((row, identity_drafts.version(app.library, row, record)))
+        if not todo:
+            return "No missing identities to read here."
+        if not app.reader_state(refresh=True)["reachable"]:
+            raise ApiError("The reader is offline. Search the checklist or read on a connected Apple device.")
+        settings = app.settings()
+        job.stoppable = True
+        job.at(STEP_READ, 0, len(todo))
+        kept = changed = 0
+        for index, (row, version) in enumerate(todo):
+            if job.stop.is_set():
+                break
+            found = {}
+            reading, _, problem = identify._identify_row(row | {"_review_only": True}, app.library,
+                                                         settings[READER_URL], settings[READER_MODEL], None, False,
+                                                         found=found)
+            if reading is None:
+                job.went_wrong(problem or "The reader did not answer.")
+                break
+            key = row["card_id"]
+            with app.lock:
+                columns, latest = read_catalogue(app.library)
+                now = next((r for r in latest if r["card_id"] == key), None)
+                records = identity_drafts.records(app.library)
+                current = identity_drafts.current(app.library, now, records) if now else {}
+                if (not now or identity_drafts.version(app.library, now, current) != version
+                        or now.get("card_code") or now.get("read_by") == identify.BY_HAND):
+                    changed += 1
+                elif duplicates.pending(now):
+                    # A targeted second scan has its own comparison screen and stays out of inventory.
+                    now.update(reading)
+                    now.update(sets.check_identity(now, sets.load_checklist(app.library)))
+                    if now.get("card_code"):
+                        prices.price_row(now, app.library)
+                    catalogue.commit_review(app.library, lambda db: None, (columns, latest))
+                    rescan_center.join(app, job, only=key)
+                    kept += 1
+                else:
+                    angles = tuple((-(angle or 0)) % 360 for angle in found.get(key, (0, 0)))
+                    draft = _record(app.library, now, reading, "Card reader", [], angles)
+                    catalogue.commit_review(app.library, lambda db, k=key, d=draft: identity_drafts.store(db, k, d))
+                    kept += 1
+            job.at(STEP_READ, index + 1, len(todo))
+        prefix = "Stopped. " if job.stop.is_set() else ""
+        if cid and duplicates.pending(todo[0][0]):
+            return prefix + ("Check the scan in Matches." if kept else "The scan changed. Check Matches.")
+        skipped = f" {changed} changed cards skipped." if changed else ""
+        return prefix + f"{kept} suggestions saved for review." + skipped
+
+    return app.start("Identify missing cards", work, writes_catalogue=False, kind="identities")

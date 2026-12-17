@@ -23,6 +23,7 @@ from card_grading import (
     finding_reviews,
     grader,
     identify,
+    identity_drafts,
     line_evidence,
     match_evidence,
     measurement_review,
@@ -508,6 +509,9 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
                 return self._card_result(row, rows)
+            if card_id in identity_drafts.held_ids(self.library, [row]):
+                raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
+                               HTTPStatus.CONFLICT)
 
             for side, deg in rotations.items():
                 rel = row.get(f"{side}_file") or ""

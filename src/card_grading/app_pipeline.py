@@ -19,6 +19,7 @@ from card_grading import (
     duplicates,
     grader,
     identify,
+    identity_drafts,
     measurement_review,
     pricedb,
     prices,
@@ -591,7 +592,8 @@ class PipelineMixin:
         read its cards has not done what it was for, though the rest of it is done all the same.
         """
         _, rows = read_catalogue(self.library)
-        scoped = [row for row in rows if batch is None or row["batch"] == batch]
+        held = identity_drafts.held_ids(self.library, rows)
+        scoped = [row for row in rows if row["card_id"] not in held and (batch is None or row["batch"] == batch)]
         to_read = scoped if redo else [row for row in scoped if is_unread(row)]
         if not to_read:
             return []
@@ -675,7 +677,8 @@ class PipelineMixin:
     def _unread(self, wanted: set[str]) -> int:
         """How many of some cards have not been read, as the catalogue is now."""
         _, rows = read_catalogue(self.library)
-        return sum(1 for row in rows if row["card_id"] in wanted and is_unread(row))
+        remaining = wanted - identity_drafts.held_ids(self.library, rows)
+        return sum(1 for row in rows if row["card_id"] in remaining and is_unread(row))
 
     def _check_and_price(self, job: Job) -> list[str]:
         """Hold the cards against the lists of their sets and look their prices up. Returns what there is to say."""
@@ -725,7 +728,9 @@ class PipelineMixin:
         def work(job: Job) -> str:
             settings = self.settings()
             _, before = read_catalogue(self.library)
-            wanted = {row["card_id"] for row in before if (batch is None or row["batch"] == batch) and (
+            held = identity_drafts.held_ids(self.library, before)
+            wanted = {row["card_id"] for row in before if row["card_id"] not in held
+                      and (batch is None or row["batch"] == batch) and (
                 is_unread(row) or (redo and row.get(identify.READ_BY_COLUMN) != identify.BY_HAND))}
             if wanted:
                 # asked first: a reader that is gone is found out in a moment, not by a timeout for every card

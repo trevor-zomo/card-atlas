@@ -37,6 +37,8 @@ from card_grading import (
     grader,
     guided,
     identify,
+    identity_drafts,
+    identity_review,
     measurement_review,
     offline,
     pricedb,
@@ -297,6 +299,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "cards": cards,
             "rescan_center": rescan_center.center(rows, cards, records),
             "rescan_session": guided.view(self.library, rows),
+            "identity_queue": identity_review.queue(self.library, rows, cards),
             "settings": settings,
             # whether the card reader and AI grader answer, as last found
             "reader": self.reader_state(),
@@ -338,12 +341,13 @@ class CardApp(CardOpsMixin, PipelineMixin):
         wait for it again until the app is started anew, or the step is run by hand.
         """
         gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
+        held = identity_drafts.held_ids(self.library, rows)
         return {
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
                            and row.get("duplicate") != duplicates.RESCAN
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
-            STEP_READ: [row for row in rows if is_unread(row)],
+            STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
             STEP_GRADE: [row for row in rows if row.get("front_file")
                          and duplicates.original(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
