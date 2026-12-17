@@ -1050,7 +1050,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  turned_sides: tuple[str, ...] = (), odd_pages: bool = False,
                  stop_event: threading.Event | None = None,
                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
-                 preserve_sides: bool = False) -> list[dict]:
+                 preserve_sides: bool = False, rescan: dict | None = None) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1067,7 +1067,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     check_batch_name(batch)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
-                             Path(crops), upload_id, preserve_sides)
+                             Path(crops), upload_id, preserve_sides, rescan)
 
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
@@ -1100,7 +1100,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
-                  preserve_sides: bool = False) -> list[dict]:
+                  preserve_sides: bool = False, rescan: dict | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
@@ -1176,6 +1176,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             row["status"] = STATUS_REVIEW if notes else STATUS_OK
             row["note"] = "; ".join([*notes, *([NOTE_CUT_OFF] if cut_off else [])])
             row[SIDES_COLUMN] = SIDES_CHECKED
+            if rescan:
+                # Save the intended physical card in the same transaction as the scan and upload receipt.
+                row.update(rescan)
+                if rescan.get("rescan_target") and len(loaded) != 1:
+                    duplicates.hold(row, "Several scans arrived for one card. Confirm each copy separately.")
             rows.append(row)
 
         # the whole catalogue is written again: the look-alikes may add columns to it, and a catalogue
@@ -1185,6 +1190,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         columns = columns or list(CATALOGUE_COLUMNS)
         columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN,
                                           *duplicates.DUPLICATE_COLUMNS) if column not in columns]
+        if rescan:
+            columns += [k for k in (*rescan, "rescan_reason") if k not in columns]
         if upload_id and rows:
             catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows)
         else:
@@ -1195,7 +1202,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = False,
                   stop_event: threading.Event | None = None,
                   on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
-                  preserve_sides: bool = False) -> list[dict]:
+                  preserve_sides: bool = False, rescan: dict | None = None) -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
     paths = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in scans.SCAN_SUFFIXES]
@@ -1206,6 +1213,9 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     turned_sides: tuple[str, ...] = ()
     meta = _load_failed_meta(library, folder)
     if meta:
+        if meta.get("second_look"):
+            rescan = {k: meta[k] for k in ("second_look", "rescan_target", "rescan_stamp", "rescan_code")
+                      if k in meta}
         dpi = meta.get("dpi")
         turned_sides = tuple(meta.get("turned_sides") or ())
         if not single_sided and meta.get("single_sided"):
@@ -1217,7 +1227,7 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
-                        preserve_sides=preserve_sides)
+                        preserve_sides=preserve_sides, rescan=rescan)
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
@@ -1228,7 +1238,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       on_process: Callable[[subprocess.Popen | None], None] | None = None,
                       stop_event: threading.Event | None = None,
                       on_progress: Callable[[int, int, str], None] | None = None,
-                      on_pages: Callable[[int], None] | None = None) -> list[dict]:
+                      on_pages: Callable[[int], None] | None = None, rescan: dict | None = None) -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -1257,6 +1267,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                         shutil.copy2(page, kept / page.name)
                     _save_failed_meta(library, kept.name, {
                         "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided,
+                        **(rescan or {}),
                     })
                 except OSError:
                     pass
@@ -1269,7 +1280,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
             return import_cards(pair_scans(pages, single_sided), library, batch, dpi=resolution,
                                 turned_sides=turned_sides,
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
-                                stop_event=stop_event, on_progress=on_progress)
+                                stop_event=stop_event, on_progress=on_progress, rescan=rescan)
         except Exception as error:
             kept = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S}"
             reason = f"{type(error).__name__}: {error}"
@@ -1279,6 +1290,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                     shutil.copy2(page, kept / page.name)
                 _save_failed_meta(library, kept.name, {
                     "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided,
+                    **(rescan or {}),
                 })
             except OSError as copy_error:
                 raise CaptureError(f"The {len(pages)} scanned page(s) could not be added to the library ({reason}), "

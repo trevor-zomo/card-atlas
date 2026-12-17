@@ -336,7 +336,7 @@ class CardOpsMixin:
         writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
         for row in rows:
-            if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+            if not duplicates.original(row):
                 continue
             if (row.get(TRIAGE_COLUMN) or "") != "submit":
                 continue
@@ -400,6 +400,8 @@ class CardOpsMixin:
         cleaned = {field: clean_field(field, value) for field, value in changes.items()}
 
         def change(row: dict) -> None:
+            if "duplicate" in cleaned and duplicates.pending(row):
+                raise ApiError("Confirm this scan in Rescan Center.", HTTPStatus.CONFLICT)
             row.update(cleaned)
             if any(field in cleaned for field in prices.PRICE_FIELDS):
                 # prices of your own are kept when the prices are looked up again
@@ -683,6 +685,8 @@ class CardOpsMixin:
             changed = [row for row in rows if row["card_id"] in set(map(str, wanted))
                        and row.get(duplicates.SAME_AS_COLUMN)]
             # a rescan is measured together with the card that it is a scan of, and no longer when it is not one
+            if any(duplicates.pending(row) for row in rows if row["card_id"] in wanted):
+                raise ApiError("Review pending matches in Rescan Center first.", HTTPStatus.CONFLICT)
             together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
             before = same_card(rows)
             for row in changed:

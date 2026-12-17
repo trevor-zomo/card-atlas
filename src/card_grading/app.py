@@ -36,9 +36,11 @@ from card_grading import (
     duplicates,
     grader,
     identify,
+    measurement_review,
     offline,
     pricedb,
     prices,
+    rescan_center,
     scans,
     sets,
 )
@@ -276,7 +278,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
     def state(self) -> dict:
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
-        kept = [row for row in rows if row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN]
+        kept = [row for row in rows if duplicates.original(row)]
         finest = finest_scans(rows)
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
@@ -287,9 +289,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
+        cards = [card_view(row, settings, places, finest) for row in rows]
+        records = measurement_review.queue_records(self.library)
         return {
             "library": str(self.library.resolve()),
-            "cards": [card_view(row, settings, places, finest) for row in rows],
+            "cards": cards,
+            "rescan_center": rescan_center.center(rows, cards, records),
             "settings": settings,
             # whether the card reader and AI grader answer, as last found
             "reader": self.reader_state(),
@@ -298,7 +303,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
             "submission": submission(kept, settings["fee"]),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
-            "stale_measurements": sum(is_stale(row) for row in rows),
+            "stale_measurements": sum(is_stale(r) and not measurement_review.active(r, records.get(r["card_id"], {}))
+                                      for r in kept),
             # what the library holds of every set that it has cards of, and what is missing
             "sets": held,
             "price_db": db_stats,
@@ -336,7 +342,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row)],
             STEP_GRADE: [row for row in rows if row.get("front_file")
-                         and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
+                         and duplicates.original(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }
@@ -398,7 +404,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "library_name": resolved.name,
             "library": str(resolved),
             "host": socket.gethostname(),
-            "cards": sum(1 for row in rows if row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN),
+            "cards": sum(1 for row in rows if duplicates.original(row)),
             "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
             "auth_required": auth_required,
         }
@@ -435,6 +441,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
             raise ApiError("cards: provide at least one card image to upload")
         if len(raw_cards) > MAX_UPLOAD_CARDS:
             raise ApiError(f"cards: at most {MAX_UPLOAD_CARDS} cards per upload")
+
+        rescan = rescan_center.prepare(self.library, options)
+        if rescan and rescan.get("rescan_target") and len(raw_cards) != 1:
+            raise ApiError("Upload only the selected card for a prepared rescan.")
 
         def decode_image(encoded: object, label: str) -> bytes:
             if not isinstance(encoded, str) or not encoded.strip():
@@ -480,7 +490,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         (folder / f"card_{idx:04d}_b.jpg").write_bytes(back_bytes)
                 rows = capture.import_folder(
                     folder, self.library, batch, single_sided=single_sided, upload_id=upload_id,
-                    preserve_sides=options.get("preserve_sides") is True,
+                    preserve_sides=options.get("preserve_sides") is True, rescan=rescan,
                     stop_event=job.stop,
                     on_progress=lambda done, total, _: self._cropping(job, done, total))
             if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
@@ -492,7 +502,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
                     except OSError as error:
                         job.say(f"Upload committed. Could not update legacy upload history ({error}).")
-            return self._added(job, rows, bool(options.get("second_look")))
+            return self._added(job, rows)
         return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
                           lane=SCAN_LANE, kind="upload")
 

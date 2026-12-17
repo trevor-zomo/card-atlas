@@ -2378,3 +2378,115 @@ async function fetch(path, opts={}) {
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_prepared_photo_stays_separate_until_exact_copy_is_confirmed(server, library, monkeypatch):
+    from card_grading import duplicates
+    identity = {"player": "NOLAN RYAN", "card_number": "57", "year": "1981", "brand": "FLEER"}
+    for i in (1, 2):
+        assert call(server + f"/api/card/box01-000{i}", identity)[0] == 200
+    state = call(server + "/api/state")[1]
+    first, target, _ = state["cards"]
+    assert target["copy_number"] == 2 and target["copy_count"] == 2
+    body = {"batch": "box01", "second_look": True, "rescan_target": target["card_id"], "upload_id": "second-read",
+            "rescan_stamp": target["scanned_at"], "rescan_code": target["card_code"],
+            "cards": [{"front": _encode_card((40, 90, 170)), "back": _encode_card((90, 90, 90))}]}
+    for invalid in ({"batch": "box02"}, {"second_look": False}, {"rescan_stamp": "old"},
+                    {"rescan_target": "missing"}, {"cards": body["cards"] * 2}):
+        assert call(server + "/api/upload", body | invalid)[0] >= 400
+    assert call(server + "/api/upload", body)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    retry = call(server + "/api/upload", body)[1]
+    assert retry["already_added"] and len(retry["card_ids"]) == 1
+    new_id = retry["card_ids"][0]
+    saved = app.read_catalogue(library)[1][-1]
+    assert saved["rescan_target"] == target["card_id"]
+    assert saved["second_look"] == duplicates.SECOND_LOOK_WAITING and not saved["same_as"]
+    monkeypatch.setattr(identify, "_identify_row", lambda *a, **kw: (identify.identity(identity, identity), False, ""))
+    assert call(server + "/api/identify", {})[0] == 200
+    assert wait_for_job(server)["state"] == "done"
+    state = call(server + "/api/state")[1]
+    assert state["totals"]["cards"] == 3 and len(state["cards"]) == 4
+    pending = state["cards"][-1]
+    assert pending["second_look"] == "review" and not pending["duplicate"] and not pending["same_as"]
+    item = next(r for r in state["rescan_center"] if r["card_id"] == new_id)
+    assert item["kind"] == "match" and item["candidates"] == [target["card_id"]]
+    assert call(server + "/api/duplicates", {"card_ids": [new_id], "duplicate": "rescan"})[0] == 409
+    assert call(server + "/api/card/" + new_id, {"duplicate": "rescan"})[0] == 409
+    choice = {"card_id": new_id, "stamp": pending["scanned_at"], "decision": "link", "target_id": target["card_id"],
+              "target_stamp": target["scanned_at"], "code": target["card_code"]}
+    for invalid in ({"target_id": first["card_id"]}, {"target_stamp": "stale"}, {"code": ""}, {"stamp": "stale"}):
+        assert call(server + "/api/rescans/match", choice | invalid)[0] == 409
+    independent = app.read_catalogue(library)[1][0]
+    status, linked = call(server + "/api/rescans/match", choice)
+    assert status == 200 and linked["linked"] and linked["run_id"]
+    assert call(server + "/api/rescans/match", choice)[0] == 409
+    _, rows = app.read_catalogue(library)
+    assert rows[-1]["same_as"] == target["card_id"] and rows[-1]["duplicate"] == "rescan"
+    assert all(s["card_id"] != first["card_id"] for s in app.same_card(rows)[new_id])
+    assert all(rows[0].get(k) == independent.get(k) for k in app.MEASURE_COLUMNS)
+
+
+def test_prepared_rescan_mismatch_never_redirects_to_other_copy(server, library, tmp_path, monkeypatch):
+    ryan = {"player": "NOLAN RYAN", "card_number": "57", "year": "1981", "brand": "FLEER"}
+    frost = ryan | {"card_number": "275", "player": "DAVE FROST"}
+    for i, data in enumerate((ryan, frost), 1):
+        assert call(server + f"/api/card/box01-000{i}", data)[0] == 200
+    scans = tmp_path / "second"
+    scans.mkdir()
+    make_card((50, 90, 150)).save(scans / "card.jpg")
+    make_card((90, 90, 90)).save(scans / "card_b.jpg")
+    body = {"batch": "box01", "folder": str(scans), "second_look": True, "rescan_target": "box01-0001"}
+    assert call(server + "/api/import", body)[0] == 200
+    wait_for_job(server)
+    monkeypatch.setattr(identify, "_identify_row", lambda *a, **kw: (identify.identity(frost, frost), False, ""))
+    call(server + "/api/identify", {})
+    assert wait_for_job(server)["state"] == "done"
+    state = call(server + "/api/state")[1]
+    incoming = state["cards"][-1]
+    assert incoming["second_look"] == "review" and not incoming["duplicate"]
+    item = state["rescan_center"][0]
+    assert item["target_id"] == "box01-0001" and item["candidates"] == []
+    options = {"card_id": incoming["card_id"], "decision": "link", "code": incoming["card_code"],
+               "target_id": "box01-0002", "target_stamp": state["cards"][1]["scanned_at"]}
+    assert call(server + "/api/rescans/match", options)[0] == 409
+    assert call(server + "/api/rescans/match", options | {"decision": "separate"})[0] == 200
+    state = call(server + "/api/state")[1]
+    assert state["totals"]["cards"] == 4 and state["cards"][-1]["duplicate"] == "copy"
+
+
+def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypatch):
+    columns, rows = app.read_catalogue(library)
+    rows[0].update(condition_grade="7", centering_worst="50", scan_grade="7", corners_seen="2",
+                   condition_note="back bottom-left corner worn back 0.24 mm")
+    app.write_catalogue(library, columns, rows)
+    path = server + "/api/measurements"
+    assert call(path + "/preview", {"scope": "stale"})[0] == 200
+    job = wait_for_job(server)
+    assert job["kind"] == "preview"
+    run = call(path + "?run_id=" + job["run_id"])[1]
+    assert run["total"] == run["protected"] == 1
+    assert call(path)[1]["runs"][0]["id"] == job["run_id"]
+    assert call(path + "/decide", {"run_id": run["id"], "action": "apply", "card_ids": ["box01-0001"]})[0] == 409
+    state = call(server + "/api/state")[1]
+    assert state["stale_measurements"] == 0
+    first = state["rescan_center"][0]
+    assert first["locations"] == ["back bottom-left corner"] and not first["pulled"]
+    assert first["priority"] == 0 and state["cards"][0]["grade_review"]["action"] == "rescan"
+    pull = {"card_id": "box01-0001", "pulled": True}
+    assert call(server + "/api/rescans/pull", pull)[0] == 200
+    assert app.CardApp(library).state()["rescan_center"][0]["pulled"]
+    assert call(server + "/api/rescans/pull", pull | {"pulled": "yes"})[0] == 400
+    assert call(server + "/api/rescans/pull", pull | {"stamp": "old"})[0] == 409
+    assert call(server + "/api/rescans/pull", pull | {"pulled": False})[0] == 200
+    monkeypatch.setattr(app, "measured_row", lambda *a: dict(centering_worst="53", condition_grade="8",
+                        corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]",
+                        measured_sites="back bottom-left corner"))
+    call(path + "/preview", {"scope": "card", "card_id": first["card_id"]})
+    latest = wait_for_job(server)
+    assert call(server + "/api/state")[1]["cards"][0]["scan_grade"] == "7"
+    decision = {"run_id": latest["run_id"], "card_ids": [first["card_id"]], "action": "apply"}
+    assert call(path + "/decide", decision)[1]["saved"] == 1
+    assert call(server + "/api/state")[1]["rescan_center"] == []
+    assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1
+    assert call(server + "/api/state")[1]["rescan_center"][0] == first

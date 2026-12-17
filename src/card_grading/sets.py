@@ -481,7 +481,7 @@ def inventory(rows: list[dict], checklist: Checklist) -> list[dict]:
     found: dict[tuple[str, str], dict] = {}
     for row in rows:
         key = prices._key(row)
-        if not all(key) or row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+        if not all(key) or not duplicates.original(row):
             continue
         of_set = found.setdefault(key[:2], {"year": row["year"], "brand": row["brand"].upper(), "numbers": {},
                                             "copies": 0, "value": 0.0, "unknown": []})

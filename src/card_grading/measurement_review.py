@@ -151,6 +151,12 @@ def history(library: Path, run_id: str = "") -> dict:
                                         for c in run["changes"]]}
 
 
+def active(row: dict, record: dict) -> bool:
+    """Old requests follow only their original card, and disappear after better measurements."""
+    return bool(record.get("reason") and record.get("stamp") == row.get("scanned_at") and
+                record.get("revision", "") == (row.get("measurement_revision") or ""))
+
+
 def queue_records(library: Path) -> dict[str, dict]:
     return {cid: json.loads(data) for cid, data in catalogue.review_data(library, "SELECT card_id, record "
                                                                                 "FROM rescan_queue")}
@@ -288,10 +294,20 @@ def preview(app, options: dict) -> dict:
     def work(job: Job) -> str:
         job.stoppable = True
         _, rows = read_catalogue(app.library)
-        wanted = {r["card_id"] for r in rows if (not batch or r["batch"] == batch) and (
-            scope == "all" or (scope == "card" and r["card_id"] == cid)
-            or (scope == "stale" and is_stale(r))
-            or (scope == "waiting" and (is_stale(r) or not r.get("corners_seen"))))}
+        records = queue_records(app.library)
+
+        def eligible(row):
+            if scope == "card":
+                return row["card_id"] == cid
+            if not duplicates.original(row):
+                return False
+            if scope == "all":
+                return True
+            if active(row, records.get(row["card_id"], {})):
+                return False
+            return is_stale(row) or (scope == "waiting" and not row.get("corners_seen"))
+
+        wanted = {r["card_id"] for r in rows if (not batch or r["batch"] == batch) and eligible(r)}
         if scope == "card" and not wanted:
             raise ApiError("This card is no longer in the library.")
         _, result = measure(app, rows, wanted, label, job)

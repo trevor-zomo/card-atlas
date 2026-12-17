@@ -25,6 +25,21 @@ SAME_AS_COLUMN = "same_as"
 DUPLICATE_COLUMN = "duplicate"
 DUPLICATE_COLUMNS = [FINGERPRINT_COLUMN, SAME_AS_COLUMN, DUPLICATE_COLUMN]
 RESCAN, COPY = "rescan", "copy"
+SECOND_LOOK_COLUMN = "second_look"
+SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW, SECOND_LOOK_NONE = "yes", "review", "none"
+
+
+def pending(row: dict) -> bool:
+    return row.get(SECOND_LOOK_COLUMN) in (SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW)
+
+
+def original(row: dict) -> bool:
+    return row.get(DUPLICATE_COLUMN) != RESCAN and not pending(row)
+
+
+def hold(row: dict, reason: str) -> None:
+    """An unresolved second scan is never a duplicate suggestion that bulk actions can accept."""
+    row.update(second_look=SECOND_LOOK_REVIEW, same_as="", duplicate="", rescan_reason=reason)
 
 # A fingerprint has a bit for every pair of neighbours in a grid of FINGERPRINT_SIZE rows: whether
 # the right one is the lighter of the two
@@ -107,6 +122,8 @@ def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> in
                 print_ = ""   # an image that cannot be read gets no fingerprint, and does not stop the others
         if again and not row.get(DUPLICATE_COLUMN):
             row[SAME_AS_COLUMN] = ""
+        if pending(row):
+            continue
         if print_ and (new or again) and not row.get(SAME_AS_COLUMN) and known_rows:
             earlier = known[:len(known_rows)]
             # either way up: turning this image is the same as turning the other one
@@ -114,7 +131,9 @@ def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> in
                                      for way in (print_, _upside_down(print_))))
             nearest = int(distances.argmin())
             if distances[nearest] <= MAX_DISTANCE:
-                row[SAME_AS_COLUMN] = known_rows[nearest].get(SAME_AS_COLUMN) or known_rows[nearest]["card_id"]
+                match = known_rows[nearest]
+                row[SAME_AS_COLUMN] = (match["card_id"] if match.get(DUPLICATE_COLUMN) == COPY
+                                       else match.get(SAME_AS_COLUMN) or match["card_id"])
                 found += 1
         if _is_fingerprint(print_):
             known[len(known_rows)] = _as_bytes(print_)
@@ -132,8 +151,17 @@ def mark_same_codes(rows: list[dict]) -> None:
     codes = {row["card_id"]: row.get("card_code") or "" for row in rows}
     first: dict[str, str] = {}
     for row in rows:
+        if pending(row):
+            continue
         code = codes[row["card_id"]]
         if not code:
+            continue
+        if row.get(DUPLICATE_COLUMN) == RESCAN:
+            # Correcting an identity must never silently transfer a rescan to another physical copy.
+            target = row.get(SAME_AS_COLUMN)
+            if codes.get(target) != code:
+                row["rescan_target"] = target or ""
+                hold(row, "The card identity changed. Check both scans before linking them again.")
             continue
         earliest = first.setdefault(code, row["card_id"])
         if earliest != row["card_id"]:
@@ -152,8 +180,6 @@ def mark_same_codes(rows: list[dict]) -> None:
 # a scan is of is told by its code; of several copies, by where the copy lay in its load when the
 # whole load went through again in order, or else by how far apart the borders of the two scans
 # are (millimetres): no further than the first of these, and this much nearer than the next copy
-SECOND_LOOK_COLUMN = "second_look"
-SECOND_LOOK_WAITING, SECOND_LOOK_NONE = "yes", "none"
 ORDERED_LOADS = 4            # so many cards without a copy, in one order, say that a load went through in order
 SAME_PLACE = 3               # how many places off a copy may lie from where the order puts it
 SAME_BORDERS_MM = (0.12, 0.08)
@@ -172,7 +198,7 @@ def join_second_looks(marked: list[dict], rows: list[dict], apart=None) -> dict[
     taken: set[str] = set()
     firsts: dict[str, list[dict]] = {}
     for row in rows:
-        if row["card_id"] not in theirs and row.get("card_code") and row.get(DUPLICATE_COLUMN) != RESCAN:
+        if row["card_id"] not in theirs and row.get("card_code") and original(row):
             firsts.setdefault(row["card_code"], []).append(row)
 
     def place(row: dict) -> int:

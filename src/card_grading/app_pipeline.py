@@ -16,19 +16,18 @@ from card_grading import (
     calibration,
     capture,
     card_driver,
-    condition,
     duplicates,
     grader,
     identify,
     measurement_review,
     pricedb,
     prices,
+    rescan_center,
     sets,
 )
 from card_grading.app_cards import (
     KEPT_APART_COLUMN,
     MEASURE_COLUMNS,
-    borders_apart,
     cards_of,
     fix_sides,
     is_stale,
@@ -109,27 +108,19 @@ class PipelineMixin:
             job.process.terminate()
         return job.as_dict()
 
-    def _added(self, job: Job, rows: list[dict], second_look: bool = False) -> str:
+    def _added(self, job: Job, rows: list[dict]) -> str:
         """Say what was added, and have the new cards measured, read and priced behind the scenes.
 
         That is no part of the scan: the scanner is free for the next stack as soon as the cards
         of this one are in the library (see ``_work_through``).
 
-        ``second_look`` says that the cards are in the library already and went through once more,
+        The persisted second-look flag says that the cards are in the library already and went through once more,
         the other way round: they are joined to their first scans once they are read (see
-        ``_join_second_looks``).
+        ``rescan_center.join``).
         """
         if not rows:
             raise ApiError("No cards were scanned")
         batch = rows[0]["batch"]   # as the library spells it, which may not be how it was typed
-        if second_look:
-            added = {row["card_id"] for row in rows}
-            with self.lock:
-                columns, catalogue = read_catalogue(self.library)
-                for row in catalogue:
-                    if row["card_id"] in added:
-                        row[duplicates.SECOND_LOOK_COLUMN] = duplicates.SECOND_LOOK_WAITING
-                write_catalogue(self.library, columns, catalogue)
         job.card_ids = [row["card_id"] for row in rows]
         to_review = sum(row["status"] == capture.STATUS_REVIEW for row in rows)
         fronts_only = sum(row.get("note") == "no back image" for row in rows)
@@ -418,6 +409,7 @@ class PipelineMixin:
     def scan(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
+        rescan = rescan_center.prepare(self.library, options | {"batch": batch})
         resolution = int(options.get("resolution") or capture.DEFAULT_RESOLUTION)
         if not 1 <= resolution <= capture.MAX_FEEDER_RESOLUTION:
             raise ApiError(f"resolution: from 1 to {capture.MAX_FEEDER_RESOLUTION} dpi")
@@ -444,11 +436,11 @@ class PipelineMixin:
                 self.library, batch, resolution, device, flip=bool(options.get("flip")),
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
-                stop_event=job.stop,
+                stop_event=job.stop, rescan=rescan,
                 on_progress=lambda done, total, _: self._cropping(job, done, total),
                 # how many cards have left the feeder so far (how many there are in it is not known)
                 on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
-            return self._added(job, rows, bool(options.get("second_look")))
+            return self._added(job, rows)
         return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
 
     @staticmethod
@@ -508,6 +500,7 @@ class PipelineMixin:
     def import_folder(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
+        rescan = rescan_center.prepare(self.library, options | {"batch": batch})
         folder = Path(str(options.get("folder") or "")).expanduser()
         if not str(options.get("folder") or "").strip() or not folder.is_dir():
             raise ApiError(f"Not a folder: {folder}")
@@ -517,9 +510,9 @@ class PipelineMixin:
             job.say(f"Importing the scans in {folder} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
-                stop_event=job.stop,
+                stop_event=job.stop, rescan=rescan,
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            return self._added(job, rows, bool(options.get("second_look")))
+            return self._added(job, rows)
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -555,15 +548,16 @@ class PipelineMixin:
         default_batch = re.sub(r"-\d{8}-\d{6}$", "", folder.name)
         batch = str(options.get("batch") or default_batch).strip()
         _check_batch(batch)
+        rescan = rescan_center.prepare(self.library, options | {"batch": batch})
 
         def work(job: Job) -> str:
             job.stoppable = True
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
-                stop_event=job.stop,
+                stop_event=job.stop, rescan=rescan,
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            summary = self._added(job, rows, bool(options.get("second_look")))
+            summary = self._added(job, rows)
             shutil.rmtree(folder, ignore_errors=True)
             self._remove_failed_meta(folder.name)
             return summary
@@ -647,7 +641,7 @@ class PipelineMixin:
         """
         said = self._read(job, batch, redo)
         said += self._check_and_price(job)
-        said += self._join_second_looks(job)
+        said += rescan_center.join(self, job)
 
         settings = self.settings()
         _, rows = read_catalogue(self.library)
@@ -656,7 +650,7 @@ class PipelineMixin:
                  if (new is None or row["card_id"] in new)
                  and (batch is None or row["batch"] == batch)
                  and row.get(KEPT_APART_COLUMN) != "yes" and set_aside(row, settings)
-                 and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN]   # a second scan is no further card
+                 and duplicates.original(row)]   # a second scan is no further card
         if aside:
             cards = [f"card {places[row['card_id']][0]} of {places[row['card_id']][1]} "
                      f"{(row.get('player') or row['card_id']).title()} #{row.get('card_number') or '?'}"
@@ -676,62 +670,6 @@ class PipelineMixin:
         """How many of some cards have not been read, as the catalogue is now."""
         _, rows = read_catalogue(self.library)
         return sum(1 for row in rows if row["card_id"] in wanted and is_unread(row))
-
-    def _join_second_looks(self, job: Job) -> list[str]:
-        """Join the cards of a second look to their first scans, and measure each card on both.
-
-        Returns what there is to say.
-
-        A card of a second look waits until it has been read: its code says which card of the
-        library it is a scan of (see ``duplicates.join_second_looks``). It becomes a rescan of that
-        card, so it is no further copy of it; a card that the library does not hold stays a card.
-        """
-        with self.lock:
-            columns, rows = read_catalogue(self.library)
-            waiting = [row for row in rows if row.get(duplicates.SECOND_LOOK_COLUMN) == duplicates.SECOND_LOOK_WAITING
-                       and row.get("card_code")]
-            if not waiting:
-                return []
-            job.say(f"Joining {cards_of(len(waiting))} of a second look to their first scans ...")
-            joined = duplicates.join_second_looks(
-                waiting, rows, lambda row, earlier: borders_apart(self.library, row, earlier))
-            for row in waiting:
-                earlier, sure = joined.get(row["card_id"], ("", True))
-                row[duplicates.SECOND_LOOK_COLUMN] = "" if earlier else duplicates.SECOND_LOOK_NONE
-                if earlier:
-                    row[duplicates.SAME_AS_COLUMN], row[duplicates.DUPLICATE_COLUMN] = earlier, duplicates.RESCAN
-                    if not sure:
-                        row["note"] = "; ".join(filter(None, [row.get("note"), (
-                            f"second look: the library has several copies of this card, and it is not sure that "
-                            f"{earlier} is the one that this is a second scan of")]))
-            write_catalogue(self.library, columns, rows)
-            together = {row["card_id"] for row in waiting if row["card_id"] in joined} | {
-                earlier for earlier, _ in joined.values()}
-        # the measuring takes a while: what it finds is added to the catalogue as it is by then
-        todo = [row for row in rows if row["card_id"] in together]
-        measure_centering(self.library, todo, rows)
-        results = {row["card_id"]: {column: row.get(column, "") for column in MEASURE_COLUMNS} for row in todo}
-        with self.lock:
-            columns, rows = read_catalogue(self.library)
-            for row in rows:
-                row.update(results.get(row["card_id"], {}))
-            write_catalogue(self.library, columns, rows)
-        unsure = sum(not sure for _, sure in joined.values())
-        without = len(waiting) - len(joined)
-        # a card that went in the same way round as before shows the same corners again, and no more
-        same_way = [row for row in todo if row["card_id"] in joined and capture.is_cut_off(row)
-                    and condition.NOTE_CUT_OFF in (row.get("condition_note") or "")]
-        if same_way:
-            places = load_places(rows)
-            job.say("Went in the same way round as before: " + ", ".join(
-                f"card {places[row['card_id']][0]} of {places[row['card_id']][1]} "
-                f"{(row.get('player') or row['card_id']).title()}" for row in same_way))
-        return [f"{len(joined)} of {cards_of(len(waiting))} of the second look joined to their first scans and "
-                "measured on both"
-                + (f" ({unsure} of them to one of several copies: check those)" if unsure else "")
-                + (f"; {len(same_way)} went in the same way round as before and show no more than they did: turn "
-                   "them round and scan them as a second look once more" if same_way else "")
-                + (f"; {without} are not in the library yet and stay as new cards" if without else "")]
 
     def _check_and_price(self, job: Job) -> list[str]:
         """Hold the cards against the lists of their sets and look their prices up. Returns what there is to say."""
@@ -806,6 +744,9 @@ class PipelineMixin:
                 job.went_wrong(f"{cards_of(left)} could not be read")
             # what was read is held against the lists of the sets, which puts a name right that was read a letter off
             self._check_sets()
+            if not job.stop.is_set():
+                for message in rescan_center.join(self, job):
+                    job.say(message)
             _, catalogue = read_catalogue(self.library)
             read = {row["card_id"] for row in rows}
             rows = [row for row in catalogue if row["card_id"] in read]
@@ -880,7 +821,7 @@ class PipelineMixin:
             scoped = [row for row in rows
                       if (batch is None or row["batch"] == batch)
                       and (wanted_ids is None or row["card_id"] in wanted_ids)
-                      and row.get(duplicates.DUPLICATE_COLUMN) != duplicates.RESCAN
+                      and duplicates.original(row)
                       and row.get("front_file") and (self.library / row["front_file"]).is_file()]
             todo = (
                 scoped
