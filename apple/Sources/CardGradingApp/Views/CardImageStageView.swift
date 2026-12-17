@@ -11,6 +11,7 @@ struct CardImageStageView: View {
     @Binding var activeStageSide: String
     @Binding var stageMode: StageOverlayMode
     let onZoomSide: (String) -> Void
+    let onFindings: () -> Void
 
     var body: some View {
         let hasBack = !card.backFile.isEmpty
@@ -19,28 +20,26 @@ struct CardImageStageView: View {
             && (inspectGeometry?.height ?? 0) > 0
 
         VStack(spacing: 12) {
-            // Stage top control strip: Mode Picker + Method Badge + iOS Side Switch
+            // Keep the side, overlay and original scan together.
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    #if os(iOS)
-                    if hasBack {
+                    if hasBack && !card.frontFile.isEmpty {
                         Picker("Side", selection: $activeStageSide) {
                             Text("Front").tag("front")
                             Text("Back").tag("back")
                         }
                         .pickerStyle(.segmented)
+                        .labelsHidden()
                         .frame(maxWidth: 152)
                         .environment(\.colorScheme, .dark)
+                        .onChange(of: activeStageSide) { _, side in
+                            if side == "back" { stageMode = .card }
+                        }
                     } else {
-                        Text("Front scan")
+                        Text(hasBack ? "Back scan" : card.frontFile.isEmpty ? "No scan available" : "Front scan")
                             .font(.note.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.64))
                     }
-                    #else
-                    Text(hasBack ? "Front and back" : "Front")
-                        .font(.note.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.64))
-                    #endif
 
                     Spacer(minLength: 6)
 
@@ -57,6 +56,7 @@ struct CardImageStageView: View {
                             let isDisabled = (mode == .centering && !hasMeasuredGeometry)
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) {
+                                    if mode == .centering { activeStageSide = "front" }
                                     stageMode = mode
                                 }
                             } label: {
@@ -85,43 +85,37 @@ struct CardImageStageView: View {
                             .disabled(isDisabled)
                             .help(isDisabled ? "Centring border geometry not measured yet" : "Switch stage view to \(mode.label)")
                         }
+                        Button(action: onFindings) {
+                            Label("Findings", systemImage: "scope")
+                                .font(.note.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(Color.white.opacity(0.1), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(card.frontFile.isEmpty && !hasBack)
                     }
                 }
             }
 
             // Stage artwork presentation
-            #if os(macOS)
-            HStack(alignment: .center, spacing: 16) {
-                stageImagePanel(
-                    side: "front",
-                    path: card.frontFile,
-                    geometry: stageMode == .centering ? inspectGeometry : nil,
-                    maxHeight: 380
-                )
-                if hasBack {
-                    stageImagePanel(
-                        side: "back",
-                        path: card.backFile,
-                        geometry: nil,
-                        maxHeight: 380
-                    )
-                }
-            }
-            #else
-            let shownSide = hasBack ? activeStageSide : "front"
+            let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
             let shownPath = shownSide == "front" ? card.frontFile : card.backFile
             stageImagePanel(
                 side: shownSide,
                 path: shownPath,
                 geometry: (shownSide == "front" && stageMode == .centering) ? inspectGeometry : nil,
-                maxHeight: 390
+                maxHeight: stageHeight
             )
-            #endif
 
             HStack {
-                Label("Tap card to zoom full resolution", systemImage: "plus.magnifyingglass")
-                    .font(.fine)
-                    .foregroundStyle(.white.opacity(0.5))
+                Button { onZoomSide(shownSide) } label: {
+                    Label("Full resolution", systemImage: "plus.magnifyingglass")
+                        .font(.note.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+                .disabled(shownPath.isEmpty)
                 Spacer()
                 if !card.dpi.isEmpty {
                     Text("\(card.dpi) dpi")
@@ -130,12 +124,20 @@ struct CardImageStageView: View {
                 }
             }
         }
-        .padding(18)
+        .padding(14)
         .background(AppColors.stageBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(AppColors.stageBorder, lineWidth: 1)
         }
+    }
+
+    private var stageHeight: CGFloat {
+        #if os(macOS)
+        415
+        #else
+        290
+        #endif
     }
 
     @ViewBuilder
@@ -203,6 +205,10 @@ struct CardImageStageView: View {
         .onTapGesture {
             if !path.isEmpty { onZoomSide(side) }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Enlarge \(side) scan")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { if !path.isEmpty { onZoomSide(side) } }
         .overlay(alignment: .bottomLeading) {
             Text(side.capitalized)
                 .font(.fine.weight(.semibold))
@@ -226,25 +232,34 @@ struct CardCornerLoupeSectionView: View {
 
     var body: some View {
         let hasBack = !card.backFile.isEmpty
-        let effectiveSide = (loupeSide == "back" && hasBack) ? "back" : "front"
+        let effectiveSide = hasBack && (loupeSide == "back" || card.frontFile.isEmpty) ? "back" : "front"
         let corners: [CornerPosition] = [.tl, .tr, .bl, .br]
         let version = store.imageVersions[card.cardId] ?? 0
 
         SectionCard {
-            HStack(alignment: .center, spacing: 10) {
+            #if os(macOS)
+            let header = AnyLayout(HStackLayout(alignment: .center, spacing: 10))
+            let columns = 4
+            #else
+            let header = AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            let columns = 2
+            #endif
+            header {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Corners, up close")
                         .font(.heading)
                     let stats = [
                         card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
-                        card.borderMarks.isEmpty ? nil : "Border marks \(card.borderMarks) mm",
+                        card.borderShare.map { "Border marks \($0)" },
                     ].compactMap { $0 }.joined(separator: " \u{00b7} ")
                     Text(stats.isEmpty ? "Tap any corner to magnify" : stats)
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
 
+                #if os(macOS)
                 Spacer()
+                #endif
 
                 // How much of the front's corners a scan showed, as the server counted them.
                 if let seenText = CardLogic.cornersSeenText(card) {
@@ -256,7 +271,7 @@ struct CardCornerLoupeSectionView: View {
                     )
                 }
 
-                if hasBack {
+                if hasBack && !card.frontFile.isEmpty {
                     Picker("Side", selection: $loupeSide) {
                         Text("Front").tag("front")
                         Text("Back").tag("back")
@@ -267,13 +282,7 @@ struct CardCornerLoupeSectionView: View {
                 }
             }
 
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 10),
-                    GridItem(.flexible(), spacing: 10),
-                ],
-                spacing: 10
-            ) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: columns), spacing: 10) {
                 ForEach(Array(corners.enumerated()), id: \.offset) { _, pos in
                     Button {
                         onZoomCorner(pos)
@@ -301,6 +310,7 @@ struct CardCornerLoupeSectionView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Magnify \(effectiveSide) \(pos.label)")
                     .help("Magnify \(pos.label)")
                 }
             }

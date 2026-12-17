@@ -18,6 +18,7 @@
 		68FD7ED94012F6C77856054B /* GuideMatcher.swift */ = {isa = PBXBuildFile; fileRef = 8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */; };
 		D3B6401B8792098EE86E7135 /* GuideModels.swift */ = {isa = PBXBuildFile; fileRef = 2C26EC3BF140A41EE95EFA14 /* GuideModels.swift */; };
 		E78E790F584191291059D80C /* InspectModels.swift */ = {isa = PBXBuildFile; fileRef = F82E5F378BF635233BC460E8 /* InspectModels.swift */; };
+		3EECB778957CC63D8185A099 /* CardReview.swift */ = {isa = PBXBuildFile; fileRef = AA3CC75D39901F1FF5257905 /* CardReview.swift */; };
 		EBBB8150274BCE59EC996281 /* JobModels.swift */ = {isa = PBXBuildFile; fileRef = C496203FE1CA37CBFAC053A3 /* JobModels.swift */; };
 		F6C0681149C21D4F2606657B /* Models.swift */ = {isa = PBXBuildFile; fileRef = 8647D446CC0C0CB1C0EE46C8 /* Models.swift */; };
 		7A9EF946781BF54D9E898DF6 /* OfflineCache.swift */ = {isa = PBXBuildFile; fileRef = 411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */; };
@@ -36,6 +37,7 @@
 		1C8E346C5BA771CC6E9ED941 /* GuideMatcher.swift */ = {isa = PBXBuildFile; fileRef = 8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */; };
 		C7D95CE69EA2032871CAAF48 /* GuideModels.swift */ = {isa = PBXBuildFile; fileRef = 2C26EC3BF140A41EE95EFA14 /* GuideModels.swift */; };
 		343F9238BC27CF91E588D5BF /* InspectModels.swift */ = {isa = PBXBuildFile; fileRef = F82E5F378BF635233BC460E8 /* InspectModels.swift */; };
+		BCC4B4DDA397E0204AB963EA /* CardReview.swift */ = {isa = PBXBuildFile; fileRef = AA3CC75D39901F1FF5257905 /* CardReview.swift */; };
 		407D8E7E4C786ADB080A9D62 /* JobModels.swift */ = {isa = PBXBuildFile; fileRef = C496203FE1CA37CBFAC053A3 /* JobModels.swift */; };
 		C47798D9137F2C51A813B56C /* Models.swift */ = {isa = PBXBuildFile; fileRef = 8647D446CC0C0CB1C0EE46C8 /* Models.swift */; };
 		BCD5B908641787B44122CAA7 /* OfflineCache.swift */ = {isa = PBXBuildFile; fileRef = 411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */; };
@@ -47,6 +49,8 @@
 		0AAC94E3B4AA6A7288E30157 /* ActivityStripView.swift */ = {isa = PBXBuildFile; fileRef = 843091B8A289E1D850300912 /* ActivityStripView.swift */; };
 		774E8EE005F29B3043A7BC8F /* CachedAsyncImage.swift */ = {isa = PBXBuildFile; fileRef = AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */; };
 		D4F5B414AE807B6614317A65 /* CardDetailView.swift */ = {isa = PBXBuildFile; fileRef = 76050868845DF26FDDFF8DC3 /* CardDetailView.swift */; };
+		53016FC81623806B32A4C909 /* ScanFindingsView.swift */ = {isa = PBXBuildFile; fileRef = 9A34C0805215F519E9506382 /* ScanFindingsView.swift */; };
+		A890FD20CD9B3DA16350B7AA /* CardReviewViews.swift */ = {isa = PBXBuildFile; fileRef = F00DAACD103AE665AD1DE0C4 /* CardReviewViews.swift */; };
 		7AE2F94B236D90B66E284464 /* CardEditSheetView.swift */ = {isa = PBXBuildFile; fileRef = CDFB8EA0E3D41E64EB6E59E9 /* CardEditSheetView.swift */; };
 		B4B3A8B861E5D2CE93B8E451 /* CardGradingSectionView.swift */ = {isa = PBXBuildFile; fileRef = 5405CB7B7153A85D9F7A6670 /* CardGradingSectionView.swift */; };
 		94A1A990AF61D600B6748D16 /* CardImageStageView.swift */ = {isa = PBXBuildFile; fileRef = 375F5D92F0F988CC5FF35CB2 /* CardImageStageView.swift */; };
@@ -68,6 +72,8 @@
 		F7A1301AEA0029E1F2B6A671 /* ActivityStripView.swift */ = {isa = PBXBuildFile; fileRef = 843091B8A289E1D850300912 /* ActivityStripView.swift */; };
 		2636207A1F6BEB0A48CCE89C /* CachedAsyncImage.swift */ = {isa = PBXBuildFile; fileRef = AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */; };
 		BE78FF9C9E6BC4FEABF9E15C /* CardDetailView.swift */ = {isa = PBXBuildFile; fileRef = 76050868845DF26FDDFF8DC3 /* CardDetailView.swift */; };
+		9C480DCC255E38C7B9815522 /* ScanFindingsView.swift */ = {isa = PBXBuildFile; fileRef = 9A34C0805215F519E9506382 /* ScanFindingsView.swift */; };
+		91CDC61EA134AAF9F1F5CFCB /* CardReviewViews.swift */ = {isa = PBXBuildFile; fileRef = F00DAACD103AE665AD1DE0C4 /* CardReviewViews.swift */; };
 		2419272E6CAB5BCD6E015449 /* CardEditSheetView.swift */ = {isa = PBXBuildFile; fileRef = CDFB8EA0E3D41E64EB6E59E9 /* CardEditSheetView.swift */; };
 		7063C518781E344962D11145 /* CardGradingSectionView.swift */ = {isa = PBXBuildFile; fileRef = 5405CB7B7153A85D9F7A6670 /* CardGradingSectionView.swift */; };
 		E8DDDB9E25473FC41DF87312 /* CardImageStageView.swift */ = {isa = PBXBuildFile; fileRef = 375F5D92F0F988CC5FF35CB2 /* CardImageStageView.swift */; };
@@ -120,6 +126,7 @@
 		8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GuideMatcher.swift"; path = "Sources/CardGradingKit/GuideMatcher.swift"; sourceTree = "<group>"; };
 		2C26EC3BF140A41EE95EFA14 /* GuideModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GuideModels.swift"; path = "Sources/CardGradingKit/GuideModels.swift"; sourceTree = "<group>"; };
 		F82E5F378BF635233BC460E8 /* InspectModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InspectModels.swift"; path = "Sources/CardGradingKit/InspectModels.swift"; sourceTree = "<group>"; };
+		AA3CC75D39901F1FF5257905 /* CardReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardReview.swift"; path = "Sources/CardGradingKit/CardReview.swift"; sourceTree = "<group>"; };
 		C496203FE1CA37CBFAC053A3 /* JobModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "JobModels.swift"; path = "Sources/CardGradingKit/JobModels.swift"; sourceTree = "<group>"; };
 		8647D446CC0C0CB1C0EE46C8 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Models.swift"; path = "Sources/CardGradingKit/Models.swift"; sourceTree = "<group>"; };
 		411A4A3ACBE8CB8B1446DFDC /* OfflineCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OfflineCache.swift"; path = "Sources/CardGradingKit/OfflineCache.swift"; sourceTree = "<group>"; };
@@ -131,6 +138,8 @@
 		843091B8A289E1D850300912 /* ActivityStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ActivityStripView.swift"; path = "Sources/CardGradingApp/Views/ActivityStripView.swift"; sourceTree = "<group>"; };
 		AA155ED086F08281D5DD2B51 /* CachedAsyncImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CachedAsyncImage.swift"; path = "Sources/CardGradingApp/Views/CachedAsyncImage.swift"; sourceTree = "<group>"; };
 		76050868845DF26FDDFF8DC3 /* CardDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardDetailView.swift"; path = "Sources/CardGradingApp/Views/CardDetailView.swift"; sourceTree = "<group>"; };
+		9A34C0805215F519E9506382 /* ScanFindingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ScanFindingsView.swift"; path = "Sources/CardGradingApp/Views/ScanFindingsView.swift"; sourceTree = "<group>"; };
+		F00DAACD103AE665AD1DE0C4 /* CardReviewViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardReviewViews.swift"; path = "Sources/CardGradingApp/Views/CardReviewViews.swift"; sourceTree = "<group>"; };
 		CDFB8EA0E3D41E64EB6E59E9 /* CardEditSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardEditSheetView.swift"; path = "Sources/CardGradingApp/Views/CardEditSheetView.swift"; sourceTree = "<group>"; };
 		5405CB7B7153A85D9F7A6670 /* CardGradingSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardGradingSectionView.swift"; path = "Sources/CardGradingApp/Views/CardGradingSectionView.swift"; sourceTree = "<group>"; };
 		375F5D92F0F988CC5FF35CB2 /* CardImageStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardImageStageView.swift"; path = "Sources/CardGradingApp/Views/CardImageStageView.swift"; sourceTree = "<group>"; };
@@ -220,6 +229,7 @@
 				8C5E4CBF04B046073E23A029,
 				2C26EC3BF140A41EE95EFA14,
 				F82E5F378BF635233BC460E8,
+				AA3CC75D39901F1FF5257905,
 				C496203FE1CA37CBFAC053A3,
 				8647D446CC0C0CB1C0EE46C8,
 				411A4A3ACBE8CB8B1446DFDC,
@@ -248,6 +258,8 @@
 				843091B8A289E1D850300912,
 				AA155ED086F08281D5DD2B51,
 				76050868845DF26FDDFF8DC3,
+				9A34C0805215F519E9506382,
+				F00DAACD103AE665AD1DE0C4,
 				CDFB8EA0E3D41E64EB6E59E9,
 				5405CB7B7153A85D9F7A6670,
 				375F5D92F0F988CC5FF35CB2,
@@ -454,6 +466,7 @@
 				68FD7ED94012F6C77856054B,
 				D3B6401B8792098EE86E7135,
 				E78E790F584191291059D80C,
+				3EECB778957CC63D8185A099,
 				EBBB8150274BCE59EC996281,
 				F6C0681149C21D4F2606657B,
 				7A9EF946781BF54D9E898DF6,
@@ -479,6 +492,7 @@
 				1C8E346C5BA771CC6E9ED941,
 				C7D95CE69EA2032871CAAF48,
 				343F9238BC27CF91E588D5BF,
+				BCC4B4DDA397E0204AB963EA,
 				407D8E7E4C786ADB080A9D62,
 				C47798D9137F2C51A813B56C,
 				BCD5B908641787B44122CAA7,
@@ -497,6 +511,8 @@
 				0AAC94E3B4AA6A7288E30157,
 				774E8EE005F29B3043A7BC8F,
 				D4F5B414AE807B6614317A65,
+				53016FC81623806B32A4C909,
+				A890FD20CD9B3DA16350B7AA,
 				7AE2F94B236D90B66E284464,
 				B4B3A8B861E5D2CE93B8E451,
 				94A1A990AF61D600B6748D16,
@@ -525,6 +541,8 @@
 				F7A1301AEA0029E1F2B6A671,
 				2636207A1F6BEB0A48CCE89C,
 				BE78FF9C9E6BC4FEABF9E15C,
+				9C480DCC255E38C7B9815522,
+				91CDC61EA134AAF9F1F5CFCB,
 				2419272E6CAB5BCD6E015449,
 				7063C518781E344962D11145,
 				E8DDDB9E25473FC41DF87312,

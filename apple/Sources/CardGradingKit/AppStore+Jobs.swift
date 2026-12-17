@@ -266,6 +266,16 @@ extension AppStore {
         }
     }
 
+    /// Prepare the next capture without touching hardware or changing the usual scan resolution.
+    public func prepareRescan(for card: Card) {
+        guard CardLogic.boxNameError(card.batch) == nil else { return }
+        scanBatch = card.batch
+        preparedRescan = (card.cardId, preparedRescan?.previousSingleSided ?? scanSingleSided)
+        scanSingleSided = false
+        scanSecondLook = true
+        selectedTab = .scan
+    }
+
     public func startScan() async {
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -274,7 +284,7 @@ extension AppStore {
         do {
             let started = try await client.startScan(
                 batch: batch,
-                resolution: scanResolution,
+                resolution: nextScanResolution,
                 device: selectedDevice.isEmpty ? nil : selectedDevice,
                 fullArea: scanFullArea,
                 flip: scanFlip,

@@ -466,12 +466,14 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     /// What sending the card in comes to by those likelihoods; `nil` without prices for graded cards.
     public var aiEV: AIGradeValue?
     public var gradeReview: GradeReview?
+    public var reviewSummary: CardReviewSummary?
 
     enum CodingKeys: String, CodingKey {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
         case value, rarity, category, triage, unread, worth, ladder
         case aiGrade = "ai_grade"
         case gradeReview = "grade_review"
+        case reviewSummary = "review_summary"
         case aiExpected = "ai_expected"
         case aiModel = "ai_model"
         case aiProbMap = "ai_prob_map"
@@ -745,6 +747,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
         aiGrade = c.decodeFlexibleString(.aiGrade)
         gradeReview = try? c.decode(GradeReview.self, forKey: .gradeReview)
+        reviewSummary = try? c.decode(CardReviewSummary.self, forKey: .reviewSummary)
         aiExpected = c.decodeFlexibleString(.aiExpected)
         aiModel = c.decodeFlexibleString(.aiModel)
         aiProbMap = (try? c.decode([String: Double].self, forKey: .aiProbMap)) ?? [:]

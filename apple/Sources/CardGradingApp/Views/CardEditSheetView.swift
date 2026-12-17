@@ -10,12 +10,12 @@ struct CardQuickGradeSectionView: View {
     let onSaveGrade: (String) -> Void
 
     var body: some View {
-        SectionCard {
+        SectionCard(padding: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text("Choose a grade from 1 to 10 to override the AI grade after inspecting in hand.")
+                    Text("Your grade takes priority in the value comparison. Clear it to use the estimate again.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -30,7 +30,12 @@ struct CardQuickGradeSectionView: View {
                 }
             }
 
-            HStack(spacing: 5) {
+            #if os(iOS)
+            let columns = 5
+            #else
+            let columns = 10
+            #endif
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
                 ForEach(1 ... 10, id: \.self) { g in
                     let str = String(g)
                     let active = card.ownGrade == str
@@ -40,7 +45,9 @@ struct CardQuickGradeSectionView: View {
                         Text(str)
                             .font(.item.weight(active ? .bold : .semibold).monospacedDigit())
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
+                            .frame(minHeight: 42)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                             .background(
                                 active ? AppColors.accentFill : AppColors.chipBackground,
                                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -49,6 +56,8 @@ struct CardQuickGradeSectionView: View {
                             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("My grade \(g)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
                     .disabled(!store.connectionStatus.isOnline)
                 }
             }

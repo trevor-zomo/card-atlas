@@ -4,6 +4,113 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("A saved grade keeps its source and range, and older offline snapshots stay usable")
+    func cardReviewSummary() throws {
+        let json = """
+        {"card_id":"box01-0001","card_number":"58","player":"ENOS CABELL","border_marks":"0.13","scan_grade":"7",
+        "ai_grade":"8","review_summary":{"source":"ai","grade":8,"interval":{"low":7,"high":9,"share":0.86},
+        "recommendation":"Check the grade","reason":"Check the corner."}}
+        """
+        var card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        #expect(card.review.source == .ai)
+        #expect(card.review.interval?.label.contains("7–9") == true)
+        #expect(card.borderShare?.contains("13") == true)
+        let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        #expect(cached.review == card.review)
+        #expect(card.matchesComparison("Cabell #58"))
+        #expect(!card.matchesComparison("#5"))
+        #expect(Card(cardId: "b", sameAs: card.cardId).comparisonRank(to: card) == 0)
+        card.reviewSummary = nil
+        #expect(card.review.grade == 8 && card.review.interval == nil)
+        card.aiGrade = ""
+        #expect(card.review.source == .scan && card.review.grade == 7)
+        card.ownGrade = "6"
+        #expect(card.review.source == .owner && card.review.grade == 6)
+        #expect(Card(cardId: "missing").review.grade == nil)
+    }
+
+    @Test("A rescan sets up one capture and does not overwrite the usual resolution")
+    @MainActor func prepareRescan() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        let card = Card(cardId: "box01-0001", batch: "box01")
+        store.scanResolution = 300
+        store.scanSingleSided = true
+        store.prepareRescan(for: card)
+        #expect(store.scanBatch == "box01" && store.selectedTab == .scan)
+        #expect(store.scanSecondLook && !store.scanSingleSided && store.preparedRescanID == card.cardId)
+        #expect(store.nextScanResolution == 600 && store.scanResolution == 300)
+        store.prepareRescan(for: card)
+        store.scanSecondLook = false
+        #expect(store.nextScanResolution == 300 && store.preparedRescanID == nil && store.scanSingleSided)
+        store.prepareRescan(for: card)
+        store.scanBatch = "box02"
+        #expect(!store.scanSecondLook && store.preparedRescanID == nil && store.scanSingleSided)
+        store.prepareRescan(for: card)
+        store.serverURLString = "http://another.local:8765"
+        #expect(!store.scanSecondLook && store.nextScanResolution == 300 && store.scanSingleSided)
+    }
+
+    @Test("Finding markers, the original pixels and decisions all belong to one face")
+    func scanEvidence() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://mock.local:8765")!, token: "qa", session: URLSession(configuration: config))
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let json = """
+        {"side":"front","width":400,"height":600,"image_sha256":"\(sha)","ceiling":7,"corners_seen":3,"edges_seen":2,
+         "other_limited":false,"centering_limited":false,"revision":"first","decisions":{},"findings":[
+          {"id":"one","category":"corners","point":[2,598],"path":[],"title":"Tip","confidence":"high","limited":true,
+           "detail":"Wear","impact":"Limits grade"},
+          {"id":"two","category":"surface","point":[6,580],"path":[[5,560],[7,600]],"title":"Line","confidence":null,
+           "detail":"Check","impact":"Review only","limited":false}]}
+        """
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer qa")
+            let body: Data
+            if url.path.hasPrefix("/image/") {
+                #expect(url.query == "sha256=\(sha)")
+                body = Data((url.path.hasSuffix("new.jpg") ? "changed" : "abc").utf8)
+            } else {
+                #expect(url.path == "/api/card/box01-0001/evidence")
+                if request.httpMethod == "POST" {
+                    let payload = try JSONDecoder().decode([String: String].self, from: MockURLProtocol.bodyData(of: request))
+                    #expect(payload == ["side":"front", "finding_id":"one", "image_sha256":sha, "revision":"first", "decision":"scan"])
+                    body = Data(#"{"revision":"saved","decisions":{"one":"scan"}}"#.utf8)
+                } else {
+                    #expect(url.query == "side=front")
+                    body = Data(json.utf8)
+                }
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+        defer { MockURLProtocol.handler = nil }
+        var report = try await api.fetchEvidence("box01-0001", side: "front")
+        let original = try await api.fetchReviewedScan(relativePath: "box01/front.jpg", report: report)
+        #expect(report.comparisonNote(savedLimit: 7, needsMeasurement: true) == nil)
+        #expect(report.comparisonNote(savedLimit: 8, needsMeasurement: true)?.contains("Measure scans") == true)
+        #expect(report.comparisonNote(savedLimit: nil, needsMeasurement: false)?.contains("no saved limit") == true)
+        #expect(original == Data("abc".utf8))
+        await #expect(throws: APIError.self) { _ = try await api.fetchReviewedScan(relativePath: "box01/new.jpg", report: report) }
+        let pins = report.pins(for: report.findings, in: CGSize(width: 200, height: 300))
+        #expect(pins.count == 2 && hypot(pins[0].x - pins[1].x, pins[0].y - pins[1].y) >= 35)
+        #expect(report.visible(.corners).map(\.id) == ["one"])
+        let viewport = CGSize(width: 320, height: 220)
+        for item in report.findings {
+            let crop = item.crop(in: report.size, viewport: viewport, zoomed: false)
+            let close = item.crop(in: report.size, viewport: viewport, zoomed: true)
+            #expect(crop.contains(item.point) && close.contains(item.point) && close.width < crop.width)
+            #expect(item.path.allSatisfy { crop.contains($0) })
+        }
+        let update = try await api.saveFinding("box01-0001", report: report, findingID: "one", decision: .scan)
+        report.apply(update)
+        #expect(report.revision == "saved" && report.decisions["one"]?.dismissed == true)
+        #expect(report.ceiling == 7 && report.findings[0].limited)
+    }
+
     @Test("Box corrections work before an upload and a bad draft never replaces the saved name")
     @MainActor func boxNames() async throws {
         for (typed, suggested) in [("1981 Fleer", "1981-Fleer"), ("../base..ball", "base.ball"),

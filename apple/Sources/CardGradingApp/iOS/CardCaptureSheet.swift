@@ -217,7 +217,14 @@ struct CardCaptureSheet: View {
             .onAppear {
                 if batch.isEmpty {
                     batch = store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch
+                    if store.preparedRescanID != nil {
+                        secondLook = true
+                        singleSided = false
+                    }
                 }
+            }
+            .onChange(of: batch) { _, box in
+                if store.preparedRescanID != nil && box != store.scanBatch { secondLook = false }
             }
             .photosPicker(isPresented: $showBackPicker, selection: $backPickerItem, matching: .images)
             .onChange(of: backPickerItem) { _, item in
@@ -310,6 +317,7 @@ struct CardCaptureSheet: View {
             secondLook: secondLook
         )
         if kept {
+            if store.preparedRescanID != nil { store.scanSecondLook = false }
             dismiss()
         } else {
             errorMessage = "The cards could not be saved on this device. They are still here: try again."

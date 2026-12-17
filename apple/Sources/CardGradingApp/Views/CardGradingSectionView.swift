@@ -3,6 +3,8 @@ import SwiftUI
 
 struct CardGradeReviewSection: View {
     let review: GradeReview
+    let range: CardReviewSummary.Interval?
+    let showFindings: (() -> Void)?
 
     private var tone: BadgeTone {
         switch review.level {
@@ -40,10 +42,14 @@ struct CardGradeReviewSection: View {
                 PillBadge(text: review.level.capitalized, tone: tone)
             }
             HStack(alignment: .top, spacing: 6) {
-                metric("AI grade", review.prediction)
-                metric("Scan ceiling", review.ceiling)
+                metric("AI estimate", review.prediction)
+                metric("Scan limit", review.ceiling)
                 metric("Front tips", review.frontCorners, corners: true)
                 metric("Back tips", review.backCorners, corners: true)
+            }
+            if review.prediction != nil {
+                Text("The AI estimates a grade from the images. The scan checks wear, marks and centering separately. A finding can explain the scan limit, but the model doesn’t report individual deductions.")
+                    .font(.note).foregroundStyle(AppColors.muted)
             }
             Text(review.limiter).font(.reading)
             ForEach(review.warnings, id: \.self) { warning in
@@ -54,6 +60,20 @@ struct CardGradeReviewSection: View {
                 Text(action).font(.item.weight(.semibold))
                 Text(review.advice).font(.note).foregroundStyle(AppColors.muted)
             }
+            if let showFindings {
+                Button("See findings", action: showFindings).buttonStyle(.tonal).controlSize(.small)
+            }
+            DisclosureGroup("How to read this") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Confidence depends on corner visibility, resolution and how much the result changes when a feed edge is excluded."
+                        + (review.prediction == nil ? "" : " It also accounts for how widely the model spreads its predictions."))
+                    if let range {
+                        Text(range.label + ". This is the narrowest range around the estimate containing at least 80% of the model’s probability. Actual grades can fall outside it.")
+                    }
+                }
+                .foregroundStyle(AppColors.muted)
+            }
+            .font(.note)
         }
     }
 }
@@ -264,10 +284,10 @@ struct CardAIGradeSectionView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "rosette")
                             .foregroundStyle(AppColors.accent)
-                        Text("AI grade")
+                        Text("AI estimate")
                             .font(.heading)
                     }
-                    Text("What the AI grader makes of the scans. An estimate to go by, not a grade from PSA.")
+                    Text("An estimate from your scans. PSA assigns its own grade after inspection.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -298,10 +318,10 @@ struct CardAIGradeSectionView: View {
                         .padding(.horizontal, 8)
                         .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Most likely a PSA \(grade)")
+                        Text("Most likely grade \(grade)")
                             .font(.item.weight(.semibold))
                         if let expected = card.aiExpectedGrade {
-                            Text("\(String(format: "%.1f", expected)) on average, over the grades it may get")
+                            Text("Model average \(String(format: "%.2f", expected))")
                                 .font(.note)
                                 .foregroundStyle(AppColors.muted)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -321,18 +341,17 @@ struct CardAIGradeSectionView: View {
                     AIGradeBars(probabilities: probabilities, likeliest: grade)
                 }
 
-                if let value = card.aiEV {
+                if let value = card.aiEV, (CardLogic.amount(card.priceUngraded) ?? 0) > 0 {
                     NoticeBanner(
-                        text: "Sending it in comes to \(CollectorStyle.signedMoney(value.expectedNet)) on average: "
-                            + "\(CardLogic.formatMoney(value.expectedValue)) graded, less the \(CardLogic.formatMoney(value.fee)) fee "
-                            + "and \(CardLogic.formatMoney(value.rawValue)) as it is. Exact prices cover \(percent(value.pCovered)) of outcomes."
+                        text: "The model’s average gain is \(CollectorStyle.signedMoney(value.expectedNet)) after the \(CardLogic.formatMoney(value.fee)) fee "
+                            + "and a starting value of \(CardLogic.formatMoney(value.rawValue)). Exact prices cover \(percent(value.pCovered)) of outcomes."
                             + (value.profitChance.map { " Estimated chance of profit is \(percent($0))." }
                                 ?? " Profit chance is unknown. The average uses the nearest lower grade with a price, or the raw price."),
-                        tone: value.expectedNet > 0 ? .good : .neutral,
+                        tone: .neutral,
                         systemImage: "function"
                     )
                 } else {
-                    Text("With prices for graded cards, what sending it in comes to on average is worked out here.")
+                    Text("Add raw and graded prices to estimate the gain after fees.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -344,13 +363,13 @@ struct CardAIGradeSectionView: View {
                         .foregroundStyle(AppColors.muted)
                 }
             } else if noGrader {
-                Text("This server has no AI grader yet. It comes with its next update.")
+                Text("The AI grader is unavailable. You can inspect the scan and record your own grade.")
                     .font(.reading)
                     .foregroundStyle(AppColors.muted)
             } else {
                 Text(card.frontFile.isEmpty
                      ? "The card has no scan of its front to grade."
-                     : "Not graded yet. New cards are graded by themselves after a scan; this one can be graded now.")
+                     : "No AI estimate yet. Request one when the grader is connected.")
                     .font(.reading)
                     .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -450,7 +469,7 @@ struct CardValueLadderSectionView: View {
                 }
             }
 
-            gradingVerdict(card)
+            if card.reviewSummary == nil { gradingVerdict(card) }
 
             if !query.isEmpty,
                let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
@@ -506,8 +525,8 @@ struct CardValueLadderSectionView: View {
             if row.isLong { return .gold }
             return nil
         }()
-        let price = CardLogic.amount(row.price)
-        let net = CardLogic.amount(row.net)
+        let price = CardLogic.amount(row.price).flatMap { $0 > 0 ? $0 : nil }
+        let net = (CardLogic.amount(card.priceUngraded) ?? 0) > 0 && price != nil ? CardLogic.amount(row.net) : nil
 
         return HStack(spacing: 10) {
             HStack(spacing: 6) {

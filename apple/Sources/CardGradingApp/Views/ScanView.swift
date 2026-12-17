@@ -84,9 +84,9 @@ struct ScanView: View {
                 Spacer(minLength: 8)
                 if store.connectionStatus.isOnline && store.scannerAvailable {
                     PillBadge(
-                        text: "\(store.scanResolution) dpi",
+                        text: "\(store.nextScanResolution) dpi",
                         tone: .neutral,
-                        systemImage: store.scanResolution >= 600 ? "scope" : "dial.medium"
+                        systemImage: store.nextScanResolution >= 600 ? "scope" : "dial.medium"
                     )
                 }
             }
@@ -155,6 +155,18 @@ struct ScanView: View {
             }
 
             BoxNameHelp(name: $store.scanBatch)
+
+            if let id = store.preparedRescanID {
+                HStack {
+                    let name = store.card(withId: id).map(CardLogic.displayTitle) ?? id
+                    Text("Second look for \(name). Include both sides. Feed the opposite long edge first if using a scanner.")
+                        .font(.note).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Cancel") { store.scanSecondLook = false }.buttonStyle(.tonal)
+                }
+                .padding(12)
+                .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+            }
 
             #if os(iOS)
             Button {
@@ -259,12 +271,17 @@ struct ScanView: View {
                         Text("Resolution")
                             .font(.note.weight(.semibold))
                             .foregroundStyle(AppColors.muted)
-                        Picker("Resolution", selection: $store.scanResolution) {
-                            Text("300 dpi \u{2014} fast").tag(300)
-                            Text("600 dpi \u{2014} sharp corners").tag(600)
+                        if store.preparedRescanID != nil {
+                            Text("600 dpi for this scan. Your usual resolution is \(store.scanResolution) dpi.")
+                                .font(.note)
+                        } else {
+                            Picker("Resolution", selection: $store.scanResolution) {
+                                Text("300 dpi \u{2014} fast").tag(300)
+                                Text("600 dpi \u{2014} sharp corners").tag(600)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
                     }
 
                     HStack(alignment: .bottom, spacing: 8) {

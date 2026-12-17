@@ -1,0 +1,192 @@
+import Foundation
+
+/// A scan limit, a prediction and a collector's grade are different kinds of evidence.
+public struct CardReviewSummary: Codable, Sendable, Equatable {
+    public enum Source: String, Codable, Sendable {
+        case owner, ai, scan, none
+        public var title: String {
+            switch self {
+            case .owner: "Your grade"
+            case .ai: "AI estimate"
+            case .scan: "Scan limit"
+            case .none: "No grade yet"
+            }
+        }
+    }
+    public struct Interval: Codable, Sendable, Equatable {
+        public let low: Int
+        public let high: Int
+        public let share: Double
+
+        public var label: String {
+            let range = low == high ? "Grade \(low)" : "Grades \(low)–\(high)"
+            return "\(range) · \(share.formatted(.percent.precision(.fractionLength(0)))) of model probability"
+        }
+    }
+
+    public let source: Source
+    public let grade: Int?
+    public let interval: Interval?
+    public let recommendation: String
+    public let reason: String
+}
+
+public extension Card {
+    /// Older snapshots can still show the original source. Never infer a probability or a price.
+    var review: CardReviewSummary {
+        if let reviewSummary { return reviewSummary }
+        let owner = Int(ownGrade), model = Int(aiGrade), limit = Int(scanGrade)
+        return CardReviewSummary(
+            source: owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none,
+            grade: owner ?? model ?? limit, interval: nil, recommendation: "Review before grading",
+            reason: "Check the scans and available prices before deciding."
+        )
+    }
+
+    var borderShare: String? {
+        guard let fraction = Double(borderMarks), (0...1).contains(fraction) else { return nil }
+        return fraction.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    func matchesComparison(_ query: String) -> Bool {
+        let text = [player, year, brand, cardNumber, cardId].joined(separator: " ").lowercased()
+        return query.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { term in
+            if term.hasPrefix("#") { return cardNumber.lowercased().drop(while: { $0 == "#" }) == term.dropFirst() }
+            return text.contains(term)
+        }
+    }
+
+    func comparisonRank(to original: Card) -> Int {
+        if cardId == original.sameAs || sameAs == original.cardId { return 0 }
+        if !cardCode.isEmpty && cardCode == original.cardCode { return 1 }
+        return batch == original.batch ? 2 : 3
+    }
+}
+
+public enum FindingDecision: String, Codable, Sendable, CaseIterable {
+    case unreviewed = ""
+    case confirmed, clear, print, scan, wear, scratch, crease
+
+    public var label: String {
+        switch self {
+        case .unreviewed: "Unreviewed"
+        case .confirmed: "Confirmed"
+        case .clear: "No damage"
+        case .print: "Printed detail"
+        case .scan: "Scanner artifact"
+        case .wear: "Visible wear"
+        case .scratch: "Scratch"
+        case .crease: "Crease"
+        }
+    }
+
+    public var dismissed: Bool { self == .clear || self == .print || self == .scan }
+}
+
+public enum FindingCategory: String, Codable, Sendable, CaseIterable {
+    case all, corners, edges, surface
+}
+
+public struct ScanFinding: Decodable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let category: FindingCategory
+    public let title: String
+    public let detail: String
+    public let impact: String
+    public let confidence: String?
+    public let limited: Bool
+    public let point: CGPoint
+    public let path: [CGPoint]
+
+    /// Fit the entire trace at normal zoom. Leave a narrow margin beyond the stock at a corner.
+    public func crop(in scan: CGSize, viewport: CGSize, zoomed: Bool) -> CGRect {
+        guard scan.width > 0, scan.height > 0, viewport.width > 0, viewport.height > 0 else { return .zero }
+        let bounds = path.reduce(CGRect(origin: point, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }
+        let aspect = viewport.width / viewport.height
+        let span = max(35, min(scan.width, scan.height) * 0.16, 1.24 * bounds.width, 1.24 * bounds.height * aspect)
+        let width = span / (zoomed ? 2.5 : 1)
+        let height = width / aspect
+        func origin(_ center: CGFloat, _ length: CGFloat, _ maximum: CGFloat) -> CGFloat {
+            if length > maximum { return (maximum - length) / 2 }
+            return max(-0.08 * length, min(center - length / 2, maximum - 0.92 * length))
+        }
+        return CGRect(x: origin(point.x, width, scan.width), y: origin(point.y, height, scan.height),
+                      width: width, height: height)
+    }
+}
+
+public struct FindingReviews: Decodable, Sendable, Equatable {
+    public let revision: String
+    public let decisions: [String: FindingDecision]
+}
+
+public struct ScanEvidence: Decodable, Sendable, Equatable {
+    public let side: String
+    public let width: Int
+    public let height: Int
+    public let imageSHA256: String
+    public let ceiling: Int?
+    public let cornersSeen: Int
+    public let edgesSeen: Int
+    public let otherLimited: Bool
+    public let centeringLimited: Bool
+    public let findings: [ScanFinding]
+    public private(set) var revision: String
+    public private(set) var decisions: [String: FindingDecision]
+
+    enum CodingKeys: String, CodingKey {
+        case side, width, height, ceiling, findings, revision, decisions
+        case imageSHA256 = "image_sha256"
+        case cornersSeen = "corners_seen"
+        case edgesSeen = "edges_seen"
+        case otherLimited = "other_limited"
+        case centeringLimited = "centering_limited"
+    }
+
+    public var size: CGSize { CGSize(width: width, height: height) }
+
+    public mutating func apply(_ updates: FindingReviews) {
+        revision = updates.revision
+        decisions = updates.decisions
+    }
+
+    public func visible(_ category: FindingCategory) -> [ScanFinding] {
+        findings.filter { category == .all || $0.category == category }
+    }
+
+    /// The saved limit can predate these checks or combine several captures of the same card.
+    public func comparisonNote(savedLimit: Int?, needsMeasurement: Bool) -> String? {
+        guard ceiling != savedLimit else { return nil }
+        let capture = ceiling.map { "This capture supports up to \($0)." } ?? "This capture alone gives no limit."
+        let saved = savedLimit.map { "The saved limit is \($0)." } ?? "There is no saved limit."
+        let advice = needsMeasurement
+            ? "Use Measure scans on the card screen to refresh the saved result."
+            : "Saved measurements can include other scans of this card."
+        return "\(capture) \(saved) \(advice)"
+    }
+
+    /// Numbered controls sit near each finding. The guide always ends at the source pixel.
+    public func pins(for items: [ScanFinding], in display: CGSize) -> [CGPoint] {
+        guard width > 0, height > 0, display.width >= 32, display.height >= 32 else { return [] }
+        var placed: [CGPoint] = []
+        for item in items {
+            let x = item.point.x * display.width / size.width
+            let y = item.point.y * display.height / size.height
+            var location = CGPoint(x: x, y: y)
+            search: for radius in stride(from: CGFloat.zero, through: max(display.width, display.height), by: 36) {
+                let count = max(1, Int(ceil(2 * .pi * radius / 26)))
+                for i in 0..<count {
+                    let angle = CGFloat(i) * 2 * .pi / CGFloat(count)
+                    let u = max(17, min(display.width - 17, x + radius * cos(angle)))
+                    let v = max(17, min(display.height - 17, y + radius * sin(angle)))
+                    if placed.allSatisfy({ hypot($0.x - u, $0.y - v) >= 35 }) {
+                        location = CGPoint(x: u, y: v)
+                        break search
+                    }
+                }
+            }
+            placed.append(location)
+        }
+        return placed
+    }
+}

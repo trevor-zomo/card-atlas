@@ -72,7 +72,10 @@ public final class AppStore: ObservableObject {
     // MARK: - Server & Offline State
 
     @Published public var serverURLString: String {
-        didSet { defaults.set(serverURLString, forKey: Keys.serverURL) }
+        didSet {
+            if preparedRescanID != nil && serverURLString != oldValue { scanSecondLook = false }
+            defaults.set(serverURLString, forKey: Keys.serverURL)
+        }
     }
     @Published public var authToken: String {
         didSet { defaults.set(authToken, forKey: Keys.authToken) }
@@ -131,6 +134,7 @@ public final class AppStore: ObservableObject {
 
     @Published public var scanBatch: String {
         didSet {
+            if preparedRescanID != nil && scanBatch != oldValue { scanSecondLook = false }
             if CardLogic.boxNameError(scanBatch) == nil {
                 defaults.set(scanBatch.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.scanBatch)
             }
@@ -144,7 +148,17 @@ public final class AppStore: ObservableObject {
     }
     @Published public var scanFullArea: Bool = false
     @Published public var scanFlip: Bool = false
-    @Published public var scanSecondLook: Bool = false
+    @Published public var scanSecondLook: Bool = false {
+        didSet {
+            if !scanSecondLook, let rescan = preparedRescan {
+                preparedRescan = nil
+                scanSingleSided = rescan.previousSingleSided
+            }
+        }
+    }
+    @Published var preparedRescan: (cardID: String, previousSingleSided: Bool)?
+    public var preparedRescanID: String? { preparedRescan?.cardID }
+    public var nextScanResolution: Int { preparedRescanID == nil ? scanResolution : Self.closerLookResolution }
     @Published public var scanSingleSided: Bool = false
     @Published public var importFolder: String {
         didSet { defaults.set(importFolder, forKey: Keys.importFolder) }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum APIError: LocalizedError, Sendable {
@@ -234,6 +235,36 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/inspect")
     }
 
+    public func fetchEvidence(_ cardId: String, side: String) async throws -> ScanEvidence {
+        let report: ScanEvidence = try await sendJSON(
+            path: "/api/card/\(Self.encodedCardId(cardId))/evidence",
+            query: [URLQueryItem(name: "side", value: side)], timeout: 60
+        )
+        guard report.side == side, report.width > 0, report.height > 0, report.imageSHA256.count == 64 else {
+            throw APIError.decodeError("The report does not match this scan.")
+        }
+        return report
+    }
+
+    /// A previously cached thumbnail, or a different image with the same dimensions, is not evidence.
+    public func fetchReviewedScan(relativePath: String, report: ScanEvidence) async throws -> Data {
+        let result = try await fetchImageData(relativePath: relativePath, sha256: report.imageSHA256)
+        guard let data = result.data,
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == report.imageSHA256 else {
+            throw APIError.httpError(409, "The scan changed. Reload the findings.")
+        }
+        return data
+    }
+
+    public func saveFinding(_ cardId: String, report: ScanEvidence, findingID: String,
+                            decision: FindingDecision) async throws -> FindingReviews {
+        try await sendJSON(
+            path: "/api/card/\(Self.encodedCardId(cardId))/evidence", method: "POST",
+            bodyDict: ["side": report.side, "image_sha256": report.imageSHA256, "revision": report.revision,
+                       "finding_id": findingID, "decision": decision.rawValue], timeout: 60
+        )
+    }
+
     public func fetchSubmissionCSV() async throws -> String {
         var req = try makeRequest(path: "/api/submission.csv")
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -271,13 +302,15 @@ public struct APIClient: Sendable {
         return try? makeURL(path: "/image/\(encodedSegments)", query: query)
     }
 
-    public func fetchImageData(relativePath: String, width: Int? = nil, etag: String? = nil) async throws -> (data: Data?, etag: String?) {
+    public func fetchImageData(relativePath: String, width: Int? = nil, etag: String? = nil,
+                               sha256: String? = nil) async throws -> (data: Data?, etag: String?) {
         let encodedSegments = relativePath
             .split(separator: "/")
             .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
             .joined(separator: "/")
         var query: [URLQueryItem] = []
         if let width { query.append(URLQueryItem(name: "w", value: String(width))) }
+        if let sha256 { query.append(URLQueryItem(name: "sha256", value: sha256)) }
         var req = try makeRequest(path: "/image/\(encodedSegments)", query: query)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
@@ -288,6 +321,9 @@ public struct APIClient: Sendable {
         }
         if http.statusCode == 304 {
             return (nil, etag)
+        }
+        if http.statusCode == 409, sha256 != nil {
+            throw APIError.httpError(409, "The scan changed. Reload the findings.")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             throw APIError.httpError(http.statusCode, "Image unavailable (HTTP \(http.statusCode))")

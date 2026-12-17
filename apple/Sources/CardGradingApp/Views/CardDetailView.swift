@@ -16,7 +16,7 @@ enum StageOverlayMode: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .card: "Card"
-        case .centering: "Centring"
+        case .centering: "Centering"
         }
     }
 
@@ -46,6 +46,14 @@ struct CardDetailView: View {
     @State private var confirmingDelete: Bool = false
     @State private var isMeasuring: Bool = false
     @State private var saveLabel: String = ""
+    @State private var showComparison = false
+    @State private var preparingRescan = false
+    @State private var findingTarget: FindingTarget?
+    @State private var expandedGrade = false
+    @State private var expandedPrices = false
+    @State private var expandedCentering = false
+    @State private var savingTriage = false
+    @State private var savingGrade = false
 
     init(initialCardId: String, cardIds: [String]) {
         _currentId = State(initialValue: initialCardId)
@@ -71,49 +79,21 @@ struct CardDetailView: View {
     }
 
     private var geometryTaskKey: String {
-        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(store.serverURLString)"
+        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(store.serverURLString)|\(store.connectionStatus.isOnline)"
     }
 
     var body: some View {
         NavigationStack {
             Group {
                 if let card {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            cardHeaderStrip(card)
-                            CardImageStageView(
-                                card: card,
-                                inspectGeometry: inspectGeometry,
-                                activeStageSide: $activeStageSide,
-                                stageMode: $stageMode,
-                                onZoomSide: { zoomedSide = $0 }
-                            )
-                            triageAndActionsBar(card)
-                            if let review = card.gradeReview {
-                                CardGradeReviewSection(review: review)
-                            }
-                            noticesAndWorkflowBanners(card)
-                            CardCornerLoupeSectionView(
-                                card: card,
-                                loupeSide: $loupeSide,
-                                onZoomCorner: { zoomedCorner = $0 }
-                            )
-                            CardCenteringSectionView(
-                                card: card,
-                                inspectGeometry: inspectGeometry,
-                                isMeasuring: isMeasuring,
-                                onMeasure: { measureCard(card.cardId) }
-                            )
-                            CardAIGradeSectionView(card: card)
-                            CardValueLadderSectionView(card: card)
-                            CardQuickGradeSectionView(card: card) { newGrade in
-                                saveField("own_grade", newGrade)
-                            }
-                            metadataFooter(card)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            reviewContent(card, proxy: proxy)
+                                .frame(maxWidth: 980)
+                                .frame(maxWidth: .infinity)
+                                .padding(16)
                         }
-                        .frame(maxWidth: 920)
-                        .frame(maxWidth: .infinity)
-                        .padding(16)
+                        .onChange(of: currentId) { _, _ in proxy.scrollTo("identity", anchor: .top) }
                     }
                     .background(AppColors.pageBackground)
                 } else {
@@ -132,6 +112,7 @@ struct CardDetailView: View {
                         Image(systemName: "chevron.left")
                     }
                     .disabled(!canGoPrev)
+                    .accessibilityLabel("Previous card")
                     .keyboardShortcut(.leftArrow, modifiers: [])
 
                     Button {
@@ -140,6 +121,7 @@ struct CardDetailView: View {
                         Image(systemName: "chevron.right")
                     }
                     .disabled(!canGoNext)
+                    .accessibilityLabel("Next card")
                     .keyboardShortcut(.rightArrow, modifiers: [])
                 }
 
@@ -237,7 +219,12 @@ struct CardDetailView: View {
                 }
             }
             .task(id: geometryTaskKey) {
-                inspectGeometry = await store.loadInspectGeometry(cardId: currentId)
+                let key = geometryTaskKey
+                inspectGeometry = nil
+                guard card?.frontFile.isEmpty == false, store.connectionStatus.isOnline else { return }
+                let geometry = await store.loadInspectGeometry(cardId: currentId)
+                guard !Task.isCancelled, key == geometryTaskKey else { return }
+                inspectGeometry = geometry
             }
             .onChange(of: currentId) { _, _ in
                 confirmingDelete = false
@@ -245,6 +232,11 @@ struct CardDetailView: View {
                 stageMode = .card
                 loupeSide = "front"
                 saveLabel = ""
+                expandedGrade = false
+                expandedPrices = false
+                expandedCentering = false
+                findingTarget = nil
+                preparingRescan = false
             }
             .onChange(of: store.state.cards) { _, _ in
                 if store.card(withId: currentId) == nil {
@@ -254,6 +246,26 @@ struct CardDetailView: View {
             .sheet(isPresented: $showEditSheet) {
                 if let card {
                     EditCardDetailsSheet(card: card)
+                }
+            }
+            .sheet(isPresented: $showComparison) {
+                if let card { CompareCardsSheet(card: card) }
+            }
+            .sheet(item: $findingTarget) { target in
+                if let card, card.cardId == target.cardID {
+                    ScanFindingsView(card: card, initialSide: target.side, category: target.category)
+                }
+            }
+            .confirmationDialog("Prepare a second scan?", isPresented: $preparingRescan, titleVisibility: .visible) {
+                Button("Set up in Add cards") {
+                    guard let card else { return }
+                    store.prepareRescan(for: card)
+                    dismiss()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                if let card {
+                    Text("Find \(CardLogic.displayTitle(card)) in \(card.batch). Keep both sides for comparison. A feeder scan uses 600 dpi with the opposite long edge first. Check the match after identification.")
                 }
             }
             .sheet(item: Binding(
@@ -298,24 +310,131 @@ struct CardDetailView: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 780, idealWidth: 920, minHeight: 720, idealHeight: 880)
+        .frame(minWidth: 780, idealWidth: 980, minHeight: 690, idealHeight: 880)
         #endif
+    }
+
+    private enum Destination: Hashable { case image, explanation, prices, centering, owner }
+
+    private func reveal(_ destination: Destination, proxy: ScrollViewProxy) {
+        switch destination {
+        case .explanation: expandedGrade = true
+        case .prices: expandedPrices = true
+        case .centering: expandedCentering = true
+        default: break
+        }
+        Task { @MainActor in
+            await Task.yield()
+            proxy.scrollTo(destination, anchor: .top)
+        }
+    }
+
+    private func inspect(_ category: FindingCategory) {
+        guard let card else { return }
+        let preferred = category == .all ? activeStageSide : "front"
+        let side = card.frontFile.isEmpty ? "back" : card.backFile.isEmpty ? "front" : preferred
+        findingTarget = FindingTarget(cardID: card.cardId, side: side, category: category)
+    }
+
+    private func reviewContent(_ card: Card, proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            cardHeaderStrip(card).id("identity")
+            #if os(macOS)
+            HStack(alignment: .top, spacing: 14) {
+                VStack(spacing: 14) {
+                    imageStage(card)
+                    triageAndActionsBar(card)
+                }.frame(maxWidth: .infinity)
+                VStack(spacing: 14) {
+                    overview(card, proxy: proxy)
+                    ownGrade(card)
+                }.frame(maxWidth: .infinity)
+            }
+            #else
+            imageStage(card)
+            overview(card, proxy: proxy)
+            triageAndActionsBar(card)
+            ownGrade(card)
+            #endif
+            noticesAndWorkflowBanners(card)
+            if !card.frontFile.isEmpty || !card.backFile.isEmpty {
+                CardCornerLoupeSectionView(card: card, loupeSide: $loupeSide, onZoomCorner: {
+                    if card.frontFile.isEmpty { loupeSide = "back" }
+                    zoomedCorner = $0
+                })
+            }
+            SectionCard(padding: 16, spacing: 14) {
+                DisclosureGroup("Grade details and confidence", isExpanded: $expandedGrade) {
+                    if let review = card.gradeReview {
+                        CardGradeReviewSection(review: review, range: card.review.interval,
+                            showFindings: card.frontFile.isEmpty && card.backFile.isEmpty ? nil : { inspect(.all) })
+                    }
+                    CardAIGradeSectionView(card: card)
+                }.id(Destination.explanation)
+                Divider()
+                DisclosureGroup("All prices and grading fees", isExpanded: $expandedPrices) {
+                    CardValueLadderSectionView(card: card)
+                    Button("Edit prices") { showEditSheet = true }
+                        .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
+                }.id(Destination.prices)
+                Divider()
+                DisclosureGroup("Centering measurements", isExpanded: $expandedCentering) {
+                    CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
+                                             onMeasure: { measureCard(card.cardId) })
+                }.id(Destination.centering)
+            }
+            .font(.item.weight(.medium))
+            metadataFooter(card)
+        }
+    }
+
+    private func ownGrade(_ card: Card) -> some View {
+        CardQuickGradeSectionView(card: card) { saveField("own_grade", $0) }
+            .id(Destination.owner).disabled(savingGrade)
+    }
+
+    private func imageStage(_ card: Card) -> some View {
+        Group {
+            if card.frontFile.isEmpty && card.backFile.isEmpty {
+                ContentUnavailableView("No scan available", systemImage: "photo")
+                    .frame(minHeight: 150)
+            } else {
+                CardImageStageView(card: card, inspectGeometry: inspectGeometry, activeStageSide: $activeStageSide,
+                                   stageMode: $stageMode, onZoomSide: { zoomedSide = $0 }, onFindings: { inspect(.all) })
+            }
+        }.id(Destination.image)
+    }
+
+    private func overview(_ card: Card, proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 14) {
+            CardReviewOverview(card: card, explain: { reveal(.explanation, proxy: proxy) },
+                               showPrices: { reveal(.prices, proxy: proxy) })
+            ConditionOverview(card: card, isMeasuring: isMeasuring, measure: { measureCard(card.cardId) },
+                centering: {
+                    if inspectGeometry?.measured == true {
+                        activeStageSide = "front"
+                        stageMode = .centering
+                        reveal(.image, proxy: proxy)
+                    } else { reveal(.centering, proxy: proxy) }
+                }, inspect: inspect, ownGrade: { reveal(.owner, proxy: proxy) })
+        }
     }
 
     // MARK: - Header Strip
 
     private func cardHeaderStrip(_ card: Card) -> some View {
         let triage = CardLogic.triageStatus(of: card)
-        let worth = card.worthAmount
         let meta = [
             CardLogic.displaySubtitle(card),
             card.team.isEmpty ? nil : CardLogic.nice(card.team),
             card.playerPosition.isEmpty ? nil : card.playerPosition,
+            card.batch.isEmpty ? nil : card.batch,
+            CardLogic.placeText(card).isEmpty ? nil : CardLogic.placeText(card)
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
 
         return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(CardLogic.displayTitle(card))
+                Text(card.player.isEmpty ? "Unidentified card" : CardLogic.displayTitle(card))
                     .font(.title2.weight(.bold))
                     .foregroundStyle(AppColors.ink)
                 if !meta.isEmpty {
@@ -327,32 +446,9 @@ struct CardDetailView: View {
 
             Spacer(minLength: 8)
 
-            VStack(alignment: .trailing, spacing: 5) {
-                if worth > 0 {
-                    Text(CardLogic.formatMoney(worth))
-                        .font(.sectionTitle.monospacedDigit())
-                        .foregroundStyle(AppColors.ink)
-                }
-                HStack(spacing: 6) {
-                    if triage != .none {
-                        PillBadge(
-                            text: triage.shortLabel,
-                            tone: CollectorStyle.triageTone(triage),
-                            systemImage: triage.systemImage,
-                            compact: true
-                        )
-                    }
-                    if !card.ownGrade.isEmpty {
-                        PillBadge(text: "My PSA \(card.ownGrade)", tone: .gold, compact: true, solid: true)
-                    } else if let grade = card.aiGradeNumber {
-                        PillBadge(text: "AI \(grade)", tone: card.gradeReview?.level == "low" ? .warn :
-                                    (grade >= 9 ? .good : .accent), compact: true, solid: true)
-                    } else if let est = CardLogic.scanEstimateLabel(card) {
-                        let n = Int(card.scanGrade) ?? 0
-                        PillBadge(text: est.capitalized, tone: card.gradeReview?.level == "low" ? .warn :
-                                    (n >= 9 ? .good : .neutral), compact: true)
-                    }
-                }
+            if triage != .none {
+                PillBadge(text: triage == .submit ? "PSA queue" : triage.shortLabel,
+                          tone: .accent, systemImage: triage.systemImage, compact: true)
             }
         }
     }
@@ -364,23 +460,26 @@ struct CardDetailView: View {
         let statuses: [TriageStatus] = [.evaluate, .submit, .pass]
 
         return SectionCard(padding: 12, spacing: 8) {
+            Text("Grading decision").font(.heading)
             HStack(spacing: 8) {
                 ForEach(Array(statuses.enumerated()), id: \.offset) { _, status in
                     let isSelected = (currentTriage == status)
-                    let tone = CollectorStyle.triageTone(status)
-
                     Button {
                         let next: TriageStatus = isSelected ? .none : status
-                        saveLabel = "Saving..."
+                        savingTriage = true
+                        saveLabel = "Saving…"
                         Task {
                             await store.setTriage(cards: [card], status: next)
-                            saveLabel = next == .none ? "Cleared" : next.shortLabel
+                            savingTriage = false
+                            if currentId == card.cardId {
+                                saveLabel = store.card(withId: card.cardId)?.triage == next.rawValue ? "Saved" : "Not saved"
+                            }
                         }
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: status.systemImage)
                                 .font(.item.weight(.semibold))
-                            Text(status.shortLabel)
+                            Text(status == .submit ? "PSA queue" : status.shortLabel)
                                 .font(.fine.weight(.semibold))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
@@ -389,16 +488,27 @@ struct CardDetailView: View {
                         .padding(.vertical, 9)
                         .padding(.horizontal, 4)
                         .background(
-                            isSelected ? tone.fill : AppColors.chipBackground,
+                            isSelected ? AppColors.accentFill : AppColors.chipBackground,
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                         )
-                        .foregroundStyle(isSelected ? tone.onFill : AppColors.ink)
+                        .foregroundStyle(isSelected ? Color.white : AppColors.ink)
                         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(!store.connectionStatus.isOnline)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .disabled(!store.connectionStatus.isOnline || savingTriage)
                 }
             }
+            HStack(spacing: 8) {
+                Button { showComparison = true } label: { Text("Compare cards").frame(maxWidth: .infinity) }
+                    .disabled(store.state.cards.count < 2)
+                Button { preparingRescan = true } label: { Text("Prepare rescan").frame(maxWidth: .infinity) }
+                    .disabled(CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
+            }
+            .buttonStyle(.tonal).controlSize(.small)
+            Text("The PSA queue is a shortlist. Adding a card here doesn’t submit it to PSA.")
+                .font(.note).foregroundStyle(AppColors.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -557,19 +667,25 @@ struct CardDetailView: View {
     // MARK: - Actions
 
     private func measureCard(_ cardId: String) {
+        guard !isMeasuring else { return }
         isMeasuring = true
         Task {
+            defer { isMeasuring = false }
             await store.measureCard(cardId)
-            inspectGeometry = await store.loadInspectGeometry(cardId: cardId)
-            isMeasuring = false
+            let key = geometryTaskKey
+            let geometry = await store.loadInspectGeometry(cardId: cardId)
+            if currentId == cardId && key == geometryTaskKey { inspectGeometry = geometry }
         }
     }
 
     private func saveField(_ field: String, _ newValue: String) {
+        guard !savingGrade else { return }
+        savingGrade = true
         let id = currentId
-        saveLabel = "Saving..."
+        saveLabel = "Saving…"
         Task {
             let ok = await store.updateCard(id, changes: [field: newValue])
+            savingGrade = false
             if currentId == id {
                 saveLabel = ok ? "Saved" : "Not saved"
             }
