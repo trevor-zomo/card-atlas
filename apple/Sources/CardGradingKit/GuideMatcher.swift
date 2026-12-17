@@ -496,10 +496,14 @@ public struct GuideMatcher: Sendable {
             let upper = text.uppercased()
             let hasDigits = text.contains(where: \.isNumber)
             side.titleWords.formUnion(words)
+            // A dated World Series box score has a game number and many totals
+            // below its heading. Only the figure alongside the heading is the card number.
+            let datedSeries = words.count == 2 && words.first == "WORLD" && !Self.years(in: text).isEmpty
+                && Self.lettersApart(Array(words[1].utf8), Array("SERIES".utf8), limit: 1) != nil
             // Vision can put the number and the heading in a single line, for example
             // "309 74 STOLEN BASE LDRS". A statistic in the rows below is not a card number.
             if line.y <= 0.2, line.height >= 0.03, words.count >= 2,
-               words.contains("LDRS") || words.contains("LEADERS") || words.contains("VALUABLE")
+               datedSeries || words.contains("LDRS") || words.contains("LEADERS") || words.contains("VALUABLE")
                 || (words.contains("TEAM") && words.contains("RECORDS")) {
                 headings.append(line)
                 if line.x <= 0.32, let number = Self.leadingNumber(text), number.count <= 3 {
@@ -628,7 +632,15 @@ public struct GuideMatcher: Sendable {
         }
         side.nameLine = bestNameLine.text
         for (number, line, _) in lone where line.y <= 0.2 && line.x <= 0.28 && line.height >= 0.024 {
-            if headings.contains(where: { $0.x > line.x && abs($0.y - line.y) < 0.035 }) {
+            if headings.contains(where: { heading in
+                guard heading.x > line.x else { return false }
+                if abs(heading.y - line.y) < 0.035 { return true }
+                // A tilted long title has a taller bounding box than the short number.
+                // Require actual overlap and a small gap before tolerating that offset.
+                let overlap = min(heading.y + heading.height, line.y + line.height) - max(heading.y, line.y)
+                let gap = heading.x - (line.x + line.width)
+                return gap >= -0.02 && gap <= Self.besideTheName && overlap >= 0.5 * min(line.height, heading.height)
+            }) {
                 side.headingNumbers.insert(number)
             }
         }
@@ -915,8 +927,25 @@ public struct GuideMatcher: Sendable {
                 evidence: evidence, score: Self.score(evidence), sizeTwin: false
             )
         }
+        // When the number is unreadable, a player mentioned in a story on the back
+        // can tie the full name on the front. Break the tie without raising confidence.
+        let high = candidates.map(\.score).max() ?? 0
+        let tied = candidates.filter { high - $0.score <= 0.0001 }
+        var frontNames = Set<String>()
+        if backRead, tied.count > 1, !tied.contains(where: { $0.evidence.number == .printed }) {
+            for face in read where !face.isBack && !face.hasOtherTitle {
+                for i in face.nameHeadings where entries[i].isPerson {
+                    frontNames.insert("\(entries[i].setId)|\(entries[i].numberKey)")
+                }
+            }
+            frontNames.formIntersection(tied.map(\.id))
+        }
         candidates.sort { a, b in
             if abs(a.score - b.score) > 0.0001 { return a.score > b.score }
+            if !frontNames.isEmpty {
+                let frontA = frontNames.contains(a.id), frontB = frontNames.contains(b.id)
+                if frontA != frontB { return frontA }
+            }
             let ownedA = hints.ownedSets.contains(a.setId), ownedB = hints.ownedSets.contains(b.setId)
             if ownedA != ownedB { return ownedA }
             if a.year != b.year { return a.year < b.year }

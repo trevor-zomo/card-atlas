@@ -210,6 +210,58 @@ struct GuideMatcherTests {
         #expect(conflicting.confidence != .sure)
     }
 
+    @Test("A tilted table keeps the card number beside its heading and ignores the first statistic")
+    func tiltedTableHeading() {
+        let front = [line("'74 VICTORY LEADERS"), line("JIM HUNTER")]
+        let back = [
+            line("310", 0.19, 0.188, 0.064, 0.027), line("'74 VICTORY LDRS", 0.30, 0.145, 0.37, 0.064),
+            line("5", 0.16, 0.34, 0.04, 0.05), line("Nolan Ryan", 0.24, 0.34, 0.22, 0.045),
+            line("24"), line("26"), line("12"), line("© 1975 TOPPS"),
+        ]
+        let result = matcher.match(sides: [front, back])
+        #expect(result.readNumber == "310")
+        #expect(result.candidates.first?.card.number == "310")
+        #expect(result.candidates.first { $0.card.number == "5" }?.evidence.number != .printed)
+    }
+
+    @Test("A number beside a postseason heading outranks the series year, game number and box score")
+    func seriesGameHeading() {
+        let guide = OfflineGuide(version: "playoffs", sets: [
+            GuideSet(year: "1975", brand: "TOPPS", cards: [
+                card("4", "HANK AARON"), card("464", "WORLD SERIES GAME 4"), card("465", "WORLD SERIES GAME 5")
+            ]),
+            GuideSet(year: "1976", brand: "TOPPS", cards: [card("462", "1975 WORLD SERIES")])
+        ])
+        let reader = GuideMatcher(guide: guide)
+        for title in ["1974 WORLD SERIES", "1974 WORLD SEKIES"] {
+            let front = [line("OAKLAND 5"), line("LOS ANGELES 2"), line("WORLD SERIES-1974"), line("GAME 4")]
+            let back = [
+                line("464", 0.18, 0.151, 0.069, 0.031), line(title, 0.285, 0.103, 0.43, 0.067),
+                line("Game #4-at Oakland, Wed., Oct. 16", 0.26, 0.128, 0.47, 0.072), line("TOTALS"),
+                line("4"), line("2"), line("1"), line("7"), line("© 1975 TOPPS"),
+            ]
+            let result = reader.match(sides: [front, back])
+            #expect(result.readNumber == "464")
+            #expect(result.candidates.first?.card.number == "464")
+            #expect(result.confidence != .sure)
+        }
+    }
+
+    @Test("An isolated player name on the front breaks a tie with someone mentioned in a story")
+    func titleBeforeAnecdote() {
+        let guide = OfflineGuide(version: "prose", sets: [
+            GuideSet(year: "1975", brand: "TOPPS", cards: [card("17", "EDDIE LEON"), card("52", "BILL BUTLER")])
+        ])
+        let front = [line("TWINS"), line("Pitcher"), line("BILL BUTLER")]
+        let back = [line("HEIGHT"), line("BATS"), line("The only hit came from Eddie Leon."), line("© 1975 TOPPS")]
+        for sides in [[front, back], [back, front]] {
+            let result = GuideMatcher(guide: guide).match(sides: sides)
+            #expect(result.candidates.first?.card.player == "BILL BUTLER")
+            #expect(result.confidence == .unsure)
+            #expect(result.readNumber.isEmpty)
+        }
+    }
+
     @Test("An award heading and its year identify the title, not an athlete in the picture")
     func awards() {
         let list = OfflineGuide(version: "awards", sets: [
