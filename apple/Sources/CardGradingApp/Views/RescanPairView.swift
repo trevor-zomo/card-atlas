@@ -86,6 +86,8 @@ struct RescanPairView: View {
                 .disabled(path(card).isEmpty)
                 .accessibilityLabel("Enlarge \(label) \(back ? "back" : "front")")
                 Text(card.rescanTitle).font(.item.weight(.semibold))
+                let setName = SetInventory.title(year: card.year, brand: card.brand)
+                Text(setName.isEmpty ? "Set unknown" : setName).font(.note.weight(.medium))
                 Text(card.cardId).font(.fine).textSelection(.enabled)
                 if !card.copyLabel.isEmpty { Text(card.copyLabel).font(.note).foregroundStyle(AppColors.accent) }
                 Text(card.scanSummary).font(.note).foregroundStyle(AppColors.muted)

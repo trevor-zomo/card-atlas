@@ -78,6 +78,7 @@ body:has(#scan-center[open]) { overflow: hidden; }
 .match-pair { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; margin: 14px 0 20px; }
 .match-face { text-align: center; min-width: 0; }
 .match-face b { display: block; }
+.match-set { font-size: 15px; font-weight: 550; margin: 2px 0; }
 .match-art { cursor: zoom-in; margin: 8px 0; max-height: 34dvh; }
 .match-art img { max-height: 34dvh; }
 .run-line { border-radius: 0; padding: 15px 0; }

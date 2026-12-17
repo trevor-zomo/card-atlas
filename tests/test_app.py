@@ -2449,7 +2449,9 @@ def test_missing_back_requires_confirmation_even_for_one_matching_copy(library):
 
 
 def test_prepared_photo_stays_separate_until_exact_copy_is_confirmed(server, library, monkeypatch):
-    from card_grading import duplicates
+    from card_grading import duplicates, rescan_center
+
+    monkeypatch.setattr(rescan_center, "borders_apart", lambda *args: pytest.fail("compared unrelated copies"))
     identity = {"player": "NOLAN RYAN", "card_number": "57", "year": "1981", "brand": "FLEER"}
     for i in (1, 2):
         assert call(server + f"/api/card/box01-000{i}", identity)[0] == 200
@@ -2515,6 +2517,7 @@ def test_prepared_rescan_mismatch_never_redirects_to_other_copy(server, library,
     assert incoming["second_look"] == "review" and not incoming["duplicate"]
     item = state["rescan_center"][0]
     assert item["target_id"] == "box01-0001" and item["candidates"] == []
+    assert "card numbers differ" in item["reason"]
     options = {"card_id": incoming["card_id"], "stamp": incoming["scanned_at"],
                "decision": "link", "code": incoming["card_code"],
                "target_id": "box01-0002", "target_stamp": state["cards"][1]["scanned_at"]}
@@ -2522,6 +2525,25 @@ def test_prepared_rescan_mismatch_never_redirects_to_other_copy(server, library,
     assert call(server + "/api/rescans/match", options | {"decision": "separate"})[0] == 200
     state = call(server + "/api/state")[1]
     assert state["totals"]["cards"] == 4 and state["cards"][-1]["duplicate"] == "copy"
+
+
+def test_two_sets_with_the_same_player_and_number_show_why_the_link_is_blocked(server, library):
+    from card_grading import rescan_center
+
+    columns, rows = app.read_catalogue(library)
+    for card, maker in zip(rows[:2], ("TOPPS MINI", "TOPPS"), strict=True):
+        card.update(year="1975", brand=maker, card_number="21", player="ROLLIE FINGERS",
+                    card_code=identify.card_code("1975", maker, "21", "ROLLIE FINGERS"))
+    rows[1].update(second_look="yes", rescan_target=rows[0]["card_id"], rescan_stamp=rows[0]["scanned_at"])
+    app.write_catalogue(library, columns, rows)
+    rescan_center.join(app.CardApp(library), app.Job("Test", False))
+    item = call(server + "/api/state")[1]["rescan_center"][0]
+    assert item["target_id"] == rows[0]["card_id"] and item["candidates"] == []
+    assert "sets differ" in item["reason"] and "card size" in item["reason"]
+    status, edited = call(server + "/api/card/" + rows[1]["card_id"], {"brand": "TOPPS MINI"})
+    assert status == 200 and edited["second_look"] == "review" and not edited["same_as"]
+    updated = call(server + "/api/state")[1]["rescan_center"][0]
+    assert updated["candidates"] == [rows[0]["card_id"]] and "now match" in updated["reason"]
 
 
 def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypatch):

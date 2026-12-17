@@ -10,6 +10,9 @@ from card_grading import catalogue, duplicates, identify, measurement_review
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
+TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
+NO_ORIGINAL = "No original found. Check the identity or keep separately."
+
 
 def prepare(library: Path, options: dict) -> dict | None:
     target = options.get("rescan_target")
@@ -111,15 +114,17 @@ def join(app, job: Job) -> list[str]:
         job.say(f"Checking {cards_of(len(waiting))} against their original scans ...")
         originals = _originals(rows)
         counts = Counter(r["card_code"] for r in waiting)
-        guesses = duplicates.join_second_looks(waiting, rows, lambda r, other: borders_apart(app.library, r, other))
+        # A prepared scan can only belong to the selected copy. Loading and comparing images
+        # of every other copy would delay confirmation and cannot change that selection.
+        unassigned = [r for r in waiting if not r.get("rescan_target")]
+        guesses = duplicates.join_second_looks(unassigned, rows, lambda r, other: borders_apart(app.library, r, other))
         joined = set()
         for row in waiting:
             cid = row["card_id"]
             candidates = _candidates(row, originals)
             code = row["card_code"]
             if not candidates:
-                reason = ("The identity does not match the selected original. Check the set and card number."
-                          if row.get("rescan_target") else "No original found. Check the identity or keep separately.")
+                reason = TARGET_MISMATCH if row.get("rescan_target") else NO_ORIGINAL
             elif row.get("rescan_code") and code != row["rescan_code"]:
                 reason = "The original was edited after this scan was prepared. Confirm the identity."
             elif len(originals[code]) > 1 or counts[code] > 1:
@@ -133,7 +138,7 @@ def join(app, job: Job) -> list[str]:
                 _link(row, candidates[0])
                 joined.add(cid)
                 continue
-            if cid in guesses and not row.get("rescan_target"):
+            if cid in guesses:
                 row["rescan_suggestion"] = guesses[cid][0]
             duplicates.hold(row, reason)
         if joined:
@@ -209,6 +214,7 @@ def pull(app, options: dict) -> dict:
 
 def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, catalogue_rows=None) -> list[dict]:
     originals = _originals(catalogue_rows if catalogue_rows is not None else rows)
+    by_id = {r["card_id"]: r for group in originals.values() for r in group}
     copies = {r["card_id"]: (i, len(group)) for group in originals.values() for i, r in enumerate(group, 1)}
     items = []
     for row, view in zip(rows, views, strict=True):
@@ -226,7 +232,15 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             if not row.get("card_code"):
                 reason = "Identify this new scan before linking it to an original."
             elif not candidates:
-                reason = "No matching original. Check the set and number, or keep this scan separately."
+                selected = by_id.get(row.get("rescan_target"))
+                if selected and any(row.get(k) != selected.get(k) for k in ("year", "brand")):
+                    reason = "The sets differ. Check the year, maker and card size before linking these scans."
+                elif selected and row.get("card_number") != selected.get("card_number"):
+                    reason = "The card numbers differ. Check both backs before linking these scans."
+                else:
+                    reason = "No matching original. Check the set and number, or keep this scan separately."
+            elif reason in (TARGET_MISMATCH, NO_ORIGINAL):
+                reason = "The set and number now match. Compare both sides before confirming the copy."
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
                                  "reason": reason, "candidates": candidates})
             continue

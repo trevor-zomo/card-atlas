@@ -219,7 +219,9 @@ function showPair(scan) {
         onclick:() => openLightbox(imageUrl(card, side), centerCardLabel(card) + " · " + side)},
         h("img", {alt:label + " " + side, src:imageUrl(card, side, 780)}))
         : h("div", {className:"match-art"}, card ? "No " + side : "No original"),
-      card && h("b", {}, cardTitle(card)), card && h("small", {}, card.card_id),
+      card && h("b", {}, cardTitle(card)),
+      card && h("div", {className:"match-set"}, [card.year, nice(card.brand)].filter(Boolean).join(" ") || "Set unknown"),
+      card && h("small", {}, card.card_id),
       card && centerText(pairSummary(card, side)),
       card && centerButton("Open card", () => centerDetail(card)));
     results.replaceChildren(figure(original, "Original"), figure(scan, "New scan"));
