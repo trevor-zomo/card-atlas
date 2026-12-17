@@ -6,12 +6,37 @@ from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, duplicates, identify, match_evidence, measurement_review
+from PIL import Image
+
+from card_grading import catalogue, defect_evidence, duplicates, identify, match_evidence, measurement_review
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
 NO_ORIGINAL = "No original found. Check the identity or keep separately."
+
+
+def alignment(app, card_id: str, target_id: str) -> dict:
+    """Display hint for the opposite-edge feeder pass. Each face can arrive a different way up."""
+    ids = [_safe_card_id(value) for value in (target_id, card_id)]
+    with app.lock:
+        _, rows = read_catalogue(app.library)
+        pair = {row["card_id"]: row for row in rows if row["card_id"] in ids}
+    if len(pair) != 2:
+        raise ApiError("Choose two available scans to compare.", HTTPStatus.NOT_FOUND)
+    root = app.library.resolve()
+    turned = []
+    for side in ("front", "back"):
+        try:
+            paths = [(root / (pair[cid].get(side + "_file") or "")).resolve() for cid in ids]
+            if not all(p.is_relative_to(root) and p.is_file() for p in paths):
+                continue
+            with Image.open(paths[0]) as a, Image.open(paths[1]) as b:
+                if defect_evidence.artwork_turns(a, b) == 2:
+                    turned.append(side)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue
+    return {"half_turn": turned}
 
 
 def prepare(library: Path, options: dict) -> dict | None:

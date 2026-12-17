@@ -216,17 +216,20 @@ function showPair(scan, otherCopies) {
   const target = item?.target_id || scan.same_as, possible = otherCopies?.map(c => c.card_id) || item?.candidates || [target];
   const ids = [...new Set([target,...possible].filter(id => byId.has(id)))];
   const linked = scan.duplicate === "rescan";
-  centerPage("matches", otherCopies ? "Compare copies" : linked ? "Compare rescans" : "Check match");
+  const version = centerPage("matches", otherCopies ? "Compare copies" : linked ? "Compare rescans" : "Check match");
   const pick = h("select", {ariaLabel:"Original copy"}, ...ids.map(id =>
     h("option", {value:id}, centerCardLabel(byId.get(id)))));
+  pick.value = ids[0] || "";
   const results = h("div", {className:"match-pair"});
   const foot = h("div", {className:"center-actions"});
   const front = centerButton("Front", () => display("front")), back = centerButton("Back", () => display("back"));
   const region = h("select", {ariaLabel:"Area to compare"},
     h("option", {value:""}, "Whole card"), ...CORNERS.map(([code, , name]) => h("option", {value:code}, name + " corner")),
     h("option", {value:"detail"}, "Print detail"));
-  const flipped = new Set();
+  const flipped = new Set(), manual = new Set();
+  let request = 0;
   const flip = centerButton("Turn right image", () => {
+    manual.add(face);
     if (flipped.has(face)) flipped.delete(face); else flipped.add(face);
     display(face);
   });
@@ -258,7 +261,21 @@ function showPair(scan, otherCopies) {
       if (confirm.disabled) foot.append(centerButton("Edit new scan", () => centerDetail(scan, true)));
     }
   };
-  pick.onchange = () => display(face);
+  const align = async () => {
+    const selection = ++request, target = pick.value;
+    flipped.clear();
+    manual.clear();
+    display(face);
+    if (!target) return;
+    try {
+      const url = "/api/rescans/alignment?card_id=" + encodeURIComponent(scan.card_id) + "&target_id=" + encodeURIComponent(target);
+      const result = await api(url);
+      if (!centerDialog.open || centerState.version !== version || selection !== request) return;
+      for (const side of result.half_turn || []) if (!manual.has(side)) flipped.add(side);
+      if (flipped.has(face) && !manual.has(face)) display(face);
+    } catch (_) { /* The manual turn control also works with older servers. */ }
+  };
+  pick.onchange = align;
   region.onchange = () => display(face);
   centerContent.append(centerText(otherCopies ? "Compare wear and print marks on these separate copies."
     : linked ? "The two scans are linked to one card. Tap either image to enlarge it."
@@ -266,7 +283,7 @@ function showPair(scan, otherCopies) {
     ...(item?.facts?.length ? [h("div", {className:"reading-facts"}, item.facts.map(f => h("span", {}, f)))] : []),
     h("div", {className:"pair-controls"}, ids.length > 1 && pick, h("div", {className:"center-actions"}, front, back), region, flip),
     results, foot);
-  display("front");
+  return align();
 }
 async function resolveMatch(scan, original) {
   if (centerState.busy) return;

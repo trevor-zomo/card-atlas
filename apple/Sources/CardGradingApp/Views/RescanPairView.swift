@@ -16,6 +16,7 @@ struct RescanPairView: View {
     @State private var enlarged: Card?
     @State private var region = ""
     @State private var turnedFaces = Set<String>()
+    @State private var manuallyTurned = Set<String>()
 
     private var linked: Bool { scan.duplicate == "rescan" }
     private var side: String { back ? "back" : "front" }
@@ -72,6 +73,7 @@ struct RescanPairView: View {
                     Text("Print detail").tag("detail")
                 }.pickerStyle(.menu).labelsHidden()
                 Button(turnedFaces.contains(side) ? "Reset right image" : "Turn right image") {
+                    manuallyTurned.insert(side)
                     if !turnedFaces.insert(side).inserted { turnedFaces.remove(side) }
                 }.buttonStyle(.tonal)
             }
@@ -94,6 +96,14 @@ struct RescanPairView: View {
                 Text("Keep separate counts this scan as its own card. Confirming a match preserves both scans and opens a measurement review.")
                     .font(.note).foregroundStyle(AppColors.muted)
             }
+        }
+        .task(id: original?.cardId) {
+            turnedFaces.removeAll()
+            manuallyTurned.removeAll()
+            guard let original, let client = store.client, store.connectionStatus.isOnline else { return }
+            let turns = try? await client.comparisonHalfTurns(scan: scan.cardId, original: original.cardId)
+            guard let turns, !Task.isCancelled else { return }
+            turnedFaces.formUnion(turns.subtracting(manuallyTurned))
         }
         .sheet(item: $enlarged) { card in
             ZoomableImageSheet(relativePath: path(card), title: "\(card.rescanTitle) · \(card.cardId)",

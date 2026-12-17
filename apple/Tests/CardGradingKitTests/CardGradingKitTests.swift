@@ -208,6 +208,7 @@ struct CardGradingKitTests {
             let body: String
             switch url.path {
             case "/api/rescans/session": body = "{\"session\":\(session)}"
+            case "/api/rescans/alignment": body = #"{"half_turn":["front"]}"#
             case "/api/identities": body = detail
             default: body = #"{"confirmed":true,"price":"2.61","price_note":""}"#
             }
@@ -219,6 +220,7 @@ struct CardGradingKitTests {
         #expect(seen.last(path: "/api/rescans/session")?.json["card_ids"] as? [String] == ["B", "A"])
         try await api.changeSession(.aside, version: current?.version)
         #expect(seen.last(path: "/api/rescans/session")?.json["version"] as? String == "v2")
+        #expect(try await api.comparisonHalfTurns(scan: "B", original: "A") == ["front"])
         let result = try await api.identityDetail("A", query: "#72")
         #expect(result.backRotation == 180 && result.candidates.first?.fields == result.fields)
         let saved = try await api.decideIdentity(result.item, decision: .confirm(result.fields))

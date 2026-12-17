@@ -1091,6 +1091,9 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert report["center"]["faces"] == ["Scan limit 7 · 2/4 front corners", "Scan limit 7 · 0/4 back corners"]
     result = report["center"]
     card = call(server + "/api/state")[1]["cards"][0]
+    assert result["turn"] and result["alignment"].endswith(f"card_id=again&target_id={card['card_id']}")
+    assert "/front/tl" in result["corners"][0] and "/front/br" in result["corners"][1]
+    assert "/front/tl" in result["reset"][1]
     assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
     assert result["pulled"] and result["preview"] == {"scope": "stale"}
     assert "Kept 6 · Proposed 9" in result["review"] and "Missing back corner" in result["review"]

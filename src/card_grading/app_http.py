@@ -202,6 +202,10 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
                     self._json(app.state())
+                elif url.path == "/api/rescans/alignment":
+                    args = urllib.parse.parse_qs(url.query)
+                    self._json(rescan_center.alignment(app, args.get("card_id", [""])[0],
+                                                       args.get("target_id", [""])[0]))
                 elif url.path == "/api/identities":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(identity_review.detail(app, args.get("card_id", [""])[0], args.get("q", [""])[0]))

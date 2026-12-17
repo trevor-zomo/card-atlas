@@ -28,6 +28,29 @@ def twins(tmp_path, monkeypatch):
     return app.CardApp(tmp_path)
 
 
+def test_opposite_edge_view_aligns_each_side_without_touching_files_or_decisions(twins):
+    root = twins.library
+    blank = {"half_turn": []}
+    assert rescan_center.alignment(twins, "new", "original") == blank
+    art = Image.new("L", (150, 210), 40)
+    art.paste(230, (33, 48, 71, 125))
+    art.paste(125, (12, 130, 106, 180))
+    for face in ("a", "b", "d"):
+        art.save(root / (face + ".jpg"))
+    art.rotate(180).save(root / "c.jpg")
+    photos = [root / (face + ".jpg") for face in "abcd"]
+    before = [path.read_bytes() for path in photos], app.read_catalogue(root)
+    assert rescan_center.alignment(twins, "new", "original") == {"half_turn": ["front"]}
+    assert ([path.read_bytes() for path in photos], app.read_catalogue(root)) == before
+    (root / "c.jpg").unlink()
+    art.rotate(180).save(root / "d.jpg")
+    assert rescan_center.alignment(twins, "new", "original") == {"half_turn": ["back"]}
+    with pytest.raises(app.ApiError):
+        rescan_center.alignment(twins, "new", "../outside")
+    with pytest.raises(app.ApiError):
+        rescan_center.alignment(twins, "new", "unavailable")
+
+
 def test_device_read_two_sizes_verified_independent_of_original(twins):
     result = twins.device_read_card("new", READING)
     assert result["brand"] == "TOPPS MINI" and result["read_size"] == "mini"

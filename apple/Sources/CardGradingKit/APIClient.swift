@@ -517,6 +517,17 @@ public struct APIClient: Sendable {
         return result.session
     }
 
+    public func comparisonHalfTurns(scan: String, original: String) async throws -> Set<String> {
+        struct Result: Decodable {
+            let halfTurn: Set<String>
+            enum CodingKeys: String, CodingKey { case halfTurn = "half_turn" }
+        }
+        let result: Result = try await sendJSON(path: "/api/rescans/alignment", query: [
+            URLQueryItem(name: "card_id", value: scan), URLQueryItem(name: "target_id", value: original)
+        ])
+        return result.halfTurn
+    }
+
     public func identityDetail(_ cardID: String, query: String = "") async throws -> IdentityDetail {
         try await sendJSON(path: "/api/identities", query: [
             URLQueryItem(name: "card_id", value: cardID), URLQueryItem(name: "q", value: query)

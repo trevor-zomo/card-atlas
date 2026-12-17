@@ -25,18 +25,24 @@ def pixel_id(image: Image.Image) -> bytes:
     return hashlib.sha256(image.convert("RGB").tobytes()).digest()
 
 
-def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi: float,
-          seen: set[bytes]) -> Image.Image | None:
-    """Only for already confirmed same-card rescans. Resolve turns without using defects."""
-    if not (150 <= other_dpi <= 4800 and 150 <= dpi <= 4800):
-        return None
+def artwork_turns(reference: Image.Image, candidate: Image.Image) -> int | None:
+    """Counterclockwise quarter turns that align the central print. Never evidence of the same copy."""
     a, b = _artwork(reference), _artwork(candidate)
     if min(a.std(), b.std()) < 8:
         return None
     norm = float(a.std() * b.std())
     scores = sorted((float((a * np.rot90(b, n)).mean()) / norm, n) for n in range(4))
     best, turns = scores[-1]
-    if best < .80 or best - scores[-2][0] < .12:
+    return turns if best >= .80 and best - scores[-2][0] >= .12 else None
+
+
+def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi: float,
+          seen: set[bytes]) -> Image.Image | None:
+    """Only for already confirmed same-card rescans. Resolve turns without using defects."""
+    if not (150 <= other_dpi <= 4800 and 150 <= dpi <= 4800):
+        return None
+    turns = artwork_turns(reference, candidate)
+    if turns is None:
         return None
     size = candidate.size[::-1] if turns % 2 else candidate.size
     if any(abs(x / dpi - y / other_dpi) > .08 * x / dpi

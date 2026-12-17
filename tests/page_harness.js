@@ -274,6 +274,10 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const card = state.cards[0], cardID = card.card_id;
     const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     page.fetch = async (url, options) => {
+      if (url.startsWith("/api/rescans/alignment?")) {
+        result.alignment = url;
+        return {ok:true, json:async () => ({half_turn:["front"]})};
+      }
       if (url === "/api/rescans/pull") {
         result.pull = JSON.parse(options.body);
         return {ok:true, json:async () => result.pull};
@@ -294,6 +298,18 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.faces = run(`["front", "back"].map(side => pairSummary({
       scan_grade:"7", corners_seen:"2", back_corners_seen:"0"
     },side))`);
+    await run('showPair({...state.cards[0], card_id:"again", same_as:state.cards[0].card_id, duplicate:"rescan"})');
+    const pair = getElementById("center-content");
+    result.turn = content(pair).includes("Reset right image");
+    const controls = pair.children.find(node => node.className === "pair-controls");
+    const region = controls.children.find(node => node.tagName === "SELECT");
+    region.value = "tl";
+    region.onchange();
+    const sources = node => !node?.children ? [] : node.tagName === "IMG" ? [node.src] : node.children.flatMap(sources);
+    result.corners = sources(pair);
+    controls.children.find(node => node.tagName === "BUTTON").onclick();
+    result.reset = sources(pair);
+    run('openCenter()');
     await getElementById("remeasureall").onclick();
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
     await settled();
