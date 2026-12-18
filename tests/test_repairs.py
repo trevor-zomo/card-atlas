@@ -631,3 +631,13 @@ def test_retake_preserves_hand_price_without_hand_identity(library):
     app.write_catalogue(api.library, fields, cards)
     repairs.apply(api, checked(api, options(api, other=None)))
     assert rows(api)[A]["price_ungraded"] == "39.95"
+
+def test_missing_back_name_with_correct_number_is_not_a_donor(library):
+    api = library
+    three_card_load(api, gap=True, extra=True)
+    # A partially read back already agrees with its own front. Never displace that back.
+    reading = ROSE | {"evidence": dict(front=ROSE["player"], back="", number=ROSE["card_number"])}
+    identity_review.decide(api, dict(action="stage", card_id=A, reading=reading,
+                                     version=identity_review.detail(api, A)["version"]))
+    assert not repairs.detail(api, A)["suggestion"]["moves"]
+    assert not repairs.detail(api, B)["suggestion"]["moves"]

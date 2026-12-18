@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from functools import lru_cache
 from http import HTTPStatus
+
+from PIL import Image
 
 from card_grading import (
     activity,
     catalogue,
     dashboard,
     duplicates,
+    grader,
     grading_plan,
     identity_drafts,
     inbox,
@@ -78,6 +82,34 @@ def _check(library, card, record):
     return {"checks": {} if stale else record["checks"], "note": record["note"], "stale": stale}
 
 
+@lru_cache(maxsize=1024)
+def _readable(library, revision):
+    """A completed check cannot make a corrupt scan eligible for a draft."""
+    try:
+        for side in revision[1:]:
+            with Image.open(activity._path(library, side[0])) as photo:
+                photo.load()
+    except (ApiError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+    return True
+
+
+def _scans(library, cards, saved, issues):
+    # File stats are a short-lived concurrency check, not part of a persistent draft.
+    # A restored backup can have identical scans under different inode numbers.
+    revisions = {}
+    for cid, card in cards.items():
+        try:
+            revision = grader.image_revision(library, card)
+        except OSError:
+            revision = (None, None, None)
+        revisions[cid] = revision
+        missing = any(not side or side[1] is None for side in revision[1:])
+        if missing or (cid in saved and not _readable(library, revision)):
+            issues.setdefault(cid, {"kind": "rescan", "reason": "Check or replace the missing or unreadable scan."})
+    return revisions
+
+
 def _view(app, rows, plan):
     settings = app.settings()
     fee = grading_plan.cents(settings["fee"])
@@ -87,9 +119,10 @@ def _view(app, rows, plan):
     tasks = inbox.view(app.library, rows, views, identities, repairs, records, [])
     issues = {i["card_id"]: i for i in tasks["items"]}
     prospects = set(tasks["opportunities"])
-    copies = {key: group for group in storage._best_copies(cards.values(), issues) for key in group["card_ids"]}
     saved = {key: json.loads(value) for key, value in catalogue.review_data(
         app.library, "SELECT card_id,record FROM grading_checks")}
+    media = _scans(app.library, cards, saved, issues)
+    copies = {key: group for group in storage._best_copies(cards.values(), issues) for key in group["card_ids"]}
     items = {}
     for cid, card in cards.items():
         check = _check(app.library, card, saved.get(cid))
@@ -100,7 +133,7 @@ def _view(app, rows, plan):
     estimate = grading_plan.estimate(plan, items, cards, fee, target)
     entries = sorted(items.values(), key=lambda e: (grading_plan.GROUPS.index(e["group"]), not e["in_focus"],
                                                      e["gain"] is None, -(e["gain"] or 0), e["card_id"]))
-    version = _revision([plan, list(plan["members"]), fee, target, [e["version"] for e in entries]])
+    version = _revision([plan, list(plan["members"]), fee, target, media, [e["version"] for e in entries]])
     return dict(version=version, fee=fee, target=target, items=entries, plan=estimate, outcomes=outcomes(app.library),
                 activity_id=""), cards
 

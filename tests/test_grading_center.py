@@ -193,3 +193,31 @@ def test_recurring_errors_use_frozen_predictions_and_ignore_voided_or_unscored_r
     assert summary["recurring"] == [dict(model="frozen-model", direction="over", count=2)]
     assert sorted(e["difference"] for e in summary["comparisons"] if e["difference"] is not None) == [-.5, -.5]
     assert len(summary["comparisons"]) == 3
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_scan_loss_and_unreadable_media_cannot_make_an_inspection_ready(api, missing):
+    opened = act(api)
+    path = api.library / "images/a_back.jpg"
+    original = path.read_bytes()
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"not an image")
+    with pytest.raises(app.ApiError, match="changed"):
+        inspect(api, opened)
+    saved = inspect(api, act(api))
+    assert item(saved)["group"] == "rescan"
+    assert "unreadable" in item(saved)["reason"]
+    # In-hand notes are useful even if the image is lost. New evidence needs a fresh check.
+    assert item(saved)["inspection"]["note"] == "Checked in daylight"
+    path.write_bytes(original)
+    fresh = act(api)
+    assert item(fresh)["inspection"]["stale"]
+    checked = inspect(api, fresh)
+    costs = act(api, checked, "costs", budget=3000, shipping=0, insurance=0)
+    ready = act(api, costs, "add", card_id="a")
+    assert ready["plan"]["can_queue"]
+    Image.new("RGB", (40, 50), "red").save(path)
+    with pytest.raises(app.ApiError, match="changed"):
+        act(api, ready, "queue", confirmed=True, card_ids=["a"])
+    assert not act(api)["plan"]["can_queue"]

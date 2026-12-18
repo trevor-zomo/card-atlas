@@ -20,7 +20,9 @@ def _faces(app, row, records, index):
     keys = [key for key in index.by_name.get(front, ()) if key[:2] == (year, brand)]
     expected = keys[0] if len(keys) == 1 and keys[0][2] else None
     # A collector-confirmed identity or a plausible existing pair is never a donor.
-    fits = (front and front == back and (not expected or not number or expected[2] == number))
+    names_agree = front and front == back
+    number_agrees = expected and number == expected[2]
+    fits = (names_agree and (not expected or not number or number_agrees)) or (number_agrees and not back)
     locked = (not front or not expected or not row.get("front_file") or fits
               or row.get("read_by") == identify.BY_HAND or row.get("price_product") == prices.BY_HAND
               or record.get("confirmed"))
