@@ -6,6 +6,7 @@ import csv
 import datetime
 import hashlib
 import io
+import uuid
 from contextlib import ExitStack, suppress
 from http import HTTPStatus
 from pathlib import Path
@@ -565,6 +566,7 @@ class CardOpsMixin:
                               if [scan["card_id"] for scan in before.get(other["card_id"], [])]
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
                 if rotated:
+                    row["image_revision"] = uuid.uuid4().hex
                     grader.clear_grade_from_row(row)
                     to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
                 if to_measure:
@@ -603,6 +605,7 @@ class CardOpsMixin:
                     turned = image.rotate(-degrees, expand=True)
                 turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
                 # re-measure the card together with any rescans of it
+                row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
                 measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
                 activity.commit(self.library, f"Rotated {side}", (columns, rows), focus=card_id,
@@ -624,6 +627,7 @@ class CardOpsMixin:
                     raise ApiError(str(error)) from error
                 before = same_card(rows)
                 sides_changed(row, read_again=False)
+                row["image_revision"] = uuid.uuid4().hex
                 row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
                 duplicates.mark_look_alikes(self.library, rows, again=True)
                 duplicates.mark_same_codes(rows)

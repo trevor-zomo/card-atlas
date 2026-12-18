@@ -1,0 +1,302 @@
+"""Early, advisory checks. A warning never grades a card or decides which copy it is."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import io
+import json
+import secrets
+from http import HTTPStatus
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+from card_grading import capture, duplicates
+from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
+
+PAIR = "The two sides may not belong together. Check the names and number on the physical card."
+GUIDANCE = {
+    "blur": ("Soft detail", "Hold the camera steady and tap to focus on the printed name."),
+    "glare": ("Possible glare", "Move the light to one side or tilt the sleeve away from it."),
+    "edge": ("Check the edges", "Step back until there is space around all four edges."),
+    "corner": ("A corner may be missing", "Keep all four corners visible against a plain background."),
+    "pair": ("Check both sides", PAIR),
+    "duplicate": ("Possible duplicate", "Compare the copies before adding another scan."),
+    "missing": ("Missing image", "Retake this side or add it later in Scan repair."),
+}
+SIDES = ("front", "back")
+
+
+def issue(code, side="", *, advice="", card_id="") -> dict:
+    title, tip = GUIDANCE[code]
+    return dict(code=code, side=side, title=title, advice=advice or tip, card_id=card_id)
+
+
+def decode_image(encoded: object, label: str) -> bytes:
+    """The identical EXIF correction and format checks run during preview and import."""
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise ApiError(f"{label}: image data is required")
+    text = encoded.strip()
+    if "," in text and text[:40].lower().startswith("data:"):
+        text = text.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ApiError(f"{label}: invalid base64 image data") from error
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            normalized = ImageOps.exif_transpose(img).convert("RGB")
+            dpi = img.info.get("dpi")
+            return jpeg(normalized, dpi=dpi)
+    except Image.DecompressionBombError as error:
+        raise ApiError(f"The {label} is too large to open. Choose a smaller image.") from error
+    except (OSError, ValueError) as error:
+        raise ApiError(f"Could not open the {label}. Choose a valid JPG or PNG.") from error
+
+
+def jpeg(image: Image.Image, *, dpi=None) -> bytes:
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=95, **({"dpi": dpi} if dpi else {}))
+    return out.getvalue()
+
+
+def photo(encoded, label: str) -> tuple[Image.Image, str]:
+    with Image.open(io.BytesIO(decode_image(encoded, label))) as image:
+        return capture.isolate_card(image, portrait=False)
+
+
+def _glare(rgb: np.ndarray) -> bool:
+    """Large clipped highlights surrounded by darker print. Ignore white margins and text."""
+    bright = (rgb.min(axis=2) >= 250).astype(np.uint8)
+    h, w = bright.shape
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
+    for i, (x, y, width, height, area) in enumerate(stats[1:], 1):
+        if (area < h * w * 0.015 or x < 0.035 * w or y < 0.035 * h
+                or x + width > 0.965 * w or y + height > 0.965 * h):
+            continue
+        patch = (labels == i).astype(np.uint8)
+        # Printed uniforms, autographs and team logos contain holes and irregular
+        # outlines. A clipped highlight or sleeve streak is usually solid.
+        outline = cv2.findNonZero(patch)
+        if area < cv2.contourArea(cv2.convexHull(outline)) * 0.84:
+            continue
+        ring = cv2.dilate(patch, np.ones((13, 13), np.uint8)) > patch
+        if ring.any() and np.median(rgb[ring]) < 206:
+            return True
+    return False
+
+
+def _corner(rgb: np.ndarray) -> bool:
+    """An isolated triangular piece of background against two converging, matching margins."""
+    n = min(rgb.shape[:2])
+    if n < 90:
+        return False
+    a, b, c, d = (round(n * k) for k in (0.015, 0.04, 0.09, 0.14))
+    for image in (rgb, rgb[::-1], rgb[:, ::-1], rgb[::-1, ::-1]):
+        tip, x, y = image[a:b, a:b], image[a:b, c:d], image[c:d, a:b]
+        border = np.concatenate((x.reshape(-1, 3), y.reshape(-1, 3)))
+        if tip.std(axis=(0, 1)).max() < 18 and border.std(axis=0).max() < 16:
+            if np.abs(tip.mean(axis=(0, 1)) - border.mean(axis=0)).mean() > 62:
+                return True
+    return False
+
+
+def visual(image: Image.Image, side: str, note: str = "") -> list[dict]:
+    small = image.copy()
+    small.thumbnail((540, 540), Image.Resampling.LANCZOS)
+    rgb = np.asarray(small.convert("RGB"))
+    grey = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = grey.shape
+    # Exclude the boundary. A crisp white border can conceal an unreadable picture.
+    center = grey[h // 9:h - h // 9, w // 9:w - w // 9]
+    sharpness = cv2.Laplacian(center, cv2.CV_32F).var()
+    issues = []
+    if min(w, h) < 170 or sharpness < 65:
+        issues.append(issue("blur", side))
+    if _glare(rgb):
+        issues.append(issue("glare", side))
+    if _corner(rgb):
+        issues.append(issue("corner", side))
+    if note == capture.NOTE_CUT_OFF or not 0.615 <= min(h, w) / max(h, w) <= 0.815:
+        issues.append(issue("edge", side))
+    elif note:
+        issues.append(issue("edge", side, advice="Show one complete card against a contrasting background."))
+    return issues
+
+
+def index(rows, exclude=()) -> list[tuple[int, dict]]:
+    return [(int(row["fingerprint"], 16), row) for row in rows if row["card_id"] not in exclude
+            and duplicates.original(row) and duplicates._is_fingerprint(row.get("fingerprint"))]
+
+
+def nearest(fingerprint: str, known: list) -> tuple[int, dict | None]:
+    if not fingerprint:
+        return 257, None
+    upright, inverted = int(fingerprint, 16), int(duplicates._upside_down(fingerprint), 16)
+    best, match = 257, None
+    for candidate, row in known:
+        distance = min((candidate ^ upright).bit_count(), (candidate ^ inverted).bit_count())
+        if distance < best:
+            best, match = distance, row
+    return best, match
+
+
+def _known_back(library, match):
+    if "_back" in match:
+        return match["_back"]
+    path = (library / (match.get("back_file") or "")).resolve()
+    if path.is_relative_to(library.resolve()) and path.is_file():
+        try:
+            with Image.open(path) as image:
+                return duplicates.fingerprint(image)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            pass
+    return ""
+
+
+def _back_conflict(library, known, match, fingerprint):
+    """A card back can look like the entire set. Compare the neighboring backs independently."""
+    reference = _known_back(library, match)
+    if not reference:
+        return False
+    difference = duplicates.distance(fingerprint, reference)
+    if difference > 94:
+        return True
+    if difference < 30:
+        return False
+    load = (match.get("batch"), match.get("scanned_at"))
+    position = next(i for i, (_, r) in enumerate(known) if r is match)
+    for _, candidate in known[max(0, position - 4):position + 5]:
+        if candidate is match or (candidate.get("batch"), candidate.get("scanned_at")) != load:
+            continue
+        other = _known_back(library, candidate)
+        if other and duplicates.distance(fingerprint, other) <= min(16, difference // 3):
+            return True
+    return False
+
+
+def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=False, expected="",
+                 number=0, feeder=False) -> list[dict]:
+    """Compare with the saved front and its own back. A similar picture alone never joins two copies."""
+    issues = []
+    for side, image in images.items():
+        flags = visual(image, side, notes.get(side, "")) if image else [issue("missing", side)]
+        for flag in flags:
+            if feeder and flag["code"] in ("edge", "corner", "blur"):
+                flag["advice"] = ("Clean the scanner glass and feed this card flat." if flag["code"] == "blur"
+                                  else "Check the guides and feed the opposite long edge first.")
+        issues.extend(flags)
+    a, b = (duplicates.fingerprint(images[s]) if images.get(s) else "" for s in SIDES)
+    distance, match = nearest(a, known)
+    if match and distance <= duplicates.MAX_DISTANCE and not second:
+        cid = match["card_id"]
+        location = cid or f"card {match.get('_index')} in this selection"
+        issues.append(issue("duplicate", card_id=cid,
+                            advice=f"Compare with {location}. Keep both if they are separate copies."))
+    if a and b and duplicates.distance(a, b) <= 12:
+        issues.append(issue("pair", advice="Both photos look alike. Check that one shows the back."))
+    elif match and distance <= 32 and expected and match["card_id"] != expected:
+        issues.append(issue("pair", card_id=match["card_id"],
+                            advice=f"The front looks like {match['card_id']}. Check the selected copy."))
+    elif b and match and distance <= 28 and _back_conflict(library, known, match, b):
+        issues.append(issue("pair", card_id=match["card_id"],
+                            advice="The front resembles a saved card but the backs differ. Check both names."))
+    if number and a:
+        known.append((int(a, 16), {"card_id": "", "_index": number, "_back": b}))
+    return issues
+
+
+def check(app, options: dict) -> dict:
+    """Check unsaved photos locally. Never ask a remote model to read them."""
+    cards = options.get("cards")
+    if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_UPLOAD_CARDS:
+        raise ApiError(f"Choose between 1 and {MAX_UPLOAD_CARDS} cards.")
+    known = index(read_catalogue(app.library)[1])
+    results = []
+    for number, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            raise ApiError("Choose a front image for each card.")
+        images, notes = {}, {}
+        for side in SIDES:
+            if side == "front" or card.get(side):
+                images[side], notes[side] = photo(card.get(side), f"card {number} {side}")
+        flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
+                             expected=options.get("rescan_target") or "", number=number)
+        results.append({"index": number, "issues": flags})
+    return {"items": results}
+
+
+def load_review(app, job, options):
+    """For compatible clients, review the actual crops before any catalogue lock or card write."""
+    if not options.get("check_before_add"):
+        return None
+
+    def review(loaded, swaps, mispaired):
+        known = index(read_catalogue(app.library)[1])
+        flagged = {}
+        for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
+            if job.stop.is_set() or app._closed.is_set():
+                raise capture.CaptureError("Stopped before adding the cards.")
+            job.at("check", i, len(loaded))
+            images, notes = {}, {}
+            for side, page in zip(SIDES, reversed(pages) if swapped else pages, strict=True):
+                if page is None:
+                    if not options.get("single_sided"):
+                        images[side] = None
+                elif page[0] is None:
+                    images[side] = None
+                else:
+                    with Image.open(page[0]) as image:
+                        images[side] = image.convert("RGB")
+                    notes[side] = page[1]
+            issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
+                                  second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
+            if mispaired is not None and i - 1 >= mispaired:
+                issues.append(issue("pair", advice="A page may be missing. Check the order of this load."))
+            if issues:
+                flagged[i] = issues
+        if not flagged or job.kind == "upload":
+            return flagged
+        job.at("review", len(flagged), len(loaded))
+        job.quality_review = {"token": secrets.token_hex(16), "total": len(loaded),
+                              "items": [{"index": n, "issues": items} for n, items in flagged.items()]}
+        try:
+            while not job.keep_load.wait(0.25):
+                if job.stop.is_set() or app._closed.is_set():
+                    raise capture.CaptureError("Stopped before saving this load.")
+            if job.stop.is_set():
+                raise capture.CaptureError("Stopped before saving this load.")
+        finally:
+            job.quality_review = None
+        return flagged
+
+    return review
+
+
+def decide(app, options: dict) -> dict:
+    with app.lock:
+        job = app.running(SCAN_LANE)
+        if (not job or not job.quality_review or job.stop.is_set() or job.keep_load.is_set()
+                or job.quality_review["token"] != options.get("token")):
+            raise ApiError("This load has already changed. Check the current scan.", HTTPStatus.CONFLICT)
+        if options.get("action") == "stop":
+            job.stop.set()
+        elif options.get("action") == "keep":
+            job.keep_load.set()
+        else:
+            raise ApiError("Choose whether to keep or stop this load.")
+    return {"accepted": True}
+
+
+def recorded(row: dict) -> list[dict]:
+    try:
+        stored = json.loads(row.get("capture_checks") or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(stored, list):
+        return []
+    return [issue(item["code"], item.get("side", "")) for item in stored
+            if isinstance(item, dict) and isinstance(item.get("code"), str) and item["code"] in GUIDANCE]

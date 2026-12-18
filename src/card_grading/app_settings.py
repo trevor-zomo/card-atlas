@@ -266,6 +266,8 @@ class Job:
         self.upload_id = upload_id
         self.card_ids: list[str] = []  # cards saved by this job, even if another stack arrives in the same second
         self.run_id = ""
+        self.quality_review: dict | None = None
+        self.keep_load = threading.Event()
         self.lane = lane
         # what the job is: "scan", "import" or "upload" in the scan lane; in the work lane "pipeline" (the
         # cards that wait are worked through: see ``CardApp._work_through``) or "tool" (a tool of Tools)
@@ -316,6 +318,7 @@ class Job:
                 "step": self.step, "done": self.done, "total": self.total,
                 "started_at": self.started_at, "finished_at": self.finished_at,
                 **({"run_id": self.run_id} if self.run_id else {}),
+                **({"quality_review": self.quality_review} if self.quality_review else {}),
                 **({"card_ids": self.card_ids} if self.card_ids and self.state == "done" else {}),
                 **({"upload_id": self.upload_id} if self.upload_id else {})}
 

@@ -23,11 +23,13 @@ from typing import TYPE_CHECKING
 from card_grading import (
     activity,
     calibration,
+    capture_quality,
     grader,
     guided,
     identify,
     identity_review,
     measurement_review,
+    repairs,
     rescan_center,
 )
 from card_grading.app_settings import (
@@ -79,6 +81,10 @@ def make_handler(app: CardApp, check_host: bool = True,
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/activity/undo": lambda options: activity.undo(app, options),
+             "/api/capture/check": lambda options: capture_quality.check(app, options),
+             "/api/capture/decision": lambda options: capture_quality.decide(app, options),
+             "/api/repairs/preview": lambda options: repairs.preview(app, options),
+             "/api/repairs/apply": lambda options: repairs.apply(app, options),
              "/api/rescans/pull": lambda options: rescan_center.pull(app, options),
              "/api/rescans/session": lambda options: guided.update(app, options),
              "/api/rescans/match": lambda options: rescan_center.resolve(app, options),
@@ -212,6 +218,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
                     self._json(app.state())
+                elif url.path == "/api/repairs":
+                    args = urllib.parse.parse_qs(url.query)
+                    self._json(repairs.detail(app, args.get("card_id", [""])[0], args.get("around", [""])[0]))
                 elif url.path == "/api/activity":
                     args = urllib.parse.parse_qs(url.query)
                     if "id" in args:
@@ -299,7 +308,8 @@ def make_handler(app: CardApp, check_host: bool = True,
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
                 path = urllib.parse.urlsplit(self.path).path
-                limit = MAX_UPLOAD_BYTES if path == "/api/upload" else MAX_REQUEST_BYTES
+                images = ("/api/upload", "/api/capture/check", "/api/repairs/preview", "/api/repairs/apply")
+                limit = MAX_UPLOAD_BYTES if path in images else MAX_REQUEST_BYTES
                 length = int(self.headers.get("Content-Length") or 0)
                 if not 0 <= length <= limit:
                     raise ApiError("The request is too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)

@@ -1,0 +1,370 @@
+"""Only the scans selected in a verified preview are exchanged, even across clients."""
+
+import base64
+import json
+import threading
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw, ImageFilter
+
+from card_grading import (
+    activity,
+    app,
+    capture,
+    catalogue,
+    duplicates,
+    identify,
+    identity_drafts,
+    identity_review,
+    prices,
+    repairs,
+    sets,
+)
+from card_grading import capture_quality as quality
+
+A, B, C, D = (f"box-{i:04d}" for i in range(1, 5))
+ROSE = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
+AARON = ROSE | dict(card_number="1", player="HANK AARON")
+
+
+def card(seed):
+    picture = Image.new("RGB", (400, 560), (245, 242, 229))
+    data = np.random.default_rng(seed).integers(15, 215, size=(18, 14, 3), dtype=np.uint8)
+    picture.paste(Image.fromarray(data).resize((320, 480), Image.Resampling.NEAREST), (40, 40))
+    return picture
+
+
+def encoded(image):
+    return base64.b64encode(quality.jpeg(image)).decode()
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    def refuse(*a, **kw):
+        pytest.fail("scanner called")
+
+    monkeypatch.setattr(capture, "scan_pages", refuse)
+    monkeypatch.setattr(capture, "list_scanners", refuse)
+    monkeypatch.setattr(capture, "find_scanner", refuse)
+    root = tmp_path / "library"
+    (root / "images/box").mkdir(parents=True)
+    sets.add_set(root, "1975", "Topps", ["Pete Rose #320|2.50|4|5", "Hank Aaron #1|5.00|7|8"], "test")
+    rows = []
+    for n, cid in enumerate((A, B, C, D), 1):
+        row = dict(card_id=cid, status="ok", own_grade="8", value="8.50", batch="box", position=n,
+                   scanned_at="today" if cid != D else "yesterday", ai_grade="9.0",
+                   price_ungraded="1.99", price_product="old guide", note="front: signed")
+        for i, s in enumerate(quality.SIDES):
+            path = f"images/box/{cid}_{s}.jpg"
+            card(n + 10 * i).save(root / path, quality=95)
+            row[s + "_file"] = path
+        rows.append(row)
+    duplicates.mark_look_alikes(root, rows)
+    rows[2].update(ROSE, read_by="hand", price_product=prices.BY_HAND, card_code="1975-TOPPS-320-ROSE")
+    app.write_catalogue(root, [], rows)
+    app.save_settings(root, {"auto": False, "notify": False})
+    api = app.CardApp(root)
+    api._go_on = lambda: None
+    api.reader_state = lambda **kw: {"reachable": False}
+    api.grader_state = lambda **kw: {"reachable": False}
+    monkeypatch.setattr(app, "measured_row", lambda *a: dict(centering_worst="52", condition_grade="7",
+                                                            corners_seen="4", back_corners_seen="4"))
+    for cid, front, back in ((A, ROSE, AARON), (B, AARON, ROSE)):
+        reading = front | {"evidence": dict(front=front["player"], back=back["player"], number=back["card_number"])}
+        identity_review.decide(api, dict(action="stage", card_id=cid, reading=reading,
+                                          version=identity_review.detail(api, cid)["version"]))
+    return api
+
+
+def rows(api):
+    return {r["card_id"]: activity._sparse(r) for r in app.read_catalogue(api.library)[1]}
+
+
+def pics(api):
+    return {p.name: p.read_bytes() for p in (api.library / "images").rglob("*.jpg")}
+
+
+def options(api, cid=A, other=B, side="back"):
+    detail = repairs.detail(api, cid)
+    request = dict(card_id=cid, version=detail["card"]["version"], side=side)
+    if other:
+        request.update(other_id=other, other_version=repairs.detail(api, other)["card"]["version"])
+    else:
+        request.update(photo=encoded(card(128)))
+    return request
+
+
+def checked(api, data):
+    result = repairs.preview(api, data)
+    assert result["checks"]
+    return data | {"preview": result["preview"], "verified": True}
+
+
+def test_load_neighbors_and_read_only_preview(library):
+    api = library
+    before = api.library / "cards.csv"
+    content = before.read_bytes()
+    detail = repairs.detail(api, B)
+    assert detail["card"]["place"] == 2 and detail["card"]["total"] == 3
+    assert detail["card"]["front_name"] == "HANK AARON" and detail["card"]["back_name"] == "PETE ROSE"
+    assert [r["card_id"] for r in detail["neighbors"]] == [A, C]
+    assert api.state()["scan_repairs"][:2] == [
+        {"card_id": cid, "kind": "pair", "reason": "Check both sides"} for cid in (A, B)]
+    for data in (options(api, B, B), options(api, A, D), options(api) | {"side": "top"},
+                 options(api) | {"other_id": "../oops"}, options(api) | {"photo": encoded(card(6))}):
+        with pytest.raises(app.ApiError):
+            repairs.preview(api, data)
+    assert content == before.read_bytes()
+
+
+def test_exchanging_backs_reads_both_and_restores_drafts_and_original_bytes(library, monkeypatch):
+    api = library
+    original, images, drafts = rows(api), pics(api), identity_drafts.records(api.library)
+    measured, read = [], []
+
+    def measure(root, row):
+        measured.append(row["card_id"])
+        return dict(centering_worst="52", corners_seen="4", back_corners_seen="4", condition_grade="7")
+
+    def reader(row, root, url, model, back_rotation, turn_images, found):
+        cid = row["card_id"]
+        assert (root / row["back_file"]).read_bytes() == images[(B if cid == A else A) + "_back.jpg"]
+        assert (root / row["front_file"]).read_bytes() == images[cid + "_front.jpg"]
+        assert not turn_images
+        read.append(cid)
+        name = ROSE if cid == A else AARON
+        return name | dict(read_front=name["player"], read_back=name["player"], read_number=name["card_number"]), 0, ""
+
+    monkeypatch.setattr(app, "measured_row", measure)
+    monkeypatch.setattr(identify, "_identify_row", reader)
+    api.reader_state = lambda **kw: {"reachable": True}
+    data = checked(api, options(api))
+    assert pics(api) == images
+    result = repairs.apply(api, data)
+    assert measured == read == result["card_ids"] == [A, B]
+    assert not result["needs_read"]
+    assert all(identity_review.detail(api, k)["status"] == "suggested" for k in (A, B))
+    assert pics(api)[A + "_back.jpg"] == images[B + "_back.jpg"]
+    for cid in (A, B):
+        current = rows(api)[cid]
+        assert current["own_grade"] == "8" and current["note"] == "front: signed"
+        assert "ai_grade" not in current and "price_ungraded" not in current and "card_code" not in current
+        assert current["centering_worst"] == "52" and current["corners_seen"] == "4"
+    assert (api.library / f"originals/box/{A}_back.jpg").read_bytes() == images[A + "_back.jpg"]
+    activity.undo(app.CardApp(api.library), {"id": result["activity_id"]})
+    assert pics(api) == images and rows(api) == original and identity_drafts.records(api.library) == drafts
+
+
+@pytest.mark.parametrize("change", ["photo", "unverified", "other", "side", "version", "review", "during_read"])
+def test_save_must_match_the_verified_display(library, change, monkeypatch):
+    api = library
+    before = pics(api)
+    data = checked(api, options(api, other=None if change == "photo" else B))
+    if change == "photo":
+        data["photo"] = encoded(card(109))
+    elif change == "unverified":
+        data["verified"] = "true"
+    elif change == "side":
+        data["side"] = "front"
+    elif change == "other":
+        api.update_card(B, {"note": "from Mac"})
+    elif change == "review":
+        identity_review.decide(api, dict(action="later", version=identity_review.detail(api, A)["version"], card_id=A))
+    elif change == "version":
+        data["version"] = ""
+    else:
+        api.reader_state = lambda **kw: {"reachable": True}
+
+        def during_read(*a, **kw):
+            api.update_card(A, {"price_ungraded": "41.00"})
+            return ROSE, 0, ""
+
+        monkeypatch.setattr(identify, "_identify_row", during_read)
+    with pytest.raises(app.ApiError):
+        repairs.apply(api, data)
+    assert pics(api) == before
+    if change == "during_read":
+        assert rows(api)[A]["price_ungraded"] == "41.00"
+
+
+def test_retake_preserves_manual_work_and_can_add_a_missing_face(library):
+    api = library
+    columns, records = app.read_catalogue(api.library)
+    path = api.library / records[2]["back_file"]
+    path.unlink()
+    records[2].update(back_file="", status="needs_review", note="no back image")
+    app.write_catalogue(api.library, columns, records)
+    original = rows(api)
+    data = checked(api, options(api, cid=C, other=None))
+    result = repairs.apply(api, data)
+    saved = rows(api)[C]
+    assert saved["read_by"] == "hand" and saved["player"] == "PETE ROSE" and saved["price_ungraded"] == "1.99"
+    assert result["manual"] == [C] and saved["capture_source"] == "photo" and path.exists()
+    assert saved["status"] == "ok" and "note" not in saved
+    activity.undo(api, {"id": result["activity_id"]})
+    assert not path.exists() and rows(api) == original
+
+
+def test_retake_and_exchange_offline_never_carry_over_the_wrong_face(library):
+    api = library
+    result = repairs.apply(api, checked(api, options(api)))
+    assert result["needs_read"] == [A, B]
+    assert not identity_review.detail(api, A)["check_pair"]
+    assert identity_drafts.records(api.library)[A]["reading"]["read_back"] == ROSE["player"]
+    data = checked(api, options(api, other=None, side="front"))
+    saved = repairs.apply(api, data)
+    assert saved["needs_read"] == [A]
+    new = identity_drafts.records(api.library)[A]["reading"]
+    assert not new["read_front"] and new["read_number"] == ROSE["card_number"]
+    assert new["read_back"] == ROSE["player"]
+
+
+def test_apple_vision_retake_is_a_draft_and_one_undo(library):
+    api = library
+    before, originals = pics(api), identity_drafts.records(api.library)
+    data = checked(api, options(api, other=None))
+    data["readings"] = {A: dict(reading=ROSE | {"evidence": dict(front="PETE ROSE", back="PETE ROSE", number="320")},
+                                suggestions=[ROSE], back_rotation=90)}
+    result = repairs.apply(api, data)
+    draft = identity_review.detail(api, A)
+    assert draft["status"] == "suggested" and draft["source"] == "Apple Vision" and draft["back_rotation"] == 90
+    assert not result["needs_read"] and "card_code" not in rows(api)[A]
+    activity.undo(api, {"id": result["activity_id"]})
+    assert pics(api) == before and identity_drafts.records(api.library) == originals
+
+
+def test_failure_mid_exchange_has_no_partial_changes(library, monkeypatch):
+    api = library
+    data = checked(api, options(api))
+    original, images = rows(api), pics(api)
+    monkeypatch.setattr(app, "measured_row", lambda *a: (_ for _ in ()).throw(OSError("full disk")))
+    with pytest.raises(OSError):
+        repairs.apply(api, data)
+    assert pics(api) == images and rows(api) == original
+    assert not catalogue.review_data(api.library, "SELECT * FROM image_recovery")
+
+
+def test_preview_checks_photos_without_saving_and_distinguishes_art_from_glare(library):
+    api = library
+    before = rows(api), pics(api)
+    front, back = card(1), card(11)
+    clean = quality.check(api, {"cards": [dict(front=encoded(front), back=encoded(back))]})
+    assert {f["code"] for f in clean["items"][0]["issues"]} == {"duplicate"}
+    assert clean["items"][0]["issues"][0]["card_id"] == A
+    assert not quality.check(api, {"cards": [dict(front=encoded(front))], "second_look": True})["items"][0]["issues"]
+    poorly_lit = card(5)
+    ImageDraw.Draw(poorly_lit).ellipse((110, 160, 234, 280), fill="white")
+    corner = card(19)
+    ImageDraw.Draw(corner).polygon([(0, 0), (36, 0), (0, 36)], fill="black")
+    reports = quality.check(api, {"cards": [
+        dict(front=encoded(front), back=encoded(card(20))),
+        dict(front=encoded(front), back=encoded(front)),
+        dict(front=encoded(poorly_lit)),
+        dict(front=encoded(corner)),
+        dict(front=encoded(front.filter(ImageFilter.GaussianBlur(10)))),
+        dict(front=encoded(front.crop((0, 0, 400, 420)))),
+    ]})
+    for item, expected in zip(reports["items"], ["pair", "pair", "glare", "corner", "blur", "edge"], strict=True):
+        assert expected in [f["code"] for f in item["issues"]]
+    assert (rows(api), pics(api)) == before
+    for bad in ([], "string", [None], [{"front": "!!"}]):
+        with pytest.raises(app.ApiError):
+            quality.check(api, {"cards": bad})
+
+
+def wait_until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        threading.Event().wait(0.01)
+    pytest.fail("Timed out waiting for the test job")
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_folder_check_holds_no_lock_and_requires_the_current_load(library, tmp_path, keep):
+    api = library
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    card(1).save(folder / "1.jpg")
+    card(11).save(folder / "1_b.jpg")
+    api.import_folder(dict(folder=str(folder), batch="new", check_before_add=True))
+    job = api.jobs["scan"]
+    wait_until(lambda: job.quality_review is not None or job.state != "running")
+    try:
+        assert job.state == "running" and job.quality_review["items"][0]["index"] == 1
+        assert len(rows(api)) == 4
+        api.update_card(A, {"note": "concurrent"})
+        with pytest.raises(app.ApiError):
+            quality.decide(api, {"token": "stale", "action": "keep"})
+        data = dict(token=job.quality_review["token"], action="keep" if keep else "stop")
+        quality.decide(api, data)
+        with pytest.raises(app.ApiError):
+            quality.decide(api, data)
+        wait_until(lambda: job.state != "running")
+        assert len(rows(api)) == 4 + int(keep) and rows(api)[A]["note"] == "concurrent"
+        if keep:
+            assert json.loads(rows(api)["new-0001"]["capture_checks"])[0]["code"] == "duplicate"
+    finally:
+        job.stop.set()
+
+
+def test_back_better_matches_neighbor_even_on_similar_set_layout(monkeypatch):
+    # Different names can be a small fraction of a card back with a shared printed design.
+    reference = "f" * 16 + "0" * 48
+    incoming = "f" * 32 + "0" * 32
+    matched = {"batch": "box", "scanned_at": "now", "_back": reference}
+    other = matched | {"_back": incoming}
+    known = [(0, matched), (1, other)]
+    assert duplicates.distance(incoming, reference) == 64
+    assert quality._back_conflict(None, known, matched, incoming)
+    assert not quality._back_conflict(None, known, matched, reference)
+    other["scanned_at"] = "other"
+    assert not quality._back_conflict(None, known, matched, incoming)
+
+
+def test_staging_does_not_remove_a_capture_pair_warning(library):
+    api = library
+    columns, records = app.read_catalogue(api.library)
+    records[0]["capture_checks"] = '[{"code":"pair","side":""}]'
+    app.write_catalogue(api.library, columns, records)
+    detail = identity_review.detail(api, A)
+    identity_review.decide(api, dict(action="stage", card_id=A, version=detail["version"], reading=ROSE,
+                                      suggestions=[ROSE]))
+    detail = identity_review.detail(api, A)
+    assert detail["check_pair"] and detail["status"] == "review"
+    confirm = dict(action="confirm", card_id=A, version=detail["version"], fields=ROSE)
+    with pytest.raises(app.ApiError, match="Check that"):
+        identity_review.decide(api, confirm)
+    res = identity_review.decide(api, confirm | {"checked_pair": True})
+    assert not rows(api)[A].get("capture_checks")
+    activity.undo(api, {"id": res["activity_id"]})
+    assert identity_review.detail(api, A)["check_pair"]
+
+
+def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatch):
+    api = library
+
+    def feed(folder, *args, **kwargs):
+        pages = [folder / "page_0001.tif", folder / "page_0002.tif"]
+        for path in pages:
+            Image.new("RGB", (750, 1050), (80, 50, 40)).save(path, dpi=(300, 300))
+        return pages
+
+    monkeypatch.setattr(capture, "scan_pages", feed)
+    api.scan({"device": "stub", "batch": "mock", "resolution": 300, "check_before_add": True})
+    job = api.jobs["scan"]
+    try:
+        wait_until(lambda: job.quality_review is not None or job.state != "running")
+        check = job.as_dict()["quality_review"]
+        assert check["items"][0]["issues"][0]["code"] == "blur"
+        quality.decide(api, {"token": check["token"], "action": "stop"})
+        wait_until(lambda: job.state != "running")
+        assert len(rows(api)) == 4
+        kept = api.state()["failed_scans"]
+        assert len(kept) == 1 and kept[0]["pages"] == 2
+        api.retry_failed_scan({"name": kept[0]["name"]})
+        wait_until(lambda: api.jobs["scan"].state != "running")
+        assert len(rows(api)) == 5 and not api.state()["failed_scans"]
+    finally:
+        job.stop.set()

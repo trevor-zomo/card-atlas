@@ -1,0 +1,371 @@
+"""Preview and verify a single-side retake or a two-card exchange in the same feeder load."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import tempfile
+import uuid
+from dataclasses import dataclass
+from http import HTTPStatus
+from pathlib import Path
+
+from PIL import Image
+
+from card_grading import (
+    activity,
+    capture,
+    capture_quality,
+    duplicates,
+    grader,
+    identify,
+    identity_drafts,
+    identity_review,
+    match_evidence,
+    prices,
+)
+from card_grading.app_cards import load_places, remeasure_groups
+from card_grading.app_settings import READER_MODEL, READER_URL, ApiError, _safe_card_id, read_catalogue
+
+SIDES = ("front", "back")
+CHANGED = "A scan or its review changed. Reopen Scan repair and check both sides again."
+
+
+def queue(rows, identities):
+    """Existing scans participate without reprocessing or changing any card to open Home."""
+    conflicts = {item["card_id"] for item in identities["items"] if item["check_pair"]}
+    items = []
+    for row in rows:
+        if not duplicates.original(row):
+            continue
+        cid = row["card_id"]
+        checks = [i for i in capture_quality.recorded(row) if i["code"] != "duplicate"]
+        if cid in conflicts or any(i["code"] == "pair" for i in checks) or "a page of this feeder load" in (
+                row.get("note") or ""):
+            kind, reason = "pair", "Check both sides"
+        elif not row.get("front_file") or not row.get("back_file"):
+            kind, reason = "missing", "Missing " + ("front" if not row.get("front_file") else "back")
+        elif checks:
+            kind, reason = "quality", checks[0]["title"]
+        else:
+            continue
+        items.append({"card_id": cid, "kind": kind, "reason": reason})
+    return sorted(items, key=lambda item: item["kind"] != "pair")
+
+
+def _load(row) -> tuple:
+    return row.get("batch"), row.get("scanned_at")
+
+
+def _original(rows, cid) -> dict:
+    row = next((r for r in rows if r["card_id"] == cid), None)
+    if not row:
+        raise ApiError("This card is no longer in the library.", HTTPStatus.NOT_FOUND)
+    if not duplicates.original(row):
+        raise ApiError("Open the original card or resolve this match in Rescan Center first.", HTTPStatus.CONFLICT)
+    return row
+
+
+def _version(library, row, records) -> str:
+    # Include the review stamp even when the previous reading was invalidated by an image edit.
+    key = [activity.version(row), identity_drafts.signature(library, row),
+           records.get(row["card_id"], {}).get("revision", "")]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+
+def _describe(app, row, records, places):
+    draft = identity_drafts.current(app.library, row, records)
+    reading = draft.get("reading") or row
+    place, total = places[row["card_id"]]
+    return {"card_id": row["card_id"], "place": place, "total": total,
+            "version": _version(app.library, row, records), "manual": row.get("read_by") == identify.BY_HAND,
+            "front_name": reading.get("read_front") or "", "back_name": reading.get("read_back") or "",
+            "number": reading.get("read_number") or row.get("card_number") or "",
+            "front_rotation": draft.get("front_rotation", 0), "back_rotation": draft.get("back_rotation", 0),
+            "warning": identity_review._pair_problem(reading, match_evidence.scan_size(app.library, row))}
+
+
+def _bytes(library: Path, row: dict, side: str) -> bytes:
+    rel = row.get(side + "_file")
+    if not rel:
+        return b""
+    path = activity._path(library, rel)
+    if not rel.startswith("images/"):
+        raise ApiError("Only a scan in this library can be repaired.")
+    return path.read_bytes() if path.is_file() else b""
+
+
+def _image(data: bytes) -> Image.Image | None:
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return image.convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def detail(app, card_id, around="") -> dict:
+    with app.lock:
+        _, rows = read_catalogue(app.library)
+        row = _original(rows, _safe_card_id(card_id))
+        places = load_places(rows)
+        records = identity_drafts.records(app.library)
+        focus = _describe(app, row, records, places)
+        load = [r for r in rows if _load(r) == _load(row) and duplicates.original(r)]
+        load.sort(key=lambda r: places[r["card_id"]][0])
+        center = next((i for i, r in enumerate(load) if r["card_id"] == (around or row["card_id"])), None)
+        if center is None:
+            raise ApiError("Choose a card in this feeder load.")
+        start, end = max(0, center - 2), min(len(load), center + 3)
+        neighbors = [_describe(app, r, records, places) for r in load[start:end] if r is not row]
+        images = {side: _image(_bytes(app.library, row, side)) for side in SIDES}
+        issues = capture_quality.inspect_pair(app.library, images, {}, [], second=True)
+        if capture.is_cut_off(row) and not any(i["code"] == "edge" for i in issues):
+            issues.append(capture_quality.issue("edge", advice="Check the edge that entered the scanner first."))
+        if focus["warning"]:
+            issues.append(capture_quality.issue("pair", advice=focus["warning"]))
+        return {"card": focus, "neighbors": neighbors, "issues": issues,
+                "previous": load[max(0, start - 3)]["card_id"] if start else "",
+                "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
+
+
+@dataclass
+class Proposal:
+    side: str
+    rows: list[dict]
+    pictures: dict[str, dict[str, bytes]]
+    records: dict
+    checks: list[dict]
+    note: str
+    key: str
+
+
+def _selection(app, options, rows, records) -> list[dict]:
+    selected = [_original(rows, _safe_card_id(options.get("card_id")))]
+    if options.get("other_id"):
+        other = _original(rows, _safe_card_id(options["other_id"]))
+        if (other is selected[0] or not all(_load(other)) or _load(other) != _load(selected[0])):
+            raise ApiError("Choose a different card from this same feeder load.")
+        selected.append(other)
+    for row, field in zip(selected, ("version", "other_version"), strict=False):
+        if options.get(field) != _version(app.library, row, records):
+            raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+    return selected
+
+
+def _prepare(app, options) -> Proposal:
+    side = options.get("side")
+    if side not in SIDES or bool(options.get("photo")) == bool(options.get("other_id")):
+        raise ApiError("Choose a side and either one replacement photo or one neighboring card.")
+    data, note = b"", ""
+    if options.get("photo"):
+        photo, note = capture_quality.photo(options["photo"], side)
+        data = capture_quality.jpeg(photo)
+    with app.lock:
+        _, rows = read_catalogue(app.library)
+        records = identity_drafts.records(app.library)
+        selected = _selection(app, options, rows, records)
+        photos = {r["card_id"]: {s: _bytes(app.library, r, s) for s in SIDES} for r in selected}
+        if len(selected) == 2:
+            first, second = photos.values()
+            if not first[side] or not second[side]:
+                raise ApiError("Both cards need this side to exchange scans. Replace the missing photo first.")
+            first[side], second[side] = second[side], first[side]
+        else:
+            photos[selected[0]["card_id"]][side] = data
+    known = capture_quality.index(rows, photos)
+    checks = []
+    digest = hashlib.sha256()
+    digest.update(str(side).encode())
+    for row in selected:
+        cid = row["card_id"]
+        digest.update(cid.encode())
+        digest.update(_version(app.library, row, records).encode())
+        images = {s: _image(raw) for s, raw in photos[cid].items()}
+        if images[side] is None:
+            raise ApiError("This scan cannot be read. Choose a replacement photo.")
+        issues = capture_quality.inspect_pair(app.library, images, {side: note}, known)
+        evidence = _evidence(app.library, row, side, selected, records)
+        if _different_faces(evidence):
+            issues.append(capture_quality.issue("pair", advice="The names still differ. Check the proposed pairing."))
+        checks.append({"card_id": cid, "issues": issues})
+        digest.update(hashlib.sha256(photos[cid][side]).digest())
+    return Proposal(side, selected, photos, records, checks, note, digest.hexdigest())
+
+
+def preview(app, options) -> dict:
+    proposal = _prepare(app, options)
+    result = {"preview": proposal.key, "checks": proposal.checks}
+    if len(proposal.rows) == 1:
+        picture = _image(next(iter(proposal.pictures.values()))[proposal.side])
+        picture.thumbnail((640, 840))
+        result["thumbnail"] = base64.b64encode(capture_quality.jpeg(picture)).decode("ascii")
+    return result
+
+
+def _evidence(library, row, side, selected, records):
+    """Carry forward only face-specific text that belongs to the retained scan bytes."""
+    evidence = {}
+    for face in SIDES:
+        if face == side and len(selected) == 1:
+            continue
+        source = row if face != side else next(r for r in selected if r is not row)
+        draft = identity_drafts.current(library, source, records)
+        text = draft.get("reading") or source
+        evidence["read_" + face] = text.get("read_" + face) or ""
+        if face == "back":
+            evidence["read_number"] = text.get("read_number") or ""
+    return evidence
+
+
+def _different_faces(evidence) -> bool:
+    a, b = (identify._words(evidence.get("read_" + s) or "") for s in SIDES)
+    return bool(a and b and a != b)
+
+
+def _read(app, options, proposal: Proposal) -> dict:
+    """Read proposed bytes outside the writer lock. Validate the two versions again at commit."""
+    device = options.get("readings", {})
+    if not isinstance(device, dict) or not all(k in proposal.pictures and isinstance(v, dict)
+                                               for k, v in device.items()):
+        raise ApiError("Check the readings for the selected cards.")
+    readings = {}
+    online = None
+    for row in proposal.rows:
+        cid = row["card_id"]
+        if cid in device:
+            readings[cid] = ("Apple Vision", device[cid], (0, 0))
+            continue
+        if online is None:
+            online = app.reader_state(refresh=True).get("reachable")
+        if online:
+            settings, found = app.settings(), {}
+            with tempfile.TemporaryDirectory(prefix="card-review-") as folder:
+                candidate = {"card_id": cid, "_review_only": True}
+                for face, data in proposal.pictures[cid].items():
+                    if data:
+                        candidate[face + "_file"] = face + ".jpg"
+                        (Path(folder) / (face + ".jpg")).write_bytes(data)
+                text, _, _ = identify._identify_row(candidate, Path(folder), settings[READER_URL],
+                                                     settings[READER_MODEL], None, False, found=found)
+            if text:
+                angles = tuple((-(angle or 0)) % 360 for angle in found.get(cid, (0, 0)))
+                readings[cid] = ("Card reader", text, angles)
+                continue
+        evidence = _evidence(app.library, row, proposal.side, proposal.rows, proposal.records)
+        evidence.update(player=evidence.get("read_front") or "", card_number=evidence.get("read_number") or "",
+                        identify_note="Check the new scans. Read again when a reader is available.")
+        readings[cid] = ("Saved scan text", evidence, (0, 0))
+    return readings
+
+
+def _destinations(library: Path, rows, selected, side):
+    paths = {}
+    for row in selected:
+        cid = row["card_id"]
+        rel = row.get(side + "_file")
+        if not rel:
+            batch = row.get("batch") or ""
+            try:
+                capture.check_batch_name(batch)
+            except capture.CaptureError as error:
+                raise ApiError("Check the box name before adding a missing scan.") from error
+            rel = f"images/{batch}/{cid}_{side}.jpg"
+            if activity._path(library, rel).exists():
+                raise ApiError("An image already occupies this position. Check the library.", HTTPStatus.CONFLICT)
+        if any(r.get(s + "_file") == rel for r in rows for s in SIDES if r is not row or s != side):
+            raise ApiError("These scans share a file. Separate the files before replacing the image.")
+        if not rel.startswith("images/") or not rel.lower().endswith(".jpg"):
+            raise ApiError("Choose a JPEG scan in this library.")
+        paths[cid] = rel
+    return paths
+
+
+def _refresh(row, proposal, issues):
+    # Hand-entered grades, value, identity and prices are collector data and survive a retake.
+    manual = row.get("read_by") == identify.BY_HAND
+    if not manual:
+        row.update(dict.fromkeys([*identify.IDENTITY_COLUMNS, identify.ALERT_COLUMN], ""))
+        prices.forget_prices(row)
+    row.update(dict.fromkeys(["read_front", "read_back", "read_warning", "read_number", "read_source", "read_size"],
+                             ""))
+    grader.clear_grade_from_row(row)
+    row.update(measurement_revision=uuid.uuid4().hex, image_revision=uuid.uuid4().hex,
+               sides=capture.SIDES_BY_HAND, fingerprint="")
+    if len(proposal.rows) == 1:
+        row.update(capture_source="photo", dpi="", card_size="")
+    if row.get("duplicate") != duplicates.COPY:
+        row["same_as"] = ""
+    notes = [s for s in (row.get("note") or "").split("; ") if s and not (
+        s in (f"no {proposal.side} image", f"{proposal.side}: no card could be told apart from the background")
+        or s.startswith(f"{proposal.side}: the scan could not be read (")
+        or s.startswith("a page of this feeder load is missing"))]
+    if proposal.note and proposal.note not in notes:
+        notes.append(proposal.note)
+    if row.get("note") and not notes and row.get("status") == capture.STATUS_REVIEW:
+        row["status"] = capture.STATUS_OK
+    row["note"] = "; ".join(notes)
+    row["capture_checks"] = json.dumps([{"code": i["code"], "side": i["side"]} for i in issues]) if issues else ""
+
+
+def apply(app, options) -> dict:
+    if options.get("verified") is not True:
+        raise ApiError("Compare both faces with the physical card before saving.")
+    proposal = _prepare(app, options)
+    if options.get("preview") != proposal.key:
+        raise ApiError("Preview this exact replacement before saving.", HTTPStatus.CONFLICT)
+    readings = _read(app, options, proposal)
+    side = proposal.side
+    with app.lock:
+        app._require_idle_writer()
+        columns, rows = read_catalogue(app.library)
+        selected = _selection(app, options, rows, identity_drafts.records(app.library))
+        destinations = _destinations(app.library, rows, selected, side)
+        for row in selected:
+            row[side + "_file"] = destinations[row["card_id"]]
+        drafts, retained = {}, []
+        ids = list(destinations)
+        with activity.media(app.library, activity.image_paths(selected, [side])) as saved:
+            for row, checked in zip(selected, proposal.checks, strict=True):
+                cid = row["card_id"]
+                rel = destinations[cid]
+                if saved[rel]:
+                    capture.keep_original(app.library, rel)
+                activity.write_image(activity._path(app.library, rel), proposal.pictures[cid][side])
+                _refresh(row, proposal, checked["issues"])
+                source, reading, angles = readings[cid]
+                if row.get("read_by") == identify.BY_HAND:
+                    retained.append(cid)
+                    continue
+                if source == "Apple Vision":
+                    draft = identity_review._stage(app, reading, row)
+                else:
+                    draft = identity_review._record(app, row, reading, source, None, angles)
+                if source == "Saved scan text":
+                    draft["needs_read"] = True
+                drafts[cid] = draft
+            # Never measure against a linked scan that may now be of a different physical copy.
+            affected = set(ids)
+            for row in rows:
+                if row.get("duplicate") == duplicates.RESCAN and row.get("same_as") in destinations:
+                    row["rescan_target"] = row["same_as"]
+                    duplicates.hold(row, "The original scan was repaired. Check the copy before linking again.")
+                    affected.add(row["card_id"])
+            duplicates.mark_look_alikes(app.library, rows)
+            affected.update(duplicates.mark_same_codes(rows))
+            remeasure_groups(app.library, rows, affected)
+
+            def save(db):
+                for key, draft in drafts.items():
+                    identity_drafts.store(db, key, draft)
+
+            title = f"Exchanged {side} scans" if len(ids) > 1 else f"Replaced {side} scan"
+            event = activity.commit(app.library, title, (columns, rows), review=save, kind="repair", subjects=ids,
+                                    focus=ids[0], images=saved)
+        with app._thumbnails_lock:
+            app._thumbnails.clear()
+        return {"activity_id": event, "card_ids": ids, "manual": retained,
+                "needs_read": [cid for cid, draft in drafts.items() if draft.get("needs_read")]}

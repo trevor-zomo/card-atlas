@@ -16,6 +16,7 @@ from card_grading import (
     backup,
     calibration,
     capture,
+    capture_quality,
     card_driver,
     duplicates,
     grader,
@@ -446,7 +447,7 @@ class PipelineMixin:
                 self.library, batch, resolution, device, flip=bool(options.get("flip")),
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
-                stop_event=job.stop, rescan=rescan,
+                stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total),
                 # how many cards have left the feeder so far (how many there are in it is not known)
                 on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
@@ -520,7 +521,7 @@ class PipelineMixin:
             job.say(f"Importing the scans in {folder} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
-                stop_event=job.stop, rescan=rescan,
+                stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             return self._added(job, rows)
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
@@ -565,7 +566,7 @@ class PipelineMixin:
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
-                stop_event=job.stop, rescan=rescan,
+                stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             summary = self._added(job, rows)
             shutil.rmtree(folder, ignore_errors=True)

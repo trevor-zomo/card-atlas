@@ -9,6 +9,7 @@ from http import HTTPStatus
 
 from card_grading import (
     activity,
+    capture_quality,
     catalogue,
     duplicates,
     grader,
@@ -44,6 +45,8 @@ def _pair_problem(reading: dict, size: str = "") -> str:
     """A conflict needs an explicit check even if a checklist entry fits one of the scans."""
     if size == "conflict" or reading.get("read_warning") == SIZE_WARNING:
         return SIZE_WARNING
+    if any(i["code"] == "pair" for i in capture_quality.recorded(reading)):
+        return capture_quality.PAIR
     return match_evidence.face_conflict(reading)
 
 
@@ -51,8 +54,13 @@ def _warning(reading: dict) -> str:
     return _pair_problem(reading) or reading.get("read_warning") or reading.get("identify_note") or ""
 
 
+def _reading(row: dict, record: dict) -> dict:
+    # Staging a new text suggestion cannot silently dismiss an earlier pairing warning.
+    return (record.get("reading") or row) | {"capture_checks": row.get("capture_checks") or ""}
+
+
 def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
-    reading = record.get("reading") or row
+    reading = _reading(row, record)
     # Staged readings already carry the size check. A collector can also search
     # and confirm a card manually before a reader has ever seen it.
     if size is None and not record.get("reading"):
@@ -235,7 +243,7 @@ def detail(app, card_id: str, query: str = "") -> dict:
     cid = _safe_card_id(card_id)
     _, rows = read_catalogue(app.library)
     row, record = _find(app, rows, cid)
-    reading = record.get("reading") or row
+    reading = _reading(row, record)
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
     options = _candidates(_index(app.guide()[0]), row, record, hint, size, query.strip()[:120])
     warning = _warning(reading)
@@ -298,7 +306,7 @@ def decide(app, options: dict) -> dict:
             record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
         elif action == "confirm":
             size = match_evidence.scan_size(app.library, row)
-            if _pair_problem(record.get("reading") or row, size) and options.get("checked_pair") is not True:
+            if _pair_problem(_reading(row, record), size) and options.get("checked_pair") is not True:
                 raise ApiError("Check that both scans belong to this physical card before confirming.")
             fields = options.get("fields")
             if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
@@ -308,6 +316,10 @@ def decide(app, options: dict) -> dict:
             if not code:
                 raise ApiError("Enter year, maker, number and player.")
             row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
+            if row.get("capture_checks"):
+                checks = [{"code": i["code"], "side": i["side"]} for i in capture_quality.recorded(row)
+                          if i["code"] != "pair"]
+                row["capture_checks"] = json.dumps(checks) if checks else ""
             prices.forget_prices(row)
             prices.price_row(row, app.library)
             row["alert"] = identify.alert_for(row, identify.load_watchlist(app.library))
@@ -342,7 +354,7 @@ def read_missing(app, options: dict) -> dict:
             if not _eligible(row) and not (cid and duplicates.pending(row)):
                 continue
             record = identity_drafts.current(app.library, row, saved)
-            if not cid and (record or row.get("identify_note")):
+            if not cid and (record or row.get("identify_note")) and not record.get("needs_read"):
                 continue
             todo.append((row, identity_drafts.version(app.library, row, record)))
         if not todo:

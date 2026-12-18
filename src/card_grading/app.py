@@ -12,9 +12,6 @@ for backwards compatibility.
 from __future__ import annotations
 
 # ruff: noqa: F401 - re-exports public symbols from split app_* modules for compatibility
-import base64
-import binascii
-import io
 import json
 import shutil
 import socket
@@ -25,13 +22,12 @@ import time
 from http import HTTPStatus
 from pathlib import Path
 
-from PIL import Image, ImageOps
-
 from card_grading import (
     activity,
     assess,
     backup,
     capture,
+    capture_quality,
     catalogue,
     condition,
     duplicates,
@@ -44,6 +40,7 @@ from card_grading import (
     offline,
     pricedb,
     prices,
+    repairs,
     rescan_center,
     scans,
     sets,
@@ -298,6 +295,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         "last_import": ""}
         cards = [card_view(row, settings, places, finest) for row in rows]
         records = measurement_review.queue_records(self.library)
+        identities = identity_review.queue(self.library, rows, cards)
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
@@ -305,7 +303,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "rescan_center": rescan_center.center(rows, cards, records),
             "guided_rescans": True,
             "rescan_session": guided.view(self.library, rows),
-            "identity_queue": identity_review.queue(self.library, rows, cards),
+            "identity_queue": identities,
+            "scan_repairs": repairs.queue(rows, identities),
             "settings": settings,
             # whether the card reader and AI grader answer, as last found
             "reader": self.reader_state(),
@@ -464,35 +463,13 @@ class CardApp(CardOpsMixin, PipelineMixin):
                                                       or not raw_cards[0].get("back")):
             raise ApiError("Include both sides of the card for this session.")
 
-        def decode_image(encoded: object, label: str) -> bytes:
-            if not isinstance(encoded, str) or not encoded.strip():
-                raise ApiError(f"{label}: image data is required")
-            text = encoded.strip()
-            if "," in text and text[:40].lower().startswith("data:"):
-                text = text.split(",", 1)[1]
-            try:
-                raw = base64.b64decode(text, validate=True)
-            except (binascii.Error, ValueError) as error:
-                raise ApiError(f"{label}: invalid base64 image data") from error
-            try:
-                with Image.open(io.BytesIO(raw)) as img:
-                    normalized = ImageOps.exif_transpose(img).convert("RGB")
-                    dpi = img.info.get("dpi")
-                    out = io.BytesIO()
-                    normalized.save(out, "JPEG", quality=95, **({"dpi": dpi} if dpi else {}))
-                    return out.getvalue()
-            except Image.DecompressionBombError as error:
-                raise ApiError(f"The {label} is too large to open. Choose a smaller image.") from error
-            except (OSError, ValueError) as error:
-                raise ApiError(f"Could not open the {label}. Choose a valid JPG or PNG.") from error
-
         decoded: list[tuple[bytes, bytes | None]] = []
         for idx, item in enumerate(raw_cards, start=1):
             if not isinstance(item, dict):
                 raise ApiError(f"card {idx}: expected an object with 'front' image")
-            front_bytes = decode_image(item.get("front"), f"card {idx} front")
+            front_bytes = capture_quality.decode_image(item.get("front"), f"card {idx} front")
             back_raw = item.get("back")
-            back_bytes = decode_image(back_raw, f"card {idx} back") if back_raw else None
+            back_bytes = capture_quality.decode_image(back_raw, f"card {idx} back") if back_raw else None
             decoded.append((front_bytes, back_bytes))
 
         single_sided = bool(options.get("single_sided")) or all(back is None for _, back in decoded)
@@ -509,7 +486,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 rows = capture.import_folder(
                     folder, self.library, batch, single_sided=single_sided, upload_id=upload_id,
                     preserve_sides=options.get("preserve_sides") is True, rescan=rescan, photo=True,
-                    stop_event=job.stop,
+                    stop_event=job.stop, on_check=capture_quality.load_review(self, job, options),
                     on_progress=lambda done, total, _: self._cropping(job, done, total))
             if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
                 return "Already added"
