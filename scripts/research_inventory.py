@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing
+from itertools import combinations
 from pathlib import Path
 
 from research_archive import CATALOG, PHOTO, check, private_dir
@@ -31,6 +32,15 @@ CREATE TABLE inputs(name TEXT PRIMARY KEY, sha256 TEXT);
 CREATE VIEW repeated_certificates AS
  SELECT company,certificate,count(*) AS records FROM catalog WHERE certificate IS NOT NULL AND company IS NOT NULL
  GROUP BY company,certificate HAVING count(*)>1;
+CREATE TABLE certificate_pairs(
+    first_id TEXT, second_id TEXT, first_created TEXT, second_created TEXT, first_chain TEXT, second_chain TEXT,
+    same_title INTEGER, same_grade INTEGER, same_vault INTEGER, same_vault_id INTEGER,
+    same_front INTEGER, same_back INTEGER, PRIMARY KEY(first_id,second_id));
+CREATE VIEW certificate_review AS
+ SELECT c.company, c.certificate, p.*, a.decision AS first_decision, b.decision AS second_decision,
+        a.split AS first_split, b.split AS second_split
+ FROM certificate_pairs p JOIN catalog c ON p.first_id=c.id
+ LEFT JOIN candidates a ON p.first_id=a.id LEFT JOIN candidates b ON p.second_id=b.id;
 """
 
 
@@ -48,6 +58,30 @@ def records(path):
                 yield json.loads(line)
 
 
+def compare_certificates(db, observations, originals):
+    """Store comparisons, never owner or vault identifiers. NULL means evidence is absent."""
+
+    def same(a, b):
+        return int(a == b) if a not in (None, "") and b not in (None, "") else None
+
+    for group in observations.values():
+        for left, right in combinations(sorted(group, key=lambda r: (r["createdAt"] or "", r["id"])), 2):
+            a, b = left["id"], right["id"]
+            db.execute(
+                "INSERT INTO certificate_pairs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    a,
+                    b,
+                    left["createdAt"],
+                    right["createdAt"],
+                    left["blockchain"],
+                    right["blockchain"],
+                    *(same(left[k], right[k]) for k in ("itemName", "grade", "vault", "vaultId")),
+                    *(same(originals.get((a, side)), originals.get((b, side))) for side in ("front", "back")),
+                ),
+            )
+
+
 def audit(root, inventory, out, db):
     data = root / "datasets"
     release = data / "all_sports_psa_v7"
@@ -63,7 +97,9 @@ def audit(root, inventory, out, db):
         return path
 
     db.executescript(SCHEMA)
-    raw = json.loads(inventory.read_text())
+    raw_bytes = inventory.read_bytes()
+    recorded["originals_manifest"] = hashlib.sha256(raw_bytes).hexdigest()
+    raw = json.loads(raw_bytes)
     cat = input_file(root / CATALOG)
     provenance = json.loads(input_file(release / "provenance.json").read_text())
     check(
@@ -71,11 +107,15 @@ def audit(root, inventory, out, db):
         "Catalog does not match the original inventory and release",
     )
     cc = {}
+    observations = defaultdict(list)
     for row in records(cat):
         cid = "cc_" + row["id"]
         company = (row.get("gradingCompany") or "").strip().upper() or None
         serial = cert(row.get("gradingID")) if company == "PSA" else (row.get("gradingID") or None)
         db.execute("INSERT INTO catalog VALUES(?,?,?,?)", (cid, company, serial, row["type"]))
+        if company and serial:
+            fields = ("createdAt", "blockchain", "itemName", "grade", "vault", "vaultId")
+            observations[company, serial].append({"id": cid, **{k: row.get(k) for k in fields}})
         if row["type"] == "Card":
             cc[cid] = serial if company == "PSA" else None
     originals = {}
@@ -87,6 +127,7 @@ def audit(root, inventory, out, db):
         cid = "cc_" + m[2]
         db.execute("INSERT INTO originals VALUES(?,?,?,?)", (cid, m[3], m[1], info["sha256"]))
         originals[cid, m[3]] = info["sha256"]
+    compare_certificates(db, observations, originals)
 
     by_id, by_cert = defaultdict(set), defaultdict(set)
     history = {}
@@ -205,6 +246,10 @@ def audit(root, inventory, out, db):
         ),
     )
     db.executemany("INSERT INTO inputs VALUES(?,?)", recorded.items())
+    review = db.execute(
+        "SELECT count(*),count(same_front+same_back),count(*) FILTER (WHERE same_front AND same_back),"
+        "count(*) FILTER (WHERE first_split IS NOT NULL AND second_split IS NOT NULL) FROM certificate_review"
+    ).fetchone()
     db.commit()
     check(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Database integrity check failed")
     with (out / "test_no_prior_fit_extended.csv").open("x", newline="") as f:
@@ -220,6 +265,9 @@ def audit(root, inventory, out, db):
         sources=dict(Counter(r["source"] for r in ledger.values())),
         checked_cc_faces=cc_checks,
         repeated_certificates=db.execute("SELECT count(*) FROM repeated_certificates").fetchone()[0],
+        certificate_pairs=dict(
+            zip(("pairs", "both_photographed", "both_faces_identical", "both_admitted"), review, strict=True)
+        ),
         hashes=len(hashes),
         test=len(test),
         previous_cohort=len(clean),

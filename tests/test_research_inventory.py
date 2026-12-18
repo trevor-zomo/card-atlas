@@ -21,8 +21,25 @@ def test_extended_history_resolves_both_pair_members_and_certificates(tmp_path):
     save(
         catalog,
         [
-            dict(id="a", type="Card", gradingCompany="PSA", gradingID="001", wallet="never-copy"),
-            dict(id="old", type="Card", gradingCompany="PSA", gradingID="1"),
+            dict(
+                id="a",
+                type="Card",
+                gradingCompany="PSA",
+                gradingID="001",
+                wallet="never-copy",
+                createdAt="2025-12-02",
+                blockchain="Robinhood",
+                vaultId="never-copy",
+            ),
+            dict(
+                id="old",
+                type="Card",
+                gradingCompany="PSA",
+                gradingID="1",
+                createdAt="2025-12-01",
+                blockchain="Solana",
+                vaultId="never-copy",
+            ),
         ],
     )
     checksum = hashlib.sha256(catalog.read_bytes()).hexdigest()
@@ -33,6 +50,7 @@ def test_extended_history_resolves_both_pair_members_and_certificates(tmp_path):
                 "files": {
                     inventory.CATALOG: {"sha256": checksum},
                     **{f"build/v7/cc_originals/a_{s}.jpg": {"sha256": s} for s in ("front", "back")},
+                    "build/v6/cc_originals/old_front.jpg": {"sha256": "front"},
                 }
             }
         )
@@ -75,11 +93,16 @@ def test_extended_history_resolves_both_pair_members_and_certificates(tmp_path):
     report = inventory.build(root, manifest, out)
     assert report["additional_by_split"] == {"v1_train": 1, "v4-distill_val": 2}
     assert report["repeated_certificates"] == report["quarantined"] == report["extended_cohort"] == 1
+    assert report["certificate_pairs"] == dict(pairs=1, both_photographed=0, both_faces_identical=0, both_admitted=0)
     with (out / "test_no_prior_fit_extended.csv").open() as f:
         assert [r["id"] for r in csv.DictReader(f)] == ["fc_d"]
     assert b"never-copy" not in (out / "research.sqlite").read_bytes()
     with sqlite3.connect(out / "research.sqlite") as db:
         assert db.execute("SELECT evidence FROM exposure WHERE version='v1'").fetchone() == ("cert",)
+        assert db.execute(
+            "SELECT first_chain,second_chain,same_vault_id,same_title,same_front,same_back,"
+            "first_decision,second_split FROM certificate_review"
+        ).fetchone() == ("Solana", "Robinhood", 1, None, 1, None, "quarantined", "test")
     rows[-1]["image_hashes"] = rows[0]["image_hashes"]
     save(release / "test.jsonl", rows)
     with pytest.raises(ValueError, match="Repeated image"):
