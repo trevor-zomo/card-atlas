@@ -42,6 +42,7 @@ struct PullListView: View {
     @State private var reason: String
     @State private var status = ""
     @State private var walking: String?
+    @State private var heldID: String?
     @State private var skipped = Set<String>()
 
     init(storage: CollectionStorage, initialContainer: String, initialReason: String, loadID: String,
@@ -63,7 +64,13 @@ struct PullListView: View {
         let entries = rows
         if let walking {
             let pending = entries.filter { $0.state == walking }
-            walk(walking, pending: pending)
+            if let heldID {
+                InHandReview(id: heldID, returning: walking == "pulled", save: save, presented: $presented) {
+                    self.heldID = nil
+                }.id(heldID)
+            } else {
+                walk(walking, pending: pending)
+            }
         } else {
             let shown = entries.filter { status.isEmpty || $0.state == status }
             let counts = Dictionary(grouping: entries, by: \.state).mapValues(\.count)
@@ -128,6 +135,13 @@ struct PullListView: View {
         }.id([container, reason, status])
     }
 
+    private func change(_ action: PullAction, card: Card, entry: PullEntry, after: @escaping () -> Void = {}) {
+        save.perform(store) { client in
+            let result = try await client.changePull(action, card: card, entry: entry)
+            return ("\(card.id) · \(action.confirmation)", result.activityID)
+        } after: { after() }
+    }
+
     private func begin(_ action: String) {
         skipped.removeAll()
         walking = action
@@ -164,19 +178,20 @@ struct PullListView: View {
                     Button("Nearby cards & location") { presented = .storage(.card(card.id)) }.buttonStyle(.tonal)
                 }.frame(maxWidth: 670).frame(maxWidth: .infinity).padding(.horizontal, 16).padding(.bottom, 12)
             }.id(card.id)
-            HStack(spacing: 12) {
-                Button("Skip") { skipped.insert(next.id) }.buttonStyle(.tonal)
-                Button {
-                    let action: PullAction = stage == "pulled" ? .return : .pull
-                    save.perform(store) { client in
-                        let result = try await client.changePull(action, card: card, entry: next)
-                        return ("\(card.id) · \(action.confirmation)", result.activityID)
+            FlowLayout(spacing: 10) {
+                let returning = stage == "pulled"
+                Button(returning ? "Check in hand" : "Pull & review") {
+                    if returning { heldID = card.id }
+                    else {
+                        change(.pull, card: card, entry: next) { heldID = card.id }
                     }
-                } label: {
-                    Text(stage == "pulled" ? "Mark returned" : "Mark pulled").frame(maxWidth: .infinity)
                 }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline)
+                Button(returning ? "Mark returned" : "Mark pulled") {
+                    change(returning ? .return : .pull, card: card, entry: next)
+                }.buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
+                Button("Skip") { skipped.insert(next.id) }.buttonStyle(.tonal)
             }
-            .controlSize(.large).padding(14).background(AppColors.panelBackground)
+            .frame(maxWidth: .infinity).controlSize(.large).padding(14).background(AppColors.panelBackground)
             .id([next.id, next.version, card.editVersion ?? ""])
         } else {
             Spacer()

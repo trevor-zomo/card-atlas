@@ -231,7 +231,7 @@ struct InboxCardView: View {
     }
 }
 
-private struct InboxComparison: View {
+struct InboxComparison: View {
     let earlier, scan: Card
     @State private var side = RepairSide.front
     @State private var turns: [String: Int] = [:]
