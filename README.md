@@ -124,6 +124,14 @@ Choose **Continue reviewing** to resume a paused check or start with the highest
 3. Compare possible duplicates side by side. Choose **Separate copy** if you have both physical cards. Choose **Same card** and confirm the rescan if you scanned one card twice. If several originals match, compare them and choose the exact copy. The next check opens automatically. **Undo** brings the previous comparison back.
 4. Return to **Import summary** to see the cards added, value, set-aside count and remaining checks. Value uses current prices for the copies kept from this import. A linked rescan adds no second copy or value. **Review complete** means you have no open checks for that import. Automatic grading can still be running.
 
+#### Quick Review
+
+Open **Quick Review** from Home, Tools or an import summary. Choose up to 10, 25 or 50 cards. Only clear checklist suggestions with both scans are eligible. The app shows the name, number and local raw quote and preloads the next few pairs. With Tesseract installed on the library computer, it can also outline and enlarge printed text it locates on the scans. Read the full scans when a highlight is unavailable.
+
+- **Mark match** or **M** marks one identity. **Later** or **L** saves it for a separate review. Use the arrow keys to browse. On a phone, swipe right to mark or left for later. Tap either scan to enlarge it.
+- **Pause** keeps one shared group for this library. A second device can continue it. **Review** shows each choice before saving. Change a mark or leave a card unmarked to keep it in the inbox.
+- Confirm once to apply just the marked choices and look up local prices for confirmed names. A changed scan or suggestion must be checked again. **Undo this group** reverses the batch. Use **Review inbox** for uncertain matches, conflicts and missing sides.
+
 #### Find and pull cards
 
 Under **Find & organize**, open **Find a card** or **Boxes & binders**. Until you record a move, each card uses its original box and position in scan order. **Find this card** shows both faces, its current location and nearby cards. When several copies have measurements, compare the estimated grade limits and any ties. A scan can miss damage. Inspect the actual card before deciding which copy to submit.
@@ -131,6 +139,8 @@ Under **Find & organize**, open **Find a card** or **Boxes & binders**. Until yo
 - **Move cards** records a box, row and divider or a binder and page. Enter a starting slot to number the selection consecutively. Moving preserves the original scan history. **Use scan order** restores the default location.
 - **Pull list** puts each copy in storage order once, even if it needs a review, rescan and PSA submission. Filter by reason, location or status. Use **Set aside** for cards to separate, or choose **Add to pull list** on an individual card to include it in **My picks**.
 - Choose **Walk through box** and **Mark pulled** as you go. **Return cards** helps you put the cards back. Pull and return status is shared across devices. Print the filtered pull sheet or storage labels from the browser, or use the PDF controls in the Apple app.
+
+Choose **Pull & review** during a walk, or **Check in hand** during returns. Compare a duplicate, verify the identity, repair the scans, prepare a rescan or inspect that copy for grading. **Next card** and **Review later** keep the current card on the return list. **Return & continue** records that you put it back. Filters and display order never determine which backs can be exchanged.
 
 #### Guided cleanup
 
@@ -153,6 +163,10 @@ If another device saved first, compare your draft with the saved values before c
 1. Choose **Compare scans** for conflicts, or open **Scan repair** from a card or Tools and search by name or card ID. Enlarge either side and compare the printed name and number with the physical card. A reader can misinterpret a team checklist or a multi-player card.
 2. If the scans are correct, use **Review identity** to check the reading. When entering details on a flagged card, choose **Review both scans**. Your typed identity carries into review. Confirm that both sides belong to the same physical card before saving. For one bad photo, replace just that side or retake it with the iPhone camera. If two cards from the same load have their fronts or backs crossed, use **Nearby scans** to exchange that side. Preview both results and verify them against the cards in hand before saving.
 3. The app remeasures the affected cards and uses Apple Vision or the library reader to suggest identities. If a fresh read is unavailable, open **Identify cards** to read the new scans later. Hand-entered identities and prices stay in place. Confirm a new suggestion to apply it and look up its local price.
+
+For a possible exchange or a shifted run of backs, **Preview repair** compares the original and proposed sides with each printed number. Suggestions use the original scan load and the local checklist. A missing page may require a new photograph of the unmatched back. If the readings allow multiple explanations, compare the nearby cards in hand. The app will not guess which back to move.
+
+Check every proposed pair against its physical copy to enable Save. Confirming the repair keeps the original images, remeasures the affected copies and prepares new readings and local quotes where available. One **Undo repair** restores the whole group.
 
 #### Check scans before adding
 
@@ -287,6 +301,16 @@ A card gets a `scan_grade`: the highest PSA grade that nothing measured on its s
 - **Corner visibility** depends on both physical edges next to each tip. A sloping edge can leave one corner visible and the other outside the scan. The measurement uses the original scan and excludes any leading edge flagged as cut off. If the printed border cannot be measured, visible corner wear can still limit the grade to 8 or below. A clean-looking tip alone cannot earn a high grade.
 - **Only what was seen is graded.** `corners_seen` says how many of the front's four corners a scan showed. A 10 takes all four, at 500 dpi or more; with one to three seen, or a coarser scan, the card is a 9 at most. With no corner of the front measured the card has no grade and says *not measured*, unless something that was measured (a worn corner of the back, say) already limits it to an 8 or lower: such a limit stands.
 - Scans cannot see surface gloss or hairline scratches: use `scan_grade` to find the sharpest candidates in a box, then look at those cards in hand before sending them in.
+
+### Grading center
+
+Open **Grading center** from Home, Tools or a card. **Cards** starts with grading opportunities when available. Choose **All copies** to search the entire collection. Compare the measured limits and the reasons behind them. Ties and incomplete comparisons need your judgment. A higher limit alone cannot establish a likely grade.
+
+1. Check the suggested next step for the copy. Correct mismatched scans or an uncertain identity first. Measure existing scans before rescanning when enough detail is available. Under **In-hand inspection**, tilt both sides under light and record corners, edges, surface, scratches, creases and gloss. Save partial checks or a note to continue later.
+2. Compare the local raw price with PSA 6 through 10. **Net** deducts grading costs. **Vs. raw** also deducts the raw price. Break-even and gain-target grades use available quotes within the measured limit. A dash means the value is unknown. Estimates use your entered grade or the supported AI distribution.
+3. Open **Draft** and enter a total budget, round-trip shipping and insurance. The library settings supply the per-card fee and gain target. Add copies yourself or review suggested copies that fit the budget. Shipping and insurance are divided across the exact selected copies, down to the cent. An incomplete check, changed copy, insufficient gain or budget overrun blocks confirmation.
+4. Review the copies and total before adding them to the **PSA queue**. This updates a local shortlist only. **Undo** reverses the queue change. Record actual submissions separately.
+5. **Returns** compares each recorded result with the prediction frozen at submission. The app flags repeated high or low estimates from the same model and keeps unscored returns separate from exact matches.
 
 ### Recording a PSA submission
 
