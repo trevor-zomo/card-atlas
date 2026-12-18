@@ -30,7 +30,7 @@ Direct USB scanning uses SANE's `scanimage` (`brew install sane-backends` on mac
 4. Select **Add 1 card**, then **View card**. Check the scans and magnify a corner. **Add details** lets you enter the player, year, maker and card number by hand. **Edit** opens the same fields on an identified card. Changes save when you leave each field.
 5. Find it again in **Cards**. For example, `#58` matches the exact card number and `Ryan #58` adds a player search.
 
-Photos stay in the browser until you choose to add them. A browser selection can contain up to 40 cards and 37 MB of images. If the connection drops, retry the same selection in the same tab. The server recognizes the upload ID and avoids adding the same cards twice. Closing or reloading the page clears the selection.
+Photos stay in the browser until you choose to add them. The connected library checks the selection before saving it. If it flags a photo, replace that side or choose **Add anyway**. A browser selection can contain up to 40 cards and 37 MB of images. If the connection drops, retry the same selection in the same tab. The server recognizes the upload ID and avoids adding the same cards twice. Closing or reloading the page clears the selection.
 
 ### Native Mac & iOS Apps (`apple/`)
 
@@ -105,6 +105,30 @@ The app does two things at a time, each in a lane of its own:
 - **Label & score.** Behind the scenes, every card that waits is measured (centring, corners, borders), read by the vision model, held against its set, priced, listed when it is to be set aside, and graded by the AI grader. It starts by itself when cards come in, takes the stack that was scanned last first, and lets the AI grading (the slowest step) give way to a stack that comes in meanwhile.
 
 Cards that wait for a model server that does not answer are tried again by themselves (after a minute, then at growing pauses), also after the app was started again. The page and the apps say how many cards wait for what, and why. The tools of **Tools** run in the second lane too, one at a time.
+
+### Continue where you left off
+
+Open **Home** in a browser or **Discover** on Mac, iPhone or iPad. Check the library name and host above the next card. The local engine says **Mac** and the supplied Docker setup says **NAS**. Set `CARD_LIBRARY_LABEL` to distinguish other servers. Update the server that hosts your cards to enable the new controls on connected devices.
+
+An active rescan session or a scan awaiting comparison comes first. Otherwise, pick up the identity you were reviewing or start with **Review suggestions**. The other rows open **Check details**, **Compare scans** or a guided session for urgent rescans. Select the box name to see those cards in scan order. Each browser or app remembers your review position and changes since your last visit separately for each library. The library shares saved decisions and guided rescan progress across devices.
+
+#### Activity and recovery
+
+Open **Activity** from the dashboard or a card. Choose a change to compare the previous and saved values. **Undo change** can reverse an identity decision and its price lookup, a card edit, a copy decision, a rotation or a repair. An exchange restores both cards together. Under **Deleted cards**, choose **Restore card** to recover the entry, its scans and its saved review state. For a measurement run, choose **Review measurements** to use that review’s undo controls. An import records which cards came in. Remove an unwanted card individually.
+
+If another device saved first, compare your draft with the saved values before choosing **Keep saved values** or **Apply my edits**. Undo checks the cards, scans and related decisions again. Undo newer edits to the affected cards first. History begins when the updated server starts recording changes. Keep the entire library in backups, including `cards.db`, which holds history and the original image data needed for recovery.
+
+#### Scan repair
+
+1. Choose **Compare scans** for conflicts, or open **Scan repair** from a card or Tools and search by name or card ID. Enlarge either side and compare the printed name and number with the physical card. A reader can misinterpret a team checklist or a multi-player card.
+2. If the scans are correct, use **Review identity** to check the reading. For one bad photo, replace just that side or retake it with the iPhone camera. If two cards from the same load have their fronts or backs crossed, use **Nearby scans** to exchange that side. Preview both results and verify them against the cards in hand before saving.
+3. The app remeasures the affected cards and uses Apple Vision or the library reader to suggest identities. If a fresh read is unavailable, open **Identify cards** to read the new scans later. Hand-entered identities and prices stay in place. Confirm a new suggestion to apply it and look up its local price.
+
+#### Check scans before adding
+
+Review warnings for blur, glare, clipped edges, missing corners, possible duplicates and mismatched sides. A duplicate may be another physical copy. Offline, the Apple apps can check the photos and repeated images in the selection. Comparing with the library requires a connection.
+
+A flagged folder or feeder load pauses before adding any cards. **Later** leaves it paused. Choose **Review scans** to return, then add the load or choose **Stop before adding**. Folder files stay in place and feeder pages are saved for retry. A saved card’s **Dismiss quality reminder** action can be undone in Activity. Missing sides and pair conflicts stay open for review.
 
 ### Web App Views
 
@@ -260,7 +284,7 @@ Open **Identify cards** from Home or Tools to review cards that still need an id
 
 Check both scans against the player or title and the printed number. The candidates explain which clues matched and show a local ungraded price when available. The common set in the box helps rank the choices. A measured Mini or standard size requires both calibrated scans. A camera photo alone cannot decide between them.
 
-Use **Suggestions** to work through readings without warnings. **Check details** includes uncertain names, checklists and multi-player titles. **Conflicts** narrows that list to readings that disagree. If the front and back name different players, pull the physical card and compare it with both images. Leave it in **Review later** if you cannot verify the pair.
+Use **Suggestions** to work through readings without warnings. **Check details** includes uncertain names, checklists and multi-player titles. **Conflicts** lists disagreements separately so a card counts once. If the front and back name different players, pull the physical card and compare it with both images. Leave it in **Review later** if you cannot verify the pair.
 
 Choose **Confirm** to save the identity, update its local price and move on. Bulk price updates leave pending drafts and cards in **Review later** alone until you confirm them. Search by name or an exact number such as `#309`, or use **Edit details** to make a correction. In the web app and on Mac, the left and right arrows move between cards, **1–4** confirm a displayed candidate, **E** edits and **L** defers or returns a card. Shortcuts are inactive while typing. Conflicting scans require a separate check before confirmation.
 
