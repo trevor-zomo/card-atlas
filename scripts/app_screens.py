@@ -1,5 +1,6 @@
 """Repeatable layout checks against the local, hardware-free development server."""
 
+import json
 import platform
 import subprocess
 import sys
@@ -30,7 +31,7 @@ READY = """(async () => {
 })()"""
 
 
-def _web(port: int, output: Path) -> None:
+def _web(port: int, output: Path, *, temporary_demo: Path | None) -> None:
     for name, width, height in (("phone", 390, 844), ("desktop", 1366, 900)):
         for tab in TABS:
             args = [sys.executable, ROOT / "scripts/page_shot.py", f"http://127.0.0.1:{port}/#{tab}",
@@ -38,6 +39,10 @@ def _web(port: int, output: Path) -> None:
                     "--wait", "0.5", "--check", "--js", READY]
             if name == "phone":
                 args.extend(["--full", "--light"])
+            if temporary_demo is not None and name == "phone" and tab == "cards":
+                # Only the disposable sample can be edited. A --clone may contain real cards.
+                script = (ROOT / "tests/browser_changes.js").read_text()
+                args.extend(["--js", f"({script})({json.dumps(str(temporary_demo.resolve()))})"])
             subprocess.run(args, check=True, timeout=75)
 
 
@@ -63,14 +68,14 @@ def _mac(port: int, output: Path) -> None:
         subprocess.run([executable, str(port), output], check=True, timeout=120)
 
 
-def check_screens(server, output: Path, *, mac: bool) -> None:
+def check_screens(server, output: Path, *, mac: bool, temporary_demo: Path | None) -> None:
     """Serve on an OS-assigned loopback port and close even if a check fails."""
     with server:
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            _web(server.server_port, output)
+            _web(server.server_port, output, temporary_demo=temporary_demo)
             if mac:
                 _mac(server.server_port, output)
         finally:

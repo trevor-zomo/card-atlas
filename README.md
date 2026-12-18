@@ -755,7 +755,10 @@ For visual checks, use Chrome or Chromium. These commands each create a fresh li
 a temporary loopback port and stop the test server on exit. Choose a new output directory each time.
 The phone check uses a 390-pixel light layout and the desktop check uses a 1366-pixel dark layout.
 A page error, a missing tab or horizontal page overflow fails the check. Inspect the PNGs for spacing,
-clipped text and whether the important action is obvious.
+clipped text and whether the important action is obvious. On a temporary demo the check also edits two
+fictional cards from a second client, verifies a stale deletion is blocked, and checks that one Undo
+restores both cards and their four scans after a new confirmation. This exercise never runs on a
+`--clone` library.
 
 ```bash
 python scripts/pretend_server.py --empty --check-ui logs/ui-first-launch

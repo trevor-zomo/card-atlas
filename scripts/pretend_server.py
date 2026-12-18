@@ -211,7 +211,8 @@ try:
     elif args.check_ui:
         from app_screens import check_screens
 
-        check_screens(app.make_server(clone, port=0, url=ENDPOINT, grader_url=ENDPOINT), args.check_ui, mac=args.mac)
+        check_screens(app.make_server(clone, port=0, url=ENDPOINT, grader_url=ENDPOINT), args.check_ui,
+                      mac=args.mac, temporary_demo=clone if temporary and args.demo else None)
     else:
         argv = ["--library", str(clone), "--port", str(args.port), "--no_browser", "--url", ENDPOINT,
                 "--grader-url", ENDPOINT]
