@@ -13,6 +13,45 @@ async function checkLibraryChanges(expectedLibrary) {
   check(location.hostname === "127.0.0.1" && state.library === expectedLibrary &&
     state.cards.length === 6 && ids.every(card), "Expected the temporary sample library");
 
+  // A pass can be paused and revisited without accepting an identity or changing any scans.
+  const cleanup = () => state.home.cleanup;
+  const versions = () => state.cards.map(c => [c.card_id, c.edit_version]).sort().join("|");
+  const original = versions();
+  const click = (container, text) => {
+    const button = [...document.querySelectorAll(container + " button")].find(b => b.textContent === text);
+    check(button && !button.disabled && button.getClientRects().length, "Missing action " + text);
+    button.click();
+  };
+  const step = async (title, completed) => {
+    click("#cleanup-dialog", title);
+    await until(() => !cleanupState.busy && completed(), "Cleanup failed at " + title);
+  };
+  showTab("tools");
+  $("tool-cleanup").click();
+  check(cleanupDialog.open && cleanup().total === 2 && !cleanup().active, "Expected preview of two checks");
+  await step("Start cleanup", () => cleanup().active && cleanup().current.kind === "pair");
+  const pair = cleanup().current.card_id;
+  await step("Skip for now", () => cleanup().skipped === 1 && cleanup().current.kind === "identity");
+  $("cleanup-close").click();
+  $("tool-cleanup").click();
+  check(cleanupDialog.open && cleanup().remaining === 1, "Pause lost the current card");
+  await step("Revisit 1 skipped", () => cleanup().current.card_id === pair && !cleanup().skipped);
+  await step("Skip for now", () => cleanup().remaining === 1);
+  await step("Skip for now", () => !cleanup().remaining && cleanup().skipped === 2);
+  await step("Finish cleanup", () => !cleanupDialog.open && !cleanup().active);
+  check(versions() === original && cleanup().total === 2, "Cleanup changed skipped cards");
+
+  showTab("cards");
+  openDetail(pair, [pair]);
+  click("#review-summary", "Why?");
+  check($("grade-details").open && $("ai-panel").hidden, "A flagged pair invited grading");
+  check(document.querySelectorAll("#grade-review .grade-factor").length === 2, "Missing grade evidence");
+  click("#grade-review", "Check pair");
+  await until(() => repairDialog.open && $("repair-body").innerText.includes(pair), "Wrong pair in scan repair");
+  $("repair-close").click();
+  $("close").click();
+  check(!selected, "Card detail did not close");
+
   // A second client writes directly to the server. Only the normal idle poll can update this page.
   const notes = ["Kept in the top drawer", "Signed copy"];
   const edit = i => api("/api/card/" + ids[i], {note:notes[i], _version:card(ids[i]).edit_version});
@@ -47,5 +86,5 @@ async function checkLibraryChanges(expectedLibrary) {
       image.close();
     }
   }
-  return "Idle refresh, edit conflict, delete, Undo and four restored scans passed";
+  return "Cleanup, grade explanation, pair check, idle refresh, edit conflict, delete, Undo and four scans passed";
 }
