@@ -3,7 +3,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
 import PhotosUI
-import VisionKit
 #endif
 
 struct ScanRepairView: View {
@@ -471,9 +470,7 @@ struct ReplaceOneFace: View {
         let label = (hasPhoto ? "Replace " : "Add ") + side.rawValue
         #if os(iOS)
         Menu {
-            if VNDocumentCameraViewController.isSupported {
-                Button("Retake \(side.rawValue)", systemImage: "camera") { camera = true }
-            }
+            Button("Photograph \(side.rawValue)", systemImage: "camera") { camera = true }
             Button("Choose photo", systemImage: "photo") { choosing = true }
         } label: { Text(label) }
         .buttonStyle(.tonal)
@@ -482,8 +479,9 @@ struct ReplaceOneFace: View {
             guard let item else { return }
             Task {
                 defer { photo = nil }
-                guard let data = try? await item.loadTransferable(type: Data.self),
-                      let bytes = UIImage(data: data)?.jpegData(compressionQuality: 0.94) else {
+                let data = try? await item.loadTransferable(type: Data.self)
+                let normalized = await Task.detached { data.flatMap(CardPhoto.jpeg) }.value
+                guard let bytes = normalized else {
                     failed("Couldn’t open this photo. Choose another.")
                     return
                 }
@@ -491,14 +489,7 @@ struct ReplaceOneFace: View {
             }
         }
         .fullScreenCover(isPresented: $camera) {
-            DocumentCameraView { images in
-                camera = false
-                guard images.count == 1, let bytes = images.first?.jpegData(compressionQuality: 0.94) else {
-                    failed("Scan just the \(side.rawValue) once. Your other side is already saved.")
-                    return
-                }
-                receive(bytes)
-            } onCancel: { camera = false } onError: { error in camera = false; failed(error.localizedDescription) }
+            GuidedPhotoCamera(side: side) { _, bytes in receive(bytes) }
         }
         #else
         Button(label) { choosing = true }.buttonStyle(.tonal)

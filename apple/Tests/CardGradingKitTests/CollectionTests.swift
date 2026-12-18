@@ -241,6 +241,10 @@ struct CollectionTests {
     @Test("Offline glare checks detect diagonal reflections and ignore a tapered uniform")
     func diagonalGlare() throws {
         let card = try CapturedCard(front: image("shirt"), back: image("reflection"))
+        let still = try #require(CardPhoto.jpeg(try image("reflection")))
+        #expect(CardPhoto.check(still, side: .back).contains { $0.code == "glare" && $0.side == "back" })
+        let printed = try #require(CardPhoto.jpeg(try image("table")))
+        #expect(!CardPhoto.check(printed, side: .front).contains { $0.code == "glare" })
         let issues = LocalCaptureQuality.report([card], secondLook: false).items[0].issues
         #expect(issues.filter { $0.code == "glare" }.map(\.side) == ["back"])
     }

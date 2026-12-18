@@ -1,0 +1,179 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+enum CardRectangle {
+    static func request(live: Bool) -> VNDetectRectanglesRequest {
+        let request = VNDetectRectanglesRequest()
+        request.minimumAspectRatio = 0.62
+        request.maximumAspectRatio = 0.82
+        request.minimumSize = live ? 0.22 : 0.20
+        request.minimumConfidence = live ? 0.58 : 0.55
+        request.maximumObservations = 1
+        if !live { request.quadratureTolerance = 25 }
+        return request
+    }
+
+    static func corners(_ observation: VNRectangleObservation) -> [CGPoint] {
+        [observation.topLeft, observation.topRight, observation.bottomRight, observation.bottomLeft]
+            .map { CGPoint(x: $0.x, y: 1 - $0.y) }
+    }
+}
+
+/// A rectangle in upright camera coordinates, origin at the upper left.
+/// The overlay and the automatic shutter must agree on which frame is ready.
+public struct CardFrameGuide: Sendable, Equatable {
+    public enum Hint: Sendable {
+        case searching, stepBack, moveCloser, level, holdStill, ready
+
+        public var text: String {
+            switch self {
+            case .searching: "Show all four corners against a plain background."
+            case .stepBack: "Move back a little. Leave space around all four edges."
+            case .moveCloser: "Move closer so the card fills more of the frame."
+            case .level: "Hold the phone parallel to the card."
+            case .holdStill: "Hold steady for a moment."
+            case .ready: "Ready. Check for reflections before taking the photo."
+            }
+        }
+    }
+
+    public private(set) var hint: Hint = .searching
+    public private(set) var corners: [CGPoint] = []
+    private var imageSize = CGSize.zero
+    private var stableFrames = 0
+
+    public init() {}
+
+    public mutating func observe(_ image: CVPixelBuffer) {
+        let request = CardRectangle.request(live: true)
+        let handler = VNImageRequestHandler(cvPixelBuffer: image, orientation: .up)
+        try? handler.perform([request])
+        let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+        observe(request.results?.first.map(CardRectangle.corners), imageSize: size)
+    }
+
+    public mutating func observe(_ points: [CGPoint]?, imageSize size: CGSize) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              let points, points.count == 4, points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else {
+            self = Self()
+            return
+        }
+        let steady = imageSize == size && corners.count == 4 && zip(points, corners).allSatisfy {
+            hypot($0.x - $1.x, $0.y - $1.y) < 0.018
+        }
+        corners = points
+        imageSize = size
+        let previous = steady ? stableFrames : 0
+        stableFrames = 0
+
+        guard points.allSatisfy({ (0.025...0.975).contains($0.x) && (0.025...0.975).contains($0.y) }) else {
+            hint = .stepBack
+            return
+        }
+        let lengths = (0..<4).map { i in
+            let a = points[i], b = points[(i + 1) % 4]
+            return hypot((a.x - b.x) * size.width, (a.y - b.y) * size.height)
+        }
+        if (lengths.max() ?? 0) < min(size.width, size.height) * 0.65 {
+            hint = .moveCloser
+        } else if (0...1).contains(where: {
+            min(lengths[$0], lengths[$0 + 2]) < 0.88 * max(lengths[$0], lengths[$0 + 2])
+        }) {
+            hint = .level
+        } else {
+            stableFrames = min(3, previous + 1)
+            hint = stableFrames == 3 ? .ready : .holdStill
+        }
+    }
+
+    public func overlay(in size: CGSize, fill: Bool) -> [CGPoint] {
+        guard !corners.isEmpty else { return [] }
+        let x = size.width / imageSize.width, y = size.height / imageSize.height
+        let scale = fill ? max(x, y) : min(x, y)
+        return corners.map {
+            CGPoint(x: size.width / 2 + ($0.x - 0.5) * scale * imageSize.width,
+                    y: size.height / 2 + ($0.y - 0.5) * scale * imageSize.height)
+        }
+    }
+}
+
+/// Bake EXIF rotation into the pixels for consistent review, upload and offline OCR.
+/// Creating a fresh image also keeps location metadata out of the saved card.
+public enum CardPhoto {
+    public static func jpeg(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Int,
+              let h = info[kCGImagePropertyPixelHeight] as? Int, min(w, h) >= 24 else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: min(max(w, h), 6144)]
+        let result = NSMutableData()
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let output = CGImageDestinationCreateWithData(result, UTType.jpeg.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(output, image, [kCGImageDestinationLossyCompressionQuality: 0.94] as CFDictionary)
+        return CGImageDestinationFinalize(output) ? result as Data : nil
+    }
+
+    public static func check(_ data: Data, side: RepairSide) -> [CaptureIssue] {
+        LocalCaptureQuality.inspect(data, side: side.rawValue)
+    }
+}
+
+/// Each capture keeps its identity through the asynchronous camera and Photos
+/// callbacks. A delayed replacement must never land on a different card.
+public struct PhotoSelection: Sendable {
+    public struct Pair: Identifiable, Sendable {
+        public let id: UUID
+        public fileprivate(set) var card: CapturedCard
+    }
+
+    public private(set) var pairs: [Pair] = []
+    public var cards: [CapturedCard] { pairs.map(\.card) }
+    public var missingBacks: Int { pairs.filter { $0.card.back == nil }.count }
+    public var hasBacks: Bool { pairs.contains { $0.card.back != nil } }
+
+    public init() {}
+
+    /// Document scanner pages alternate by position. Library picks are always fronts.
+    public mutating func append(_ pages: [Data], frontsOnly: Bool) {
+        let step = frontsOnly ? 1 : 2
+        for i in stride(from: 0, to: pages.count, by: step) {
+            let back = !frontsOnly && i + 1 < pages.count ? pages[i + 1] : nil
+            pairs.append(Pair(id: UUID(), card: CapturedCard(front: pages[i], back: back)))
+        }
+    }
+
+    @discardableResult
+    public mutating func accept(_ data: Data, side: RepairSide, id: UUID, new: Bool = false) -> Bool {
+        if new {
+            guard side == .front, !pairs.contains(where: { $0.id == id }) else { return false }
+            pairs.append(Pair(id: id, card: CapturedCard(front: data)))
+        } else if let i = pairs.firstIndex(where: { $0.id == id }) {
+            switch side {
+            case .front: pairs[i].card.front = data
+            case .back: pairs[i].card.back = data
+            }
+        } else {
+            return false
+        }
+        return true
+    }
+
+    public mutating func swapFaces(_ id: UUID) {
+        guard let i = pairs.firstIndex(where: { $0.id == id }), let back = pairs[i].card.back else { return }
+        pairs[i].card.back = pairs[i].card.front
+        pairs[i].card.front = back
+    }
+
+    public mutating func removeBack(_ id: UUID) {
+        guard let i = pairs.firstIndex(where: { $0.id == id }) else { return }
+        pairs[i].card.back = nil
+    }
+
+    public mutating func remove(_ id: UUID) { pairs.removeAll { $0.id == id } }
+}

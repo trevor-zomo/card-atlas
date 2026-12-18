@@ -37,7 +37,7 @@ enum LocalCaptureQuality {
         return CaptureReport(items: entries)
     }
 
-    private static func inspect(_ data: Data, side: String) -> [CaptureIssue] {
+    static func inspect(_ data: Data, side: String) -> [CaptureIssue] {
         var result = [CaptureIssue]()
         func warn(_ code: String, _ title: String, _ advice: String) {
             result.append(CaptureIssue(code: code, side: side, title: title, advice: advice, cardID: ""))

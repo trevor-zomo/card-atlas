@@ -3,10 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 #if os(iOS)
-@preconcurrency import AVFoundation
 import PhotosUI
 import UIKit
-import Vision
 #elseif os(macOS)
 import AppKit
 #endif
@@ -40,7 +38,8 @@ struct CardShowScannerView: View {
     @State private var keptNote: String?
 
     #if os(iOS)
-    @StateObject private var camera = CardShowCameraController()
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var camera = CardCameraController()
     @State private var autoScanEnabled: Bool = false
     @State private var photoPickerItem: PhotosPickerItem?
     @State private var lockStartedAt: Date?
@@ -94,35 +93,13 @@ struct CardShowScannerView: View {
             AppColors.stageBackground
                 .ignoresSafeArea()
 
-            // Live camera or Simulator fallback preview
             if camera.cameraAvailable && !camera.permissionDenied {
-                CardShowCameraPreviewSurface(session: camera.session)
+                CardCameraPreview(camera: camera)
                     .ignoresSafeArea()
-
-                GeometryReader { geo in
-                    let activeQuad = camera.detectedQuad ?? scanResult?.detectedQuadNormalized
-                    if let quad = activeQuad, quad.count == 4 {
-                        CardShowQuadShape(points: quad, size: geo.size)
-                            .stroke(
-                                AppColors.stageAccent,
-                                style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round)
-                            )
-                            .shadow(color: AppColors.stageAccent.opacity(0.6), radius: 8)
-                    } else {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(
-                                Color.white.opacity(0.32),
-                                style: StrokeStyle(lineWidth: 1.5, dash: [10, 7])
-                            )
-                            .aspectRatio(2.5 / 3.5, contentMode: .fit)
-                            .padding(.horizontal, 42)
-                            .padding(.vertical, 96)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .allowsHitTesting(false)
+            } else if camera.starting {
+                ProgressView("Starting camera…").foregroundStyle(.white).tint(.white)
             } else {
-                iosSimulatorFallbackStage
+                unavailableStage
             }
 
             // Top & Bottom Floating Collector Overlays
@@ -137,6 +114,16 @@ struct CardShowScannerView: View {
                 }
 
                 Spacer(minLength: 8)
+
+                if camera.cameraAvailable && (scanResult == nil || isWaitingForBack) {
+                    Text(camera.guide.hint.text)
+                        .font(.subheadline.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal)
+                }
 
                 if let result = scanResult {
                     ViewThatFits(in: .vertical) {
@@ -163,8 +150,15 @@ struct CardShowScannerView: View {
         .onDisappear {
             camera.stop()
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { camera.stop() }
+            if phase == .active { camera.start() }
+        }
         .onChange(of: camera.isCardLocked) { _, locked in
             handleCardLockTransition(locked: locked)
+        }
+        .onChange(of: autoScanEnabled) { _, _ in
+            handleCardLockTransition(locked: camera.isCardLocked)
         }
         .onChange(of: photoPickerItem) { _, item in
             guard let item else { return }
@@ -172,7 +166,7 @@ struct CardShowScannerView: View {
         }
     }
 
-    private var iosSimulatorFallbackStage: some View {
+    private var unavailableStage: some View {
         VStack(spacing: 16) {
             if let data = lastScannedImageData, let img = UIImage(data: data) {
                 GeometryReader { geo in
@@ -193,18 +187,18 @@ struct CardShowScannerView: View {
                         Circle()
                             .fill(Color.white.opacity(0.10))
                             .frame(width: 68, height: 68)
-                        Image(systemName: camera.permissionDenied ? "camera.badge.ellipsis" : "cpu.fill")
+                        Image(systemName: "camera.badge.ellipsis")
                             .font(.title.weight(.semibold))
                             .foregroundStyle(AppColors.stageAccent)
                     }
                     Text(camera.permissionDenied
-                         ? "Camera Permission Required"
-                         : "100% Offline Card-Show Scanner")
+                         ? "Allow camera access"
+                         : "Camera unavailable")
                         .font(.sectionTitle)
                         .foregroundStyle(.white)
                     Text(camera.permissionDenied
-                         ? "Enable camera access in Settings, or pick a card photo below to test on-device Vision matching."
-                         : "Live camera unavailable on Simulator. Pick any card photo below to test Apple Neural Engine FeaturePrint & OCR matching.")
+                         ? "Open Settings to allow camera access, or choose a photo below."
+                         : "Choose a photo below to look for this card in your library and saved checklists.")
                         .font(.reading)
                         .foregroundStyle(.white.opacity(0.70))
                         .multilineTextAlignment(.center)
@@ -337,7 +331,7 @@ struct CardShowScannerView: View {
     }
 
     private func handleCardLockTransition(locked: Bool) {
-        guard autoScanEnabled, locked, !isScanning, !isUploadingNewCard, camera.cameraAvailable else {
+        guard autoScanEnabled, locked, scanResult == nil || isWaitingForBack, !isScanning, !isUploadingNewCard, camera.cameraAvailable else {
             lockStartedAt = nil
             return
         }
@@ -349,7 +343,7 @@ struct CardShowScannerView: View {
             try? await Task.sleep(for: .milliseconds(650))
             guard !Task.isCancelled,
                   autoScanEnabled,
-                  camera.isCardLocked,
+                  camera.isCardLocked, scanResult == nil || isWaitingForBack,
                   !isScanning, !isUploadingNewCard,
                   lockStartedAt == now else {
                 return
@@ -382,7 +376,8 @@ struct CardShowScannerView: View {
             errorMessage = "Could not load selected photo."
             return
         }
-        guard let jpeg = UIImage(data: raw)?.jpegData(compressionQuality: 0.90) else {
+        let normalized = await Task.detached { CardPhoto.jpeg(raw) }.value
+        guard let jpeg = normalized else {
             errorMessage = "Couldn’t open that photo. Choose another image."
             return
         }
@@ -1288,275 +1283,6 @@ private struct MacQuadShape: Shape {
         }
         path.closeSubpath()
         return path
-    }
-}
-#endif
-
-#if os(iOS)
-private struct CardShowQuadShape: Shape {
-    let points: [CGPoint]
-    let size: CGSize
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard points.count == 4 else { return path }
-        let mapped = points.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
-        path.move(to: mapped[0])
-        for pt in mapped.dropFirst() {
-            path.addLine(to: pt)
-        }
-        path.closeSubpath()
-        return path
-    }
-}
-
-private struct CardShowCameraPreviewSurface: UIViewRepresentable {
-    let session: AVCaptureSession
-
-    func makeUIView(context: Context) -> PreviewHostView {
-        let view = PreviewHostView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewHostView, context: Context) {
-        if uiView.previewLayer.session !== session {
-            uiView.previewLayer.session = session
-        }
-    }
-
-    final class PreviewHostView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-    }
-}
-
-@MainActor
-private final class CardShowCameraController: ObservableObject {
-    @Published var cameraAvailable: Bool = false
-    @Published var permissionDenied: Bool = false
-    @Published var torchOn: Bool = false
-    @Published var detectedQuad: [CGPoint]?
-    @Published var isCardLocked: Bool = false
-
-    let session: AVCaptureSession
-    private let pipeline: CardShowCameraPipeline
-
-    init() {
-        let pipeline = CardShowCameraPipeline()
-        self.pipeline = pipeline
-        self.session = pipeline.session
-
-        pipeline.setQuadHandler { [weak self] points in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.detectedQuad = points
-                self.isCardLocked = (points != nil)
-            }
-        }
-    }
-
-    func start() {
-        Task { await startCameraIfAuthorized() }
-    }
-
-    func stop() {
-        pipeline.stop()
-        torchOn = false
-    }
-
-    func toggleTorch() {
-        let target = !torchOn
-        pipeline.setTorch(enabled: target) { [weak self] actual in
-            Task { @MainActor [weak self] in
-                self?.torchOn = actual
-            }
-        }
-    }
-
-    func capturePhotoJPEG() async -> Data? {
-        await pipeline.capturePhotoJPEG()
-    }
-
-    private func startCameraIfAuthorized() async {
-        guard AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil else {
-            cameraAvailable = false
-            return
-        }
-
-        let status = AVCaptureDevice.authorizationStatus(for: .video)
-        let granted: Bool
-        switch status {
-        case .authorized:
-            granted = true
-        case .notDetermined:
-            granted = await AVCaptureDevice.requestAccess(for: .video)
-        default:
-            granted = false
-        }
-
-        guard granted else {
-            permissionDenied = true
-            cameraAvailable = false
-            return
-        }
-
-        permissionDenied = false
-        cameraAvailable = await pipeline.configureAndStart()
-    }
-}
-
-private final class CardShowCameraPipeline: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
-    let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "cardgrading.cardshow.camera")
-    private let photoOutput = AVCapturePhotoOutput()
-    private let videoOutput = AVCaptureVideoDataOutput()
-    private var videoDevice: AVCaptureDevice?
-    private var isConfigured = false
-    private var lastVisionTime: CFAbsoluteTime = 0
-    private var onQuadDetected: (@Sendable ([CGPoint]?) -> Void)?
-    private var photoContinuation: CheckedContinuation<Data?, Never>?
-
-    func setQuadHandler(_ handler: @escaping @Sendable ([CGPoint]?) -> Void) {
-        queue.async {
-            self.onQuadDetected = handler
-        }
-    }
-
-    func configureAndStart() async -> Bool {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                if !self.isConfigured {
-                    guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-                          let input = try? AVCaptureDeviceInput(device: device) else {
-                        continuation.resume(returning: false)
-                        return
-                    }
-
-                    self.session.beginConfiguration()
-                    self.session.sessionPreset = .photo
-                    if self.session.canAddInput(input) {
-                        self.session.addInput(input)
-                    }
-                    self.videoOutput.alwaysDiscardsLateVideoFrames = true
-                    self.videoOutput.setSampleBufferDelegate(self, queue: self.queue)
-                    if self.session.canAddOutput(self.videoOutput) {
-                        self.session.addOutput(self.videoOutput)
-                    }
-                    if let conn = self.videoOutput.connection(with: .video),
-                       conn.isVideoRotationAngleSupported(90) {
-                        conn.videoRotationAngle = 90
-                    }
-                    if self.session.canAddOutput(self.photoOutput) {
-                        self.session.addOutput(self.photoOutput)
-                    }
-                    self.session.commitConfiguration()
-                    self.videoDevice = device
-                    self.isConfigured = true
-                }
-
-                if !self.session.isRunning {
-                    self.session.startRunning()
-                }
-                continuation.resume(returning: self.session.isRunning)
-            }
-        }
-    }
-
-    func stop() {
-        queue.async {
-            self.applyTorchOnQueue(false)
-            if self.session.isRunning {
-                self.session.stopRunning()
-            }
-            if let pending = self.photoContinuation {
-                self.photoContinuation = nil
-                pending.resume(returning: nil)
-            }
-        }
-    }
-
-    func setTorch(enabled: Bool, completion: @escaping @Sendable (Bool) -> Void) {
-        queue.async {
-            let actual = self.applyTorchOnQueue(enabled)
-            completion(actual)
-        }
-    }
-
-    @discardableResult
-    private func applyTorchOnQueue(_ enabled: Bool) -> Bool {
-        guard let device = videoDevice, device.hasTorch else { return false }
-        do {
-            try device.lockForConfiguration()
-            if enabled {
-                try device.setTorchModeOn(level: 0.70)
-            } else {
-                device.torchMode = .off
-            }
-            device.unlockForConfiguration()
-            return device.torchMode == .on
-        } catch {
-            return false
-        }
-    }
-
-    func capturePhotoJPEG() async -> Data? {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                guard self.session.isRunning, self.photoContinuation == nil else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                self.photoContinuation = continuation
-                let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-                self.photoOutput.capturePhoto(with: settings, delegate: self)
-            }
-        }
-    }
-
-    func captureOutput(
-        _ output: AVCaptureOutput,
-        didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
-    ) {
-        let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastVisionTime >= 0.14 else { return }
-        lastVisionTime = now
-
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let req = VNDetectRectanglesRequest()
-        req.minimumAspectRatio = 0.62
-        req.maximumAspectRatio = 0.82
-        req.minimumSize = 0.22
-        req.minimumConfidence = 0.58
-        req.maximumObservations = 1
-
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        try? handler.perform([req])
-
-        let points: [CGPoint]? = (req.results?.first as? VNRectangleObservation).map { obs in
-            [
-                CGPoint(x: obs.topLeft.x, y: 1.0 - obs.topLeft.y),
-                CGPoint(x: obs.topRight.x, y: 1.0 - obs.topRight.y),
-                CGPoint(x: obs.bottomRight.x, y: 1.0 - obs.bottomRight.y),
-                CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y),
-            ]
-        }
-        onQuadDetected?(points)
-    }
-
-    func photoOutput(
-        _ output: AVCapturePhotoOutput,
-        didFinishProcessingPhoto photo: AVCapturePhoto,
-        error: Error?
-    ) {
-        queue.async {
-            let data = (error == nil) ? photo.fileDataRepresentation() : nil
-            let cont = self.photoContinuation
-            self.photoContinuation = nil
-            cont?.resume(returning: data)
-        }
     }
 }
 #endif

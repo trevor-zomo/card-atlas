@@ -8,6 +8,7 @@ struct WaitingCapturesView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var reconnecting = false
     @State private var confirmingDeleteId: String?
     @State private var assignment: (capture: QueuedCapture, destination: CaptureDestination)?
 
@@ -34,10 +35,19 @@ struct WaitingCapturesView: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Upload now") {
-                        store.uploadWaitingCaptures(retryFailed: true)
+                    if store.connectionStatus.isOnline {
+                        Button("Upload now") { store.uploadWaitingCaptures(retryFailed: true) }
+                            .disabled(!store.canUploadWaitingCaptures)
+                    } else {
+                        Button(reconnecting ? "Checking…" : "Reconnect") {
+                            Task {
+                                reconnecting = true
+                                await store.refresh()
+                                reconnecting = false
+                            }
+                        }
+                        .disabled(reconnecting || store.waitingCaptures.isEmpty)
                     }
-                    .disabled(!store.canUploadWaitingCaptures)
                 }
             }
         }
@@ -63,11 +73,17 @@ struct WaitingCapturesView: View {
         let cards = store.waitingCardCount
         let text: String = {
             if captures == 0 {
-                return "Nothing is waiting: every capture is in the library on the server."
+                return "No photos are waiting to upload."
             }
             let what = "\(captures) \(captures == 1 ? "capture" : "captures") with \(cards) \(cards == 1 ? "card" : "cards")"
             if store.isUploadingCaptures {
                 return "\(what). Uploading now, the oldest first: each capture leaves this list when the server has taken it in."
+            }
+            if !store.connectionStatus.isOnline {
+                let ready = store.waitingCaptures.filter { store.belongsHere($0) && $0.failure.isEmpty }.count
+                let note = ready > 0 ? "Ready photos upload automatically when the library reconnects." :
+                    "Reconnect to check the destination and retry any failed uploads."
+                return "\(what) saved on this device. \(note)"
             }
             if !store.uploadNote.isEmpty {
                 return "\(what). \(store.uploadNote)"

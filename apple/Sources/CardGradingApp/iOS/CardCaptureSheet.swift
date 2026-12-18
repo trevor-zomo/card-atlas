@@ -5,345 +5,281 @@ import SwiftUI
 import UIKit
 import VisionKit
 
-struct CapturedCardPair: Identifiable {
-    let id = UUID()
-    var front: UIImage
-    var back: UIImage?
-}
-
-/// Native iOS card capture sheet supporting VisionKit document scanning and Photos library selection.
-/// What is captured is kept on the device first and goes to the server's `POST /api/upload`
-/// when the server can take it: at once when it is in reach, later when it is not.
 struct CardCaptureSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     var sessionTarget: RescanTarget? = nil
-    private var target: RescanTarget? { sessionTarget ?? store.preparedTarget }
-
-    @State private var batch: String = ""
-    @State private var singleSided: Bool = false
-    @State private var secondLook: Bool = false
-    @State private var pairs: [CapturedCardPair] = []
-    @State private var showDocScanner: Bool = false
+    @State private var target: RescanTarget?
+    @State private var source: String?
+    @State private var batch = ""
+    @State private var singleSided = false
+    @State private var secondLook = false
+    @State private var selection = PhotoSelection()
+    private struct CameraRequest: Identifiable { let id = UUID() }
+    @State private var cameraRequest: CameraRequest?
+    @State private var showDocScanner = false
     @State private var frontPickerItems: [PhotosPickerItem] = []
-    @State private var pendingBackID: UUID?
-    @State private var showBackPicker = false
-    @State private var isLoadingPhotos = false
+    @State private var loading = false
     @State private var confirmDiscard = false
-    @State private var backPickerItem: PhotosPickerItem?
-    @State private var isUploading: Bool = false
+    @State private var confirmMissing = false
+    @State private var saving = false
     @StateObject private var reviewer = PhotoCheckController()
-    @State private var errorMessage: String?
+    @State private var error: String?
+
+    private var changed: Bool {
+        source != store.collectionSource || target != (sessionTarget ?? store.preparedTarget)
+    }
+
+    private var canSave: Bool {
+        !selection.pairs.isEmpty && CardLogic.boxNameError(batch) == nil && !saving && !loading && !changed
+            && (target == nil || selection.pairs.count == 1)
+            && (target?.step == nil || selection.missingBacks == 0)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Box name") {
-                    TextField("Box name (e.g. box04)", text: $batch)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .disabled(sessionTarget != nil)
-                    BoxNameHelp(name: $batch)
-                    if sessionTarget == nil, !store.batches.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(store.batches, id: \.self) { existing in
-                                    Button(existing) { batch = existing }
-                                        .buttonStyle(.tonal)
-                                        .controlSize(.small)
-                                }
-                            }
-                        }
-                    }
-                    Toggle("Fronts only", isOn: $singleSided)
-                        .tint(AppColors.accentFill)
-                        .disabled(target != nil)
-                    if singleSided && pairs.contains(where: { $0.back != nil }) {
-                        Text("Back photos won’t be saved. Turn off Fronts only to include them.")
-                            .font(.note)
-                            .foregroundStyle(AppColors.warn)
-                    }
-                    Toggle("Second look (cards already in the library)", isOn: $secondLook)
-                        .tint(AppColors.accentFill)
-                        .disabled(sessionTarget != nil)
-                    if let target, secondLook {
-                        Text("Rescan for \(target.cardID). Select one front and add the back to that card.")
-                            .font(.note)
-                            .foregroundStyle(pairs.count > 1 ? AppColors.warn : AppColors.muted)
-                    }
-                }
-
-                Section("Photograph the cards") {
-                    if VNDocumentCameraViewController.isSupported {
-                        Button {
-                            showDocScanner = true
-                        } label: {
-                            Label(
-                                singleSided
-                                    ? "Scan Fronts with Camera"
-                                    : "Scan Front & Back with Camera",
-                                systemImage: "camera.viewfinder"
-                            )
-                            .font(.heading)
-                        }
-                    }
-
-                    PhotosPicker(
-                        selection: $frontPickerItems,
-                        maxSelectionCount: 20,
-                        selectionBehavior: .ordered,
-                        matching: .images
-                    ) {
-                        Label("Choose front photos", systemImage: "photo.on.rectangle.angled")
-                    }
-                    .onChange(of: frontPickerItems) { _, items in
-                        guard !items.isEmpty else { return }
-                        Task { await loadPickedFronts(items) }
-                    }
-
-                    if isLoadingPhotos { ProgressView("Loading photos…") }
-                    Text(singleSided
-                        ? "Each page or photo becomes a separate card."
-                        : "In Photos, choose one front per card. Add each back below. With the camera, scan front then back for each card.")
-                        .font(.note)
-                        .foregroundStyle(AppColors.muted)
-                }
-
-                if !pairs.isEmpty {
-                    Section("Review (\(pairs.count) \(pairs.count == 1 ? "card" : "cards"))") {
-                        ForEach(Array(pairs.enumerated()), id: \.element.id) { index, pair in
-                            HStack(spacing: 12) {
-                                Image(uiImage: pair.front)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(width: 48, height: 66)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                                if !singleSided {
-                                    if let back = pair.back {
-                                        Image(uiImage: back)
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fit)
-                                            .frame(width: 48, height: 66)
-                                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    } else {
-                                        Button {
-                                            pendingBackID = pair.id
-                                            showBackPicker = true
-                                        } label: {
-                                            VStack(spacing: 3) {
-                                                Image(systemName: "plus")
-                                                Text("Back").font(.fine)
-                                            }
-                                            .frame(width: 48, height: 66)
-                                            .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 8))
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .accessibilityLabel("Add back for card \(index + 1)")
-                                    }
-                                }
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Card \(index + 1)")
-                                        .font(.item.weight(.semibold))
-                                    Text(pair.back != nil && !singleSided ? "Front & Back ready" : "Front ready")
-                                        .font(.note)
-                                        .foregroundStyle(AppColors.muted)
-                                    if !singleSided && pair.back != nil {
-                                        Menu("Edit sides") {
-                                            Button("Swap front and back") {
-                                                guard let idx = pairs.firstIndex(where: { $0.id == pair.id }),
-                                                      let back = pairs[idx].back else { return }
-                                                pairs[idx].back = pairs[idx].front
-                                                pairs[idx].front = back
-                                            }
-                                            Button("Remove back", role: .destructive) {
-                                                if let idx = pairs.firstIndex(where: { $0.id == pair.id }) {
-                                                    pairs[idx].back = nil
-                                                }
-                                            }
-                                        }
-                                        .font(.note)
-                                        .buttonStyle(.borderless)
-                                    }
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    pairs.removeAll { $0.id == pair.id }
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("Remove card \(index + 1)")
-                            }
-                        }
-                    }
-                }
-
-                if !store.connectionStatus.isOnline {
-                    Section {
-                        Label(
-                            "The server is out of reach. These cards are kept on this device and upload by themselves when it is back.",
-                            systemImage: "tray.and.arrow.down"
-                        )
-                        .font(.reading)
-                        .foregroundStyle(AppColors.muted)
-                    }
-                }
-
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(AppColors.alert)
-                            .font(.reading)
-                    }
-                }
+                destination
+                if let error { Text(error).foregroundStyle(AppColors.alert) }
+                if target == nil || selection.pairs.isEmpty { intake }
+                if !selection.pairs.isEmpty { review }
+                if target == nil { options }
             }
-            .disabled(isLoadingPhotos || isUploading)
-            .interactiveDismissDisabled(!pairs.isEmpty || isLoadingPhotos || isUploading)
+            .disabled(loading || saving)
+            .interactiveDismissDisabled(!selection.pairs.isEmpty || loading || saving)
             .scrollContentBackground(.hidden)
             .background(AppColors.pageBackground)
-            .navigationTitle("Add cards")
+            .navigationTitle(target == nil ? "Add cards" : "Rescan card")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if pairs.isEmpty { dismiss() } else { confirmDiscard = true }
-                    }
-                    .disabled(isLoadingPhotos || isUploading)
-                    .confirmationDialog("Discard these photos?", isPresented: $confirmDiscard, titleVisibility: .visible) {
-                        Button("Discard", role: .destructive) { dismiss() }
-                        Button("Keep editing", role: .cancel) {}
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isUploading
-                        ? "Saving..."
-                        : (store.connectionStatus.isOnline ? "Upload (\(pairs.count))" : "Keep (\(pairs.count))")) {
-                        Task { await upload() }
-                    }
-                    .disabled(pairs.isEmpty || CardLogic.boxNameError(batch) != nil || isUploading || isLoadingPhotos ||
-                              (target != nil && secondLook && pairs.count != 1) ||
-                              (target?.step != nil && pairs.first?.back == nil))
-                }
-            }
+            .toolbar { controls }
             .onAppear {
-                if batch.isEmpty {
-                    batch = sessionTarget?.batch ?? (store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch)
-                    if target != nil {
-                        secondLook = true
-                        singleSided = false
-                    }
-                }
-            }
-            .onChange(of: batch) { _, box in
-                if sessionTarget == nil && store.preparedRescanID != nil && box != store.scanBatch { secondLook = false }
-            }
-            .onChange(of: secondLook) { _, enabled in
-                if sessionTarget == nil && !enabled && store.preparedTarget != nil { store.scanSecondLook = false }
-            }
-            .photosPicker(isPresented: $showBackPicker, selection: $backPickerItem, matching: .images)
-            .onChange(of: backPickerItem) { _, item in
-                guard let item, let id = pendingBackID else { return }
-                Task { await loadPickedBack(item, for: id) }
+                guard source == nil else { return }
+                source = store.collectionSource
+                target = sessionTarget ?? store.preparedTarget
+                secondLook = target != nil || store.scanSecondLook
+                batch = target?.batch ?? (store.scanBatch.isEmpty ? (store.batches.last ?? "box01") : store.scanBatch)
             }
             .photoChecks(reviewer)
+            .fullScreenCover(item: $cameraRequest) { request in
+                GuidedPhotoCamera(side: .front, bothSides: !singleSided) { face, bytes in
+                    selection.accept(bytes, side: face, id: request.id, new: face == .front)
+                }
+            }
             .sheet(isPresented: $showDocScanner) {
-                DocumentCameraView(
-                    onScan: { images in
-                        showDocScanner = false
-                        appendScannedImages(images)
-                    },
-                    onCancel: {
-                        showDocScanner = false
-                    },
-                    onError: { err in
-                        showDocScanner = false
-                        errorMessage = err.localizedDescription
-                    }
-                )
+                DocumentCameraView { images in
+                    showDocScanner = false
+                    Task { await loadDocument(images) }
+                } onCancel: { showDocScanner = false } onError: { err in
+                    showDocScanner = false
+                    error = err.localizedDescription
+                }
                 .ignoresSafeArea()
             }
         }
     }
 
-    private func appendScannedImages(_ images: [UIImage]) {
-        if singleSided {
-            pairs.append(contentsOf: images.map { CapturedCardPair(front: $0, back: nil) })
-        } else {
-            var idx = 0
-            while idx < images.count {
-                let front = images[idx]
-                let back = (idx + 1 < images.count) ? images[idx + 1] : nil
-                pairs.append(CapturedCardPair(front: front, back: back))
-                idx += 2
+    private var destination: some View {
+        Section {
+            if let target {
+                Text("Rescan \(target.cardID) · \(target.batch)").font(.heading)
+                Text("Photograph both sides of this copy only.").font(.note)
+            } else {
+                HStack {
+                    Text("Box").foregroundStyle(AppColors.muted)
+                    TextField("Box name", text: $batch)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !store.batches.isEmpty {
+                        Menu("Choose") {
+                            ForEach(store.batches, id: \.self) { existing in
+                                Button(existing) { batch = existing }
+                            }
+                        }
+                    }
+                }
+                BoxNameHelp(name: $batch)
+            }
+            if changed {
+                Text("The library or prepared rescan changed. Your photos are still here.")
+                    .foregroundStyle(AppColors.warn)
+                if target == nil && store.preparedTarget == nil {
+                    Button("Use \(store.captureDestination?.label ?? "this device")") {
+                        source = store.collectionSource
+                    }
+                }
+            } else if let library = store.captureDestination {
+                let online = store.connectionStatus.isOnline
+                Label(online ? library.label : "Saved here first. Uploads to \(library.label) when reconnected.",
+                      systemImage: online ? "books.vertical" : "tray.and.arrow.down")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            } else {
+                Label("Keep photos on this device. Choose a library in Waiting to upload when connected.",
+                      systemImage: "tray.and.arrow.down")
+                    .font(.note).foregroundStyle(AppColors.muted)
             }
         }
     }
 
-    private func loadPickedFronts(_ items: [PhotosPickerItem]) async {
-        isLoadingPhotos = true
-        errorMessage = nil
-        defer { frontPickerItems = []; isLoadingPhotos = false }
-        var loaded: [CapturedCardPair] = []
-        for (index, item) in items.enumerated() {
-            guard let data = try? await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: data) else {
-                errorMessage = "Couldn’t load photo \(index + 1). None of this selection was added. Select the fronts again."
-                return
+    private var intake: some View {
+        let pickerLabel = target == nil ? "Choose front photos" : "Choose front photo"
+        return Section {
+            Button {
+                error = nil
+                cameraRequest = CameraRequest()
+            } label: {
+                Label(singleSided ? "Photograph front" : "Photograph front and back", systemImage: "camera.viewfinder")
+                    .frame(maxWidth: .infinity)
             }
-            loaded.append(CapturedCardPair(front: image, back: nil))
+            .buttonStyle(.primary)
+            PhotosPicker(selection: $frontPickerItems, maxSelectionCount: target == nil ? 20 : 1,
+                         selectionBehavior: .ordered, matching: .images) {
+                Label(pickerLabel, systemImage: "photo.on.rectangle")
+            }
+            .onChange(of: frontPickerItems) { _, items in
+                if !items.isEmpty { Task { await loadFronts(items) } }
+            }
+            if loading { ProgressView("Preparing photos…") }
+            if target == nil && VNDocumentCameraViewController.isSupported {
+                Button { showDocScanner = true } label: {
+                    Label("Scan several pages", systemImage: "doc.viewfinder")
+                }
+                Text(singleSided ? "Each page is a separate front." :
+                     "For a batch, scan front then back for every card. Check the order before saving.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
         }
-        pairs.append(contentsOf: loaded)
     }
 
-    private func loadPickedBack(_ item: PhotosPickerItem, for id: UUID) async {
-        isLoadingPhotos = true
-        errorMessage = nil
-        defer { backPickerItem = nil; pendingBackID = nil; isLoadingPhotos = false }
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let image = UIImage(data: data) else {
-            errorMessage = "Couldn’t load that back photo. Choose another image."
+    private var options: some View {
+        Section {
+            Toggle("Fronts only", isOn: $singleSided).disabled(selection.hasBacks)
+            if selection.hasBacks {
+                Text("Remove the backs first to switch to fronts only.").font(.note).foregroundStyle(AppColors.muted)
+            }
+            Toggle("Second look at cards I own", isOn: $secondLook)
+        }
+        .tint(AppColors.accentFill)
+    }
+
+    private var review: some View {
+        Section {
+            if !singleSided && selection.missingBacks > 0 {
+                Text(target?.step != nil ? "Add the back to continue this rescan." :
+                    "Missing backs · \(selection.missingBacks). Check the pairs before saving.")
+                    .font(.note).foregroundStyle(AppColors.warn)
+            }
+            ForEach(Array(selection.pairs.enumerated()), id: \.element.id) { index, pair in
+                VStack(spacing: 12) {
+                    HStack {
+                        Text("Card \(index + 1)").font(.headline)
+                        Spacer()
+                        Menu("Edit") {
+                            if pair.card.back != nil {
+                                Button("Swap front and back") { selection.swapFaces(pair.id) }
+                                Button("Remove back", role: .destructive) { selection.removeBack(pair.id) }
+                            }
+                            Button("Remove card", role: .destructive) { selection.remove(pair.id) }
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Edit card \(index + 1)")
+                    }
+                    HStack(alignment: .top, spacing: 12) {
+                        face(pair, .front)
+                        if !singleSided { face(pair, .back) }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        } header: { Text("Review · \(selection.pairs.count)") }
+    }
+
+    private func face(_ pair: PhotoSelection.Pair, _ side: RepairSide) -> some View {
+        let data = side == .front ? pair.card.front : pair.card.back
+        return VStack(spacing: 6) {
+            Group {
+                if let data, let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .accessibilityLabel("Card \(side.rawValue)")
+                } else {
+                    Image(systemName: "photo.badge.plus").foregroundStyle(AppColors.muted)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 126, maxHeight: 126)
+            .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 9))
+            ReplaceOneFace(side: side, hasPhoto: data != nil) { bytes in
+                selection.accept(bytes, side: side, id: pair.id)
+                error = nil
+            } failed: { error = $0 }
+            .controlSize(.small)
+        }
+    }
+
+    @ToolbarContentBuilder private var controls: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button("Cancel") {
+                if selection.pairs.isEmpty { dismiss() } else { confirmDiscard = true }
+            }
+            .disabled(loading || saving)
+            .confirmationDialog("Discard these photos?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("Discard", role: .destructive) { dismiss() }
+                Button("Keep editing", role: .cancel) {}
+            }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+            Button(saving ? "Saving…" : "Save (\(selection.pairs.count))") {
+                if !singleSided && selection.missingBacks > 0 { confirmMissing = true }
+                else { Task { await save() } }
+            }
+            .disabled(!canSave)
+            .confirmationDialog("Save with missing backs?", isPresented: $confirmMissing, titleVisibility: .visible) {
+                Button("Save as shown") { Task { await save() } }
+                Button("Review pairs", role: .cancel) {}
+            } message: {
+                Text("Missing backs · \(selection.missingBacks). If a page was skipped, later pairs may be out of order.")
+            }
+        }
+    }
+
+    private func loadDocument(_ images: [UIImage]) async {
+        loading = true
+        defer { loading = false }
+        error = nil
+        let pages = await Task.detached(priority: .userInitiated) {
+            images.compactMap { $0.jpegData(compressionQuality: 0.94) }
+        }.value
+        guard pages.count == images.count else {
+            error = "A page couldn’t be read. Scan the batch again so the pairs stay in order."
             return
         }
-        guard let index = pairs.firstIndex(where: { $0.id == id }) else { return }
-        pairs[index].back = image
+        selection.append(pages, frontsOnly: singleSided)
     }
 
-    private func upload() async {
-        isUploading = true
-        errorMessage = nil
-        defer { isUploading = false }
-
-        var cards: [CapturedCard] = []
-        for (index, pair) in pairs.enumerated() {
-            let back = singleSided ? nil : pair.back
-            let backData = back?.jpegData(compressionQuality: 0.92)
-            guard let frontData = pair.front.jpegData(compressionQuality: 0.92),
-                  back == nil || backData != nil else {
-                errorMessage = "Couldn’t prepare card \(index + 1). Replace that photo and try again. Nothing was uploaded."
-                return
+    private func loadFronts(_ items: [PhotosPickerItem]) async {
+        loading = true
+        error = nil
+        defer { frontPickerItems = []; loading = false }
+        for item in items {
+            let data = try? await item.loadTransferable(type: Data.self)
+            let jpeg = await Task.detached { data.flatMap(CardPhoto.jpeg) }.value
+            guard let jpeg else {
+                error = "A photo couldn’t be opened. Check the fronts below and choose the missing one again."
+                continue
             }
-            cards.append(CapturedCard(front: frontData, back: backData))
+            selection.append([jpeg], frontsOnly: true)
         }
-        let selected = target, source = store.collectionSource
-        guard let approved = await reviewer.review(cards, store: store, secondLook: secondLook, target: selected) else { return }
-        guard selected == target, source == store.collectionSource else {
-            errorMessage = "The library or selected card changed. Review these photos again."
-            return
-        }
-        let kept = await store.keepCapture(
-            batch: batch,
-            cards: approved,
-            singleSided: singleSided,
-            secondLook: secondLook,
-            sessionTarget: sessionTarget
-        )
-        if kept {
-            dismiss()
-        } else {
-            errorMessage = "The cards could not be saved on this device. They are still here: try again."
-        }
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        saving = true
+        error = nil
+        defer { saving = false }
+        guard let approved = await reviewer.review(selection.cards, store: store, secondLook: secondLook, target: target),
+              !changed else { return }
+        let kept = await store.keepCapture(batch: batch, cards: approved, singleSided: singleSided,
+                                           secondLook: secondLook, sessionTarget: sessionTarget)
+        if kept { dismiss() }
+        else { error = "Couldn’t save these photos on this device. They’re still here. Try again." }
     }
 }
 

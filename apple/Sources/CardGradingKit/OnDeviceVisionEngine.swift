@@ -421,13 +421,7 @@ public actor OnDeviceVisionEngine {
         }
 
         // 1. Detect trading card quadrilateral (standard 2.5x3.5 -> aspect ~0.714)
-        let rectRequest = VNDetectRectanglesRequest()
-        rectRequest.minimumAspectRatio = 0.62
-        rectRequest.maximumAspectRatio = 0.82
-        rectRequest.minimumSize = 0.20
-        rectRequest.minimumConfidence = 0.55
-        rectRequest.maximumObservations = 1
-        rectRequest.quadratureTolerance = 25.0
+        let rectRequest = CardRectangle.request(live: false)
 
         // 2. Accurate OCR with language correction disabled for proper names & card numbers
         let textRequest = VNRecognizeTextRequest()
@@ -438,15 +432,8 @@ public actor OnDeviceVisionEngine {
         let fullHandler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         try? fullHandler.perform([rectRequest, textRequest])
 
-        let rectObservation = rectRequest.results?.first as? VNRectangleObservation
-        let detectedQuad: [CGPoint]? = rectObservation.map { obs in
-            [
-                CGPoint(x: obs.topLeft.x, y: 1.0 - obs.topLeft.y),
-                CGPoint(x: obs.topRight.x, y: 1.0 - obs.topRight.y),
-                CGPoint(x: obs.bottomRight.x, y: 1.0 - obs.bottomRight.y),
-                CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y),
-            ]
-        }
+        let rectObservation = rectRequest.results?.first
+        let detectedQuad = rectObservation.map(CardRectangle.corners)
 
         let lines = Self.readLines(from: textRequest.results ?? [])
         let recognizedLines: [String] = lines.map(\.text)
