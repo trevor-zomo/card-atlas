@@ -80,7 +80,30 @@
 .review-quote-links { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; font-size: 13px; }
 #detail #review-summary { padding-bottom: 9px; }
 #condition-overview .icard-head { margin-bottom: 4px; }
-.confidence-note { color: var(--muted); font-size: 13px; font-weight: 550; }
+#detail .confidence-note { color: var(--accent); font-size: 13px; font-weight: 550; padding: 6px; margin: -6px; }
+#detail .grade-review { font-size: 14px; }
+#detail .grade-support, #detail .grade-tip { color: var(--muted); margin: 4px 0 0; font-size: 13px; }
+#detail .grade-basis { margin: 12px 0 10px; }
+.grade-factors { display: grid; gap: 6px; }
+#detail .grade-factor {
+  display: grid; gap: 4px 10px; grid-template-columns: minmax(0,1fr) auto; width: 100%;
+  align-items: center; padding: 12px 14px; background: var(--panel-2); border: none;
+  border-radius: 12px; white-space: normal; text-align: left; font-weight: 400;
+  line-height: 1.38; font-size: 14px; color: var(--ink);
+}
+#detail .grade-factor.limiting { background: var(--accent-soft); }
+.grade-factor > span { grid-column: 1; }
+.grade-factor-top { display: flex; gap: 4px 10px; align-items: baseline; flex-wrap: wrap; justify-content: space-between; }
+.grade-cap { font-weight: 650; font-variant-numeric: tabular-nums; }
+.grade-evidence { font-size: 13px; }
+.grade-binding { color: var(--accent); font-size: 12px; font-weight: 650; }
+.grade-factor .grade-arrow { grid-column: 2; grid-row: 1 / span 3; color: var(--accent); font-size: 22px; }
+#detail button.grade-factor:hover .grade-factor-top { color: var(--accent); }
+#detail .grade-review .review-next { margin: 14px 0; flex-wrap: wrap; padding: 0; background: none; }
+#detail .grade-review .review-next > div { flex-basis: 260px; }
+#detail .grade-review .review-next button { min-height: 38px; }
+#detail .grade-review .review-detail { font-size: 13px; }
+#detail .grade-review .review-metrics dt { font-size: 12px; }
 #detail .attention { color: var(--amber); font-size: 14px; }
 .condition-links { margin: 12px 0; }
 #detail .condition-link {

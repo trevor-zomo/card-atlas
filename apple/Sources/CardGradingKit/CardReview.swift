@@ -31,7 +31,44 @@ public struct CardReviewSummary: Codable, Sendable, Equatable {
     public let reason: String
 }
 
+/// Derived from saved measurements on the server. The client only chooses where to open each image.
+public struct GradeExplanation: Codable, Sendable, Equatable {
+    public struct Factor: Codable, Sendable, Equatable, Identifiable {
+        public let name: String
+        public let limit: Int?
+        public let binding: Bool
+        public let detail: String
+        public let area: String
+        public let side: String
+
+        public var id: String { name }
+        public var category: FindingCategory { FindingCategory(rawValue: area) ?? .all }
+    }
+
+    public let basis: String
+    public let support: String
+    public let outlook: String
+    public let factors: [Factor]
+}
+
+public enum GradeAction: Sendable {
+    case verify, measure, rescan, inspect
+}
+
 public extension Card {
+    /// The overview and expanded explanation should always agree on the next useful step.
+    func gradeAction(expanded: Bool) -> GradeAction? {
+        let action = gradeReview?.action
+        if action == "verify" { return .verify }
+        if !frontFile.isEmpty && (action == "measure" || (action == nil && scanGrade.isEmpty && conditionNote.isEmpty)) {
+            return .measure
+        }
+        if action == "rescan" || (expanded && action == "optional") {
+            if !CardLogic.isRescan(self) && CardLogic.boxNameError(batch) == nil { return .rescan }
+        }
+        return expanded && (!frontFile.isEmpty || !backFile.isEmpty) ? .inspect : nil
+    }
+
     /// Older snapshots can still show the original source. Never infer a probability or a price.
     var review: CardReviewSummary {
         if let reviewSummary { return reviewSummary }

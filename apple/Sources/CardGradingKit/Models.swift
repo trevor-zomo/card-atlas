@@ -383,9 +383,10 @@ public struct GradeReview: Codable, Sendable, Equatable {
     public let frontCorners: Int?
     public let backCorners: Int?
     public let dpi: Double?
+    public let explanation: GradeExplanation?
 
     enum CodingKeys: String, CodingKey {
-        case level, prediction, ceiling, limiter, warnings, action, advice, conflict, dpi
+        case level, prediction, ceiling, limiter, warnings, action, advice, conflict, dpi, explanation
         case withinOne = "within_one"
         case edgeStatus = "edge_status"
         case edgeCeilings = "edge_ceilings"

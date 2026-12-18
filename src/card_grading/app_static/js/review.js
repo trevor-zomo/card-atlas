@@ -50,6 +50,37 @@ function inspectArea(mode, category = "all", preferredSide = "") {
   $("stage-" + mode).focus({preventScroll: true});
 }
 
+// Keep the compact condition panel and the full explanation on the same next step.
+function gradeActionButton(card, expanded = false) {
+  const action = card.grade_review?.action;
+  if (action === "verify") return reviewButton("Check pair", () => openRepairs(card.card_id), "small primary");
+  if (card.front_file && (action === "measure" || (!action && !card.scan_grade && !card.condition_note))) {
+    return reviewButton("Measure scans", remeasureCard);
+  }
+  if ((action === "rescan" || (expanded && action === "optional")) && card.batch && !isRescan(card)) {
+    return reviewButton("Prepare rescan", () => showRescanSetup(card));
+  }
+  return null;
+}
+
+function gradeFactor(card, factor) {
+  const {name, area, side, detail, binding, limit} = factor;
+  const canOpen = area === "centering" ? card.front_file : card.front_file || card.back_file;
+  const row = h(canOpen ? "button" : "div", {className: "grade-factor" + (binding ? " limiting" : "")},
+    h("span", {className: "grade-factor-top"},
+      h("strong", {}, name),
+      h("span", {className: "grade-cap"}, limit == null ? "Unknown" : "Up to " + limit)),
+    h("span", {className: "grade-evidence"}, detail),
+    binding && h("span", {className: "grade-binding"}, "Sets the scan limit"));
+  if (canOpen) {
+    row.type = "button";
+    row.onclick = () => area === "centering" ? inspectArea("centering", "all", "front") :
+      inspectArea("findings", ["corners","edges"].includes(area) ? area : "all", side);
+    row.append(h("span", {className: "grade-arrow", ariaHidden: "true"}, "›"));
+  }
+  return row;
+}
+
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
   const {grade, source, interval} = summary;
@@ -61,6 +92,7 @@ function renderCardReview(card) {
     source !== "scan" && card.scan_grade && "Scan limit " + card.scan_grade
   ].filter(Boolean).join(" · ");
   const canInspect = !!(card.front_file || card.back_file);
+  const needsPair = r.action === "verify";
   const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
   const largePrices = quotes.some(([, value]) => reviewPrice(value).length > 7);
   const heading = h("div", {className: "review-headline"},
@@ -90,23 +122,22 @@ function renderCardReview(card) {
   };
   const ratios = [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" · ");
   const cornerText = card.corners_seen !== "" && card.corners_seen != null
-    ? card.corners_seen + "/4 front" + (card.corner_wear ? " · " + card.corner_wear + " mm max" : "")
+    ? card.corners_seen + "/4 front" + (card.corner_wear && (!r.explanation || r.dpi) ? " · " + card.corner_wear + " mm max" : "")
     : "Check tips";
-  const reason = r.limiter || card.condition_note || "Measure both scans to check the corners, edges and centering.";
+  const reason = needsPair ? r.advice : r.limiter || card.condition_note || "Measure both scans to check the corners, edges and centering.";
   const actions = h("div", {className: "review-actions"});
-  if (canInspect) actions.append(reviewButton("See findings", () => inspectArea("findings"), "small primary"));
-  if (card.front_file && (r.action === "measure" || !card.scan_grade && !card.condition_note)) {
-    const button = reviewButton("Measure scans", remeasureCard);
-    button.dataset.measure = "true";
-    actions.append(button);
-  } else if (card.front_file && !card.ai_grade && state.grader?.reachable !== false) {
+  const next = gradeActionButton(card);
+  if (needsPair) actions.append(next);
+  if (canInspect) actions.append(reviewButton("See findings", () => inspectArea("findings"), needsPair ? "small" : "small primary"));
+  if (next && !needsPair) actions.append(next);
+  if (!next && card.front_file && !card.ai_grade && state.grader?.reachable !== false) {
     const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
     button.disabled = aiGradingCard;
     actions.append(button);
-  } else actions.append(reviewButton("Set my grade", () => revealReview("owner-panel")));
+  } else if (!next) actions.append(reviewButton("Set my grade", () => revealReview("owner-panel")));
   const confidence = r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
   $("condition-overview").replaceChildren(
-    h("div", {className: "icard-head"}, h("h3", {}, "Condition"), h("span", {className: "confidence-note"}, confidence)),
+    h("div", {className: "icard-head"}, h("h3", {}, "Condition"), reviewButton(confidence + " ›", () => revealReview("grade-details"), "small ghost confidence-note")),
     h("p", {className: "review-limit"}, reason),
     r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
@@ -184,7 +215,7 @@ $("rescan-card").onclick = () => showRescanSetup(current());
 function showRescanSetup(card) {
   if (!card || isRescan(card)) return;
   setupCard = card;
-  $("rescan-copy").textContent = "Find " + cardTitle(card) + " · " + locateCard(card) + ". Include both sides of this card only.";
+  $("rescan-copy").textContent = "Find " + cardTitle(card) + " · " + locateCard(card) + ".";
   $("rescan-feeder").hidden = !state.scanner;
   const draft = submitting || !!preparedRescan?.job || photos.length > 0;
   $("rescan-draft").hidden = !draft;

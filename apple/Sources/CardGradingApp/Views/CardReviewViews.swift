@@ -96,7 +96,8 @@ struct ConditionOverview: View {
     @EnvironmentObject private var store: AppStore
     let card: Card
     let isMeasuring: Bool
-    let measure: () -> Void
+    let perform: (GradeAction) -> Void
+    let explain: () -> Void
     let centering: () -> Void
     let inspect: (FindingCategory) -> Void
     let ownGrade: () -> Void
@@ -104,8 +105,14 @@ struct ConditionOverview: View {
     private var hasScan: Bool { !card.frontFile.isEmpty || !card.backFile.isEmpty }
     private var tips: String {
         guard !card.cornersSeen.isEmpty else { return "Check tips" }
-        return "\(card.cornersSeen)/4 front" + (card.cornerWear.isEmpty ? "" : " · \(card.cornerWear) mm max")
+        let canSize = card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil
+        return "\(card.cornersSeen)/4 front" + (card.cornerWear.isEmpty || !canSize ? "" : " · \(card.cornerWear) mm max")
     }
+    private var reason: String {
+        if let review = card.gradeReview { return review.action == "verify" ? review.advice : review.limiter }
+        return card.conditionNote.isEmpty ? "Measure both scans to check the corners, edges and centering." : card.conditionNote
+    }
+
     private var ratios: String {
         let label = [card.centeringLeftRight, card.centeringTopBottom].filter { !$0.isEmpty }.joined(separator: " · ")
         return label.isEmpty ? "Check borders" : label
@@ -117,11 +124,10 @@ struct ConditionOverview: View {
             HStack {
                 Text("Condition").font(.heading)
                 Spacer()
-                Text(confidence == "unrated" ? "Not rated" : "\(confidence.capitalized) confidence")
-                    .font(.note.weight(.medium)).foregroundStyle(AppColors.muted)
+                Button(confidence == "unrated" ? "Not rated ›" : "\(confidence.capitalized) confidence ›", action: explain)
+                    .buttonStyle(.plain).font(.note.weight(.medium)).foregroundStyle(AppColors.accent)
             }
-            Text(card.gradeReview?.limiter ?? (card.conditionNote.isEmpty
-                ? "Measure both scans to check the corners, edges and centering." : card.conditionNote))
+            Text(reason)
                 .font(.reading).fixedSize(horizontal: false, vertical: true)
             if card.gradeReview?.conflict == true && card.review.source == .owner {
                 Text("The AI estimate exceeds the scan limit.").font(.note).foregroundStyle(AppColors.warn)
@@ -133,11 +139,12 @@ struct ConditionOverview: View {
                 area("Surface", "Check under light") { inspect(.surface) }
             }
             HStack(spacing: 8) {
+                if card.gradeReview?.action == "verify" { secondaryAction }
                 if hasScan {
                     Button { inspect(.all) } label: { Text("See findings").frame(maxWidth: .infinity) }
-                        .buttonStyle(.primary)
+                        .buttonStyle(card.gradeReview?.action == "verify" ? AppButtonStyle.tonal : .primary)
                 }
-                secondaryAction
+                if card.gradeReview?.action != "verify" { secondaryAction }
             }
             .controlSize(.small)
             if !store.connectionStatus.isOnline {
@@ -149,11 +156,8 @@ struct ConditionOverview: View {
 
     @ViewBuilder private var secondaryAction: some View {
         let canMeasure = !card.frontFile.isEmpty && store.connectionStatus.isOnline
-        if canMeasure && (card.gradeReview?.action == "measure" || (card.scanGrade.isEmpty && card.conditionNote.isEmpty)) {
-            Button(action: measure) {
-                Text(isMeasuring ? "Measuring…" : "Measure scans").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.tonal).disabled(isMeasuring)
+        if let action = card.gradeAction(expanded: false) {
+            GradeActionButton(action: action, isMeasuring: isMeasuring, perform: perform)
         } else if canMeasure && card.aiGrade.isEmpty && store.state.grader != nil && store.state.grader?.reachable != false {
             let grading = store.aiGradingCardIds.contains(card.cardId)
             Button { Task { await store.aiGradeCard(card.cardId) } } label: {

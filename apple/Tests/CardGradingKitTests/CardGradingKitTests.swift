@@ -656,6 +656,38 @@ struct CardGradingKitTests {
         #expect(ids("#") == ids(""))
     }
 
+    @Test("Grade explanations retain their limiting face, optional measurements and next step offline")
+    func gradeExplanation() throws {
+        func saved(_ action: String) throws -> Card {
+            let json = """
+            {"card_id":"one","batch":"Box","front_file":"f.jpg","back_file":"b.jpg","grade_review":{
+              "level":"low","limiter":"Centering unavailable","warnings":[],"action":"\(action)","advice":"Check both",
+              "edge_status":"pending","edge_ceilings":[],"conflict":false,
+              "explanation":{"basis":"Both limits required","support":"Back checked","outlook":"Try again",
+              "factors":[{"name":"Front centering","limit":null,"binding":false,"detail":"Missing",
+                          "area":"centering","side":"front"},
+                         {"name":"Condition","limit":8,"binding":false,"detail":"Wear",
+                          "area":"corners","side":"back"}]}}}
+            """
+            let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+            return try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        }
+        let card = try saved("verify")
+        let explanation = try #require(card.gradeReview?.explanation)
+        #expect(explanation.factors.map(\.limit) == [nil, 8])
+        #expect(explanation.factors.last?.category == .corners)
+        #expect(explanation.factors.last?.side == "back")
+        #expect(card.gradeAction(expanded: false) == .verify)
+        #expect(card.gradeAction(expanded: true) == .verify)
+        #expect(try saved("measure").gradeAction(expanded: true) == .measure)
+        #expect(try saved("optional").gradeAction(expanded: false) == nil)
+        #expect(try saved("optional").gradeAction(expanded: true) == .rescan)
+        var rescan = try saved("rescan")
+        #expect(rescan.gradeAction(expanded: false) == .rescan)
+        rescan.duplicate = "rescan"
+        #expect(rescan.gradeAction(expanded: true) == .inspect)
+    }
+
     @Test("Grade review survives offline caching and drives the confidence filters")
     func gradeReview() throws {
         let json = """
@@ -669,6 +701,7 @@ struct CardGradingKitTests {
         let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
         #expect(cached.gradeReview?.edgeCeilings == [5, 8, nil])
         #expect(cached.gradeReview?.withinOne == 0.82)
+        #expect(cached.gradeReview?.explanation == nil)
         let old = try JSONDecoder().decode(Card.self, from: Data(#"{"card_id":"old"}"#.utf8))
         #expect(old.gradeReview == nil)
         for filter in [CardFilter.edgeChanges, .gradeConflict, .lowConfidence, .rescanAdvised] {

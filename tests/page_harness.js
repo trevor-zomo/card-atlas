@@ -514,6 +514,20 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
     result.estimate = words(getElementById("review-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
+    run('renderGradeReview(current())');
+    result.evidence = words(getElementById("grade-review"));
+    const inspect = page.inspectArea;
+    result.areas = [];
+    page.inspectArea = (...args) => result.areas.push(args);
+    run(`gradeFactor({front_file:"f"},{name:"Front centering",area:"centering",limit:6,binding:true}).onclick();
+      gradeFactor({front_file:"f",back_file:"b"},{name:"Condition",area:"corners",side:"back",limit:8}).onclick()`);
+    page.inspectArea = inspect;
+    run(`renderCardReview({...current(),grade_review:{action:"verify",advice:"Compare both faces"}});
+      renderAiPanel({...current(),ai_grade:"",grade_review:{action:"verify"}})`);
+    result.verify = words(getElementById("condition-overview"));
+    result.hiddenAI = getElementById("ai-panel").hidden;
+    run('renderGradeReview({...current(),grade_review:{...current().grade_review,explanation:null,limiter:"Legacy limit"}})');
+    result.legacy = words(getElementById("grade-review"));
     run(`renderLadder({review_summary:{source:"ai",grade:9}, scan_grade:"8", price_ungraded:"0.99",
       ladder:[{grade:"8",price:"15.00",net:"-10.99",mark:"judged"},
               {grade:"9",price:"",net:"",mark:""},

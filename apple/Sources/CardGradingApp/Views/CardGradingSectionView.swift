@@ -1,10 +1,36 @@
 import CardGradingKit
 import SwiftUI
 
+struct GradeActionButton: View {
+    @EnvironmentObject private var store: AppStore
+    let action: GradeAction
+    let isMeasuring: Bool
+    let perform: (GradeAction) -> Void
+
+    private var label: String {
+        switch action {
+        case .verify: "Check pair"
+        case .measure: isMeasuring ? "Measuring…" : "Measure scans"
+        case .rescan: "Prepare rescan"
+        case .inspect: "See findings"
+        }
+    }
+
+    var body: some View {
+        Button(label) { perform(action) }
+            .buttonStyle(action == .verify ? AppButtonStyle.primary : .tonal).controlSize(.small)
+            .disabled(action == .rescan ? store.isScanLaneBusy :
+                !store.connectionStatus.isOnline || (action == .measure && isMeasuring))
+    }
+}
+
 struct CardGradeReviewSection: View {
+    @EnvironmentObject private var store: AppStore
+    let card: Card
     let review: GradeReview
-    let range: CardReviewSummary.Interval?
-    let showFindings: (() -> Void)?
+    let isMeasuring: Bool
+    let inspect: (GradeExplanation.Factor) -> Void
+    let perform: (GradeAction) -> Void
 
     private var tone: BadgeTone {
         switch review.level {
@@ -17,6 +43,7 @@ struct CardGradeReviewSection: View {
 
     private var action: String {
         switch review.action {
+        case "verify": "Check the scan pair"
         case "rescan": "Rescan recommended"
         case "optional": "Rescan optional"
         case "measure": "Check saved scans"
@@ -34,6 +61,40 @@ struct CardGradeReviewSection: View {
         .accessibilityElement(children: .combine)
     }
 
+    private func factorRow(_ factor: GradeExplanation.Factor) -> some View {
+        let hasImage = !card.frontFile.isEmpty || (factor.area != "centering" && !card.backFile.isEmpty)
+        let available = hasImage && store.connectionStatus.isOnline
+        return Button {
+            inspect(factor)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(factor.name).font(.item.weight(.semibold))
+                        Spacer(minLength: 4)
+                        Text(factor.limit.map { "Up to \($0)" } ?? "Unknown")
+                            .font(.note.weight(.semibold)).monospacedDigit()
+                    }
+                    Text(factor.detail).font(.note)
+                    if factor.binding {
+                        Text("Sets the scan limit").font(.fine.weight(.semibold)).foregroundStyle(AppColors.accent)
+                    }
+                }
+                .foregroundStyle(AppColors.ink)
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                if available {
+                    Image(systemName: "chevron.right").font(.fine.bold()).foregroundStyle(AppColors.accent)
+                }
+            }
+            .padding(12)
+            .background(factor.binding ? AppColors.accentSoft : AppColors.chipBackground,
+                        in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(!available)
+        .accessibilityHint(available ? "Inspect this area of the scan" : "")
+    }
+
     var body: some View {
         SectionCard(spacing: 10) {
             HStack {
@@ -47,33 +108,44 @@ struct CardGradeReviewSection: View {
                 metric("Front tips", review.frontCorners, corners: true)
                 metric("Back tips", review.backCorners, corners: true)
             }
-            if review.prediction != nil {
-                Text("The AI estimates a grade from the images. The scan checks wear, marks and centering separately. A finding can explain the scan limit, but the model doesn’t report individual deductions.")
-                    .font(.note).foregroundStyle(AppColors.muted)
-            }
-            Text(review.limiter).font(.reading)
-            ForEach(review.warnings, id: \.self) { warning in
-                Text(warning).font(.note).foregroundStyle(AppColors.warn)
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 3) {
+            if let why = review.explanation {
+                Text(why.support).font(.note).foregroundStyle(AppColors.muted)
+                Text(why.basis).font(.reading)
+                ForEach(why.factors) { factor in factorRow(factor) }
+                Text("Would another scan help?").font(.item.weight(.semibold))
+                Text(why.outlook).font(.reading)
+                if review.action == "rescan" || review.action == "optional" {
+                    Text(review.advice).font(.note).foregroundStyle(AppColors.muted)
+                }
+            } else {
+                Text(review.limiter).font(.reading)
+                warnings
+                Divider()
                 Text(action).font(.item.weight(.semibold))
                 Text(review.advice).font(.note).foregroundStyle(AppColors.muted)
             }
-            if let showFindings {
-                Button("See findings", action: showFindings).buttonStyle(.tonal).controlSize(.small)
+            if let step = card.gradeAction(expanded: true) {
+                GradeActionButton(action: step, isMeasuring: isMeasuring, perform: perform)
             }
-            DisclosureGroup("How to read this") {
+            DisclosureGroup("How to read this" + (review.dpi.map { " · \($0.formatted(.number.precision(.fractionLength(0)))) dpi" } ?? "")) {
                 VStack(alignment: .leading, spacing: 8) {
+                    if review.explanation != nil { warnings }
                     Text("Confidence depends on corner visibility, resolution and how much the result changes when a feed edge is excluded."
                         + (review.prediction == nil ? "" : " It also accounts for how widely the model spreads its predictions."))
-                    if let range {
+                    if let range = card.review.interval {
                         Text(range.label + ". This is the narrowest range around the estimate containing at least 80% of the model’s probability. Actual grades can fall outside it.")
                     }
                 }
                 .foregroundStyle(AppColors.muted)
             }
             .font(.note)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var warnings: some View {
+        ForEach(review.warnings, id: \.self) { warning in
+            Text(warning).font(.note).foregroundStyle(AppColors.warn)
         }
     }
 }
@@ -302,7 +374,7 @@ struct CardAIGradeSectionView: View {
                 }
                 .buttonStyle(.tonal)
                 .controlSize(.small)
-                .disabled(!canGrade || grading)
+                .disabled(!canGrade || grading || card.gradeReview?.action == "verify")
             }
 
             if let grade = card.aiGradeNumber {

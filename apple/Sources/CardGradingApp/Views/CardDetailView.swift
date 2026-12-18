@@ -349,10 +349,31 @@ struct CardDetailView: View {
     }
 
     private func inspect(_ category: FindingCategory) {
+        inspect(category, preferred: category == .all ? activeStageSide : "front")
+    }
+
+    private func inspect(_ category: FindingCategory, preferred: String) {
         guard let card else { return }
-        let preferred = category == .all ? activeStageSide : "front"
         let side = card.frontFile.isEmpty ? "back" : card.backFile.isEmpty ? "front" : preferred
         findingTarget = FindingTarget(cardID: card.cardId, side: side, category: category)
+    }
+
+    private func showCentering(proxy: ScrollViewProxy) {
+        if inspectGeometry?.measured == true {
+            activeStageSide = "front"
+            stageMode = .centering
+            reveal(.image, proxy: proxy)
+        } else { reveal(.centering, proxy: proxy) }
+    }
+
+    private func performGradeAction(_ action: GradeAction) {
+        guard let card else { return }
+        switch action {
+        case .verify: collectionPage = .repairs(cardID: card.cardId)
+        case .measure: measureCard(card.cardId)
+        case .rescan: preparingRescan = true
+        case .inspect: inspect(.all)
+        }
     }
 
     private func reviewContent(_ card: Card, proxy: ScrollViewProxy) -> some View {
@@ -384,12 +405,19 @@ struct CardDetailView: View {
                 })
             }
             SectionCard(padding: 16, spacing: 14) {
-                DisclosureGroup("Grade details and confidence", isExpanded: $expandedGrade) {
+                DisclosureGroup("Grade evidence and confidence", isExpanded: $expandedGrade) {
                     if let review = card.gradeReview {
-                        CardGradeReviewSection(review: review, range: card.review.interval,
-                            showFindings: card.frontFile.isEmpty && card.backFile.isEmpty ? nil : { inspect(.all) })
+                        CardGradeReviewSection(card: card, review: review, isMeasuring: isMeasuring, inspect: { factor in
+                            if factor.area == "centering" {
+                                showCentering(proxy: proxy)
+                            } else {
+                                inspect(factor.category, preferred: factor.side.isEmpty ? activeStageSide : factor.side)
+                            }
+                        }, perform: performGradeAction)
                     }
-                    CardAIGradeSectionView(card: card)
+                    if card.gradeReview?.action != "verify" || card.hasAIGrade {
+                        CardAIGradeSectionView(card: card)
+                    }
                 }.id(Destination.explanation)
                 Divider()
                 DisclosureGroup("All prices and grading fees", isExpanded: $expandedPrices) {
@@ -429,14 +457,9 @@ struct CardDetailView: View {
         VStack(spacing: 14) {
             CardReviewOverview(card: card, explain: { reveal(.explanation, proxy: proxy) },
                                showPrices: { reveal(.prices, proxy: proxy) })
-            ConditionOverview(card: card, isMeasuring: isMeasuring, measure: { measureCard(card.cardId) },
-                centering: {
-                    if inspectGeometry?.measured == true {
-                        activeStageSide = "front"
-                        stageMode = .centering
-                        reveal(.image, proxy: proxy)
-                    } else { reveal(.centering, proxy: proxy) }
-                }, inspect: inspect, ownGrade: { reveal(.owner, proxy: proxy) })
+            ConditionOverview(card: card, isMeasuring: isMeasuring, perform: performGradeAction,
+                explain: { reveal(.explanation, proxy: proxy) }, centering: { showCentering(proxy: proxy) },
+                inspect: inspect, ownGrade: { reveal(.owner, proxy: proxy) })
         }
     }
 

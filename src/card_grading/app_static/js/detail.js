@@ -653,7 +653,8 @@ function renderGradeReview(card) {
   panel.replaceChildren();
   if (!r) return;
   const label = { high: "High", moderate: "Moderate", low: "Low", unrated: "Unrated" }[r.level];
-  const action = { rescan: "Rescan recommended", optional: "Rescan optional",
+  const why = r.explanation;
+  const action = { verify: "Check the scan pair", rescan: "Rescan recommended", optional: "Rescan optional",
     inspect: "Inspect in hand", measure: "Check saved scans" }[r.action];
   const metric = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value ?? "—"));
   const count = n => n == null ? "—" : n + "/4";
@@ -663,34 +664,36 @@ function renderGradeReview(card) {
   const evidence = h("dl", { className: "review-metrics" },
     metric("AI estimate", r.prediction), metric("Scan limit", r.ceiling),
     metric("Front tips", count(r.front_corners)), metric("Back tips", count(r.back_corners)));
-  const limits = h("div", { className: "review-limits" }, h("div", {}, r.limiter),
-    ...r.warnings.map(text => h("div", { className: "review-warning" }, text)));
+  const warnings = r.warnings.map(text => h("div", { className: "review-warning" }, text));
   const range = modelRangeText(card.review_summary?.interval);
   const detail = h("details", { className: "review-detail" },
     h("summary", {}, "How to read this" + (r.dpi ? " · " + Math.round(r.dpi) + " dpi" : "")),
     h("p", {}, "Confidence depends on how many corners are visible, scan resolution and how much the result changes when a feed edge is excluded." +
         (r.prediction == null ? " No AI estimate is available." : " It also accounts for how widely the model spreads its predictions.")),
     range && h("p", {}, range + ". This is the narrowest range around the estimate containing at least 80% of the model’s probability. Actual grades can fall outside it."),
-    card.condition_note ? h("p", {}, card.condition_note) : null);
+    why ? warnings : null,
+    card.condition_note && (!why || r.dpi) ? h("p", {}, card.condition_note) : null);
   const next = h("div", { className: "review-next" },
-    h("div", {}, h("b", {}, action), h("div", {}, r.advice)));
-  if (card.front_file && r.action === "measure") {
-    next.append(h("button", { type: "button", className: "small", onclick: async event => {
-      const btn = event.currentTarget;
-      btn.disabled = true;
-      try { await remeasureCard(); } finally { btn.disabled = false; }
-    } }, "Re-measure"));
-  } else if (card.front_file && (r.edge_status === "sensitive" || r.conflict || r.action === "rescan")) {
-    next.append(reviewButton("See findings", () => inspectArea("findings")));
+    h("div", {}, h("b", {}, why ? "Would another scan help?" : action),
+      h("div", {}, why?.outlook || r.advice),
+      why && (r.action === "rescan" || r.action === "optional") && h("p", {className: "grade-tip"}, r.advice)));
+  const button = gradeActionButton(card, true);
+  if (button) next.append(button);
+  else if (card.front_file) next.append(reviewButton("See findings", () => inspectArea("findings")));
+  panel.append(heading, evidence);
+  if (why) {
+    panel.append(h("p", {className: "grade-support"}, why.support),
+      h("p", {className: "grade-basis"}, why.basis),
+      h("div", {className: "grade-factors"}, ...why.factors.map(factor => gradeFactor(card, factor))));
+  } else {
+    panel.append(h("div", {className: "review-limits"}, r.limiter, ...warnings));
   }
-  panel.append(heading, evidence,
-    h("p", {className: "review-note"}, r.prediction == null
-      ? "The scan limit comes from measurable wear, marks and centering. Check the surface under angled light."
-      : "The AI estimates a grade from the images. The scan checks wear, marks and centering separately. A marked area can explain the scan limit, but the model doesn’t report individual deductions."),
-    limits, next, detail);
+  panel.append(next, detail);
 }
 
 function renderAiPanel(card) {
+  const checkPair = card.grade_review?.action === "verify";
+  $("ai-panel").hidden = checkPair && !card.ai_grade;
   const probs = card.ai_prob_map && Object.keys(card.ai_prob_map).length ? card.ai_prob_map : null;
   const hasAi = !!card.ai_grade && !!probs;
   const head = h("div", { className: "icard-head" },
@@ -701,7 +704,7 @@ function renderAiPanel(card) {
       id: "aigrade-card",
       className: hasAi ? "small" : "small primary",
       type: "button",
-      disabled: aiGradingCard || !card.front_file,
+      disabled: aiGradingCard || !card.front_file || checkPair,
       onclick: aiGradeCurrentCard
     }, aiGradingCard ? "Grading \u2026" : hasAi ? "Grade again" : "Grade this card"));
 
