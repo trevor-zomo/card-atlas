@@ -1,3 +1,4 @@
+import base64
 import csv
 import os
 import threading
@@ -504,6 +505,34 @@ def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
         path.unlink()
     rows = capture.import_folder(folder, library, "gap03")
     assert [row["note"] for row in rows] == ["", "no back image"]
+
+
+def test_remote_folder_checks_odd_sequences_before_and_after_queuing(tmp_path, monkeypatch):
+    from card_grading import app, capture_quality
+
+    library = tmp_path / "library"
+    api = app.CardApp(library)
+    monkeypatch.setattr(api, "start", lambda name, work, **kw: work(app.Job(name, **kw)))
+    monkeypatch.setattr(api, "_go_on", lambda: None)
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("unexpected scanner call"))
+    pages = [base64.b64encode(capture_quality.jpeg(side, dpi=(300, 300))).decode()
+             for number in range(4) for side in (photo_card(number), print_card())]
+    del pages[3]
+    cards = [{"front": p[0], "back": p[1] if len(p) > 1 else None}
+             for p in (pages[i:i + 2] for i in range(0, len(pages), 2))]
+    payload = {"cards": cards, "scan_pairing": "alternating", "batch": "duplex", "check_before_add": True}
+    checked = capture_quality.check(api, payload)
+    assert [any(w["code"] == "pair" for w in i["issues"]) for i in checked["items"]] == [False, True, True, True]
+    api.upload_cards(payload, scan_folder=True)
+    rows = app.read_catalogue(library)[1]
+    assert [capture_quality.pair_flagged(r) for r in rows] == [False, True, True, True]
+    assert all(r["scan_pairing"] == "alternating" for r in rows)
+    api.upload_cards(payload | {"scan_pairing": "named", "check_before_add": False}, scan_folder=True)
+    rows = app.read_catalogue(library)[1]
+    assert not any(capture_quality.pair_flagged(r) for r in rows[4:])
+    api.upload_cards(payload | {"scan_pairing": "split_odd", "cards": cards[:2]}, scan_folder=True)
+    rows = app.read_catalogue(library)[1]
+    assert all(capture_quality.pair_flagged(r) for r in rows[8:])
 
 
 def test_a_card_with_narrow_borders_keeps_them(monkeypatch):

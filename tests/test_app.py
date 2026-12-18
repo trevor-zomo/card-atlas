@@ -1319,6 +1319,34 @@ def _encode_card(color):
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def test_remote_scan_sizes_require_valid_calibration_and_untouched_faces(server, library):
+    from card_grading import match_evidence
+
+    def mini(dpi):
+        buf = io.BytesIO()
+        make_card((160, 60, 40), size=(675, 938)).save(buf, "JPEG", dpi=dpi)
+        return base64.b64encode(buf.getvalue()).decode()
+
+    face, skew, small = mini((300, 300)), mini((300, 150)), mini((72, 72))
+    pair = {"front": face, "back": face}
+    payload = {"batch": "remote", "scan_pairing": "named", "upload_id": "folder-test",
+               "cards": [pair, pair | {"replacement": True}, {"front": skew, "back": small}]}
+    route = server + "/api/upload/scans"
+    assert call(server + "/api/upload", payload)[0] == 400
+    assert call(route, payload | {"scan_pairing": "bad"})[0] == 400
+    assert call(route, payload | {"scan_pairing": "fronts", "single_sided": True})[0] == 400
+    assert call(route, payload | {"scan_pairing": "alternating", "cards": [{"front": face}, pair]})[0] == 400
+    assert call(route, payload)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    assert call(route, payload)[1]["already_added"]
+    assert call(server + "/api/upload", {"batch": "camera", "cards": [pair]})[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    rows = [r for r in app.read_catalogue(library)[1] if r["batch"] in {"remote", "camera"}]
+    assert [r["capture_source"] for r in rows] == ["scanner", "photo", "scanner", "photo"]
+    assert [match_evidence.scan_size(library, r) for r in rows] == ["mini", "", "", ""]
+    assert not rows[2]["dpi"] and not rows[2]["card_size"]
+
+
 def test_ping_and_upload_cards(server, library):
     status, ping = call(server + "/api/ping")
     assert status == 200

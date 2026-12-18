@@ -368,6 +368,7 @@ struct UploadAnswerTests {
     private final class Answers: URLProtocol, @unchecked Sendable {
         nonisolated(unsafe) static var answer: (status: Int, body: String) = (200, "{}")
         nonisolated(unsafe) static var lastBody: [String: Any] = [:]
+        nonisolated(unsafe) static var lastPath = ""
 
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -381,6 +382,7 @@ struct UploadAnswerTests {
                 client?.urlProtocolDidFinishLoading(self)
                 return
             }
+            Self.lastPath = request.url?.path ?? ""
             if let stream = request.httpBodyStream {
                 stream.open()
                 var data = Data()
@@ -436,7 +438,11 @@ struct UploadAnswerTests {
         _ = try await client().upload(chosen, items: items)
         #expect(Answers.lastBody["preserve_sides"] as? Bool == true)
         let sent = try #require(Answers.lastBody["cards"] as? [[String: Any]])
-        #expect(sent.count == 1 && Set(sent[0].keys) == ["front"])
+        #expect(sent.count == 1 && Set(sent[0].keys) == ["front"] && Answers.lastPath == "/api/upload")
+        var folder = capture
+        folder.scanPairing = .fronts
+        _ = try await client().upload(folder, items: items)
+        #expect(Answers.lastPath == "/api/upload/scans" && Answers.lastBody["scan_pairing"] as? String == "fronts")
 
         Answers.answer = (200, """
         {"already_added": true, "upload_id": "3F2504E0-4F89-11D3-9A0C-0305E82C3301", "batch": "box04", "cards": 1,

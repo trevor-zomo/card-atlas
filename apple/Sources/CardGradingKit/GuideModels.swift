@@ -152,6 +152,13 @@ public struct CardUploadItem: Encodable, Sendable {
     public var front: String
     public var back: String?
 
+    public var replacement: Bool?
+
+    init(_ card: CapturedCard) {
+        self.init(frontJPEG: card.front, backJPEG: card.back)
+        replacement = card.replacement
+    }
+
     public init(frontJPEG: Data, backJPEG: Data? = nil) {
         self.front = frontJPEG.base64EncodedString()
         self.back = backJPEG?.base64EncodedString()

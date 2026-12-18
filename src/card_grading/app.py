@@ -443,7 +443,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "auth_required": auth_required,
         }
 
-    def upload_cards(self, options: dict) -> dict:
+    def upload_cards(self, options: dict, *, scan_folder: bool = False) -> dict:
         """Import base64-encoded front/back card images from a browser or native app.
 
         With an ``upload_id`` (a name that the sender gave this upload), the upload is taken in
@@ -480,6 +480,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if len(raw_cards) > MAX_UPLOAD_CARDS:
             raise ApiError(f"cards: at most {MAX_UPLOAD_CARDS} cards per upload")
 
+        pairing = capture_quality.scan_pairing(options, raw_cards) if scan_folder else ""
+        if not scan_folder and "scan_pairing" in options:
+            raise ApiError("Use the scan folder upload for scanner pages.")
+        if scan_folder and bool(options.get("single_sided")) != (pairing == "fronts"):
+            raise ApiError("Check the fronts-only setting for the selected scan folder.")
+
         rescan = rescan_center.prepare(self.library, options)
         if rescan and rescan.get("rescan_target") and len(raw_cards) != 1:
             raise ApiError("Upload only the selected card for a prepared rescan.")
@@ -503,15 +509,26 @@ class CardApp(CardOpsMixin, PipelineMixin):
             job.say(f"Importing {cards_of(len(decoded))} uploaded to {batch} ...")
             with tempfile.TemporaryDirectory() as temporary:
                 folder = Path(temporary)
+                pages = []
                 for idx, (front_bytes, back_bytes) in enumerate(decoded, start=1):
-                    (folder / f"card_{idx:04d}.jpg").write_bytes(front_bytes)
+                    front = folder / f"card_{idx:04d}.jpg"
+                    front.write_bytes(front_bytes)
+                    back = None
                     if back_bytes is not None and not single_sided:
-                        (folder / f"card_{idx:04d}_b.jpg").write_bytes(back_bytes)
-                rows = capture.import_folder(
-                    folder, self.library, batch, single_sided=single_sided, upload_id=upload_id,
-                    preserve_sides=options.get("preserve_sides") is True, rescan=rescan, photo=True,
-                    stop_event=job.stop, on_check=capture_quality.load_review(self, job, options),
-                    on_progress=lambda done, total, _: self._cropping(job, done, total))
+                        back = folder / f"card_{idx:04d}_b.jpg"
+                        back.write_bytes(back_bytes)
+                    if scan_folder:
+                        replaced = raw_cards[idx - 1].get("replacement", False)
+                        pages.append(capture.CardScan(front, back, pairing, replaced))
+                common = dict(upload_id=upload_id, rescan=rescan, stop_event=job.stop,
+                              on_check=capture_quality.load_review(self, job, options),
+                              on_progress=lambda done, total, _: self._cropping(job, done, total))
+                if scan_folder:
+                    rows = capture.import_cards(pages, self.library, batch, **common,
+                                                odd_pages=pairing == "alternating" and pages[-1].back is None)
+                else:
+                    rows = capture.import_folder(folder, self.library, batch, single_sided=single_sided, **common,
+                                                 preserve_sides=options.get("preserve_sides") is True, photo=True)
             if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
                 return "Already added"
             if upload_id and rows:

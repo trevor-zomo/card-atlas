@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import capture, duplicates, identity_drafts, match_evidence
+from card_grading import capture, duplicates, identity_drafts, match_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
 
 PAIR = "The two sides may not belong together. Check the names and number on the physical card."
@@ -50,8 +50,8 @@ def decode_image(encoded: object, label: str) -> bytes:
     try:
         with Image.open(io.BytesIO(raw)) as img:
             normalized = ImageOps.exif_transpose(img).convert("RGB")
-            dpi = img.info.get("dpi")
-            return jpeg(normalized, dpi=dpi)
+            dpi = scans.stated_dpi(img)
+            return jpeg(normalized, dpi=(dpi, dpi) if dpi else None)
     except Image.DecompressionBombError as error:
         raise ApiError(f"The {label} is too large to open. Choose a smaller image.") from error
     except (OSError, ValueError) as error:
@@ -235,12 +235,28 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
     return issues
 
 
+def scan_pairing(options: dict, cards: list) -> str:
+    """Validate the folder layout, keeping the camera contract separate."""
+    pairing = options.get("scan_pairing")
+    if pairing not in ("alternating", "named", "fronts", "split_odd") or options.get("preserve_sides"):
+        raise ApiError("Choose a scan folder with alternating pages, named backs or fronts only.")
+    if not all(isinstance(card, dict) and isinstance(card.get("replacement", False), bool) for card in cards):
+        raise ApiError("Check the files in this scan folder.")
+    if pairing == "fronts" and any(card.get("back") for card in cards):
+        raise ApiError("A fronts-only folder cannot include backs.")
+    if pairing in ("alternating", "split_odd") and any(not card.get("back") for card in cards[:-1]):
+        raise ApiError("A page is missing from the middle of the sequence. Check the scan folder.")
+    return pairing
+
+
 def check(app, options: dict) -> dict:
     """Check unsaved photos locally. Never ask a remote model to read them."""
     cards = options.get("cards")
     if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_UPLOAD_CARDS:
         raise ApiError(f"Choose between 1 and {MAX_UPLOAD_CARDS} cards.")
     known = index(app.library, read_catalogue(app.library)[1])
+    pairing = scan_pairing(options, cards) if "scan_pairing" in options else ""
+    scores = []
     results = []
     for number, card in enumerate(cards, 1):
         if not isinstance(card, dict):
@@ -249,9 +265,18 @@ def check(app, options: dict) -> dict:
         for side in SIDES:
             if side == "front" or card.get(side):
                 images[side], notes[side] = photo(card.get(side), f"card {number} {side}")
+        if pairing == "alternating" and not cards[-1].get("back"):
+            scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
                              expected=options.get("rescan_target") or "", number=number)
         results.append({"index": number, "issues": flags})
+    start = 0 if pairing == "split_odd" else None
+    if scores:
+        start = capture._mispaired_from([b - a if b is not None and a is not None else None for a, b in scores], scores)
+    if start is not None:
+        for result in results[start:]:
+            if not any(w["code"] == "pair" for w in result["issues"]):
+                result["issues"].append(issue("pair", advice="A page may be missing. Check the scan order."))
     return {"items": results}
 
 

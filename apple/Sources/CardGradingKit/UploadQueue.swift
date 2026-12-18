@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 public struct QueuedCard: Codable, Sendable, Equatable {
     public var front: String
     public var back: String?
+    public var replacement: Bool?
 
     public init(front: String, back: String? = nil) {
         self.front = front
@@ -66,6 +67,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     public var destination: CaptureDestination?
     /// Set only for sides explicitly chosen by the collector. Older captures omit this flag.
     public var preserveSides: Bool?
+    public var scanPairing: ScanPairing?
     public var takenAt: Date
     public var cards: [QueuedCard]
     /// How large its photos are together, in bytes.
@@ -105,12 +107,16 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
 
 /// A photographed card as it is handed to the queue: its front and, when it has one, its back, as JPEG.
 public struct CapturedCard: Sendable {
-    public var front: Data
-    public var back: Data?
+    public var front: Data { didSet { if scanPairing != nil { replacement = true } } }
+    public var back: Data? { didSet { if scanPairing != nil { replacement = true } } }
+    public internal(set) var scanPairing: ScanPairing?
+    /// Replacing either side in photo review invalidates physical size evidence for the pair.
+    var replacement: Bool?
 
-    public init(front: Data, back: Data? = nil) {
+    public init(front: Data, back: Data? = nil, scanPairing: ScanPairing? = nil) {
         self.front = front
         self.back = back
+        self.scanPairing = scanPairing
     }
 }
 
@@ -172,7 +178,10 @@ public actor UploadQueue {
             let reducedBack = back.flatMap(reducedJPEG)
             guard back == nil || reducedBack != nil,
                   requestBytes(of: front) + requestBytes(of: reducedBack) + 32 <= mostRequestBytes else { return [] }
-            ready.append(CapturedCard(front: front, back: reducedBack))
+            var resized = card
+            resized.front = front
+            resized.back = reducedBack
+            ready.append(resized)
         }
         return storageParts(of: ready, singleSided: singleSided)
     }
@@ -213,6 +222,11 @@ public actor UploadQueue {
             size += needed
         }
         if !part.isEmpty { parts.append(part) }
+        if parts.count > 1, cards.first?.scanPairing == .alternating, cards.last?.back == nil {
+            for index in parts.indices {
+                for item in parts[index].indices { parts[index][item].scanPairing = .splitOdd }
+            }
+        }
         return parts
     }
 
@@ -255,6 +269,11 @@ public actor UploadQueue {
         takenAt: Date = Date()
     ) throws -> [QueuedCapture] {
         guard !cards.isEmpty else { throw UploadQueueError.nothingToKeep }
+        let pairing = cards[0].scanPairing
+        guard cards.allSatisfy({ $0.scanPairing == pairing }),
+              pairing == nil || (singleSided == (pairing == .fronts) && preserveSides != true) else {
+            throw UploadQueueError.couldNotKeep("Check the folder layout and try again.")
+        }
         if let rescanTarget, !secondLook || cards.count != 1 || batch != rescanTarget.batch {
             throw UploadQueueError.invalidTarget
         }
@@ -281,14 +300,17 @@ public actor UploadQueue {
                         bytes += photo.count
                         back = name
                     }
-                    files.append(QueuedCard(front: front, back: back))
+                    var stored = QueuedCard(front: front, back: back)
+                    stored.replacement = card.replacement
+                    files.append(stored)
                 }
                 // the parts of one capture keep their order: each is a moment later than the one before
-                let capture = QueuedCapture(
+                var capture = QueuedCapture(
                     id: id, batch: batch, singleSided: singleSided, secondLook: secondLook,
                     rescanTarget: rescanTarget, destination: destination,
                     preserveSides: preserveSides, takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
                 )
+                capture.scanPairing = part.first?.scanPairing
                 try write(capture, in: saving)
                 // only a capture that is whole gets its name
                 try FileManager.default.moveItem(at: saving, to: folder.appendingPathComponent(id, isDirectory: true))
@@ -353,11 +375,13 @@ public actor UploadQueue {
                 guard let photo = photo(of: capture.id, file: file) else { return nil }
                 back = photo
             }
-            originals.append(CapturedCard(front: front, back: back))
+            var original = CapturedCard(front: front, back: back, scanPairing: capture.scanPairing)
+            original.replacement = card.replacement
+            originals.append(original)
         }
         let ready = Self.parts(of: originals, singleSided: capture.singleSided)
         guard ready.count == 1, ready[0].count == capture.cards.count else { return nil }
-        return ready[0].map { CardUploadItem(frontJPEG: $0.front, backJPEG: $0.back) }
+        return ready[0].map(CardUploadItem.init)
     }
 }
 
@@ -453,6 +477,11 @@ public enum UploadQueueRunner {
                     switch error {
                     case .networkError(let reason):
                         return .unreachable(reason)
+                    case .httpError(404, _) where capture.scanPairing != nil:
+                        let reason = "Update the server to import scan folders, then retry. The scans are saved here."
+                        await queue.setFailure(capture.id, reason)
+                        await report(.failed(capture, reason))
+                        break sending
                     case .httpError(409, let reason):
                         return .busy(reason)
                     case .httpError(401, let reason), .httpError(403, let reason):

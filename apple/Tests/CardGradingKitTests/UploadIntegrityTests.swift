@@ -63,15 +63,42 @@ struct UploadIntegrityTests {
             #expect(error.localizedDescription.contains(back.lastPathComponent))
         }
         let fronts = try ScanFolder.read(folder, singleSided: true)
-        #expect(fronts.count == 2 && fronts.allSatisfy { $0.back == nil })
+        #expect(fronts.count == 2 && fronts.allSatisfy { $0.back == nil && $0.scanPairing == .fronts })
         try encodedImage(.png).write(to: back)
         let cards = try ScanFolder.read(folder, singleSided: false)
         try #require(cards.count == 2)
+        #expect(cards.allSatisfy { $0.scanPairing == .named })
         #expect(cards[0].front == jpeg)
         #expect(cards[1].back == nil)
         let converted = try #require(cards[0].back)
         let source = try #require(CGImageSourceCreateWithData(converted as CFData, nil))
         #expect(CGImageSourceGetType(source) as String? == UTType.jpeg.identifier)
+    }
+
+    @Test func alternatingScansSurviveReviewRelaunchAndChunking() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let jpeg = try encodedImage()
+        for i in 1...3 { try jpeg.write(to: folder.appendingPathComponent("page\(i).jpg")) }
+        var cards = try ScanFolder.read(folder, singleSided: false)
+        #expect(cards.count == 2 && cards.allSatisfy { $0.scanPairing == .alternating })
+        #expect(cards[1].back == nil)
+        cards[0].back = try encodedImage()
+        let location = folder.appendingPathComponent("queue")
+        let saved = try await UploadQueue(directory: location).add(batch: "A", cards: cards,
+                                                                   singleSided: false, secondLook: false)
+        let queue = UploadQueue(directory: location)
+        let restored = await queue.captures()
+        #expect(restored == saved && restored[0].scanPairing == .alternating)
+        let items = try #require(await queue.uploadItems(for: restored[0]))
+        #expect(items[0].replacement == true && items[1].replacement == nil)
+        let pair = CapturedCard(front: jpeg, back: jpeg, scanPairing: .alternating)
+        let long = Array(repeating: pair, count: UploadQueue.mostCards)
+        let split = try await queue.add(batch: "B", cards: long + [cards[1]], singleSided: false, secondLook: false)
+        #expect(split.count == 2 && split.allSatisfy { $0.scanPairing == .splitOdd })
+        let even = UploadQueue.parts(of: long + [pair], singleSided: false)
+        #expect(even.count == 2 && even.allSatisfy { $0.first?.scanPairing == .alternating })
     }
 
     @Test func oversizedValidJPEGIsReducedOnlyForSending() async throws {

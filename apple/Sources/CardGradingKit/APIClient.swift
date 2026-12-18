@@ -679,7 +679,8 @@ public struct APIClient: Sendable {
         preserveSides: Bool? = nil,
         uploadId: String,
         target: RescanTarget? = nil,
-        destination: CaptureDestination? = nil
+        destination: CaptureDestination? = nil,
+        scanPairing: ScanPairing? = nil
     ) async throws -> UploadAnswer {
         struct UploadBody: Encodable {
             let batch: String
@@ -688,6 +689,7 @@ public struct APIClient: Sendable {
             let single_sided: Bool
             let second_look: Bool
             let preserve_sides: Bool?
+            let scan_pairing: ScanPairing?
             let upload_id: String
             let library_key: String?
             let rescan_target: String?
@@ -723,13 +725,14 @@ public struct APIClient: Sendable {
         }
         try await checkTarget(target, batch: batch, secondLook: secondLook, destination: destination)
         let answer: Answer = try await sendEncodable(
-            path: "/api/upload",
+            path: scanPairing == nil ? "/api/upload" : "/api/upload/scans",
             body: UploadBody(
                 batch: batch,
                 cards: cards,
                 single_sided: singleSided,
                 second_look: secondLook,
                 preserve_sides: preserveSides,
+                scan_pairing: scanPairing,
                 upload_id: uploadId,
                 library_key: destination?.key,
                 rescan_target: target?.cardID,
@@ -922,10 +925,11 @@ extension APIClient {
                             target: RescanTarget? = nil) async throws -> CaptureReport {
         struct Check: Encodable {
             let cards: [CardUploadItem]
+            let scan_pairing: ScanPairing?
             let second_look: Bool
             let rescan_target: String?
         }
-        let body = Check(cards: cards.map { CardUploadItem(frontJPEG: $0.front, backJPEG: $0.back) },
+        let body = Check(cards: cards.map(CardUploadItem.init), scan_pairing: cards.first?.scanPairing,
                          second_look: secondLook, rescan_target: target?.cardID)
         return try await sendEncodable(path: "/api/capture/check", body: body, timeout: 60)
     }
@@ -951,7 +955,8 @@ extension APIClient: UploadTransport {
             preserveSides: capture.preserveSides,
             uploadId: capture.id,
             target: capture.rescanTarget,
-            destination: destination
+            destination: destination,
+            scanPairing: capture.scanPairing
         )
     }
 

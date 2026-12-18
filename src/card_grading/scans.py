@@ -199,9 +199,15 @@ def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrai
 def stated_dpi(image: Image.Image) -> float | None:
     """The resolution an image file states, or ``None`` when it states none that can be trusted."""
     raw = image.info.get("dpi")
-    dpi = raw[0] if isinstance(raw, (tuple, list)) and raw else (None if isinstance(raw, (tuple, list)) else raw)
-    # a resolution of 72 or 96 is what software writes when it does not know: no use as a size check
-    return float(dpi) if dpi and float(dpi) >= 150 else None
+    # Both axes must agree. A JPEG's default 72/96 dpi or a nonsquare pixel
+    # density is not a calibration, even if one axis looks plausible.
+    if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+        return None
+    try:
+        x, y = map(float, raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return x if 150 <= x <= 2400 and 150 <= y <= 2400 and abs(y / x - 1) <= 0.01 else None
 
 
 def split_scan(image: Image.Image) -> tuple[list[Image.Image], int]:

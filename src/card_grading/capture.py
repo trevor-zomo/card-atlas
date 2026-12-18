@@ -173,6 +173,8 @@ class CardScan:
 
     front: Path
     back: Path | None
+    pairing: str = ""
+    replacement: bool = False
 
 
 def _natural_key(path: Path) -> list:
@@ -1148,6 +1150,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     ]
     margins = [s1 - s0 if s0 is not None and s1 is not None else None for s0, s1 in scores]
     mispaired = _mispaired_from(margins, scores) if odd_pages else None
+    # A missing page may precede a network chunk boundary. No individual part
+    # can establish which pairs are safe, so hold them all for physical review.
+    split_odd = bool(card_scans and card_scans[0].pairing == "split_odd")
+    if split_odd:
+        mispaired = 0
     swaps = [False] * len(loaded) if preserve_sides else backs_first(margins)
     checks = on_check(loaded, swaps, mispaired) if on_check else {}
 
@@ -1199,7 +1206,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     cut_off = True
                 elif note:
                     notes.append(f"{side}: {note}")
-            if mispaired is not None and index >= mispaired:
+            if not split_odd and mispaired is not None and index >= mispaired:
                 notes.append(f"{MISSING_PAGE}: from this card on, the front and the back "
                              "may be of different cards")
             # a card whose leading edge the scan may not show is no card to look at: it is read like any other
@@ -1213,7 +1220,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 row["capture_checks"] = json.dumps([{"code": w["code"], "side": w["side"]} for w in issues])
                 if any(w["code"] == "pair" for w in issues):
                     row["identify_note"] = "Check that both scans belong to the same card before identifying it."
-            if photo:
+            if pairing := card_scans[index].pairing:
+                row.update(capture_source="scanner", scan_pairing=pairing)
+            if photo or card_scans[index].replacement:
                 # A camera's JPEG resolution is a print preference, not a physical measurement.
                 row.update(capture_source="photo", card_size="")
             if rescan:

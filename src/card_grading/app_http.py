@@ -81,6 +81,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+             "/api/upload/scans": lambda options: app.upload_cards(options, scan_folder=True),
              "/api/activity/undo": lambda options: activity.undo(app, options),
              "/api/grading": lambda options: specimens.record(app, options),
              "/api/capture/check": lambda options: capture_quality.check(app, options),
@@ -316,7 +317,8 @@ def make_handler(app: CardApp, check_host: bool = True,
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
                 path = urllib.parse.urlsplit(self.path).path
-                images = ("/api/upload", "/api/capture/check", "/api/repairs/preview", "/api/repairs/apply")
+                images = ("/api/upload", "/api/upload/scans", "/api/capture/check",
+                          "/api/repairs/preview", "/api/repairs/apply")
                 limit = MAX_UPLOAD_BYTES if path in images else MAX_REQUEST_BYTES
                 length = int(self.headers.get("Content-Length") or 0)
                 if not 0 <= length <= limit:

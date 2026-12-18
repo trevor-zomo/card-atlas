@@ -15,6 +15,10 @@ enum LocalCaptureQuality {
         var seen = [SHA256.Digest: Int]()
         let entries = cards.enumerated().map { index, card in
             var issues = inspect(card.front, side: "front")
+            if card.scanPairing == .alternating && card.back == nil {
+                issues.append(CaptureIssue(code: "pair", side: "", title: "Unpaired page",
+                    advice: "Check the page order. A missing scan could shift later pairs.", cardID: ""))
+            }
             if let back = card.back {
                 issues += inspect(back, side: "back")
                 if card.front == back {
