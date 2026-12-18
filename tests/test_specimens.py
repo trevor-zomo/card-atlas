@@ -132,6 +132,9 @@ def test_scanner_reference_matches_only_confirmed_frozen_copy(api, tmp_path):
 
     initial = working("first")
     assert initial["second_scan_reference"] == "c1" and not initial["independent_grade"]
+    assert (tmp_path / "first/excluded_captures.csv").read_text().splitlines() == ["card_id", "c0", "c1"]
+    (api.library / "images/c1_front.jpg").write_bytes((api.library / "images/c0_front.jpg").read_bytes())
+    assert not working("reused-face")["second_scan_reference"]
     result = specimens.record(api, returned(submit(api)))
     answer = working("verified")
     assert answer["independent_grade"] == "8" and answer["evaluation_status"] == "eligible"
@@ -140,6 +143,7 @@ def test_scanner_reference_matches_only_confirmed_frozen_copy(api, tmp_path):
     (api.library / card["front_file"]).write_bytes(b"changed")
     changed = working("changed")
     assert changed["match_status"] == "check_scans" and not changed["independent_grade"]
+    assert changed["check_fields"] == "front"
     assert data == (folder / "pending.jsonl").read_bytes()
     with pytest.raises(ValueError):
         working("pilot/output")
