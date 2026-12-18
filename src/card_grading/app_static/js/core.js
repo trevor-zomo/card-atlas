@@ -154,7 +154,7 @@ async function api(path, body, method) {
     response = await fetch(path, opts);
   }
   const data = await response.json().catch(() => ({ error: response.statusText }));
-  if (!response.ok) throw new Error(data && data.error || response.statusText);
+  if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
   return data;
 }
 function toast(text) {

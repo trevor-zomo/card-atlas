@@ -75,6 +75,7 @@ struct EditCardDetailsSheet: View {
     // against the exact version used to populate the form, including all price fields.
     @State private var card: Card
     @State private var saveProblem: String?
+    @State private var conflict: Card?
 
     @State private var player: String
     @State private var year: String
@@ -118,88 +119,98 @@ struct EditCardDetailsSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("What the card is") {
-                    TextField("Player", text: $player)
-                    TextField("Year", text: $year)
-                    TextField("Card number", text: $cardNumber)
-                    TextField("Maker", text: $brand)
-                    TextField("Team", text: $team)
-                    TextField("Position", text: $playerPosition)
-                    Picker("Scan", selection: $status) {
-                        Text("OK").tag("ok")
-                        Text("Needs a look").tag("needs_review")
-                    }
-                }
-
-                Section("Prices ($)") {
-                    priceRow("Ungraded", text: $priceUngraded)
-                    priceRow("PSA 6", text: $pricePsa6)
-                    priceRow("PSA 7", text: $pricePsa7)
-                    priceRow("PSA 8", text: $pricePsa8)
-                    priceRow("PSA 9", text: $pricePsa9)
-                    priceRow("PSA 10", text: $pricePsa10)
-                    priceRow("My own value", text: $value)
-                }
-
-                Section("Labels and notes") {
-                    HStack {
-                        TextField("Rarity", text: $rarity)
-                        Menu {
-                            ForEach(store.availableRarities, id: \.self) { option in
-                                Button(option) { rarity = option }
-                            }
-                        } label: {
-                            Image(systemName: "chevron.down.circle")
-                                .foregroundStyle(AppColors.muted)
-                        }
-                    }
-
-                    HStack {
-                        TextField("Category", text: $category)
-                        Menu {
-                            ForEach(store.availableCategories, id: \.self) { option in
-                                Button(option) { category = option }
-                            }
-                        } label: {
-                            Image(systemName: "chevron.down.circle")
-                                .foregroundStyle(AppColors.muted)
-                        }
-                    }
-
-                    TextField("Notes", text: $note, axis: .vertical)
-                        .lineLimit(3 ... 6)
-                }
-            }
-            #if os(macOS)
-            .formStyle(.grouped)
-            #endif
-            .navigationTitle("Edit details")
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if let saveProblem {
-                    NoticeBanner(text: saveProblem, tone: .alert)
-                        .padding(.horizontal, 16).padding(.vertical, 8)
-                }
-            }
-            .onChange(of: store.collectionSource) { _, _ in dismiss() }
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isSaving ? "Saving..." : "Save") {
-                        Task { await saveChanges() }
-                    }
-                    .disabled(isSaving || !store.connectionStatus.isOnline)
-                }
+            if let conflict {
+                compareChanges(with: conflict)
+            } else {
+                editor
             }
         }
+        .interactiveDismissDisabled(isSaving)
+        .onChange(of: store.collectionSource) { _, _ in dismiss() }
         #if os(macOS)
         .frame(minWidth: 500, idealWidth: 560, minHeight: 560, idealHeight: 680)
         #endif
+    }
+
+    private var editor: some View {
+        Form {
+            Section("What the card is") {
+                TextField("Player", text: $player)
+                TextField("Year", text: $year)
+                TextField("Card number", text: $cardNumber)
+                TextField("Maker", text: $brand)
+                TextField("Team", text: $team)
+                TextField("Position", text: $playerPosition)
+                Picker("Scan", selection: $status) {
+                    Text("OK").tag("ok")
+                    Text("Needs a look").tag("needs_review")
+                }
+            }
+
+            Section("Prices ($)") {
+                priceRow("Ungraded", text: $priceUngraded)
+                priceRow("PSA 6", text: $pricePsa6)
+                priceRow("PSA 7", text: $pricePsa7)
+                priceRow("PSA 8", text: $pricePsa8)
+                priceRow("PSA 9", text: $pricePsa9)
+                priceRow("PSA 10", text: $pricePsa10)
+                priceRow("My own value", text: $value)
+            }
+
+            Section("Labels and notes") {
+                HStack {
+                    TextField("Rarity", text: $rarity)
+                    Menu {
+                        ForEach(store.availableRarities, id: \.self) { option in
+                            Button(option) { rarity = option }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down.circle")
+                            .foregroundStyle(AppColors.muted)
+                    }
+                }
+
+                HStack {
+                    TextField("Category", text: $category)
+                    Menu {
+                        ForEach(store.availableCategories, id: \.self) { option in
+                            Button(option) { category = option }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down.circle")
+                            .foregroundStyle(AppColors.muted)
+                    }
+                }
+
+                TextField("Notes", text: $note, axis: .vertical)
+                    .lineLimit(3 ... 6)
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+        .navigationTitle("Edit details")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let saveProblem {
+                NoticeBanner(text: saveProblem, tone: .alert)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+            }
+        }
+        .disabled(isSaving)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }.disabled(isSaving)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(isSaving ? "Saving..." : "Save") {
+                    Task { await saveChanges() }
+                }
+                .disabled(isSaving || !store.connectionStatus.isOnline)
+            }
+        }
     }
 
     private func priceRow(_ label: String, text: Binding<String>) -> some View {
@@ -215,44 +226,94 @@ struct EditCardDetailsSheet: View {
         }
     }
 
-    private func saveChanges() async {
-        var diff: [String: String] = [:]
-        let pairs: [(String, String, String)] = [
-            ("player", player, card.player),
-            ("year", year, card.year),
-            ("card_number", cardNumber, card.cardNumber),
-            ("brand", brand, card.brand),
-            ("team", team, card.team),
-            ("player_position", playerPosition, card.playerPosition),
-            ("status", status, card.status),
-            ("note", note, card.note),
-            ("price_ungraded", priceUngraded, card.priceUngraded),
-            ("price_psa6", pricePsa6, card.pricePsa6),
-            ("price_psa7", pricePsa7, card.pricePsa7),
-            ("price_psa8", pricePsa8, card.pricePsa8),
-            ("price_psa9", pricePsa9, card.pricePsa9),
-            ("price_psa10", pricePsa10, card.pricePsa10),
-            ("value", value, card.value),
-            ("rarity", rarity, card.rarity),
-            ("category", category, card.category),
+    private struct Edit: Identifiable {
+        let id, label, draft: String
+        let path: KeyPath<Card, String>
+
+        func display(_ text: String) -> String {
+            if text.isEmpty { return "—" }
+            if id.hasPrefix("price_") || id == "value", let amount = Double(text) { return CardLogic.formatMoney(amount) }
+            if ["player", "team", "brand"].contains(id) { return CardLogic.nice(text) }
+            return text
+        }
+    }
+
+    // Always compute the patch relative to the card that populated the form. Retrying
+    // with a newer version must never write over fields the collector didn't touch.
+    private var edits: [Edit] {
+        let fields: [(String, String, String, KeyPath<Card, String>)] = [
+            ("player", "Player", player, \.player),
+            ("year", "Year", year, \.year),
+            ("card_number", "Card number", cardNumber, \.cardNumber),
+            ("brand", "Maker", brand, \.brand),
+            ("team", "Team", team, \.team),
+            ("player_position", "Position", playerPosition, \.playerPosition),
+            ("status", "Scan", status, \.status),
+            ("note", "Notes", note, \.note),
+            ("price_ungraded", "Ungraded", priceUngraded, \.priceUngraded),
+            ("price_psa6", "PSA 6", pricePsa6, \.pricePsa6),
+            ("price_psa7", "PSA 7", pricePsa7, \.pricePsa7),
+            ("price_psa8", "PSA 8", pricePsa8, \.pricePsa8),
+            ("price_psa9", "PSA 9", pricePsa9, \.pricePsa9),
+            ("price_psa10", "PSA 10", pricePsa10, \.pricePsa10),
+            ("value", "My own value", value, \.value),
+            ("rarity", "Rarity", rarity, \.rarity),
+            ("category", "Category", category, \.category),
         ]
-        for (key, edited, orig) in pairs {
-            let trimmed = edited.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed != orig {
-                diff[key] = trimmed
+        return fields.compactMap { key, label, text, path in
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let original = key == "status" && card.status.isEmpty ? "ok" : card[keyPath: path]
+            return trimmed == original ? nil : Edit(id: key, label: label, draft: trimmed, path: path)
+        }
+    }
+
+    private func compareChanges(with current: Card) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("This card changed while you were editing.").font(.heading)
+                Text(CardLogic.displayTitle(current) + " · " + current.cardId)
+                    .font(.reading).foregroundStyle(AppColors.muted)
+                if let saveProblem { NoticeBanner(text: saveProblem, tone: .alert) }
+                ForEach(edits) { edit in
+                    SectionCard(spacing: 8) {
+                        Text(edit.label).font(.heading)
+                        LabeledContent("Saved", value: edit.display(current[keyPath: edit.path]))
+                        LabeledContent("Your draft", value: edit.display(edit.draft))
+                    }
+                }
+                Button(isSaving ? "Saving…" : "Apply my edits") {
+                    Task { await saveChanges(comparing: current) }
+                }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline)
+                Button("Keep saved values") { dismiss() }.buttonStyle(.tonal)
+            }.padding(16)
+        }
+        .background(AppColors.pageBackground).navigationTitle("Compare changes")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Back to draft") { conflict = nil; saveProblem = nil }.disabled(isSaving)
             }
         }
+        .disabled(isSaving)
+    }
+
+    private func saveChanges(comparing latest: Card? = nil) async {
+        guard !isSaving else { return }
+        let diff = Dictionary(uniqueKeysWithValues: edits.map { ($0.id, $0.draft) })
         guard !diff.isEmpty else {
             dismiss()
             return
         }
         saveProblem = nil
         isSaving = true
-        let ok = await store.updateCard(card.cardId, changes: diff, version: card.editVersion)
+        let version = (latest ?? card).editVersion
+        let ok = await store.updateCard(card.cardId, changes: diff, version: version)
         isSaving = false
         if ok {
             if store.toastUndoID == nil { store.showToast("Card details saved") }
             dismiss()
+        } else if let updated = store.card(withId: card.id), let version, let newer = updated.editVersion,
+                  newer != version, store.connectionStatus.isOnline {
+            conflict = updated
         } else {
             saveProblem = store.toastMessage ?? "Couldn’t save this card. Check your connection and try again."
         }

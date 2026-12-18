@@ -4,6 +4,53 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("A rejected edit reloads saved values and a deliberate retry touches only the edited fields")
+    @MainActor func editConflict() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CardGradingKitTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            MockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let store = AppStore(defaultServerURL: "http://library.test", cache: OfflineCache(directory: dir),
+                             uploadQueue: UploadQueue(directory: dir.appendingPathComponent("captures")),
+                             userDefaults: defaults, session: session)
+        store.state = try JSONDecoder().decode(AppState.self, from: Data(
+            #"{"library":"cards","cards":[{"card_id":"A","value":"","edit_version":"v1"}]}"#.utf8))
+        store.connectionStatus = .online
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            let data = MockURLProtocol.bodyData(of: request)
+            seen.record(path: url.path, query: "", body: data)
+            let version = seen.last(path: "/api/card/A")?.json["_version"] as? String
+            let rejected = url.path == "/api/card/A" && version != "v2"
+            let status = rejected ? 409 : 200
+            let saved = #"{"card_id":"A","note":"added elsewhere","value":"28.11","edit_version":"v2"}"#
+            let updated = #"{"card_id":"A","note":"added elsewhere","value":"17.28","edit_version":"v3","activity_id":"edit"}"#
+            let body: String
+            if url.path == "/api/state" {
+                body = #"{"library":"cards","cards":[\#(version == "v2" ? updated : saved)]}"#
+            } else {
+                body = rejected ? #"{"error":"Card changed"}"# : updated
+            }
+            return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let draft = ["value": "17.28"]
+        let failed = await store.updateCard("A", changes: draft, version: "v1")
+        #expect(!failed && store.card(withId: "A")?.value == "28.11")
+        #expect(store.card(withId: "A")?.editVersion == "v2" && store.toastUndoID == nil)
+        let retry = await store.updateCard("A", changes: draft, version: store.card(withId: "A")?.editVersion)
+        #expect(retry && store.toastUndoID == "edit" && store.card(withId: "A")?.note == "added elsewhere")
+        #expect(store.card(withId: "A")?.value == "17.28")
+        #expect(seen.last(path: "/api/card/A")?.json as? [String: String] == ["value": "17.28", "_version": "v2"])
+    }
+
     @Test("Repair requires the reviewed photos, both versions and the collector's approval")
     func repairAndRecover() async throws {
         let seen = RequestLog()

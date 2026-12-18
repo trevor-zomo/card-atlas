@@ -25,6 +25,8 @@
   margin-top: 10px; color: var(--alert); font-size: 14px; overflow-wrap: anywhere;
 }
 .field-error button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#edit-error { white-space:pre-line; flex-basis:100%; }
+#unsaved button { min-height:38px; }
 .add-sources {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px;
   margin: 20px 0 16px; padding: 4px; border-radius: 13px; background: var(--panel-2);

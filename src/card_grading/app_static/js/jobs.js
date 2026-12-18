@@ -396,10 +396,7 @@ $("close").onclick = $("shade").onclick = closeDetail;
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 for (const input of document.querySelectorAll("#detail [data-field]"))
-  input.addEventListener("change", () => {
-    const card = current(), field = input.dataset.field;
-    if (card && editValue(card, field) !== input.value.trim()) save({[field]: input.value});
-  });
+  input.addEventListener("change", () => saveInput(input));
 
 document.addEventListener("keydown", event => {
   if ($("boundary-workbench").open || $("sign-in").open || document.querySelector(".review-dialog[open], .collection-dialog[open]")) return;

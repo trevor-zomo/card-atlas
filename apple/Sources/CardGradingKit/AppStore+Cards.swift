@@ -182,9 +182,11 @@ extension AppStore {
 
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to edit"); return false }
+        let source = collectionSource
         do {
             let updated = try await client.updateCard(cardId, changes: changes,
                                                       version: version ?? card(withId: cardId)?.editVersion)
+            guard source == collectionSource else { return false }
             replaceCard(updated)
             if let id = updated.activityID { showToast("Card saved", undo: id) }
             if updated.activityID != nil || changes.keys.contains(where: Self.refreshFields.contains) {
@@ -192,6 +194,11 @@ extension AppStore {
             }
             return true
         } catch {
+            guard source == collectionSource else { return false }
+            if case APIError.httpError(409, _) = error {
+                await refresh()
+                guard source == collectionSource else { return false }
+            }
             showToast(error.localizedDescription)
             return false
         }

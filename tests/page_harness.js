@@ -500,6 +500,38 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     release();
     await slow;
     result.afterSlowRefresh = run("current().value");
+    // An active input must keep the version that supplied its contents, even if the
+    // list and the rest of the drawer refresh from a different device.
+    const input = getElementById("f_value");
+    input.dataset.field = "value";
+    lists["#detail [data-field]"] = [input];
+    state.cards[0].edit_version = "original";
+    await run("refresh()");
+    run("fillEditFields(current(), true)");
+    page.document.activeElement = input;
+    input.value = "17.28";
+    state.cards[0].value = "28.11";
+    state.cards[0].edit_version = "changed";
+    await run("refresh()");
+    run("fillEditFields(current(), false)");
+    const versions = result.versions = [];
+    page.fetch = async (url, options) => {
+      if (!url.startsWith("/api/card/")) return ordinaryFetch(url,options);
+      const change = JSON.parse(options.body);
+      versions.push(change._version);
+      if (change._version !== state.cards[0].edit_version)
+        return {ok:false, status:409, json:async () => ({error:"Card changed"})};
+      Object.assign(state.cards[0], {value:change.value, edit_version:"last"});
+      return {ok:true, json:async () => ({...state.cards[0]})};
+    };
+    await run('saveInput($("f_value"))');
+    const notice = getElementById("edit-error").textContent;
+    result.conflict = state.cards[0].value === "28.11" && input.value === "17.28" &&
+      notice.includes("28.11") && notice.includes("17.28") && !getElementById("unsaved").hidden;
+    getElementById("retry-edits").onclick();
+    await settled();
+    result.confirmed = state.cards[0].value === "17.28" && getElementById("unsaved").hidden;
+    page.fetch = ordinaryFetch;
   }
   if (flags.includes("--inspection") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--inspection") + 1], "utf8"));

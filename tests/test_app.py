@@ -1173,6 +1173,8 @@ def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path)
     assert edits["unsaved"] == edits["retried"] == "42.00"
     assert edits["posts"] == ["24.12", "12.34", "42.00", "42.00"]
     assert edits["afterSlowRefresh"] == "18.00"
+    assert edits["versions"] == ["original", "changed"]
+    assert edits["conflict"] and edits["confirmed"]
 
 
 def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):

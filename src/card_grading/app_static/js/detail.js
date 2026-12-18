@@ -889,8 +889,7 @@ function fillDetail(fields) {
       ariaLabel: "My grade " + grade, onclick: () => save({ own_grade: card.own_grade === grade ? "" : grade }) }, grade)),
     h("button", { type: "button", title: "Remove my grade", ariaLabel: "Clear my grade", disabled: !card.own_grade, onclick: () => save({ own_grade: "" }) }, "Clear"));
 
-  for (const input of document.querySelectorAll("#detail [data-field]"))
-    if (fields || document.activeElement !== input) input.value = editValue(card, input.dataset.field);
+  fillEditFields(card, fields);
 }
 
 function renderDuplicateCompare(card) {
@@ -973,6 +972,26 @@ const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
 const cardEdits = new Map();
+// The field keeps the version that supplied its value while a refresh updates the rest
+// of the drawer. Only a successful edit from this tab may advance that version in place.
+const inputVersions = new WeakMap();
+function fillEditFields(card, reset) {
+  const failed = cardEdits.get(card.card_id)?.failed;
+  for (const input of document.querySelectorAll("#detail [data-field]")) {
+    if (!reset && document.activeElement === input) continue;
+    const field = input.dataset.field;
+    input.value = editValue(card, field);
+    inputVersions.set(input, failed?.[field]?.version ?? card.edit_version);
+  }
+  if (failed && Object.keys(failed).length) showEditStatus(card.card_id);
+}
+
+function saveInput(input) {
+  const card = current(), field = input.dataset.field;
+  if (card && editValue(card, field) !== input.value.trim())
+    return save({[field]:input.value}, inputVersions.get(input));
+}
+
 function editValue(card, field) {
   const edits = cardEdits.get(card.card_id);
   return edits?.pending.findLast(change => field in change)?.[field] ?? edits?.failed[field]?.value ??
@@ -984,9 +1003,21 @@ function showEditStatus(cardId, status = "") {
   const issue = Object.values(failed)[0];
   $("saved").textContent = edits?.pending.length ? "Saving…" : issue ? "Not saved" : status;
   $("unsaved").hidden = !issue;
-  $("edit-error").textContent = issue?.message || "";
-  for (const input of document.querySelectorAll("#detail [data-field]"))
-    input.setAttribute("aria-invalid", String(input.dataset.field in failed));
+  const saved = [], card = current();
+  for (const input of document.querySelectorAll("#detail [data-field]")) {
+    const field = input.dataset.field, edit = failed[field];
+    input.setAttribute("aria-invalid", String(!!edit));
+    if (edit?.version && card?.edit_version && edit.version !== card.edit_version) {
+      const label = input.labels?.[0]?.textContent?.replace(/\s*\(\$\)$/, "") || nice(field.replaceAll("_", " "));
+      const both = {field, before:card[field], after:edit.value.trim()};
+      saved.push(label + " · Saved " + changeValue(both, "before") + " · Your draft " + changeValue(both, "after"));
+    }
+  }
+  $("edit-error").textContent = saved.length ?
+    "This card changed while you were editing.\n" + saved.join("\n") :
+    issue?.message || "";
+  $("retry-edits").textContent = saved.length ? "Apply my edits" : "Retry";
+  $("discard-edits").textContent = saved.length ? "Keep saved values" : "Discard unsaved edits";
 }
 $("retry-edits").onclick = () => {
   for (const [field, edit] of Object.entries(cardEdits.get(selected)?.failed || {})) save({[field]: edit.value});
@@ -999,9 +1030,10 @@ $("discard-edits").onclick = () => {
   fillDetail(true);
 };
 
-async function save(changes) {
+async function save(changes, version) {
   const cardId = selected;
   const edits = cardEdits.get(cardId) || {pending: [], failed: {}};
+  if (!edits.pending.length) edits.version = version ?? current()?.edit_version;
   cardEdits.set(cardId, edits);
   for (const field of Object.keys(changes)) delete edits.failed[field];
   edits.pending.push(changes);
@@ -1012,8 +1044,11 @@ async function save(changes) {
     const next = edits.pending[0];
     let card;
     try {
-      const shown = state.cards.find(c => c.card_id === cardId);
-      card = await api("/api/card/" + encodeURIComponent(cardId), {...next, _version:shown?.edit_version});
+      card = await api("/api/card/" + encodeURIComponent(cardId), {...next, _version:edits.version});
+      if (selected === cardId && card.edit_version)
+        for (const input of document.querySelectorAll("#detail [data-field]"))
+          if (inputVersions.get(input) === edits.version) inputVersions.set(input, card.edit_version);
+      edits.version = card.edit_version;
       if (card.activity_id) {
         offerUndo("Saved " + (nice(card.player) || cardId), card.activity_id);
         refreshPending = true;
@@ -1022,9 +1057,11 @@ async function save(changes) {
     } catch (error) {
       const message = error instanceof TypeError ? "Couldn’t confirm this edit. Check your connection and retry." : error.message;
       for (const [field, value] of Object.entries(next)) {
-        if (!edits.pending.slice(1).some(later => field in later)) edits.failed[field] = {value, message};
+        if (!edits.pending.slice(1).some(later => field in later))
+          edits.failed[field] = {value, message, version:edits.version};
       }
-      toast(message);
+      if (error.status === 409) updateLibrary = true;
+      if (error.status !== 409 || selected !== cardId) toast(message);
     }
     edits.pending.shift();
     if (card) replaceCard(card);
@@ -1033,6 +1070,8 @@ async function save(changes) {
   }
   if (!Object.keys(edits.failed).length) cardEdits.delete(cardId);
   if (updateLibrary) await refresh().catch(() => { refreshPending = true; });
+  if (selected === cardId && !$("unsaved").hidden && Object.keys(edits.failed).length)
+    $("unsaved").scrollIntoView({block:"nearest"});
 }
 function replaceCard(card) {
   if (stateRequest > appliedRequest) {
