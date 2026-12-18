@@ -242,11 +242,12 @@ function storageMove(body,actions,data,{ids}) {
   actions.append(storageCommand(single ? "Save location" : "Move selected cards", () => move(false),"primary"));
 }
 
+function savePull(card,pull,action) {
+  return api("/api/storage/pull",{library_key:state.home.source.key,_versions:{[card.card_id]:card.edit_version},
+    card_id:card.card_id,action,version:pull?.version || "",kinds:pull?.kinds || []});
+}
 function changePull(card,pull,action,advance = false) {
-  const id = card.card_id;
-  const request = {library_key:state.home.source.key,_versions:{[id]:card.edit_version},card_id:id,action,
-    version:pull?.version || "",kinds:pull?.kinds || []};
-  return saveFlow(storageFlow, () => api("/api/storage/pull",request), () => {
+  return saveFlow(storageFlow, () => savePull(card,pull,action), () => {
     if (advance) storageFlow.options.offset = 0;
     return ({pull:"Pulled",return:"Returned",add:"Added to my picks",remove:"Removed from my picks",reset:"Reopened"})[action] +
       " · " + cardTitle(card);

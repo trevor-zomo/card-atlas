@@ -1264,6 +1264,13 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert "/front/tl" in result["reset"][1]
     assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
     assert result["pulled"] and result["preview"] == {"scope": "stale"}
+    assert result["inOrder"] and result["synced"]
+    assert "Slot 2" in result["waiting"] and "Slot 1" not in result["waiting"]
+    state = call(server + "/api/state")[1]
+    assert result["sharedPull"] == {
+        "action": "pull", "card_id": card["card_id"], "library_key": state["home"]["source"]["key"],
+        "_versions": {card["card_id"]: card["edit_version"]}, "kinds": ["rescan", "review"], "version": "current",
+    }
     assert "Kept 6 · Proposed 9" in result["review"] and "Missing back corner" in result["review"]
     assert "Apply" not in result["review"] and "Prepare rescan" in result["review"]
     pending, saved, dismissed, undone, protected = result["results"]

@@ -87,14 +87,15 @@ struct RescanCenterView: View {
     }
 
     private enum PullFilter: String, CaseIterable {
-        case all = "All cards", requested = "Flagged in review", left = "Still to pull", pulled = "Pulled"
+        case all = "All cards", requested = "Flagged in review", left = "Still to pull", pulled = "Pulled", returned = "Returned"
 
-        func matches(_ item: RescanItem) -> Bool {
+        func matches(_ item: RescanItem, returned: Bool) -> Bool {
             switch self {
             case .all: true
             case .requested: item.requested
-            case .left: !item.pulled
+            case .left: !item.pulled && !returned
             case .pulled: item.pulled
+            case .returned: returned
             }
         }
     }
@@ -206,42 +207,56 @@ struct RescanCenterView: View {
     private struct PullRow: Identifiable {
         let entry: RescanItem
         let card: Card
+        let returned: Bool
         var id: String { entry.cardID }
+        var container: String { card.location?.container ?? card.batch }
+        var section: String { card.location == nil ? CardLogic.loadKey(card) : container }
+        var location: String {
+            if let loc = card.location { return loc.binder.isEmpty ? loc.box : "Binder " + loc.binder }
+            return card.batch
+        }
     }
 
     private var pullList: some View {
         let lookup = cards
+        let storage = store.state.home?.storage
+        let order = Dictionary(uniqueKeysWithValues: (storage?.orderedIDs ?? []).enumerated().map { ($1, $0) })
+        let returned = Set(storage?.list(state: "returned").map(\.id) ?? [])
         let all = items.filter { $0.kind == .capture }.compactMap { item in
-            lookup[item.cardID].map { PullRow(entry: item, card: $0) }
+            lookup[item.cardID].map { PullRow(entry: item, card: $0, returned: returned.contains(item.id)) }
         }
-        let boxes = Set(all.map(\.card.batch)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let locations = Dictionary(all.map { ($0.container, $0.location) }, uniquingKeysWith: { saved, _ in saved })
+        let boxes = locations.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         let rows = all.filter {
-            (box.isEmpty || box == $0.card.batch) && filter.matches($0.entry) && $0.card.matchesComparison(query)
+            (box.isEmpty || box == $0.container) && filter.matches($0.entry, returned: $0.returned)
+                && $0.card.matchesComparison(query)
         }.sorted {
             if !byBox && $0.entry.priority != $1.entry.priority { return $0.entry.priority < $1.entry.priority }
+            if let left = order[$0.id], let right = order[$1.id] { return left < right }
             if $0.card.batch != $1.card.batch { return $0.card.batch.localizedStandardCompare($1.card.batch) == .orderedAscending }
             return ($0.card.position, $0.id) < ($1.card.position, $1.id)
         }
         let pulled = rows.filter(\.entry.pulled).count
-        let grouped = Dictionary(grouping: rows) { byBox ? CardLogic.loadKey($0.card) : String($0.entry.priority) }
+        let putBack = rows.filter(\.returned).count
+        let grouped = Dictionary(grouping: rows) { byBox ? $0.section : String($0.entry.priority) }
         let keys = rows.reduce(into: [String]()) { keys, row in
-            let key = byBox ? CardLogic.loadKey(row.card) : String(row.entry.priority)
+            let key = byBox ? row.section : String(row.entry.priority)
             if keys.last != key && !keys.contains(key) { keys.append(key) }
         }
         return Group {
-            TextField("Name, number or card ID", text: $query).textFieldStyle(.roundedBorder)
+            TextField("Name, number, card ID or location", text: $query).textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
             FlowLayout(spacing: 8) {
-                Picker("Box", selection: $box) {
-                    Text("All boxes").tag("")
-                    ForEach(boxes, id: \.self) { Text($0).tag($0) }
+                Picker("Storage", selection: $box) {
+                    Text(storage == nil ? "All boxes" : "All locations").tag("")
+                    ForEach(boxes, id: \.self) { Text(locations[$0] ?? $0).tag($0) }
                 }
                 Picker("List", selection: $filter) {
-                    ForEach(PullFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(PullFilter.allCases.filter { $0 != .returned || storage != nil }, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 Picker("Order", selection: $byBox) {
                     Text("Priority").tag(false)
-                    Text("Box order").tag(true)
+                    Text(storage == nil ? "Box order" : "Physical order").tag(true)
                 }
             }
             .pickerStyle(.menu).labelsHidden()
@@ -255,15 +270,16 @@ struct RescanCenterView: View {
                 ContentUnavailableView(all.isEmpty ? "No cards need a rescan" : "No cards match this filter",
                                        systemImage: "rectangle.stack.badge.checkmark")
             } else {
-                ProgressView(value: Double(pulled), total: Double(rows.count)) {
-                    Text("\(rows.count) \(rows.count == 1 ? "card" : "cards") · \(pulled) pulled")
+                ProgressView(value: Double(pulled + putBack), total: Double(rows.count)) {
+                    Text("\(rows.count) \(rows.count == 1 ? "card" : "cards") · \(pulled) pulled" +
+                         (putBack > 0 ? " · \(putBack) returned" : ""))
                         .font(.item.weight(.semibold))
                 }
                 .tint(AppColors.accent)
             }
             ForEach(keys, id: \.self) { key in
                 if let group = grouped[key], let first = group.first {
-                    let title = byBox ? "\(first.card.batch) · \(CardLogic.shortScannedAt(first.card.scannedAt))" : first.entry.group
+                    let title = byBox ? first.location : first.entry.group
                     Text(title).font(.heading).padding(.top, 6)
                     ForEach(group) { row in pullRow(row) }
                 }
@@ -290,7 +306,7 @@ struct RescanCenterView: View {
                 Button {
                     Task { await toggle(item, card) }
                 } label: {
-                    Label(item.pulled ? "Pulled" : "Mark pulled", systemImage: item.pulled ? "checkmark.circle.fill" : "circle")
+                    Label(item.pulled ? "Pulled" : row.returned ? "Pull again" : "Mark pulled", systemImage: item.pulled ? "checkmark.circle.fill" : "circle")
                 }
                 .buttonStyle(.tonal)
                 .disabled(savingIDs.contains(item.id) || !store.connectionStatus.isOnline)

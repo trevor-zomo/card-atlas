@@ -8,7 +8,7 @@ const centerMatches = () => centerRows().filter(p => p.kind === "match");
 const centerCaptures = () => centerRows().filter(p => p.kind === "capture");
 const cardTitle = card => [nice(card.player), card.card_number && "#" + card.card_number].filter(Boolean).join(" ") || card.card_id;
 const copyName = card => card.copy_count > 1 ? "Copy " + card.copy_number + " of " + card.copy_count : "";
-const locateCard = card => [card.location?.title || card.batch, card.load_place && "Card " + card.load_place + " of " + card.load_size,
+const locateCard = card => [card.location?.title || card.batch, !card.location && card.load_place && "Card " + card.load_place + " of " + card.load_size,
   copyName(card), card.card_id].filter(Boolean).join(" · ");
 const centerButton = (title, handler, kind = "") => reviewButton(title, handler, "small " + kind);
 const centerText = text => h("p", {className: "center-note"}, text);
@@ -95,13 +95,20 @@ function openCenter(page = "pull") {
     return control;
   };
   const byId = centerCards();
-  const boxes = [...new Set(centerCaptures().map(r => byId.get(r.card_id)?.batch).filter(Boolean))].sort();
-  const search = h("input", {type:"search", placeholder:"Name, number or card ID", ariaLabel:"Find a card to rescan",
+  const containers = state.home?.storage?.containers;
+  const locations = new Set(centerCaptures().map(r => {
+    const card = byId.get(r.card_id);
+    return card?.location?.container || card?.batch;
+  }).filter(Boolean));
+  const boxes = containers ? containers.filter(c => locations.has(c.id)).map(c => [c.id,containerName(c)]) :
+    [...locations].sort().map(b => [b,b]);
+  const search = h("input", {type:"search", placeholder:"Name, number, card ID or location", ariaLabel:"Find a card to rescan",
     value:centerState.query, oninput:e => {centerState.query = e.target.value; drawPullList();}});
   centerContent.append(h("div", {className:"center-filters"}, search,
-    select("Box", [["","All boxes"], ...boxes.map(b => [b,b])], "box"),
-    select("List", [["","All cards"],["requested","Flagged in review"],["left","Still to pull"],["pulled","Pulled"]], "filter"),
-    select("Order", [["priority","Priority"],["box","Box order"]], "order")),
+    select("Storage", [["",containers ? "All locations" : "All boxes"], ...boxes], "box"),
+    select("List", [["","All cards"],["requested","Flagged in review"],["left","Still to pull"],["pulled","Pulled"],
+      ...(containers ? [["returned","Returned"]] : [])], "filter"),
+    select("Order", [["priority","Priority"],["box",containers ? "Physical order" : "Box order"]], "order")),
     h("div", {id:"session-launch"}), h("div", {id:"pull-summary", role:"status"}), h("div", {id:"pull-list"}));
   drawPullList();
 }
@@ -142,29 +149,37 @@ function drawPullList() {
   if (!host) return;
   const byId = centerCards(), f = centerState.filter;
   const search = centerState.query.trim().toLowerCase().split(/\s+/);
+  const order = storageOrder(), pulls = new Map((state.home?.storage?.pulls || []).map(p => [p.card_id,p]));
   const list = centerCaptures().filter(p => {
     const c = byId.get(p.card_id);
-    return c && (!centerState.box || c.batch === centerState.box) && (f !== "pulled" || p.pulled) &&
-      (f !== "left" || !p.pulled) && (f !== "requested" || p.requested) &&
-      search.every(q => compareName(c).toLowerCase().includes(q));
+    return c && (!centerState.box || (c.location?.container || c.batch) === centerState.box) && (f !== "pulled" || p.pulled) &&
+      (f !== "returned" || pulls.get(p.card_id)?.state === "returned") &&
+      (f !== "left" || (!p.pulled && pulls.get(p.card_id)?.state !== "returned")) && (f !== "requested" || p.requested) &&
+      search.every(q => (compareName(c) + " " + cardLocation(c)).toLowerCase().includes(q));
   });
   const byBox = centerState.order === "box";
   list.sort((a,b) => {
     const x = byId.get(a.card_id), y = byId.get(b.card_id);
-    return (!byBox && a.priority - b.priority) || x.batch.localeCompare(y.batch, undefined, {numeric:true}) ||
+    return (!byBox && a.priority - b.priority) || (order.get(a.card_id) - order.get(b.card_id)) || x.batch.localeCompare(y.batch, undefined, {numeric:true}) ||
       Number(x.position) - Number(y.position) || x.card_id.localeCompare(y.card_id);
   });
   const n = list.filter(r => r.pulled).length;
+  const returned = list.filter(r => pulls.get(r.card_id)?.state === "returned").length;
   sessionLaunch(list);
-  $("pull-summary").replaceChildren(h("strong", {}, cardsOf(list.length)), h("span", {}, n + " pulled"),
-    h("progress", {value:n, max:Math.max(list.length, 1), ariaLabel:"Cards pulled"}));
+  $("pull-summary").replaceChildren(h("strong", {}, cardsOf(list.length)), h("span", {}, n + " pulled" + (returned ? " · " + returned + " returned" : "")),
+    h("progress", {value:n + returned, max:Math.max(list.length, 1), ariaLabel:"Cards pulled or returned"}));
   let heading = "";
   const content = [];
   for (const item of list) {
     const card = byId.get(item.card_id);
-    const group = byBox ? card.batch + " · " + centerTime(card.scanned_at) : centerPriority[item.priority] || "Check scans";
+    const location = card.location;
+    const section = location ? (location.binder ? "Binder " + location.binder : location.box) :
+      card.batch + " · " + centerTime(card.scanned_at);
+    const group = byBox ? section : centerPriority[item.priority] || "Check scans";
     if (heading !== group) content.push(h("h3", {className:"center-section"}, heading = group));
-    const pull = centerButton(item.pulled ? "✓ Pulled" : "Mark pulled", () => togglePulled(item, card, pull));
+    const entry = pulls.get(item.card_id);
+    const pull = centerButton(item.pulled ? "✓ Pulled" : entry?.state === "returned" ? "Pull again" : "Mark pulled",
+      () => togglePulled(item, card, pull, entry));
     pull.setAttribute("aria-pressed", String(item.pulled));
     pull.setAttribute("aria-label", (item.pulled ? "Return to box " : "Mark pulled ") + centerCardLabel(card));
     content.push(h("article", {className:"pull-row"}, centerPhoto(card),
@@ -177,9 +192,17 @@ function drawPullList() {
   if (!list.length) content.push(centerText(centerCaptures().length ? "No cards match this filter." : "No cards need a rescan."));
   host.replaceChildren(...content);
 }
-async function togglePulled(item, card, button) {
+async function togglePulled(item, card, button, entry) {
   button.disabled = true;
   try {
+    if (state.home?.storage) {
+      if (!entry) throw new Error("Reload the pull list before changing this copy.");
+      await savePull(card,entry,item.pulled ? "return" : "pull");
+      refreshPending = true;
+      try { await refresh(); centerMessage(); }
+      catch { centerMessage("Saved. Reconnect to see the updated pull list."); }
+      return;
+    }
     const result = await api("/api/rescans/pull", {card_id:card.card_id, stamp:card.scanned_at, pulled:!item.pulled});
     const updated = centerRows().find(r => r.card_id === result.card_id);
     if (updated) updated.pulled = result.pulled;

@@ -647,6 +647,12 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         result.alignment = url;
         return {ok:true, json:async () => ({half_turn:["front"]})};
       }
+      if (url === "/api/storage/pull") {
+        result.sharedPull = JSON.parse(options.body);
+        state.rescan_center[0].pulled = true;
+        state.home.storage.pulls[0].state = "pulled";
+        return {ok:true, json:async () => ({card_id:cardID,activity_id:"picked"})};
+      }
       if (url === "/api/rescans/pull") {
         result.pull = JSON.parse(options.body);
         return {ok:true, json:async () => result.pull};
@@ -661,9 +667,28 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       }
       return ordinaryFetch(url, options);
     };
-    run('state.rescan_center = [{kind:"capture", card_id:state.cards[0].card_id, priority:1, pulled:false, locations:[], reason:"Check the cut"}];openCenter()');
+    // Older servers have no shared pull list. Their controls still use the capture stamp.
+    run('if(state.home) delete state.home.storage; state.rescan_center = [{kind:"capture", card_id:state.cards[0].card_id, priority:1, pulled:false, locations:[], reason:"Check the cut"}];openCenter()');
     await run('togglePulled(centerRows()[0], state.cards[0], {})');
     result.pulled = run('centerRows()[0].pulled');
+    if (state.home?.storage) {
+      const second = {...card,card_id:"moved",location:{binder:"Book",container:"binder:Book",title:"Book · Slot 1"}};
+      state.cards.push(second);
+      card.location = {binder:"Book",container:"binder:Book",title:"Book · Slot 2"};
+      const entry = id => ({kind:"capture",card_id:id,priority:1,pulled:false,locations:[],reason:"Check the cut"});
+      state.rescan_center = [entry(cardID),entry(second.card_id)];
+      state.home.storage = {containers:[{name:"Book",kind:"binder",id:"binder:Book",card_ids:["moved",cardID]}],
+        pulls:[{card_id:cardID,kinds:["rescan","review"],state:"waiting",version:"current"},
+          {card_id:"moved",kinds:["rescan"],state:"returned",version:"previous"}],copies:[]};
+      await run("refresh()");
+      run('centerState.order="box"; centerState.box="binder:Book"; openCenter()');
+      const physical = content(getElementById("pull-list"));
+      result.inOrder = physical.includes("Slot 1") && physical.indexOf("Slot 1") < physical.indexOf("Slot 2");
+      run('centerState.filter="left"; drawPullList()');
+      result.waiting = content(getElementById("pull-list"));
+      await run('togglePulled(centerRows()[0], state.cards[0], {}, state.home.storage.pulls[0])');
+      result.synced = run('centerRows()[0].pulled && state.home.storage.pulls[0].state === "pulled"');
+    }
     result.faces = run(`["front", "back"].map(side => pairSummary({
       scan_grade:"7", corners_seen:"2", back_corners_seen:"0"
     },side))`);

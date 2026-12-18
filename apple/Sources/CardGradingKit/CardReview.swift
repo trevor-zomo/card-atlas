@@ -86,7 +86,7 @@ public extension Card {
     }
 
     func matchesComparison(_ query: String) -> Bool {
-        let text = [player, year, brand, cardNumber, cardId].joined(separator: " ").lowercased()
+        let text = [player, year, brand, cardNumber, cardId, location?.title ?? ""].joined(separator: " ").lowercased()
         return query.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { term in
             if term.hasPrefix("#") { return cardNumber.lowercased().drop(while: { $0 == "#" }) == term.dropFirst() }
             return text.contains(term)

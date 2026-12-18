@@ -112,8 +112,13 @@ body:has(#scan-center[open]) { overflow: hidden; }
   #center-title { font-size: 21px; }
   .prepared-card { flex-wrap: wrap; gap: 8px; padding: 12px; }
 }
+@media (max-width: 585px) {
+  .center-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .center-filters select[aria-label="Storage"] { grid-column: 1 / -1; }
+}
 @media (max-width: 385px) {
   .run-filters { grid-template-columns: 1fr; }
-  .center-filters { grid-template-columns: 1fr 1fr; }
-  .center-filters select[aria-label="List"] { order: 1; grid-column: 1 / -1; }
+}
+@media (max-width: 355px) {
+  .center-filters { grid-template-columns: minmax(0,1fr); }
 }

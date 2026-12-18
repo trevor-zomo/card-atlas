@@ -721,6 +721,20 @@ extension AppStore {
 
     public func setPulled(_ pulled: Bool, card: Card) async throws {
         guard let client else { throw APIError.networkError("Connect to the library to save the pull list.") }
+        if let storage = state.home?.storage {
+            guard let entry = storage.pulls.first(where: { $0.id == card.id }),
+                  (entry.state == "pulled") != pulled else {
+                throw APIError.httpError(409, "Check the current pull list before saving.")
+            }
+            let change = try await client.changePull(pulled ? .pull : .return, card: card, entry: entry)
+            guard isCurrent(client) else { return }
+            await refresh()
+            if isCurrent(client) {
+                showToast(connectionStatus.isOnline ? (pulled ? "Marked as pulled." : "Returned to storage.") :
+                            "Saved. Reconnect to see your updated list.", undo: change.activityID)
+            }
+            return
+        }
         let result = try await client.setPulled(pulled, card: card)
         guard isCurrent(client),
               self.card(withId: result.cardID)?.scannedAt == card.scannedAt,
