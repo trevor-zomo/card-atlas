@@ -84,6 +84,7 @@
 		FE703E8032CE0F2B166C02C1 /* OrganizationControls.swift */ = {isa = PBXBuildFile; fileRef = CFA6C408D60C693264054FF4 /* OrganizationControls.swift */; };
 		BBAF0D5CC7F9460B3DEEF63D /* OrganizerHomeView.swift */ = {isa = PBXBuildFile; fileRef = 110190809CF175718C33D27B /* OrganizerHomeView.swift */; };
 		D69022969BCEA4DD480A9BCE /* InboxView.swift */ = {isa = PBXBuildFile; fileRef = DE0569BB6FF042BA60800822 /* InboxView.swift */; };
+		58F68E0D057C4F90B88522C4 /* QuickReviewView.swift */ = {isa = PBXBuildFile; fileRef = D973480A833B4C809C5FAD9E /* QuickReviewView.swift */; };
 		989F22DE39EAF74CFDF79E07 /* InboxCardView.swift */ = {isa = PBXBuildFile; fileRef = 82A6F633ED6FD72F879AF19D /* InboxCardView.swift */; };
 		367BC55916C7B85E8DD195CA /* StorageView.swift */ = {isa = PBXBuildFile; fileRef = A9BE52E3768AA665CF01E8C0 /* StorageView.swift */; };
 		58D4E3B9E8E374712043E6B1 /* StorageCard.swift */ = {isa = PBXBuildFile; fileRef = 6C2AC0904A30FE20192F553A /* StorageCard.swift */; };
@@ -127,6 +128,7 @@
 		FE198477ADA0069E3B96D88A /* OrganizationControls.swift */ = {isa = PBXBuildFile; fileRef = CFA6C408D60C693264054FF4 /* OrganizationControls.swift */; };
 		3082146C0DF87E3B22BAD9ED /* OrganizerHomeView.swift */ = {isa = PBXBuildFile; fileRef = 110190809CF175718C33D27B /* OrganizerHomeView.swift */; };
 		ADD37496BB8EB961A4BDF32A /* InboxView.swift */ = {isa = PBXBuildFile; fileRef = DE0569BB6FF042BA60800822 /* InboxView.swift */; };
+		A249558302EC4E2BB666C064 /* QuickReviewView.swift */ = {isa = PBXBuildFile; fileRef = D973480A833B4C809C5FAD9E /* QuickReviewView.swift */; };
 		8C20CFF6C46B58A64BF934D8 /* InboxCardView.swift */ = {isa = PBXBuildFile; fileRef = 82A6F633ED6FD72F879AF19D /* InboxCardView.swift */; };
 		CE0519642CFBA0BD007C95EC /* StorageView.swift */ = {isa = PBXBuildFile; fileRef = A9BE52E3768AA665CF01E8C0 /* StorageView.swift */; };
 		BAA12417E6DF289ABE30BDDC /* StorageCard.swift */ = {isa = PBXBuildFile; fileRef = 6C2AC0904A30FE20192F553A /* StorageCard.swift */; };
@@ -224,6 +226,7 @@
 		CFA6C408D60C693264054FF4 /* OrganizationControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OrganizationControls.swift"; path = "Sources/CardGradingApp/Views/OrganizationControls.swift"; sourceTree = "<group>"; };
 		110190809CF175718C33D27B /* OrganizerHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OrganizerHomeView.swift"; path = "Sources/CardGradingApp/Views/OrganizerHomeView.swift"; sourceTree = "<group>"; };
 		DE0569BB6FF042BA60800822 /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InboxView.swift"; path = "Sources/CardGradingApp/Views/InboxView.swift"; sourceTree = "<group>"; };
+		D973480A833B4C809C5FAD9E /* QuickReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickReviewView.swift"; path = "Sources/CardGradingApp/Views/QuickReviewView.swift"; sourceTree = "<group>"; };
 		82A6F633ED6FD72F879AF19D /* InboxCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InboxCardView.swift"; path = "Sources/CardGradingApp/Views/InboxCardView.swift"; sourceTree = "<group>"; };
 		A9BE52E3768AA665CF01E8C0 /* StorageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "StorageView.swift"; path = "Sources/CardGradingApp/Views/StorageView.swift"; sourceTree = "<group>"; };
 		6C2AC0904A30FE20192F553A /* StorageCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "StorageCard.swift"; path = "Sources/CardGradingApp/Views/StorageCard.swift"; sourceTree = "<group>"; };
@@ -378,6 +381,7 @@
 				CFA6C408D60C693264054FF4,
 				110190809CF175718C33D27B,
 				DE0569BB6FF042BA60800822,
+				D973480A833B4C809C5FAD9E,
 				82A6F633ED6FD72F879AF19D,
 				A9BE52E3768AA665CF01E8C0,
 				6C2AC0904A30FE20192F553A,
@@ -675,6 +679,7 @@
 				FE703E8032CE0F2B166C02C1,
 				BBAF0D5CC7F9460B3DEEF63D,
 				D69022969BCEA4DD480A9BCE,
+				58F68E0D057C4F90B88522C4,
 				989F22DE39EAF74CFDF79E07,
 				367BC55916C7B85E8DD195CA,
 				58D4E3B9E8E374712043E6B1,
@@ -725,6 +730,7 @@
 				FE198477ADA0069E3B96D88A,
 				3082146C0DF87E3B22BAD9ED,
 				ADD37496BB8EB961A4BDF32A,
+				A249558302EC4E2BB666C064,
 				8C20CFF6C46B58A64BF934D8,
 				CE0519642CFBA0BD007C95EC,
 				BAA12417E6DF289ABE30BDDC,

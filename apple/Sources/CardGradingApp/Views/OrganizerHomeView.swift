@@ -110,6 +110,7 @@ struct OrganizerHomeView: View {
                     Image(systemName: "arrow.right")
                 }.frame(maxWidth: .infinity)
             }.buttonStyle(.primary).controlSize(.large)
+            if session == nil { QuickReviewLink(home: home, page: $page) }
         }
     }
 

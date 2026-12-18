@@ -90,6 +90,12 @@ struct RenderScreens {
         for dark in [false, true] {
             try await capture(RootNavigationView(), dark: dark)
             guard let home = snapshot.home else { continue }
+            if home.quickReview != nil {
+                try await capture(QuickReviewView(scope: ""), dark: dark, sheet: "quick")
+            }
+            if let warning = snapshot.scanRepairs?.first(where: { $0.kind == "pair" }) {
+                try await capture(ScanRepairView(cardID: warning.id, kind: "pair"), dark: dark, sheet: "repair")
+            }
             if home.inbox != nil {
                 try await capture(InboxView(initial: .groups()), dark: dark, sheet: "inbox")
                 if !home.reviewItems(group: "").isEmpty {

@@ -127,6 +127,7 @@ struct InboxView: View {
                     }
                 case .receipt, .review: summary(items)
                 }
+                if page != .history { QuickReviewLink(home: home, scope: page.scope, page: $presented) }
             }.frame(maxWidth: 720).frame(maxWidth: .infinity).padding(16)
         }.id(page)
     }

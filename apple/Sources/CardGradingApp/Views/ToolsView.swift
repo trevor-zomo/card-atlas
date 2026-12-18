@@ -58,6 +58,11 @@ struct ToolsView: View {
                                 .font(.note).foregroundStyle(AppColors.muted)
                             FlowLayout(spacing: 8) {
                                 if store.state.home?.inbox != nil {
+                                    if store.state.home?.quickReview != nil {
+                                        Button("Quick Review", systemImage: "rectangle.stack.badge.checkmark") {
+                                            collectionPage = .quick("")
+                                        }
+                                    }
                                     Button("Review inbox", systemImage: "checklist") { collectionPage = .inbox(.groups()) }
                                     Button("Import history", systemImage: "tray") { collectionPage = .inbox(.history) }
                                     Button("Boxes & binders", systemImage: "shippingbox") { collectionPage = .storage(.boxes) }
