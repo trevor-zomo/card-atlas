@@ -135,6 +135,12 @@ function showPhysicalCard(card) {
   storageDialog.close();
   openDetail(card.card_id,[card.card_id]);
 }
+function physicalHeading(card) {
+  const title = cardTitle(card);
+  const details = [card.year,nice(card.brand),copyName(card),title !== card.card_id && card.card_id].filter(Boolean);
+  return h("div", {className:"physical-heading"},h("h3", {},title),
+    details.length > 0 && h("p", {className:"center-note"}, details.map(text => h("span", {}, text))));
+}
 function storageCard(body,actions,data,{cid}) {
   const card = centerCards().get(cid);
   const box = data.containers.find(c => c.card_ids.includes(cid));
@@ -143,10 +149,10 @@ function storageCard(body,actions,data,{cid}) {
   const copies = data.copies.find(g => g.card_ids.includes(cid));
   const pull = data.pulls.find(p => p.card_id === cid);
   const item = state.home.inbox.items.find(i => i.card_id === cid);
-  body.append(h("h3", {},centerCardLabel(card)), h("div", {className:"shelf-label"},cardLocation(card)),
+  body.append(physicalHeading(card),
+    h("div", {className:"shelf-label"},cardLocation(card),
+      !card.location?.custom && h("small", {}, "Based on the original scan order.")),
     scanPair(card),
-    centerText("Original scan · " + card.batch + " · Position " + card.position + " · " +
-      (card.load_place || "–") + " of " + (card.load_size || "–") + " in this import · " + scannedAt(card)),
     h("div", {className:"continue-links"}, centerButton("Open card", () => showPhysicalCard(card)),
       item && centerButton(reviewName(item.kind), () => {
         storageDialog.close();
@@ -156,6 +162,10 @@ function storageCard(body,actions,data,{cid}) {
       storageCommand(pull?.kinds.includes("personal") ? "Remove my pick" : "Add to pull list",
         () => changePull(card,pull,pull?.kinds.includes("personal") ? "remove" : "add"))));
   if (pull) body.append(centerText([pullStates[pull.state],pullReasons(pull)].join(" · ")));
+  const neighbors = cardsFor([box.card_ids[index-1],box.card_ids[index+1]].filter(Boolean));
+  if (neighbors.length) body.append(h("h3", {}, "Nearby in storage"),
+    ...neighbors.map(c => physicalRow(c,(c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card") + " · " + c.card_id,
+      () => storagePage("card",{cid:c.card_id},true))));
   if (copies) {
     const lead = copies.leaders.length === 1 ? copies.leaders[0] : "";
     const n = copies.measured;
@@ -163,16 +173,19 @@ function storageCard(body,actions,data,{cid}) {
       centerText(!copies.leaders.length ? "More measurements are needed before comparing limits." :
         (lead ? "Highest measured limit · " + lead : "Tied for highest measured limit") + " · " + copies.limit +
         " across " + n + " measured copies. A scan limit is an upper bound."));
-    for (const c of cardsFor(copies.card_ids)) body.append(physicalRow(c,[c.card_id,
-      copies.leaders.includes(c.card_id) && (lead ? "Highest limit" : "Tied"),
-      c.scan_grade ? "Limit " + c.scan_grade : "No limit"].filter(Boolean).join(" · "),
-      () => storagePage("card",{cid:c.card_id},true)));
+    const blocked = new Set(state.home.inbox.items.map(i => i.card_id));
+    for (const c of cardsFor(copies.card_ids)) {
+      const limit = c.grade_review?.ceiling;
+      const compare = blocked.has(c.card_id) || c.grade_review?.conflict ? "Needs review before comparing" :
+        limit == null ? "No measured limit" : [copies.leaders.includes(c.card_id) && (lead ? "Highest" : "Tied"),
+          c.grade_review.limiter || "Limit " + limit].filter(Boolean).join(" · ");
+      const note = [c.card_id === cid && "This copy",c.card_id,compare].filter(Boolean).join(" · ");
+      body.append(physicalRow(c,note,() => storagePage("card",{cid:c.card_id},true)));
+    }
     body.append(centerButton("Compare side by side", () => showPair(card,cardsFor(copies.card_ids.filter(id => id !== cid)))));
   }
-  const neighbors = cardsFor([box.card_ids[index-1],box.card_ids[index+1]].filter(Boolean));
-  if (neighbors.length) body.append(h("h3", {}, "Nearby in storage"),
-    ...neighbors.map(c => physicalRow(c,c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card",
-      () => storagePage("card",{cid:c.card_id},true))));
+  body.append(centerText("Original scan · " + card.batch + " · Position " + card.position + " · " +
+    (card.load_place || "–") + " of " + (card.load_size || "–") + " in this import · " + scannedAt(card)));
   if (pull) {
     const next = {waiting:["Mark pulled","pull"],pulled:["Mark returned","return"],returned:["Pull again","reset"]}[pull.state];
     actions.append(storageCommand(next[0], () => changePull(card,pull,next[1])));
@@ -312,7 +325,7 @@ function storageWalk(body,actions,data,options) {
   if (!card) return body.append(centerText("The list changed. Reload to continue."));
   const reason = state.home.inbox.items.find(i => i.card_id === pull.card_id);
   body.append(h("div", {className:"shelf-label"},cardLocation(card)),
-    h("h3", {}, centerCardLabel(card)),scanPair(card),
+    physicalHeading(card),scanPair(card),
     centerText([reason && reviewName(reason.kind),card.set_aside && card.kept_apart !== "yes" && card.set_aside,
       pull.kinds.includes("rescan") && "Rescan",pull.kinds.includes("submit") && "PSA queue",
       pull.kinds.includes("personal") && "My pick"].filter(Boolean).join(" · ") || "Return to storage"),

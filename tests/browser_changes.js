@@ -199,6 +199,11 @@ async function checkLibraryChanges(expectedLibrary) {
   check(!card(neighbor).same_as && card(neighbor).card_number === "2", "Could not restore the demo");
 
   // Move a real selection, then walk a filtered list. The neighboring scans never change.
+  openStorage("card",{cid:id});
+  const body = $("storage-body");
+  check(body.innerText.includes("Based on the original scan order") && body.innerText.includes("Next card") &&
+    body.scrollWidth <= body.clientWidth && body.querySelector(".physical-heading").innerText.includes(id),
+    "The original position or next card was lost on mobile");
   const beforeMove = ids.map(id => [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision]);
   const pull = () => home().storage.pulls.find(p => p.card_id === id);
   openStorage("move",{ids});
@@ -223,7 +228,8 @@ async function checkLibraryChanges(expectedLibrary) {
     [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision].join() === beforeMove[n].join()),
     "Move disturbed original order");
   storagePage("card",{cid:id});
-  check($("storage-body").innerText.includes("Next card"), "Missing physical neighbor");
+  check(body.innerText.includes("Next card") && !body.innerText.includes("Based on the original scan order") &&
+    body.innerText.includes("Original scan") && body.scrollWidth <= body.clientWidth, "Wrong position after move");
   click("#storage-body","Add to pull list");
   await until(() => !storageFlow.busy && pull()?.kinds.includes("personal"),"Personal pull lost");
   storagePage("pulls",{kind:"personal",container:"box:Case 2"});
