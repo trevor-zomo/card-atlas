@@ -1281,6 +1281,7 @@ struct ToolsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .disabled(server.backendMode == .local && store.isScanLaneBusy)
 
             if server.backendMode == .remote {
                 Text("The library lives on a server that is always on, such as the Card Grading container on the NAS. It is reached on the home Wi-Fi, and away from home over Tailscale.")
@@ -1422,6 +1423,11 @@ struct ToolsView: View {
                     }
                     .buttonStyle(.tonal)
                     .disabled(!server.status.isRunning)
+                }
+                .disabled(store.isScanLaneBusy)
+                if store.isScanLaneBusy {
+                    Text("Finish or cancel the scan before changing the local server.")
+                        .font(.note).foregroundStyle(AppColors.muted)
                 }
 
                 if !server.logLines.isEmpty {

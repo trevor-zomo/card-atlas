@@ -241,6 +241,7 @@ public final class AppStore: ObservableObject {
     var uploadTask: Task<Void, Never>?
     var uploadRetryTask: Task<Void, Never>?
     private var didBootstrap: Bool = false
+    private var bootTask: Task<Void, Never>?
     private var lastRefreshAt: Date = .distantPast
     private var refreshGeneration = 0
     /// How long until the next look whether the server can take the waiting captures (seconds).
@@ -401,7 +402,16 @@ public final class AppStore: ObservableObject {
     }
 
     public func bootstrap() async {
-        if let cached = await cache.loadSnapshot(), isCurrentServer(cached.serverURL) {
+        if let bootTask { await bootTask.value; return }
+        if didBootstrap { await refresh(); return }
+        let task = Task { await self.loadInitialLibrary() }
+        bootTask = task
+        await task.value
+        bootTask = nil
+    }
+
+    private func loadInitialLibrary() async {
+        if lastSyncedAt == nil, let cached = await cache.loadSnapshot(), isCurrentServer(cached.serverURL) {
             state = cached.state
             lastSyncedAt = cached.savedAt
             if scanBatch.isEmpty {

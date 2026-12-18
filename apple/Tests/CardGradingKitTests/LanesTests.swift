@@ -119,6 +119,61 @@ private func state(jobs: String?, queue waiting: String?, legacy: String = "null
 
 @Suite("Lanes: the scanner does not wait for the cards to be read", .serialized)
 struct LanesTests {
+    #if os(macOS)
+    @Test("Simultaneous windows share a local engine and reopening preserves a paused feeder job")
+    @MainActor func reopenDuringScan() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let manager = LocalServerManager(defaults: defaults)
+        defer {
+            manager.stop()
+            LaneServer.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        // A disposable child stands in for Python. All HTTP calls use LaneServer.
+        let executable = folder.appendingPathComponent("fake-engine")
+        try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        manager.backendMode = .local
+        manager.executablePath = executable.path
+        manager.libraryPath = folder.appendingPathComponent("empty").path
+        manager.shareOnLAN = false
+        let store = AppStore(cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                             guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: LaneServer.session())
+        let pings = Counter()
+        let paused = #"{"number":8,"lane":"scan","kind":"scan","state":"running","step":"review","quality_review":{"token":"original","total":1,"items":[]}}"#
+        LaneServer.handler = { _, path, _ in
+            switch path {
+            case "/api/ping":
+                pings.add()
+                return pings.value == 1 ? (503, "{}") : (200, #"{"ok":true,"library":"/data/my_cards"}"#)
+            case "/api/state":
+                return (200, state(jobs: #"{"scan":\#(paused),"work":null}"#, queue: nil))
+            default: return (404, "{}")
+            }
+        }
+        async let first: Void = manager.ensureRunning(store: store)
+        async let second: Void = manager.ensureRunning(store: store)
+        _ = await (first, second)
+        #expect(manager.status == .running(external: false))
+        #expect(store.jobs.scan?.qualityReview?.token == "original")
+        await manager.ensureRunning(store: store)
+        await manager.ensureRunning(store: store)
+        await manager.restart(store: store)
+        await manager.switchMode(.remote, store: store)
+        #expect(manager.backendMode == .local && manager.status == .running(external: false))
+        #expect(store.jobs.scan?.qualityReview?.token == "original")
+        #expect(pings.value == 2)
+        #expect(manager.logLines.filter { $0.contains("Started ") }.count == 1)
+        store.pollTask?.cancel()
+    }
+    #endif
+
     @Test("Offline photos survive relaunch and a server switch without entering the wrong library")
     @MainActor func captureDestinations() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -199,7 +199,7 @@
 		5AD118BCC2C7309419D207B1 /* WaitingCapturesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WaitingCapturesView.swift"; path = "Sources/CardGradingApp/Views/WaitingCapturesView.swift"; sourceTree = "<group>"; };
 		354F44F90D597E85948CE7D9 /* CardCaptureSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardCaptureSheet.swift"; path = "Sources/CardGradingApp/iOS/CardCaptureSheet.swift"; sourceTree = "<group>"; };
 		F277E93F553F0A0495DC57E8 /* ConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ConnectionSheet.swift"; path = "Sources/CardGradingApp/iOS/ConnectionSheet.swift"; sourceTree = "<group>"; };
-		AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalServerManager.swift"; path = "Sources/CardGradingApp/macOS/LocalServerManager.swift"; sourceTree = "<group>"; };
+		AA64F7216EE0D52C49B78409 /* LocalServerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalServerManager.swift"; path = "Sources/CardGradingKit/LocalServerManager.swift"; sourceTree = "<group>"; };
 		E6AA45CB3BE7400B96C884E0 /* MenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MenuBarView.swift"; path = "Sources/CardGradingApp/macOS/MenuBarView.swift"; sourceTree = "<group>"; };
 		94FD65614B0AD501280AB5F2 /* CardGradingKitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardGradingKitTests.swift"; path = "Tests/CardGradingKitTests/CardGradingKitTests.swift"; sourceTree = "<group>"; };
 		6D85B4062496AACC6D85BE1F /* GuideMatcherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GuideMatcherTests.swift"; path = "Tests/CardGradingKitTests/GuideMatcherTests.swift"; sourceTree = "<group>"; };
@@ -284,6 +284,7 @@
 				AC9A5FBFC0C3B21F577FFA6B,
 				AE3709487442687B32A2A941,
 				D5853746ED153F68ACBEBA18,
+				AA64F7216EE0D52C49B78409,
 			);
 			name = CardGradingKit;
 			sourceTree = "<group>";
@@ -347,7 +348,6 @@
 		0112514560F5BC5CF1ECEF39 = {
 			isa = PBXGroup;
 			children = (
-				AA64F7216EE0D52C49B78409,
 				E6AA45CB3BE7400B96C884E0,
 			);
 			name = macOS;
@@ -542,6 +542,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				DE97871A15BA111D9B7E5D8F,
 				A5770D2D52D76BB5FAE5893B,
 				EF5CBCDF239FA3F711539E96,
 				99DE2FF1628372DA75994BCB,
@@ -642,7 +643,6 @@
 				4848971C35AB941B87DC5362,
 				A8579435B70C8FF36AEC4991,
 				8E081C6EB6B2B48406F19BD9,
-				DE97871A15BA111D9B7E5D8F,
 				D3DA2B2D715987C3183BE4D1,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

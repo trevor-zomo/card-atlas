@@ -1,6 +1,5 @@
 #if os(macOS)
 import AppKit
-import CardGradingKit
 import Darwin
 import Foundation
 
@@ -49,34 +48,36 @@ public final class LocalServerManager: NSObject, ObservableObject {
     @Published public private(set) var bonjourPublished: Bool = false
 
     @Published public var backendMode: BackendMode {
-        didSet { UserDefaults.standard.set(backendMode.rawValue, forKey: Keys.backendMode) }
+        didSet { defaults.set(backendMode.rawValue, forKey: Keys.backendMode) }
     }
     @Published public var remoteServerURL: String {
-        didSet { UserDefaults.standard.set(remoteServerURL, forKey: Keys.remoteServerURL) }
+        didSet { defaults.set(remoteServerURL, forKey: Keys.remoteServerURL) }
     }
     @Published public var remoteToken: String {
-        didSet { UserDefaults.standard.set(remoteToken, forKey: Keys.remoteToken) }
+        didSet { defaults.set(remoteToken, forKey: Keys.remoteToken) }
     }
 
     @Published public var libraryPath: String {
-        didSet { UserDefaults.standard.set(libraryPath, forKey: Keys.libraryPath) }
+        didSet { defaults.set(libraryPath, forKey: Keys.libraryPath) }
     }
     @Published public var executablePath: String {
-        didSet { UserDefaults.standard.set(executablePath, forKey: Keys.executablePath) }
+        didSet { defaults.set(executablePath, forKey: Keys.executablePath) }
     }
     @Published public var port: Int {
-        didSet { UserDefaults.standard.set(port, forKey: Keys.port) }
+        didSet { defaults.set(port, forKey: Keys.port) }
     }
     @Published public var shareOnLAN: Bool {
-        didSet { UserDefaults.standard.set(shareOnLAN, forKey: Keys.shareOnLAN) }
+        didSet { defaults.set(shareOnLAN, forKey: Keys.shareOnLAN) }
     }
     @Published public var modelURLs: String {
-        didSet { UserDefaults.standard.set(modelURLs, forKey: Keys.modelURLs) }
+        didSet { defaults.set(modelURLs, forKey: Keys.modelURLs) }
     }
     @Published public var lanToken: String {
-        didSet { UserDefaults.standard.set(lanToken, forKey: Keys.lanToken) }
+        didSet { defaults.set(lanToken, forKey: Keys.lanToken) }
     }
 
+    private let defaults: UserDefaults
+    private var startup: (id: UUID, task: Task<Void, Never>)?
     private var process: Process?
     private var outputPipe: Pipe?
     private var netService: NetService?
@@ -94,8 +95,8 @@ public final class LocalServerManager: NSObject, ObservableObject {
         static let lanToken = "cardgrading.mac.lanToken"
     }
 
-    public override init() {
-        let defaults = UserDefaults.standard
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let repoRoot = Self.discoverRepoRoot()
 
         let savedMode = defaults.string(forKey: Keys.backendMode).flatMap(BackendMode.init(rawValue:))
@@ -137,19 +138,31 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
     // MARK: - Lifecycle
 
+    /// Windows come and go while the menu bar can still be scanning. Share a launch
+    /// (including the port probe) and never terminate an owned process on window open.
     public func ensureRunning(store: AppStore) async {
+        if let startup { await startup.task.value; return }
+        if backendMode == .local, process?.isRunning == true { return }
+        let id = UUID()
+        let task = Task { await self.connectOrLaunch(store: store) }
+        startup = (id, task)
+        await task.value
+        if startup?.id == id { startup = nil }
+    }
+
+    private func connectOrLaunch(store: AppStore) async {
+        guard !Task.isCancelled else { return }
         lanURLs = Self.detectLANURLs(port: port)
 
         if backendMode == .remote {
-            stop()
             let target = remoteServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveURL = target.isEmpty ? AppStore.defaultNASServerURL : target
             store.serverURLString = effectiveURL
             store.authToken = remoteToken
             status = .starting
-            if let url = APIClient.normalizeURLString(effectiveURL),
-               let ping = try? await APIClient(baseURL: url, token: remoteToken).ping(),
-               ping.ok {
+            let ping = try? await store.client?.ping()
+            guard !Task.isCancelled else { return }
+            if let ping, ping.ok {
                 status = .running(external: true)
                 appendLog("Connected to NAS backend at \(effectiveURL) (\(ping.libraryName))")
             } else {
@@ -163,7 +176,9 @@ public final class LocalServerManager: NSObject, ObservableObject {
         store.authToken = lanToken
 
         // If a server is already responding on this port (e.g., started from terminal), attach cleanly
-        if process == nil, let ping = try? await APIClient(baseURL: URL(string: localURLString)!, token: lanToken).ping(), ping.ok {
+        let ping = try? await store.client?.ping()
+        guard !Task.isCancelled, process?.isRunning != true else { return }
+        if let ping, ping.ok {
             status = .running(external: true)
             appendLog("Attached to existing Card Grading server at \(localURLString) (\(ping.libraryName))")
             if shareOnLAN {
@@ -172,10 +187,11 @@ public final class LocalServerManager: NSObject, ObservableObject {
             return
         }
 
-        await start(store: store)
+        await launch(store: store)
     }
 
     public func connectRemote(url: String, token: String, store: AppStore) async -> Bool {
+        guard canLeaveLocalEngine(store) else { return false }
         stop()
         backendMode = .remote
         remoteServerURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -186,13 +202,17 @@ public final class LocalServerManager: NSObject, ObservableObject {
     }
 
     public func switchMode(_ mode: BackendMode, store: AppStore) async {
+        if mode != backendMode {
+            guard canLeaveLocalEngine(store) else { return }
+            stop()
+        }
         backendMode = mode
         await ensureRunning(store: store)
         await store.refresh()
     }
 
-    public func start(store: AppStore) async {
-        stop()
+    private func launch(store: AppStore) async {
+        guard !Task.isCancelled, process?.isRunning != true else { return }
         lanURLs = Self.detectLANURLs(port: port)
         status = .starting
 
@@ -251,17 +271,15 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
         proc.terminationHandler = { [weak self] terminated in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.process === terminated else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.outputPipe = nil
-                if self.process === terminated {
-                    self.process = nil
-                    self.stopBonjour()
-                    if terminated.terminationStatus != 0 && self.status != .stopped {
-                        self.status = .error("Server exited (code \(terminated.terminationStatus))")
-                    } else if self.status != .stopped {
-                        self.status = .stopped
-                    }
+                self.process = nil
+                self.stopBonjour()
+                if terminated.terminationStatus != 0 && self.status != .stopped {
+                    self.status = .error("Server exited (code \(terminated.terminationStatus))")
+                } else {
+                    self.status = .stopped
                 }
             }
         }
@@ -279,18 +297,17 @@ public final class LocalServerManager: NSObject, ObservableObject {
         // Wait up to 6 seconds for /api/ping to respond
         store.serverURLString = localURLString
         store.authToken = trimmedToken
-        let client = APIClient(baseURL: URL(string: localURLString)!, token: trimmedToken)
+        guard let client = store.client else { return }
         for _ in 0 ..< 30 {
-            if let ping = try? await client.ping(), ping.ok {
+            let ping = try? await client.ping()
+            guard !Task.isCancelled, process === proc, proc.isRunning else { return }
+            if let ping, ping.ok {
                 status = .running(external: false)
                 if shareOnLAN {
                     publishBonjour(libraryName: ping.libraryName)
                 }
                 await store.refresh()
                 return
-            }
-            if process?.isRunning == false {
-                break
             }
             try? await Task.sleep(for: .milliseconds(200))
         }
@@ -299,11 +316,28 @@ public final class LocalServerManager: NSObject, ObservableObject {
         }
     }
 
+    private func canLeaveLocalEngine(_ store: AppStore) -> Bool {
+        guard process?.isRunning == true, store.isScanLaneBusy else { return true }
+        store.showToast("Finish or cancel the scan before changing the local server.")
+        return false
+    }
+
     public func restart(store: AppStore) async {
-        await start(store: store)
+        guard canLeaveLocalEngine(store) else { return }
+        let previous = process
+        stop()
+        if let previous {
+            // Let the old listener release the port before probing it.
+            for _ in 0 ..< 60 where previous.isRunning {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        await ensureRunning(store: store)
     }
 
     public func stop() {
+        startup?.task.cancel()
+        startup = nil
         stopBonjour()
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         outputPipe = nil
