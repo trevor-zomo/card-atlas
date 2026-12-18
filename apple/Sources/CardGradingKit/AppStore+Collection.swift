@@ -10,7 +10,7 @@ extension Card {
 
 extension AppStore {
     public var collectionSource: String {
-        let origin = client?.baseURL.absoluteString ?? serverURLString
+        let origin = CaptureDestination.endpoint(serverURLString) ?? ""
         return origin + "|" + (state.home?.source.key ?? state.library)
     }
 

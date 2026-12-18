@@ -326,10 +326,10 @@ struct CardCaptureSheet: View {
             }
             cards.append(CapturedCard(front: frontData, back: backData))
         }
-        let selected = target
+        let selected = target, source = store.collectionSource
         guard let approved = await reviewer.review(cards, store: store, secondLook: secondLook, target: selected) else { return }
-        guard selected == target else {
-            errorMessage = "The selected card changed. Check the current rescan before adding."
+        guard selected == target, source == store.collectionSource else {
+            errorMessage = "The library or selected card changed. Review these photos again."
             return
         }
         let kept = await store.keepCapture(

@@ -26,8 +26,8 @@ struct UploadIntegrityTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let queue = UploadQueue(directory: folder)
         let original = try await queue.add(batch: "box", cards: [CapturedCard(front: Data([1, 2, 3]))],
-                                           singleSided: true, secondLook: false)
-        _ = await UploadQueueRunner.run(queue: queue, transport: RestartedMac(), retryFailed: false,
+                                           singleSided: true, secondLook: false, destination: .sample())
+        _ = await UploadQueueRunner.run(queue: queue, transport: RestartedMac(), retryFailed: false, destination: .sample(),
                                         pollEvery: .milliseconds(1))
         let remaining = await queue.captures()
         #expect(remaining.count == original.count)

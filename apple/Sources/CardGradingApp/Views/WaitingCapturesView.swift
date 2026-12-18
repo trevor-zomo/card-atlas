@@ -9,6 +9,7 @@ struct WaitingCapturesView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var confirmingDeleteId: String?
+    @State private var assignment: (capture: QueuedCapture, destination: CaptureDestination)?
 
     var body: some View {
         NavigationStack {
@@ -36,9 +37,21 @@ struct WaitingCapturesView: View {
                     Button("Upload now") {
                         store.uploadWaitingCaptures(retryFailed: true)
                     }
-                    .disabled(store.waitingCaptures.isEmpty || store.isUploadingCaptures || !store.connectionStatus.isOnline)
+                    .disabled(!store.canUploadWaitingCaptures)
                 }
             }
+        }
+        .confirmationDialog(
+            "Upload these photos to this library?",
+            isPresented: Binding(get: { assignment != nil }, set: { if !$0 { assignment = nil } }),
+            titleVisibility: .visible, presenting: assignment
+        ) { choice in
+            Button("Upload to \(choice.capture.batch)") {
+                Task { await store.assignCapture(choice.capture, to: choice.destination) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { choice in
+            Text("\(choice.destination.label)\nBox \(choice.capture.batch). This capture will leave the device after the library accepts it.")
         }
         #if os(macOS)
         .frame(minWidth: 520, idealWidth: 640, minHeight: 460, idealHeight: 620)
@@ -113,6 +126,7 @@ struct WaitingCapturesView: View {
                     }
                     .buttonStyle(.primary(.alert))
                     .controlSize(.small)
+                    .disabled(store.isUploadingCaptures)
                     Button("Keep") { confirmingDeleteId = nil }
                         .buttonStyle(.tonal)
                         .controlSize(.small)
@@ -124,8 +138,31 @@ struct WaitingCapturesView: View {
                     }
                     .buttonStyle(.tonal)
                     .controlSize(.small)
+                    .disabled(store.isUploadingCaptures)
                     .accessibilityLabel("Delete this capture")
                 }
+            }
+
+            if !store.belongsHere(capture) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(capture.destination.map { "Waiting for \($0.label)" } ?? "No library assigned",
+                          systemImage: "pause.circle")
+                        .font(.note.weight(.medium))
+                    if let destination = store.captureDestination, store.canAssign(capture) {
+                        Button("Send to \(destination.label)…") {
+                            assignment = (capture, destination)
+                        }
+                        .buttonStyle(.tonal)
+                    } else if capture.rescanTarget != nil {
+                        Text("Reconnect to the library where you selected this physical card.")
+                            .font(.note).foregroundStyle(AppColors.muted)
+                    } else if !store.connectionStatus.isOnline {
+                        Text("Connect to a library to choose where to upload.")
+                            .font(.note).foregroundStyle(AppColors.muted)
+                    }
+                }
+            } else if let destination = capture.destination {
+                Text(destination.label).font(.note).foregroundStyle(AppColors.muted)
             }
 
             if confirmingDeleteId == capture.id {

@@ -1290,6 +1290,10 @@ def test_ping_and_upload_cards(server, library):
     assert ping["ok"] is True and ping["app"] == "card-grading" and ping["cards"] == 3 and not ping["auth_required"]
     assert ping["targeted_rescans"] is True
     assert ping["guided_rescans"] is True
+    assert ping["library_key"] == call(server + "/api/state")[1]["home"]["source"]["key"]
+    wrong = {"batch": "ios01", "library_key": "previous-library", "cards": [{"front": "ignored"}]}
+    assert call(server + "/api/upload", wrong)[0] == 412
+    assert call(server + "/api/jobs")[1]["scan"] is None
 
     # Reject bad uploads cleanly before starting a job
     assert call(server + "/api/upload", {"batch": "box02", "cards": []})[0] == 400
@@ -1298,7 +1302,8 @@ def test_ping_and_upload_cards(server, library):
     # Duplex upload (front + back) with data URI prefix
     front_b64 = "data:image/jpeg;base64," + _encode_card((170, 50, 50))
     back_b64 = _encode_card((85, 85, 85))
-    status, _ = call(server + "/api/upload", {"batch": "ios01", "cards": [{"front": front_b64, "back": back_b64}]})
+    status, _ = call(server + "/api/upload", {"batch": "ios01", "library_key": ping["library_key"],
+                                               "cards": [{"front": front_b64, "back": back_b64}]})
     assert status == 200
     job = wait_for_job(server, "scan")
     assert job["state"] == "done" and "1 card added to ios01" in job["message"] and job["kind"] == "upload"

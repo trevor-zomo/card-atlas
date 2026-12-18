@@ -252,6 +252,7 @@ struct CardGradingKitTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = AppStore(uploadQueue: UploadQueue(directory: folder), userDefaults: defaults)
         let original = Card(cardId: "box01-0004", batch: "box01", scannedAt: "stamp", cardCode: "1975_310")
+        store.serverURLString = "http://library.test"
         store.state.library = "/cards"
         store.prepareRescan(for: original)
         let target = try #require(store.preparedTarget)
@@ -311,8 +312,9 @@ struct CardGradingKitTests {
                                     secondLook: true, rescanTarget: target)
             Issue.record("A guided rescan needs both faces")
         } catch UploadQueueError.missingBack {}
+        let destination = CaptureDestination.sample("http://library.test")
         let saved = try await queue.add(batch: "box01", cards: [pair], singleSided: false,
-                                        secondLook: true, rescanTarget: target)
+                                        secondLook: true, rescanTarget: target, destination: destination)
         let reopened = UploadQueue(directory: folder)
         let capture = try #require(await reopened.captures().first)
         #expect(capture.rescanTarget?.step == "once" && capture.id == saved.first?.id)
@@ -347,7 +349,7 @@ struct CardGradingKitTests {
                                     singleSided: false, secondLook: true, target: target)
         _ = try await api.startImportFolder(batch: "box01", folder: "/in", singleSided: false,
                                             secondLook: true, target: target)
-        let outcome = await UploadQueueRunner.run(queue: reopened, transport: api, retryFailed: false)
+        let outcome = await UploadQueueRunner.run(queue: reopened, transport: api, retryFailed: false, destination: destination)
         #expect(outcome == .finished)
         for path in ["/api/scan", "/api/upload", "/api/import"] {
             #expect(seen.last(path: path)?.json["rescan_step"] as? String == "once")
@@ -1248,6 +1250,11 @@ struct CardGradingKitTests {
         let otherHost = await store.loadImageData(relativePath: path, width: 960)
         #expect(otherHost == nil)
         store.serverURLString = server
+        // Switching back cannot restore an unverified snapshot from another address.
+        #expect(store.state.cards.isEmpty && store.imageCacheKey(path) != keyA)
+        store.state.library = "/a"
+        store.state.cards = [card]
+        #expect(store.imageCacheKey(path) == keyA)
         let disk = OfflineCache(directory: dir)
         let saved = await disk.cachedImage(relativePath: store.imageCacheKey(path), width: 960)
         #expect(saved?.data == first)

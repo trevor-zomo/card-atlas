@@ -2,6 +2,14 @@ import Foundation
 import Testing
 @testable import CardGradingKit
 
+extension CaptureDestination {
+    static func sample(_ server: String = "http://mock.local:8765") -> CaptureDestination {
+        var state = AppState.empty
+        state.library = "/cards"
+        return CaptureDestination(server: server, state: state)!
+    }
+}
+
 /// A Mac that takes uploads in as the server does: one job at a time, and every upload once, by
 /// its name. What goes wrong on the way is set by the test.
 private actor FakeMac: UploadTransport {
@@ -114,7 +122,7 @@ private func emptyFolder() -> URL {
 }
 
 private func run(_ queue: UploadQueue, _ mac: FakeMac, retryFailed: Bool = false) async -> UploadQueueStop {
-    await UploadQueueRunner.run(queue: queue, transport: mac, retryFailed: retryFailed, pollEvery: .milliseconds(2))
+    await UploadQueueRunner.run(queue: queue, transport: mac, retryFailed: retryFailed, destination: .sample(), pollEvery: .milliseconds(2))
 }
 
 @Suite("UploadQueue")
@@ -206,9 +214,9 @@ struct UploadQueueTests {
         let queue = UploadQueue(directory: folder)
         let now = Date()
         let older = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                        secondLook: false, takenAt: now.addingTimeInterval(-300))[0]
+                                        secondLook: false, destination: .sample(), takenAt: now.addingTimeInterval(-300))[0]
         let newer = try await queue.add(batch: "box05", cards: [CapturedCard(front: photo())], singleSided: true,
-                                        secondLook: false, takenAt: now)[0]
+                                        secondLook: false, destination: .sample(), takenAt: now)[0]
         let mac = FakeMac(queue: queue)
 
         let stop = await run(queue, mac)
@@ -228,9 +236,9 @@ struct UploadQueueTests {
         let queue = UploadQueue(directory: folder)
         let now = Date()
         let first = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                        secondLook: false, takenAt: now.addingTimeInterval(-60))[0]
+                                        secondLook: false, destination: .sample(), takenAt: now.addingTimeInterval(-60))[0]
         let second = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                         secondLook: false, takenAt: now)[0]
+                                         secondLook: false, destination: .sample(), takenAt: now)[0]
         let mac = FakeMac(queue: queue)
         await mac.set(failNext: "No cards were scanned")
 
@@ -253,7 +261,7 @@ struct UploadQueueTests {
 
         // a request that the server refuses (a box name that is none) is a failure with its reason too
         let third = try await queue.add(batch: "box 04?", cards: [CapturedCard(front: photo())], singleSided: true,
-                                        secondLook: false)[0]
+                                        secondLook: false, destination: .sample())[0]
         await mac.set(refuseNext: "The name of a box is letters, digits, '-' and '_'")
         stop = await run(queue, mac)
         kept = await queue.captures()
@@ -273,7 +281,7 @@ struct UploadQueueTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let queue = UploadQueue(directory: folder)
         let capture = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                          secondLook: false)[0]
+                                          secondLook: false, destination: .sample())[0]
         let mac = FakeMac(queue: queue)
 
         // the Mac takes the cards in, and the answer does not arrive: the capture stays as it is
@@ -293,7 +301,7 @@ struct UploadQueueTests {
 
         // sent again after the job is over: the Mac says that it has it, and no job is started
         let again = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                        secondLook: false)[0]
+                                        secondLook: false, destination: .sample())[0]
         await mac.set(loseNextAnswer: true)
         stop = await run(queue, mac)
         #expect(stop == .unreachable("The network connection was lost."))
@@ -310,7 +318,7 @@ struct UploadQueueTests {
         // a job that failed after its cards were in: the capture stays with the reason, and the
         // next try finds that the Mac has it already
         let late = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                       secondLook: false)[0]
+                                       secondLook: false, destination: .sample())[0]
         await mac.set(failAfterAdding: "The card reader does not answer")
         stop = await run(queue, mac)
         kept = await queue.captures()
@@ -327,7 +335,7 @@ struct UploadQueueTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let queue = UploadQueue(directory: folder)
         let capture = try await queue.add(batch: "box04", cards: [CapturedCard(front: photo())], singleSided: true,
-                                          secondLook: false)[0]
+                                          secondLook: false, destination: .sample())[0]
         let mac = FakeMac(queue: queue)
 
         await mac.set(unreachable: true)
@@ -366,6 +374,13 @@ struct UploadAnswerTests {
         override func stopLoading() {}
 
         override func startLoading() {
+            if request.url?.path == "/api/ping" {
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"library":"/cards"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
             if let stream = request.httpBodyStream {
                 stream.open()
                 var data = Data()
@@ -398,7 +413,7 @@ struct UploadAnswerTests {
     func answers() async throws {
         let capture = QueuedCapture(
             id: "3F2504E0-4F89-11D3-9A0C-0305E82C3301", batch: "box04", singleSided: true, secondLook: true,
-            takenAt: Date(), cards: [QueuedCard(front: "card-001-front.jpg")], bytes: 4
+            destination: .sample(), takenAt: Date(), cards: [QueuedCard(front: "card-001-front.jpg")], bytes: 4
         )
         let items = [CardUploadItem(frontJPEG: Data([0xFF, 0xD8, 0xFF, 0xD9]))]
 

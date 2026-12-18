@@ -844,9 +844,11 @@ struct CardShowScannerView: View {
                     return
                 }
                 if await upload(checked.front, checked.back) {
-                    keptNote = store.connectionStatus.isOnline
-                        ? "Queued for \(store.scanBatch). Check the upload in Add cards."
-                        : "Saved on this device. It will upload to \(store.scanBatch) when you reconnect."
+                    if let destination = store.captureDestination {
+                        keptNote = "Saved for \(batch) in \(destination.label). Check uploads in Add cards."
+                    } else {
+                        keptNote = "Saved on this device. Choose a destination in Add cards → Check uploads."
+                    }
                 } else {
                     errorMessage = store.toastMessage ?? "Couldn’t save this card. Check the box name in Add cards and try again."
                 }

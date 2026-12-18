@@ -18,6 +18,42 @@ public struct QueuedCard: Codable, Sendable, Equatable {
     }
 }
 
+/// A verified server and the library it was serving. Keep credentials out of the queue.
+public struct CaptureDestination: Codable, Sendable, Equatable {
+    let origin: String
+    let library: String
+    let key: String?
+
+    static func endpoint(_ server: String) -> String? {
+        guard let url = APIClient.normalizeURLString(server),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = parts.host, !host.isEmpty else { return nil }
+        parts.user = nil
+        parts.password = nil
+        parts.query = nil
+        parts.fragment = nil
+        parts.host = host.lowercased()
+        parts.scheme = parts.scheme?.lowercased()
+        if (parts.scheme == "http" && parts.port == 80) || (parts.scheme == "https" && parts.port == 443) {
+            parts.port = nil
+        }
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        return parts.string
+    }
+
+    init?(server: String, state: AppState) {
+        guard let endpoint = Self.endpoint(server), !state.library.isEmpty else { return nil }
+        origin = endpoint
+        library = state.library
+        key = state.home?.source.key
+    }
+
+    public var label: String {
+        let name = URL(fileURLWithPath: library).lastPathComponent
+        return "\(name) · \(origin)"
+    }
+}
+
 /// A capture that waits to be uploaded: no more cards than the server takes in one upload.
 public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     /// The name that the server knows this upload by (`upload_id`).
@@ -26,6 +62,8 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     public var singleSided: Bool
     public var secondLook: Bool
     public var rescanTarget: RescanTarget?
+    /// Older and first-launch captures need an explicit destination before automatic upload.
+    public var destination: CaptureDestination?
     /// Set only for sides explicitly chosen by the collector. Older captures omit this flag.
     public var preserveSides: Bool?
     public var takenAt: Date
@@ -42,6 +80,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
         singleSided: Bool,
         secondLook: Bool,
         rescanTarget: RescanTarget? = nil,
+        destination: CaptureDestination? = nil,
         preserveSides: Bool? = nil,
         takenAt: Date,
         cards: [QueuedCard],
@@ -54,6 +93,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
         self.singleSided = singleSided
         self.secondLook = secondLook
         self.rescanTarget = rescanTarget
+        self.destination = destination
         self.preserveSides = preserveSides
         self.takenAt = takenAt
         self.cards = cards
@@ -210,6 +250,7 @@ public actor UploadQueue {
         singleSided: Bool,
         secondLook: Bool,
         rescanTarget: RescanTarget? = nil,
+        destination: CaptureDestination? = nil,
         preserveSides: Bool? = nil,
         takenAt: Date = Date()
     ) throws -> [QueuedCapture] {
@@ -245,7 +286,7 @@ public actor UploadQueue {
                 // the parts of one capture keep their order: each is a moment later than the one before
                 let capture = QueuedCapture(
                     id: id, batch: batch, singleSided: singleSided, secondLook: secondLook,
-                    rescanTarget: rescanTarget,
+                    rescanTarget: rescanTarget, destination: destination,
                     preserveSides: preserveSides, takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
                 )
                 try write(capture, in: saving)
@@ -267,6 +308,20 @@ public actor UploadQueue {
 
     private func directory(of id: String) -> URL {
         folder.appendingPathComponent(id, isDirectory: true)
+    }
+
+    /// Keep the original upload ID so that a lost response never becomes a second copy.
+    func assign(_ capture: QueuedCapture, to destination: CaptureDestination) throws {
+        guard var current = captures().first(where: { $0.id == capture.id }), current == capture else {
+            throw UploadQueueError.couldNotKeep("The capture changed. Check the waiting list.")
+        }
+        if let target = current.rescanTarget,
+           current.destination != nil || target.library != destination.library {
+            throw UploadQueueError.invalidTarget
+        }
+        current.destination = destination
+        current.failure = ""
+        try write(current, in: directory(of: capture.id))
     }
 
     public func remove(_ id: String) {
@@ -355,11 +410,13 @@ public enum UploadQueueRunner {
         queue: UploadQueue,
         transport: any UploadTransport,
         retryFailed: Bool,
+        destination: CaptureDestination,
         pollEvery: Duration = .seconds(1),
         report: @Sendable (UploadQueueEvent) async -> Void = { _ in }
     ) async -> UploadQueueStop {
         for capture in await queue.captures() {
             if Task.isCancelled { return .finished }
+            guard capture.destination == destination else { continue }
             if !capture.failure.isEmpty && !retryFailed { continue }
 
             // the server takes cards in one job at a time: while another is running in that lane,
@@ -387,6 +444,7 @@ public enum UploadQueueRunner {
             // this one ended: the server then answers by the capture's name)
             var tries = 0
             sending: while tries < 2 {
+                if Task.isCancelled { return .finished }
                 tries += 1
                 let answer: UploadAnswer
                 do {

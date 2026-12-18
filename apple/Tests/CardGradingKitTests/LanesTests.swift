@@ -119,6 +119,108 @@ private func state(jobs: String?, queue waiting: String?, legacy: String = "null
 
 @Suite("Lanes: the scanner does not wait for the cards to be read", .serialized)
 struct LanesTests {
+    @Test("Offline photos survive relaunch and a server switch without entering the wrong library")
+    @MainActor func captureDestinations() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let first = "http://first.local:8765"
+        let second = "http://second.local:8765"
+        func makeStore() -> AppStore {
+            AppStore(defaultServerURL: first,
+                     cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                     guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                     uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                     userDefaults: defaults, session: LaneServer.session())
+        }
+        func serve(_ key: String, ping: String? = nil) {
+            let source = """
+            "home":{"source":{"label":"Mac","host":"local","name":"my_cards","key":"\(key)"},
+            "tasks":[],"boxes":[],"batch":"box03","recent":[]},"scanner":false
+            """
+            let response = state(jobs: #"{"scan":null,"work":null}"#, queue: nil)
+                .replacingOccurrences(of: #""scanner": true"#, with: source)
+            LaneServer.handler = { _, path, body in
+                switch path {
+                case "/api/state": return (200, response)
+                case "/api/jobs": return (200, #"{"scan":null,"work":null}"#)
+                case "/api/ping": return (200, #"{"ok":true,"library":"/data/my_cards","library_key":"\#(ping ?? key)"}"#)
+                case "/api/upload":
+                    let id = body["upload_id"] as? String ?? ""
+                    return (200, #"{"already_added":true,"upload_id":"\#(id)"}"#)
+                default: return (404, "{}")
+                }
+            }
+        }
+        func settle(_ store: AppStore) async throws {
+            for _ in 0..<200 where store.isUploadingCaptures || store.uploadTask != nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(!store.isUploadingCaptures)
+        }
+
+        LaneServer.forget()
+        let original = makeStore()
+        serve("A")
+        await original.refresh()
+        let destination = try #require(original.captureDestination)
+        #expect(destination.key == "A")
+        #expect(CaptureDestination.endpoint("http://name:secret@FIRST.local:8765/?token=private") == first)
+        original.connectionStatus = .offline("Away")
+        let photo = CapturedCard(front: Data([1, 2]))
+        #expect(await original.keepCapture(batch: "box03", cards: [photo], singleSided: true, secondLook: false))
+        original.stopUploads()
+        let pending = try #require(original.waitingCaptures.first)
+        #expect(pending.destination == destination)
+        let legacy = try await original.uploadQueue.add(batch: "box03", cards: [photo],
+                                                       singleSided: true, secondLook: false)[0]
+        original.serverURLString = second
+        LaneServer.handler = { _, _, _ in (503, "{}") }
+        let resumed = makeStore()
+        await resumed.bootstrap()
+        #expect(resumed.state.cards.isEmpty && resumed.lastSyncedAt == nil)
+        #expect(resumed.waitingCaptures.count == 2)
+        serve("B")
+        await resumed.refresh()
+        #expect(resumed.captureDestination?.key == "B" && !resumed.canUploadWaitingCaptures)
+        resumed.uploadWaitingCaptures(retryFailed: true)
+        try await settle(resumed)
+        #expect(LaneServer.requests(to: "/api/upload").isEmpty)
+        #expect(resumed.canAssign(pending) && resumed.canAssign(legacy))
+        let staleChoice = try #require(resumed.captureDestination)
+
+        // Even if the endpoint and folder name both match, a different mounted library cannot accept it.
+        serve("B")
+        _ = await resumed.connect(to: first + "/")
+        #expect(!resumed.canUploadWaitingCaptures && LaneServer.requests(to: "/api/upload").isEmpty)
+        serve("A")
+        await resumed.refresh()
+        try await settle(resumed)
+        let sent = LaneServer.requests(to: "/api/upload")
+        #expect(sent.count == 1 && sent.first?["upload_id"] as? String == pending.id)
+        #expect(sent.first?["library_key"] as? String == "A")
+        #expect(await resumed.uploadQueue.captures().map(\.id) == [legacy.id])
+        await resumed.assignCapture(legacy, to: staleChoice)
+        #expect(LaneServer.requests(to: "/api/upload").count == 1)
+        let held = try #require(resumed.waitingCaptures.first)
+        await resumed.assignCapture(held, to: destination)
+        try await settle(resumed)
+        #expect(LaneServer.requests(to: "/api/upload").last?["upload_id"] as? String == legacy.id)
+        #expect(await resumed.uploadQueue.captures().isEmpty)
+
+        serve("A", ping: "B")
+        #expect(await resumed.keepCapture(batch: "box03", cards: [photo], singleSided: true, secondLook: false))
+        try await settle(resumed)
+        #expect(LaneServer.requests(to: "/api/upload").count == 2)
+        #expect(await resumed.uploadQueue.captures().count == 1)
+        resumed.stopUploads()
+    }
+
     @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
     @MainActor
     func overlappingRefreshes() async throws {
@@ -505,9 +607,10 @@ struct LanesTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lanes-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let waiting = UploadQueue(directory: folder)
+        let destination = CaptureDestination.sample("http://lanes.local:8765")
         let capture = try await waiting.add(
             batch: "card-show", cards: [CapturedCard(front: Data([0xFF, 0xD8, 0x01, 0xFF, 0xD9]))], singleSided: true,
-            secondLook: false
+            secondLook: false, destination: destination
         )[0]
         let client = APIClient(baseURL: URL(string: "http://lanes.local:8765")!, session: LaneServer.session())
 
@@ -516,6 +619,8 @@ struct LanesTests {
         let taking = Counter()
         LaneServer.handler = { method, path, _ in
             switch (method, path) {
+            case ("GET", "/api/ping"):
+                return (200, #"{"ok":true,"library":"/cards"}"#)
             case ("GET", "/api/jobs"):
                 let scan: String
                 switch taking.value {
@@ -535,7 +640,8 @@ struct LanesTests {
                 return (404, "{\"error\": \"Not found\"}")
             }
         }
-        var stop = await UploadQueueRunner.run(queue: waiting, transport: client, retryFailed: false, pollEvery: .milliseconds(2))
+        var stop = await UploadQueueRunner.run(queue: waiting, transport: client, retryFailed: false,
+                                           destination: destination, pollEvery: .milliseconds(2))
         #expect(stop == .finished)
         #expect(await waiting.captures().isEmpty)
         #expect(LaneServer.requests(to: "/api/upload").count == 1)
@@ -544,7 +650,7 @@ struct LanesTests {
         // a scan of the feeder is in the same lane as an upload: that one is waited for
         _ = try await waiting.add(
             batch: "card-show", cards: [CapturedCard(front: Data([0xFF, 0xD8, 0x02, 0xFF, 0xD9]))], singleSided: true,
-            secondLook: false
+            secondLook: false, destination: destination
         )
         LaneServer.forget()
         LaneServer.handler = { method, path, _ in
@@ -552,7 +658,8 @@ struct LanesTests {
                 ? (200, "{\"scan\": \(job(32, "Scan into box03", lane: "scan", kind: "scan", step: "scan")), \"work\": null, \"queue\": \(queue("idle", cards: 0))}")
                 : (404, "{\"error\": \"Not found\"}")
         }
-        stop = await UploadQueueRunner.run(queue: waiting, transport: client, retryFailed: false, pollEvery: .milliseconds(2))
+        stop = await UploadQueueRunner.run(queue: waiting, transport: client, retryFailed: false,
+                                           destination: destination, pollEvery: .milliseconds(2))
         #expect(stop == .busy("Scan into box03"))
         #expect(await waiting.captures().count == 1 && LaneServer.requests(to: "/api/upload").isEmpty)
     }

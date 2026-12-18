@@ -14,10 +14,12 @@ extension AppStore {
     }
 
     func loadKeptGuide() async {
-        guard let kept = await guideStore.load() else { return }
-        guideInfo = kept.info
+        guard let kept = await guideStore.load(), isCurrentServer(kept.info.serverURL) else { return }
         let guide = kept.guide
-        guideMatcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+        let matcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+        guard isCurrentServer(kept.info.serverURL) else { return }
+        guideInfo = kept.info
+        guideMatcher = matcher
     }
 
     /// Fetches the set lists and prices from the server and keeps them in place of the ones before.
@@ -30,11 +32,15 @@ extension AppStore {
         isFetchingGuide = true
         defer { isFetchingGuide = false }
         do {
+            let server = CaptureDestination.endpoint(client.baseURL.absoluteString) ?? ""
             let data = try await client.fetchGuideData()
-            let saved = try await guideStore.save(data, serverURL: serverURLString)
-            guideInfo = saved.info
+            guard isCurrentServer(server) else { return }
+            let saved = try await guideStore.save(data, serverURL: server)
             let guide = saved.guide
-            guideMatcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+            let matcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
+            guard isCurrentServer(server) else { return }
+            guideInfo = saved.info
+            guideMatcher = matcher
             guideNote = ""
             if notify {
                 showToast("Set lists saved: \(saved.info.cards.formatted()) cards of \(saved.info.sets) sets")
@@ -56,13 +62,62 @@ extension AppStore {
         waitingCaptures.reduce(0) { $0 + $1.cards.count }
     }
 
-    /// Captures that are to be sent as soon as the server can take them: those that did not fail.
+    public var captureDestination: CaptureDestination? {
+        CaptureDestination(server: serverURLString, state: state)
+    }
+
+    public func belongsHere(_ capture: QueuedCapture) -> Bool {
+        guard let destination = captureDestination else { return false }
+        return capture.destination == destination
+    }
+
     var hasCapturesToSend: Bool {
-        waitingCaptures.contains { $0.failure.isEmpty }
+        waitingCaptures.contains { $0.failure.isEmpty && belongsHere($0) }
+    }
+
+    public var canUploadWaitingCaptures: Bool {
+        connectionStatus.isOnline && !isUploadingCaptures && waitingCaptures.contains(where: belongsHere)
+    }
+
+    public func canAssign(_ capture: QueuedCapture) -> Bool {
+        guard connectionStatus.isOnline, let destination = captureDestination,
+              !isUploadingCaptures, capture.destination != destination else { return false }
+        guard let target = capture.rescanTarget else { return true }
+        // A legacy targeted capture must still identify the very same physical copy.
+        guard capture.destination == nil, target.library == destination.library,
+              let original = card(withId: target.cardID) else { return false }
+        return RescanTarget(original, library: state.library, step: target.step) == target
+    }
+
+    public func assignCapture(_ capture: QueuedCapture, to destination: CaptureDestination) async {
+        guard destination == captureDestination, canAssign(capture) else {
+            showToast("The destination changed. Check this capture again.")
+            return
+        }
+        do {
+            try await uploadQueue.assign(capture, to: destination)
+            waitingCaptures = await uploadQueue.captures()
+            uploadNote = failedCapturesNote
+            if destination == captureDestination { uploadWaitingCaptures() }
+        } catch { showToast(error.localizedDescription) }
+    }
+
+    func stopUploads() {
+        uploadTask?.cancel()
+        uploadRetryTask?.cancel()
+        uploadTask = nil
+        uploadRetryTask = nil
+        isUploadingCaptures = false
+        uploadingCaptureId = ""
+        uploadNote = ""
     }
 
     /// What is said of the captures that stay because their upload failed; "" when none did.
     var failedCapturesNote: String {
+        let held = waitingCaptures.filter { !belongsHere($0) }.count
+        if held > 0 {
+            return "\(held) \(held == 1 ? "capture needs" : "captures need") a destination. Check the waiting list before uploading."
+        }
         let failed = waitingCaptures.filter { !$0.failure.isEmpty }.count
         if failed == 0 { return "" }
         return failed == 1
@@ -91,19 +146,24 @@ extension AppStore {
         let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
         if let error = CardLogic.boxNameError(trimmed) { showToast(error); return false }
         let target = sessionTarget ?? (secondLook ? preparedTarget : nil)
+        let destination = captureDestination
         do {
             try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided,
-                                      secondLook: secondLook, rescanTarget: target, preserveSides: preserveSides ? true : nil)
+                                      secondLook: secondLook, rescanTarget: target, destination: destination,
+                                      preserveSides: preserveSides ? true : nil)
         } catch {
             showToast(error.localizedDescription)
             return false
         }
-        if sessionTarget == nil {
+        if sessionTarget == nil && destination == captureDestination {
             if secondLook && target == preparedTarget { scanSecondLook = false }
             if preparedTarget == nil { scanBatch = trimmed }
         }
         waitingCaptures = await uploadQueue.captures()
-        if connectionStatus.isOnline {
+        if destination == nil || destination != captureDestination {
+            uploadNote = failedCapturesNote
+            showToast("Saved on this device. Choose a library in Waiting to upload.")
+        } else if connectionStatus.isOnline {
             uploadWaitingCaptures()
         } else {
             uploadNote = Self.outOfReachNote
@@ -116,8 +176,8 @@ extension AppStore {
     /// Sends the waiting captures, the oldest first and one job at a time. With `retryFailed`
     /// (the owner pressed "Upload Now") the ones that failed before are tried again too.
     public func uploadWaitingCaptures(retryFailed: Bool = false) {
-        guard uploadTask == nil, let client else { return }
-        guard retryFailed ? !waitingCaptures.isEmpty : hasCapturesToSend else { return }
+        guard uploadTask == nil, let client, let destination = captureDestination,
+              canUploadWaitingCaptures, retryFailed || hasCapturesToSend else { return }
         // cards come in one job at a time: while another runs in that lane (a scan of the feeder,
         // say), its end brings the app back here. The cards of the last stack being read in the
         // other lane hold nothing up
@@ -133,10 +193,12 @@ extension AppStore {
         let queue = uploadQueue
         uploadTask = Task { [weak self] in
             let stop = await UploadQueueRunner.run(
-                queue: queue, transport: client, retryFailed: retryFailed
+                queue: queue, transport: client, retryFailed: retryFailed, destination: destination
             ) { [weak self] event in
+                guard !Task.isCancelled else { return }
                 await self?.uploadQueueReported(event)
             }
+            guard !Task.isCancelled, self?.captureDestination == destination else { return }
             await self?.uploadsStopped(stop)
         }
     }
@@ -192,7 +254,7 @@ extension AppStore {
 
     /// Removes a waiting capture from the device: its cards are not uploaded.
     public func deleteWaitingCapture(_ capture: QueuedCapture) async {
-        guard capture.id != uploadingCaptureId else {
+        guard !isUploadingCaptures else {
             showToast("This capture is being uploaded right now")
             return
         }

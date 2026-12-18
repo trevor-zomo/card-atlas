@@ -45,6 +45,7 @@ from card_grading import (
     rescan_center,
     scans,
     sets,
+    specimens,
 )
 from card_grading.app_card_ops import CardOpsMixin
 from card_grading.app_cards import (
@@ -295,6 +296,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
         cards = [card_view(row, settings, places, finest) for row in rows]
+        specimens.enrich(self.library, rows, cards)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide)
         rescans = rescan_center.center(rows, cards, records)
@@ -420,6 +422,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "targeted_rescans": True,
             "guided_rescans": True,
             "library_name": resolved.name,
+            "library_key": dashboard.source(self.library)["key"],
             "library": str(resolved),
             "host": socket.gethostname(),
             "cards": sum(1 for row in rows if duplicates.original(row)),
@@ -437,6 +440,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         """
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
+        # Check before receipt lookup as well. A restored or replaced library can share a URL.
+        if "library_key" in options and options["library_key"] != dashboard.source(self.library)["key"]:
+            raise ApiError("The library changed. Reconnect to the original library before uploading.",
+                           HTTPStatus.PRECONDITION_FAILED)
         upload_id = options.get("upload_id") or ""
         if not isinstance(upload_id, str) or (upload_id and not _UPLOAD_ID_RE.fullmatch(upload_id)):
             raise ApiError("upload_id: letters, digits, '-', '_' and '.', 100 at most")

@@ -1,7 +1,7 @@
 // The three ways into the library share a box and the server's scan lane.
 const sources = ["photos", "feeder", "folder"];
 let addSource, submitting = false;
-let photos = [], backTarget = null, uploadKey = null;
+let photos = [], backTarget = null, uploadKey = null, photoLibrary;
 let previewUrls = [];
 let preparedRescan = null;
 let photoApproval = null, checkingPhotos = false;
@@ -149,6 +149,7 @@ function setPhotos(next) {
   // Leave room for base64 and the JSON envelope under the server's 50 MB request limit.
   if (files.reduce((sum, file) => sum + file.size, 0) > 37000000)
     return addError("Choose fewer or smaller photos. The total must be 37 MB or less.");
+  if (!photos.length || !next.length) photoLibrary = next.length ? state.home?.source?.key : undefined;
   photos = next;
   clearPhotoCheck();
   uploadKey = null;
@@ -215,6 +216,8 @@ function rescanFields(second) {
 }
 
 async function uploadPhotos(batch) {
+  if (photoLibrary !== state.home?.source?.key)
+    throw new Error("The library changed. Reconnect to the original library or choose the photos again.");
   // Retrying the same selection after a lost response must not create another copy.
   const second = $("photo-second").checked;
   const target = rescanFields(second);
@@ -229,7 +232,7 @@ async function uploadPhotos(batch) {
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
-  const body = {batch, cards, upload_id: uploadKey.id, preserve_sides: true, second_look: second, ...target};
+  const body = {batch, cards, upload_id: uploadKey.id, library_key: photoLibrary, preserve_sides: true, second_look: second, ...target};
   if (state.scan_repairs) {
     body.check_before_add = true;
     if (photoApproval !== uploadKey.id) {

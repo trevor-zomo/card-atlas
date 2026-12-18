@@ -75,7 +75,7 @@ struct GuidedSessionView: View {
         store.connectionStatus.isOnline && !busy && busyJob == nil && !store.isReadingOnDevice
     }
     private var waiting: QueuedCapture? {
-        store.waitingCaptures.first { $0.rescanTarget?.step == session.step && $0.rescanTarget?.library == store.state.library }
+        store.waitingCaptures.first { store.belongsHere($0) && $0.rescanTarget?.step == session.step }
     }
 
     var body: some View {
@@ -328,8 +328,13 @@ private struct SessionPhotoPair: View {
                     saving = true
                     Task {
                         defer { saving = false }
+                        let source = store.collectionSource
                         let cards = [CapturedCard(front: front, back: back)]
                         guard let checked = await reviewer.review(cards, store: store, secondLook: true, target: target) else { return }
+                        guard source == store.collectionSource else {
+                            error = "The library changed. Return to the selected card to save this rescan."
+                            return
+                        }
                         if await store.keepCapture(batch: target.batch, cards: checked,
                                                    singleSided: false, secondLook: true, sessionTarget: target) {
                             dismiss()

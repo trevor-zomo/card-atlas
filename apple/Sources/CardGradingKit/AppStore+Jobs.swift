@@ -453,6 +453,7 @@ extension AppStore {
         target: RescanTarget?,
         review: PhotoReviewer?
     ) async {
+        let source = collectionSource
         isPreparingFolder = true
         defer { isPreparingFolder = false }
         let cards: [CapturedCard]
@@ -469,7 +470,10 @@ extension AppStore {
             guard let checked = await review(cards, secondLook, target) else { return }
             approved = checked
         }
-        guard preparedTarget == target else { showToast("The selected card changed. Choose the folder again."); return }
+        guard preparedTarget == target, source == collectionSource else {
+            showToast("The library or selected card changed. Choose the folder again.")
+            return
+        }
         if await keepCapture(batch: batch, cards: approved, singleSided: singleSided, secondLook: secondLook,
                              preserveSides: false) {
             showToast("Queued \(cards.count) card\(cards.count == 1 ? "" : "s") for \(batch).")

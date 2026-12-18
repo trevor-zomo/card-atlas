@@ -616,12 +616,12 @@ struct ScanView: View {
                     Text("Upload now").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.primary)
-                .disabled(store.isUploadingCaptures || !store.connectionStatus.isOnline)
+                .disabled(!store.canUploadWaitingCaptures)
 
                 Button {
                     showWaitingCaptures = true
                 } label: {
-                    Text("Look through").frame(maxWidth: .infinity)
+                    Text("Check uploads").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.tonal)
             }

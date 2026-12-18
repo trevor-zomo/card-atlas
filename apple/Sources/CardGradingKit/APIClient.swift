@@ -587,12 +587,26 @@ public struct APIClient: Sendable {
     }
 
     /// Old servers silently ignore unknown fields. Never let them treat a selected copy as a generic second look.
-    private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool) async throws {
+    private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool,
+                             destination: CaptureDestination? = nil) async throws {
+        guard target != nil || destination != nil else { return }
+        let info = try await ping()
+        if let destination {
+            let mismatch = APIError.httpError(412, "Reconnect to the library where you took these photos.")
+            guard destination.origin == CaptureDestination.endpoint(baseURL.absoluteString),
+                  info.library == destination.library else { throw mismatch }
+            if let expected = destination.key {
+                // A server predating the ping field may still expose the source in Home.
+                let actual: String?
+                if let key = info.libraryKey { actual = key }
+                else { actual = try await fetchState().home?.source.key }
+                guard actual == expected else { throw mismatch }
+            }
+        }
         guard let target else { return }
         guard secondLook, target.batch == batch else {
             throw APIError.httpError(412, "Keep Second look on and choose the original box.")
         }
-        let info = try await ping()
         guard info.targetedRescans else {
             throw APIError.httpError(412, "Update the library server before sending a prepared rescan.")
         }
@@ -663,7 +677,8 @@ public struct APIClient: Sendable {
         secondLook: Bool = false,
         preserveSides: Bool? = nil,
         uploadId: String,
-        target: RescanTarget? = nil
+        target: RescanTarget? = nil,
+        destination: CaptureDestination? = nil
     ) async throws -> UploadAnswer {
         struct UploadBody: Encodable {
             let batch: String
@@ -673,6 +688,7 @@ public struct APIClient: Sendable {
             let second_look: Bool
             let preserve_sides: Bool?
             let upload_id: String
+            let library_key: String?
             let rescan_target: String?
             let rescan_stamp: String?
             let rescan_code: String?
@@ -704,7 +720,7 @@ public struct APIClient: Sendable {
         if target?.step != nil, singleSided || cards.first?.back?.isEmpty != false {
             throw APIError.httpError(412, "Include both sides of the card for this session.")
         }
-        try await checkTarget(target, batch: batch, secondLook: secondLook)
+        try await checkTarget(target, batch: batch, secondLook: secondLook, destination: destination)
         let answer: Answer = try await sendEncodable(
             path: "/api/upload",
             body: UploadBody(
@@ -714,6 +730,7 @@ public struct APIClient: Sendable {
                 second_look: secondLook,
                 preserve_sides: preserveSides,
                 upload_id: uploadId,
+                library_key: destination?.key,
                 rescan_target: target?.cardID,
                 rescan_stamp: target?.stamp,
                 rescan_code: target?.code,
@@ -922,14 +939,18 @@ extension APIClient {
 
 extension APIClient: UploadTransport {
     public func upload(_ capture: QueuedCapture, items: [CardUploadItem]) async throws -> UploadAnswer {
-        try await uploadCards(
+        guard let destination = capture.destination else {
+            throw APIError.httpError(412, "Choose a destination for this capture before uploading.")
+        }
+        return try await uploadCards(
             batch: capture.batch,
             cards: items,
             singleSided: capture.singleSided,
             secondLook: capture.secondLook,
             preserveSides: capture.preserveSides,
             uploadId: capture.id,
-            target: capture.rescanTarget
+            target: capture.rescanTarget,
+            destination: destination
         )
     }
 

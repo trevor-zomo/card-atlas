@@ -73,7 +73,9 @@ public final class AppStore: ObservableObject {
 
     @Published public var serverURLString: String {
         didSet {
-            if preparedRescanID != nil && serverURLString != oldValue { scanSecondLook = false }
+            if CaptureDestination.endpoint(serverURLString) != CaptureDestination.endpoint(oldValue) {
+                leaveServer()
+            }
             defaults.set(serverURLString, forKey: Keys.serverURL)
         }
     }
@@ -89,7 +91,10 @@ public final class AppStore: ObservableObject {
 
     @Published public internal(set) var state: AppState = .empty {
         didSet {
-            if state.library != oldValue.library, preparedRescanID != nil { scanSecondLook = false }
+            if state.library != oldValue.library || state.home?.source.key != oldValue.home?.source.key {
+                if preparedRescanID != nil { scanSecondLook = false }
+                stopUploads()
+            }
             // A new scan can reuse a filename after deletion or a library change.
             var stamps = [String: String]()
             stamps.reserveCapacity(state.cards.count * 2)
@@ -361,8 +366,42 @@ public final class AppStore: ObservableObject {
 
     // MARK: - Boot, Connection & Core Refresh
 
+    /// An unreachable replacement server must never inherit another library's cards or jobs.
+    private func leaveServer() {
+        refreshGeneration += 1
+        pollTask?.cancel()
+        pollTask = nil
+        pollGeneration += 1
+        cancelPrefetch()
+        cancelDeviceRead()
+        cancelOfflineVisionIndexing()
+        stopUploads()
+        scanSecondLook = false
+        lastSyncedAt = nil
+        connectionStatus = .connecting
+        state = .empty
+        jobs = LaneJobs()
+        queue = nil
+        scanners = []
+        scannersLoaded = false
+        selectedDevice = ""
+        visitSummary = ""
+        resumedIdentityID = ""
+        guideInfo = nil
+        guideMatcher = nil
+        guideNote = ""
+        activeSetFilter = nil
+        selectedCardBatch = ""
+        toolsBatch = ""
+    }
+
+    func isCurrentServer(_ server: String) -> Bool {
+        guard let endpoint = CaptureDestination.endpoint(server) else { return false }
+        return endpoint == CaptureDestination.endpoint(serverURLString)
+    }
+
     public func bootstrap() async {
-        if let cached = await cache.loadSnapshot() {
+        if let cached = await cache.loadSnapshot(), isCurrentServer(cached.serverURL) {
             state = cached.state
             lastSyncedAt = cached.savedAt
             if scanBatch.isEmpty {
@@ -438,7 +477,7 @@ public final class AppStore: ObservableObject {
                 toolsBatch = ""
             }
 
-            await cache.saveSnapshot(fetched, serverURL: serverURLString)
+            await cache.saveSnapshot(fetched, serverURL: CaptureDestination.endpoint(serverURLString) ?? "")
             let stats = await cache.stats()
             guard generation == refreshGeneration else { return }
             cacheStats = stats
@@ -454,7 +493,7 @@ public final class AppStore: ObservableObject {
             guard generation == refreshGeneration else { return }
             let msg = error.localizedDescription
             connectionStatus = .offline(msg)
-            if state.cards.isEmpty, let cached = await cache.loadSnapshot() {
+            if lastSyncedAt == nil, let cached = await cache.loadSnapshot(), isCurrentServer(cached.serverURL) {
                 guard generation == refreshGeneration else { return }
                 state = cached.state
                 lastSyncedAt = cached.savedAt
