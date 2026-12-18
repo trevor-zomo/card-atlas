@@ -39,3 +39,15 @@ ssh nas 'sudo -n python3 /data/card-research/research_archive.py restore-test /d
 ```
 
 A receiver verifies checksums before publishing. The restore test reads all bytes into a fresh temporary tree, rechecks hashes against the inventory and removes the temporary tree. Compare the manifest hash independently on each host. Record the result and date before treating the archive as recovered. A processed release, local checksum manifest or successful transmission alone is insufficient.
+
+## Inventory and historical evaluation
+
+Keep `research_archive.py` and `research_inventory.py` alongside each other. On Spark 1, from the private research directory, run the following against the original release directories and the verified manifest.
+
+```sh
+python3 tools/research_inventory.py ~/card-grading inventory-20261217/manifest.json audit-v7-20261217
+```
+
+Each new audit builds a private SQLite index and a separate CSV at `audit-v7-20261217/test_no_prior_fit_extended.csv`. Use the IDs to filter predictions after freezing model choices. The original test split and its historical subset are untouched. The stricter cohort excludes any additional ID or certificate matches to earlier training, validation or calibration membership. The audit includes both endpoints of v4 distillation comparisons, v1, v2, v3, v5 including barcode candidates, and the v6 parent. Membership indicates possible exposure, not evidence of a specific training run consuming an example. Regrades under a different certificate may remain undetected.
+
+The database contains restricted catalog IDs and certificate observations, image checksums, accepted and quarantined candidates, release memberships and evidence for test exclusions. It intentionally omits owner, wallet, token, listing and offer fields. It does not infer physical ownership. Repeated certificates are a review signal. The four sources retain their own IDs, with no new automatic specimen merges. Use the report for counts and the inputs table for the exact source file checksums.
