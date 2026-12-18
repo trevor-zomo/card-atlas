@@ -769,8 +769,8 @@ class CardOpsMixin:
                 paths.update(activity.image_paths([row], sides))
 
             def forget(db):
-                db.executemany("DELETE FROM identity_reviews WHERE card_id=?", [(cid,) for cid in ids])
-                db.executemany("DELETE FROM rescan_queue WHERE card_id=?", [(cid,) for cid in ids])
+                for table in activity.REVIEWS:
+                    db.executemany(f"DELETE FROM {table} WHERE card_id=?", [(cid,) for cid in ids])
 
             with activity.media(self.library, paths) as saved:
                 for rel in saved:

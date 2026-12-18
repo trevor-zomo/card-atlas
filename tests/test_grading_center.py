@@ -1,0 +1,195 @@
+"""Across devices and reopens, inspectors and the planner must agree on the physical copy."""
+
+import pytest
+from PIL import Image
+
+from card_grading import activity, app, capture, catalogue, dashboard, grader, grading_center, grading_plan, specimens
+
+CLEAR = dict.fromkeys(grading_plan.CHECKS, "ok")
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    (tmp_path / "images").mkdir()
+    rows = []
+    for n, cid in enumerate(("a", "b", "c", "d")):
+        row = dict(card_id=cid, card_code="card-" + cid, year="1971", brand="TOPPS", player="BOB MOOSE",
+                   card_number=str(n + 1), batch="box", position=str(n + 1), scanned_at="2025-10-11",
+                   status="ok", dpi="600", centering_worst="56", condition_grade="8", feed_edge_ceilings="[]",
+                   corners_seen="4", back_corners_seen="4", own_grade="8", ai_grade="8", ai_model="frozen-model",
+                   price_ungraded="10.00", price_psa6="28.00", price_psa7="35.00",
+                   price_psa8=str(150 - 25 * n), price_psa10="499.00")
+        for side in ("front", "back"):
+            rel = f"images/{cid}_{side}.jpg"
+            Image.new("RGB", (40, 50), (40 + n, 100, 50)).save(tmp_path / rel)
+            row[side + "_file"] = rel
+        rows.append(row)
+    rows[3].update(triage="submit")
+    app.write_catalogue(tmp_path, [], rows)
+    return app.CardApp(tmp_path)
+
+
+def act(api, state=None, action="open", **data):
+    info = dict(action=action, library_key=dashboard.source(api.library)["key"],
+                version=(state or {}).get("version"))
+    return grading_center.update(api, info | data)
+
+
+def item(response, cid="a"):
+    return next(e for e in response["items"] if e["card_id"] == cid)
+
+
+def inspect(api, state, cid="a", checks=CLEAR):
+    return act(api, state, "inspect", card_id=cid, checks=checks, note="Checked in daylight")
+
+
+def change(api, cid, **fields):
+    columns, rows = app.read_catalogue(api.library)
+    next(r for r in rows if r["card_id"] == cid).update(fields)
+    app.write_catalogue(api.library, columns, rows)
+
+
+def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
+    before = act(api)
+    first = item(before)
+    assert first["group"] == "inspect" and not first["inspection"]["checks"]
+    assert first["raw"] == 1000 and first["cost"] == 2500
+    assert first["break_even"] == 7 and first["target_grade"] == 8
+    six, seven, eight, nine, ten = first["ladder"]
+    assert six["net"] == 300 and six["gain"] == -700 and seven["gain"] == 0
+    assert eight["gain"] == first["gain"] == 11500
+    assert nine["price"] is nine["net"] is nine["gain"] is None and ten["above_limit"]
+    partial = inspect(api, before, checks={"edges": "ok", "gloss": "issue"})
+    assert "gloss" in item(partial)["reason"] and item(partial)["group"] == "inspect"
+    assert item(act(app.CardApp(api.library))) == item(partial)
+    with pytest.raises(app.ApiError, match="changed"):
+        inspect(api, before)
+    checked = inspect(api, partial)
+    assert item(checked)["group"] == "ready"
+    assert item(checked, "b")["inspection"]["checks"] == {}
+    activity.undo(api, {"id": checked["activity_id"]})
+    assert item(act(api)) == item(partial)
+    change(api, "a", player="OTHER PLAYER")
+    stale = item(act(api))["inspection"]
+    assert stale["stale"] and not stale["checks"]
+
+
+@pytest.mark.parametrize("data", [dict(checks={"shape": "issue"}), dict(checks={"corners": True}),
+                                  dict(checks={}, note="x" * 501), dict(card_id="z"), dict(library_key="other")])
+def test_checked_fields_and_library_are_validated(api, data):
+    state = act(api)
+    with pytest.raises(app.ApiError):
+        act(api, state, "inspect", **(dict(card_id="a", checks=CLEAR) | data))
+    assert state == act(api)
+
+
+def test_budget_proposal_queue_and_undo_include_exact_postage_and_preserve_previous_queue(api):
+    view = act(api)
+    for cid in "abc":
+        view = inspect(api, view, cid)
+    assert view["plan"]["proposed"] == []
+    priced = act(api, view, "costs", budget=6001, shipping=800, insurance=201)
+    assert priced["plan"]["proposed"] == ["a", "b"]
+    draft = act(api, priced, "propose", card_ids=["a", "b"])
+    assert api.state()["home"]["grading_center"]["count"] == 2
+    assert draft["plan"]["total"] == 6001 and draft["plan"]["remaining"] == 0 and draft["plan"]["can_queue"]
+    assert item(draft)["cost"] == 3001 and item(draft, "b")["cost"] == 3000
+    assert item(draft)["break_even"] == 8 and draft["plan"]["gain"] == 19499
+    assert act(app.CardApp(api.library)) == draft
+    too_much = act(api, draft, "costs", budget=6000, shipping=800, insurance=201)
+    assert too_much["plan"]["remaining"] == -1 and not too_much["plan"]["can_queue"]
+    with pytest.raises(app.ApiError):
+        act(api, too_much, "queue", confirmed=True, card_ids=["a", "b"])
+    exact = act(api, too_much, "costs", budget=6001, shipping=800, insurance=201)
+    for ids, ok in ((["a"], True), (["b", "a"], True), (["a", "b"], False)):
+        with pytest.raises(app.ApiError):
+            act(api, exact, "queue", confirmed=ok, card_ids=ids)
+    final = act(api, exact, "queue", card_ids=["a", "b"], confirmed=True)
+    assert not final["plan"]["ids"] and final["activity_id"]
+    assert sorted(e["card_id"] for e in final["items"] if e["queued"]) == ["a", "b", "d"]
+    assert not catalogue.review_data(api.library, "SELECT * FROM grading_submissions")
+    activity.undo(api, {"id": final["activity_id"]})
+    restored = act(api)
+    assert restored["plan"] == draft["plan"]
+    assert [e["card_id"] for e in restored["items"] if e["queued"]] == ["d"]
+
+
+def test_stale_price_missing_card_and_conflicting_draft_cannot_move_cards(api):
+    draft = inspect(api, act(api))
+    draft = act(api, draft, "costs", budget=5000, shipping=200, insurance=0)
+    selected = act(api, draft, "add", card_id="a")
+    with pytest.raises(app.ApiError, match="changed"):
+        act(api, draft, "add", card_id="b")
+    change(api, "a", price_psa8="90.00")
+    with pytest.raises(app.ApiError, match="changed"):
+        act(api, selected, "queue", confirmed=True, card_ids=["a"])
+    reloaded = act(api)
+    assert reloaded["plan"]["changed"] == ["a"] and not reloaded["plan"]["can_queue"]
+    checked = act(api, reloaded, "recheck", card_id="a")
+    assert checked["plan"]["can_queue"]
+    too_costly = act(api, checked, "costs", budget=6000, shipping=600, insurance=0)
+    assert not too_costly["plan"]["can_queue"] and not too_costly["plan"]["proposed"]
+    deletion = api.delete_card("a", version=item(too_costly)["edit_version"])
+    missing = act(api)
+    assert missing["plan"]["changed"] == ["a"] and not missing["plan"]["can_queue"]
+    assert not catalogue.review_data(api.library, "SELECT record FROM grading_checks WHERE card_id='a'")
+    activity.undo(api, {"id": deletion["activity_id"]})
+    assert item(act(api)) == item(too_costly)
+    assert not act(api, act(api), "remove", card_id="a")["plan"]["ids"]
+
+
+@pytest.mark.parametrize("money", [-1, 200000000, 25.5, "400", None, True])
+def test_cent_inputs_only(api, money):
+    with pytest.raises(app.ApiError):
+        act(api, act(api), "costs", budget=money, shipping=0, insurance=0)
+
+
+def test_ties_limit_suggestions_and_rescans_are_never_independent_copies(api):
+    change(api, "b", card_code="card-a", card_number="1", duplicate="copy", same_as="a")
+    change(api, "c", card_code="card-a", card_number="1", duplicate="rescan", same_as="a")
+    view = inspect(api, inspect(api, act(api)), "b")
+    assert {i["card_id"] for i in view["items"]} == {"a", "b", "d"}
+    draft = act(api, view, "costs", budget=5000, shipping=0, insurance=0)
+    assert item(draft)["copies"]["leaders"] == ["a", "b"]
+    assert not draft["plan"]["proposed"]
+    change(api, "b", condition_grade="7", own_grade="7", ai_grade="7", price_psa7="150")
+    view = act(api)
+    assert item(view)["copies"]["leaders"] == ["a"] and view["plan"]["proposed"] == ["a"]
+    assert "higher measured limit" in item(view, "b")["reason"]
+
+
+def test_no_estimate_is_inferred_from_scan_and_no_missing_price_is_invented(api):
+    change(api, "a", own_grade="", ai_grade="")
+    change(api, "b", own_grade="", ai_grade="8", ai_probs=grader.format_probs({8: .8, 9: .2}))
+    change(api, "c", price_psa8="11")
+    change(api, "d", back_file="")
+    view = act(api)
+    assert item(view)["gain"] is None and item(view)["group"] == "inspect"
+    assert item(view, "b")["group"] == "price" and item(view, "b")["gain"] is None
+    assert item(view, "c")["group"] == "raw" and item(view, "d")["group"] == "rescan"
+    change(api, "b", ai_probs=grader.format_probs({7: .2, 8: .8}))
+    assert item(inspect(api, act(api), "b"), "b")["group"] == "ready"
+    change(api, "b", price_ungraded="")
+    assert all(r["gain"] is None for r in item(act(api), "b")["ladder"])
+
+
+def test_recurring_errors_use_frozen_predictions_and_ignore_voided_or_unscored_returns(api):
+    for number, cid in enumerate("abcd"):
+        if cid == "d":
+            change(api, cid, ai_grade="")
+        info = specimens.detail(api, cid)
+        specimens.record(api, dict(action="submit", card_id=cid, submitted=info["today"], version=info["version"]))
+        change(api, cid, ai_grade="1", ai_model="current-model")
+        new = specimens.detail(api, cid)
+        result = specimens.record(api, dict(action="return", card_id=cid, version=new["version"], confirmed=True,
+                                             verified_date=info["today"], certificate=str(1234567 + number),
+                                             evidence="PSA holder", grade="7.5", submission_id=new["records"][0]["id"]))
+        if cid == "c":
+            specimens.record(api, dict(action="void", card_id=cid, version=result["version"], confirmed=True,
+                                       submission_id=result["records"][0]["id"]))
+    summary = act(api)["outcomes"]
+    assert summary["high"] == 2 and summary["low"] == summary["exact"] == 0
+    assert summary["recurring"] == [dict(model="frozen-model", direction="over", count=2)]
+    assert sorted(e["difference"] for e in summary["comparisons"] if e["difference"] is not None) == [-.5, -.5]
+    assert len(summary["comparisons"]) == 3

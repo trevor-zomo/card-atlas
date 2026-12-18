@@ -24,7 +24,7 @@ from card_grading.app_settings import APP_COLUMNS, ApiError, read_catalogue
 CONFLICT = "This card or its scans changed. Refresh Activity and undo the newer change first."
 PAGE_SIZE = 25
 SUMMARY = "a.seq, a.id, a.created, a.kind, a.title, a.card_id, a.player, a.quantity, a.run_id, a.undone_by"
-REVIEWS = ("identity_reviews", "rescan_queue")
+REVIEWS = ("identity_reviews", "rescan_queue", "grading_checks")
 INTERNAL = {"fingerprint", "measurement_revision", "measured_sites", "feed_edge_ceilings", "rescan_step",
             "rescan_run", "rescan_sites", "rescan_stamp", "card_id", "image_revision", "capture_checks", "load_id"}
 ORDER = ("player", "year", "brand", "card_number", "price_ungraded", "value", "own_grade", "scan_grade",
@@ -330,6 +330,11 @@ def _review_labels(record: dict) -> dict:
         for face in ("front", "back"):
             if name := reading.get("read_" + face):
                 labels[face + "_reading"] = name
+    if raw := record.get("grading_checks"):
+        inspection = json.loads(raw)
+        labels["inspection"] = ", ".join(k + (" checked" if v == "ok" else " flagged")
+                                         for k, v in inspection["checks"].items())
+        labels["inspection_note"] = inspection["note"]
     if raw := record.get("rescan_queue"):
         request = json.loads(raw)
         labels["location"] = ("Pulled" if request.get("pulled") else

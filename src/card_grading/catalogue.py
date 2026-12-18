@@ -81,6 +81,10 @@ CREATE TABLE IF NOT EXISTS identity_reviews (
     card_id TEXT PRIMARY KEY,
     record TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS grading_checks (
+    card_id TEXT PRIMARY KEY,
+    record TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS capture_identities (
     card_id TEXT NOT NULL, scanned_at TEXT NOT NULL,
     capture_id TEXT UNIQUE NOT NULL, specimen_id TEXT UNIQUE NOT NULL,

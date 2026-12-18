@@ -37,6 +37,7 @@ from card_grading import (
     duplicates,
     grade_explanation,
     grader,
+    grading_center,
     guided,
     identify,
     identity_drafts,
@@ -298,6 +299,22 @@ class CardApp(CardOpsMixin, PipelineMixin):
                   catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library))
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
+    def review_cards(self, rows, settings, places):
+        """Use the same scan and identity safeguards in Home and the grading planner."""
+        finest = finest_scans(rows)
+        photos = photo_groups(rows)
+        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
+        specimens.enrich(self.library, rows, cards)
+        records = measurement_review.queue_records(self.library)
+        identities = identity_review.queue(self.library, rows, cards, guide=self.guide)
+        rescans = rescan_center.center(rows, cards, records)
+        checks = repairs.queue(rows, identities)
+        flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
+        for view in cards:
+            if view["card_id"] in flagged:
+                grade_explanation.require_pair(view)
+        return cards, records, identities, rescans, checks
+
     def state(self) -> dict:
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
@@ -305,7 +322,6 @@ class CardApp(CardOpsMixin, PipelineMixin):
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
         kept = [row for row in rows if duplicates.original(row)]
-        finest = finest_scans(rows)
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
         except sets.SetError:
@@ -315,24 +331,15 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        photos = photo_groups(rows)
-        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
-        specimens.enrich(self.library, rows, cards)
-        records = measurement_review.queue_records(self.library)
-        identities = identity_review.queue(self.library, rows, cards, guide=self.guide)
-        rescans = rescan_center.center(rows, cards, records)
+        cards, records, identities, rescans, checks = self.review_cards(rows, settings, places)
         session = guided.view(self.library, rows)
-        checks = repairs.queue(rows, identities)
-        flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
-        for view in cards:
-            if view["card_id"] in flagged:
-                grade_explanation.require_pair(view)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
         waiting = self.waiting(rows)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
         home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, records, home["loads"])
         home["quick_review"] = quick_review.summary(self.library)
+        home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))

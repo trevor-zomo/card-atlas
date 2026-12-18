@@ -1,0 +1,167 @@
+"""Estimate one possible submission using local quotes, in integer cents."""
+
+from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal
+
+from card_grading import prices
+
+GROUPS = ("ready", "inspect", "rescan", "price", "raw", "hold", "recorded")
+CHECKS = ("corners", "edges", "surface", "scratches", "creases", "gloss")
+
+
+def cents(value):
+    return int((Decimal(str(value)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def quote(card, field):
+    amount = prices._price(card, field)
+    return cents(amount) if amount > 0 else None
+
+
+def _outlook(card, fee, raw):
+    if raw is None:
+        return None
+    if own := prices.own_grade(card):
+        price = quote(card, prices.GRADED_FIELDS[own]) if own in prices.GRADED_FIELDS else None
+    elif card["ai_ev"] and card["ai_ev"]["p_covered"] >= 0.9995 and card["grade_review"]["prediction"]:
+        price = cents(card["ai_ev"]["expected_value"])
+    else:
+        return None
+    return price - raw - fee if price is not None else None
+
+
+def _group(card, issue, check, gain, target, copies):
+    review = card["grade_review"]
+    advice = card["review_summary"]
+    recommendation, reason = advice["recommendation"], advice["reason"]
+    if status := card.get("grading_status"):
+        return "recorded", "Already at PSA." if status == "submitted" else "PSA grade recorded. See returns."
+    if issue and issue["kind"] in ("rescan", "missing", "quality"):
+        return "rescan", issue["reason"]
+    if issue or not card.get("card_code") or not all(card.get(k) for k in ("year", "brand", "card_number", "player")):
+        return "hold", issue["reason"] if issue else "Check this identity first."
+    if card["triage"] == "pass":
+        return "raw", "You marked this copy to keep raw."
+    if review["action"] == "rescan" or not card.get("back_file"):
+        return "rescan", review["advice"]
+    if review["action"] == "measure":
+        return "inspect", review["advice"]
+    if card["needs_look"] or review["conflict"] or review["ceiling"] is None:
+        return "inspect", review["warnings"][0] if review["warnings"] else review["limiter"]
+    if (own := prices.own_grade(card)) and own > review["ceiling"]:
+        return "inspect", f"Your grade of {own} is above the measured limit of {review['ceiling']}."
+    if not quote(card, "price_ungraded") or "price" in recommendation.lower():
+        return "price", reason
+    if card.get("price_note") == prices.NOTE_BY_NUMBER:
+        return "price", "The guide matched only the number. Check the printing and price."
+    if recommendation in ("Keep raw", "Below your target"):
+        return "raw", reason
+    if recommendation != "Consider grading" or gain is None:
+        return "inspect", reason
+    if gain <= 0 or gain < target:
+        return "raw", "The gain over the raw price does not meet your target."
+    if copies and copies["leaders"] and card["card_id"] not in copies["leaders"]:
+        return "inspect", "Compare the higher measured limit on another copy before paying for grading."
+    if check["stale"]:
+        return "inspect", "These scans or details changed. Check this physical copy again."
+    if problems := [key for key in CHECKS if check["checks"].get(key) == "issue"]:
+        return "inspect", "You flagged " + ", ".join(problems) + ". Review the wear before deciding."
+    if left := len(CHECKS) - len(check["checks"]):
+        return "inspect", f"{left} in-hand checks left. " + reason
+    return "ready", reason
+
+
+def decision(card, issue, check, copies, fee, target, opportunity):
+    raw = quote(card, "price_ungraded")
+    gain = _outlook(card, fee, raw)
+    group, reason = _group(card, issue, check, gain, target, copies)
+    return dict(card_id=card["card_id"], edit_version=card["edit_version"], group=group, reason=reason,
+                opportunity=opportunity or group == "ready", raw=raw, gain=gain, inspection=check,
+                queued=card["triage"] == "submit", copies=copies)
+
+
+def scenarios(card, raw, cost):
+    """Never substitute a neighboring grade for a missing quote, even below the limit."""
+    limit = card["grade_review"]["ceiling"]
+    ladder = []
+    for grade in range(6, 11):
+        price = quote(card, prices.GRADED_FIELDS[grade])
+        net = price - cost if price is not None else None
+        gain = net - raw if raw is not None and net is not None else None
+        ladder.append(dict(grade=grade, price=price, net=net, gain=gain,
+                           above_limit=limit is not None and grade > limit))
+    return ladder
+
+
+def _first_grade(ladder, minimum):
+    return next((s["grade"] for s in ladder if not s["above_limit"]
+                 and s["gain"] is not None and s["gain"] >= minimum), None)
+
+
+def _propose(items, cards, fee, target, budget, expenses):
+    if budget is None or budget < expenses:
+        return []
+    # Every slot costs the same fee. Rank by gain, abstain on ties between physical copies.
+    ranked = sorted((e for e in items.values() if e["group"] == "ready" and not e["queued"]),
+                    key=lambda e: (-e["gain"], e["card_id"]))
+    result, seen = [], set()
+    for entry in ranked:
+        cid, group = entry["card_id"], entry["copies"]
+        code = cards[cid]["card_code"]
+        if code in seen or (group and (group["leaders"] != [cid] or group["measured"] < len(group["card_ids"]))):
+            continue
+        if expenses + fee * (len(result) + 1) > budget:
+            break
+        result.append(cid)
+        seen.add(code)
+    while result:
+        # Spare cents go to the strongest cards first. Lower ranked cards never subsidize a loss.
+        share, spare = divmod(expenses, len(result))
+        if all(items[c]["gain"] - share - (i < spare) >= max(target, 1) for i, c in enumerate(result)):
+            break
+        result.pop()
+    return result
+
+
+def estimate(plan, items, cards, fee, target):
+    budget = plan["budget"]
+    ids = list(plan["members"])
+    fees = fee * len(ids)
+    extra = plan["shipping"] + plan["insurance"]
+    total = fees + (extra if ids else 0)
+    changed = [cid for cid, token in plan["members"].items() if cid not in items or items[cid]["version"] != token]
+    share, spare = divmod(extra, len(ids) or 1)
+    shares = {cid: share + int(i < spare) for i, cid in enumerate(ids)}
+    for cid, entry in items.items():
+        cost = fee + shares.get(cid, 0)
+        ladder = scenarios(cards[cid], entry["raw"], cost)
+        entry.update(cost=cost, ladder=ladder, break_even=_first_grade(ladder, 0),
+                     target_grade=_first_grade(ladder, target))
+    blocked = []
+    if ids and budget is None:
+        blocked.append("Set a budget before adding cards to the PSA queue.")
+    if ids and budget is not None and total > budget:
+        blocked.append("Over budget. Remove a card or change the budget.")
+    if changed:
+        blocked.append("Review changed or missing copies before continuing.")
+    known, gain = True, 0
+    for cid in ids:
+        item = items.get(cid)
+        if not item or item["gain"] is None:
+            known = False
+        else:
+            gain += item["gain"] - shares[cid]
+        if not item or cid in changed:
+            continue
+        if item["queued"]:
+            blocked.append(f"{cid} is already in the queue.")
+        elif item["group"] != "ready":
+            blocked.append(f"{cid} · {item['reason']}")
+        elif item["gain"] - shares[cid] < max(1, target):
+            blocked.append(f"{cid} misses your gain target after shipping and insurance.")
+    return dict(ids=ids, budget=budget, shipping=plan["shipping"], insurance=plan["insurance"], fees=fees,
+                total=total, remaining=budget - total if budget is not None else None,
+                gain=gain if ids and known and not changed else None, changed=changed,
+                blocked=blocked, can_queue=bool(ids) and not blocked,
+                proposed=_propose(items, cards, fee, target, budget, extra))
