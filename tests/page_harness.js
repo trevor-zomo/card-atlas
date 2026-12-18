@@ -45,7 +45,12 @@ function element(id, given) {
     id, value: "", hidden: false, checked: false, disabled: false, open: false, textContent: "", className: "",
     tagName: "DIV", dataset: {}, style: {}, children: [],
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    querySelectorAll: () => [], querySelector: () => null,
+    querySelectorAll(selector) {
+      if (selector !== "img") return [];
+      return this.children.flatMap(child => child?.tagName === "IMG" ? [child] :
+        typeof child?.querySelectorAll === "function" ? child.querySelectorAll(selector) : []);
+    },
+    querySelector: () => null,
     setAttribute(name, value) { kept[name] = String(value); },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
     replaceChildren(...nodes) { kept.children = nodes; }, append(...nodes) { kept.children.push(...nodes); },
@@ -413,6 +418,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const button = control("repair-body","Exchange backs");
     result.manualCheck = button.disabled;
     const check = all(getElementById("repair-body")).find(n => n.tagName === "INPUT");
+    result.manualCheck &&= !check.disabled;
     check.checked = true;
     check.onchange();
     result.manualCheck &&= !button.disabled;

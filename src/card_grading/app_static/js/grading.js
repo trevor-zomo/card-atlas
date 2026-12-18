@@ -14,11 +14,10 @@ function gradeActions(...buttons) {
 }
 function gradeWarning(error) {
   collectionNote("grading-note",error.message);
-  $("grading-note").append(centerButton("Reload",async () => {
-    if (grading.busy) return;
+  $("grading-note").append(centerButton("Reload", () => gradeNavigate(async () => {
     try { await refresh(); await gradingRequest("open"); }
     catch (err) { gradeWarning(err); }
-  }));
+  })));
 }
 function gradeNavigate(fn) {
   if (grading.busy) return;
@@ -29,7 +28,7 @@ function gradeNavigate(fn) {
 async function gradingRequest(action, fields = {}, after, message = "") {
   if (grading.busy) return;
   grading.busy = true;
-  const controls = [...gradingDialog.querySelectorAll("button:not(:disabled),input,select,textarea")];
+  const controls = [...gradingDialog.querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled")];
   controls.forEach(c => c.disabled = true);
   try {
     const result = await api("/api/grading-center", {action, library_key:grading.library, version:grading.data?.version, ...fields});
@@ -44,8 +43,7 @@ async function gradingRequest(action, fields = {}, after, message = "") {
     drawGrading();
     if (message) {
       collectionNote("grading-note",message);
-      if (result.activity_id) $("grading-note").append(centerButton("Undo", async () => {
-        if (grading.busy || grading.dirty) return gradeNavigate(() => drawGrading());
+      if (result.activity_id) $("grading-note").append(centerButton("Undo", () => gradeNavigate(async () => {
         grading.busy = true;
         try {
           await api("/api/activity/undo",{id:result.activity_id});
@@ -53,7 +51,7 @@ async function gradingRequest(action, fields = {}, after, message = "") {
         } catch (error) { gradeWarning(error); return; }
         finally { grading.busy = false; }
         await gradingRequest("open",{},null,"Undone.");
-      }));
+      })));
     }
   } catch (error) { gradeWarning(error); }
   finally { grading.busy = false; controls.forEach(c => c.disabled = false); }

@@ -51,9 +51,17 @@ async function checkLibraryChanges(expectedLibrary) {
   check(document.querySelectorAll(".grade-ladder tbody tr").length === 5, "Missing grade scenarios");
   $("grading-body").querySelector(".grade-checklist").parentElement.open = true;
   click(".grade-checklist","Issue");
+  const draftNote = $("grading-body").querySelector("textarea");
+  draftNote.value = "Top edge in daylight";
+  draftNote.dispatchEvent(new Event("input"));
+  gradeWarning(new Error("Library changed"));
+  click("#grading-note","Reload");
+  check(!!$("grading-note").innerText.includes("Discard changes") && draftNote.isConnected &&
+    draftNote.value === "Top edge in daylight", "Reload discarded an unsaved inspection");
   click("#grading-body","Save inspection");
   await until(() => !grading.busy && gradingItem(ids[0]).inspection.checks.corners === "issue", "Lost inspection");
-  check(!gradingItem(ids[1]).inspection.checks.corners, "Inspection moved to another copy");
+  check(!gradingItem(ids[1]).inspection.checks.corners && gradingItem(ids[0]).inspection.note === draftNote.value,
+    "Inspection moved to another copy or lost its note");
   click("#grading-note","Undo");
   await until(() => !grading.busy && !gradingItem(ids[0]).inspection.checks.corners,"Inspection undo failed");
   gradeGo("plan");
@@ -126,6 +134,10 @@ async function checkLibraryChanges(expectedLibrary) {
   click("#grade-review", "Check pair");
   await until(() => repairDialog.open && $("repair-body").innerText.includes(pair), "Wrong pair in scan repair");
   $("repair-close").click();
+  const broken = h("div", {}, h("img", {src:"data:image/jpeg;base64,AA=="}));
+  const approval = h("input",{type:"checkbox"});
+  await checkRepairImages(broken, approval, 1);
+  check(approval.disabled && broken.textContent.includes("could not be displayed"), "An unseen scan could be approved");
   $("close").click();
   check(!selected, "Card detail did not close");
 

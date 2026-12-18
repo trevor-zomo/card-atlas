@@ -17,6 +17,7 @@ struct ScanRepairView: View {
     @State private var saved: RepairResult?
     @State private var verified = false
     @State private var checkedIDs = Set<String>()
+    @State private var displayed = Set<String>()
     @State private var saving = false
     @State private var loading = false
     @State private var error: String?
@@ -274,6 +275,19 @@ struct ScanRepairView: View {
         }
     }
 
+    private func readyForCheck(_ request: RepairRequest) -> Bool {
+        request.scans.allSatisfy { target in
+            RepairSide.allCases.allSatisfy { side in
+                // An empty, unchanged face is legitimate when adding one image to a partial entry.
+                guard let original = request.original(for: target, side: side) else {
+                    return request.replacement != nil
+                }
+                if !hasPhoto(original, side) { return side != request.side }
+                return displayed.contains(target.id + "/" + side.rawValue)
+            }
+        }
+    }
+
     @ViewBuilder private func manualPreview(_ proposal: Proposal, exchange: Bool) -> some View {
         let request = proposal.request, result = proposal.preview
         Text("After the repair").font(.heading)
@@ -288,7 +302,11 @@ struct ScanRepairView: View {
                                 photo: original == nil ? result.thumbnail : nil,
                                 caption: side != request.side ? "Unchanged" :
                                     original.map { "From \($0.id)" } ?? "Replacement",
-                                highlighted: side == request.side)
+                                highlighted: side == request.side, availability: { ready in
+                                    let key = target.id + "/" + side.rawValue
+                                    if ready { displayed.insert(key) }
+                                    else { displayed.remove(key); verified = false }
+                                })
                         }
                     }
                     if let check = result.checks.first(where: { $0.id == target.id }) {
@@ -302,10 +320,10 @@ struct ScanRepairView: View {
             .font(.reading).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
         Toggle(exchange ? "I checked both pairs against the physical cards." :
                "I checked the replacement against the physical card.", isOn: $verified)
-            .font(.item.weight(.medium)).tint(AppColors.accent)
+            .font(.item.weight(.medium)).tint(AppColors.accent).disabled(!readyForCheck(request))
         Button(exchange ? "Exchange \(request.side.rawValue)s" : "Replace \(request.side.rawValue)") {
             save(proposal)
-        }.buttonStyle(.primary).disabled(!verified || !store.connectionStatus.isOnline || saving)
+        }.buttonStyle(.primary).disabled(!verified || !readyForCheck(request) || !store.connectionStatus.isOnline || saving)
     }
 
     private func finished(_ result: RepairResult) -> some View {
@@ -393,6 +411,7 @@ struct ScanRepairView: View {
         message = nil
         verified = false
         checkedIDs.removeAll()
+        displayed.removeAll()
         generation += 1
         let ticket = generation
         loading = true
@@ -401,6 +420,10 @@ struct ScanRepairView: View {
             do {
                 let result = try await client.previewRepair(request)
                 guard ticket == generation else { return }
+                if request.replacement != nil, result.thumbnail.flatMap({ PlatformImage(data: $0) }) == nil {
+                    error = "The replacement photo could not be displayed. Choose it again to preview."
+                    return
+                }
                 proposal = Proposal(request: request, preview: result)
             } catch {
                 if ticket == generation { self.error = error.localizedDescription }
@@ -427,7 +450,8 @@ struct ScanRepairView: View {
 
     private func save(_ proposal: Proposal) {
         let checked = checkedIDs
-        let allowed = proposal.request.suggestion == nil ? verified : checked == Set(proposal.request.scans.map(\.id))
+        let allowed = proposal.request.suggestion == nil ? verified && readyForCheck(proposal.request) :
+            checked == Set(proposal.request.scans.map(\.id))
         guard allowed, !saving else { return }
         saving = true
         error = nil

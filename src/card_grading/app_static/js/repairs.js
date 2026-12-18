@@ -273,6 +273,18 @@ function repairSuggestion(entry, plan) {
   } else area.append(centerButton("Preview repair",() => previewShift(entry,plan),"primary"));
   return area;
 }
+// A failed fetch must not let an empty image stand in for a visual comparison.
+async function checkRepairImages(panel, box, required) {
+  box.disabled = true;
+  const images = [...panel.querySelectorAll("img")];
+  try {
+    if (images.length < required) throw Error("Missing scan");
+    await Promise.all(images.map(image => image.decode()));
+    box.disabled = false;
+  } catch {
+    panel.append(centerText("A scan could not be displayed. Go back to scans and reopen this preview."));
+  }
+}
 async function previewShift(entry, plan, photo) {
   const version = repairPage("Compare scan pairs");
   const change = {card_id:entry.card_id, version:entry.version, side:"back", plan:plan.key,
@@ -288,7 +300,7 @@ async function previewShift(entry, plan, photo) {
     },"primary");
     save.disabled = true;
     const progress = h("span",{role:"status"},"0 of " + ids.length + " checked");
-    const scans = new Map(plan.moves.map(m => [m.target_id,m.target]));
+    const scans = new Map(plan.moves.map(m => [m.target_id,m.target])), loading = [];
     repairBody.replaceChildren(back,h("h3",{},plan.title),centerText(plan.reason));
     if (plan.displaced_id) repairBody.append(h("div",{className:"grade-advice"},
       "The current back at " + plan.displaced_id + " will leave this load. The original will be kept for Undo."));
@@ -312,9 +324,11 @@ async function previewShift(entry, plan, photo) {
       if (issues.length) panel.append(captureIssues(issues));
       panel.append(h("label",{className:"verify-repair"},check,"I checked both sides of " + move.target_id + " in hand."));
       repairBody.append(panel);
+      loading.push(checkRepairImages(panel,check,target.back_file ? 3 : 2));
     }
     repairBody.append(centerText("The originals are kept. New measurements and identity suggestions will be prepared together. Undo restores the entire group."),
       h("div",{className:"flow-bar"},progress,save));
+    await Promise.all(loading);
   } catch (error) {
     if (version === repairState.version) repairBody.replaceChildren(back,centerText(error.message));
   }
@@ -349,6 +363,7 @@ async function previewRepair(entry, side, other, photo) {
       h("label", {className:"verify-repair"}, box, other ? "I checked both pairs against the physical cards." :
         "I checked the replacement against the physical card."),
       h("div", {className:"repair-controls"}, save));
+    await checkRepairImages(proposed,box,other ? 2 : 1);
   } catch (error) {
     if (version === repairState.version) repairBody.replaceChildren(back, centerText(error.message));
   }
@@ -367,7 +382,7 @@ async function applyRepair(change, preview, dismiss = false) {
       lastSidesKey = lastLoupeKey = "";
       inspectCache = {};
     }
-    await refresh();
+    await refreshAfterSave(dismiss ? "Review saved" : "Repair saved");
     if (selected && !cardEdits.has(selected)) fillDetail(true);
     if (cleanupDialog.open || inboxDialog.open) {
       repairDialog.close();
