@@ -741,7 +741,34 @@ Install the development dependencies with `python -m pip install -e ".[dev]"`. W
 `node tests/page_harness.js` runs the browser scripts against a temporary sample library and exits
 with a nonzero status on script failures. No scanner, model server or personal cards are needed.
 
-For a repeatable walkthrough, run the first command below and use the second in another terminal.
+Run the focused scenarios one at a time. The first covers a lost upload response, the second checks
+set search and scoped tools, and the last two exercise other devices editing the same library.
+
+```bash
+node tests/page_harness.js --first-card
+node tests/page_harness.js --browse
+node tests/page_harness.js --sync
+node tests/page_harness.js --bulk
+```
+
+For visual checks, use Chrome or Chromium. These commands each create a fresh library, serve it on
+a temporary loopback port and stop the test server on exit. Choose a new output directory each time.
+The phone check uses a 390-pixel light layout and the desktop check uses a 1366-pixel dark layout.
+A page error, a missing tab or horizontal page overflow fails the check. Inspect the PNGs for spacing,
+clipped text and whether the important action is obvious.
+
+```bash
+python scripts/pretend_server.py --empty --check-ui logs/ui-first-launch
+python scripts/pretend_server.py --demo --check-ui logs/ui-sample
+```
+
+On macOS add `--mac` to either command to capture the five SwiftUI tabs in light and dark mode.
+This compiles the Mac views with a separate offscreen entry point, temporary preferences and an
+isolated offline cache. It requires Xcode and a graphical macOS session. Test window restoration,
+menus, camera capture and hardware separately. For a Python HTTP integration test, use the
+`serve_library` pytest fixture. It stubs the scanner and closes the test server after each run.
+
+For an interactive walkthrough, run the first command below and use the second in another terminal.
 The sample includes six fictional baseball cards, identity suggestions and a mismatched back.
 
 ```bash

@@ -38,6 +38,20 @@ def test_demo_and_first_launch_are_self_contained(tmp_path):
     assert not _run(tmp_path, "--empty", "--clone", folder, "--fresh")["cards"]
 
 
+def test_ui_checks_reject_existing_output_or_network_mode_before_creating_a_library(tmp_path):
+    output = tmp_path / "comps"
+    output.mkdir()
+    note = output / "notes.txt"
+    note.write_text("keep")
+    library = tmp_path / "example"
+    for options, message in (([output], "new output folder"), ([tmp_path / "other", "--lan"], "runs locally")):
+        result = subprocess.run(
+            [sys.executable, ROOT / "scripts/pretend_server.py", "--demo", "--clone", library, "--check-ui", *options],
+            cwd=tmp_path, capture_output=True, text=True, timeout=10)
+        assert result.returncode and message in result.stderr
+    assert note.read_text() == "keep" and not library.exists()
+
+
 def test_fresh_does_not_remove_unowned_folders_or_source(tmp_path):
     private = tmp_path / "private"
     private.mkdir()

@@ -7,6 +7,7 @@ and of the cards that wait.
 USAGE:
     python scripts/pretend_server.py --demo [--state-out state.json]
     python scripts/pretend_server.py --empty
+    python scripts/pretend_server.py --demo --check-ui <new-output-folder> [--mac]
     python scripts/pretend_server.py --clone /tmp/pretend_cards [--port 8770] [--fresh] [--auto off] [--lan]
 
 The demo and empty library are temporary unless --clone names a folder to keep.
@@ -43,7 +44,10 @@ source.add_argument("--library", type=Path, help="source for a copy (default ./m
 source.add_argument("--demo", action="store_true", help="use fictional baseball cards")
 source.add_argument("--empty", action="store_true", help="start with an empty library")
 parser.add_argument("--clone", type=Path, help="where to keep the private test copy")
-parser.add_argument("--state-out", type=Path, help="save the initial /api/state and exit")
+output = parser.add_mutually_exclusive_group()
+output.add_argument("--state-out", type=Path, help="save the initial /api/state and exit")
+output.add_argument("--check-ui", type=Path, help="check all five tabs, save screenshots in a new folder and exit")
+parser.add_argument("--mac", action="store_true", help="include native Mac views with --check-ui")
 parser.add_argument("--port", type=int, default=8770)
 parser.add_argument("--fresh", action="store_true", help="make the clone anew")
 parser.add_argument("--auto", choices=("on", "off"))
@@ -52,6 +56,15 @@ args = parser.parse_args()
 
 if not args.clone and not (args.demo or args.empty):
     parser.error("Choose a --clone destination, --demo, or --empty.")
+
+if args.mac and (not args.check_ui or sys.platform != "darwin"):
+    parser.error("--mac requires --check-ui and macOS.")
+if args.check_ui:
+    if args.lan or args.auto == "on":
+        parser.error("The UI check runs locally with automatic jobs off.")
+    if args.check_ui.exists():
+        parser.error("Choose a new output folder for --check-ui.")
+    args.auto = "off"
 
 sys.path.insert(0, args.src)
 from PIL import Image  # noqa: E402
@@ -195,6 +208,10 @@ try:
             args.state_out.write_text(json.dumps(api.state(), ensure_ascii=False) + "\n")
         finally:
             api.close()
+    elif args.check_ui:
+        from app_screens import check_screens
+
+        check_screens(app.make_server(clone, port=0, url=ENDPOINT, grader_url=ENDPOINT), args.check_ui, mac=args.mac)
     else:
         argv = ["--library", str(clone), "--port", str(args.port), "--no_browser", "--url", ENDPOINT,
                 "--grader-url", ENDPOINT]

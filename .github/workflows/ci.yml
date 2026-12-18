@@ -27,6 +27,16 @@ jobs:
         run: ruff check .
       - name: Run tests
         run: pytest
+      - name: Check phone and desktop layouts on sample cards
+        run: python scripts/pretend_server.py --demo --check-ui "$RUNNER_TEMP/card-screens"
+      - name: Keep the sample screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sample-card-screens
+          path: ${{ runner.temp }}/card-screens/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Check shell script syntax
         run: |
           for script in scripts/*.sh scripts/v*/*.sh; do

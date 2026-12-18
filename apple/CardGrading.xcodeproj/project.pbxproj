@@ -147,6 +147,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		35D0013D19E8BB7DB1B4150E /* render_screens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scripts/render_screens.swift; sourceTree = "<group>"; };
 		05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "APIClient.swift"; path = "Sources/CardGradingKit/APIClient.swift"; sourceTree = "<group>"; };
 		1C38BBD9BAC2714771ADBBA4 /* ActivityRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ActivityRows.swift"; path = "Sources/CardGradingKit/ActivityRows.swift"; sourceTree = "<group>"; };
 		E560F962839C15E9C54A5CA2 /* AppStore+Cards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppStore+Cards.swift"; path = "Sources/CardGradingKit/AppStore+Cards.swift"; sourceTree = "<group>"; };
@@ -246,6 +247,7 @@
 			isa = PBXGroup;
 			children = (
 				647F22983932505F8226C46F,
+				35D0013D19E8BB7DB1B4150E /* render_screens.swift */,
 				6DC4FAD667A85B8567F612FB,
 				8DCEFA2A1DE34BE770FA106E,
 				35522E79D678C899254D6048,
