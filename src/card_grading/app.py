@@ -31,6 +31,7 @@ from card_grading import (
     capture,
     capture_quality,
     catalogue,
+    cleanup,
     condition,
     dashboard,
     duplicates,
@@ -315,12 +316,14 @@ class CardApp(CardOpsMixin, PipelineMixin):
         rescans = rescan_center.center(rows, cards, records)
         session = guided.view(self.library, rows)
         checks = repairs.queue(rows, identities)
+        home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
+        home["cleanup"] = cleanup.view(self.library, rows, identities, checks, records)
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
-            "home": dashboard.summary(self.library, rows, identities, rescans, session, checks),
+            "home": home,
             "cards": cards,
             "rescan_center": rescans,
             "guided_rescans": True,

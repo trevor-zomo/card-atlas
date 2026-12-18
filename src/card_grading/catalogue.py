@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS rescan_session (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
     record TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cleanup_session (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    record TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS identity_reviews (
     card_id TEXT PRIMARY KEY,
     record TEXT NOT NULL
