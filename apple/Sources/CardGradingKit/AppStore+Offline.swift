@@ -331,13 +331,20 @@ extension AppStore {
         scanSource.key("corner/\(cardId)/\(side)/\(corner.rawValue)", stamp: card(withId: cardId)?.imageStamp ?? "")
     }
 
-    func invalidateCornerImages(cardId: String, sides: [String]) async {
+    /// Resolve every cache key before yielding so a switch cannot evict another library's images.
+    func invalidateScanImages(_ card: Card, sides: [String], client: APIClient) async -> Bool {
+        guard isCurrent(client) else { return false }
+        guard !sides.isEmpty else { return true }
+        var keys = [String]()
         for side in sides {
-            for corner in CornerPosition.allCases {
-                let key = cornerCacheKey(cardId: cardId, side: side, corner: corner)
-                await cache.invalidateImage(relativePath: key)
-            }
+            let path = side == "front" ? card.frontFile : card.backFile
+            if !path.isEmpty { keys.append(imageCacheKey(path)) }
+            keys += CornerPosition.allCases.map { cornerCacheKey(cardId: card.cardId, side: side, corner: $0) }
         }
+        for key in keys { await cache.invalidateImage(relativePath: key) }
+        guard isCurrent(client) else { return false }
+        imageVersions[card.cardId, default: 0] += 1
+        return true
     }
 
     public func loadCornerImageData(
@@ -394,16 +401,18 @@ extension AppStore {
                         await cache.saveImage(data, etag: res.etag, relativePath: key, width: 360)
                     }
                 }
+                guard !Task.isCancelled, isCurrent(client) else { return }
                 done += 1
                 if done == paths.count || done % 10 == 0 {
                     prefetchProgress = (done, paths.count)
                 }
             }
+            guard !Task.isCancelled, isCurrent(client) else { return }
             cacheStats = await cache.stats()
             await refreshVisionIndexStats()
-            let finished = !Task.isCancelled && done == paths.count
+            guard !Task.isCancelled, isCurrent(client) else { return }
             prefetchProgress = nil
-            if finished {
+            if done == paths.count {
                 showToast("Saved \(done) card thumbnails for offline browsing")
             }
         }
@@ -476,23 +485,25 @@ extension AppStore {
         }
 
         let deviceName = deviceReaderName
-        let library = state.library
         isReadingOnDevice = true
         deviceReadProgress = (0, targets.count, 0, 0)
 
         deviceReadTask?.cancel()
         deviceReadTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.isCurrent(client) else { return }
             defer {
-                self.isReadingOnDevice = false
-                self.deviceReadProgress = nil
-                self.deviceReadTask = nil
+                if self.isCurrent(client) {
+                    self.isReadingOnDevice = false
+                    self.deviceReadProgress = nil
+                    self.deviceReadTask = nil
+                }
             }
 
             if self.guideMatcher == nil {
                 await self.fetchGuide(notify: false)
             }
 
+            guard self.isCurrent(client) else { return }
             let matcher = self.guideMatcher
             let engine = self.visionEngine
             let cardsSnapshot = self.keptCards
@@ -504,10 +515,10 @@ extension AppStore {
             var lastError: String?
 
             for card in targets {
-                if Task.isCancelled || self.state.library != library || self.client?.baseURL != client.baseURL { break }
+                if Task.isCancelled || !self.isCurrent(client) { break }
                 let frontData = await self.fetchScanBytesForReading(card.frontFile, client: client)
                 let backData = await self.fetchScanBytesForReading(card.backFile, client: client)
-                if Task.isCancelled { break }
+                if Task.isCancelled || !self.isCurrent(client) { break }
 
                 let reading = await Task.detached(priority: .userInitiated) {
                     await OnDeviceCardReader.readCard(
@@ -521,7 +532,7 @@ extension AppStore {
                     )
                 }.value
 
-                if Task.isCancelled || self.state.library != library || self.client?.baseURL != client.baseURL { break }
+                if Task.isCancelled || !self.isCurrent(client) { break }
 
                 if let item = drafts?[card.cardId] {
                     do {
@@ -535,7 +546,7 @@ extension AppStore {
                 } else if reading.isIdentifiable {
                     do {
                         let updated = try await client.submitDeviceRead(card.cardId, reading: reading)
-                        await self.invalidateRotatedImages(card: updated, reading: reading)
+                        guard await self.invalidateRotatedImages(updated, reading, client) else { return }
                         self.replaceCard(updated)
                         identified += 1
                     } catch {
@@ -545,12 +556,15 @@ extension AppStore {
                     skipped += 1
                 }
 
+                guard self.isCurrent(client) else { return }
                 done += 1
                 self.deviceReadProgress = (done, targets.count, identified, skipped)
             }
 
+            guard self.isCurrent(client) else { return }
             let wasCancelled = Task.isCancelled
             await self.refresh()
+            guard self.isCurrent(client) else { return }
 
             if drafts != nil {
                 let note = lastError.map { " \($0)" } ?? ""
@@ -587,12 +601,13 @@ extension AppStore {
         }
 
         deviceReadingCardIds.insert(cardId)
-        defer { deviceReadingCardIds.remove(cardId) }
+        defer { if isCurrent(client) { deviceReadingCardIds.remove(cardId) } }
 
         if guideMatcher == nil {
             await fetchGuide(notify: false)
         }
 
+        guard isCurrent(client) else { return false }
         let deviceName = deviceReaderName
         let matcher = guideMatcher
         let engine = visionEngine
@@ -601,6 +616,7 @@ extension AppStore {
 
         let frontData = await fetchScanBytesForReading(card.frontFile, client: client)
         let backData = await fetchScanBytesForReading(card.backFile, client: client)
+        guard isCurrent(client) else { return false }
 
         let reading = await Task.detached(priority: .userInitiated) {
             await OnDeviceCardReader.readCard(
@@ -614,6 +630,7 @@ extension AppStore {
             )
         }.value
 
+        guard isCurrent(client), !Task.isCancelled else { return false }
         guard reading.isIdentifiable else {
             showToast("Could not read this card on \(deviceName)")
             return false
@@ -621,22 +638,23 @@ extension AppStore {
 
         do {
             let updated = try await client.submitDeviceRead(cardId, reading: reading)
-            await invalidateRotatedImages(card: updated, reading: reading)
+            guard await invalidateRotatedImages(updated, reading, client) else { return false }
             replaceCard(updated)
             await refresh()
+            guard isCurrent(client) else { return false }
             let label = [updated.year, updated.brand, updated.cardNumber.isEmpty ? "" : "#\(updated.cardNumber)", updated.player]
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             showToast("Read on \(deviceName): \(label)")
             return true
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
             return false
         }
     }
 
     private func fetchScanBytesForReading(_ relativePath: String, client: APIClient) async -> Data? {
-        guard !relativePath.isEmpty else { return nil }
+        guard isCurrent(client), !relativePath.isEmpty else { return nil }
         let key = imageCacheKey(relativePath)
         if let fetched = try? await client.fetchImageData(relativePath: relativePath, width: 1600).data,
            !fetched.isEmpty {
@@ -651,20 +669,11 @@ extension AppStore {
         return nil
     }
 
-    private func invalidateRotatedImages(card: Card, reading: DeviceCardReading) async {
-        var sides: [String] = []
-        if reading.frontRotationCW != 0 {
-            if !card.frontFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(card.frontFile)) }
-            sides.append("front")
-        }
-        if reading.backRotationCW != 0 {
-            if !card.backFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(card.backFile)) }
-            sides.append("back")
-        }
-        if !sides.isEmpty {
-            await invalidateCornerImages(cardId: card.cardId, sides: sides)
-            imageVersions[card.cardId, default: 0] += 1
-        }
+    private func invalidateRotatedImages(_ card: Card, _ reading: DeviceCardReading, _ client: APIClient) async -> Bool {
+        var sides = [String]()
+        if reading.frontRotationCW != 0 { sides.append("front") }
+        if reading.backRotationCW != 0 { sides.append("back") }
+        return await invalidateScanImages(card, sides: sides, client: client)
     }
 
     static func ownedSetIds(from cards: [Card]) -> Set<String> {
@@ -678,8 +687,12 @@ extension AppStore {
     // MARK: - On-Device Vision Index (Card Show Mode)
 
     public func refreshVisionIndexStats() async {
-        await visionEngine.selectSource(scanSource)
-        visionIndexStats = await visionEngine.stats(for: keptCards, cache: cache)
+        let source = scanSource
+        await visionEngine.selectSource(source)
+        guard source == scanSource, !Task.isCancelled else { return }
+        let stats = await visionEngine.stats(for: keptCards, cache: cache)
+        guard source == scanSource, !Task.isCancelled else { return }
+        visionIndexStats = stats
     }
 
     public func indexOfflineVisionPrints() {
@@ -695,6 +708,7 @@ extension AppStore {
         let onProgress: @Sendable (Int, Int) -> Void = { [weak self] done, total in
             guard let store = self else { return }
             Task { @MainActor in
+                guard store.isIndexingVision, store.scanSource == source else { return }
                 store.visionIndexProgress = (done, total)
             }
         }
@@ -705,7 +719,7 @@ extension AppStore {
             let stats = await engineRef.indexThumbnails(
                 for: cardsSnapshot, cache: cacheRef, progress: onProgress
             )
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.scanSource == source else { return }
             self.visionIndexStats = stats
             self.isIndexingVision = false
             self.visionIndexProgress = nil

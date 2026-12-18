@@ -242,10 +242,10 @@ extension AppStore {
         guard let client else { return }
         do {
             let stopping = try await client.cancelJob(lane: lane)
-            jobs[JobLane(rawValue: stopping.lane) ?? lane] = stopping
-            watchJobs(now: true)
+            guard isCurrent(client) else { return }
+            started(stopping, in: lane)
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -254,9 +254,10 @@ extension AppStore {
     public func loadScanners(notify: Bool) async {
         guard let client, state.scanner, !isLoadingScanners else { return }
         isLoadingScanners = true
-        defer { isLoadingScanners = false }
+        defer { if isCurrent(client) { isLoadingScanners = false } }
         do {
             let res = try await client.fetchScanners()
+            guard isCurrent(client) else { return }
             scanners = res.scanners
             scannersLoaded = true
             if !selectedDevice.isEmpty && !scanners.contains(where: { $0.device == selectedDevice }) {
@@ -268,6 +269,7 @@ extension AppStore {
                     : "Found \(scanners.count) scanner\(scanners.count == 1 ? "" : "s")")
             }
         } catch {
+            guard isCurrent(client) else { return }
             scanners = []
             scannersLoaded = true
             if notify { showToast(error.localizedDescription) }
@@ -298,12 +300,14 @@ extension AppStore {
             fullArea: scanFullArea, flip: scanFlip, singleSided: false, secondLook: true,
             target: RescanTarget(card, library: state.library, step: step)
         )
+        guard isCurrent(client) else { throw CancellationError() }
         started(job, in: .scan)
     }
 
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
         let job = try await client.readMissingIdentities(batch: batch, cardID: cardID)
+        guard isCurrent(client) else { throw CancellationError() }
         started(job, in: .work)
     }
 
@@ -338,6 +342,7 @@ extension AppStore {
             guard let client else { throw URLError(.notConnectedToInternet) }
             let job = try await client.startImportFolder(batch: target.batch, folder: path,
                 singleSided: false, secondLook: true, target: target)
+            guard isCurrent(client) else { throw CancellationError() }
             started(job, in: .scan)
         }
     }
@@ -381,10 +386,10 @@ extension AppStore {
                 singleSided: target == nil && scanSingleSided,
                 secondLook: wasSecond, target: target
             )
-            guard self.client?.baseURL == client.baseURL else { return }
+            guard isCurrent(client) else { return }
             submittedScan(started, secondLook: wasSecond, target: target)
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -408,9 +413,10 @@ extension AppStore {
                 singleSided: false,
                 secondLook: true
             )
+            guard isCurrent(client) else { return }
             self.started(started, in: .scan)
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -446,10 +452,10 @@ extension AppStore {
                 singleSided: target == nil && scanSingleSided,
                 secondLook: wasSecond, target: target
             )
-            guard self.client?.baseURL == client.baseURL else { return }
+            guard isCurrent(client) else { return }
             submittedScan(started, secondLook: wasSecond, target: target)
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -496,9 +502,10 @@ extension AppStore {
                 name: failed.name,
                 batch: batch
             )
+            guard isCurrent(client) else { return }
             self.started(started, in: .scan)
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -506,10 +513,11 @@ extension AppStore {
         guard let client else { return }
         do {
             _ = try await client.deleteFailedScan(name: failed.name)
+            guard isCurrent(client) else { return }
             showToast("Saved scan discarded")
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -539,9 +547,10 @@ extension AppStore {
         guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings([key: value])
+            guard isCurrent(client) else { return }
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -556,12 +565,13 @@ extension AppStore {
                 "reader_url": url.trimmingCharacters(in: .whitespacesAndNewlines),
                 "reader_model": model.trimmingCharacters(in: .whitespacesAndNewlines),
             ])
+            guard isCurrent(client) else { return }
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
             return
         }
-        await checkReader(notify: true)
+        if isCurrent(client) { await checkReader(notify: true) }
     }
 
     /// Has the server check its card reader now and takes its answer as the reader's state.
@@ -571,9 +581,10 @@ extension AppStore {
             return
         }
         isCheckingReader = true
-        defer { isCheckingReader = false }
+        defer { if isCurrent(client) { isCheckingReader = false } }
         do {
             let reader = try await client.fetchReader(refresh: true)
+            guard isCurrent(client) else { return }
             state.reader = reader
             if notify {
                 switch reader.reachable {
@@ -583,6 +594,7 @@ extension AppStore {
                 }
             }
         } catch {
+            guard isCurrent(client) else { return }
             showToast("Could not check the card reader: \(error.localizedDescription)")
         }
     }
@@ -593,12 +605,13 @@ extension AppStore {
         guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings(["grader_url": url.trimmingCharacters(in: .whitespacesAndNewlines)])
+            guard isCurrent(client) else { return }
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
             return
         }
-        await checkGrader(notify: true)
+        if isCurrent(client) { await checkGrader(notify: true) }
     }
 
     /// Has the server ask its AI grader now and takes its answer as the grader's state.
@@ -608,9 +621,10 @@ extension AppStore {
             return
         }
         isCheckingGrader = true
-        defer { isCheckingGrader = false }
+        defer { if isCurrent(client) { isCheckingGrader = false } }
         do {
             let grader = try await client.fetchGrader(refresh: true)
+            guard isCurrent(client) else { return }
             state.grader = grader
             if notify {
                 switch grader.reachable {
@@ -620,8 +634,9 @@ extension AppStore {
                 }
             }
         } catch APIError.httpError(404, _) {
-            if notify { showToast("This server has no AI grader yet. It comes with its next update.") }
+            if notify && isCurrent(client) { showToast("This server has no AI grader yet. It comes with its next update.") }
         } catch {
+            guard isCurrent(client) else { return }
             showToast("Could not check the AI grader: \(error.localizedDescription)")
         }
     }
@@ -630,16 +645,17 @@ extension AppStore {
     /// again the cards are labelled and scored at once: the server would otherwise wait until
     /// it is time for its own next try.
     public func checkBlockedServers() async {
-        guard client != nil else { showToast("Offline — connect to the server first"); return }
+        guard let client else { showToast("Offline — connect to the server first"); return }
         let blocked = Set(queue?.blocked.map(\.step) ?? [])
         if blocked.contains("read") || blocked.isEmpty {
             await checkReader(notify: false)
         }
-        if blocked.contains("grade") {
+        if blocked.contains("grade"), isCurrent(client) {
             await checkGrader(notify: false)
         }
+        guard isCurrent(client) else { return }
         await refreshJobs()
-        guard let queue, !isWorkLaneBusy else { return }
+        guard isCurrent(client), let queue, !isWorkLaneBusy else { return }
         switch queue.state {
         case .waiting:
             let name = Activity.blockedServers(queue)
@@ -659,13 +675,16 @@ extension AppStore {
     public func labelAndScoreNow(quiet: Bool = false) async {
         guard let client else { showToast("Offline — connect to the server to label and score cards"); return }
         do {
-            started(try await client.startProcessUnread(), in: .work)
+            let job = try await client.startProcessUnread()
+            guard isCurrent(client) else { return }
+            started(job, in: .work)
         } catch APIError.httpError(409, let message) {
+            guard isCurrent(client) else { return }
             // the server got there first, or a tool is running: what waits is taken along after it
             if !quiet { showToast(message) }
             await refreshJobs()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -673,9 +692,11 @@ extension AppStore {
     private func startTool(_ what: String, _ start: (APIClient) async throws -> JobStatus) async {
         guard let client else { showToast("Offline — connect to the server to \(what)"); return }
         do {
-            started(try await start(client), in: .work)
+            let job = try await start(client)
+            guard isCurrent(client) else { return }
+            started(job, in: .work)
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -693,6 +714,7 @@ extension AppStore {
     public func startMeasurementPreview(_ scope: MeasurementScope) async throws -> JobStatus {
         guard let client else { throw APIError.networkError("Connect to the library to preview scans.") }
         let job = try await client.previewMeasurements(scope)
+        guard isCurrent(client) else { throw CancellationError() }
         started(job, in: .work)
         return job
     }
@@ -700,7 +722,7 @@ extension AppStore {
     public func setPulled(_ pulled: Bool, card: Card) async throws {
         guard let client else { throw APIError.networkError("Connect to the library to save the pull list.") }
         let result = try await client.setPulled(pulled, card: card)
-        guard self.client?.baseURL == client.baseURL,
+        guard isCurrent(client),
               self.card(withId: result.cardID)?.scannedAt == card.scannedAt,
               let index = state.rescanCenter?.firstIndex(where: { $0.cardID == result.cardID })
         else { return }

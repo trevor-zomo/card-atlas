@@ -8,10 +8,10 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any], library: String?)] = []
     typealias Reply = @Sendable (Int, String) -> Void
-    nonisolated(unsafe) private static var delayed: AsyncStream<Reply>.Continuation?
+    nonisolated(unsafe) private static var delayed: (path: String, continuation: AsyncStream<Reply>.Continuation)?
 
-    static func delayNextState() -> AsyncStream<Reply> {
-        AsyncStream { continuation in lock.withLock { delayed = continuation } }
+    static func delayNext(_ path: String) -> AsyncStream<Reply> {
+        AsyncStream { continuation in lock.withLock { delayed = (path, continuation) } }
     }
 
     static func requests(to path: String) -> [[String: Any]] {
@@ -57,7 +57,7 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
         let path = request.url?.path ?? ""
         Self.lock.lock()
         Self.asked.append((method, path, body, request.value(forHTTPHeaderField: "X-Card-Library")))
-        let pending = path == "/api/state" ? Self.delayed : nil
+        let pending = path == Self.delayed?.path ? Self.delayed?.continuation : nil
         if pending != nil { Self.delayed = nil }
         Self.lock.unlock()
         if let pending {
@@ -351,9 +351,9 @@ struct LanesTests {
         #expect(await restarted.loadImageData(relativePath: "f.jpg", width: 360) == jpeg)
     }
 
-    @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
     @MainActor
-    func overlappingRefreshes() async throws {
+    private func withStore(_ test: @MainActor (AppStore) async throws -> Void) async throws {
+        LaneServer.forget()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "LanesTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -369,17 +369,81 @@ struct LanesTests {
             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
             userDefaults: defaults, session: LaneServer.session()
         )
-        LaneServer.handler = { _, _, _ in (200, state(jobs: nil, queue: nil, unread: false)) }
-        var held = LaneServer.delayNextState().makeAsyncIterator()
-        let earlier = Task { await store.refresh() }
-        let pending = try #require(await held.next())
-        await store.refresh()
-        #expect(store.unreadCount == 0)
-        pending(200, state(jobs: nil, queue: nil, unread: true))
-        await earlier.value
-        #expect(store.unreadCount == 0)
-        let cached = await store.cache.loadSnapshot()
-        #expect(cached?.state.cards.first?.unread == false)
+        defer { store.pollTask?.cancel() }
+        try await test(store)
+    }
+
+    @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
+    @MainActor func overlappingRefreshes() async throws {
+        try await withStore { store in
+            LaneServer.handler = { _, _, _ in (200, state(jobs: nil, queue: nil, unread: false)) }
+            var held = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let earlier = Task { await store.refresh() }
+            let pending = try #require(await held.next())
+            await store.refresh()
+            #expect(store.unreadCount == 0)
+            pending(200, state(jobs: nil, queue: nil, unread: true))
+            await earlier.value
+            #expect(store.unreadCount == 0)
+            let cached = await store.cache.loadSnapshot()
+            #expect(cached?.state.cards.first?.unread == false)
+        }
+    }
+
+    @Test("A reply from the old library cannot change grades, triage, undo or jobs after a switch")
+    @MainActor func lateLibraryReplies() async throws {
+        try await withStore { store in
+            func serve(_ key: String) {
+                let source = """
+                "home":{"source":{"key":"\(key)","label":"Mac","host":"local","name":"my_cards"},
+                         "tasks":[],"boxes":[],"batch":"box03","recent":[]},"scanner":false
+                """
+                let snapshot = state(jobs: nil, queue: nil).replacingOccurrences(of: #""scanner": true"#, with: source)
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, snapshot) : (404, "{}") }
+            }
+            serve("A")
+            await store.refresh()
+            let card = try #require(store.state.cards.first)
+            var graded = LaneServer.delayNext("/api/card/\(card.cardId)/ai_grade").makeAsyncIterator()
+            let grade = Task { await store.aiGradeCard(card.cardId) }
+            let finishGrade = try #require(await graded.next())
+            var triaged = LaneServer.delayNext("/api/triage").makeAsyncIterator()
+            let triage = Task { await store.setTriage(cards: [card], status: .submit) }
+            let finishTriage = try #require(await triaged.next())
+            store.scanBatch = "box03"
+            var scanned = LaneServer.delayNext("/api/scan").makeAsyncIterator()
+            let scan = Task { await store.startScan() }
+            let finishScan = try #require(await scanned.next())
+
+            // The URL, library path and card IDs all match. Only the verified key changes.
+            serve("B")
+            await store.refresh()
+            #expect(store.state.home?.source.key == "B")
+            #expect(store.aiGradingCardIds.isEmpty)
+            finishGrade(200, #"{"card_id":"box03-0001","batch":"box03","ai_grade":"9","front_file":"old.jpg"}"#)
+            #expect(await grade.value == false)
+            #expect(store.state.cards.first == card)
+            finishTriage(200, #"{"changed":1,"activity_id":"old-undo"}"#)
+            await triage.value
+            #expect(store.toastUndoID == nil && store.state.cards.first?.triage.isEmpty == true)
+            #expect(LaneServer.requests(to: "/api/state").count == 2)
+            finishScan(200, job(11, "Scan", lane: "scan", kind: "scan"))
+            await scan.value
+            #expect(store.jobs.scan == nil)
+
+            // A failed request is also tied to the old connection, even after a round trip.
+            var retry = LaneServer.delayNext("/api/triage").makeAsyncIterator()
+            let old = Task { await store.setTriage(cards: [card], status: .pass) }
+            let finish = try #require(await retry.next())
+            serve("A")
+            await store.refresh()
+            serve("B")
+            await store.refresh()
+            store.showToast("Connected")
+            finish(409, #"{"error":"Edit belongs to a previous connection"}"#)
+            await old.value
+            #expect(store.toastMessage == "Connected")
+        }
     }
 
     @Test("Idle polling applies an external edit once and skips unchanged snapshots")

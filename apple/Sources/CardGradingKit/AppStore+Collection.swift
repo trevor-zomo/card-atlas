@@ -93,6 +93,7 @@ extension AppStore {
             throw APIError.httpError(409, "This load has changed. Check the current scans.")
         }
         try await client.decideLoad(review, keep: keep)
+        guard isCurrent(client) else { throw CancellationError() }
         await refreshJobs()
     }
 
@@ -134,6 +135,7 @@ extension AppStore {
         let result = try await client.applyRepair(request, preview: preview, verified: verified, readings: readings)
         guard source == collectionSource else { throw CancellationError() }
         await refresh()
+        guard isCurrent(client) else { throw CancellationError() }
         return result
     }
 }

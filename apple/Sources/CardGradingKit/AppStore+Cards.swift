@@ -54,8 +54,10 @@ extension AppStore {
 
     /// A box can contain several imports. Resolve a joined rescan to the card in the collection.
     public func showAddedCards(_ ids: [String], openSingle: ((String) -> Void)? = nil) async {
+        let source = collectionSource
         let added = Set(ids)
         if !added.isSubset(of: Set(state.cards.map(\.cardId))) { await refresh() }
+        guard source == collectionSource else { return }
         let matches = state.cards.filter { added.contains($0.cardId) }
         let targets = Set(matches.map { CardLogic.isRescan($0) && !$0.sameAs.isEmpty ? $0.sameAs : $0.cardId })
         let visible = targets.intersection(keptCards.map(\.cardId))
@@ -151,7 +153,8 @@ extension AppStore {
     public func loadInspectGeometry(cardId: String) async -> CardInspectGeometry? {
         guard !cardId.isEmpty, let client else { return nil }
         do {
-            return try await client.fetchInspectGeometry(cardId)
+            let result = try await client.fetchInspectGeometry(cardId)
+            return isCurrent(client) ? result : nil
         } catch {
             return nil
         }
@@ -165,9 +168,10 @@ extension AppStore {
             return nil
         }
         do {
-            return try await client.fetchSubmissionCSV()
+            let csv = try await client.fetchSubmissionCSV()
+            return isCurrent(client) ? csv : nil
         } catch {
-            if notify { showToast("Could not export the PSA CSV: \(error.localizedDescription)") }
+            if notify && isCurrent(client) { showToast("Could not export the PSA CSV: \(error.localizedDescription)") }
             return nil
         }
     }
@@ -182,22 +186,21 @@ extension AppStore {
 
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to edit"); return false }
-        let source = collectionSource
         do {
             let updated = try await client.updateCard(cardId, changes: changes,
                                                       version: version ?? card(withId: cardId)?.editVersion)
-            guard source == collectionSource else { return false }
+            guard isCurrent(client) else { return false }
             replaceCard(updated)
             if let id = updated.activityID { showToast("Card saved", undo: id) }
             if updated.activityID != nil || changes.keys.contains(where: Self.refreshFields.contains) {
                 await refresh()
             }
-            return true
+            return isCurrent(client)
         } catch {
-            guard source == collectionSource else { return false }
+            guard isCurrent(client) else { return false }
             if case let APIError.httpError(status, _) = error, status == 409 || status == 422 {
                 await refresh()
-                guard source == collectionSource else { return false }
+                guard isCurrent(client) else { return false }
             }
             showToast(error.localizedDescription)
             return false
@@ -209,15 +212,12 @@ extension AppStore {
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
                                                       version: card(withId: cardId)?.editVersion)
-            let path = side == "front" ? updated.frontFile : updated.backFile
-            if !path.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(path)) }
-            await invalidateCornerImages(cardId: cardId, sides: [side])
-            imageVersions[cardId, default: 0] += 1
+            guard await invalidateScanImages(updated, sides: [side], client: client) else { return }
             replaceCard(updated)
             if let id = updated.activityID { showToast("Rotated \(side)", undo: id) }
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -225,14 +225,11 @@ extension AppStore {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         do {
             let updated = try await client.swapCard(cardId, version: card(withId: cardId)?.editVersion)
-            if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(updated.frontFile)) }
-            if !updated.backFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(updated.backFile)) }
-            await invalidateCornerImages(cardId: cardId, sides: ["front", "back"])
-            imageVersions[cardId, default: 0] += 1
+            guard await invalidateScanImages(updated, sides: ["front", "back"], client: client) else { return }
             if let id = updated.activityID { showToast("Swapped front and back", undo: id) }
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -242,14 +239,17 @@ extension AppStore {
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
         guard !aiGradingCardIds.contains(cardId) else { return false }
         aiGradingCardIds.insert(cardId)
-        defer { aiGradingCardIds.remove(cardId) }
+        defer { if isCurrent(client) { aiGradingCardIds.remove(cardId) } }
         do {
-            replaceCard(try await client.aiGradeCard(cardId))
+            let updated = try await client.aiGradeCard(cardId)
+            guard isCurrent(client) else { return false }
+            replaceCard(updated)
             return true
         } catch APIError.httpError(404, _) {
+            guard isCurrent(client) else { return false }
             showToast("This server has no AI grader yet. It comes with its next update.")
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
         return false
     }
@@ -270,15 +270,15 @@ extension AppStore {
         }
         do {
             let receipt = try await client.deleteCard(confirmed.cardId, version: confirmed.editVersion)
-            guard source == collectionSource else { return false }
+            guard isCurrent(client) else { return false }
             showToast("Deleted \(confirmed.cardId)", undo: receipt.activityID)
             await refresh()
-            return source == collectionSource
+            return isCurrent(client)
         } catch {
-            guard source == collectionSource else { return false }
+            guard isCurrent(client) else { return false }
             if case APIError.httpError(409, _) = error {
                 await refresh()
-                if source == collectionSource { showToast("This card changed. Review it before deleting.") }
+                if isCurrent(client) { showToast("This card changed. Review it before deleting.") }
             } else {
                 showToast(error.localizedDescription)
             }
@@ -292,6 +292,7 @@ extension AppStore {
             if cards.count == 1 {
                 let updated = try await client.updateCard(cards[0].cardId, changes: ["kept_apart": value],
                                                           version: cards[0].editVersion)
+                guard isCurrent(client) else { return }
                 replaceCard(updated)
                 if let id = updated.activityID {
                     showToast("Set-aside list updated", undo: id)
@@ -299,10 +300,11 @@ extension AppStore {
                 }
             } else {
                 _ = try await client.setKeptApart(cardIds: cards.map(\.cardId), keptApart: value)
+                guard isCurrent(client) else { return }
                 await refresh()
             }
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 
@@ -315,16 +317,20 @@ extension AppStore {
         let ids = cards.map(\.cardId)
         do {
             let result = try await client.setTriage(cardIds: ids, triage: status.rawValue)
+            guard isCurrent(client) else { return }
             let idSet = Set(ids)
-            for idx in state.cards.indices where idSet.contains(state.cards[idx].cardId) {
-                state.cards[idx].triage = status.rawValue
+            // Publish once. Each write to state rebuilds the scan index for every card.
+            var updated = state.cards
+            for idx in updated.indices where idSet.contains(updated[idx].cardId) {
+                updated[idx].triage = status.rawValue
             }
+            state.cards = updated
             let verb = status == .none ? "Cleared triage on" : "Marked"
             let suffix = status == .none ? "" : " as \(status.label)"
             showToast("\(verb) \(cards.count) card\(cards.count == 1 ? "" : "s")\(suffix)", undo: result.activityID)
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            showError(error, from: client)
         }
     }
 }

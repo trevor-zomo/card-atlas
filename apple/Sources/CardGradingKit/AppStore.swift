@@ -80,7 +80,13 @@ public final class AppStore: ObservableObject {
         }
     }
     @Published public var authToken: String {
-        didSet { defaults.set(authToken, forKey: Keys.authToken) }
+        didSet {
+            if oldValue != authToken, keptClient != nil {
+                refreshGeneration += 1
+                resetLibraryWork()
+            }
+            defaults.set(authToken, forKey: Keys.authToken)
+        }
     }
     @Published public internal(set) var connectionStatus: ConnectionStatus = .connecting
     @Published public private(set) var lastSyncedAt: Date?
@@ -93,6 +99,7 @@ public final class AppStore: ObservableObject {
         didSet {
             if state.library != oldValue.library || state.home?.source.key != oldValue.home?.source.key {
                 if preparedRescanID != nil { scanSecondLook = false }
+                if !oldValue.library.isEmpty { selectedDevice = "" }
                 resetLibraryWork()
             }
             // A new scan can reuse a filename after deletion or a library change.
@@ -329,6 +336,12 @@ public final class AppStore: ObservableObject {
         return made
     }
 
+    /// Compare on the main actor after an await. Even switching away and back
+    /// to the same URL and card IDs invalidates the earlier responses.
+    func isCurrent(_ client: APIClient) -> Bool {
+        keptClient?.client.instanceID == client.instanceID
+    }
+
     /// What the server is called in a sentence: "this Mac" when the app runs its own engine
     /// here, else "the server", which may be the NAS, a Mac or anything else that runs it.
     public var serverName: String {
@@ -356,6 +369,10 @@ public final class AppStore: ObservableObject {
         selectedTab = .cards
     }
 
+    func showError(_ error: Error, from client: APIClient) {
+        if isCurrent(client) { showToast(error.localizedDescription) }
+    }
+
     public func showToast(_ text: String, undo id: String? = nil) {
         toastUndoID = id
         toastMessage = text
@@ -372,8 +389,20 @@ public final class AppStore: ObservableObject {
     // MARK: - Boot, Connection & Core Refresh
 
     private func resetLibraryWork() {
+        keptClient = nil
+        aiGradingCardIds = []
+        deviceReadingCardIds = []
+        imageVersions = [:]
+        scanners = []
+        scannersLoaded = false
+        isLoadingScanners = false
+        isCheckingReader = false
+        isCheckingGrader = false
         cancelPrefetch()
         cancelDeviceRead()
+        deviceReadTask = nil
+        isReadingOnDevice = false
+        deviceReadProgress = nil
         cancelOfflineVisionIndexing()
         stopUploads()
         visionIndexStats = .empty
@@ -396,8 +425,6 @@ public final class AppStore: ObservableObject {
         state = .empty
         jobs = LaneJobs()
         queue = nil
-        scanners = []
-        scannersLoaded = false
         selectedDevice = ""
         visitSummary = ""
         resumedIdentityID = ""

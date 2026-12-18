@@ -35,6 +35,8 @@ public struct DeletedResponse: Codable, Sendable {
 }
 
 public struct APIClient: Sendable {
+    /// Copies share this identity. A fresh connection at the same URL gets a new one.
+    let instanceID = UUID()
     public let baseURL: URL
     public let token: String?
     let libraryKey: String?
