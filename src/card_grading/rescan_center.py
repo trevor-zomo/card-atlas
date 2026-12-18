@@ -246,6 +246,7 @@ def pull_record(library: Path, row: dict, pulled: bool) -> dict:
     existing = measurement_review.queue_records(library).get(row["card_id"], {})
     if existing.get("stamp") != row.get("scanned_at"):
         existing = {"stamp": row.get("scanned_at")}
+    existing.pop("returned_for", None)
     return existing | {"pulled": pulled, "pulled_revision": row.get("measurement_revision") or ""}
 
 
@@ -298,8 +299,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             continue
         review = view["grade_review"]
         record = records.get(cid, {})
-        if record.get("stamp") == row.get("scanned_at") and (
-                record.get("pulled_revision", "") == (row.get("measurement_revision") or "")):
+        if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),

@@ -19,6 +19,7 @@ from card_grading import (
     identify,
     prices,
     scans,
+    storage,
 )
 from card_grading.app_settings import (
     DEFAULT_SETTINGS,
@@ -168,8 +169,9 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     """
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items()
-            if column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
+            if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites")}
+    view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
     # New libraries acquire this column on the first image edit. Both clients
     # should receive the same shape before and after that edit.

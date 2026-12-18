@@ -52,6 +52,7 @@ from card_grading import (
     scans,
     sets,
     specimens,
+    storage,
 )
 from card_grading.app_card_ops import CardOpsMixin
 from card_grading.app_cards import (
@@ -330,6 +331,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         waiting = self.waiting(rows)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
         home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, records, home["loads"])
+        home["storage"] = storage.view(cards, home["inbox"], rescans, records)
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
         return {

@@ -35,6 +35,7 @@ from card_grading import (
     repairs,
     rescan_center,
     specimens,
+    storage,
 )
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
@@ -87,6 +88,8 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/upload/scans": lambda options: app.upload_cards(options, scan_folder=True),
              "/api/cleanup": lambda options: cleanup.update(app, options),
              "/api/inbox": lambda options: inbox.update(app, options),
+             "/api/storage/move": lambda options: storage.move(app, options),
+             "/api/storage/pull": lambda options: storage.mark(app, options),
              "/api/activity/undo": lambda options: activity.undo(app, options),
              "/api/grading": lambda options: specimens.record(app, options),
              "/api/capture/check": lambda options: capture_quality.check(app, options),
