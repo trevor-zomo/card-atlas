@@ -234,6 +234,19 @@ func sameNumber(_ raw: Any?, _ decoded: Int?) -> Bool {
     return false
 }
 
+/// Check the shared API contract. The server alone computes the individual grade thresholds.
+func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation) -> Bool {
+    let factors = explanation.factors
+    guard factors.count == 2, factors.first?.area == "centering",
+          !explanation.basis.isEmpty, !explanation.support.isEmpty, !explanation.outlook.isEmpty,
+          factors.allSatisfy({ !$0.name.isEmpty && !$0.detail.isEmpty && ["front", "back", ""].contains($0.side) })
+    else { return false }
+    let limits = factors.compactMap(\.limit)
+    let cap = limits.count == factors.count ? limits.min() : nil
+    return cap == review.ceiling && limits.allSatisfy { (1...10).contains($0) } &&
+        factors.allSatisfy { $0.binding == (cap != nil && cap != 10 && $0.limit == cap) }
+}
+
 /// Decodes a saved /api/state answer with the app's own models and prints what the app would
 /// show for it. The models read leniently, so every value is also held against the file: a
 /// field the models read as something else than what is written counts as a failed decode.
@@ -294,6 +307,7 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         ("unread", \.unread), ("needs_look", \.needsLook), ("worth_grading", \.worthGrading), ("long_shot", \.longShot),
     ]
     var oldTriage = 0
+    var withoutEvidence = 0
     for (rawCard, card) in zip(rawCards ?? [], state.cards) {
         for field in addedCardFields where rawCard[field] == nil {
             cardsWithout[field, default: 0] += 1
@@ -323,6 +337,11 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
                     || !sameNumber(rawCard["back_corners_seen"], review.backCorners) {
                     mismatch("grade_review", card.cardId)
                 }
+                if let explanation = review.explanation {
+                    if !validEvidence(review, explanation) { mismatch("grade_review.explanation", card.cardId) }
+                } else {
+                    withoutEvidence += 1
+                }
             } else {
                 mismatch("grade_review", card.cardId)
             }
@@ -343,6 +362,9 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
             if !rowsMatch { mismatch("ladder", card.cardId) }
         }
     }
+    if withoutEvidence > 0 {
+        notSent.append("cards[].grade_review.explanation (on \(withoutEvidence) cards)")
+    }
     for (field, found) in mismatches.sorted(by: { $0.key < $1.key }) {
         failures.append("\(field): read differently from the file on \(found.count) card(s), first \(found.first)")
     }
@@ -356,6 +378,16 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
     // these queues, including an explicit empty list when there is no repair or activity.
     for key in ["home", "activity", "scan_repairs"] where isAbsent(raw[key]) { notSent.append(key) }
     if let home = state.home, let written = raw["home"] as? [String: Any] {
+        if let pass = home.cleanup {
+            let counts = pass.counts
+            if pass.version.isEmpty || pass.remaining != counts.pair + counts.identity + counts.rescan ||
+                pass.offList < 0 || (pass.remaining > 0) != (pass.current != nil) ||
+                pass.current?.cardID != pass.current?.scan.cardID {
+                failures.append("Guided cleanup counts or the current scan are inconsistent")
+            }
+        } else {
+            notSent.append("home.cleanup")
+        }
         let tasks = written["tasks"] as? [[String: Any]] ?? []
         if home.tasks.count != tasks.count || !zip(tasks, home.tasks).allSatisfy({ json, action in
             sameText(json["card_id"], action.cardID) && sameText(json["kind"], action.kind)

@@ -35,6 +35,17 @@ async function checkLibraryChanges(expectedLibrary) {
   $("cleanup-close").click();
   $("tool-cleanup").click();
   check(cleanupDialog.open && cleanup().remaining === 1, "Pause lost the current card");
+  const uncertain = cleanup().current.card_id;
+  click("#cleanup-dialog", "Check details");
+  await until(() => identityDialog.open && idReview.data?.card_id === uncertain &&
+    document.querySelector("#identity-choices .primary"), "Missing checklist suggestion");
+  check(idReview.choices[0].card_number === "5" && !idReview.data.check_pair, "Wrong sample to confirm");
+  click("#identity-choices", "Confirm");
+  await until(() => !identityDialog.open && !cleanup().current && card(uncertain).card_number === "5",
+    "Identity decision did not return to cleanup results");
+  click("#cleanup-note", "Undo");
+  await until(() => !cleanupState.busy && cleanup().current?.card_id === uncertain && versions() === original,
+    "Undo did not restore the identity, previous price and place in cleanup");
   await step("Revisit 1 skipped", () => cleanup().current.card_id === pair && !cleanup().skipped);
   await step("Skip for now", () => cleanup().remaining === 1);
   await step("Skip for now", () => !cleanup().remaining && cleanup().skipped === 2);
@@ -86,5 +97,5 @@ async function checkLibraryChanges(expectedLibrary) {
       image.close();
     }
   }
-  return "Cleanup, grade explanation, pair check, idle refresh, edit conflict, delete, Undo and four scans passed";
+  return "Cleanup with identity confirmation and Undo, grade explanation, pair check, idle refresh, edit conflict, delete, Undo and four scans passed";
 }
