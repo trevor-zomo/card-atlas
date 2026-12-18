@@ -13,14 +13,14 @@ fi
 echo "==> Generating app icons..."
 "$PYTHON" "$SCRIPT_DIR/generate_icon.py"
 
-echo "==> Building release macOS binary (Swift native build system)..."
+echo "==> Building the release macOS app..."
 cd "$APPLE_DIR"
 # When building with CommandLineTools only (no Xcode.app), prefer MacOSX26.sdk if MacOSX27.sdk lacks SwiftUIMacros
 if [[ -z "${SDKROOT:-}" && ! -d "/Applications/Xcode.app" && -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
   export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 fi
-swift build --build-system native -c release --product CardGradingApp
-BIN_DIR="$(swift build --build-system native -c release --show-bin-path)"
+swift build -c release --product CardGradingApp
+BIN_DIR="$(swift build -c release --show-bin-path)"
 BIN_PATH="$BIN_DIR/CardGradingApp"
 
 echo "==> Assembling $APP_BUNDLE ..."
