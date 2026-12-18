@@ -56,6 +56,8 @@ The December 17 audit covered 163,712 candidates and 75,354 included records. It
 
 The `certificate_review` view pairs source observations by grading company and certificate. Inspect the two creation times, blockchains, matching card and vault details, image comparisons and admission decisions together. A null comparison means missing evidence. In this inventory, 17 of 21 repeated certificate pairs have all four photos. Three pairs match byte for byte on both faces. Source timestamps describe the observations. They cannot prove a sale, transfer or blockchain migration.
 
+The second audit on Spark 1 is in `~/card-research/audit-v7-20261217-r2`. It adds the comparison view and reproduces the first evaluation list byte for byte. Eight pairs have one admitted record each. No pair has both records in the release. Run `sha256sum -c checksums.sha256` inside that directory to check the results. The independent verification receipt on the NAS contains aggregate counts and digests only. It cannot restore the source files.
+
 ## Grading history in the personal library
 
 On first use, the server adds per-library UUIDs to the SQLite database for each scan and its physical copy. The scan key includes its original catalog ID and scan timestamp. A confirmed rescan shares the original copy's history while keeping its own capture ID. Choosing a separate copy or undoing a link restores the previous identity. Matching titles, similar pictures and the same issue number never establish a link. An independently recorded history stays with its submitted scan if a link is disputed.
@@ -65,6 +67,24 @@ Use **Card history** on the original scan to record an actual submission, then t
 If the identification or photographs change while a card is away, review the original evidence before entering a return. The app rejects stale submissions and certificates that already belong to an active record. **Void record** retains the evidence and excludes that entry from the working reference. Use the library's database-aware backup and restore process. A new library built solely from CSV generates its own IDs and lacks the grading history.
 
 ## Reserved scanner pilot
+
+### Selecting cards without revealing predictions
+
+Use the following mode for a box pull or before updating an older server. It opens the existing SQLite database read-only, takes a shared lock, and checks that the library agrees with the CSV signature. It runs without initializing identities, reading grading outcomes or importing an edited CSV. Use a new output directory on each run.
+
+```sh
+umask 077
+pilot=logs/dataset_build_v6/scanner_v6
+(cd "$pilot" && shasum -a 256 --quiet -c SHA256SUMS) &&
+  .venv/bin/python -m card_grading.scanner_reference --pull-list-only \
+    --library my_cards --pilot "$pilot" --out logs/scanner-pull-01
+```
+
+`pull_list.csv` contains the cards that match the frozen identity, resolution and both image hashes, in box and scan order. Use the missing DPI column for the next scan unless a second scan is already listed. Check the exact physical copy in hand. The list omits grade predictions, certificates and prices.
+
+`review.csv` separates discrepancies. The first identity columns are the frozen pilot fields. Columns beginning with `library_` show what the selected library currently records. A face marked `pilot` matches the frozen evaluation image. A face marked `archived_original` matches the original file digest for the same card and side. Keep that case out of the working evaluation until the discrepancy is resolved. A missing or different image needs separate review.
+
+### Connecting independently checked grades
 
 Keep the original scanner pilot unchanged. Run the following from the project root against the intended personal library. The command initializes missing capture IDs under the catalogue lock and writes a new private working directory. It never changes the frozen manifest or fills a grade from a prediction.
 

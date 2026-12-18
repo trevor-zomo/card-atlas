@@ -46,6 +46,18 @@ def registry(library, rows):
             keys.update(index(db.execute(query)))
         with capture.catalogue_lock(library):
             catalogue.commit_review(library, add)
+    originals = original_cards(rows)
+    result = {}
+    for row in rows:
+        root = originals[row["card_id"]]
+        cap, own = keys[_key(row)]
+        result[row["card_id"]] = dict(capture_id=cap, specimen_id=keys[_key(root)][1],
+                                      original_card_id=root["card_id"], own_specimen_id=own)
+    return result
+
+
+def original_cards(rows):
+    """Resolve confirmed scan links without allocating identifiers or writing a library."""
     lookup = {r["card_id"]: r for r in rows}
     result = {}
     for row in rows:
@@ -57,9 +69,7 @@ def registry(library, rows):
                 root = row
                 break
             root = target
-        cap, own = keys[_key(row)]
-        result[row["card_id"]] = dict(capture_id=cap, specimen_id=keys[_key(root)][1],
-                                      original_card_id=root["card_id"], own_specimen_id=own)
+        result[row["card_id"]] = root
     return result
 
 

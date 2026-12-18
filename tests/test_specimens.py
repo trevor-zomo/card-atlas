@@ -1,9 +1,12 @@
+import csv
 import datetime as dt
+import hashlib
 import json
+import sqlite3
 
 import pytest
 
-from card_grading import activity, app, backup, catalogue, specimens
+from card_grading import activity, app, backup, catalogue, scanner_reference, specimens
 from card_grading.app_settings import ApiError
 
 
@@ -108,21 +111,62 @@ def test_no_return_after_scan_replacement_even_on_refreshed_form(api):
     assert specimens.record(api, returned(current, action="void"))["records"][0]["status"] == "voided"
 
 
-def test_scanner_reference_matches_only_confirmed_frozen_copy(api, tmp_path):
-    import csv
-    import hashlib
-
-    from card_grading import scanner_reference
-
+def pilot_folder(api, tmp_path, *cards):
     folder = tmp_path / "pilot"
     folder.mkdir()
-    card = app.read_catalogue(api.library)[1][0]
-    pilot = {k: card[k] for k in (*specimens.IDENTITY, "dpi", "card_id")}
-    pilot.update(physical_card_id="scanner-c0", missing_dpi=600,
-                 files={k: {"sha256": v} for k, v in specimens.face_hashes(api.library, card).items()})
-    data = json.dumps(pilot).encode()
+    cases = []
+    for card in cards:
+        pilot = {k: card[k] for k in (*specimens.IDENTITY, "dpi", "card_id")}
+        pilot.update(physical_card_id="scanner-" + card["card_id"], missing_dpi=600,
+                     files={k: {"sha256": v} for k, v in specimens.face_hashes(api.library, card).items()})
+        pilot["files"]["front"]["original_sha256"] = hashlib.sha256(b"old photograph").hexdigest()
+        cases.append(json.dumps(pilot))
+    data = "\n".join(cases).encode()
     (folder / "pending.jsonl").write_bytes(data)
     (folder / "SHA256SUMS").write_text(hashlib.sha256(data).hexdigest() + "  pending.jsonl\n")
+    return folder
+
+
+def test_pull_list_blind_sorted_and_read_only_on_legacy_library(api, tmp_path):
+    columns, rows = app.read_catalogue(api.library)
+    rows[0]["position"], rows[2]["position"] = "10", "2"
+    app.write_catalogue(api.library, columns, rows)
+    pilot = pilot_folder(api, tmp_path, rows[0], rows[2])
+    db_path = api.library / "cards.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("DROP TABLE capture_identities")
+        db.execute("DROP TABLE grading_submissions")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+    before = {f: f.read_bytes() for f in [db_path, api.library / "cards.csv"]}
+    out = tmp_path / "pull"
+    report = scanner_reference.export(api.library, pilot, out, pull_list_only=True)
+    assert report["ready"] == 2 and report["review"] == 0 and report["missing_dpi"] == {"600": 1}
+    with (out / "pull_list.csv").open() as f:
+        pulled = list(csv.DictReader(f))
+    assert [r["card_id"] for r in pulled] == ["c2", "c0"]
+    assert pulled[1]["second_scan_reference"] == "c1"
+    assert not {"grade", "ai_grade", "own_grade", "certificate", "value", "specimen_id"} & pulled[0].keys()
+    assert before == {f: f.read_bytes() for f in before}
+    (api.library / "images/c2_front.jpg").write_bytes(b"old photograph")
+    changed = tmp_path / "changed"
+    assert scanner_reference.export(api.library, pilot, changed, pull_list_only=True)["review"] == 1
+    with (changed / "review.csv").open() as f:
+        problem, = csv.DictReader(f)
+    assert problem["card_id"] == "c2" and problem["check_fields"] == "front"
+    assert problem["front_match"] == "archived_original" and problem["back_match"] == "pilot"
+    assert problem["library_player"] == problem["player"]
+    assert "c2" not in (changed / "pull_list.csv").read_text()
+    (api.library / "cards.csv").write_text("newer external csv")
+    with pytest.raises(ValueError, match="CSV has changed"):
+        scanner_reference.export(api.library, pilot, tmp_path / "stale", pull_list_only=True)
+    assert not (tmp_path / "stale").exists()
+
+
+def test_scanner_reference_matches_only_confirmed_frozen_copy(api, tmp_path):
+    card = app.read_catalogue(api.library)[1][0]
+    folder = pilot_folder(api, tmp_path, card)
+    data = (folder / "pending.jsonl").read_bytes()
 
     def working(name):
         out = tmp_path / name
