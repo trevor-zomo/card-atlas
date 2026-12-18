@@ -49,7 +49,8 @@ async function checkLibraryChanges(expectedLibrary) {
   // Keep an inspection with the exact physical copy. Costs stay separate from inventory.
   await openGradingCenter(ids[0]);
   check(document.querySelectorAll(".grade-ladder tbody tr").length === 5, "Missing grade scenarios");
-  $("grading-body").querySelector(".grade-checklist").parentElement.open = true;
+  click("#grading-body","In-hand checks");
+  check($("grading-body").querySelector(".grade-checklist").parentElement.open, "Inspection link did not open the checklist");
   click(".grade-checklist","Issue");
   const draftNote = $("grading-body").querySelector("textarea");
   draftNote.value = "Top edge in daylight";

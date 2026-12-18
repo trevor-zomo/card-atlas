@@ -90,6 +90,9 @@ struct GradingRow: View {
                     }
                     Text(GradeDecision.title(item.group) + (item.queued ? " · Queued" : ""))
                         .font(.note.bold()).foregroundStyle(AppColors.accent)
+                    if item.group != "ready" {
+                        Text(item.reason).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
+                    }
                     if let gain = item.gain {
                         Text("\(gradeCash(gain, signed: true)) vs. raw before shipping").font(.note.monospacedDigit())
                     }
@@ -146,7 +149,7 @@ struct GradingDecisionView: View {
             } else if item.queued {
                 Button("PSA queue", action: queue).buttonStyle(.tonal)
             } else if item.canAdd {
-                Button("Add to draft") { request(.add(item.id)) }.buttonStyle(.primary)
+                Button("Add to draft") { request(.add(item.id)) }.buttonStyle(item.group == "ready" ? .primary : .tonal)
             }
         }.disabled(dirty || !store.connectionStatus.isOnline)
     }

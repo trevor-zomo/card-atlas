@@ -576,7 +576,7 @@ struct CardDetailView: View {
             }
             .buttonStyle(.tonal).controlSize(.small)
             if store.state.home?.gradingCenter != nil, !CardLogic.isRescan(card) {
-                OrganizerLink(symbol: "checkmark.seal", title: "Grading decisions",
+                OrganizerLink(symbol: "checkmark.seal", title: "Grading center",
                               subtitle: "Inspect this copy and compare grades after costs") {
                     collectionPage = .grading(card.id)
                 }

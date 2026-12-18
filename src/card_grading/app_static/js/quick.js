@@ -139,7 +139,7 @@ async function quickCard(index) {
     h("div", {className:"decision-title"}, h("div", {}, h("h3", {}, nice(item.player)), centerText(quickLabel(item))),
       h("strong",{},item.ungraded ? money(item.ungraded) + " raw" : "No price")),
     tray,
-    h("div",{className:"flow-bar"},previous,h("span", {}, (index+1) + " / " + items.length + " · " + item.card_id),next),
+    h("div",{className:"flow-bar quick-browse"},previous,h("span", {}, (index+1) + " / " + items.length + " · " + item.card_id),next),
     status && h("div", {className:"flow-bar"},h("strong",{},status),centerButton("Clear mark", () => quickChoose(""))),
     h("small",{className:"decision-help"},h("span",{className:"key-hint"},"M marks a match · L saves for later · ← → browse"),
       h("span",{className:"swipe-hint"},"Swipe right to mark, left for later. Tap a scan to enlarge.")));

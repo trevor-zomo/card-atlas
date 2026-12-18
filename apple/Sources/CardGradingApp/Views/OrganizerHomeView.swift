@@ -177,7 +177,7 @@ struct OrganizerHomeView: View {
                 page = .storage(.pulls())
             }
             if let draft = home.gradingCenter {
-                OrganizerLink(symbol: "checkmark.seal", title: "Grading decisions",
+                OrganizerLink(symbol: "checkmark.seal", title: "Grading center",
                               subtitle: draft.count == 0 ? "Compare copies, costs and PSA returns" :
                                 "\(draft.count) in draft · Review costs and returns") {
                     page = .grading()

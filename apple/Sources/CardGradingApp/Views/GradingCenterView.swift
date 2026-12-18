@@ -54,7 +54,7 @@ struct GradingCenterView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            CollectionHeader(title: "Grading decisions", saving: saving, closeAction: { navigate { dismiss() } })
+            CollectionHeader(title: "Grading center", saving: saving, closeAction: { navigate { dismiss() } })
             if let data {
                 navigation(data)
                 if let error { problem(error) }

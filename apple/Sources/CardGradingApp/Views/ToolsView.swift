@@ -68,7 +68,7 @@ struct ToolsView: View {
                                     Button("Boxes & binders", systemImage: "shippingbox") { collectionPage = .storage(.boxes) }
                                     Button("Pull list", systemImage: "list.bullet") { collectionPage = .storage(.pulls()) }
                                     if store.state.home?.gradingCenter != nil {
-                                        Button("Grading decisions", systemImage: "checkmark.seal") {
+                                        Button("Grading center", systemImage: "checkmark.seal") {
                                             collectionPage = .grading()
                                         }
                                     }

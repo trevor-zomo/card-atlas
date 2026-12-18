@@ -190,17 +190,24 @@ function gradeCard(id) {
   }
   const plan = grading.data.plan, review = card.grade_review, included = plan.ids.includes(id);
   const tools = h("div",{className:"continue-links"});
-  const show = (label, action) => tools.append(centerButton(label,() => gradeNavigate(action)));
+  const show = (label, action, preferred = false) =>
+    tools.append(centerButton(label,() => gradeNavigate(action),preferred ? "primary" : ""));
+  const inspection = item.group === "recorded" ? null : gradeChecklist(item);
+  if (inspection) tools.append(centerButton("In-hand checks",() => {
+    inspection.open = true;
+    inspection.querySelector("summary").focus({preventScroll:true});
+    inspection.scrollIntoView({block:"start"});
+  }, item.group === "inspect" && review.action !== "measure" ? "primary" : ""));
   const reopen = dialog => dialog.addEventListener("close", () => {
     if (gradingDialog.open && !grading.dirty && grading.id === id) gradingRequest("open");
   }, {once:true});
   if (review.action === "measure" && item.group !== "hold") show("Measure scans",() => {
     reopen($("scan-center")); previewMeasurements("card",{card_id:id});
-  });
+  }, true);
   if (item.group === "rescan" || item.group === "hold") show("Check scans",() => {
     reopen(repairDialog); openRepairs(id);
   });
-  if (item.group === "rescan") show("Prepare rescan",() => showRescanSetup(card));
+  if (item.group === "rescan") show("Prepare rescan",() => showRescanSetup(card),true);
   if (item.group === "hold") show("Review details",() => {reopen(inboxDialog); openInbox("review","","",id);});
   show("PSA history",() => {reopen(activityDialog); openActivity(id);});
   show(item.group === "price" ? "Edit prices" : "Open card",() => {
@@ -236,9 +243,9 @@ function gradeCard(id) {
     centerText(["First quoted break-even grade · " + (item.break_even || "None in range"),
       gradeCash(grading.data.target) + " gain target · " + (item.target_grade || "None in range")].join("   /   ")),
     centerText("— No quote available. " + (item.ladder.some(s => s.above_limit) ? "* Above the measured limit." : "")));
-  if (item.group !== "recorded") gradingBody.append(gradeChecklist(item));
+  if (inspection) gradingBody.append(inspection);
   const change = (title, action, message) => centerButton(title,() => gradeNavigate(() =>
-    gradingRequest(action,{card_id:id},null,message)), "primary");
+    gradingRequest(action,{card_id:id},null,message)), action === "add" && item.group !== "ready" ? "" : "primary");
   gradeActions(back,plan.changed.includes(id) && !item.queued && !["hold","recorded"].includes(item.group) &&
       change("Accept updated copy","recheck","Draft updated."),
     included ? change("Remove from draft","remove","Removed from draft.") : item.queued ? gradeQueueButton() :
