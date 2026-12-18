@@ -191,6 +191,13 @@ def added(library: Path, rows: list[dict]) -> None:
                             {"ids": ids}))
 
 
+def grading_event(db, row, title, values):
+    """A historical fact can be voided through the grading ledger, never by replaying old card fields."""
+    cid = row["card_id"]
+    _event(db, uuid.uuid4().hex, "grading", title, [cid], cid, row.get("player") or "",
+           {"cards": {cid: {"values": {k: ["", v] for k, v in values.items()}}}})
+
+
 def commit(library: Path, title: str, update=None, *, review=None, subjects=(), kind="edit", focus="",
            images=None, run_id="") -> str:
     """Record only actual changes, including secondary copy links and derived prices.
@@ -260,7 +267,8 @@ def _summary(row) -> dict:
     seq, key, created, kind, title, cid, player, count, run, undone, newer = row
     reason = ("Restored" if kind == "delete" else "Undone") if undone else (
         "View the cards" if kind == "add" else "Reversed" if kind == "undo" else
-        "Measurement history" if kind == "measure" else "Newer changes" if newer else "")
+        "Measurement history" if kind == "measure" else "Grading record" if kind == "grading" else
+        "Newer changes" if newer else "")
     return dict(seq=seq, id=key, created=created, kind=kind, title=title, card_id=cid, player=player, count=count,
                 run_id=run, can_undo=not reason, status=reason)
 
@@ -269,7 +277,7 @@ def _summary(row) -> dict:
 _NEWER = """EXISTS (SELECT 1 FROM activity_cards AS c
              JOIN activity_cards later ON later.card_id=c.card_id AND later.seq>c.seq
              JOIN activity AS b ON b.seq=later.seq
-             WHERE c.seq=a.seq AND b.undone_by='' AND b.kind NOT IN ('undo','add','measure'))"""
+             WHERE c.seq=a.seq AND b.undone_by='' AND b.kind NOT IN ('undo','add','measure','grading'))"""
 
 
 def history(library: Path, *, before="", card_id="", deleted=False, limit=PAGE_SIZE) -> dict:

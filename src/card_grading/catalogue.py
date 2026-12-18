@@ -73,6 +73,20 @@ CREATE TABLE IF NOT EXISTS identity_reviews (
     card_id TEXT PRIMARY KEY,
     record TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS capture_identities (
+    card_id TEXT NOT NULL, scanned_at TEXT NOT NULL,
+    capture_id TEXT UNIQUE NOT NULL, specimen_id TEXT UNIQUE NOT NULL,
+    PRIMARY KEY(card_id, scanned_at)
+);
+CREATE TABLE IF NOT EXISTS grading_submissions (
+    id TEXT PRIMARY KEY, specimen_id TEXT NOT NULL, capture_id TEXT NOT NULL,
+    submitted TEXT NOT NULL, snapshot TEXT NOT NULL,
+    result TEXT, certificate_key TEXT, voided_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS grading_open ON grading_submissions(specimen_id)
+    WHERE result IS NULL AND voided_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS grading_certificate ON grading_submissions(certificate_key)
+    WHERE voided_at IS NULL;
 CREATE TABLE IF NOT EXISTS activity (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT UNIQUE NOT NULL,

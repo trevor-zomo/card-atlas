@@ -31,6 +31,7 @@ from card_grading import (
     measurement_review,
     repairs,
     rescan_center,
+    specimens,
 )
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
@@ -81,6 +82,7 @@ def make_handler(app: CardApp, check_host: bool = True,
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/activity/undo": lambda options: activity.undo(app, options),
+             "/api/grading": lambda options: specimens.record(app, options),
              "/api/capture/check": lambda options: capture_quality.check(app, options),
              "/api/capture/decision": lambda options: capture_quality.decide(app, options),
              "/api/repairs/preview": lambda options: repairs.preview(app, options),
@@ -220,6 +222,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
                     self._json(app.state())
+                elif url.path == "/api/grading":
+                    args = urllib.parse.parse_qs(url.query)
+                    self._json(specimens.detail(app, args.get("card_id", [""])[0]))
                 elif url.path == "/api/repairs":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(repairs.detail(app, args.get("card_id", [""])[0], args.get("around", [""])[0]))

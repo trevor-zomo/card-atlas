@@ -1,0 +1,235 @@
+"""Per-library capture identities, reversible specimen links and operator-confirmed PSA outcomes."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+import sqlite3
+import uuid
+from http import HTTPStatus
+from pathlib import Path
+
+from card_grading import activity, catalogue, duplicates, prices
+from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
+
+STALE = "This grading record changed. Reopen Card history before saving."
+SOURCES = ("PSA holder", "PSA grade report")
+IDENTITY = ("year", "brand", "card_number", "player")
+SNAPSHOT = (*IDENTITY, "card_code", "dpi", "card_id", "scanned_at", "ai_grade", "ai_expected", "ai_probs",
+            "ai_model", "condition_grade", "centering_left_right", "centering_top_bottom")
+
+
+def _key(row):
+    return row["card_id"], row.get("scanned_at") or ""
+
+
+def registry(library, rows):
+    """Each scan retains its own UUID pair. Resolve only confirmed rescan edges at read time.
+
+    Undoing a match recovers both previous identities. Never join on card_code, same_as alone,
+    a grade, a name, an image match or the label of a different copy.
+    """
+    if not rows:
+        return {}
+    query = "SELECT card_id,scanned_at,capture_id,specimen_id FROM capture_identities"
+
+    def index(entries):
+        return {(cid, stamp): (cap, sid) for cid, stamp, cap, sid in entries}
+
+    keys = index(catalogue.review_data(library, query))
+    missing = {_key(row) for row in rows} - keys.keys()
+    if missing:
+        def add(db):
+            db.executemany("INSERT OR IGNORE INTO capture_identities VALUES(?,?,?,?)",
+                           [(cid, stamp, str(uuid.uuid4()), str(uuid.uuid4())) for cid, stamp in missing])
+            keys.update(index(db.execute(query)))
+        catalogue.commit_review(library, add)
+    lookup = {r["card_id"]: r for r in rows}
+    result = {}
+    for row in rows:
+        root, seen = row, set()
+        while root.get("duplicate") == duplicates.RESCAN:
+            seen.add(root["card_id"])
+            target = lookup.get(root.get("same_as"))
+            if not target or target["card_id"] in seen or duplicates.pending(root) or duplicates.pending(target):
+                root = row
+                break
+            root = target
+        cap, own = keys[_key(row)]
+        result[row["card_id"]] = dict(capture_id=cap, specimen_id=keys[_key(root)][1],
+                                      original_card_id=root["card_id"], own_specimen_id=own)
+    return result
+
+
+def enrich(library, rows, views):
+    links = registry(library, rows)
+    status = {}
+    if links:
+        for sid, returned in catalogue.review_data(library, "SELECT specimen_id,result IS NOT NULL "
+                                                  "FROM grading_submissions WHERE voided_at IS NULL ORDER BY rowid"):
+            status[sid] = "returned" if returned else "submitted"
+    for view in views:
+        link = links[view["card_id"]]
+        view.update(capture_id=link["capture_id"], specimen_id=link["specimen_id"],
+                    grading_status=status.get(link["specimen_id"], ""))
+
+
+def face_hashes(library: Path, row: dict) -> dict[str, str]:
+    """Read only the two faces referenced by the current library row."""
+    result = {}
+    root = library.resolve()
+    for side in ("front", "back"):
+        rel = Path(row.get(side + "_file") or "")
+        p = root / rel
+        if not rel.parts or rel.parts[0] != "images" or p.resolve() != p or not p.is_file():
+            continue
+        result[side] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return result
+
+
+def _history(library, sid):
+    items = []
+    for key, submitted, snap, result, voided in catalogue.review_data(
+            library, "SELECT id,submitted,snapshot,result,voided_at FROM grading_submissions "
+                     "WHERE specimen_id=? ORDER BY rowid DESC", (sid,)):
+        facts = json.loads(snap)
+        record = {"id": key, "submitted": submitted, "status": "voided" if voided else
+                  "returned" if result else "submitted", "voided_at": voided or ""}
+        record.update({k: facts[k] for k in (*IDENTITY, "card_id", "reference", "ai_grade", "ai_model", "scan_grade")})
+        if result:
+            record.update(json.loads(result))
+            if re.fullmatch(r"(?:10|[1-9])", facts["ai_grade"]):
+                record["difference"] = f"{float(record['grade']) - int(facts['ai_grade']):+g}"
+        items.append(record)
+    return items
+
+
+def _context(library, rows, cid):
+    links = registry(library, rows)
+    if cid not in links:
+        raise ApiError("Card no longer in this library.", HTTPStatus.NOT_FOUND)
+    link = links[cid]
+    row = next(r for r in rows if r["card_id"] == cid)
+    conflict = link["own_specimen_id"] != link["specimen_id"] and _history(library, link["own_specimen_id"])
+    sid = link["own_specimen_id"] if conflict else link["specimen_id"]
+    entries = _history(library, sid)
+    hashes = face_hashes(library, row)
+    block = ""
+    if conflict:
+        block = "This scan has a separate grading history. Review the rescan link first."
+    elif not duplicates.original(row) or (row.get("same_as") and not row.get("duplicate")):
+        block = "Use the original card or resolve the copy decision first."
+    elif not all(row.get(k) for k in IDENTITY):
+        block = "Confirm the year, maker, number and player before recording a submission."
+    elif len(hashes) != 2:
+        block = "Both scans are needed to identify this copy."
+    captures = [dict(card_id=i, capture_id=v["capture_id"]) for i, v in links.items() if v["specimen_id"] == sid]
+    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link],
+                                      sort_keys=True).encode()).hexdigest()
+    return row, hashes, dict(specimen_id=sid, capture_id=link["capture_id"], original_card_id=link["original_card_id"],
+                             card_id=cid, version=token, records=entries, captures=captures, blocked=block,
+                             today=dt.date.today().isoformat(), ai_grade=row.get("ai_grade") or "")
+
+
+def detail(app, card_id):
+    with app.lock:
+        return _context(app.library, read_catalogue(app.library)[1], _safe_card_id(card_id))[2]
+
+
+def _date(value):
+    try:
+        day = dt.date.fromisoformat(str(value))
+    except ValueError as error:
+        raise ApiError("Choose a valid date.") from error
+    if day.isoformat() != value or day > dt.date.today():
+        raise ApiError("Use a date no later than today.")
+    return value
+
+
+def _result(body, submitted):
+    day = _date(body.get("verified_date"))
+    if day < submitted:
+        raise ApiError("The returned grade cannot predate submission.")
+    source = body.get("evidence")
+    if body.get("confirmed") is not True or source not in SOURCES:
+        raise ApiError("Confirm the returned certificate and grade against this exact copy.")
+    grade = str(body.get("grade", "")).strip()
+    if not re.fullmatch(r"(?:10|[1-9]|[1-8]\.5)", grade):
+        raise ApiError("Choose a numeric PSA grade from 1 to 10.")
+    certificate = body.get("certificate")
+    if (not isinstance(certificate, str) or not re.fullmatch(r"[0-9]{7,10}", certificate.strip())
+            or not int(certificate)):
+        raise ApiError("Enter the 7–10 digit PSA certificate number.")
+    return dict(grade=grade, certificate=certificate.strip(), verified_date=day, evidence=source,
+                verification="operator_confirmed", recorded_at=dt.datetime.now().astimezone().isoformat())
+
+
+def record(app, body):
+    """Save an immutable prediction before the result. Voids keep the audit trail and allow re-entry."""
+    cid = _safe_card_id(body.get("card_id"))
+    action = body.get("action")
+    with app.lock:
+        columns, rows = read_catalogue(app.library)
+        row, hashes, info = _context(app.library, rows, cid)
+        if info["version"] != body.get("version"):
+            raise ApiError(STALE, HTTPStatus.CONFLICT)
+        entries = info["records"]
+        sid = info["specimen_id"]
+        active = next((v for v in entries if v["status"] != "voided"), None)
+        update = None
+        now = dt.datetime.now().astimezone().isoformat()
+        if action == "submit":
+            if info["blocked"]:
+                raise ApiError(info["blocked"])
+            if active and active["status"] == "submitted":
+                raise ApiError("This copy is already at PSA.", HTTPStatus.CONFLICT)
+            day = _date(body.get("submitted"))
+            if active and day < active["verified_date"]:
+                raise ApiError("A resubmission must follow the previous return.")
+            ref = body.get("reference", "")
+            if not isinstance(ref, str) or len(ref) > 80 or (ref and not ref.isprintable()):
+                raise ApiError("Use a submission reference of up to 80 characters.")
+            snap = {k: row.get(k) or "" for k in SNAPSHOT}
+            snap.update(reference=ref.strip(), hashes=hashes, recorded_at=now,
+                        scan_grade=str(prices.scan_grade(row) or ""))
+            if row.get("triage") == "submit":
+                row["triage"] = ""
+                update = (columns, rows)
+
+            def save(db):
+                db.execute("INSERT INTO grading_submissions(id,specimen_id,capture_id,submitted,snapshot) "
+                           "VALUES(?,?,?,?,?)", (str(uuid.uuid4()), sid, info["capture_id"], day, json.dumps(snap)))
+                activity.grading_event(db, row, "Submitted to PSA", {"submitted": day, "reference": ref.strip()})
+        elif action in ("return", "void"):
+            if (not active or body.get("submission_id") != active["id"] or
+                    (action == "return" and active["status"] != "submitted")):
+                raise ApiError(STALE, HTTPStatus.CONFLICT)
+            if cid != active["card_id"]:
+                raise ApiError("Open the original submitted scan to update this record.")
+            if action == "return":
+                result = _result(body, active["submitted"])
+                if any(active[k] != row.get(k) for k in IDENTITY):
+                    raise ApiError("The card identification changed. Check the original submission first.")
+
+                def save(db):
+                    key = "psa:" + result["certificate"].lstrip("0")
+                    db.execute("UPDATE grading_submissions SET result=?, certificate_key=? WHERE id=?",
+                               (json.dumps(result), key, active["id"]))
+                    activity.grading_event(db, row, "Recorded PSA " + result["grade"],
+                                           {k: result[k] for k in ("certificate", "verified_date", "evidence")})
+            else:
+                if body.get("confirmed") is not True:
+                    raise ApiError("Confirm that this submission should be voided.")
+
+                def save(db):
+                    db.execute("UPDATE grading_submissions SET voided_at=? WHERE id=?", (now, active["id"]))
+                    activity.grading_event(db, row, "Voided PSA submission", {"submitted": active["submitted"]})
+        else:
+            raise ApiError("Choose submit, return or void.")
+        try:
+            catalogue.commit_review(app.library, save, update)
+        except sqlite3.IntegrityError as error:
+            raise ApiError("This PSA certificate or open submission is already recorded.",
+                           HTTPStatus.CONFLICT) from error
+        return _context(app.library, rows, cid)[2]
