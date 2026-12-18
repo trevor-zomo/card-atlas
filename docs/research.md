@@ -51,3 +51,34 @@ python3 tools/research_inventory.py ~/card-grading inventory-20261217/manifest.j
 Each new audit builds a private SQLite index and a separate CSV at `audit-v7-20261217/test_no_prior_fit_extended.csv`. Use the IDs to filter predictions after freezing model choices. The original test split and its historical subset are untouched. The stricter cohort excludes any additional ID or certificate matches to earlier training, validation or calibration membership. The audit includes both endpoints of v4 distillation comparisons, v1, v2, v3, v5 including barcode candidates, and the v6 parent. Membership indicates possible exposure, not evidence of a specific training run consuming an example. Regrades under a different certificate may remain undetected.
 
 The database contains restricted catalog IDs and certificate observations, image checksums, accepted and quarantined candidates, release memberships and evidence for test exclusions. It intentionally omits owner, wallet, token, listing and offer fields. It does not infer physical ownership. Repeated certificates are a review signal. The four sources retain their own IDs, with no new automatic specimen merges. Use the report for counts and the inputs table for the exact source file checksums.
+
+The December 17 audit covered 163,712 candidates and 75,354 included records. It reconciled both original photo hashes for 8,808 included Collector Crypt cards. Of the 5,174 test records in the earlier warm-start subset, one also appeared in v1 training and 25 appeared in v4 distillation pairs, including two in validation. The remaining 5,148 IDs define the extended subset. Report its denominator separately. Never use those results for model selection.
+
+The `certificate_review` view pairs source observations by grading company and certificate. Inspect the two creation times, blockchains, matching card and vault details, image comparisons and admission decisions together. A null comparison means missing evidence. In this inventory, 17 of 21 repeated certificate pairs have all four photos. Three pairs match byte for byte on both faces. Source timestamps describe the observations. They cannot prove a sale, transfer or blockchain migration.
+
+## Grading history in the personal library
+
+On first use, the server adds per-library UUIDs to the SQLite database for each scan and its physical copy. The scan key includes its original catalog ID and scan timestamp. A confirmed rescan shares the original copy's history while keeping its own capture ID. Choosing a separate copy or undoing a link restores the previous identity. Matching titles, similar pictures and the same issue number never establish a link. An independently recorded history stays with its submitted scan if a link is disputed.
+
+Use **Card history** on the original scan to record an actual submission, then to record its return. The date you enter describes the event. The saved estimate is the one available when you enter the submission. Log it before seeing the result to preserve a prospective comparison. The service records the entry time separately. Verification means that the operator checked the exact copy against a PSA holder or grade report. The server does not query PSA. Personal grades, estimated grades and checked outcomes are separate.
+
+If the identification or photographs change while a card is away, review the original evidence before entering a return. The app rejects stale submissions and certificates that already belong to an active record. **Void record** retains the evidence and excludes that entry from the working reference. Use the library's database-aware backup and restore process. A new library built solely from CSV generates its own IDs and lacks the grading history.
+
+## Reserved scanner pilot
+
+Keep the original scanner pilot unchanged. Run the following from the project root against the intended personal library. The command initializes missing capture IDs under the catalogue lock and writes a new private working directory. It never changes the frozen manifest or fills a grade from a prediction.
+
+```sh
+umask 077
+pilot=logs/dataset_build_v6/scanner_v6
+(cd "$pilot" && shasum -a 256 --quiet -c SHA256SUMS) &&
+  .venv/bin/python -m card_grading.scanner_reference \
+    --library my_cards --pilot "$pilot" --out logs/scanner-working-01
+```
+
+Use a fresh destination after each batch of confirmations. The first 150 IDs remain reserved even if a library no longer contains all of them.
+
+- Keep every ID in `excluded_captures.csv` out of training, tuning and calibration. Pass the file with `--exclude` to the calibration and consistency tools. It includes confirmed linked captures.
+- Check `reference_grades.csv` for identity, DPI and face mismatches in `check_fields`. Compare the physical copy and scans before changing anything. Never force two libraries into agreement by copying IDs.
+- Capture the missing resolution on the same physical card and confirm the link in Rescan Center. Reusing existing image bytes does not count as another scan.
+- Use only `eligible` outcomes for a whole-grade analysis. Half grades are preserved separately. Ambiguous evidence and outstanding returns stay out. A two-resolution comparison also needs the paired capture. Count each physical copy once and keep the sample out of model selection.

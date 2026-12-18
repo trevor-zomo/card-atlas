@@ -15,7 +15,7 @@ Each row has a front, a back and four front corner views. The inventory contains
 | Calibration | 3,768 | 2,755 | Fit probability calibration or fusion |
 | Test | 5,652 | 4,128 | Evaluate frozen decisions |
 
-Every retained v6 record keeps its split, grade, certificate and six image hashes. Newly admitted cards with known previous training or validation exposure stay in training. New copies of a protected v6 unseen family stay in test unless prior fit exposure excludes them. Of the 5,652 test cards, 5,174 have no known v2, v3 or v5 fit overlap by ID or certificate. Use `test_no_prior_fit.csv` to evaluate a warm start. The 4,128 retained v6 test IDs in `v6_resolution.csv` provide a fixed comparison set for two models when prior exposure permits.
+Every retained v6 record keeps its split, grade, certificate and six image hashes. Newly admitted cards with known previous training or validation exposure stay in training. New copies of a protected v6 unseen family stay in test unless prior fit exposure excludes them. Of the 5,652 test cards, 5,174 have no known v2, v3 or v5 fit overlap by ID or certificate. Keep `test_no_prior_fit.csv` for reproducing earlier results. For a warm start, the [extended exposure audit](research.md#inventory-and-historical-evaluation) also excludes 26 possible v1 and v4 matches, leaving 5,148 test cards. The 4,128 retained v6 test IDs in `v6_resolution.csv` provide a fixed comparison set for two models when prior exposure permits.
 
 Test cohorts include 2,898 familiar designs, 1,289 corroborated unseen families, 949 unknown designs and 516 ambiguous or validation-only cases. Preserve the latter two in aggregate scores. Report familiar and unseen separately. The historical paired comparison still has 192 members.
 

@@ -258,6 +258,12 @@ A card gets a `scan_grade`: the highest PSA grade that nothing measured on its s
 - **Only what was seen is graded.** `corners_seen` says how many of the front's four corners a scan showed. A 10 takes all four, at 500 dpi or more; with one to three seen, or a coarser scan, the card is a 9 at most. With no corner of the front measured the card has no grade and says *not measured*, unless something that was measured (a worn corner of the back, say) already limits it to an 8 or lower: such a limit stands.
 - Scans cannot see surface gloss or hairline scratches: use `scan_grade` to find the sharpest candidates in a box, then look at those cards in hand before sending them in.
 
+### Recording a PSA submission
+
+Open **Cards → Card history** on the web or in the Apple app. Use **Record PSA submission** when the exact copy has been sent. The app saves the current estimate, model, scan measurements and image hashes and removes the card from the shortlist. It makes no request to PSA. Once the card returns, use **Record returned grade** and check the certificate and grade against the holder or PSA grade report. The comparison uses the saved estimate even if you have since reassessed the card.
+
+The web filters **At PSA** and **Returned from PSA** show the latest status. On Apple devices the submission queue also lists cards at PSA. Keep the library database with your scans when making a backup. A CSV export omits the permanent IDs and grading history. See the [private research guide](docs/research.md) for the scanner pilot, evidence checks and marketplace data restrictions.
+
 ### Grade confidence and rescanning
 
 **Cards → open a card** shows the original scan, the source of the displayed number and a comparison of raw, PSA 8, 9 and 10 prices. A dash means the price is unavailable. **All prices** shows the rest of the price ladder and the grading fee. **My own grade** takes priority in the comparison. Clear it to return to the AI estimate or scan limit. **PSA queue** adds the card to a shortlist. It does not send a submission.
