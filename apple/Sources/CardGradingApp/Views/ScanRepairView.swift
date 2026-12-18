@@ -16,6 +16,7 @@ struct ScanRepairView: View {
     @State private var proposal: Proposal?
     @State private var saved: RepairResult?
     @State private var verified = false
+    @State private var checkedIDs = Set<String>()
     @State private var saving = false
     @State private var loading = false
     @State private var error: String?
@@ -174,6 +175,24 @@ struct ScanRepairView: View {
             }
             reviewIdentity(current.id)
         }.disabled(loading)
+        if let plan = detail.suggestion {
+            SectionCard(tone: .accent, padding: 14) {
+                Text(plan.title).font(.heading)
+                Text(plan.reason).font(.reading)
+                if !plan.moves.isEmpty {
+                    if plan.missingID.isEmpty {
+                        Button("Preview repair") {
+                            request(RepairRequest(card: current, side: .back, source: .suggested(plan, photo: nil)))
+                        }.buttonStyle(.primary)
+                    } else {
+                        Text("Photograph the back of \(plan.missingID) before previewing the shift.").font(.reading)
+                        ReplaceOneFace(side: .back, hasPhoto: false) { bytes in
+                            request(RepairRequest(card: current, side: .back, source: .suggested(plan, photo: bytes)))
+                        } failed: { error = $0 }
+                    }
+                }
+            }.disabled(loading || !store.connectionStatus.isOnline)
+        }
         if !detail.neighbors.isEmpty {
             HStack {
                 Text("Nearby scans").font(.heading)
@@ -217,9 +236,46 @@ struct ScanRepairView: View {
     }
 
     @ViewBuilder private func preview(_ proposal: Proposal) -> some View {
+        let exchange = proposal.request.scans.count > 1
+        Button("Back to scans") {
+            self.proposal = nil
+            error = nil
+            verified = false
+            checkedIDs.removeAll()
+        }.buttonStyle(.tonal)
+        if let plan = proposal.request.suggestion {
+            // Keep checked pairs mounted when a long repair scrolls offscreen.
+            VStack(alignment: .leading, spacing: 14) { suggestedPreview(proposal, plan: plan) }
+        } else {
+            manualPreview(proposal, exchange: exchange)
+        }
+    }
+
+    @ViewBuilder private func suggestedPreview(_ proposal: Proposal, plan: RepairSuggestion) -> some View {
+        Text(plan.title).font(.heading)
+        Text(plan.reason).font(.reading)
+        if !plan.displacedID.isEmpty {
+            NoticeBanner(text: "The current back at \(plan.displacedID) will leave this load. Its original will be kept for Undo.", tone: .warn)
+        }
+        ForEach(plan.moves) { move in
+            let donor = proposal.request.original(for: move.target, side: .back)
+            let check = proposal.preview.checks.first { $0.id == move.id }
+            ProposedBack(move: move, donor: donor, replacement: donor == nil ? proposal.preview.thumbnail : nil,
+                         issues: check?.issues ?? [], checkedIDs: $checkedIDs)
+        }
+        Text("The originals are kept. New measurements and identity suggestions will be prepared together. Undo restores the entire group.")
+            .font(.reading).foregroundStyle(AppColors.muted)
+        HStack {
+            Text("\(checkedIDs.count) of \(plan.moves.count) checked").font(.item.monospacedDigit())
+            Spacer()
+            Button("Save \(plan.moves.count) pairs") { save(proposal) }
+                .buttonStyle(.primary)
+                .disabled(checkedIDs != Set(plan.moves.map(\.id)) || !store.connectionStatus.isOnline || saving)
+        }
+    }
+
+    @ViewBuilder private func manualPreview(_ proposal: Proposal, exchange: Bool) -> some View {
         let request = proposal.request, result = proposal.preview
-        let exchange = request.scans.count > 1
-        Button("Back to scans") { self.proposal = nil; error = nil; verified = false }.buttonStyle(.tonal)
         Text("After the repair").font(.heading)
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 335), spacing: 12, alignment: .top)], spacing: 14) {
             ForEach(request.scans) { target in
@@ -258,6 +314,13 @@ struct ScanRepairView: View {
                   systemImage: "checkmark.circle").font(.heading)
             Text(result.cardIDs.joined(separator: " · ")).font(.item)
             if !result.manual.isEmpty { Text("Manually entered identities were kept.").font(.reading) }
+            if let quotes = result.quotes, !quotes.isEmpty {
+                let estimates = result.cardIDs.compactMap { key in
+                    quotes[key].flatMap(Double.init).map { "\(key) \(CardLogic.formatMoney($0))" }
+                }
+                Text("Local estimates · \(estimates.joined(separator: " · ")). Confirm the identities to count them in the library.")
+                    .font(.reading).foregroundStyle(AppColors.muted)
+            }
             if !result.needsRead.isEmpty {
                 Text("A fresh read is still needed. Open Identify cards to read the new scans.").font(.reading)
             }
@@ -329,6 +392,7 @@ struct ScanRepairView: View {
         error = nil
         message = nil
         verified = false
+        checkedIDs.removeAll()
         generation += 1
         let ticket = generation
         loading = true
@@ -362,13 +426,16 @@ struct ScanRepairView: View {
     }
 
     private func save(_ proposal: Proposal) {
-        guard verified && !saving else { return }
+        let checked = checkedIDs
+        let allowed = proposal.request.suggestion == nil ? verified : checked == Set(proposal.request.scans.map(\.id))
+        guard allowed, !saving else { return }
         saving = true
         error = nil
         Task {
             defer { saving = false }
             do {
-                let result = try await store.repairScans(proposal.request, preview: proposal.preview, verified: true)
+                let result = try await store.repairScans(proposal.request, preview: proposal.preview,
+                                                         verified: true, checkedIDs: checked)
                 self.proposal = nil
                 finish(result)
             } catch { self.error = error.localizedDescription }
@@ -407,6 +474,8 @@ struct RepairFaceView: View {
     var caption: String?
     var highlighted = false
     var showReadAs = false
+    var labeledAbove = false
+    var availability: ((Bool) -> Void)?
     @State private var zoom = false
     private var path: String {
         scan.path(side, fallback: store.card(withId: scan.id))
@@ -434,7 +503,7 @@ struct RepairFaceView: View {
                 .overlay { if highlighted { RoundedRectangle(cornerRadius: 9).stroke(AppColors.accent, lineWidth: 3) } }
             }.buttonStyle(.plain).accessibilityLabel("Enlarge \(label) of \(scan.id)")
                 .disabled(path.isEmpty && photo == nil)
-            Text(label).font(.note.bold())
+            if !labeledAbove { Text(label).font(.note.bold()) }
             if !name.isEmpty { Text(name).font(.note).foregroundStyle(AppColors.muted).multilineTextAlignment(.center) }
             if let caption { Text(caption).font(.note).foregroundStyle(highlighted ? AppColors.accent : AppColors.muted) }
         }
@@ -464,7 +533,7 @@ struct RepairFaceView: View {
         } else if path.isEmpty {
             Text("No \(side.rawValue)").font(.note).foregroundStyle(AppColors.muted)
         } else {
-            CachedCardImage(relativePath: path, width: height < 180 ? 360 : 960, version: 1)
+            CachedCardImage(relativePath: path, width: labeledAbove ? 520 : (height < 180 ? 360 : 960), version: 1, onAvailability: availability)
                 .id(scan.version)
         }
     }
@@ -524,5 +593,56 @@ struct ReplaceOneFace: View {
                 }
             }
         #endif
+    }
+}
+
+/// The check belongs to one displayed destination, even when a back comes from several positions away.
+private struct ProposedBack: View {
+    let move: RepairSuggestion.Move
+    let donor: RepairScan?
+    let replacement: Data?
+    let issues: [CaptureIssue]
+    @Binding var checkedIDs: Set<String>
+    @State private var frontVisible = false
+    @State private var beforeVisible = false
+    @State private var afterVisible = false
+
+    private var visible: Bool {
+        frontVisible && (move.target.backFile?.isEmpty == true || beforeVisible)
+            && (afterVisible || replacement.flatMap { PlatformImage(data: $0) } != nil)
+    }
+
+    var body: some View {
+        SectionCard(padding: 12) {
+            Text("\(CardLogic.nice(move.player)) · \(move.id)").font(.heading)
+            let raw = Double(move.ungraded).map { " · \(CardLogic.formatMoney($0)) raw" } ?? ""
+            Text("\(move.year) \(CardLogic.nice(move.brand)) · \(move.reason)\(raw)").font(.note)
+                .foregroundStyle(AppColors.muted)
+            HStack(alignment: .top, spacing: 8) {
+                face("Front", scan: move.target, side: .front, available: $frontVisible)
+                face("Current back", scan: move.target, side: .back, available: $beforeVisible)
+                face("Proposed back", scan: donor ?? move.target, side: .back, available: $afterVisible, changed: true)
+            }
+            CaptureIssuesView(issues: issues)
+            Toggle("I checked both sides of \(move.id) in hand.", isOn: Binding(
+                get: { checkedIDs.contains(move.id) },
+                set: { value in
+                    if value { checkedIDs.insert(move.id) } else { checkedIDs.remove(move.id) }
+                }
+            )).font(.item.weight(.medium)).tint(AppColors.accent).disabled(!visible)
+        }
+        .onChange(of: visible) { _, ready in
+            if !ready { checkedIDs.remove(move.id) }
+        }
+    }
+
+    private func face(_ title: String, scan: RepairScan, side: RepairSide, available: Binding<Bool>,
+                      changed: Bool = false) -> some View {
+        VStack(spacing: 8) {
+            Text(title).font(.note.weight(.semibold)).multilineTextAlignment(.center).lineLimit(2, reservesSpace: true)
+            RepairFaceView(scan: scan, side: side, height: 178, photo: changed ? replacement : nil,
+                           caption: changed ? donor.map { "From \($0.id)" } ?? "Replacement" : nil,
+                           highlighted: changed, labeledAbove: true, availability: { available.wrappedValue = $0 })
+        }.frame(maxWidth: .infinity)
     }
 }
