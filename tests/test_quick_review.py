@@ -1,0 +1,128 @@
+"""A collector confirms only the marked, still-supported identities in one recoverable change."""
+
+import base64
+import io
+
+import pytest
+from PIL import Image
+
+from card_grading import activity, app, capture, identity_review, prices, printed_clues, quick_review, sets
+
+FIELDS = dict(year="1981", brand="FLEER", player="BOB SMITH", card_number="32")
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    sets.add_set(tmp_path, "1981", "Fleer", ["Bob Smith #32|2.50|8|24"], "fixture")
+    (tmp_path / "images").mkdir()
+    rows = []
+    for i in range(6):
+        row = dict(card_id=str(i), batch="A" if i < 5 else "B", scanned_at="old", status="ok")
+        for side in ("front", "back"):
+            name = f"images/{i}_{side}.jpg"
+            Image.new("RGB", (240, 320), "gray").save(tmp_path / name)
+            row[side + "_file"] = name
+        rows.append(row)
+    rows[3].update(price_product=prices.BY_HAND, price_ungraded="99.00")
+    app.write_catalogue(tmp_path, [], rows)
+    client = app.CardApp(tmp_path)
+    monkeypatch.setattr(client, "reader_state", lambda **_: {"reachable": True})
+    monkeypatch.setattr(client, "grader_state", lambda **_: {"reachable": True})
+    for row in rows:
+        cid = row["card_id"]
+        proof = dict(front="Bob Smith", number="32", back="Don Jones" if cid == "2" else "Bob Smith")
+        item = identity_review.detail(client, cid)
+        identity_review.decide(client, dict(action="stage", card_id=cid, version=item["version"],
+                                            reading=FIELDS | dict(evidence=proof), suggestions=[FIELDS]))
+    (tmp_path / "images/4_back.jpg").unlink()
+    return client
+
+
+def catalog_values(cards):
+    # The CSV mirror adds blank columns after the first full identity in a library.
+    return [{k: v for k, v in c.items() if v != ""} for c in cards]
+
+
+def request(api, action, previous=None, **kw):
+    key = app.dashboard.source(api.library)["key"]
+    return quick_review.update(api, dict(action=action, version=(previous or {}).get("version", ""),
+                                         library_key=key) | kw)
+
+
+def test_individual_marks_survive_relaunch_and_one_undo_restores_all(api):
+    state = api.state()
+    before = state["cards"]
+    session = request(api, "start", size=25)
+    assert [i["card_id"] for i in session["items"]] == ["0", "1", "5"]
+    assert all(i["ungraded"] == "2.50" for i in session["items"])
+    for cid in ("0", "5"):
+        session = request(api, "mark", session, card_id=cid, choice="confirm")
+    session = request(api, "mark", session, card_id="1", choice="later")
+    assert request(app.CardApp(api.library), "open") == session
+    assert api.state()["cards"] == before
+    with pytest.raises(app.ApiError, match="group changed"):
+        request(api, "finish", session, choices={"1": "confirm"})
+    result = request(api, "finish", session, choices={"0": "confirm", "5": "confirm", "1": "later"})
+    assert result["confirmed"] == ["0", "5"] and result["later"] == 1 and result["priced"] == 2
+    assert request(api, "open") == result
+    assert identity_review.detail(api, "1")["status"] == "later"
+    current = api.state()["cards"]
+    assert current[0]["player"] == "BOB SMITH" and current[5]["same_as"] == "0"
+    assert current[3]["price_ungraded"] == "99.00" and catalog_values(current[2:5]) == catalog_values(before[2:5])
+    with pytest.raises(app.ApiError):
+        request(api, "finish", session, choices={"0": "confirm"})
+    activity.undo(api, {"id": result["activity_id"]})
+    assert catalog_values(api.state()["cards"]) == catalog_values(before) and not request(api, "open")["items"]
+
+
+def test_changed_evidence_cancels_whole_group_and_only_resets_affected_mark(api):
+    scope = next(s["id"] for s in api.state()["home"]["loads"] if s["batch"] == "A")
+    session = request(api, "start", size=10, load_id=scope)
+    prior = session
+    for cid in ("0", "1"):
+        session = request(api, "mark", session, card_id=cid, choice="confirm")
+    with pytest.raises(app.ApiError):
+        request(api, "discard", prior)
+    with pytest.raises(app.ApiError):
+        request(api, "mark", session, card_id="2", choice="confirm")
+    with pytest.raises(app.ApiError):
+        request(api, "mark", session, card_id="1", choice="later", library_key="elsewhere")
+    api.update_card("1", {"note": "second client"})
+    with pytest.raises(app.ApiError, match="No decisions"):
+        request(api, "finish", session, choices={"0": "confirm", "1": "confirm"})
+    assert not api.state()["cards"][0].get("card_code")
+    current = request(api, "open")
+    assert [item["choice"] for item in current["items"]] == ["confirm", ""]
+    (api.library / "images/0_back.jpg").write_bytes(b"broken")
+    with pytest.raises(app.ApiError):
+        request(api, "finish", current, choices={"0": "confirm"})
+    assert [i["card_id"] for i in request(api, "open")["items"]] == ["1"]
+
+
+def test_clear_unchecked_and_only_later_never_fill_an_identity(api):
+    with pytest.raises(app.ApiError):
+        request(api, "start", size=500)
+    session = request(api, "start", size=50)
+    session = request(api, "mark", session, choice="confirm", card_id="0")
+    session = request(api, "mark", session, choice="", card_id="0")
+    session = request(api, "mark", session, choice="later", card_id="1")
+    receipt = request(api, "finish", session, choices={"1": "later"})
+    assert receipt["remaining"] == 2 and receipt["confirmed"] == []
+    assert identity_review.detail(api, "0")["status"] == "suggested"
+    activity.undo(api, {"id": receipt["activity_id"]})
+    assert identity_review.detail(api, "1")["status"] == "suggested"
+
+
+def test_highlights_require_an_exact_local_word_match_and_belong_to_the_group(api, monkeypatch):
+    session = request(api, "start", size=10)
+    item = session["items"][0]
+    monkeypatch.setattr(printed_clues, "_ocr", lambda *_: [
+        (["1"], "BOB", 8, 5, 35, 12), (["1"], "Smith", 39, 5, 79, 13), (["2"], "320", 10, 12, 39, 24)])
+    options = dict(card_id="0", version=item["version"], library_key=app.dashboard.source(api.library)["key"])
+    result = quick_review.scans(api, options)
+    assert result["front"]["box"]["width"] > 0 and result["back"]["box"] is None
+    assert Image.open(io.BytesIO(base64.b64decode(result["back"]["jpeg"]))).size == (240, 320)
+    request(api, "discard", session)
+    with pytest.raises(app.ApiError):
+        quick_review.scans(api, options)

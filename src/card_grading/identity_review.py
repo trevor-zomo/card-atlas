@@ -326,6 +326,12 @@ def detail(app, card_id: str, query: str = "") -> dict:
     cid = _safe_card_id(card_id)
     _, rows = read_catalogue(app.library)
     row, record = _find(app, rows, cid)
+    return describe(app, rows, row, record, query)
+
+
+def describe(app, rows, row, record, query: str = "") -> dict:
+    """Rank one reading using the caller's snapshot of the whole library."""
+    cid = row["card_id"]
     reading = _reading(row, record)
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
     options = _candidates(_index(app.guide()[0]), row, record, hint, size, query.strip()[:120])
@@ -389,6 +395,39 @@ def _stage(app, options: dict, row: dict) -> dict:
     return _record(app, row, observed, "Apple Vision", candidates, angles)
 
 
+def apply_identity(app, row, record, fields, *, checked_pair=False):
+    """Change a validated row in memory. The caller reconciles copy links and commits once."""
+    size = match_evidence.scan_size(app.library, row)
+    if _pair_problem(_reading(row, record), size) and checked_pair is not True:
+        raise ApiError("Check that both scans belong to this physical card before confirming.")
+    if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
+        raise ApiError("Enter year, maker, number and player.")
+    cleaned = {key: clean_field(key, fields[key]) for key in CODE_FIELDS}
+    code = identify.card_code(*(cleaned[key] for key in CODE_FIELDS))
+    if not code:
+        raise ApiError("Enter year, maker, number and player.")
+    keep_prices = row.get("price_product") == prices.BY_HAND and all(
+        row.get(key) == value for key, value in cleaned.items())
+    row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
+    if capture.MISSING_PAGE in (row.get("note") or ""):
+        row["note"] = "; ".join(part for part in row["note"].split("; ")
+                                 if not part.startswith(capture.MISSING_PAGE))
+    if row.get("capture_checks"):
+        checks = [{"code": i["code"], "side": i["side"]} for i in capture_quality.recorded(row)
+                  if i["code"] != "pair"]
+        row["capture_checks"] = json.dumps(checks) if checks else ""
+    if not keep_prices:
+        prices.forget_prices(row)
+        prices.price_row(row, app.library)
+    row["alert"] = identify.alert_for(row, identify.load_watchlist(app.library))
+    return {"confirmed": code, "stamp": row.get("scanned_at")}
+
+
+def refresh_links(library, rows):
+    if detached := duplicates.mark_same_codes(rows):
+        remeasure_groups(library, rows, detached)
+
+
 def decide(app, options: dict) -> dict:
     action = options.get("action")
     cid = _safe_card_id(options.get("card_id"))
@@ -402,34 +441,8 @@ def decide(app, options: dict) -> dict:
         elif action in ("later", "resume"):
             record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
         elif action == "confirm":
-            size = match_evidence.scan_size(app.library, row)
-            if _pair_problem(_reading(row, record), size) and options.get("checked_pair") is not True:
-                raise ApiError("Check that both scans belong to this physical card before confirming.")
-            fields = options.get("fields")
-            if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
-                raise ApiError("Enter year, maker, number and player.")
-            cleaned = {key: clean_field(key, fields[key]) for key in CODE_FIELDS}
-            code = identify.card_code(*(cleaned[key] for key in CODE_FIELDS))
-            if not code:
-                raise ApiError("Enter year, maker, number and player.")
-            keep_prices = row.get("price_product") == prices.BY_HAND and all(
-                row.get(key) == value for key, value in cleaned.items())
-            row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
-            if capture.MISSING_PAGE in (row.get("note") or ""):
-                row["note"] = "; ".join(part for part in row["note"].split("; ")
-                                         if not part.startswith(capture.MISSING_PAGE))
-            if row.get("capture_checks"):
-                checks = [{"code": i["code"], "side": i["side"]} for i in capture_quality.recorded(row)
-                          if i["code"] != "pair"]
-                row["capture_checks"] = json.dumps(checks) if checks else ""
-            if not keep_prices:
-                prices.forget_prices(row)
-                prices.price_row(row, app.library)
-            row["alert"] = identify.alert_for(row, identify.load_watchlist(app.library))
-            detached = duplicates.mark_same_codes(rows)
-            if detached:
-                remeasure_groups(app.library, rows, detached)
-            record = {"confirmed": code, "stamp": row.get("scanned_at")}
+            record = apply_identity(app, row, record, options.get("fields"), checked_pair=options.get("checked_pair"))
+            refresh_links(app.library, rows)
             update = columns, rows
         else:
             raise ApiError("Choose a suggestion, edit details or review later.")

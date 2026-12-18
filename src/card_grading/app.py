@@ -47,6 +47,7 @@ from card_grading import (
     offline,
     pricedb,
     prices,
+    quick_review,
     repairs,
     rescan_center,
     scans,
@@ -331,6 +332,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         waiting = self.waiting(rows)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
         home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, records, home["loads"])
+        home["quick_review"] = quick_review.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))

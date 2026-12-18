@@ -200,7 +200,7 @@ def grading_event(db, row, title, values):
 
 
 def commit(library: Path, title: str, update=None, *, review=None, subjects=(), kind="edit", focus="",
-           images=None, run_id="") -> str:
+           images=None, run_id="", after_record=None) -> str:
     """Record only actual changes, including secondary copy links and derived prices.
 
     The review callback runs while the old catalogue is still visible in the same transaction.
@@ -256,6 +256,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
             payload["run"] = _run_hash(db, run_id)
         _event(db, event_id, kind, title, cards, first, player, payload, run_id)
         result = event_id
+        if after_record:
+            after_record(db, event_id)
 
     catalogue.commit_review(library, save, update)
     return result
