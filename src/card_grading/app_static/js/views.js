@@ -305,7 +305,7 @@ async function bulkTriage(ids, value) {
   try {
     const res = await api("/api/triage", { card_ids: ids, triage: value });
     toast(`${res.changed} card${res.changed === 1 ? "" : "s"} updated${value ? ": " + triageLabel(value) : " (triage cleared)"}`);
-    await refresh();
+    await refreshAfterSave();
   } catch (error) { toast(error.message); }
 }
 

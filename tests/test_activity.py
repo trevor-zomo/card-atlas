@@ -139,6 +139,34 @@ def test_untracked_change_stops_undo(library, kind):
     assert read(api)[A]["player"] == "SAM JONES"
 
 
+def test_jobs_change_token_tracks_commits_not_reads_or_failed_writes(library, monkeypatch):
+    api = library
+    api.state()  # first use populates the price index and copy identities
+    first = api.state()["jobs"]["revision"]
+    assert first == api.jobs_view()["revision"] == api.state()["jobs"]["revision"]
+    monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", "1")
+    api.update_card(B, {"value": "42"})
+    second = api.jobs_view()["revision"]
+    assert first != second == api.state()["jobs"]["revision"]
+    item = identity_review.detail(api, B)
+    identity_review.decide(api, {"action": "later", "card_id": B, "version": item["version"]})
+    third = api.jobs_view()["revision"]
+    assert second != third == api.state()["jobs"]["revision"]
+
+    def abort(db):
+        db.execute("DELETE FROM identity_reviews")
+        raise ValueError("test rollback")
+
+    with pytest.raises(ValueError, match="rollback"):
+        catalogue.commit_review(api.library, abort)
+    assert third == api.jobs_view()["revision"]
+    catalogue.upsert_card(api.library, {"card_id": A, "value": "23"})
+    fourth = api.jobs_view()["revision"]
+    assert fourth != third
+    catalogue.delete_card(api.library, A)
+    assert fourth != api.jobs_view()["revision"]
+
+
 def test_recover_deleted_card_including_both_faces_originals_drafts_and_links_from_backup(library, tmp_path):
     api = library
     stage(api, C)

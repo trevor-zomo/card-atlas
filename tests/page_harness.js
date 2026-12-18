@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node tests/page_harness.js                  (temporary sample library, no server required)
-//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
+//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync]
 //       [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
@@ -67,6 +67,7 @@ const lists = { ".view": views, "#tabs button": tabs, "#viewmode button": modes 
 
 const kept = {};
 const timers = [];
+const keyHandlers = [];
 let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
   : pathname === "/api/capture/check" ? {items:[]}
@@ -81,7 +82,7 @@ const page = {
     createElement: tag => element("", { tagName: String(tag).toUpperCase() }),
     createElementNS: (space, tag) => element("", { tagName: String(tag) }),
     querySelectorAll: selector => lists[selector] || [], querySelector: () => null,
-    addEventListener() {},
+    addEventListener(type, fn) { if (type === "keydown") keyHandlers.push(fn); },
   },
   location: { hash: "" },
   history: {
@@ -135,6 +136,50 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     page.FileReader = class {
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
+  }
+  if (flags.includes("--sync") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.sync = {reads:0,writes:0};
+    const ordinary = page.fetch;
+    let failRead = false;
+    const [first, second] = state.cards;
+    const $ = getElementById;
+    page.document.querySelector = selector => selector === "main" ? $("main") : null;
+    $("detail").querySelector = () => $("detail-body");
+    page.fetch = async (url, options) => {
+      if (url === "/api/state") {
+        result.reads++;
+        if (failRead) { failRead = false; throw new TypeError("brief disconnect"); }
+      }
+      if (url === "/api/triage") {
+        const body = JSON.parse(options.body);
+        state.cards.find(c => c.card_id === body.card_ids[0]).triage = body.triage;
+        result.writes++;
+        failRead = true;
+        return {ok:true, json:async () => ({changed:1})};
+      }
+      return ordinary(url, options);
+    };
+    first.value = "42.00";
+    first.triage = "";
+    state.jobs.revision = "external";
+    await run("tick()");
+    await run("tick()");
+    result.external = run('state.cards[0].value === "42.00"') && result.reads === 1;
+    run('selected = state.cards[0].card_id; detailList = state.cards.map(c => c.card_id); autoNext = true');
+    for (const press of keyHandlers) press({key:"s",target:page.document.activeElement,preventDefault(){}});
+    await settled();
+    result.advance = run("selected") === second.card_id;
+    result.pending = run('refreshPending && state.cards[0].triage === "submit"') && $("toast").textContent.includes("Refreshing");
+    await run("tick()");
+    $("filter").selectedOptions = [{textContent:"PSA queue"}];
+    run('showCards("submit")');
+    result.recovered = run('!refreshPending && view.some(c => c.card_id === state.cards[0].card_id)');
+    await run('setTriage(state.cards[0].card_id, "evaluate")');
+    result.table = run('refreshPending && state.cards[0].triage === "evaluate" && selected === state.cards[1].card_id');
+    await run('tick()');
+    run('selected = null; showCards("")');
+    page.fetch = ordinary;
   }
   if (flags.includes("--collection") && !errors.length) {
     const run = script => vm.runInContext(script, page);
@@ -644,4 +689,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   report.errors = errors;
   if (errors.length) process.exitCode = 1;
   process.stdout.write(JSON.stringify(report));
-})();
+})().catch(error => {
+  console.error(error.stack || error);
+  process.exitCode = 1;
+});

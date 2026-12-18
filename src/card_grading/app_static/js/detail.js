@@ -139,22 +139,24 @@ async function setTriage(cardId, value, fromDetail = false) {
   const prev = card ? (card.triage || "") : "";
   if (card) { card.triage = value; render(); }
   showEditStatus(cardId, "Saving…");
+  let answer;
   try {
-    const answer = await api("/api/triage", { card_ids: [cardId], triage: value, receipt:!!state.activity });
-    if (answer.activity_id) offerUndo(value ? triageLabel(value) : "Cleared", answer.activity_id);
-    showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
-    const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
-    await refresh();
-    // (the card may have been closed or left while the answer was on its way: then there is nothing to move on from)
-    if (shouldAdvance && selected === cardId) {
-      const list = detailList.length ? detailList : view.map(c => c.card_id);
-      const idx = list.indexOf(cardId);
-      if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list);
-    }
+    answer = await api("/api/triage", {card_ids:[cardId], triage:value, receipt:!!state.activity});
   } catch (error) {
-    if (card) { card.triage = prev; render(); }
+    if (card && card.triage === value) { card.triage = prev; render(); }
     showEditStatus(cardId, "Not saved");
+    refreshPending = true;
     toast(error.message);
+    return;
+  }
+  if (answer.activity_id) offerUndo(value ? triageLabel(value) : "Cleared", answer.activity_id);
+  showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
+  const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
+  await refreshAfterSave();
+  if (shouldAdvance && selected === cardId) {
+    const list = detailList.length ? detailList : view.map(c => c.card_id);
+    const idx = list.indexOf(cardId);
+    if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list);
   }
 }
 

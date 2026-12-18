@@ -153,7 +153,10 @@ function adopt(jobs) {
   watchLoadCheck(lanes.scan);
   renderActivity();
   gate();
-  return mark() !== before;
+  // Compare against the snapshot that was actually displayed. A failed read must
+  // never acknowledge another device's edit just because a poll saw its revision.
+  const changed = jobs.revision && jobs.revision !== state.jobs?.revision;
+  return mark() !== before || (changed && !busy("scan") && !busy("work"));
 }
 function renderConnection() {
   $("connection-notice").hidden = !disconnected();
@@ -177,7 +180,6 @@ async function tick(retry = false) {
         ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) {
       refreshPending = true;
       await refresh();
-      refreshPending = false;
       if (first) {
         if (!remember("resolution", "")) { $("resolution").value = String(state.defaults.resolution || 300); updateScanMode(); }
         showTab(namedTab() || (photos.length ? "scan" : homeTab()));

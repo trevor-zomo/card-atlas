@@ -150,7 +150,9 @@ extension AppStore {
             // the upload queue follows its own job: there is no need to ask twice as often
             return isUploadingCaptures && jobs.work?.isRunning != true ? 3 : 1
         }
-        guard connectionStatus.isOnline, hasLanes else { return nil }
+        guard hasLanes else { return nil }
+        // Retry a disconnected, previously synced session. Switching servers cancels its task.
+        if !connectionStatus.isOnline { return lastSyncedAt == nil ? nil : 30 }
         switch queue?.state {
         case .running?, .queued?, .waiting?: return 3
         default: return 15
@@ -182,12 +184,13 @@ extension AppStore {
     private func lookAtJobs() async {
         guard let client else { return }
         let before = jobs
+        let source = collectionSource
+        let generation = pollGeneration
         do {
-            if let snapshot = try await client.fetchJobs() {
-                take(snapshot.jobs, queue: snapshot.queue, hasLanes: true)
-            } else {
-                take(Self.lanes(ofOlder: try await client.fetchJob()), queue: nil, hasLanes: false)
-            }
+            let snapshot = try await client.fetchJobs()
+            let legacy = snapshot == nil ? try await client.fetchJob() : nil
+            guard source == collectionSource, generation == pollGeneration, !Task.isCancelled else { return }
+            take(snapshot?.jobs ?? Self.lanes(ofOlder: legacy), queue: snapshot?.queue, hasLanes: snapshot != nil)
             pollErrors = 0
             pollDisconnected = false
             pollTicks += 1
@@ -196,16 +199,18 @@ extension AppStore {
                 // it ended since the last look, or ran from start to end between two looks
                 return before[lane]?.isRunning == true || before[lane]?.number != job.number
             }
-            if ended || (isAnyJobRunning && pollTicks % 5 == 0) {
+            let changed = jobs.revision != nil && jobs.revision != state.jobs?.revision
+            if !connectionStatus.isOnline || ended || (isAnyJobRunning ? pollTicks % 5 == 0 : changed) {
                 await refresh()
             }
         } catch {
+            guard source == collectionSource, generation == pollGeneration, !Task.isCancelled else { return }
             pollErrors += 1
             guard pollErrors >= 3 else { return }
             if isAnyJobRunning {
                 pollDisconnected = true
             } else {
-                await refresh()   // says that the server is out of reach, which ends the watch
+                await refresh()   // update the offline banner and back off between attempts
             }
         }
     }

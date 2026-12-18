@@ -316,6 +316,7 @@ public enum JobLane: String, CaseIterable, Sendable {
 
 /// The job of each lane: the one that is running there, or the last that did.
 public struct LaneJobs: Codable, Sendable, Equatable {
+    public var revision: String?
     public var scan: JobStatus?
     public var work: JobStatus?
 
@@ -326,6 +327,7 @@ public struct LaneJobs: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decodeIfPresent(String.self, forKey: .revision)
         scan = try? c.decodeIfPresent(JobStatus.self, forKey: .scan)
         work = try? c.decodeIfPresent(JobStatus.self, forKey: .work)
     }

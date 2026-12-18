@@ -270,6 +270,15 @@ const FILTER_TESTS = {
 
 // Polling and edits can both fetch the library. An older response must never undo a newer save.
 let stateRequest = 0, appliedRequest = 0;
+// Only use after the server acknowledged a write. A failed read is safe to retry.
+async function refreshAfterSave(message = "Saved") {
+  try { await refresh(); }
+  catch {
+    refreshPending = true;
+    toast(message + ". Refreshing the library…");
+  }
+}
+
 async function refresh() {
   const request = ++stateRequest;
   const snapshot = await api("/api/state");
@@ -291,7 +300,8 @@ async function refresh() {
   $("notifyrow").hidden = !state.can_notify;
   render();
   renderGrader();
-  adopt({ scan: state.jobs.scan, work: state.jobs.work, queue: state.queue });
+  adopt({ ...state.jobs, queue: state.queue });
+  refreshPending = false;
   if (state.reader && state.reader.reachable === null) checkReader(false);
   if (state.grader && state.grader.reachable === null) checkGrader(false);
 }

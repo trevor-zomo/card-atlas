@@ -1054,6 +1054,14 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     assert report["shown"] == ["home"]
 
 
+def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server, tmp_path):
+    report = _load_page(server, tmp_path, "--sync")
+    assert not report["errors"]
+    result = report["sync"]
+    assert result["external"] and result["advance"] and result["pending"] and result["recovered"]
+    assert result["table"] and result["writes"] == 2
+
+
 def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_path):
     report = _load_page(server, tmp_path, "--workspace")
     assert not report["errors"]

@@ -288,6 +288,21 @@ def _get_meta(conn: sqlite3.Connection) -> dict[str, str]:
     return {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
 
 
+def _mark_changed(conn: sqlite3.Connection) -> None:
+    # This token must commit (or roll back) in the same transaction as the change.
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('revision', lower(hex(randomblob(16))))")
+
+
+def revision(library: Path) -> str:
+    """A cheap change token, including review-only and database-only writes."""
+    try:
+        found = review_data(library, "SELECT value FROM meta WHERE key='revision'")
+    except sqlite3.Error:
+        # Let the normal catalogue read handle damaged databases and CSV recovery.
+        return ""
+    return found[0][0] if found else ""
+
+
 def _replace_db_contents(
     conn: sqlite3.Connection,
     columns: list[str],
@@ -323,6 +338,7 @@ def _replace_db_contents(
             ("csv_size", "" if csv_sig is None else str(csv_sig[1])),
         ]
         conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta_items)
+        _mark_changed(conn)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -444,7 +460,10 @@ def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
         if catalogue is None:
             conn.execute("BEGIN IMMEDIATE")
             with conn:
+                before = conn.total_changes
                 review(conn)
+                if conn.total_changes > before:
+                    _mark_changed(conn)
             return
         columns, rows = catalogue
         columns = list(dict.fromkeys([*columns, *(key for row in rows for key in row if key)]))
@@ -620,6 +639,7 @@ def upsert_card(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                     ("columns_json", json.dumps(new_cols, ensure_ascii=False)),
                 )
+                _mark_changed(conn)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -659,6 +679,8 @@ def delete_card(
             try:
                 cur = conn.execute("DELETE FROM cards WHERE card_id = ?", (card_id,))
                 deleted = cur.rowcount > 0
+                if deleted:
+                    _mark_changed(conn)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

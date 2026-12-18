@@ -307,6 +307,47 @@ struct LanesTests {
         #expect(cached?.state.cards.first?.unread == false)
     }
 
+    @Test("Idle polling applies an external edit once and skips unchanged snapshots")
+    @MainActor func idleLibraryChanges() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        LaneServer.forget()
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = AppStore(defaultServerURL: "http://lanes.local:8765",
+                             cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                             guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: LaneServer.session())
+        func serve(_ version: String, unread: Bool) {
+            let lanes = #"{"scan":null,"work":null,"revision":"\#(version)"}"#
+            LaneServer.handler = { _, path, _ in
+                (200, path == "/api/jobs" ? lanes : state(jobs: lanes, queue: nil, unread: unread))
+            }
+        }
+        serve("first", unread: true)
+        await store.refresh()
+        await store.refreshJobs()
+        #expect(store.unreadCount == 1 && LaneServer.requests(to: "/api/state").count == 1)
+        serve("second", unread: false)
+        await store.refreshJobs()
+        await store.refreshJobs()
+        #expect(store.unreadCount == 0 && store.state.jobs?.revision == "second")
+        #expect(LaneServer.requests(to: "/api/state").count == 2)
+        LaneServer.handler = { _, path, _ in
+            path == "/api/jobs" ? (200, #"{"revision":"third"}"#) : (503, #"{"error":"Try again"}"#)
+        }
+        await store.refreshJobs()
+        #expect(!store.connectionStatus.isOnline && store.state.jobs?.revision == "second")
+        serve("third", unread: true)
+        await store.refreshJobs()
+        #expect(store.connectionStatus.isOnline && store.unreadCount == 1)
+    }
+
     @Test("Decodes the jobs of both lanes, the waiting cards, the AI grader and a card's AI grade")
     func decoding() throws {
         let json = """

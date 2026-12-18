@@ -12,6 +12,7 @@ for backwards compatibility.
 from __future__ import annotations
 
 # ruff: noqa: F401 - re-exports public symbols from split app_* modules for compatibility
+import hashlib
 import json
 import shutil
 import socket
@@ -281,7 +282,18 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     # ---- what the app shows
 
+    def library_revision(self) -> str:
+        # The CSV may also be edited outside this process. Include its signature even
+        # before read_catalogue has imported a new version into SQLite.
+        inputs = (dashboard.source(self.library)["key"], catalogue.revision(self.library),
+                  catalogue._csv_signature(self.library / CATALOGUE_FILE),
+                  catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library))
+        return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
+
     def state(self) -> dict:
+        # Sample before reading. A concurrent edit can cause an extra refresh but can
+        # never make an outdated snapshot look as current as the subsequent poll.
+        revision = self.library_revision()
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
         kept = [row for row in rows if duplicates.original(row)]
@@ -328,7 +340,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
             "guide_version": self.guide_version(),
             # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
-            "jobs": self.jobs_view(),
+            "jobs": self.jobs_view(revision),
             "queue": self.queue_state(rows, settings),
             # (for an app that knows of one job only)
             "job": self.job.as_dict() if self.job else None,
@@ -342,9 +354,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
                          "grader_model": grader.DEFAULT_GRADER_MODEL},
         }
 
-    def jobs_view(self) -> dict:
+    def jobs_view(self, revision: str | None = None) -> dict:
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""
-        return {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
+        jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
+        return jobs | {"revision": revision or self.library_revision()}
 
     def waiting(self, rows: list[dict]) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
