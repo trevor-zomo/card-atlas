@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import CryptoKit
 import Foundation
 import ImageIO
@@ -95,6 +96,63 @@ enum LocalCaptureQuality {
         return result
     }
 
+    /// Check only the detected card, never a bright lamp or table outside it. Sample a small,
+    /// upright grid from the camera buffer without encoding a preview or retaining the frame.
+    /// Unsupported formats still get full checks when the user takes the photo.
+    static func reflection(in image: CVPixelBuffer, corners: [CGPoint]) -> Bool {
+        let format = CVPixelBufferGetPixelFormatType(image)
+        let bgra = format == kCVPixelFormatType_32BGRA
+        let video = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        guard bgra || video || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              corners.count == 4, corners.allSatisfy({ (0...1).contains($0.x) && (0...1).contains($0.y) }),
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        // 8-bit camera luma maps white to 235 in video range and 255 in full range.
+        let base = bgra ? CVPixelBufferGetBaseAddress(image) : CVPixelBufferGetBaseAddressOfPlane(image, 0)
+        let stride = bgra ? CVPixelBufferGetBytesPerRow(image) : CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        guard let bytes = base?.assumingMemoryBound(to: UInt8.self) else { return false }
+        let width = CGFloat(CVPixelBufferGetWidth(image) - 1), height = CGFloat(CVPixelBufferGetHeight(image) - 1)
+        let p = corners.map { CGPoint(x: $0.x * width, y: $0.y * height) }
+        let landscape = abs(p[1].x - p[0].x) > abs(p[3].y - p[0].y)
+        let (w, h) = landscape ? (176, 128) : (128, 176)
+        var brightCount = 0
+        var pixels = [UInt8](repeating: 0, count: w * h)
+        var clipped = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            let v = (CGFloat(y) + 0.5) / CGFloat(h)
+            let left = CGPoint(x: p[0].x + (p[3].x - p[0].x) * v, y: p[0].y + (p[3].y - p[0].y) * v)
+            let right = CGPoint(x: p[1].x + (p[2].x - p[1].x) * v, y: p[1].y + (p[2].y - p[1].y) * v)
+            for x in 0..<w {
+                let u = (CGFloat(x) + 0.5) / CGFloat(w)
+                let col = Int(left.x + (right.x - left.x) * u)
+                let row = Int(left.y + (right.y - left.y) * u)
+                let i = y * w + x
+                if bgra {
+                    let b = bytes + row * stride + col * 4
+                    pixels[i] = UInt8((77 * Int(b[2]) + 150 * Int(b[1]) + 29 * Int(b[0])) >> 8)
+                    clipped[i] = min(b[0], b[1], b[2]) >= 252
+                } else {
+                    let y = bytes[row * stride + col]
+                    pixels[i] = video ? UInt8(clamping: (Int(y) - 16) * 255 / 219) : y
+                    clipped[i] = y >= (video ? 232 : 252)
+                }
+                if clipped[i] { brightCount += 1 }
+            }
+        }
+        guard brightCount * 1000 >= 15 * w * h else { return false }
+        // White lettering can touch a reflection. If the combined shape is irregular,
+        // remove one-pixel bridges and try the same highlight test on its solid interior.
+        let solid = clipped
+        if highlight(&clipped, pixels, width: w, height: h, live: true) { return true }
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let i = y * w + x
+                clipped[i] = solid[i] && solid[i-1] && solid[i+1] && solid[i-w] && solid[i+w]
+            }
+        }
+        return highlight(&clipped, pixels, width: w, height: h, live: true)
+    }
+
     private static func missingCorner(_ pixels: [UInt8], width w: Int, height h: Int) -> Bool {
         let n = min(w, h)
         guard n >= 100 else { return false }
@@ -148,8 +206,10 @@ enum LocalCaptureQuality {
 
     /// Test entire highlights. A white patch inside a printed statistics table or jersey
     /// can look solid locally while the larger shape contains text, holes and dark outlines.
-    private static func highlight(_ bright: inout [Bool], _ p: [UInt8], width w: Int, height h: Int) -> Bool {
+    private static func highlight(_ bright: inout [Bool], _ p: [UInt8], width w: Int, height h: Int,
+                                  live: Bool = false) -> Bool {
         guard min(w, h) >= 100 else { return false }
+        let contrast: UInt8 = live ? 230 : 206
         var component = [Int]()
         for start in bright.indices where bright[start] {
             component.removeAll(keepingCapacity: true)
@@ -183,10 +243,15 @@ enum LocalCaptureQuality {
             var area = 0, dark = 0
             for y in y0...y1 {
                 area += right[y] - left[y] + 1
-                if p[y*w + left[y] - offset] < 206 { dark += 1 }
-                if p[y*w + right[y] + offset] < 206 { dark += 1 }
+                if p[y*w + left[y] - offset] < contrast { dark += 1 }
+                if p[y*w + right[y] + offset] < contrast { dark += 1 }
             }
-            if component.count * 100 >= 93 * area, dark > y1 - y0 + 1 { return true }
+            guard component.count * 100 >= 93 * area else { continue }
+            let samples = 2 * (y1 - y0 + 1)
+            if dark * 2 > samples { return true }
+            // A thin reflection can cross a white uniform. In the lower-resolution preview,
+            // require a solid elongated shape before accepting a third of the outline as contrast.
+            if live && dark * 3 > samples && isDiagonalStreak(component, width: w) { return true }
         }
         return false
     }

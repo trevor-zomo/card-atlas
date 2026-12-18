@@ -26,7 +26,7 @@ enum CardRectangle {
 /// The overlay and the automatic shutter must agree on which frame is ready.
 public struct CardFrameGuide: Sendable, Equatable {
     public enum Hint: Sendable {
-        case searching, stepBack, moveCloser, level, holdStill, ready
+        case searching, stepBack, moveCloser, level, holdStill, glare, ready
 
         public var text: String {
             switch self {
@@ -35,7 +35,8 @@ public struct CardFrameGuide: Sendable, Equatable {
             case .moveCloser: "Move closer so the card fills more of the frame."
             case .level: "Hold the phone parallel to the card."
             case .holdStill: "Hold steady for a moment."
-            case .ready: "Ready. Check for reflections before taking the photo."
+            case .glare: "Possible glare. Move the light to one side or turn off the torch."
+            case .ready: "Ready. Keep all four edges in view."
             }
         }
     }
@@ -53,6 +54,9 @@ public struct CardFrameGuide: Sendable, Equatable {
         try? handler.perform([request])
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         observe(request.results?.first.map(CardRectangle.corners), imageSize: size)
+        if hint == .ready && LocalCaptureQuality.reflection(in: image, corners: corners) {
+            hint = .glare
+        }
     }
 
     public mutating func observe(_ points: [CGPoint]?, imageSize size: CGSize) {

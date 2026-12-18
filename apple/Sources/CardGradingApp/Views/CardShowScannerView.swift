@@ -125,7 +125,7 @@ struct CardShowScannerView: View {
                         .padding(.horizontal)
                 }
 
-                if let result = scanResult {
+                if let result = scanResult, !isWaitingForBack {
                     ViewThatFits(in: .vertical) {
                         resultCard(result).fixedSize(horizontal: false, vertical: true)
                         ScrollView {
@@ -211,9 +211,12 @@ struct CardShowScannerView: View {
     private var iosTopOverlayBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                neuralIndexPill
-
-                Spacer()
+                if isWaitingForBack {
+                    backPrompt
+                } else {
+                    neuralIndexPill
+                    Spacer()
+                }
 
                 if camera.cameraAvailable {
                     Button {
@@ -228,15 +231,18 @@ struct CardShowScannerView: View {
                             .stageGlass(in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(camera.torchOn ? "Turn off light" : "Turn on light")
                 }
             }
 
-            HStack(spacing: 8) {
-                lookingThroughMenu
-                Spacer(minLength: 0)
+            if !isWaitingForBack {
+                HStack(spacing: 8) {
+                    lookingThroughMenu
+                    Spacer(minLength: 0)
+                }
             }
 
-            if needsIndexing && !isIndexingNow {
+            if !isWaitingForBack && needsIndexing && !isIndexingNow {
                 HStack(spacing: 8) {
                     StatusDot(tone: .warn)
                     Text("Prepare saved card photos for offline matching.")
@@ -260,6 +266,29 @@ struct CardShowScannerView: View {
                 .stageGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
+    }
+
+    /// Leave the viewfinder clear while taking the second side. Cancel returns to the same result.
+    private var backPrompt: some View {
+        HStack(spacing: 10) {
+            if let data = lastScannedImageData, let front = UIImage(data: data) {
+                Image(uiImage: front).resizable().scaledToFit()
+                    .frame(width: 40, height: 56)
+                    .accessibilityLabel("Front of this card")
+            }
+            Text(camera.cameraAvailable ? "Flip this card and photograph the back." : "Choose the back from Photos.")
+                .font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Cancel") {
+                lockStartedAt = nil
+                errorMessage = nil
+                isWaitingForBack = false
+            }
+            .frame(minHeight: 44).disabled(isScanning)
+        }
+        .foregroundStyle(.white)
+        .padding(10)
+        .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var iosBottomControlsBar: some View {
@@ -302,6 +331,7 @@ struct CardShowScannerView: View {
                 .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isWaitingForBack ? "Photograph back" : "Photograph front")
             .disabled(!camera.cameraAvailable || isScanning)
             .opacity(camera.cameraAvailable ? 1.0 : 0.45)
 
@@ -816,6 +846,8 @@ struct CardShowScannerView: View {
                 #if os(macOS)
                 showBackImporter = true
                 #else
+                lockStartedAt = nil
+                errorMessage = nil
                 isWaitingForBack = true
                 #endif
             } label: {

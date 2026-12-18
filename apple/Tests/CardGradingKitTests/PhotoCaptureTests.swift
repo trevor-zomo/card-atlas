@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import Testing
@@ -50,6 +51,46 @@ struct PhotoCaptureTests {
         #expect(abs(fit.x - 36) < 0.001 && abs(fit.y - 140) < 0.001)
         let fill = try #require(guide.overlay(in: viewport, fill: true).first)
         #expect(abs(fill.x + 21) < 0.001 && abs(fill.y - 60) < 0.001)
+    }
+
+    @Test("Live glare reads the detected card on both camera luma ranges and BGRA")
+    func glare() throws {
+        for format in [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                       kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_32BGRA] {
+            let bgra = format == kCVPixelFormatType_32BGRA
+            let white: UInt8 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? 235 : 255
+            var image: CVPixelBuffer?
+            let status = CVPixelBufferCreate(nil, 400, 560, format, nil, &image)
+            try #require(status == kCVReturnSuccess)
+            let frame = try #require(image)
+            func paint(x: Range<Int>, y: Range<Int>, value: UInt8) throws {
+                let locked = CVPixelBufferLockBaseAddress(frame, [])
+                try #require(locked == kCVReturnSuccess)
+                defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+                let base = bgra ? CVPixelBufferGetBaseAddress(frame) : CVPixelBufferGetBaseAddressOfPlane(frame, 0)
+                let stride = bgra ? CVPixelBufferGetBytesPerRow(frame) : CVPixelBufferGetBytesPerRowOfPlane(frame, 0)
+                let address = try #require(base)
+                let bytes = bgra ? 4 : 1
+                for row in y {
+                    memset(address + row * stride + x.lowerBound * bytes, Int32(value), x.count * bytes)
+                }
+            }
+            try paint(x: 0..<400, y: 0..<560, value: 62)
+            try paint(x: 2..<46, y: 90..<440, value: white)
+            #expect(!LocalCaptureQuality.reflection(in: frame, corners: points))
+            try paint(x: 164..<221, y: 111..<420, value: white)
+            #expect(LocalCaptureQuality.reflection(in: frame, corners: points))
+            // The reflection can touch small printed letters. Its solid core is still visible.
+            try paint(x: 105..<164, y: 251..<254, value: white)
+            try paint(x: 221..<295, y: 191..<194, value: white)
+            #expect(LocalCaptureQuality.reflection(in: frame, corners: points))
+            // Break the white patch into printed rows.
+            for line in stride(from: 112, to: 420, by: 14) {
+                try paint(x: 164..<221, y: line..<(line + 5), value: 60)
+            }
+            #expect(!LocalCaptureQuality.reflection(in: frame, corners: points))
+            #expect(!LocalCaptureQuality.reflection(in: frame, corners: []))
+        }
     }
 
     @Test("The back always belongs to the accepted front even after reordering or removing another pair")
