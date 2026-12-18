@@ -109,7 +109,7 @@ function resetDeleteButton() {
 }
 function confirmDelete() {
   $("deletebox").replaceChildren(
-    h("span", { className: "muted", style: "font-size:12px" }, "Delete card and its scans?"),
+    h("span", { className: "muted" }, state.activity ? "Delete this card? You can restore it in Activity." : "Delete card and its scans?"),
     h("button", { className: "danger small", type: "button", onclick: deleteSelected }, "Yes, delete"),
     h("button", { className: "small", type: "button", onclick: resetDeleteButton }, "Cancel"));
 }
@@ -119,8 +119,10 @@ async function deleteSelected() {
   const list = detailList.slice();
   const idx = list.indexOf(cardId);
   try {
-    await api("/api/card/" + encodeURIComponent(cardId), undefined, "DELETE");
-    toast(`Deleted ${cardId}`);
+    const version = current()?.edit_version;
+    const path = "/api/card/" + encodeURIComponent(cardId);
+    const answer = version ? await api(path + "/delete", {_version:version}) : await api(path, undefined, "DELETE");
+    offerUndo("Deleted " + cardId, answer.activity_id);
     detailList = list.filter(id => id !== cardId);
     const nextId = detailList[idx] || detailList[idx - 1] || null;
     await refresh();
@@ -138,7 +140,8 @@ async function setTriage(cardId, value, fromDetail = false) {
   if (card) { card.triage = value; render(); }
   showEditStatus(cardId, "Saving…");
   try {
-    await api("/api/triage", { card_ids: [cardId], triage: value });
+    const answer = await api("/api/triage", { card_ids: [cardId], triage: value, receipt:!!state.activity });
+    if (answer.activity_id) offerUndo(value ? triageLabel(value) : "Cleared", answer.activity_id);
     showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
     const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
     await refresh();
@@ -156,11 +159,11 @@ async function setTriage(cardId, value, fromDetail = false) {
 }
 
 function inspectCacheKey(card) {
-  return `${card.card_id}|${turns[card.card_id] || 0}|${card.centering_left_right || ""}|${card.centering_top_bottom || ""}`;
+  return `${card.card_id}|${scanVersion(card)}|${card.centering_left_right || ""}|${card.centering_top_bottom || ""}`;
 }
 
 function boundaryCacheKey(card) {
-  return [card.card_id, "boundary", loupeSide, turns[card.card_id] || 0, card[loupeSide + "_file"],
+  return [card.card_id, "boundary", loupeSide, scanVersion(card), card[loupeSide + "_file"],
     card.dpi, card.scanned_at, card.note].join("|");
 }
 
@@ -211,7 +214,7 @@ function renderStageSwitcher(card) {
 function renderStage(card) {
   const inspecting = stageMode === "boundary", findings = stageMode === "findings";
   const side = loupeSide, key = inspecting ? boundaryCacheKey(card) : "";
-  const sidesKey = [card.card_id, stageMode, side, card.front_file, card.back_file, turns[card.card_id],
+  const sidesKey = [card.card_id, stageMode, side, card.front_file, card.back_file, scanVersion(card),
     card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as].join("|");
   if (sidesKey === lastSidesKey) return;
   lastSidesKey = sidesKey;
@@ -531,7 +534,7 @@ function renderLoupe(card) {
   backBtn.setAttribute("aria-pressed", String(loupeSide === "back"));
   $("loupe-toggle").replaceChildren(frontBtn, backBtn);
 
-  const loupeKey = [card.card_id, loupeSide, turns[card.card_id], card[loupeSide + "_file"], key, !!data].join("|");
+  const loupeKey = [card.card_id, loupeSide, scanVersion(card), card[loupeSide + "_file"], key, !!data].join("|");
   if (loupeKey === lastLoupeKey) return;
   lastLoupeKey = loupeKey;
 
@@ -1009,7 +1012,12 @@ async function save(changes) {
     const next = edits.pending[0];
     let card;
     try {
-      card = await api("/api/card/" + encodeURIComponent(cardId), next);
+      const shown = state.cards.find(c => c.card_id === cardId);
+      card = await api("/api/card/" + encodeURIComponent(cardId), {...next, _version:shown?.edit_version});
+      if (card.activity_id) {
+        offerUndo("Saved " + (nice(card.player) || cardId), card.activity_id);
+        refreshPending = true;
+      }
       updateLibrary ||= REFRESH_FIELDS.some(field => field in next);
     } catch (error) {
       const message = error instanceof TypeError ? "Couldn’t confirm this edit. Check your connection and retry." : error.message;
@@ -1044,7 +1052,8 @@ function clearCardInspectCaches(cardId) {
 async function swapSides() {
   const cardId = selected;
   try {
-    await api(`/api/card/${encodeURIComponent(cardId)}/swap`, {});
+    const answer = await api(`/api/card/${encodeURIComponent(cardId)}/swap`, {_version:current()?.edit_version});
+    if (answer.activity_id) offerUndo("Swapped front and back", answer.activity_id);
     turns[cardId] = (turns[cardId] || 0) + 1;
     lastLoupeKey = "";
     lastSidesKey = "";
@@ -1055,7 +1064,8 @@ async function swapSides() {
 async function rotate(side, degrees) {
   const cardId = selected;
   try {
-    const card = await api(`/api/card/${encodeURIComponent(cardId)}/rotate`, { side, degrees });
+    const card = await api(`/api/card/${encodeURIComponent(cardId)}/rotate`, { side, degrees, _version:current()?.edit_version });
+    if (card.activity_id) offerUndo("Rotated " + side, card.activity_id);
     turns[cardId] = (turns[cardId] || 0) + 1;
     lastLoupeKey = "";
     lastSidesKey = "";

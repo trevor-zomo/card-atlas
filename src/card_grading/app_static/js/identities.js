@@ -28,7 +28,8 @@ function identityItems(boxOnly = false) {
   const cards = centerCards();
   return identityQueue().items.filter(item => (!idReview.box || cards.get(item.card_id)?.batch === idReview.box) &&
     (boxOnly || (idReview.filter === "active" ? item.status !== "later" :
-      idReview.filter === "pairs" ? item.check_pair && item.status !== "later" : item.status === idReview.filter)));
+      idReview.filter === "pairs" ? item.check_pair && item.status !== "later" :
+      item.status === idReview.filter && (!item.check_pair || idReview.filter === "later"))));
 }
 function identityProgress() {
   const {items, confirmed} = identityQueue(), total = items.length + confirmed;
@@ -62,9 +63,9 @@ function identityFilters() {
     return el;
   };
   const here = identityItems(true), later = here.filter(item => item.status === "later").length;
-  const waiting = here.filter(item => item.status === "waiting").length;
-  const check = here.filter(item => item.status === "review").length;
-  const suggested = here.filter(item => item.status === "suggested").length;
+  const waiting = here.filter(item => item.status === "waiting" && !item.check_pair).length;
+  const check = here.filter(item => item.status === "review" && !item.check_pair).length;
+  const suggested = here.filter(item => item.status === "suggested" && !item.check_pair).length;
   const pairs = here.filter(item => item.check_pair && item.status !== "later").length;
   const read = centerButton("Read " + waiting + " missing", () => readIdentities({batch:idReview.box}), "primary");
   read.dataset.read = "batch";
@@ -89,9 +90,10 @@ function refreshIdentities() {
   else identityFilters();
 }
 
-function openIdentities() {
+function openIdentities(filter = "", preferred = "") {
   if (idReview.library !== state.library)
     Object.assign(idReview, {library:state.library, box:"", filter:"active", card:remember(identityKey(), "")});
+  if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
   if (!identityItems().length && identityQueue().items.length) {
     idReview.box = "";
     idReview.filter = identityQueue().items.every(i => i.status === "later") ? "later" : "active";
@@ -189,6 +191,8 @@ function renderIdentity(card, data) {
   search.oninput = () => searchIdentities(search.value.trim(), choices);
   const edit = centerButton("Edit details", () => editIdentity(data.candidates[0] || data.fields));
   const actions = h("div", {className:"center-actions"});
+  if (state.scan_repairs && !data.check_pair)
+    actions.append(centerButton("Repair scans", () => openRepairs(card.card_id)));
   if (data.can_read && data.status !== "later") {
     const read = centerButton(data.read ? "Read again" : "Read this card", () => readIdentities({card_id:data.card_id}));
     read.dataset.read = "single";
@@ -207,8 +211,9 @@ function renderIdentity(card, data) {
   const controls = h("section", {className:"identity-controls"},
     h("div", {className:"identity-label"}, h("h3", {}, "Checklist matches"), edit),
     data.warning && h("div", {className:"identity-warning"}, data.warning,
+      data.check_pair && state.scan_repairs && centerButton("Compare and repair scans", () => openRepairs(card.card_id)),
       data.check_pair && h("label", {className:"identity-pair"}, checked, "I verified these scans belong to one card.")),
-    search, choices, h("div", {id:"id-editor"}), data.can_read && actions,
+    search, choices, h("div", {id:"id-editor"}), actions,
     h("small", {className:"id-shortcuts"}, "1–4 confirm · ← → move · E edit · L review later · / search"));
   $("identity-body").replaceChildren(h("div", {className:"identity-layout"}, metadata, controls));
   renderCandidates(choices, data.candidates);
@@ -307,6 +312,22 @@ async function identityDecision(action, fields) {
       action === "later" ? "Saved for later." : "Returned to the review list.";
     idReview.writing = false;
     identityMessage(message);
+    if (result.activity_id) {
+      const undo = centerButton("Undo", async () => {
+        if (idReview.writing) return;
+        idReview.writing = true;
+        undo.disabled = true;
+        try {
+          await reverseChange(result.activity_id);
+          idReview.writing = false;
+          if (!identityDialog.open) return;
+          identityMessage("Decision undone. Previous details and prices restored.");
+          await showIdentity(data.card_id);
+        } catch (error) { identityMessage(error.message); }
+        finally { idReview.writing = false; }
+      });
+      $("identity-message").append(undo);
+    }
     await showIdentity(next?.card_id);
   } catch (error) {
     identityMessage((saved ? "Saved. Reload the library to continue. " : "") + error.message);

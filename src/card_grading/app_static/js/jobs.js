@@ -1,7 +1,7 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
 const cardsOf = count => `${Number(count).toLocaleString()} ${count === 1 ? "card" : "cards"}`;
 const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the prices up", grade: "AI grading",
-  crop: "Cropping" };
+  crop: "Cropping", check:"Checking scans", review:"Check scans before adding" };
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
   "pricesall", "importcsv", "fetchapi", "backup", "remeasureall", "remeasureall2"];
@@ -56,7 +56,8 @@ function laneRow(lane) {
   const pipeline = show && job.kind === "pipeline";
   const kicker = lane === "scan" ? ({upload: "Photo upload", import: "Folder import"}[job.kind] || "Scanner")
     : !show || pipeline ? "Label & score" : job.name;
-  const row = h("div", { className: "lane " + tone },
+  const paused = !show && note && queue.state === "paused";
+  const row = h("div", { className: "lane " + tone + (paused ? " idle-queue" : "") },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
   const body = h("div", { className: "lane-body" }, h("div", { className: "lane-kicker" }, kicker));
   const actions = h("div", { className: "lane-actions" });
@@ -67,6 +68,8 @@ function laneRow(lane) {
     const text = running ? lost || (lane === "scan" ? `${job.name}: ${stepLine(job)}` : stepLine(job))
       : failed ? "Failed: " + job.message : (job.message || job.name).replaceAll("; ", " · ");
     const line = h("div", { className: "lane-text" }, text);
+    if (job.quality_review)
+      line.append(centerButton("Review scans", () => showLoadCheck(job.quality_review), "primary"));
     if (job.state === "done" && job.card_ids?.length) {
       line.append(h("button", {type: "button", className: "small primary", onclick: () => openAdded(job.card_ids)},
         job.card_ids.length === 1 ? "View card" : "View added cards"));
@@ -146,6 +149,7 @@ function adopt(jobs) {
   finishPhotos(lanes.scan);
   reviewProgress(lanes.work);
   workspaceProgress();
+  watchLoadCheck(lanes.scan);
   renderActivity();
   gate();
   return mark() !== before;
@@ -280,6 +284,7 @@ $("closerscan").onclick = () => {
   if (!validateBox()) { $("batch").focus(); return; }
   return run("/api/scan", {
     batch: $("batch").value.trim(),
+    check_before_add:state.scan_repairs ? true : undefined,
     resolution: 600,
     device: $("device").value || undefined,
     full_area: $("fullarea").checked,
@@ -397,7 +402,7 @@ for (const input of document.querySelectorAll("#detail [data-field]"))
   });
 
 document.addEventListener("keydown", event => {
-  if ($("boundary-workbench").open || $("sign-in").open || document.querySelector(".review-dialog[open]")) return;
+  if ($("boundary-workbench").open || $("sign-in").open || document.querySelector(".review-dialog[open], .collection-dialog[open]")) return;
   if ($("lightbox").open) {
     if (event.key === "+" || event.key === "=") { event.preventDefault(); setLightboxZoom(lbZoom + 0.5); }
     else if (event.key === "-") { event.preventDefault(); setLightboxZoom(lbZoom - 0.5); }

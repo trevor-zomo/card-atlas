@@ -958,8 +958,8 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 /* ---- Home dashboard ---- */
 .home-wrap { max-width: 1160px; margin: 0 auto; display: grid; gap: 20px; }
 .hero-panel {
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-solid) 9%, var(--panel)), var(--panel) 58%);
-  border: 1px solid var(--line); border-radius: 22px; padding: 24px 26px; box-shadow: var(--shadow);
+  background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 24px 26px; box-shadow: var(--shadow-sm);
   display: grid; gap: 16px;
 }
 .hero-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }

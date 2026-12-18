@@ -978,6 +978,9 @@ def test_static_assets_and_traversal_guard(server):
         ("/static/js/severity.js", "application/javascript"),
         ("/static/js/core.js", "application/javascript"),
         ("/static/js/home.js", "application/javascript"),
+        ("/static/js/activity.js", "application/javascript"),
+        ("/static/js/repairs.js", "application/javascript"),
+        ("/static/collection.css", "text/css"),
         ("/static/js/views.js", "application/javascript"),
         ("/static/js/detail.js", "application/javascript"),
         ("/static/js/review.js", "application/javascript"),
@@ -1017,7 +1020,8 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
                                  "js/review.js", "js/duplex.js", "js/precision.js", "js/recovery.js",
                                  "js/severity.js", "js/defects.js",
                                  "js/workbench.js", "js/calibration.js", "js/intake.js", "js/rescans.js",
-                                 "js/workspace.js", "js/identities.js", "js/jobs.js"]
+                                 "js/workspace.js", "js/identities.js", "js/activity.js", "js/repairs.js",
+                                 "js/jobs.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
@@ -1039,6 +1043,49 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
         assert result[key]["rescan_target"] == result["decision"]["card_id"]
     assert result["scan"]["resolution"] == 600
     assert result["scan"]["second_look"] and not result["scan"]["single_sided"]
+    assert result["scan"]["check_before_add"]
+
+
+def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
+    report = _load_page(server, tmp_path, "--collection")
+    assert not report["errors"], report["errors"]
+    result = report["collection"]
+    assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
+    assert result["sameSession"] == result["lastVisit"] and result["newSource"] == ""
+    assert result["resume"] == ["review", "box01-0002"]
+    assert result["session"] == "session"
+    assert result["filtered"] == [["box01-0002"], ["box01-0003"]]
+    assert result["preview"] and result["manualCheck"] and result["undo"]
+    assert result["paused"] and result["choices"] == [{"token": "one", "action": "keep"}]
+    assert result["flagged"] and result["checks"] == 1 and result["uploads"] == 1
+    assert result["replaced"] and result["reset"]
+
+
+def test_http_recovery_and_activity_receipts(server):
+    original = call(server + "/api/state")[1]
+    card = original["cards"][0]
+    cid, version = card["card_id"], card["edit_version"]
+    url = server + "/api/card/" + cid
+    saved = call(url, {"value": "4.21", "_version": version})[1]
+    assert saved["edit_version"] != version
+    assert call(url + "/swap", {"_version": version})[0] == 409
+    assert call(url + "/rotate", {"_version": version, "side": "front", "degrees": 90})[0] == 409
+    assert call(url + "/delete", {"_version": version})[0] == 409
+    change = call(server + "/api/activity?id=" + saved["activity_id"])[1]
+    assert change["cards"][0]["card_id"] == cid
+    assert any(c["field"] == "value" and c["after"] == "4.21" for c in change["cards"][0]["changes"])
+    deleted = call(url + "/delete", {"_version": saved["edit_version"]})[1]
+    history = call(server + "/api/activity?deleted=1")[1]["items"]
+    assert [h["id"] for h in history] == [deleted["activity_id"]]
+    assert call(server + "/api/activity/undo", {"id": saved["activity_id"]})[0] == 409
+    for key in (deleted, saved):
+        assert call(server + "/api/activity/undo", {"id": key["activity_id"]})[0] == 200
+    assert not call(server + "/api/activity?deleted=1")[1]["items"]
+    state = call(server + "/api/state")[1]
+    assert state["cards"][0]["edit_version"] == version
+    assert state["activity"]["edits"] == 4 and state["activity"]["added"] == 0
+    assert len(call(server + "/api/activity?card_id=" + cid)[1]["items"]) == 4
+    assert state["home"]["boxes"] == original["home"]["boxes"]
 
 
 def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server, tmp_path):

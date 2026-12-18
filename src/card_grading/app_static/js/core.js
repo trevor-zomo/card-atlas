@@ -172,8 +172,9 @@ const moneyShort = amount => {
   return sign + "$" + abs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("/").map(encodeURIComponent).join("/") +
-  "?" + (width ? "w=" + width + "&" : "") + "t=" + (turns[card.card_id] || 0);
-const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${turns[card.card_id] || 0}`;
+  "?" + (width ? "w=" + width + "&" : "") + "t=" + scanVersion(card);
+const scanVersion = card => (turns[card.card_id] || 0) + "-" + encodeURIComponent(card.image_revision || "");
+const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${scanVersion(card)}`;
 const STAGE_MODES = [
   { key: "card", label: "Card" },
   { key: "findings", label: "Findings" },
@@ -273,6 +274,7 @@ async function refresh() {
   if (request < appliedRequest) return;
   appliedRequest = request;
   state = snapshot;
+  rememberVisit();
   pollErrors = 0;
   awaitingState = false;
   renderConnection();

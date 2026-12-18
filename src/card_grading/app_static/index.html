@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/static/review.css">
   <link rel="stylesheet" href="/static/rescans.css">
   <link rel="stylesheet" href="/static/workspace.css">
+  <link rel="stylesheet" href="/static/collection.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -131,6 +132,7 @@
               <button class="small ghost" type="button" id="clear-photos">Clear all</button>
             </div>
             <div id="photo-list"></div>
+            <div id="photo-checks" role="status" hidden></div>
             <div class="photo-actions">
               <button type="button" id="more-photos">Add more photos</button>
               <button class="primary big" type="button" id="upload">Add to library</button>
@@ -356,6 +358,8 @@
         <button type="button" id="tool-identities">Identify cards</button>
         <button type="button" id="tool-center">Rescan Center</button>
         <button type="button" id="tool-history">Measurement history</button>
+        <button type="button" id="tool-repairs" hidden>Scan repair</button>
+        <button type="button" id="tool-activity" hidden>Activity</button>
       </div>
       <section class="panel" id="pipeline">
         <div class="pipehead">
@@ -555,6 +559,8 @@
           <div class="review-actions">
             <button type="button" id="compare-card" class="small">Compare cards</button>
             <button type="button" id="rescan-card" class="small">Prepare rescan</button>
+            <button type="button" id="repair-card" class="small" hidden>Repair scans</button>
+            <button type="button" id="card-activity" class="small" hidden>Card history</button>
           </div>
           <p class="queue-help">The PSA queue is a shortlist. Adding a card here doesn’t submit it to PSA.</p>
           <div class="kbd-hints muted">Keys <kbd>E</kbd> evaluate &middot; <kbd>S</kbd> PSA queue &middot; <kbd>P</kbd> pass &middot; <kbd>C</kbd> centering &middot; <kbd>B</kbd> boundaries &middot; <kbd>F</kbd> flip side &middot; <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> browse</div>
@@ -687,6 +693,21 @@
   <div id="compare-result" aria-live="polite"></div>
 </dialog>
 
+<dialog id="activity-history" class="collection-dialog" aria-labelledby="activity-title">
+  <header><h2 id="activity-title">Activity</h2><button type="button" id="activity-close">Done</button></header>
+  <div class="collection-scroll" id="activity-body"></div>
+  <div id="history-note" class="collection-note" role="status" hidden></div>
+</dialog>
+<dialog id="repair-dialog" class="collection-dialog" aria-labelledby="repair-title">
+  <header><h2 id="repair-title">Scan repair</h2><button type="button" id="repair-close">Done</button></header>
+  <div class="collection-scroll" id="repair-body"></div>
+  <div id="repair-note" class="collection-note" role="status" hidden></div>
+</dialog>
+<dialog id="load-review" class="collection-dialog" aria-labelledby="load-title">
+  <header><h2 id="load-title">Check scans before adding</h2><button type="button" id="load-close">Later</button></header>
+  <div class="collection-scroll" id="load-body"></div>
+  <footer id="load-actions"></footer>
+</dialog>
 <dialog id="identity-review" class="review-dialog" aria-labelledby="identity-title">
   <header class="center-head">
     <div class="center-run-title">
@@ -857,6 +878,8 @@
 <script src="/static/js/rescans.js"></script>
 <script src="/static/js/workspace.js"></script>
 <script src="/static/js/identities.js"></script>
+<script src="/static/js/activity.js"></script>
+<script src="/static/js/repairs.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

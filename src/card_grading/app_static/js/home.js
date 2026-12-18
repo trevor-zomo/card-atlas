@@ -11,9 +11,12 @@ function renderHome() {
   if (!host) return;
   const all = state.cards || [];
   if (!all.length) {
-    host.replaceChildren(libraryPrompt("Start your card library",
+    const first = libraryPrompt("Start your card library",
       "Add a photo or scan to inspect a card’s corners and centering. As you build your collection, you’ll see its value, sets and grading decisions here.",
-      "Add your first card"));
+      "Add your first card");
+    host.replaceChildren(...(state.home ? [homeSource(), first] : [first]));
+    if (state.activity?.cursor) host.append(centerButton("Recover deleted cards", () => openActivity("", "", true)));
+
     return;
   }
   const kept = all.filter(card => !isRescan(card));
@@ -61,7 +64,7 @@ function renderHome() {
         h("span", {}, `${aiGraded.toLocaleString()} of ${kept.length.toLocaleString()} (${aiPct}%)`)),
       h("div", { className: "coverage-track" }, h("i", { style: `width:${aiPct}%` }))),
     h("div", { className: "hero-actions" },
-      h("button", { type: "button", className: "primary", onclick: () => showCards("") }, "Browse all cards"),
+      h("button", { type: "button", className: state.home ? "" : "primary", onclick: () => showCards("") }, "Browse all cards"),
       h("button", { type: "button", onclick: () => showTab("scan") }, "Add cards"),
       sub.cards > 0 && h("button", { type: "button", onclick: () => showCards("submit", "", "", "psa10") }, `Open PSA queue (${sub.cards})`),
       sub.cards > 0 && h("a", { className: "btn", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV")));
@@ -78,11 +81,12 @@ function renderHome() {
     funnelCard("Needs attention", String(attention), attention ? "Review scans and duplicates" : "All clear",
       attention ? "warn" : "", () => showCards("attention")));
 
-  const children = [hero, funnel];
+  const children = state.home ? [homeSource(),
+    h("div", {className:"home-work"}, continuation(), recentWork(kept)), hero, funnel] : [hero, funnel];
   const tasks = [];
   if (state.rescan_center?.length || state.rescan_session) tasks.push(centerEntry());
   if (state.identity_queue?.items?.length) tasks.push(identityEntry());
-  if (tasks.length) children.splice(1, 0, h("div", {className:"review-entries"}, tasks));
+  if (!state.home && tasks.length) children.splice(1, 0, h("div", {className:"review-entries"}, tasks));
   if (closerCards.length) {
     funnel.append(funnelCard("Closer look", String(closerCards.length), "Rescan at 600 dpi", "warn", () => showCards("closer")));
   }
@@ -99,7 +103,7 @@ function renderHome() {
         h("h2", {}, "Top grading candidates"),
         h("button", { type: "button", className: "small", onclick: () => showCards("", "", "", "psa10") }, "See all by gain")),
       h("div", { className: "top-cards-grid" }, ...candidates.map(c => tile(c, ids, false)))));
-  } else if (kept.length) {
+  } else if (kept.length && !state.home) {
     const recent = [...kept].sort((a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "")).slice(0, 6);
     const ids = recent.map(card => card.card_id);
     children.push(h("section", { className: "panel" },
@@ -126,7 +130,7 @@ function renderHome() {
             },
             h("div", { className: "mini-set-top" },
               h("b", {}, name),
-              h("span", { className: "muted num" }, set.cards ? `${set.have}/${set.cards} (${pct}%)` : `${set.have} cards`)),
+            h("span", { className: "muted num" }, set.cards ? `${set.have}/${set.cards} (${pct}%)` : cardsOf(set.have))),
             set.cards ? h("div", { className: "mini-set-bar" }, h("i", { style: `width:${pct}%` })) : null);
           }))
         : h("p", { className: "muted" }, "No sets identified yet."));
@@ -158,4 +162,136 @@ function funnelCard(label, num, sub, tone, onclick) {
       h("span", { className: "muted", "aria-hidden": "true" }, "\u203a")),
     h("div", { className: "funnel-num" }, num),
     h("div", { className: "funnel-sub" }, sub));
+}
+
+// Changes since the last visit are frozen for this page, even when the jobs poll refreshes it.
+const visits = new Map();
+function rememberVisit() {
+  const source = state.home?.source, log = state.activity;
+  if (!source || !log) return;
+  const key = "last-visit." + source.key;
+  let previous;
+  try { previous = JSON.parse(remember(key, "null")); } catch {}
+  if (!visits.has(key)) {
+    const valid = previous && log.cursor >= previous.cursor && log.added >= previous.added && log.edits >= previous.edits;
+    const added = valid && log.added - previous.added, edits = valid && log.edits - previous.edits;
+    const changes = [added && cardsOf(added) + " added", edits && edits + (edits === 1 ? " change" : " changes")].filter(Boolean);
+    visits.set(key, !valid ? "" : changes.length ? "Since your last visit · " + changes.join(" · ") : "No changes since your last visit");
+  }
+  store(key, JSON.stringify({cursor:log.cursor, added:log.added, edits:log.edits}));
+}
+
+function homeSource() {
+  const info = state.home.source;
+  const changed = visits.get("last-visit." + info.key);
+  const machine = info.label === "Mac" ? info.host : location.hostname || info.host;
+  return h("div", {className:"library-strip"},
+    h("div", {className:"library-name", title:state.library},
+      collectionIcon("library"), h("strong", {}, info.name),
+      h("span", {}, [info.label, machine].filter(Boolean).join(" · "))),
+    h("button", {type:"button", className:"history-link", onclick:() => openActivity()},
+      changed && h("span", {className:"visit-changes"}, changed),
+      h("span", {}, collectionIcon("history"), "Activity")));
+}
+
+function homeTasks() {
+  const tasks = [...state.home.tasks], first = tasks[0];
+  const saved = remember(identityKey(), ""), review = identityQueue().items.find(r => r.card_id === saved);
+  const kind = review?.status === "later" ? "" : review?.check_pair ? "pairs" : review?.status;
+  const chosen = tasks.findIndex(t => t.kind === kind);
+  if (chosen >= 0 && !["session","matches"].includes(first?.kind)) {
+    const [task] = tasks.splice(chosen, 1);
+    tasks.unshift({...task, card_id:saved, resume:true});
+  }
+  return tasks;
+}
+
+function homeTask(task) {
+  const n = task.count, current = state.rescan_session;
+  const names = {
+    session: ["Rescan in progress", "Resume session", current?.current?.message, "scan"],
+    matches: ["Scan match", "Compare matches", "Check the new scan against the original copy.", "compare"],
+    suggested: ["Suggested identity", task.resume ? "Resume review" : "Review suggestions", "Check both sides against the checklist before confirming.", "check"],
+    review: ["Uncertain identity", "Check details", "Check the name, set and printed number.", "search"],
+    pairs: ["Scan conflict", "Compare scans", "Check that both sides belong to the same card.", "compare"],
+    urgent: ["Urgent rescan", "Start session", "Rescan one card at a time, starting with the missing details.", "scan"],
+    waiting: ["Unread card", "Identify cards", "Read the scans or search your checklist.", "search"],
+    later: ["Saved for later", "Review later list", "Pick up a card you set aside.", "history"],
+    repair: ["Scan to check", "Check scan quality", "Inspect a photo or replace a missing side.", "scan"],
+    pull: ["Rescan request", "Open pull list", "Find the cards in box order.", "scan"],
+    clear: ["You’re caught up", "Add cards", "Your next scans will appear here.", "check"]
+  };
+  const [name, action, help, icon] = names[task.kind] || names.clear;
+  const plurals = {matches:"Scan matches", suggested:"Suggested identities", review:"Uncertain identities",
+    repair:"Scans to check", later:"Saved for later"};
+  const title = task.kind === "session" ? "Rescan " + (current.done + 1) + " of " + current.total :
+    task.kind === "clear" ? name : n.toLocaleString() + " " +
+      (n === 1 ? name : plurals[task.kind] || name + "s").toLowerCase();
+  return {title, action, help, icon};
+}
+
+function beginTask(task) {
+  switch (task.kind) {
+  case "session": return openCenter("session");
+  case "matches": return openCenter("matches");
+  case "suggested": case "waiting": case "review": case "later":
+    return openIdentities(task.kind, task.card_id);
+  case "pairs": return openRepairs(task.card_id, "pair");
+  case "repair": return openRepairs(task.card_id, "quality");
+  case "urgent":
+    openCenter("pull");
+    return changeSession("start", centerCaptures().filter(r => r.priority === 0).map(r => r.card_id));
+  case "pull": return openCenter("pull");
+  default: return showTab("scan");
+  }
+}
+
+function continuation() {
+  const tasks = homeTasks(), cards = centerCards();
+  const lead = tasks.shift() || {kind:"clear", count:0}, info = homeTask(lead);
+  const card = cards.get(lead.card_id), session = lead.kind === "session" ? state.rescan_session : null;
+  const batch = card?.batch || state.home.batch;
+  const box = state.home.boxes.find(entry => entry.batch === batch);
+  const sample = card?.front_file ? h("img", {className:"continue-photo", alt:"", src:imageUrl(card,"front",260)}) : null;
+  const boxProgress = box && h("div", {className:"box-progress"},
+    h("div", {}, h("button", {type:"button", onclick:() => showCards("", "", batch, "scan")}, batch, " ›"),
+      h("span", {}, box.identified.toLocaleString() + " of " + box.total.toLocaleString() + " identified")),
+    h("progress", {max:box.total, value:box.identified, ariaLabel:batch + " identification progress"}));
+  const section = h("section", {className:"panel continue-panel"},
+    h("h2", {}, "Continue where you left off"),
+    h("div", {className:"next-task"},
+      sample, h("div", {className:"next-copy"},
+        h("h3", {}, info.title), h("p", {}, session && card ? cardTitle(card) + " · " + locateCard(card) : info.help)),
+      h("button", {type:"button", className:"primary", onclick:() => beginTask(lead)}, info.action, collectionIcon("arrow"))),
+    boxProgress);
+  if (tasks.length) section.append(h("div", {className:"other-tasks"},
+    tasks.map(task => {
+      const item = homeTask(task);
+      return h("button", {type:"button", className:"task-row", onclick:() => beginTask(task)},
+        collectionIcon(item.icon), h("span", {}, item.title),
+        h("strong", {}, item.action), collectionIcon("next"));
+    })));
+  const links = h("div", {className:"continue-links"},
+    state.identity_queue && centerButton("Identify cards", () => openIdentities()),
+    centerButton("Scan repair", () => openRepairs()),
+    centerButton("Rescan Center", () => openCenter(state.rescan_session ? "session" : "pull")));
+  section.append(links);
+  return section;
+}
+
+function recentWork(kept) {
+  const byId = new Map(kept.map(c => [c.card_id,c]));
+  const recent = state.home.recent.map(id => byId.get(id)).filter(Boolean), ids = recent.map(c => c.card_id);
+  const edits = state.activity?.items || [];
+  return h("section", {className:"panel recent-work"},
+    h("div", {className:"home-section-head"}, h("h2", {}, "Recently added"),
+      centerButton("View all", () => showCards("", "", "", "newest"))),
+    h("div", {className:"recent-photos"}, recent.map(card => h("button", {type:"button",
+      title:cardTitle(card), ariaLabel:"Open " + cardTitle(card), onclick:() => openDetail(card.card_id,ids)},
+      card.front_file ? h("img", {alt:"", src:imageUrl(card,"front",200)}) : collectionIcon("scan")))),
+    h("div", {className:"home-section-head"}, h("h2", {}, "Recent changes"),
+      centerButton("All activity", () => openActivity())),
+    edits.length ? h("div", {className:"latest-edits"}, edits.map(item => activityRow(item, () => openActivity("", item.id))))
+      : h("div", {className:"history-empty"}, collectionIcon("history"),
+        h("p", {}, "Your next edits will appear here. You can undo changes and recover deleted cards in Activity.")));
 }

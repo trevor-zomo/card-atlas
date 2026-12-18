@@ -584,7 +584,7 @@ class CardOpsMixin:
         self._wake.set()
         return result
 
-    def rotate_card(self, card_id: str, side: str, degrees: int) -> dict:
+    def rotate_card(self, card_id: str, side: str, degrees: int, version=None) -> dict:
         """Turn an image of a card clockwise by a quarter, half or three-quarter turn."""
         if side not in ("front", "back") or degrees not in (90, 180, 270):
             raise ApiError("side: front or back; degrees: 90, 180 or 270")
@@ -595,6 +595,7 @@ class CardOpsMixin:
             row = next((row for row in rows if row["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            activity.check_version(row, version)
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
@@ -608,11 +609,11 @@ class CardOpsMixin:
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
                 measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
-                activity.commit(self.library, f"Rotated {side}", (columns, rows), focus=card_id,
-                                subjects=[card_id], images=saved)
-            return self._card_result(row, rows)
+                receipt = activity.commit(self.library, f"Rotated {side}", (columns, rows), focus=card_id,
+                                          subjects=[card_id], images=saved)
+            return self._card_result(row, rows) | {"activity_id": receipt}
 
-    def swap_card(self, card_id: str) -> dict:
+    def swap_card(self, card_id: str, version=None) -> dict:
         """Make the back image of a card its front image and the other way round."""
         with self.lock:
             self._require_idle_writer()
@@ -620,6 +621,7 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            activity.check_version(row, version)
             with activity.media(self.library, activity.image_paths([row], ("front", "back"))) as saved:
                 try:
                     capture.swap_sides(self.library, row)
@@ -636,9 +638,9 @@ class CardOpsMixin:
                 for group in (before.get(card_id, []), after.get(card_id, [])):
                     to_measure.update(scan["card_id"] for scan in group)
                 measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
-                activity.commit(self.library, "Swapped front and back", (columns, rows), focus=card_id,
-                                subjects=[card_id], images=saved)
-            return self._card_result(row, rows)
+                receipt = activity.commit(self.library, "Swapped front and back", (columns, rows), focus=card_id,
+                                          subjects=[card_id], images=saved)
+            return self._card_result(row, rows) | {"activity_id": receipt}
 
     def measure_card(self, card_id: str) -> dict:
         """Re-measure the centring and condition of one card (together with any rescans of it)."""
@@ -721,11 +723,11 @@ class CardOpsMixin:
             with activity.media(self.library, activity.image_paths([row], sides)) as saved:
                 for rel in saved:
                     (self.library / rel).unlink(missing_ok=True)
-                activity.commit(self.library, "Deleted card", (columns, remaining), focus=card_id,
-                                review=forget, images=saved, kind="delete")
+                receipt = activity.commit(self.library, "Deleted card", (columns, remaining), focus=card_id,
+                                          review=forget, images=saved, kind="delete")
             with self._thumbnails_lock:
                 self._thumbnails.clear()
-        return {"deleted": card_id}
+        return {"deleted": card_id} | ({"activity_id": receipt} if version is not None else {})
 
     # ---- jobs
 
@@ -800,5 +802,7 @@ class CardOpsMixin:
                     row[TRIAGE_COLUMN] = value
                     changed += 1
             if changed:
-                activity.commit(self.library, "Updated grading queue", (columns, rows))
+                receipt = activity.commit(self.library, "Updated grading queue", (columns, rows))
+                if options.get("receipt"):
+                    return {"changed": changed, "activity_id": receipt}
         return {"changed": changed}

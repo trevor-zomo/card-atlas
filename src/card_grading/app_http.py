@@ -331,7 +331,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif card and card.group(2) == "/boundary":
                     self._json(app.save_boundary_review(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/swap":
-                    self._json(app.swap_card(urllib.parse.unquote(card.group(1))))
+                    self._json(app.swap_card(urllib.parse.unquote(card.group(1)), body.get("_version")))
                 elif card and card.group(2) == "/measure":
                     self._json(app.measure_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/ai_grade":
@@ -342,7 +342,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.delete_card(urllib.parse.unquote(card.group(1)), body.get("_version")))
                 elif card and card.group(2) == "/rotate":
                     self._json(app.rotate_card(urllib.parse.unquote(card.group(1)), body.get("side"),
-                                               int(body.get("degrees") or 0)))
+                                               int(body.get("degrees") or 0), body.get("_version")))
                 elif card:
                     self._json(app.update_card(urllib.parse.unquote(card.group(1)), body))
                 elif path in posts:

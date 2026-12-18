@@ -209,6 +209,7 @@ function prepareRescan(source, sessionCard, step) {
   $("prepared-card").hidden = false;
   $("prepared-label").textContent = "Rescanning " + centerCardLabel(card) + ". One card only.";
   if (source === "photos") {
+    clearPhotoCheck();
     $("photo-second").checked = true;
     $("photo-rescan").hidden = false;
     $("photo-rescan-note").textContent = "Choose only new photos of " + (nice(card.player) || card.card_id) +

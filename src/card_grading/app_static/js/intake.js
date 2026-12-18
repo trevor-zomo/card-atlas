@@ -4,6 +4,13 @@ let addSource, submitting = false;
 let photos = [], backTarget = null, uploadKey = null;
 let previewUrls = [];
 let preparedRescan = null;
+let photoApproval = null, checkingPhotos = false;
+
+function clearPhotoCheck() {
+  photoApproval = null;
+  $("photo-checks").hidden = true;
+  $("photo-checks").replaceChildren();
+}
 
 // A shortcut from a card only applies to that box, source and next upload.
 // Returning to a regular stack must also restore its usual scan settings.
@@ -13,6 +20,7 @@ function clearPreparedRescan() {
   preparedRescan = null;
   $("prepared-card").hidden = true;
   if (source === "photos") {
+    clearPhotoCheck();
     $("photo-second").checked = false;
     $("photo-rescan").hidden = true;
     gateIntake();
@@ -78,7 +86,8 @@ function gateIntake() {
   $("closerscan").disabled = busyNow || !ready || !!preparedRescan;
   $("import").disabled = busyNow;
   $("upload").disabled = busyNow || !photos.length;
-  $("upload").textContent = submitting && addSource === "photos" ? "Uploading…" : "Add " + cardsOf(photos.length);
+  $("upload").textContent = checkingPhotos ? "Checking photos…" : submitting && addSource === "photos" ?
+    "Uploading…" : photoApproval ? "Add anyway" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
   const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
   $("batch").disabled = $("photo-second").disabled = $("prepared-cancel").disabled = !!locked;
@@ -87,7 +96,8 @@ function gateIntake() {
   $("single").disabled = submitting || !!preparedRescan;
   $("resolution").disabled = submitting || preparedRescan?.source === "feeder";
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
-  const hint = submitting ? "Sending to your library…"
+  const hint = checkingPhotos ? "Checking focus, edges and possible duplicates…"
+    : submitting ? "Sending to your library…"
     : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
     : busy("scan") ? "You can add more cards when the current job finishes."
     : busy("work") && lanes.work.kind === "pipeline" ? "You can add more cards while the last ones are being graded." : "";
@@ -140,6 +150,7 @@ function setPhotos(next) {
   if (files.reduce((sum, file) => sum + file.size, 0) > 37000000)
     return addError("Choose fewer or smaller photos. The total must be 37 MB or less.");
   photos = next;
+  clearPhotoCheck();
   uploadKey = null;
   backTarget = null;
   addError("");
@@ -193,6 +204,7 @@ function readPhoto(file) {
 }
 
 $("prepared-cancel").onclick = clearPreparedRescan;
+$("photo-second").addEventListener("change", () => { clearPhotoCheck(); gateIntake(); });
 for (const toggle of ["photo-second", "second"]) $(toggle).addEventListener("change", () => {
   if (preparedRescan && !$(toggle).checked) clearPreparedRescan();
 });
@@ -217,7 +229,33 @@ async function uploadPhotos(batch) {
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
-  return api("/api/upload", {batch, cards, upload_id: uploadKey.id, preserve_sides: true, second_look: second, ...target});
+  const body = {batch, cards, upload_id: uploadKey.id, preserve_sides: true, second_look: second, ...target};
+  if (state.scan_repairs) {
+    body.check_before_add = true;
+    if (photoApproval !== uploadKey.id) {
+      checkingPhotos = true;
+      gateIntake();
+      try {
+        const report = await api("/api/capture/check", body);
+        const flagged = report.items.filter(item => item.issues.length);
+        if (flagged.length) {
+          photoApproval = body.upload_id;
+          showPhotoCheck(flagged);
+          return null;
+        }
+      } catch (error) {
+        // A failed advisory check must leave the selection and the ordinary upload path available.
+        photoApproval = body.upload_id;
+        addError("Couldn’t check these photos. " + error.message + " You can still try adding them.");
+        return null;
+      } finally {
+        checkingPhotos = false;
+        gateIntake();
+      }
+    }
+  }
+  if (body.upload_id !== uploadKey?.id) return null;
+  return api("/api/upload", body);
 }
 
 function finishPhotos(job) {
@@ -240,10 +278,12 @@ async function addCards(source) {
   try {
     const guidedStep = preparedRescan?.step;
     const options = {batch, single_sided: $("single").checked, second_look: $("second").checked,
+      check_before_add:state.scan_repairs ? true : undefined,
       ...rescanFields($("second").checked)};
     let job;
     if (source === "photos") {
       job = await uploadPhotos(batch);
+      if (!job) return;
       finishPhotos(job);
     } else if (source === "folder") {
       job = await api("/api/import", {...options, folder});

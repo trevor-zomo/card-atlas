@@ -12,7 +12,7 @@ const locateCard = card => [card.batch, card.load_place && "Card " + card.load_p
   copyName(card), card.card_id].filter(Boolean).join(" · ");
 const centerButton = (title, handler, kind = "") => reviewButton(title, handler, "small " + kind);
 const centerText = text => h("p", {className: "center-note"}, text);
-const centerCardLabel = card => [cardTitle(card), copyName(card), card.card_id].filter(Boolean).join(" · ");
+const centerCardLabel = card => [...new Set([cardTitle(card), copyName(card), card.card_id].filter(Boolean))].join(" · ");
 const centerTime = date => new Date(date).toLocaleString(undefined, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
 const centerPriority = ["Rescan first", "Check the cut", "Check the evidence", "High priority", "Next scans", "When convenient"];
 
@@ -33,7 +33,9 @@ function centerEntry() {
 }
 
 function renderCenterEntry() {
-  $("tool-review").hidden = !state.cards.length;
+  $("tool-review").hidden = !state.cards.length && !state.activity?.cursor;
+  $("tool-activity").hidden = !state.activity;
+  $("tool-repairs").hidden = !state.scan_repairs || !state.cards.length;
   const entry = $("scan-center-entry");
   entry.hidden = !centerRows().length && !state.rescan_session;
   if (!entry.hidden) entry.replaceChildren(centerEntry());
@@ -43,6 +45,8 @@ function renderCenterEntry() {
   refreshIdentities();
 }
 function renderCopyLinks(card, actions) {
+  $("repair-card").hidden = !state.scan_repairs || isRescan(card);
+  $("card-activity").hidden = !state.activity;
   const copies = card.card_code && state.cards.filter(c => !isRescan(c) && c.card_code === card.card_code);
   if (copies?.length > 1) {
     actions.append(centerButton("Compare " + copies.length + " copies", () => showCopies(card)));

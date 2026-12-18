@@ -292,9 +292,10 @@ def history(library: Path, *, before="", card_id="", deleted=False, limit=PAGE_S
 
 def recent(library: Path) -> dict:
     totals = catalogue.review_data(library, "SELECT COALESCE(MAX(seq),0), COALESCE(SUM(CASE WHEN kind='add' "
-                                   "THEN quantity ELSE 0 END),0) FROM activity")
-    cursor, count = totals[0] if totals else (0, 0)
-    return {"cursor": cursor, "added": count, "items": history(library, limit=3)["items"]}
+                                   "THEN quantity ELSE 0 END),0), COUNT(CASE WHEN kind!='add' THEN 1 END) "
+                                   "FROM activity")
+    cursor, added, edits = totals[0] if totals else (0, 0, 0)
+    return {"cursor": cursor, "added": added, "edits": edits, "items": history(library, limit=3)["items"]}
 
 
 def _load(library: Path, event_id: str) -> tuple[dict, dict]:

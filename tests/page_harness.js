@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
-//       [--review] [--rescan] [--center] [--workspace] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -52,6 +52,7 @@ const kept = {};
 const timers = [];
 let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
+  : pathname === "/api/capture/check" ? {items:[]}
   : pathname === "/api/jobs" ? { ...state.jobs, queue: state.queue }
   : pathname === "/api/reader" ? state.reader || {}
   : pathname === "/api/grader" ? state.grader || {}
@@ -111,12 +112,100 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.reconnected = getElementById("connection-notice").hidden && !getElementById("import").disabled;
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
-  if ((flags.includes("--first-card") || flags.includes("--rescan")) && !errors.length) {
+  if (flags.some(f => ["--first-card","--rescan","--collection"].includes(f)) && !errors.length) {
     page.crypto = require("crypto").webcrypto;
     page.URL = {createObjectURL: file => "blob:" + file.name, revokeObjectURL() {}};
     page.FileReader = class {
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
+  }
+  if (flags.includes("--collection") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.collection = {choices:[], checks:0, uploads:0};
+    const all = node => node && typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
+    const control = (name, text) => all(getElementById(name)).find(b => b.tagName === "BUTTON" && b.children[0] === text);
+    for (const name of ["repair-dialog", "activity-history", "load-review"]) {
+      const dialog = getElementById(name);
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; };
+    }
+    const [first, second, third] = state.cards.map(c => c.card_id);
+    const item = (card_id, status, check_pair = false) => ({card_id,status,check_pair});
+    state.identity_queue = {items:[item(first,"suggested"),item(second,"review"),item(third,"review",true)]};
+    state.scan_repairs = [{card_id:third, kind:"pair", reason:"Check both sides"}];
+    state.home.tasks = ["suggested","review","pairs"].map((kind,i) => ({kind,count:1,card_id:state.cards[i].card_id}));
+    state.home.source.key = "test";
+    state.activity = {cursor:2, added:2, edits:1, items:[]};
+    run('store("last-visit.test", JSON.stringify({cursor:0,added:0,edits:0}))');
+    await run("refresh()");
+    result.lastVisit = run('visits.get("last-visit.test")');
+    run('store(identityKey(), state.cards[1].card_id)');
+    result.resume = run('[homeTasks()[0].kind,homeTasks()[0].card_id]');
+    result.filtered = run('["review", "pairs"].map(filter => {idReview.filter=filter;return identityItems().map(i=>i.card_id)})');
+    state.home.tasks.unshift({kind:"session",card_id:first,count:1});
+    state.rescan_session = {current:{card_id:first, message:"Scan"}, done:0, total:3};
+    state.activity.edits++;
+    await run("refresh()");
+    result.sameSession = run('visits.get("last-visit.test")');
+    result.session = run("homeTasks()[0].kind");
+    state.home.source.key = "new";
+    await run("refresh()");
+    result.newSource = run('visits.get("last-visit.new")');
+    const reply = json => ({ok:true, json:async () => json});
+    const standard = page.fetch;
+    const issue = {code:"blur", side:"back", title:"Soft detail", advice:"Hold steady."};
+    const flagged = [{index:1,issues:[issue]}];
+    const entry = {card_id:first,version:"v",front_rotation:0,back_rotation:0,place:1,total:3};
+    const neighbor = {...entry,card_id:second,version:"w",place:2};
+    page.fetch = async (url, options) => {
+      const body = options?.body && JSON.parse(options.body);
+      if (url.startsWith("/api/repairs?")) return reply({card:entry,neighbors:[neighbor],issues:[issue]});
+      if (url === "/api/repairs/preview") {
+        result.preview = body.version === "v" && body.other_version === "w" && body.side === "back";
+        return reply({preview:"verified-preview", checks:[entry,neighbor].map(c => ({...c,issues:[]}))});
+      }
+      if (url === "/api/repairs/apply") {
+        result.manualCheck &&= body.verified && body.preview === "verified-preview";
+        return reply({card_ids:[first,second],activity_id:"receipt",manual:[],needs_read:[]});
+      }
+      if (url === "/api/activity/undo") {
+        result.undo = body.id === "receipt";
+        return reply({card_id:first});
+      }
+      if (url === "/api/capture/decision") { result.choices.push(body); return reply({accepted:true}); }
+      if (url === "/api/capture/check") { result.checks++; return reply({items:flagged}); }
+      if (url === "/api/upload") {
+        result.uploads++;
+        result.replaced = body.check_before_add && body.cards[0].front.endsWith("front");
+        return reply({already_added:true,upload_id:body.upload_id});
+      }
+      return standard(url,options);
+    };
+    await run("openRepairs(state.cards[0].card_id)");
+    await control("repair-body","Exchange backs").onclick();
+    const button = control("repair-body","Exchange backs");
+    result.manualCheck = button.disabled;
+    const check = all(getElementById("repair-body")).find(n => n.tagName === "INPUT");
+    check.checked = true;
+    check.onchange();
+    result.manualCheck &&= !button.disabled;
+    await button.onclick();
+    await control("repair-body","Undo repair").onclick();
+    getElementById("repair-dialog").close();
+    const review = {token:"one",total:1,items:flagged};
+    run("adopt(" + JSON.stringify({scan:{number:1,state:"running",kind:"scan",step:"review",
+      done:1,total:1,log:[],quality_review:review}}) + ")");
+    result.paused = getElementById("load-review").open;
+    getElementById("load-close").onclick();
+    run("watchLoadCheck(lanes.scan)");
+    result.paused &&= !getElementById("load-review").open;
+    run("showLoadCheck(lanes.scan.quality_review)");
+    await control("load-actions","Add 1 card").onclick();
+    run('adopt({}); chooseSource("photos"); addFronts([{type:"image/jpeg",size:200,name:"front"}])');
+    await getElementById("upload").onclick();
+    result.flagged = !getElementById("photo-checks").hidden && !result.uploads && getElementById("upload").textContent === "Add anyway";
+    await getElementById("upload").onclick();
+    result.reset = run('!photos.length && !photoApproval && $("photo-checks").hidden');
   }
   if (flags.includes("--first-card") && !errors.length) {
     const run = script => vm.runInContext(script, page);

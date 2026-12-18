@@ -187,11 +187,18 @@ def test_rotate_swap_and_failed_commit_restore_exact_bytes(library, monkeypatch)
             api.rotate_card(A, "front", 90)
     assert [path.read_bytes() for path in paths] == original
     assert not activity.history(api.library)["items"]
-    api.rotate_card(A, "front", 90)
+    version = activity.version(row)
+    turned = api.rotate_card(A, "front", 90, version)
     rotation = latest(api)
+    assert turned["activity_id"] == rotation["id"]
     changed = [path.read_bytes() for path in paths]
     assert changed[0] != original[0]
-    api.swap_card(A)
+    with pytest.raises(app.ApiError, match="another device"):
+        api.swap_card(A, version)
+    with pytest.raises(app.ApiError, match="another device"):
+        api.rotate_card(A, "front", 90, version)
+    assert [path.read_bytes() for path in paths] == changed
+    assert api.swap_card(A, turned["edit_version"])["activity_id"] == latest(api)["id"]
     assert [path.read_bytes() for path in paths] == changed[::-1]
     undo(api, latest(api))
     assert [path.read_bytes() for path in paths] == changed

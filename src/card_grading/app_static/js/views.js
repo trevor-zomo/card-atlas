@@ -72,7 +72,7 @@ function renderFailedScans() {
         h("b", {}, item.name),
         h("small", {}, [`${item.pages} ${item.pages === 1 ? "page" : "pages"}`, item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" \u00b7 "))),
       h("button", { className: "small primary", onclick: () => run("/api/failed_scans/retry", {
-        name: item.name, batch: item.batch || $("batch").value
+        name: item.name, batch: item.batch || $("batch").value, check_before_add:state.scan_repairs ? true : undefined
       }) }, "Retry import"),
       h("button", { className: "small danger", onclick: event => {
         const btn = event.currentTarget;

@@ -67,7 +67,11 @@ function workspaceProgress() {
     const tracked = guidedJob && lanes[guidedJob.lane];
     const job = tracked?.number === guidedJob?.number && tracked;
     const working = busy("scan") ? lanes.scan : busy("work") ? lanes.work : null;
-    if (working) centerMessage(stepLine(working));
+    if (working) {
+      centerMessage(stepLine(working));
+      if (working.quality_review) $("center-message").append(
+        centerButton("Review scans", () => showLoadCheck(working.quality_review)));
+    }
     else if (job && job.state !== "running") {
       centerMessage(job.problem || (job.state !== "done" ? job.message : ""));
       if (guidedJob.scanID) turns[guidedJob.scanID] = (turns[guidedJob.scanID] || 0) + 1;
@@ -86,6 +90,7 @@ async function scanSession(card, step) {
   centerMessage("Starting the feeder…");
   try {
     const job = await api("/api/scan", {batch:card.batch, resolution:600, single_sided:false, second_look:true,
+      check_before_add:state.scan_repairs ? true : undefined,
       rescan_target:card.card_id, rescan_stamp:card.scanned_at, rescan_code:card.card_code, rescan_step:step,
       device:$("device").value || undefined, full_area:$("fullarea").checked, flip:$("flip").checked});
     trackJob(job);

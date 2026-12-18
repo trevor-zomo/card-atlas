@@ -30,6 +30,7 @@ from card_grading import (
     capture_quality,
     catalogue,
     condition,
+    dashboard,
     duplicates,
     grader,
     guided,
@@ -296,15 +297,19 @@ class CardApp(CardOpsMixin, PipelineMixin):
         cards = [card_view(row, settings, places, finest) for row in rows]
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards)
+        rescans = rescan_center.center(rows, cards, records)
+        session = guided.view(self.library, rows)
+        checks = repairs.queue(rows, identities)
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
+            "home": dashboard.summary(self.library, rows, identities, rescans, session, checks),
             "cards": cards,
-            "rescan_center": rescan_center.center(rows, cards, records),
+            "rescan_center": rescans,
             "guided_rescans": True,
-            "rescan_session": guided.view(self.library, rows),
+            "rescan_session": session,
             "identity_queue": identities,
-            "scan_repairs": repairs.queue(rows, identities),
+            "scan_repairs": checks,
             "settings": settings,
             # whether the card reader and AI grader answer, as last found
             "reader": self.reader_state(),

@@ -1,0 +1,326 @@
+// Quality warnings are advisory. A capture stays outside the library until the user decides.
+function captureIssues(issues) {
+  return h("ul", {className:"capture-issues"}, issues.map(issue =>
+    h("li", {}, collectionIcon("warning"), h("div", {},
+      h("strong", {}, [nice(issue.side), issue.title].filter(Boolean).join(" · ")),
+      h("p", {}, issue.advice)))));
+}
+
+function chooseRepairPhoto(onFile, camera = false) {
+  const picker = h("input", {type:"file", accept:"image/jpeg,image/png"});
+  if (camera) picker.setAttribute("capture", "environment");
+  picker.onchange = () => {
+    if (picker.files?.length) onFile(picker.files[0]);
+  };
+  picker.click();
+}
+
+function showPhotoCheck(items) {
+  const host = $("photo-checks"), selection = photos;
+  host.hidden = false;
+  host.replaceChildren(h("h3", {}, "Check before adding"),
+    centerText("You can replace a photo or keep the selection as it is."));
+  for (const item of items) {
+    const index = item.index - 1, controls = h("div", {className:"repair-controls"});
+    const duplicate = item.issues.find(issue => issue.card_id && centerCards().has(issue.card_id));
+    if (duplicate) controls.append(centerButton("View " + duplicate.card_id, () =>
+      openDetail(duplicate.card_id, [duplicate.card_id])));
+    for (const side of ["front", "back"]) {
+      if (!selection[index]?.[side]) continue;
+      controls.append(centerButton("Replace " + side, () => chooseRepairPhoto(file => {
+        if (!submitting && selection === photos)
+          setPhotos(photos.map((card, i) => index === i ? {...card, [side]:file} : card));
+      })));
+    }
+    host.append(h("section", {className:"flagged-card"}, h("strong", {}, "Card " + item.index),
+      captureIssues(item.issues), controls));
+  }
+  host.scrollIntoView({block:"nearest"});
+}
+
+const loadDialog = $("load-review");
+let reviewedLoad = "", decidingLoad = false;
+function watchLoadCheck(job) {
+  const review = job?.quality_review;
+  if (!review) {
+    if (loadDialog.open) loadDialog.close();
+    reviewedLoad = "";
+  } else if (review.token !== reviewedLoad && !decidingLoad) {
+    reviewedLoad = review.token;
+    showLoadCheck(review);
+  }
+}
+
+function showLoadCheck(review) {
+  if (!review || decidingLoad || lanes.scan?.quality_review?.token !== review.token) return;
+  const body = $("load-body"), actions = $("load-actions");
+  const tip = lanes.scan.kind === "scan" ? "If you stop, the pages will be saved for retry." :
+    "If you stop, your original files stay in place.";
+  const status = h("p", {className:"center-note", role:"status"});
+  body.replaceChildren(h("h3", {}, review.items.length + " of " + cardsOf(review.total) + " flagged"),
+    centerText("This load is paused. Check the positions below against your stack. " + tip),
+    ...review.items.map(item => h("section", {className:"flagged-card"}, h("strong", {}, "Card " + item.index),
+      captureIssues(item.issues))), status);
+  const decide = async action => {
+    if (decidingLoad) return;
+    decidingLoad = true;
+    keep.disabled = stop.disabled = $("load-close").disabled = true;
+    try {
+      await api("/api/capture/decision", {token:review.token, action});
+      loadDialog.close();
+    } catch (error) {
+      status.textContent = error.message;
+      status.scrollIntoView({block:"nearest"});
+    } finally {
+      keep.disabled = stop.disabled = $("load-close").disabled = decidingLoad = false;
+    }
+  };
+  const keep = centerButton("Add " + cardsOf(review.total), () => decide("keep"), "primary");
+  const stop = centerButton("Stop before adding", () => decide("stop"));
+  actions.replaceChildren(stop, keep);
+  if (!loadDialog.open) loadDialog.showModal();
+  body.scrollTop = 0;
+}
+$("load-close").onclick = () => loadDialog.close();
+loadDialog.oncancel = e => { if (decidingLoad) e.preventDefault(); };
+
+// Show original reads as evidence, never as permission to move a scan.
+const repairDialog = $("repair-dialog"), repairBody = $("repair-body");
+const repairState = {version:0, kind:"", writing:false, selection:[]};
+function repairQueue(kind) {
+  const later = new Set(identityQueue().items.filter(i => i.status === "later").map(i => i.card_id));
+  return (state.scan_repairs || []).filter(item => !kind ||
+    (kind === "pair" ? item.kind === "pair" && !later.has(item.card_id) : item.kind !== "pair"));
+}
+function openRepairs(cardId = "", kind = "") {
+  if (repairState.writing) return;
+  repairState.kind = kind;
+  repairState.selection = repairQueue(kind).map(i => i.card_id);
+  if (!repairDialog.open) repairDialog.showModal();
+  if (cardId) return showRepair(cardId);
+  repairList();
+}
+function repairPage(title) {
+  $("repair-title").textContent = title;
+  collectionNote("repair-note");
+  repairBody.scrollTop = 0;
+  return ++repairState.version;
+}
+function repairList() {
+  repairPage("Scan repair");
+  const cards = centerCards(), queue = repairQueue(""), reasons = new Map(queue.map(i => [i.card_id,i.reason]));
+  const field = h("input", {type:"search", placeholder:"Find any original by name or card ID", ariaLabel:"Find an original card"});
+  const matches = h("div", {className:"repair-results"});
+  const list = () => {
+    const term = field.value.toLowerCase().trim();
+    const results = term ? state.cards.filter(card => !isRescan(card) &&
+      (centerCardLabel(card) + " " + (card.card_number || "")).toLowerCase().includes(term)) :
+      queue.map(i => cards.get(i.card_id)).filter(Boolean);
+    repairState.selection = results.map(c => c.card_id);
+    matches.replaceChildren();
+    if (!results.length) {
+      matches.append(h("div", {className:"collection-empty"}, collectionIcon(term ? "search" : "check"),
+        h("h3", {}, term ? "No matching cards" : "No scans waiting"),
+        centerText(term ? "Try the box name or card ID." : "Search above to replace one side of a card.")));
+    }
+    const more = start => {
+      for (const card of results.slice(start, start + 30)) {
+        const name = nice(card.player) || card.card_id;
+        const context = [card.player && card.card_id, reasons.get(card.card_id) || "Compare or replace a scan"];
+        matches.append(h("button", {className:"change-row", type:"button", onclick:() => showRepair(card.card_id)},
+          card.front_file ? h("img", {alt:"", src:imageUrl(card,"front",128), loading:"lazy"}) : collectionIcon("scan"),
+          h("span", {className:"change-copy"}, h("strong", {}, name),
+            h("small", {}, context.filter(Boolean).join(" · "))), collectionIcon("next")));
+      }
+      if (start + 30 < results.length) {
+        const next = centerButton("Show more", () => { next.remove(); more(start + 30); });
+        matches.append(next);
+      }
+    };
+    more(0);
+  };
+  field.oninput = list;
+  repairBody.replaceChildren(field, centerText("Compare both sides, exchange scans within one load or replace a single photo."), matches);
+  list();
+}
+
+function repairFace(entry, side, options = {}) {
+  const {source = entry, replacement = "", compact = false, proposed = false} = options;
+  const card = centerCards().get(source.card_id), angle = replacement ? 0 : source[side + "_rotation"] || 0;
+  const label = nice(side), title = label + " · " + entry.card_id;
+  const name = replacement ? "New photo" : nice(source[side + "_name"]);
+  const src = replacement || (card?.[side + "_file"] && imageUrl(card,side,compact ? 260 : 960));
+  const changed = !!replacement || source !== entry;
+  const face = src ? h("button", {type:"button", className:"repair-face", ariaLabel:"Enlarge " + title,
+    onclick:() => openLightbox(replacement || imageUrl(card,side), title, "", "", angle)},
+    h("img", {alt:title, className:angle % 180 ? "sideways" : "", style:"rotate:" + angle + "deg", src})) :
+    h("div", {className:"repair-face"}, "No " + side);
+  const figure = h("figure", {className:changed ? "changed-face" : ""}, face,
+    h("figcaption", {}, h("b", {}, label), name && h("span", {}, name),
+      proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
+  if (!compact && !proposed) {
+    const serial = repairState.version;
+    const replace = camera => chooseRepairPhoto(async file => {
+      if (serial !== repairState.version || !repairDialog.open) return;
+      if (file.size > 37000000) return collectionNote("repair-note", "Choose a photo under 37 MB.");
+      try {
+        const photo = await readPhoto(file);
+        if (serial === repairState.version && repairDialog.open) previewRepair(entry, side, null, photo);
+      } catch (error) { collectionNote("repair-note",error.message); }
+    }, camera);
+    const mobile = window.matchMedia?.("(pointer: coarse)")?.matches;
+    figure.append(h("div", {className:"repair-controls"},
+      mobile && centerButton("Retake " + side, () => replace(true)),
+      centerButton(mobile ? "Choose photo" : (src ? "Replace " : "Add ") + side, () => replace(false))));
+  }
+  return figure;
+}
+function repairNav(cardId) {
+  const ids = repairState.selection, index = ids.indexOf(cardId);
+  const nav = h("div", {className:"repair-nav"}, centerButton("All scans", () => openRepairs()));
+  if (index >= 0 && ids.length > 1) {
+    const prev = centerButton("Previous", () => showRepair(ids[index-1]));
+    const next = centerButton("Next", () => showRepair(ids[index+1]));
+    prev.disabled = !index;
+    next.disabled = index + 1 === ids.length;
+    nav.append(prev, h("small", {}, (index+1) + " of " + ids.length), next);
+  }
+  return nav;
+}
+function repairHeadline(entry) {
+  return h("div", {className:"repair-heading"}, h("h3", {}, entry.card_id),
+    h("span", {}, "Card " + entry.place + " of " + entry.total + " in load"));
+}
+function repairIdentityButton(id, multiple = false) {
+  const item = identityQueue().items.find(i => i.card_id === id);
+  if (!item) return null;
+  return centerButton(multiple ? "Review " + id : "Review identity", () => {
+    repairDialog.close();
+    openIdentities(item.status === "later" ? "later" : "active", id);
+  });
+}
+async function showRepair(cardId, around = "") {
+  const version = repairPage("Scan repair");
+  const nav = repairNav(cardId);
+  repairBody.replaceChildren(nav, centerText("Loading scans…"));
+  try {
+    const data = await api("/api/repairs?card_id=" + encodeURIComponent(cardId) +
+      (around ? "&around=" + encodeURIComponent(around) : ""));
+    if (!repairDialog.open || version !== repairState.version) return;
+    const entry = data.card;
+    const issues = data.issues.slice().sort((a,b) => Number(b.code === "pair") - Number(a.code === "pair"));
+    const identity = repairIdentityButton(cardId);
+    repairBody.replaceChildren(nav, repairHeadline(entry),
+      h("div", {className:"repair-pair"}, repairFace(entry,"front"), repairFace(entry,"back")));
+    if (issues.length) repairBody.append(captureIssues(issues));
+    if (entry.manual) repairBody.append(centerText("Your manually saved identity will be kept."));
+    if (identity) repairBody.append(h("div", {className:"repair-controls"}, identity));
+    if (data.neighbors.length) {
+      const header = h("div", {className:"repair-heading"}, h("h3", {}, "Nearby scans"),
+        h("div", {className:"repair-controls"},
+          data.previous && centerButton("Earlier", () => showRepair(cardId, data.previous)),
+          data.next && centerButton("Later", () => showRepair(cardId, data.next))));
+      repairBody.append(header, centerText("Compare names and numbers with both physical cards. Tap any image to enlarge it."));
+      const grid = h("div", {className:"neighbor-grid"});
+      const cards = centerCards();
+      for (const other of data.neighbors) {
+        const actions = h("div", {className:"repair-controls"});
+        for (const side of ["front","back"]) {
+          const change = centerButton("Exchange " + side + "s", () => previewRepair(entry, side, other));
+          change.disabled = !cards.get(cardId)?.[side + "_file"] || !cards.get(other.card_id)?.[side + "_file"];
+          actions.append(change);
+        }
+        grid.append(h("section", {className:"neighbor"}, h("strong", {}, other.card_id + " · " + other.place),
+          h("div", {className:"repair-pair"}, repairFace(other,"front",{compact:true}),
+            repairFace(other,"back",{compact:true})), actions));
+      }
+      repairBody.append(grid);
+      if (around) header.scrollIntoView({block:"start"});
+    }
+  } catch (error) {
+    if (version === repairState.version)
+      repairBody.replaceChildren(nav, centerText(error.message), centerButton("Reload", () => showRepair(cardId)));
+  }
+}
+async function previewRepair(entry, side, other, photo) {
+  const version = repairPage("Preview repair");
+  const change = {card_id:entry.card_id, version:entry.version, side,
+    ...(other ? {other_id:other.card_id, other_version:other.version} : {photo})};
+  const back = centerButton("Back to scans", () => showRepair(entry.card_id));
+  repairBody.replaceChildren(back, centerText("Checking the proposed scans…"));
+  try {
+    const result = await api("/api/repairs/preview", change);
+    if (version !== repairState.version || !repairDialog.open) return;
+    const label = other ? "Exchange " + side + "s" : "Replace " + side;
+    const proposed = h("div", {className:"proposed" + (other ? " exchange" : "")});
+    for (const target of [entry,other].filter(Boolean)) {
+      const source = target === entry ? other : entry;
+      const section = h("section", {}, h("h3", {}, target.card_id),
+        h("div", {className:"repair-pair"}, ["front","back"].map(face =>
+          repairFace(target,face,{proposed:true, ...(face === side ? (source ? {source} :
+            {replacement:"data:image/jpeg;base64," + result.thumbnail}) : {})}))));
+      const issues = result.checks.find(i => i.card_id === target.card_id).issues;
+      if (issues.length) section.append(captureIssues(issues));
+      if (target.manual) section.append(centerText("Your manual identity and prices will be kept."));
+      proposed.append(section);
+    }
+    const save = centerButton(label, () => applyRepair(change, result.preview), "primary");
+    const box = h("input", {type:"checkbox", onchange:() => { save.disabled = !box.checked; }});
+    save.disabled = true;
+    repairBody.replaceChildren(back, h("h3", {}, "After the repair"), proposed,
+      centerText("Only the highlighted scans will change. We’ll remeasure the cards and prepare new identity suggestions. You can undo this in Activity."),
+      h("label", {className:"verify-repair"}, box, other ? "I checked both pairs against the physical cards." :
+        "I checked the replacement against the physical card."),
+      h("div", {className:"repair-controls"}, save));
+  } catch (error) {
+    if (version === repairState.version) repairBody.replaceChildren(back, centerText(error.message));
+  }
+}
+async function applyRepair(change, preview) {
+  if (repairState.writing) return;
+  repairState.writing = $("repair-close").disabled = true;
+  for (const el of repairBody.querySelectorAll("button,input")) el.disabled = true;
+  collectionNote("repair-note","Saving scans and checking measurements…");
+  const id = change.card_id;
+  let receipt;
+  try {
+    receipt = await api("/api/repairs/apply", {...change, preview, verified:true});
+    lastSidesKey = lastLoupeKey = "";
+    inspectCache = {};
+    await refresh();
+    if (selected && !cardEdits.has(selected)) fillDetail(true);
+    repairPage("Scan repair");
+    const undo = centerButton("Undo repair", async () => {
+      if (repairState.writing) return;
+      repairState.writing = $("repair-close").disabled = true;
+      undo.disabled = true;
+      collectionNote("repair-note","Restoring the original scans…");
+      try {
+        await reverseChange(receipt.activity_id);
+        await showRepair(id);
+        collectionNote("repair-note","Repair undone. Original scans and details restored.");
+      } catch (error) { collectionNote("repair-note",error.message); }
+      finally { repairState.writing = $("repair-close").disabled = false; }
+    });
+    const again = centerButton("Check scans", () => showRepair(id));
+    const index = repairState.selection.indexOf(id);
+    const next = index >= 0 && repairState.selection.slice(index + 1).find(cid => !receipt.card_ids.includes(cid));
+    repairBody.replaceChildren(h("div", {className:"collection-empty"}, collectionIcon("check"),
+      h("h3", {}, "Scans saved and remeasured"), centerText(receipt.card_ids.join(" · ")),
+      !!receipt.manual.length && centerText("Manually entered identities were kept."),
+      !!receipt.needs_read.length && centerText("A fresh read is still needed. Open Identify cards to read the new scans."),
+      h("div", {className:"repair-controls"},
+        receipt.card_ids.map(cid => repairIdentityButton(cid, receipt.card_ids.length > 1)).filter(Boolean), again, undo),
+      next && centerButton("Next scan", () => showRepair(next), "primary")));
+  } catch (error) {
+    collectionNote("repair-note", (receipt ? "Saved. Reload to see the repair. " : "") + error.message);
+    repairBody.append(centerButton("Reload", async () => {
+      try { await refresh(); await showRepair(id); } catch (e) { collectionNote("repair-note",e.message); }
+    }));
+  } finally { repairState.writing = $("repair-close").disabled = false; }
+}
+$("tool-repairs").onclick = () => openRepairs();
+$("repair-card").onclick = () => openRepairs(selected);
+$("repair-close").onclick = () => repairDialog.close();
+repairDialog.oncancel = event => { if (repairState.writing) event.preventDefault(); };
+repairDialog.onclose = () => { ++repairState.version; repairBody.replaceChildren(); };
