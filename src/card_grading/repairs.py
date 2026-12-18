@@ -74,7 +74,7 @@ def _version(library, row, records) -> str:
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
 
-def _describe(app, row, records, places):
+def describe(app, row, records, places):
     draft = identity_drafts.current(app.library, row, records)
     reading = identity_review._reading(row, draft)
     place, total = places[row["card_id"]]
@@ -117,14 +117,14 @@ def detail(app, card_id, around="") -> dict:
         row = _original(rows, _safe_card_id(card_id))
         places = load_places(rows)
         records = identity_drafts.records(app.library)
-        focus = _describe(app, row, records, places)
+        focus = describe(app, row, records, places)
         load = [r for r in rows if _load(r) == _load(row) and duplicates.original(r)]
         load.sort(key=lambda r: places[r["card_id"]][0])
         center = next((i for i, r in enumerate(load) if r["card_id"] == (around or row["card_id"])), None)
         if center is None:
             raise ApiError("Choose a card in this feeder load.")
         start, end = max(0, center - 2), min(len(load), center + 3)
-        neighbors = [_describe(app, r, records, places) for r in load[start:end] if r is not row]
+        neighbors = [describe(app, r, records, places) for r in load[start:end] if r is not row]
         images = {side: _image(_bytes(app.library, row, side)) for side in SIDES}
         issues = capture_quality.inspect_pair(app.library, images, {}, [], second=True)
         # The original uncropped page can reveal problems lost when looking at the saved JPEG.

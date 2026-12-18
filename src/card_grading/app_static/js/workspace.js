@@ -42,12 +42,12 @@ function sessionLaunch(list) {
       "One card at a time. Your place is saved.")), actions) : "");
 }
 
-async function changeSession(action, cardIds) {
+async function changeSession(action, cardIds, cleanupVersion) {
   if (centerState.busy) return;
   centerState.busy = true;
   const before = state.rescan_session, version = centerState.version;
   try {
-    const data = await api("/api/rescans/session", {action, version:before?.version, card_ids:cardIds});
+    const data = await api("/api/rescans/session", {action, version:before?.version, card_ids:cardIds, cleanup_version:cleanupVersion});
     state.rescan_session = data.session;
     if (preparedRescan?.step && preparedRescan.step !== data.session?.step && !photos.length) clearPreparedRescan();
     await refresh();

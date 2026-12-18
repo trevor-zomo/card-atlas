@@ -15,6 +15,7 @@ function renderHome() {
       "Add a photo or scan to inspect a card’s corners and centering. As you build your collection, you’ll see its value, sets and grading decisions here.",
       "Add your first card");
     host.replaceChildren(...(state.home ? [homeSource(), first] : [first]));
+    if (state.home?.cleanup?.active) host.append(centerButton("Finish cleanup", openCleanup));
     if (state.activity?.cursor) host.append(centerButton("Recover deleted cards", () => openActivity("", "", true)));
 
     return;
@@ -207,6 +208,7 @@ function homeTasks() {
 }
 
 function homeTask(task) {
+  if (task.kind === "cleanup") return cleanupTaskInfo(state.home.cleanup);
   const n = task.count, current = state.rescan_session;
   const names = {
     session: ["Rescan in progress", "Resume session", current?.current?.message, "scan"],
@@ -232,6 +234,7 @@ function homeTask(task) {
 
 function beginTask(task) {
   switch (task.kind) {
+  case "cleanup": return openCleanup();
   case "session": return openCenter("session");
   case "matches": return openCenter("matches");
   case "suggested": case "waiting": case "review": case "later":
@@ -247,7 +250,7 @@ function beginTask(task) {
 }
 
 function continuation() {
-  const tasks = homeTasks(), cards = centerCards();
+  const tasks = withCleanup(homeTasks()), cards = centerCards();
   const lead = tasks.shift() || {kind:"clear", count:0}, info = homeTask(lead);
   const card = cards.get(lead.card_id), session = lead.kind === "session" ? state.rescan_session : null;
   const batch = card?.batch || state.home.batch;

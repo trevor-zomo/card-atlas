@@ -167,6 +167,7 @@ function renderConnection() {
     : "Connection lost. You’re seeing the last saved library. We’ll keep trying.";
   $("reconnect").textContent = signInPaused ? "Sign in" : "Retry";
   gateIntake();
+  refreshCleanup();
 }
 
 // A successful jobs poll alone cannot recover the library if the previous state request failed.

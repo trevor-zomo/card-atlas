@@ -14,7 +14,7 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, duplicates, measurement_review, rescan_center
+from card_grading import catalogue, cleanup, duplicates, measurement_review, rescan_center
 from card_grading.app_cards import card_view, finest_scans
 from card_grading.app_settings import SCAN_LANE, ApiError, read_catalogue
 
@@ -135,6 +135,8 @@ def update(app, options: dict) -> dict:
         if action == "start":
             if session and session["step"]:
                 raise ApiError("A session is already in progress. Resume it first.", HTTPStatus.CONFLICT)
+            if "cleanup_version" in options:
+                cleanup.require_rescan(app, rows, options["cleanup_version"], options.get("card_ids"))
             session = _start(app, rows, options.get("card_ids"))
         else:
             shown = _view(app.library, rows, session) if session else None

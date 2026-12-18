@@ -368,6 +368,7 @@
   <div class="view" id="view-tools" hidden>
     <div class="toolwrap">
       <div class="review-actions" id="tool-review" hidden>
+        <button type="button" id="tool-cleanup" hidden>Guided cleanup</button>
         <button type="button" id="tool-identities">Identify cards</button>
         <button type="button" id="tool-center">Rescan Center</button>
         <button type="button" id="tool-repairs" hidden>Scan repair</button>
@@ -714,6 +715,12 @@
   <div class="collection-scroll" id="activity-body"></div>
   <div id="history-note" class="collection-note" role="status" hidden></div>
 </dialog>
+<dialog id="cleanup-dialog" class="collection-dialog" aria-labelledby="cleanup-title">
+  <header><h2 id="cleanup-title">Guided cleanup</h2><button type="button" id="cleanup-close">Pause</button></header>
+  <div class="collection-scroll" id="cleanup-body"></div>
+  <div id="cleanup-note" class="collection-note" role="status" hidden></div>
+  <footer id="cleanup-actions"></footer>
+</dialog>
 <dialog id="repair-dialog" class="collection-dialog" aria-labelledby="repair-title">
   <header><h2 id="repair-title">Scan repair</h2><button type="button" id="repair-close">Done</button></header>
   <div class="collection-scroll" id="repair-body"></div>
@@ -903,6 +910,7 @@
 <script src="/static/js/identities.js"></script>
 <script src="/static/js/activity.js"></script>
 <script src="/static/js/repairs.js"></script>
+<script src="/static/js/cleanup.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

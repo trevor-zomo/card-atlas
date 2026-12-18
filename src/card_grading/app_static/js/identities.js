@@ -1,7 +1,7 @@
 // Only an explicit confirmation changes a card. Loading, searching and reading create no inventory entries.
 const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
-  choices:[], timer:null, readJob:null, library:null, checkedPair:false};
+  choices:[], timer:null, readJob:null, library:null, checkedPair:false, only:""};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + (state.home?.source?.key || state.library);
 function lastIdentity() {
@@ -36,6 +36,7 @@ function identityMessage(message = "") {
   $("identity-message").hidden = !message;
 }
 function identityItems(boxOnly = false) {
+  if (idReview.only) return identityQueue().items.filter(i => i.card_id === idReview.only);
   const cards = centerCards();
   return identityQueue().items.filter(item => (!idReview.box || cards.get(item.card_id)?.batch === idReview.box) &&
     (boxOnly || (idReview.filter === "active" ? item.status !== "later" :
@@ -97,11 +98,15 @@ function refreshIdentities() {
     identityMessage("This card changed. Reload before confirming.");
     return;
   }
+  if (idReview.only && !current) return identityDialog.close();
   if (!current || (idReview.data && current.version !== idReview.data.version)) showIdentity(current?.card_id);
   else identityFilters();
 }
 
 function openIdentities(filter = "", preferred = "") {
+  idReview.only = cleanupDialog.open ? preferred : "";
+  for (const id of ["identity-filters","identity-progress","identity-nav"]) $(id).hidden = !!idReview.only;
+  $("identity-close").textContent = idReview.only ? "Back to cleanup" : "Done";
   if (idReview.library !== identityKey())
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity()});
   if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
@@ -146,7 +151,7 @@ async function showIdentity(preferred = "") {
     return;
   }
   const card = centerCards().get(item.card_id);
-  store(identityKey(), item.card_id);
+  if (!idReview.only) store(identityKey(), item.card_id);
   const index = items.indexOf(item);
   const prev = centerButton("Previous", () => moveIdentity(-1)), next = centerButton("Next", () => moveIdentity(1));
   prev.disabled = !index;
@@ -325,6 +330,11 @@ async function identityDecision(action, fields) {
       (result.price ? " · " + money(result.price) : " · No local price") :
       action === "later" ? "Saved for later." : "Returned to the review list.";
     idReview.writing = false;
+    if (idReview.only) {
+      identityDialog.close();
+      cleanupReceipt(message, result.activity_id);
+      return;
+    }
     identityMessage(message);
     if (result.activity_id) {
       const undo = centerButton("Undo", async () => {
@@ -380,6 +390,7 @@ identityDialog.onkeydown = event => {
   event.preventDefault();
 };
 identityDialog.onclose = () => {
+  idReview.only = "";
   ++idReview.serial;
   clearTimeout(idReview.timer);
   idReview.data = null;

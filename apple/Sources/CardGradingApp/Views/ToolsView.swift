@@ -56,7 +56,10 @@ struct ToolsView: View {
                             Text("Library history and scans").font(.heading)
                             Text("Undo edits, recover deleted cards or check the two sides of a scan.")
                                 .font(.note).foregroundStyle(AppColors.muted)
-                            HStack {
+                            FlowLayout(spacing: 8) {
+                                if let pass = store.state.home?.cleanup {
+                                    Button(pass.action, systemImage: "checklist") { collectionPage = .cleanup }
+                                }
                                 Button("Activity", systemImage: "clock.arrow.circlepath") { collectionPage = .history() }
                                 if store.state.scanRepairs != nil && !store.state.cards.isEmpty {
                                     Button("Scan repair", systemImage: "viewfinder") { collectionPage = .repairs() }

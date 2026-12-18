@@ -42,6 +42,7 @@ function renderCenterEntry() {
   if (centerDialog.open) renderCenterTabs(centerState.page);
   if (centerDialog.open && !centerState.busy && centerState.page === "pull") drawPullList();
   if (centerDialog.open && !centerState.busy && centerState.page === "session") drawSession();
+  refreshCleanup();
   refreshIdentities();
 }
 function renderCopyLinks(card, actions) {
@@ -107,6 +108,7 @@ function openCenter(page = "pull") {
 function centerDetail(card, edit = false) {
   const scroll = centerContent.scrollTop, page = centerState.page;
   centerDialog.close();
+  if (cleanupDialog.open) cleanupDialog.close();
   centerState.returnTo = page === "pull" ? () => openCenter("pull") : page === "history" ? () => openRun(centerState.run)
     : page === "session" || state.rescan_session?.current?.scan_id === card.card_id ? () => openCenter("session")
     : () => openCenter("matches");

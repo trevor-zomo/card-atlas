@@ -28,7 +28,10 @@ struct ScanRepairView: View {
         let preview: RepairPreview
     }
 
-    init(cardID: String?, kind: String?) {
+    private let cleanup: CleanupReview?
+
+    init(cardID: String?, kind: String?, cleanup: CleanupReview? = nil) {
+        self.cleanup = cleanup
         _focus = State(initialValue: cardID)
         _kind = State(initialValue: kind)
     }
@@ -43,7 +46,8 @@ struct ScanRepairView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            CollectionHeader(title: proposal == nil ? "Scan repair" : "Preview repair", saving: saving)
+            CollectionHeader(title: proposal == nil ? "Scan repair" : "Preview repair",
+                             closeTitle: cleanup == nil ? "Done" : "Back to cleanup", saving: saving)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
@@ -60,7 +64,7 @@ struct ScanRepairView: View {
                         if let saved { finished(saved) }
                         else if let proposal { preview(proposal) }
                         else if focus != nil {
-                            navigation
+                            if cleanup == nil { navigation }
                             if let detail { comparison(detail, proxy: proxy) }
                         } else { list }
                         if loading { ProgressView("Checking scans…").frame(maxWidth: .infinity) }
@@ -273,7 +277,7 @@ struct ScanRepairView: View {
     }
 
     @ViewBuilder private func reviewIdentity(_ id: String, multiple: Bool = false) -> some View {
-        if let item = store.state.identityQueue?.items.first(where: { $0.id == id }) {
+        if cleanup == nil, let item = store.state.identityQueue?.items.first(where: { $0.id == id }) {
             Button(multiple ? "Review \(id)" : "Review identity") {
                 page = .identity(kind: item.status == .later ? "later" : nil, cardID: id)
             }.buttonStyle(.tonal(.accent))
@@ -350,8 +354,9 @@ struct ScanRepairView: View {
             do {
                 let result = try await client.dismissQualityReminder(card)
                 guard source == store.collectionSource else { return }
-                saved = result
                 await store.refresh()
+                guard source == store.collectionSource else { return }
+                finish(result)
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -363,10 +368,18 @@ struct ScanRepairView: View {
         Task {
             defer { saving = false }
             do {
-                saved = try await store.repairScans(proposal.request, preview: proposal.preview, verified: true)
+                let result = try await store.repairScans(proposal.request, preview: proposal.preview, verified: true)
                 self.proposal = nil
+                finish(result)
             } catch { self.error = error.localizedDescription }
         }
+    }
+
+    private func finish(_ result: RepairResult) {
+        guard let cleanup else { saved = result; return }
+        let note = result.reviewed == true ? "Reminder dismissed." :
+            result.needsRead.isEmpty ? "Scans saved and remeasured." : "Scans saved. Check the new scans in Identify cards."
+        cleanup.complete(note, result.activityID)
     }
 
     private func undo(_ result: RepairResult) {
@@ -385,7 +398,7 @@ struct ScanRepairView: View {
     }
 }
 
-private struct RepairFaceView: View {
+struct RepairFaceView: View {
     @EnvironmentObject private var store: AppStore
     let scan: RepairScan
     let side: RepairSide
@@ -393,6 +406,7 @@ private struct RepairFaceView: View {
     var photo: Data?
     var caption: String?
     var highlighted = false
+    var showReadAs = false
     @State private var zoom = false
     private var path: String {
         scan.path(side, fallback: store.card(withId: scan.id))
@@ -401,7 +415,8 @@ private struct RepairFaceView: View {
     private var label: String { side == .front ? "Front" : "Back" }
     private var name: String {
         if photo != nil { return "New photo" }
-        return CardLogic.nice(side == .front ? scan.frontName : scan.backName)
+        let value = CardLogic.nice(side == .front ? scan.frontName : scan.backName)
+        return showReadAs && !value.isEmpty ? "Read as \(value)" : value
     }
 
     var body: some View {

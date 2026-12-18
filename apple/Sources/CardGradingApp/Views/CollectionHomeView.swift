@@ -3,7 +3,14 @@ import SwiftUI
 
 private struct NextWork {
     let title, action, hint, symbol: String
-    init(_ task: LibraryHome.Action?, session: RescanSession?, resume: Bool) {
+    init(_ task: LibraryHome.Action?, session: RescanSession?, resume: Bool, cleanup: CleanupPass?) {
+        if task?.kind == "cleanup", let cleanup {
+            title = cleanup.title
+            action = cleanup.action
+            hint = cleanup.summary
+            symbol = "checklist"
+            return
+        }
         let n = task?.count ?? 0
         func count(_ noun: String, _ plural: String? = nil) -> String {
             "\(n.formatted()) \(n == 1 ? noun : plural ?? noun + "s")"
@@ -105,6 +112,9 @@ struct CollectionHomeView: View {
                     recent
                 }
             } else if let activity = store.state.recentActivity, activity.cursor > 0 {
+                if home.cleanup?.active == true {
+                    Button("Finish cleanup") { page = .cleanup }.buttonStyle(.tonal(.accent))
+                }
                 Button("Recover deleted cards", systemImage: "trash") { page = .history(deleted: true) }
                     .buttonStyle(.tonal(.accent))
             }
@@ -135,7 +145,8 @@ struct CollectionHomeView: View {
     private var continuation: some View {
         let tasks = store.homeActions
         let lead = tasks.first
-        let info = NextWork(lead, session: store.state.rescanSession, resume: lead?.cardID == store.resumedIdentityID)
+        let info = NextWork(lead, session: store.state.rescanSession, resume: lead?.cardID == store.resumedIdentityID,
+                            cleanup: home.cleanup)
         let card = lead.flatMap { store.card(withId: $0.cardID) }
         let batch = card?.batch ?? home.batch
         return SectionCard(spacing: 15) {
@@ -171,7 +182,7 @@ struct CollectionHomeView: View {
             if tasks.count > 1 {
                 VStack(spacing: 0) {
                     ForEach(Array(tasks.dropFirst())) { task in
-                        let item = NextWork(task, session: store.state.rescanSession, resume: false)
+                        let item = NextWork(task, session: store.state.rescanSession, resume: false, cleanup: home.cleanup)
                         Button { start(task) } label: {
                             HStack(spacing: 9) {
                                 Image(systemName: item.symbol).frame(width: 19).foregroundStyle(AppColors.accent)
@@ -244,6 +255,7 @@ struct CollectionHomeView: View {
         problem = nil
         guard let task else { store.selectedTab = .scan; return }
         switch task.kind {
+        case "cleanup": page = .cleanup
         case "session": page = .rescan(.session)
         case "matches": page = .rescan(.matches)
         case "pairs": page = .repairs(cardID: task.cardID, kind: "pair")

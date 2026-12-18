@@ -1143,6 +1143,16 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
     assert result["scan"]["check_before_add"]
 
 
+def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_path):
+    report = _load_page(server, tmp_path, "--cleanup")
+    assert not report["errors"], report["errors"]
+    result = report["cleanup"]
+    assert result["actions"] == [dict(action="start", version="first"), dict(action="skip", version="started"),
+                                 dict(action="revisit", version="saved")]
+    assert result["protected"] and result["returned"]
+    assert result["saved"] == "box01-0002" and result["revisited"] == "box01-0001"
+
+
 def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
     report = _load_page(server, tmp_path, "--collection")
     assert not report["errors"], report["errors"]

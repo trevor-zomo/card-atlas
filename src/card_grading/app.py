@@ -317,7 +317,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         session = guided.view(self.library, rows)
         checks = repairs.queue(rows, identities)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
-        home["cleanup"] = cleanup.view(self.library, rows, identities, checks, records)
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
         return {

@@ -38,6 +38,7 @@ struct LibraryToast: View {
 
 enum CollectionPage: Hashable, Identifiable, View {
     case history(cardID: String? = nil, change: String? = nil, deleted: Bool = false)
+    case cleanup
     case repairs(cardID: String? = nil, kind: String? = nil)
     case identity(kind: String? = nil, cardID: String? = nil)
     case rescan(RescanPage)
@@ -48,6 +49,8 @@ enum CollectionPage: Hashable, Identifiable, View {
         switch self {
         case .history(let cardID, let change, let deleted):
             ActivityHistoryView(cardID: cardID, change: change, deleted: deleted)
+        case .cleanup:
+            CleanupView()
         case .repairs(let cardID, let kind):
             ScanRepairView(cardID: cardID, kind: kind)
         case .identity(let kind, let id):

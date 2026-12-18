@@ -529,14 +529,24 @@ public struct APIClient: Sendable {
     }
 
     @discardableResult
-    public func changeSession(_ action: RescanAction, version: String? = nil, cardIDs: [String] = []) async throws -> RescanSession? {
+    public func changeSession(_ action: RescanAction, version: String? = nil, cardIDs: [String] = [],
+                              cleanupVersion: String? = nil) async throws -> RescanSession? {
         struct Result: Decodable { let session: RescanSession? }
         var payload: [String: Any] = ["action": action.rawValue]
-        if action == .start { payload["card_ids"] = cardIDs }
-        else { payload["version"] = version }
+        if action == .start {
+            payload["card_ids"] = cardIDs
+            payload["cleanup_version"] = cleanupVersion
+        } else { payload["version"] = version }
         let result: Result = try await sendJSON(path: "/api/rescans/session", method: "POST",
                                                 bodyDict: payload, timeout: 90)
         return result.session
+    }
+
+    public func changeCleanup(_ action: CleanupAction, version: String) async throws -> CleanupPass {
+        struct Reply: Decodable { let cleanup: CleanupPass }
+        let reply: Reply = try await sendJSON(path: "/api/cleanup", method: "POST",
+                                               bodyDict: ["action": action.rawValue, "version": version])
+        return reply.cleanup
     }
 
     public func comparisonHalfTurns(scan: String, original: String) async throws -> Set<String> {

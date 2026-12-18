@@ -22,8 +22,21 @@ public struct LibraryHome: Codable, Sendable, Equatable {
     public let boxes: [Box]
     public let batch: String
     public let recent: [String]
+    public var cleanup: CleanupPass?
 
     public func actions(resuming cardID: String?, queue: IdentityQueue?) -> [Action] {
+        var result = orderedActions(resuming: cardID, queue: queue)
+        guard let cleanup, cleanup.active || cleanup.total > 0 else { return result }
+        result.removeAll { ["review", "pairs", "urgent"].contains($0.kind) }
+        let leading = result.first.map {
+            ["session", "matches"].contains($0.kind) || (!cleanup.active && $0.cardID == cardID)
+        } ?? false
+        let action = Action(kind: "cleanup", count: cleanup.remaining, cardID: cleanup.current?.cardID ?? "")
+        result.insert(action, at: leading ? 1 : 0)
+        return result
+    }
+
+    private func orderedActions(resuming cardID: String?, queue: IdentityQueue?) -> [Action] {
         guard let cardID, !cardID.isEmpty, let lead = tasks.first, !["matches", "session"].contains(lead.kind),
               let card = queue?.items.first(where: { $0.cardID == cardID }), card.status != .later else { return tasks }
         let kind = card.checkPair == true ? "pairs" : card.status.rawValue
@@ -120,7 +133,7 @@ public struct RepairItem: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey { case kind, reason, cardID = "card_id" }
 }
 
-public struct RepairScan: Decodable, Sendable, Identifiable {
+public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public var id: String { cardID }
     public let cardID, version, frontName, backName, number, warning: String
     public let frontFile, backFile, imageRevision: String?

@@ -95,7 +95,7 @@ function repairQueue(kind) {
 function openRepairs(cardId = "", kind = "") {
   if (repairState.writing) return;
   repairState.kind = kind;
-  repairState.selection = repairQueue(kind).map(i => i.card_id);
+  repairState.selection = cleanupDialog.open && cardId ? [cardId] : repairQueue(kind).map(i => i.card_id);
   if (!repairDialog.open) repairDialog.showModal();
   if (cardId) return showRepair(cardId);
   repairList();
@@ -162,9 +162,9 @@ function repairFace(entry, side, options = {}) {
     h("img", {alt:title, className:angle % 180 ? "sideways" : "", style:"rotate:" + angle + "deg", src})) :
     h("div", {className:"repair-face"}, "No " + side);
   const figure = h("figure", {className:changed ? "changed-face" : ""}, face,
-    h("figcaption", {}, h("b", {}, label), name && h("span", {}, name),
+    h("figcaption", {}, h("b", {}, label), name && h("span", {}, options.readOnly ? "Read as " + name : name),
       proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
-  if (!compact && !proposed) {
+  if (!compact && !proposed && !options.readOnly) {
     const serial = repairState.version;
     const replace = camera => chooseRepairPhoto(async file => {
       if (serial !== repairState.version || !repairDialog.open) return;
@@ -182,6 +182,7 @@ function repairFace(entry, side, options = {}) {
   return figure;
 }
 function repairNav(cardId) {
+  if (cleanupDialog.open) return centerButton("Back to cleanup", () => repairDialog.close());
   const ids = repairState.selection, index = ids.indexOf(cardId);
   const nav = h("div", {className:"repair-nav"}, centerButton("All scans", () => openRepairs()));
   if (index >= 0 && ids.length > 1) {
@@ -302,6 +303,13 @@ async function applyRepair(change, preview, dismiss = false) {
     }
     await refresh();
     if (selected && !cardEdits.has(selected)) fillDetail(true);
+    if (cleanupDialog.open) {
+      repairDialog.close();
+      if (identityDialog.open && !idReview.editing) identityDialog.close();
+      cleanupReceipt(dismiss ? "Reminder dismissed." : "Repair saved. " +
+        (receipt.needs_read.length ? "Check the updated scans in Identify cards." : "Measurements updated."), receipt.activity_id);
+      return;
+    }
     repairPage("Scan repair");
     const undo = centerButton(dismiss ? "Undo dismissal" : "Undo repair", async () => {
       if (repairState.writing) return;

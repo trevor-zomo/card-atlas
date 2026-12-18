@@ -71,11 +71,13 @@ struct IdentityReviewView: View {
     @State private var page: CollectionPage?
     @State private var undoReceipt: String?
     @State private var undoCardID = ""
+    private let cleanup: CleanupReview?
     private let draft: CardEditDraft?
     private let onConfirm: ((IdentityFields) -> Void)?
 
-    init(kind: String? = nil, cardID: String? = nil, draft: CardEditDraft? = nil,
+    init(kind: String? = nil, cardID: String? = nil, cleanup: CleanupReview? = nil, draft: CardEditDraft? = nil,
          onConfirm: ((IdentityFields) -> Void)? = nil) {
+        self.cleanup = cleanup
         self.draft = draft
         self.onConfirm = onConfirm
         let view: ReviewList = switch kind {
@@ -98,6 +100,7 @@ struct IdentityReviewView: View {
         return queue.filter { lookup[$0.cardID] == box }
     }
     private var items: [IdentityItem] {
+        if let cleanup { return queue.filter { $0.cardID == cleanup.cardID } }
         if let draft { return queue.filter { $0.cardID == draft.card.id } }
         return scoped.filter(filter.includes)
     }
@@ -121,7 +124,10 @@ struct IdentityReviewView: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 0) {
-                if draft == nil { header }
+                if draft == nil && cleanup == nil { header }
+                #if os(macOS)
+                if cleanup != nil { CollectionHeader(title: "Identify card", closeTitle: "Back to cleanup", saving: busy) }
+                #endif
                 #if os(macOS)
                 if draft != nil {
                     HStack {
@@ -151,7 +157,7 @@ struct IdentityReviewView: View {
                     }.padding(.horizontal).padding(.vertical, 8)
                 }
                 content
-                if draft == nil, let current { navigation(current) }
+                if draft == nil && cleanup == nil, let current { navigation(current) }
             }
             .background(AppColors.pageBackground)
             .task(id: lookup) { await load(lookup) }
@@ -161,7 +167,12 @@ struct IdentityReviewView: View {
                 if selection.isEmpty { selection = store.resumedIdentityID }
                 if !queue.isEmpty && items.isEmpty { filter = .later }
             }
-            .sheet(item: $page) { $0 }
+            .sheet(item: $page) { page in
+                if let cleanup, case .repairs(let id, let kind) = page {
+                    ScanRepairView(cardID: id, kind: kind, cleanup: cleanup)
+                } else { page }
+            }
+            .interactiveDismissDisabled(busy)
             .onChange(of: filter) { _, _ in reset(); selection = "" }
             .onChange(of: box) { _, _ in reset(); selection = ""; filter = .active }
             .onChange(of: store.serverURLString) { _, _ in dismiss() }
@@ -177,7 +188,11 @@ struct IdentityReviewView: View {
             #if os(iOS)
             .navigationTitle(draft == nil ? "Identify cards" : "Review both scans")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(cleanup == nil ? "Done" : "Back to cleanup") { dismiss() }.disabled(busy)
+                }
+            }
             #endif
         }
         #if os(macOS)
@@ -256,7 +271,8 @@ struct IdentityReviewView: View {
             VStack(spacing: 16) {
                 Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(AppColors.accent)
                 Text(queue.isEmpty ? "All caught up" : "This list is clear").font(.heading)
-                if queue.isEmpty { Button("Done") { dismiss() }.buttonStyle(.primary) }
+                if cleanup != nil { Button("Back to cleanup") { dismiss() }.buttonStyle(.primary) }
+                else if queue.isEmpty { Button("Done") { dismiss() }.buttonStyle(.primary) }
                 else if scoped.contains(where: { $0.status == .later }) && filter != .later {
                     Button("Review set-aside cards") { filter = .later }.buttonStyle(.primary)
                 } else {
@@ -313,7 +329,7 @@ struct IdentityReviewView: View {
                     readerMenu(info.item.read ? "Read again" : "Read this card", cardID: info.item.cardID)
                 }
                 #if os(macOS)
-                Text("1–4 confirm · ← → move · E edit · L review later").font(.fine).foregroundStyle(AppColors.muted)
+                Text(cleanup == nil ? "1–4 confirm · ← → move · E edit · L review later" : "1–4 confirm · E edit").font(.fine).foregroundStyle(AppColors.muted)
                 #endif
             }
         }.disabled(busy)
@@ -349,7 +365,7 @@ struct IdentityReviewView: View {
             LabeledContent("Number") { TextField("Card number", text: fields.number) }
             LabeledContent("Player or title") { TextField("Player or title", text: fields.player) }
             FlowLayout(spacing: 8) {
-                Button(draft == nil ? "Save & continue" : "Confirm identity") { decide(.confirm(fields.wrappedValue)) }
+                Button(draft == nil && cleanup == nil ? "Save & continue" : "Confirm identity") { decide(.confirm(fields.wrappedValue)) }
                     .buttonStyle(.primary).disabled(!canConfirm)
                 Button("Cancel") { correction = nil }.buttonStyle(.tonal)
             }
@@ -420,7 +436,7 @@ struct IdentityReviewView: View {
                 problem = "The card changed. Reload it before confirming."
                 return
             }
-            store.rememberIdentity(requested.cardID)
+            if cleanup == nil { store.rememberIdentity(requested.cardID) }
             if detail == nil, let draft, draft.card.id == result.item.cardID {
                 correction = draft.identity(over: result.fields)
             }
@@ -449,6 +465,7 @@ struct IdentityReviewView: View {
     private func decide(_ decision: IdentityDecision) {
         guard canSave, let item = detail?.item, let client = store.client else { return }
         if case .confirm = decision, !canConfirm { return }
+        let source = store.collectionSource
         let checkedPair = checkedVersion == item.version
         let list = items
         let index = list.firstIndex(of: item) ?? 0
@@ -458,9 +475,11 @@ struct IdentityReviewView: View {
             defer { busy = false }
             do {
                 let saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
+                guard source == store.collectionSource else { return }
                 reset()
                 selection = next
                 await store.refresh()
+                guard source == store.collectionSource else { return }
                 undoCardID = item.cardID
                 undoReceipt = saved.activityID
                 switch decision {
@@ -476,6 +495,7 @@ struct IdentityReviewView: View {
                 case .resume: notice = "Returned to the review list."
                 case .stage: break
                 }
+                cleanup?.complete(notice, saved.activityID)
             } catch APIError.httpError(400, let message) {
                 notice = message
             } catch { problem = error.localizedDescription }

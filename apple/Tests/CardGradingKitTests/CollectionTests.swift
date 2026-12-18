@@ -62,6 +62,32 @@ struct CollectionTests {
         return try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
     }
 
+    @Test("Cleanup survives offline caching, groups checks and preserves a running rescan")
+    func cleanup() throws {
+        let json = """
+        {"active":true,"total":5,"skipped":1,"remaining":3,"added":2,"version":"pass",
+         "counts":{"pair":1,"identity":1,"rescan":1},
+         "current":{"card_id":"C","kind":"pair","reason":"Check the pair",
+            "scan":{"card_id":"C","front_file":"front.jpg","back_file":"back.jpg","front_name":"ONE",
+                    "back_name":"TWO","number":"54","version":"revision","front_rotation":0,"back_rotation":90,
+                    "manual":false,"place":3,"total":6,"warning":"Compare them"}}}
+        """
+        var library = try state()
+        library.home?.cleanup = try JSONDecoder().decode(CleanupPass.self, from: Data(json.utf8))
+        let cached = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(library))
+        let home = try #require(cached.home)
+        let pass = try #require(home.cleanup)
+        #expect(pass.current?.scan.backRotation == 90)
+        #expect(pass.summary == "1 flagged pair · 1 uncertain identity · 1 urgent rescan")
+        #expect(pass.title == "3 cards left in cleanup" && pass.offList == 1)
+        let actions = home.actions(resuming: "A", queue: cached.identityQueue)
+        #expect(actions.map(\.kind) == ["cleanup","suggested"] && actions.first?.cardID == "C")
+        var session = try state(extra: #"{"kind":"session","count":1,"card_id":"A"},"#)
+        session.home?.cleanup = pass
+        #expect(session.home?.actions(resuming: nil, queue: cached.identityQueue).first?.kind == "session")
+        #expect(try state().home?.cleanup == nil)
+    }
+
     @Test("Each library remembers the previous visit, without moving the baseline on every refresh")
     @MainActor func visits() throws {
         let suite = "CollectionVisit.\(UUID())"

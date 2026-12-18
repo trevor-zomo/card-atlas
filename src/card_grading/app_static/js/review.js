@@ -199,6 +199,7 @@ function prepareRescan(source, sessionCard, step) {
   centerState.returnTo = null;
   if ($("rescan-dialog").open) $("rescan-dialog").close();
   if ($("scan-center").open) $("scan-center").close();
+  if (cleanupDialog.open) cleanupDialog.close();
   if (selected) closeDetail();
   showTab("scan");
   chooseSource(source);

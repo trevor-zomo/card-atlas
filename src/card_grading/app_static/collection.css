@@ -202,3 +202,18 @@ button.repair-face { cursor:zoom-in; }
 .psa-form input:not([type=checkbox]), .psa-form select { width:100%; min-width:0; min-height:44px; font-size:16px; }
 .psa-form .psa-confirm { display:flex; align-items:center; gap:10px; min-height:44px; }
 .psa-confirm input { flex:none; width:19px; height:19px; accent-color:var(--accent-solid); }
+
+/* A cleanup pass shares the two-face viewer with Scan repair. */
+.cleanup-progress { display:grid; grid-template-columns:1fr auto; gap:8px; align-items:center; }
+.cleanup-progress span, .cleanup-card p { color:var(--muted); font-size:14px; }
+.cleanup-progress progress { width:100%; height:7px; grid-column:1 / -1; accent-color:var(--accent); }
+.cleanup-card p { margin:4px 0 0; overflow-wrap:anywhere; }
+.cleanup-reason { margin-bottom:0; font-size:16px; line-height:1.4; }
+#cleanup-body .repair-face { height:clamp(160px,30dvh,330px); }
+#cleanup-actions { justify-content:flex-start; }
+#cleanup-actions button { min-height:44px; }
+#cleanup-actions button:last-child:not(:first-child) { margin-left:auto; }
+@media (max-width:540px) {
+  #cleanup-actions button { flex:1 1 auto; }
+  #cleanup-actions .primary { flex-basis:100%; }
+}

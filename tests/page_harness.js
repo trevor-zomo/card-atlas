@@ -280,6 +280,61 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('selected = null; showCards("")');
     page.fetch = ordinary;
   }
+  if (flags.includes("--cleanup") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.cleanup = {actions:[]}, ordinary = page.fetch;
+    for (const name of ["cleanup-dialog","identity-review","repair-dialog"]) {
+      const dialog = getElementById(name);
+      dialog.showModal = () => { dialog.open = true; };
+      dialog.close = () => { dialog.open = false; dialog.onclose(); };
+    }
+    const [one,two] = state.cards;
+    const current = (card,kind) => ({card_id:card.card_id,kind,reason:"Review",scan:{...card,back_rotation:90}});
+    const pair = current(one,"pair"), identity = current(two,"identity");
+    const pass = state.home.cleanup = {active:false,version:"first",remaining:2,total:2,skipped:0,
+      counts:{pair:1,identity:1,rescan:0},current:pair};
+    const entry = (card,check_pair) => ({card_id:card.card_id,status:"review",version:"edit",check_pair,can_read:true});
+    state.identity_queue = {confirmed:0,items:[entry(one,true),entry(two,false)]};
+    const fields = {year:"1971",brand:"TOPPS",card_number:"13",player:"DANA REED"};
+    page.fetch = async (url,options) => {
+      const reply = body => ({ok:true, json:async () => body});
+      if (url === "/api/cleanup") {
+        const body = JSON.parse(options.body);
+        result.actions.push(body);
+        if (body.action === "start") Object.assign(pass,{active:true,version:"started"});
+        if (body.action === "skip") Object.assign(pass,{skipped:1,remaining:1,version:"skipped",current:identity});
+        if (body.action === "revisit") Object.assign(pass,{skipped:0,remaining:1,version:"again",current:pair});
+        return reply({cleanup:pass});
+      }
+      if (url.startsWith("/api/identities?")) {
+        const item = state.identity_queue.items.find(i => url.includes(i.card_id));
+        return reply({...item,candidates:[],facts:[],fields,warning:item.check_pair?"Check sides.":""});
+      }
+      if (url === "/api/identities/decide") {
+        result.saved = JSON.parse(options.body).card_id;
+        state.identity_queue.items.pop();
+        Object.assign(pass,{remaining:0,version:"saved",current:null});
+        return reply({activity_id:"receipt"});
+      }
+      return ordinary(url,options);
+    };
+    await run("refresh()");
+    run("openCleanup()");
+    const click = title => getElementById("cleanup-actions").children.find(n => n.children[0] === title).onclick();
+    await click("Start cleanup");
+    await click("Verify identity");
+    await run("identityDecision('confirm', idReview.data.fields)");
+    result.protected = !result.saved && run("identityItems().length === 1 && idReview.only === idReview.data.card_id");
+    run("identityDialog.close()");
+    await click("Skip for now");
+    run("cleanupDialog.close(); openCleanup()");
+    await click("Check details");
+    await run("identityDecision('confirm', idReview.data.fields)");
+    result.returned = run("!identityDialog.open && cleanupDialog.open && !state.home.cleanup.current && !idReview.only");
+    await click("Revisit skipped");
+    result.revisited = run("state.home.cleanup.current.card_id");
+    page.fetch = ordinary;
+  }
   if (flags.includes("--collection") && !errors.length) {
     const run = script => vm.runInContext(script, page);
     const result = report.collection = {choices:[], checks:0, uploads:0};

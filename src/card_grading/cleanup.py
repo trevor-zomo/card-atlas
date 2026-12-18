@@ -13,7 +13,8 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, dashboard, duplicates, identity_review, measurement_review, repairs
+from card_grading import catalogue, dashboard, duplicates, identity_drafts, identity_review, measurement_review, repairs
+from card_grading.app_cards import load_places
 from card_grading.app_settings import ApiError, read_catalogue
 
 CHANGED = "Cleanup changed on another screen. Check the current card and try again."
@@ -53,24 +54,50 @@ def _load(library: Path):
     return json.loads(saved[0][0]) if saved else None
 
 
-def _progress(library, session, plan):
+def _progress(app, rows, session, plan, places=None):
+    library = app.library
     order = [tuple(key) for key in session["order"]] if session else list(plan)
     skipped = set(session["skipped"]) if session else set()
     remaining = [key for key in order if key in plan]
     ready = [key for key in remaining if key[0] not in skipped]
     counts = Counter(plan[key][0]["kind"] for key in ready)
+    current = None
+    if ready:
+        step = plan[ready[0]][0]
+        row = next(r for r in rows if r["card_id"] == step["card_id"])
+        # Reuse the same version, labels and orientation as the repair comparison.
+        scan = repairs.describe(app, row, identity_drafts.records(library), places or load_places(rows))
+        current = step | {"scan": scan}
+        if step["kind"] == "pair" and scan["warning"]:
+            current["reason"] = scan["warning"]
     # Include the library, pass revision and displayed evidence. A stale Skip must
     # never act on a new copy, a different problem or a later pass with the same IDs.
-    revision = [dashboard.source(library)["key"], session, [(key, plan[key]) for key in remaining]]
+    revision = [dashboard.source(library)["key"], session, current, [(key, plan[key]) for key in remaining]]
     return {"active": bool(session), "total": len(order), "remaining": len(ready),
             "skipped": len(remaining) - len(ready), "added": len(plan) - len(remaining),
             "counts": {kind: counts[kind] for kind in ("pair", "identity", "rescan")},
-            "current": plan[ready[0]][0] if ready else None,
+            "current": current,
             "version": hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest()}
 
 
-def view(library, rows, identities, checks, records):
-    return _progress(library, _load(library), _plan(rows, identities, checks, records))
+def view(app, rows, identities, checks, records, places):
+    return _progress(app, rows, _load(app.library), _plan(rows, identities, checks, records), places)
+
+
+def _snapshot(app, rows):
+    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide)
+    plan = _plan(rows, identities, repairs.queue(rows, identities), measurement_review.queue_records(app.library))
+    session = _load(app.library)
+    return session, plan, _progress(app, rows, session, plan)
+
+
+def require_rescan(app, rows, version, ids):
+    """Called under the rescan writer lock, before allocating a capture token."""
+    _, _, shown = _snapshot(app, rows)
+    current = shown["current"] or {}
+    if (not shown["active"] or shown["version"] != version or current.get("kind") != "rescan"
+            or ids != [current["card_id"]]):
+        raise ApiError(CHANGED, HTTPStatus.CONFLICT)
 
 
 def update(app, options: dict) -> dict:
@@ -79,10 +106,7 @@ def update(app, options: dict) -> dict:
         raise ApiError("Choose a cleanup action.")
     with app.lock:
         _, rows = read_catalogue(app.library)
-        identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide)
-        plan = _plan(rows, identities, repairs.queue(rows, identities), measurement_review.queue_records(app.library))
-        session = _load(app.library)
-        shown = _progress(app.library, session, plan)
+        session, plan, shown = _snapshot(app, rows)
         if options.get("version") != shown["version"]:
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         if action == "start" and not session and plan:
@@ -104,4 +128,4 @@ def update(app, options: dict) -> dict:
                 db.execute("DELETE FROM cleanup_session")
 
         catalogue.commit_review(app.library, write)
-        return {"cleanup": _progress(app.library, session, plan)}
+        return {"cleanup": _progress(app, rows, session, plan)}

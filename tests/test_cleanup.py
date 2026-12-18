@@ -3,7 +3,7 @@
 import pytest
 from PIL import Image
 
-from card_grading import activity, app, capture, catalogue, cleanup, identity_review, measurement_review
+from card_grading import activity, app, capture, catalogue, cleanup, guided, identity_review, measurement_review
 
 FIELDS = dict(year="1971", brand="TOPPS", card_number="690", player="BOB MOOSE")
 
@@ -57,7 +57,8 @@ def test_order_skip_resume_and_finish_only_save_progress(library):
         act(api, state, "skip")
     assert exc.value.status == 409 and view(api) == second
     third = act(api, second, "skip")
-    assert third["current"] == {"kind": "rescan", "card_id": "corners", "reason": "Check corner."}
+    assert third["current"]["scan"]["card_id"] == "corners"
+    assert third["current"]["kind"] == "rescan" and third["current"]["reason"] == "Check corner."
     last = act(api, third, "skip")
     assert last["remaining"] == 0 and last["skipped"] == 3 and not last["current"]
     again = act(api, last, "revisit")
@@ -117,3 +118,21 @@ def test_empty_pass_and_invalid_actions_never_create_progress(tmp_path, monkeypa
         with pytest.raises(app.ApiError):
             act(api, empty, action)
     assert view(api) == empty
+
+
+def test_only_the_current_rescan_can_start_from_cleanup(library):
+    api = library
+    current = act(api, view(api), "start")
+    current = act(api, act(api, current, "skip"), "skip")
+    request = {"action": "start", "cleanup_version": current["version"], "card_ids": ["corners"]}
+    with pytest.raises(app.ApiError, match="Cleanup changed"):
+        guided.update(api, request | {"card_ids": ["both"]})
+    last = act(api, current, "skip")
+    with pytest.raises(app.ApiError, match="Cleanup changed"):
+        guided.update(api, request)
+    assert not api.state()["rescan_session"]
+    again = act(api, last, "revisit")
+    again = act(api, act(api, again, "skip"), "skip")
+    session = guided.update(api, request | {"cleanup_version": again["version"]})["session"]
+    assert session["total"] == 1 and session["current"]["card_id"] == "corners"
+    assert view(api)["remaining"] == 1
