@@ -154,12 +154,19 @@ async function api(path, body, method) {
   if (key && path !== "/api/state") {
     opts.headers = {...opts.headers, "X-Card-Library": key};
   }
+  const checkLibrary = () => {
+    if (key && path !== "/api/state" && key !== state.home?.source?.key)
+      throw new Error("The library changed while this request was in progress.");
+  };
   let response = await fetch(path, opts);
   if (response.status === 401) {
+    checkLibrary();
     await signIn();
+    checkLibrary();
     response = await fetch(path, opts);
   }
   const data = await response.json().catch(() => ({ error: response.statusText }));
+  checkLibrary();
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
   if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
   return data;

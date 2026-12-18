@@ -65,18 +65,25 @@ def test_authenticated_web_requests_retry_once_after_login():
     api = source[source.index("async function api("):source.index("function toast(")]
     subprocess.run(["node"], input=api + """
 const assert = require("node:assert/strict");
+const state = {home:{source:{key:"the-original-library"}}};
 let signedIn = false, attempts = 0;
 async function signIn() { assert.equal(signedIn, false); signedIn = true; }
 async function fetch(path, opts) {
   attempts++;
   assert.equal(path, "/api/settings");
   assert.equal(opts.method, "POST");
+  assert.equal(opts.headers["X-Card-Library"], "the-original-library");
   assert.equal(opts.body, '{"auto":false}');
-  return {ok:signedIn, status:signedIn ? 200 : 401, json:async () => ({ok:signedIn})};
+  return {ok:signedIn, status:signedIn ? 200 : 401, json:async () => {
+    if (attempts === 3) state.home.source.key = "replacement";
+    return {ok:signedIn};
+  }};
 }
-api("/api/settings", {auto:false}).then(value => {
+api("/api/settings", {auto:false}).then(async value => {
   assert.equal(attempts, 2);
   assert.equal(value.ok, true);
+  await assert.rejects(api("/api/settings", {auto:false}), /library changed/);
+  assert.equal(attempts, 3);
 }).catch(err => { console.error(err); process.exitCode = 1; });
 """, text=True, check=True)
 
