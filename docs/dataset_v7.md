@@ -1,5 +1,7 @@
 # All-sports PSA grading dataset v7
 
+[← Project README](../README.md) · [Documentation Index](README.md) · [V7 Training](training_v7.md)
+
 **TL;DR:** The December 12, 2026 release has 75,354 unique PSA certificates, 60,282 training examples and 452,124 images. The largest training gaps are recent PSA 1–3 cards and comparisons at the PSA 8/9 and 9/10 boundaries. The independent defect labels are pending.
 
 ## Location and scope

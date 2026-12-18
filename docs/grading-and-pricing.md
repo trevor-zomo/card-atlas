@@ -1,0 +1,201 @@
+# Identification, Grading & Pricing
+
+[← Project README](../README.md) · [Documentation Index](README.md)
+
+This guide covers how CardAtlas identifies cards with a local vision-language model, estimates condition and centring ceilings, explains grade confidence, orchestrates rescans and PSA submission drafts, prices cards offline, and stores library settings and catalogue metadata.
+
+## Contents
+
+- [Vision Identification (VLM Reader)](#vision-identification-vlm-reader)
+  - [Identify Cards Review Workspace](#identify-cards-review-workspace)
+- [Condition & Centring Estimation](#condition--centring-estimation)
+  - [Closer Look](#closer-look)
+- [Grade Evidence, Confidence & Measurement Reviews](#grade-evidence-confidence--measurement-reviews)
+  - [Confidence Levels](#confidence-levels)
+  - [Preview, Undo & Finding Reviews](#preview-undo--finding-reviews)
+- [Rescan Center](#rescan-center)
+- [Grading Center & PSA Submissions](#grading-center--psa-submissions)
+  - [Recording a PSA Submission & Return](#recording-a-psa-submission--return)
+- [Pricing & Grading Decisions](#pricing--grading-decisions)
+- [Library Settings (`settings.json`)](#library-settings-settingsjson)
+- [Catalogue Schema (`cards.csv`)](#catalogue-schema-cardscsv)
+
+---
+
+## Vision Identification (VLM Reader)
+
+CardAtlas identifies cards via any OpenAI-compatible vision-language endpoint—such as [vLLM](https://docs.vllm.ai) serving `Qwen/Qwen2.5-VL-7B-Instruct`:
+
+```bash
+# Serve the vision reader
+vllm serve Qwen/Qwen2.5-VL-7B-Instruct --served-model-name card-reader --port 8001 \
+  --max-model-len 8192 --limit-mm-per-prompt '{"image": 2}'
+
+# Run CLI identification across one or more endpoints
+card-grading-identify --library ./my_cards --url http://localhost:8001,http://localhost:8002
+```
+
+### How Identification Works
+
+- **Auto-orientation & extraction:** Detects upright fronts and backs (learning stack orientation from the first cards of a feeder load to cut VLM calls), extracts player, team, position, year, maker, and card number, and generates a canonical `card_code` (e.g., `1981-FLEER-371-NICOSIA`).
+- **Checklist cross-checking:** Reconciles OCR spellings against `checklist.csv` / `prices.db`, separates team/checklist cards, and routes `mini`-sized scans to `<MAKER> MINI` sets.
+- **Stack-context disambiguation:** Older cards often omit the year or abbreviate the maker (e.g., `T.C.G.`), and team/rookie/leader/checklist cards lack a single player name. When at least 4 in 5 identified cards in the same feeder load belong to one set, CardAtlas checks that set's checklist for the matching card number if it agrees with what was read.
+- **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections.
+- **Resilient server health checks:** Configure reader URL(s) and model name in **Tools → Model servers**. Before sending requests, CardAtlas probes `/v1/models` (2 s timeout). If offline, measuring and pricing still run, unread cards stay queued, and they are processed automatically when the server returns.
+
+### Identify Cards Review Workspace
+
+Open **Identify cards** from Home or Tools to review cards needing an identity (by box or across the whole library):
+
+- **Unread** holds new scans. **Read missing** triggers the connected VLM reader; the Apple apps can also read on-device using Apple Vision. Readings stay as persistent drafts (along with **Review later**) across restarts, and automatic reads skip pending drafts and hand-entered identities.
+- Candidates explain which printed clues matched, show local ungraded prices when available, and rank using the box's dominant set. Distinguishing Mini vs. Standard size requires calibrated scans on both faces—a camera photo alone cannot decide.
+- Tabs separate **Suggestions** (clean matches), **Check details** (uncertain names, checklists, multi-player cards), and **Conflicts** (front/back disagreements, counted once per card—always compare against the physical card before confirming).
+- **Confirm** saves the identity, looks up local prices, and advances. Bulk price updates skip pending drafts and **Review later** items until confirmed.
+- **Keyboard shortcuts (Web & Mac, inactive while typing):** `←` / `→` navigate cards · `1`–`4` confirm candidate · `E` edit details · `L` defer/return.
+
+---
+
+## Condition & Centring Estimation
+
+Every measured card receives a **`scan_grade`**—the highest PSA grade that nothing measured on its scans rules out:
+
+- **Centring:** Measures front and back borders across plain white/cream borders, two-tone **1975 Topps / 1975 Topps Mini** borders (calibrated to the asymmetric white inner frame), and dark **1971 Topps** black borders against PSA limits:
+  - PSA 10: `60/40` · PSA 9: `65/35` · PSA 8: `70/30` · PSA 7: `75/25`
+- **Corners & border marks:** Measures corner wear (in millimetres) and border discolouration/chipping (white/cream, two-tone, and black borders with exposed tan cardboard).
+- **Corner visibility:** Depends on both physical edges meeting at each tip. Measurements use original pixels and exclude any leading edge flagged as clipped. Even when a printed border cannot be measured, visible corner wear can still cap a card at 8 or below; a clean-looking tip alone cannot earn a high grade.
+- **Only what was seen is graded:** `corners_seen` tracks how many front corners were measurable (0–4):
+  - **PSA 10** requires all 4 front corners at **≥ 500 dpi**.
+  - **1–3 corners** seen, or a scan **< 500 dpi**, caps `scan_grade` at **9** at most.
+  - **0 front corners** leaves `scan_grade` unmeasured unless another measured defect (such as a worn back corner) already caps it at 8 or lower.
+- **Physical limits of scanning:** Flat scans cannot reliably detect surface gloss loss or hairline scratches. Use `scan_grade` to shortlist sharp candidates, then inspect them under angled light in hand.
+
+### Closer Look
+
+The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+
+---
+
+## Grade Evidence, Confidence & Measurement Reviews
+
+Select **Why?** or the confidence badge on any card to open **Grade evidence and confidence**:
+
+- The heading specifies whether the active grade is **My own grade**, an **AI estimate**, or a **Scan ceiling (≤)**. **My own grade** always takes priority in value comparisons; clear it to fall back to the AI estimate or scan ceiling.
+- **Front centering** and **Condition** each list their individual ceiling; the lower one sets `scan_grade` (ties below 10 are flagged). Note that the AI model outputs grade probabilities rather than per-defect deductions. When all 10 probabilities are present, the displayed grade range is the shortest consecutive interval containing the prediction that covers at least 80% of model probability.
+- **Would another scan help?** advises whether to re-measure existing images, rescan, or inspect under angled light (pair warnings always take priority). For camera photos, wear is approximate and physical mm distances are omitted.
+- **Feed-edge ties:** When the feed edge is ambiguous, CardAtlas evaluates every equally supported choice across both faces (up to 16 combinations across linked rescans) and reports alternative ceilings in `feed_edge_ceilings`.
+- **Filters in Cards:** Filter by **Feed edge changes grade**, **AI above scan ceiling**, **Low confidence**, or **Rescan recommended**. Rotating a scan clears its prior AI prediction so the next pass scores the corrected orientation.
+
+### Confidence Levels
+
+These rule-based review labels indicate evidence quality (they are not calibrated against human grading outcomes):
+
+| Level | Criteria |
+| --- | --- |
+| **Unrated** | Both the scan ceiling and AI prediction are missing. |
+| **Low** | Takes priority whenever: scan pair needs verification; measurements are missing or outdated; fewer than 2 front corners or 0 back corners were measured; a feed-edge tie changes the ceiling or edge check was incomplete; AI prediction exceeds the scan ceiling; or AI assigns `< 50%` probability within ±1 grade. |
+| **High** | All 4 corners measured on both faces, every measured image is a scan with the finest at `≥ 500 dpi`, no feed-edge tie, and (if AI-predicted) `≥ 80%` probability within ±1 grade. |
+| **Moderate** | All remaining cases (partial coverage, stable feed-edge tie, or AI prediction without a full probability distribution). |
+
+### Preview, Undo & Finding Reviews
+
+- **Preview measurements:** Use **Measure scans** on a card or **Tools → Preview** to test updated measurement logic without touching saved grades or hardware. The *older-measurements* notice targets only cards still needing updated corner/edge checks (skipping cards already awaiting a rescan).
+- **Measurement history:** Open **Tools → Measurement history** to inspect previous vs. proposed ceilings, findings, confidence, and corner counts. **Apply** saves a proposal; **Keep current** dismisses it. Proposals that lose critical evidence are marked **Protected**, added to the pull list, and blocked even in batch apply. **Undo** reverses single cards or entire batches (clear filters to reveal whole-batch controls) without altering your personal grade, AI estimate, prices, or triage.
+- **Finding reviews:** Select **Findings** to jump to numbered regions on original pixels (**Hide guide** toggles overlays). **Limits grade** marks measurements setting the ceiling; possible creases, scratches, or print marks prompt in-hand checks without automatically lowering the ceiling. Record labels under **Your assessment** (**Unreviewed** clears them)—saved in `<library>/finding-reviews/` keyed by card, side, image SHA-256, and finding without touching images, grades, or training labels.
+
+---
+
+## Rescan Center
+
+Open **Rescan Center** from Home, Add cards, or Tools:
+
+1. **Pull list:** Lists each rescan with its reason and affected corners/borders. Filter by **Flagged in review** for protected cards; sort by **Box order** or **Priority**. **Mark pulled** syncs across devices; resolved cards leave once saved.
+2. **Guided sessions:** **Start with urgent** begins with top-priority cards (or start from your active filter/sort). Feed one card at a time—opposite long edge first at 600 dpi—or capture photos / single-card folder imports. Compare proposed vs. saved limits and corner counts, then choose **Accept & continue**, **Scan again**, **Skip**, **Set aside**, or **End session**. **Done** saves session state in `cards.db` (offline captures stay bound to their step and hold if another device advances).
+3. **Compare cards & copies:** Search by player, box, or exact `#number`. For duplicates, **Compare copies** shows each physical copy's box location and measurements. **Prepare rescan** targets that exact copy at 600 dpi for that capture only (queued photos retain their target across restarts and upload retries).
+4. **Matches:** Unique, verified rescans can auto-link; ambiguous matches let you compare **Front** and **Back** (including **Print detail**, corner zoom, and **Turn right image** alignment without modifying files) and choose **Confirm same copy** or **Keep separate**. Linked rescans stay out of duplicate collection counts and preserve both scans.
+
+---
+
+## Grading Center & PSA Submissions
+
+Open **Grading center** from Home, Tools, or any card (**Cards** opens on grading opportunities; switch to **All copies** to search everything):
+
+1. **Inspect in hand:** Fix mismatched scans or uncertain identities first, and measure existing scans before rescanning. Under **In-hand inspection**, tilt both sides under light and log corners, edges, surface, scratches, creases, and gloss (partial checks and notes save as drafts).
+2. **Evaluate economics:** Compare raw value against PSA 6–10. **Net** deducts grading costs; **Vs. raw** also deducts raw value. Break-even and target-gain grades use available quotes within the measured ceiling (`—` means unknown).
+3. **Build a Draft:** Open **Draft**, enter total budget, round-trip shipping, and insurance (per-card fee and gain target come from library settings). Add copies manually or review budget-fitting suggestions. Shipping and insurance split across the exact selected copies down to the cent. Incomplete checks, modified copies, insufficient gain, or budget overruns block confirmation.
+4. **Shortlist to PSA queue:** Confirming updates your local **PSA queue** shortlist (reversible with **Undo**) without contacting PSA.
+5. **Track Returns:** **Returns** compares recorded PSA results against the prediction frozen at submission, flagging systematic high/low bias per model and keeping unscored returns separate from exact matches.
+
+### Recording a PSA Submission & Return
+
+Open **Cards → Card history** (web or Apple app):
+
+- When you physically ship a copy, select **Record PSA submission**. CardAtlas freezes the current estimate, model ID, scan measurements, and image hashes, removes the copy from the shortlist, and makes no external request to PSA.
+- When it returns, select **Record returned grade** and verify the certificate and grade against the slab or PSA grade report. Comparisons always evaluate against the frozen submission snapshot even if you re-measured later.
+- Filter by **At PSA** or **Returned from PSA** on the web, or check the submission queue on Apple devices.
+
+> [!IMPORTANT]
+> Permanent copy UUIDs and PSA grading history live in `cards.db` and are omitted from CSV exports. Always back up the full library database alongside your scans. See [Private Research & Source Permissions](research.md#grading-history-in-the-personal-library) for full provenance rules.
+
+---
+
+## Pricing & Grading Decisions
+
+```bash
+card-grading-prices --library ./my_cards
+card-grading-prices --library ./my_cards --import_csv ~/Downloads/price-guide.csv --sport baseball
+card-grading-prices --library ./my_cards --api          # uses PRICECHARTING_TOKEN
+card-grading-prices --library ./my_cards --db_stats
+```
+
+- **Local SQLite store:** `my_cards/prices.db` stays synced with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro / PriceCharting records across CSV edits. (Free local pricing only—no paid pricing APIs.)
+- **Grades & hand overrides:** Tracks ungraded and **PSA 6–10** prices. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
+- **Outlier protection:** If a card's PSA 9 price exceeds **10×** the set's typical PSA 9-to-raw multiple, neither the PSA 9 nor PSA 10 quote is applied to the card (preventing one freak sale from distorting grading advice; the price note explains the exclusion).
+- **Expected gain & price coverage:** Expected gain and profit chance use identical prices per grade outcome; missing graded prices fall back to the nearest lower grade, then raw value (grades below 6 also use raw value). When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.
+- **Grading verdict (`prices.py` & `condition.py`):**
+  - **Worth grading:** Price at the judged grade (at most PSA 9, or PSA 8 for pre-1980 cards, lowered by `scan_grade`), minus ungraded value and `fee`, is at least `min_gain`.
+  - **Long shot (*Pays only in a top grade*):** Only clears `min_gain` at a grade higher than the judged grade.
+  - **Set aside:** Flags cards to pull from storage based on raw value (`>= keep_value`), grading profit, a valuable variation, or watchlist membership.
+
+---
+
+## Library Settings (`settings.json`)
+
+Stored per library in `<library>/settings.json` and editable via **Add cards** and **Tools**:
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `fee` | `25` | Cost to grade one card ($) |
+| `min_gain` | `50` | Minimum net profit required to flag a card as worth grading ($) |
+| `keep_value` | `5` | Minimum raw value to flag a card as **Set aside** ($) |
+| `auto` | `true` | Automatically run background reading, set matching, pricing, and AI grading after scans (when `false`, new scans are only measured until **Run everything now**) |
+| `notify` | `true` | Send macOS desktop notifications when cards are flagged to set aside (ignored on headless servers) |
+| `reader_url` | CLI `--url` (`http://localhost:8001`) | VLM reader endpoint(s); comma-separated URLs share work |
+| `reader_model` | `card-reader` | Served model name for the VLM reader |
+| `grader_url` | CLI `--grader-url` | AI grader endpoint (ConvNeXt-V2 / ensemble returning PSA 1–10 probabilities) |
+
+---
+
+## Catalogue Schema (`cards.csv`)
+
+`cards.db` is the primary store and `cards.csv` is kept synchronized as a human-readable mirror:
+
+| Column(s) | Description |
+| --- | --- |
+| `card_id`, `batch`, `position` | Unique scan ID (`box01-0042`), box/batch name, and stack sequence position |
+| `front_file`, `back_file`, `dpi`, `scanned_at`, `card_size` | Relative image paths, scan DPI, timestamp, and `standard` / `mini` classification |
+| `sides`, `status`, `note` | Front/back verification (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
+| `fingerprint`, `same_as`, `duplicate`, `second_look` | Perceptual duplicate detection, copy/rescan link, and second-look pairing state |
+| `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason` | Targeted original ID, capture timestamp, identity, suggested match, and rescan reason |
+| `rescan_step`, `rescan_sites`, `rescan_run` | Guided rescan step, requested inspection areas, and measurement review run ID |
+| `capture_source`, `read_source`, `read_front`, `read_back`, `read_number`, `read_size`, `read_warning` | Capture source, reader engine, and printed clues read from each side |
+| `measured_sites`, `measurement_revision` | Observed measurement sites and the review revision that last updated measurements |
+| `year`, `brand`, `card_number`, `player`, `card_code` | Canonical card identity |
+| `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, unread notes, `hand` override flag, and watchlist alerts |
+| `centering_left_right`, `centering_top_bottom`, `centering_worst` | Front border ratios (e.g., `45/55`) and worst side percentage |
+| `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | Condition ceiling, limiting notes, worst corner wear (mm), and border marks |
+| `corners_seen`, `back_corners_seen`, `scan_grade` | Measurable front/back corner counts (`0`–`4` or blank) and combined scan ceiling |
+| `feed_edge_ceilings` | JSON list of distinct ceilings across tied feed edges (primary first; `null` element = missing; `[]` = no tie; standalone `null` = too many combinations; blank = unchecked) |
+| `price_ungraded`, `price_psa6` … `price_psa10`, `price_dearest` | Applied local prices and dearest variation ungraded quote |
+| `price_product`, `price_note`, `priced_at` | Price source product name, exclusion/missing-price note, and pricing date |
+| `own_grade`, `value`, `rarity`, `category` | Owner's personal grade, custom value, and collector tags |
+| `kept_apart`, `triage` | `yes` once pulled to set aside; triage decision (`evaluate`, `submit`, `pass`) |

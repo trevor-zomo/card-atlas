@@ -1,0 +1,235 @@
+# Development, Testing & Deployment
+
+[← Project README](../README.md) · [Documentation Index](README.md)
+
+This guide covers CardAtlas's codebase architecture, fast local verification, browser & macOS UI testing, Python–Swift contract checks, Docker/NAS deployment, and CI workflows. For repository policy and release guardrails, also read [`AGENTS.md`](../AGENTS.md).
+
+## Contents
+
+- [Architecture Overview](#architecture-overview)
+  - [Python Backend (`src/card_grading/`)](#python-backend-srccard_grading)
+  - [Web Frontend (`src/card_grading/app_static/`)](#web-frontend-srccard_gradingapp_static)
+  - [Native Apple Apps (`apple/`)](#native-apple-apps-apple)
+  - [Storage Model](#storage-model)
+- [Fast Local Verification](#fast-local-verification)
+- [Browser Script & Visual UI Checks](#browser-script--visual-ui-checks)
+  - [Interactive Pretend Server](#interactive-pretend-server)
+- [Swift Tests & Python-Swift Contract Verification](#swift-tests--python-swift-contract-verification)
+- [Docker, LAN Access & NAS Deployment](#docker-lan-access--nas-deployment)
+  - [Environment Variables](#environment-variables)
+  - [Authentication & Session Cookies](#authentication--session-cookies)
+  - [Deploying to the NAS](#deploying-to-the-nas)
+- [PSA Dataset Builders & CI Pipeline](#psa-dataset-builders--ci-pipeline)
+
+---
+
+## Architecture Overview
+
+CardAtlas is a **single-server, multi-client** local-first architecture:
+
+- **One source of truth per library:** The Python HTTP server (`card-grading-app`) owns all condition calculations, pricing math, duplicate/rescan linking, background jobs, and SQLite + CSV persistence.
+- **Thin web UI & rich native clients:** Both the vanilla-JS browser SPA and the SwiftUI Mac/iOS apps render server state (`GET /api/state`), while the Apple apps add Bonjour discovery, guided camera capture, offline capture queues, and on-device Apple Vision Card Show Mode (`GET /api/guide`).
+- **Decoupled AI services:** Vision identification (`reader_url`) and AI ordinal grading (`grader_url`) are optional external HTTP services; CardAtlas remains fully functional offline without them.
+
+### Python Backend (`src/card_grading/`)
+
+| Area | Key Modules |
+| --- | --- |
+| **HTTP server & pipeline** | `app.py`, `app_http.py`, `app_settings.py`, `app_cards.py`, `app_card_ops.py`, `app_pipeline.py`, `offline.py` |
+| **Scanning & extraction** | `capture.py`, `sane_client.py`, `card_driver.py`, `scans.py`, `capture_quality.py`, `pairing.py`, `loads.py`, `load_history.py`, `calibration.py` |
+| **Collector workflows** | `dashboard.py`, `inbox.py`, `quick_review.py`, `identity_review.py`, `identity_drafts.py`, `guided.py`, `cleanup.py`, `repairs.py`, `rescan_center.py`, `grading_center.py`, `grading_plan.py`, `storage.py`, `activity.py`, `specimens.py`, `catalogue.py`, `backup.py` |
+| **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
+| **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |
+| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
+| **Original capstone modules** | `psa_api.py`, `scraping.py`, `cropping.py`, `augmentation.py`, `data.py`, `training.py` (unused by `card-grading-app`) |
+
+### Web Frontend (`src/card_grading/app_static/`)
+
+A zero-build, single-page HTML/CSS/JS app (`index.html` + modular CSS files + 25 focused ES/script modules under `js/`):
+
+- Uses neutral grey surfaces and a single indigo accent defined via `:root` design tokens in `index.html`.
+- Verified headlessly via Node.js (`tests/page_harness.js`) and real Chromium screenshots (`scripts/page_shot.py`).
+
+### Native Apple Apps (`apple/`)
+
+Built with Swift 6 (`Package.swift`) + Xcode project (`CardGrading.xcodeproj`) targeting macOS 14+ and iOS/iPadOS 17+:
+
+- **`CardGradingKit`** — Shared models, `APIClient`, `AppStore` extensions, `BonjourDiscovery`, `LocalServerManager`, `UploadQueue`, `OfflineGuide`, `OfflineCache`, `OnDeviceVisionEngine`, `OnDeviceCardReader`, `GuideMatcher`, `CaptureQuality`, `PhotoCapture`.
+- **`CardGradingApp`** — SwiftUI views for macOS and iOS (`Theme.swift` mirrors the web app's neutral grey + indigo palette).
+- **`CardGradingSelfTest`** — Headless CLI for strict Python–Swift JSON contract checks (`--strict`) and offline Apple Vision matching benchmarks (`--match`).
+
+### Storage Model
+
+Inside each library directory (e.g., `./my_cards/`):
+
+- **`cards.db`** — Primary SQLite database storing the catalogue, permanent copy/capture UUIDs, activity & undo history, review/cleanup/rescan session state, storage moves, pull marks, and PSA submission history.
+- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
+- **`prices.db`**, **`price_guide.csv`**, **`checklist.csv`**, **`watchlist.csv`** — Local offline pricing, set checklists, and player alerts.
+- **`settings.json`** — Library-specific fees, thresholds, `auto` flag, and model URLs.
+- **`originals/`**, **`failed_scans/`**, **`calibration/`**, **`boundary-reviews/`**, **`finding-reviews/`** — Preserved pre-rotation scans, jam recovery queues, calibration artifacts, and per-image diagnostic reviews.
+
+---
+
+## Fast Local Verification
+
+Install development dependencies (Python 3.10+ and Node.js; CI uses Node 22):
+
+```bash
+python -m pip install -e ".[dev]"
+python scripts/check.py
+```
+
+`scripts/check.py` runs:
+1. `ruff check .`
+2. `node tests/page_harness.js` (loads every browser script against a temporary sample library)
+3. A fast regression selection covering intake, editing, Quick Review, scan repair, and Grading Center.
+
+No scanner, model server, or personal library is required.
+
+**Before committing**, pass the specific pytest files or node IDs covering your change (these replace the default quick selection while keeping Ruff and the browser harness):
+
+```bash
+python scripts/check.py tests/test_prices.py
+swift test --package-path apple --filter PhotoCaptureTests   # on macOS
+```
+
+**Full local suites** (after installing optional extras from [Setup](../README.md#setup)):
+
+```bash
+python -m pytest
+swift test --package-path apple   # on macOS
+```
+
+---
+
+## Browser Script & Visual UI Checks
+
+### Focused Script Scenarios (`tests/page_harness.js`)
+
+Run the base load check or individual workflow scenarios (each exits nonzero on failure):
+
+```bash
+node tests/page_harness.js
+node tests/page_harness.js --first-card
+node tests/page_harness.js --browse
+node tests/page_harness.js --sync
+node tests/page_harness.js --bulk
+node tests/page_harness.js --cleanup
+node tests/page_harness.js --review
+node tests/page_harness.js --edits
+node tests/page_harness.js --rescan
+node tests/page_harness.js --collection
+node tests/page_harness.js --center
+```
+
+### Automated Screenshot & Layout Checks
+
+Requires Chrome or Chromium (auto-detected, or set `CHROME=/path/to/chrome`). Each command creates a disposable library, starts a loopback server, captures phone (390 px light) and desktop (1366 px dark) layouts, and fails on JS errors, missing tabs, or horizontal overflow:
+
+```bash
+# First-launch empty library check
+python scripts/pretend_server.py --empty --check-ui logs/ui-first-launch
+
+# 6-card demo walkthrough (includes mutating UI checks on disposable data)
+python scripts/pretend_server.py --demo --check-ui logs/ui-sample
+```
+
+On macOS with Xcode and a graphical session, add `--mac` to either command to compile and render the native SwiftUI views (all five tabs, inbox, storage, pull list, review, import summary, and location) in light and dark mode using an isolated offscreen entry point.
+
+For Python HTTP integration tests, use the `serve_library` pytest fixture—it stubs physical scanner hardware and tears down cleanly.
+
+### Interactive Pretend Server
+
+Launch a demo server in one terminal and take targeted full-page screenshots in another:
+
+```bash
+# Terminal 1
+python scripts/pretend_server.py --demo --port 8770
+
+# Terminal 2
+python scripts/page_shot.py "http://127.0.0.1:8770/#tools" tools.png --width 390 --full
+```
+
+Useful flags for `scripts/pretend_server.py`:
+- `--empty` — Start with a blank library.
+- `--clone <dir>` — Persist the disposable copy (or clone a real library safely with `--library my_cards --clone <dir> --auto off`).
+- `--fresh` — Replace an existing pretend-managed folder.
+- Edit `<dir>/pretend.json` live while running to simulate model outages or adjust scan/recognition timings.
+
+---
+
+## Swift Tests & Python-Swift Contract Verification
+
+Verify on macOS that Swift's Codable models decode the exact JSON produced by the Python backend—without starting a long-lived server:
+
+```bash
+sample="$(mktemp)"
+python scripts/pretend_server.py --demo --state-out "$sample"
+swift run --package-path apple CardGradingSelfTest --strict "$sample"
+rm "$sample"
+```
+
+---
+
+## Docker, LAN Access & NAS Deployment
+
+Run directly on your local Wi-Fi for iPhone/iPad access:
+
+```bash
+card-grading-app --library ./my_cards --lan --no_browser --token "your-secret-token"
+```
+
+Or run as an always-on Docker container using [`Dockerfile`](../Dockerfile) and [`docker-compose.yml`](../docker-compose.yml). The container bundles `libsane1` / `sane-utils` and runs with `network_mode: host` so it can discover Wi-Fi duplex scanners (like the FF-680W) and trigger **Scan feeder** from any connected browser, Mac, or iPhone.
+
+### Environment Variables
+
+| Variable | Default (`docker-compose.yml`) | Purpose |
+| --- | --- | --- |
+| `CARD_LIBRARY_DIR` | `/data/my_cards` | Library directory inside the container (host mount defaults to `/mnt/data/card-grading/my_cards`) |
+| `CARD_LIBRARY_LABEL` | `NAS` | Human-readable label shown in Home / Discover to distinguish servers |
+| `CARD_READER_URL` | `http://192.168.4.59:8001` | Default VLM reader endpoint when `settings.json` has none |
+| `CARD_GRADER_URL` | `http://192.168.4.213:8002` | Default AI grader endpoint when `settings.json` has none |
+| `CARD_GRADING_APP_TOKEN` | *(empty)* | Optional bearer token protecting API and web access |
+| `CARD_GRADING_SCANNER_IP` | *(empty)* | Explicit scanner IP(s), comma-separated, when broadcast discovery is unavailable |
+| `PRICECHARTING_TOKEN` | *(empty)* | Optional PriceCharting API token for `card-grading-prices --api` |
+| `TZ` | `America/Los_Angeles` | Timezone used to stamp scan timestamps |
+
+### Authentication & Session Cookies
+
+When `--token` or `CARD_GRADING_APP_TOKEN` is set:
+- Browsers prompt for the token and exchange it for a signed, host-bound, `HttpOnly` session cookie (expires after **8 hours** or on server restart).
+- Native Mac/iOS apps continue sending the bearer token directly.
+- Use a trusted network and HTTPS if exposing the server beyond your local machine.
+
+### Deploying to the NAS
+
+```bash
+./scripts/deploy_nas.sh
+```
+
+By default, `deploy_nas.sh` uploads source code only and rebuilds the container inside Proxmox CT 107 on port `8765`, verifying `/api/ping`.
+
+> [!WARNING]
+> Only pass `--sync-library` when intentionally replacing the NAS library from a verified local backup. It builds and checks a staged snapshot, briefly stops the backend, verifies the destination against its last sync baseline, and performs an atomic directory switch on Linux (rolling back automatically if startup fails). Keep the printed previous-library staging path until you have verified the active copy. A non-empty destination without a matching baseline requires manual reconciliation.
+
+See [`ops/README.md`](../ops/README.md) for homelab auto-start systemd units, Spark #1 / Spark #2 services, model promotion, and router DHCP reservations.
+
+---
+
+## PSA Dataset Builders & CI Pipeline
+
+### PSA Dataset Builders
+
+The two PSA dataset builders share [`scripts/slab_crop.py`](../scripts/slab_crop.py) and [`scripts/extract_card_cv_features.py`](../scripts/extract_card_cv_features.py)—keep both modules alongside the builders when copying scripts to a training host. For raw slab photos, the builders locate each label independently, check card outlines on both faces, and skip uncertain/mismatched pairs before cropping corners. The multisource builder reuses existing six-view Collector Crypt exports as supplied; rebuild from raw photos to apply the updated boundary checks.
+
+### GitHub Actions CI (`.github/workflows/ci.yml`)
+
+Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** runs execute five parallel jobs:
+
+| Job | Runner | What it verifies |
+| --- | --- | --- |
+| **`quick`** | `ubuntu-latest` | `scripts/check.py` (Ruff + Node browser harness + core workflows), `bash -n` syntax check on all `.sh` scripts, and JSON validation on `notebooks/*.ipynb` |
+| **`checks`** | `ubuntu-latest` | Full `pytest` suite (`[train,scrape,scan,dev]`) and Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
+| **`vision`** | `ubuntu-latest` | CPU PyTorch + Transformers tests for v7 dataset/loaders, multiview & ConvNeXt DDP resume, CV features/fusion, and VLM distillation |
+| **`apple`** | `macos-latest` | `swift build --build-tests`, strict Swift–Python contract check (`CardGradingSelfTest --strict`), and full `swift test` suite |
+| **`ios`** | `macos-latest` | Unsigned `xcodebuild` compile check of the `CardGrading-iOS` scheme (iPhone views and camera integration) |

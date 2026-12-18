@@ -1,5 +1,7 @@
 # Homelab Ops — Turn-On-And-Forget Auto-Start
 
+[← Project README](../README.md) · [Development & Deployment](../docs/development.md) · [Documentation Index](../docs/README.md)
+
 Everything needed so **NAS (Proxmox CT 107)**, **Spark #1**, and **Spark #2** come back cleanly after a reboot with zero manual `tmux` commands.
 
 ## Services by Host

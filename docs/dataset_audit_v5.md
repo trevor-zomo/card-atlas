@@ -1,5 +1,7 @@
 # PSA grading dataset audit · v5
 
+[← Project README](../README.md) · [Documentation Index](README.md) · [Dataset v6](dataset_v6.md)
+
 **TL;DR:** Keep v5 as a baseline. On 92 test cards with exposed labels, hiding the grade region cut the ensemble’s exact matches from 83 to 26. Fix the cropper, group repeat sales before splitting, and measure performance on independently graded cards scanned with the collection’s equipment.
 
 ## What the audit covers

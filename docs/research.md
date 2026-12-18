@@ -1,5 +1,7 @@
 # Private card research and source permissions
 
+[← Project README](../README.md) · [Documentation Index](README.md)
+
 ## Rights review on December 17, 2026
 
 This register covers existing material. A public catalog, blockchain identifier or API endpoint does not itself grant a license to reproduce data. No separate rights grant was available in the project. Check the agreement effective at acquisition and obtain written scope before additional copying, collection, training, model distribution or product use. Record any permission reference, scope, expiry and applicable deletion requirements outside Git. These are conservative project decisions pending review, not legal determinations.

@@ -1,0 +1,189 @@
+# Collector's User Guide
+
+[← Project README](../README.md) · [Documentation Index](README.md)
+
+This guide covers everyday collection workflows in the CardAtlas web app (and shared library behaviors mirrored in the Mac and iOS apps): adding your first card, letting the two-lane pipeline work in the background, reviewing imports, organizing boxes and pull lists, repairing mismatched scans, and recovering from mistakes.
+
+## Contents
+
+- [Try One Card in a Browser](#try-one-card-in-a-browser)
+- [How the Two-Lane Pipeline Works](#how-the-two-lane-pipeline-works)
+- [Web App Views & Card Drawer](#web-app-views--card-drawer)
+- [Continuing Where You Left Off](#continuing-where-you-left-off)
+  - [Finish a Stack (Import Summary)](#finish-a-stack-import-summary)
+  - [Quick Review](#quick-review)
+- [Find, Organize & Pull Cards](#find-organize--pull-cards)
+- [Guided Cleanup](#guided-cleanup)
+- [Scan Repair](#scan-repair)
+- [Pre-Add Quality Checks](#pre-add-quality-checks)
+- [Activity History, Conflicts & Recovery](#activity-history-conflicts--recovery)
+
+---
+
+## Try One Card in a Browser
+
+1. Start the local server and open **Add cards** (an empty library opens there automatically):
+   ```bash
+   card-grading-app --library ./my_cards
+   ```
+2. Keep the default box name **`box01`** or enter your own (for example, `1981-Fleer`). Box names must start with a letter or digit and may contain letters, digits, single dots, dashes, and underscores.
+3. Select **Photos** and choose a JPG or PNG of the card's front with all four edges and corners visible. Choose **Add back** to attach the reverse side. Each selected photo starts a separate card unless you enable **Pair fronts and backs**. Check the preview before saving.
+4. Select **Add 1 card**, then **View card**. Inspect the scans and magnify a corner. Use **Add details** to enter player, year, maker, and card number by hand (**Edit** opens the same fields on an already-identified card). Changes save automatically when you leave each field.
+5. Find the card again in **Cards**. Use `#58` for an exact card number match, or combine queries like `Ryan #58`.
+
+> [!NOTE]
+> **Browser upload behavior & limits:**
+> - Photos stay in the browser until you choose to add them. The connected library validates the selection before saving; if a photo is flagged, replace that side or choose **Add anyway**.
+> - A single browser upload supports up to **40 cards** and **37 MB** of images.
+> - If the network drops mid-upload, retry the same selection in the same tab. The server tracks the upload ID to prevent duplicate cards. Closing or reloading the tab clears the pending selection.
+
+---
+
+## How the Two-Lane Pipeline Works
+
+CardAtlas separates physical ingestion from slower analysis into two independent background lanes so scanning never waits on AI models:
+
+1. **Scanner lane (Intake):** *Scan feeder*, folder imports, and photo uploads crop and save cards into the library immediately. As soon as extraction finishes, the lane is free for the next stack.
+2. **Label & score lane (Background analysis):** Every waiting card is measured (centring, corners, borders), read by the vision model, matched against set checklists, priced locally, flagged if it should be set aside, and scored by the AI grader.
+   - Starts automatically when new cards arrive (controlled by the library-wide `auto` setting).
+   - Prioritizes the most recently scanned stack.
+   - Yields during AI grading (the slowest step) whenever a fresh stack arrives.
+   - Tools triggered from **Tools** also run sequentially in this lane.
+
+If a model server is unreachable, unread/ungraded cards remain queued and retry automatically (after 1 minute, then with exponential backoff, surviving restarts). Both the web UI and Apple apps display how many cards are waiting, what step they are waiting on, and why.
+
+---
+
+## Web App Views & Card Drawer
+
+The interface is organized around five primary views:
+
+| View | Purpose |
+| --- | --- |
+| **Home** | Collection value total (rescans count once), priced card count, separate activity strip for imports vs. analysis, and **Continue reviewing** resume point. |
+| **Add cards** | Intake via **Photos**, **Scanner**, or **Folder** using the active box name. Also hosts **Scanner settings**, calibration, **Automatically identify and grade cards** toggle, and quick strips for **Recently added**, **Set aside**, **Closer look**, and failed scans ready to retry. |
+| **Cards** | Search by text or exact `#number`, filter by box/set/grade/condition/confidence/PSA status, sort, bulk-select for moves or deletion, and access the PSA submission queue CSV export. (On small screens, open **Filters**.) |
+| **Sets** | Search by year or maker; sort by owned count, completion %, value, or year. Jump to **Cards**, **Duplicates**, **Check numbers** (entries outside the checklist), or **Missing** (filterable by player or exact number like `#58A`, with filtered copy/export). |
+| **Tools** | **Label & score** controls (**Measure**, **Read**, **Price**, **AI grade**), model server settings, Measurement history, Quick Review, Guided cleanup, Scan repair, Rescan Center, Grading center, and library settings. |
+
+### Intake & Scoped Tool Notes
+
+- **Folder import** expects a path accessible on the computer hosting the library. Choose **Fronts only** for single-sided scans, or pair `card.jpg` with `card_b.jpg` for FastFoto exports; otherwise files pair in filename order.
+- Turning off **Automatically identify and grade cards** still measures new scans while pausing automatic reading, pricing, and AI grading.
+- In **Tools → Label & score**, select a specific box before running **Run all steps**, a measurement preview, or a price lookup. **Look up prices** preserves hand-entered values; **Replace hand-entered prices too** asks for confirmation of the scope (**All boxes** applies to the entire library).
+
+### The Card Drawer
+
+Clicking any card opens its detail drawer:
+
+- **Scans & Controls:** Click either face for full resolution; rotate 90°/180°, swap front and back, re-measure, or delete.
+- **Overlays:** **Centring** draws measured front borders; **Boundaries** opens the physical-edge inspector (see [Inspection & Diagnostics](inspection-and-diagnostics.md)).
+- **Assessment & Value:** **Triage** (*Evaluate*, *PSA Submit*, *Pass*), four magnified corners with front corner visibility count, centring balance against PSA limits, **Value & Profit Ladder**, notices (*Set aside*, scan findings, OCR/VLM reading, grading worth, *Closer look*, price notes), and editable details/prices (correcting an identity immediately looks up local prices in `prices.db`).
+
+#### Card Drawer Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `1` – `9` | Set **My own grade** to 1–9 |
+| `0` | Set **My own grade** to 10 |
+| `←` / `→` | Step to previous / next card |
+| `B` | Toggle **Boundaries** inspector |
+| `F` | Switch between front and back faces (in Boundaries) |
+
+---
+
+## Continuing Where You Left Off
+
+Open **Home** in a browser or **Discover** on Mac, iPhone, or iPad. Check the library label and host shown above the next card—the local engine displays **Mac** and the Docker setup displays **NAS** (customize with `CARD_LIBRARY_LABEL`).
+
+- Choose **Continue reviewing** to resume a paused check or jump to the highest-priority item.
+- The **Review inbox** counts each physical copy once. Scan conflicts take priority over identity suggestions; once resolved, the same copy can reappear for a subsequent decision.
+- Use **See list** to work within one category, **Review later** to defer a card, and **Pause** to sync your current place (including active group or import) across devices connected to the same library.
+- Grading opportunities are optional and tracked with their own count.
+
+### Finish a Stack (Import Summary)
+
+1. After scanning or uploading cards, open **Latest import** (**All imports** opens earlier stacks, including separate scans into the same box). The summary updates live as measuring, reading, pricing, and AI grading complete—you can start reviewing immediately.
+2. Select **Continue reviewing** inside the summary to stay scoped to that import. Verify printed details on both sides before confirming suggested names, or use **Check details** to edit. For conflicting scans, compare against the physical card and use **Verify identity** or repair the scans first.
+3. For possible duplicates, compare side by side:
+   - Choose **Separate copy** if you own both physical cards.
+   - Choose **Same card** and confirm the rescan if you scanned one copy twice. When several originals match, compare them and pick the exact physical copy.
+   - The next check opens automatically; **Undo** brings back the previous comparison.
+4. Return to **Import summary** to view total cards added, current value (linked rescans add no extra copy or value), set-aside count, and remaining checks. **Review complete** means no open checks remain, even if AI grading is still finishing.
+
+### Quick Review
+
+Open **Quick Review** from Home, Tools, or an Import summary to batch-confirm clean suggestions in groups of up to 10, 25, or 50 cards. Only clear checklist matches with both front and back scans qualify.
+
+- Displays suggested name, card number, and local ungraded quote while preloading upcoming pairs.
+- When Tesseract is installed on the library host, Quick Review can highlight and enlarge printed text regions on the scans (always read the full scans when highlights are unavailable).
+- **Controls:**
+  - **Mark match** (`M`) marks the identity; **Later** (`L`) defers it.
+  - Arrow keys browse the group; on phones, swipe right to mark or left for later. Tap either scan to zoom.
+  - **Pause** saves one shared group for the library so another device can pick up where you left off.
+- Choose **Review** to inspect every choice before saving. Leaving a card unmarked keeps it in the inbox. Confirm once to save only the marked cards and trigger local price lookups. Any scan or suggestion that changed in the meantime must be checked again. **Undo this group** reverses the entire batch. Use **Review inbox** for uncertain matches, conflicts, and missing sides.
+
+---
+
+## Find, Organize & Pull Cards
+
+Under **Find & organize**, open **Find a card** or **Boxes & binders**. Until you record a move, every card's location defaults to its original box and scan-order position.
+
+- **Find this card** shows both faces, current storage location, and neighboring cards. When multiple copies have measurements, compare estimated grade ceilings and ties—always inspect the physical card before choosing a copy to submit.
+- **Move cards** assigns a box, row, and divider, or a binder and page. Entering a starting slot numbers the selection consecutively while preserving scan history. **Use scan order** restores the default location.
+- **Pull list** lists each physical copy once in storage order, even if it needs review, a rescan, and a PSA pull. Filter by reason, location, or status. Use **Set aside** for cards to separate, or **Add to pull list** on a card to add it to **My picks**.
+- Choose **Walk through box** and **Mark pulled** as you pull cards, then **Return cards** to put them back. Pull and return state syncs across devices. Print filtered pull sheets or storage labels from the browser, or export PDFs from the Apple apps.
+- During a walk or return, choose **Pull & review** or **Check in hand** to compare duplicates, verify identities, repair scans, prepare rescans, or record an in-hand grading inspection. **Next card** and **Review later** keep the card on the return list; **Return & continue** records that you re-shelved it.
+
+---
+
+## Guided Cleanup
+
+Open **Guided cleanup** from Tools for a focused pass over scan pairs, uncertain identities, and urgent rescans. Each physical copy appears once per pass (if it has multiple issues, it can return after the first decision).
+
+1. **Check the scan pair** against the physical card. OCR/VLM captions can be wrong. **Compare with the checklist** suggests a match when a printed name or number points to a single entry in the box's dominant set—nothing is auto-selected. Use **Compare and repair** to inspect neighboring scans or fix a side; choose **Verify identity** only after checking both faces.
+2. **Check details** against printed name, set, year, and number. Confirm or edit; **Undo** restores prior details and reopens the check.
+3. **Start rescan** only with the exact physical copy in hand. Compare proposed measurements with existing ones before changing a protected measurement.
+
+**Pause** makes the cleanup pass resumable on any connected device. **Skip for now** keeps a check open; **Revisit** cycles back through skipped cards; **Finish cleanup** closes the pass at the end. Reload before acting if another device advanced the pass.
+
+---
+
+## Scan Repair
+
+1. Open **Compare scans** from a conflict notice, or open **Scan repair** from a card or Tools (searchable by name or card ID). Enlarge both faces and compare printed details against the physical card (readers can misread team checklists or multi-player cards).
+2. Choose the right fix:
+   - **Scans are actually right:** Use **Review identity** to re-check the reading. Typing details on a flagged card carries into **Review both scans** so you confirm both sides belong to the same physical card before saving.
+   - **One bad photo:** Replace just that side, or retake it with the iPhone camera.
+   - **Swapped front/back between neighboring scans:** Use **Nearby scans** to exchange sides within the same load. Preview both cards and verify against the physical cards before saving.
+   - **Shifted run of backs:** **Preview repair** compares original and proposed sides against printed numbers using the original scan load and local checklist. Every proposed pair must be verified against its physical copy before Save enables. If multiple explanations fit, compare nearby cards in hand—CardAtlas will not guess. A missing page may require photographing the unmatched back.
+3. Saving keeps original image bytes, remeasures affected copies, and prepares fresh readings (via Apple Vision or the library reader) and local quotes while preserving hand-entered identities and prices. One **Undo repair** reverses the whole group.
+
+> [!NOTE]
+> Filters and display sort order never affect which backs are eligible for exchange—repair logic always uses the original scan load.
+
+---
+
+## Pre-Add Quality Checks
+
+Before saving new captures, CardAtlas checks for blur, glare, clipped edges, missing corners, possible duplicates, and mismatched sides:
+
+- Offline, the Apple apps check photo quality and duplicates within the current selection; checking against the full library requires a server connection.
+- A flagged folder or feeder load pauses before importing any cards. Choose **Later** to leave it paused, **Review scans** to resume, or **Stop before adding** to cancel (folder files stay untouched; feeder pages are saved for retry).
+- If a prepared feeder rescan fails before capturing a page, retry with the same card or cancel the rescan. Saved feeder pages can be retried from **Add cards** (and cannot be discarded while a retry is running).
+- Dismissing a quality reminder on a saved card can be undone in **Activity**. Missing sides and pair conflicts remain open for review.
+
+---
+
+## Activity History, Conflicts & Recovery
+
+Open **Activity** from the dashboard or any card to inspect before/after diffs:
+
+- **Undo change** reverses identity decisions (and their price lookups), card edits, copy/rescan decisions, rotations, or scan repairs (an exchange restores both cards together).
+- **Deleted cards → Restore card** recovers the catalogue entry, scan images, and saved review state. On the web, **Cards → Select** (**Select shown** selects loaded cards matching active filters) supports bulk deletion with single-click **Undo**.
+- Measurement runs link to **Review measurements** for batch/individual undo controls.
+- **Multi-device conflicts:** If another device saved first, compare your draft against saved values and choose **Keep saved values** or **Apply my edits**. Undoing checks current card/scan state and requires undoing newer edits on the same cards first.
+- **Library identity protection:** If a server address switches to a different library while a browser tab holds an unsaved draft, the tab retains its draft so you can reconnect to the original library or open the new one in a separate tab.
+
+> [!IMPORTANT]
+> **Back up the entire library folder**, including `cards.db` (which stores change history, review drafts, pull marks, grading history UUIDs, and original bytes needed for recovery). Use `card-grading-backup` rather than relying solely on `cards.csv`.

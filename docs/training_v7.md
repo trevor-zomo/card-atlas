@@ -1,5 +1,7 @@
 # V7 training on the two DGX Sparks
 
+[← Project README](../README.md) · [Documentation Index](README.md) · [Dataset v7](dataset_v7.md)
+
 **TL;DR:** Both Sparks train ConvNeXt V2 Large first, then run the DINOv2 control and ranking trials on identical batches. Each launch uses a fresh run ID and the same verified code on both hosts. The [dashboard](http://sparky1.local:6007/?tab=overview) follows the active stage automatically.
 
 ## Reading the dashboard
