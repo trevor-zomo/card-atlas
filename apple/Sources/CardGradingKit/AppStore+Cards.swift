@@ -255,14 +255,33 @@ extension AppStore {
     }
 
     public func deleteCard(_ cardId: String) async -> Bool {
+        guard let card = card(withId: cardId) else { return false }
+        return await deleteCard(card, source: collectionSource)
+    }
+
+    /// A refresh while a dialog is open must never authorize deletion of a newer edit.
+    public func deleteCard(_ confirmed: Card, source: String) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to delete"); return false }
+        guard source == collectionSource, let current = card(withId: confirmed.cardId),
+              current.editVersion == confirmed.editVersion,
+              confirmed.editVersion != nil || current == confirmed else {
+            showToast("This card changed. Review it before deleting.")
+            return false
+        }
         do {
-            let receipt = try await client.deleteCard(cardId, version: card(withId: cardId)?.editVersion)
-            showToast("Deleted \(cardId)", undo: receipt.activityID)
+            let receipt = try await client.deleteCard(confirmed.cardId, version: confirmed.editVersion)
+            guard source == collectionSource else { return false }
+            showToast("Deleted \(confirmed.cardId)", undo: receipt.activityID)
             await refresh()
-            return true
+            return source == collectionSource
         } catch {
-            showToast(error.localizedDescription)
+            guard source == collectionSource else { return false }
+            if case APIError.httpError(409, _) = error {
+                await refresh()
+                if source == collectionSource { showToast("This card changed. Review it before deleting.") }
+            } else {
+                showToast(error.localizedDescription)
+            }
             return false
         }
     }

@@ -423,6 +423,46 @@ struct LanesTests {
         #expect(store.connectionStatus.isOnline && store.unreadCount == 1)
     }
 
+    @Test("Delete keeps the confirmed version and source when the library changes during confirmation")
+    @MainActor func confirmedDeletion() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        LaneServer.forget()
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = AppStore(defaultServerURL: "http://lanes.local:8765",
+                             cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                             guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: LaneServer.session())
+        let endpoint = "/api/card/A/delete"
+        let first = #"{"library":"test","cards":[{"card_id":"A","edit_version":"one"}]}"#
+        let second = #"{"library":"test","cards":[{"card_id":"A","edit_version":"two","note":"changed"}]}"#
+        LaneServer.handler = { _, _, _ in (200, first) }
+        await store.refresh()
+        let shown = try #require(store.card(withId: "A"))
+        let source = store.collectionSource
+        #expect(await !store.deleteCard(shown, source: "wrong"))
+        LaneServer.handler = { _, path, _ in path == endpoint ? (409, #"{"error":"Updated"}"#) : (200, second) }
+        #expect(await !store.deleteCard(shown, source: source))
+        #expect(store.card(withId: "A")?.note == "changed")
+        #expect(await !store.deleteCard(shown, source: source))
+        #expect(LaneServer.requests(to: endpoint).count == 1)
+        let latest = try #require(store.card(withId: "A"))
+        LaneServer.handler = { _, path, _ in
+            path == endpoint ? (200, #"{"deleted":"A","activity_id":"undo"}"#) : (200, #"{"library":"test","cards":[]}"#)
+        }
+        #expect(await store.deleteCard(latest, source: source))
+        #expect(LaneServer.requests(to: endpoint).compactMap { $0["_version"] as? String } == ["one", "two"])
+        #expect(store.toastUndoID == "undo" && store.state.cards.isEmpty)
+        #expect(await !store.deleteCard("A"))
+        #expect(LaneServer.requests(to: "/api/card/A").isEmpty)
+    }
+
     @Test("A duplicate confirmation never follows an equal-count box, changed card, search or library")
     @MainActor func duplicateSelection() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

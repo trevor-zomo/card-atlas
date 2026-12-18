@@ -43,7 +43,7 @@ struct CardDetailView: View {
     @State private var zoomedSide: String?
     @State private var zoomedCorner: CornerPosition?
     @State private var showEditSheet: Bool = false
-    @State private var confirmingDelete: Bool = false
+    @State private var pendingDeletion: (card: Card, source: String)?
     @State private var reviewPage: RescanPage?
     @State private var collectionPage: CollectionPage?
     private var isMeasuring: Bool { store.jobs.work?.kind == "preview" && store.jobs.work?.isRunning == true }
@@ -214,7 +214,7 @@ struct CardDetailView: View {
 
                             Divider()
                             Button(role: .destructive) {
-                                confirmingDelete = true
+                                pendingDeletion = (card, store.collectionSource)
                             } label: {
                                 Label("Delete the card", systemImage: "trash")
                             }
@@ -238,8 +238,9 @@ struct CardDetailView: View {
                 guard !Task.isCancelled, key == geometryTaskKey else { return }
                 inspectGeometry = geometry
             }
+            .onChange(of: store.collectionSource) { _, _ in dismiss() }
             .onChange(of: currentId) { _, _ in
-                confirmingDelete = false
+                pendingDeletion = nil
                 activeStageSide = "front"
                 stageMode = .card
                 loupeSide = "front"
@@ -316,15 +317,15 @@ struct CardDetailView: View {
             .confirmationDialog(
                 store.state.recentActivity == nil ? "Delete this card and its scanned images?" :
                     "Delete this card? You can restore it in Activity.",
-                isPresented: $confirmingDelete,
-                titleVisibility: .visible
-            ) {
-                if let card {
-                    Button("Delete the card", role: .destructive) {
-                        Task { await performDelete(card.cardId) }
-                    }
+                isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                titleVisibility: .visible, presenting: pendingDeletion
+            ) { choice in
+                Button("Delete the card", role: .destructive) {
+                    Task { await performDelete(choice.card, source: choice.source) }
                 }
                 Button("Cancel", role: .cancel) {}
+            } message: { choice in
+                Text("\(CardLogic.displayTitle(choice.card)) · \(choice.card.cardId)")
             }
         }
         #if os(macOS)
@@ -761,14 +762,12 @@ struct CardDetailView: View {
         currentId = relatedId
     }
 
-    private func performDelete(_ id: String) async {
+    private func performDelete(_ confirmed: Card, source: String) async {
+        let id = confirmed.cardId
+        guard id == currentId else { return }
         let idx = currentIndex ?? 0
         let remaining = cardIds.filter { $0 != id }
-        let ok = await store.deleteCard(id)
-        guard ok else {
-            confirmingDelete = false
-            return
-        }
+        guard await store.deleteCard(confirmed, source: source), source == store.collectionSource else { return }
         cardIds = remaining
         if remaining.indices.contains(idx) {
             currentId = remaining[idx]
