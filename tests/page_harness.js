@@ -2,6 +2,7 @@
 // stand-in for the page, and reports what came of it as JSON. Used by tests/test_app.py: no test opened the
 // page before, and a script that stopped while it loaded went unnoticed.
 //
+//   node tests/page_harness.js                  (temporary sample library, no server required)
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits]
 //       [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
@@ -13,9 +14,25 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 
-const [staticDir, stateFile, ...flags] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const sample = !args.length || args[0].startsWith("--");
+const root = path.resolve(__dirname, "..");
+const staticDir = sample ? path.join(root, "src/card_grading/app_static") : args[0];
+const flags = sample ? args : args.slice(2);
+function demoState() {
+  const folder = fs.mkdtempSync(path.join(require("os").tmpdir(), "card-web-"));
+  const file = path.join(folder, "state.json");
+  const local = path.join(root, ".venv/bin/python");
+  const python = process.env.PYTHON || (fs.existsSync(local) ? local : "python3");
+  try {
+    require("child_process").execFileSync(python, [path.join(root, "scripts/pretend_server.py"), "--demo", "--state-out", file]);
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } finally {
+    fs.rmSync(folder, {recursive:true, force:true});
+  }
+}
 const failFirst = flags.includes("--fail-first");
-const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+const state = sample ? demoState() : JSON.parse(fs.readFileSync(args[1], "utf8"));
 const errors = [];
 if (flags.includes("--first-card")) {
   state.cards = [];
@@ -585,5 +602,6 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   }
   report.tiles = getElementById("grid").children.length;
   report.errors = errors;
+  if (errors.length) process.exitCode = 1;
   process.stdout.write(JSON.stringify(report));
 })();

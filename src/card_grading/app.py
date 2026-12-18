@@ -330,7 +330,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "queue": self.queue_state(rows, settings),
             # (for an app that knows of one job only)
             "job": self.job.as_dict() if self.job else None,
-            "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
+            "scanner": capture.scanner_installed(),
             "failed_scans": list_failed_scans(self.library),
             # whether this computer can show a notification of cards to set aside (see ``notify``)
             "can_notify": sys.platform == "darwin" and shutil.which("osascript") is not None,
@@ -407,8 +407,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def list_scanners(self) -> dict:
         """Installed status of SANE scanning and any connected SANE scanners."""
-        installed = shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None
-        return {"installed": installed, "scanners": capture.list_scanners()}
+        return {"installed": capture.scanner_installed(), "scanners": capture.list_scanners()}
 
     def ping(self, auth_required: bool = False) -> dict:
         """Lightweight health/discovery payload used by the Mac and iOS apps."""
@@ -424,7 +423,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "library": str(resolved),
             "host": socket.gethostname(),
             "cards": sum(1 for row in rows if duplicates.original(row)),
-            "scanner": shutil.which("scanimage") is not None or capture.sane_client.find_libsane() is not None,
+            "scanner": capture.scanner_installed(),
             "auth_required": auth_required,
         }
 

@@ -1,0 +1,60 @@
+"""A new checkout must be usable without a personal collection or a scanner."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run(tmp_path, *args, error=None):
+    out = tmp_path / "response.json"
+    result = subprocess.run(
+        [sys.executable, ROOT / "scripts/pretend_server.py", "--state-out", out, *args], cwd=tmp_path,
+        capture_output=True, text=True, timeout=40)
+    if error:
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    return json.loads(out.read_text())
+
+
+def test_demo_and_first_launch_are_self_contained(tmp_path):
+    folder = tmp_path / "example"
+    sample = _run(tmp_path, "--demo", "--clone", folder)
+    assert len(sample["cards"]) == 6 and len(sample["scan_repairs"]) == 1
+    assert len(sample["identity_queue"]["items"]) == 3
+    assert all("image_revision" in card for card in sample["cards"])
+    assert sample["home"]["source"]["label"] == "Demo" and sample["scanner"]
+    assert not sample["settings"]["auto"]
+    (folder / "pretend.json").write_text('{"scanner": false}')
+    assert not _run(tmp_path, "--demo", "--clone", folder, "--auto", "on")["scanner"]
+    assert not _run(tmp_path, "--demo", "--clone", folder, "--auto", "off")["settings"]["auto"]
+    assert not _run(tmp_path, "--empty", "--clone", folder, "--fresh")["cards"]
+
+
+def test_fresh_does_not_remove_unowned_folders_or_source(tmp_path):
+    private = tmp_path / "private"
+    private.mkdir()
+    original = private / "cards.csv"
+    original.write_text("keep me")
+    link = tmp_path / "shortcut"
+    link.symlink_to(private, target_is_directory=True)
+    _run(tmp_path, "--demo", "--clone", private, "--fresh", error="unmarked")
+    _run(tmp_path, "--library", private, "--clone", private, "--fresh", error="separate")
+    _run(tmp_path, "--empty", "--clone", link, "--fresh", error="symlink")
+    assert original.read_text() == "keep me"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node is required to execute browser scripts")
+def test_browser_harness_default_command(tmp_path):
+    result = subprocess.run(["node", ROOT / "tests/page_harness.js"], env={**os.environ, "PYTHON": sys.executable},
+                            cwd=tmp_path, capture_output=True, text=True, timeout=40)
+    assert result.returncode == 0, result.stderr or result.stdout
+    report = json.loads(result.stdout)
+    assert report["cards"] == 6 and not report["errors"] and report["shown"] == ["home"]

@@ -731,14 +731,32 @@ pytest
 swift test --package-path apple  # on macOS
 ```
 
-To look at the app in every state without a scanner or a model server, and without touching a real library:
+Install the development dependencies with `python -m pip install -e ".[dev]"`. With Node installed,
+`node tests/page_harness.js` runs the browser scripts against a temporary sample library and exits
+with a nonzero status on script failures. No scanner, model server or personal cards are needed.
+
+For a repeatable walkthrough, run the first command below and use the second in another terminal.
+The sample includes six fictional baseball cards, identity suggestions and a mismatched back.
 
 ```bash
-python scripts/pretend_server.py --clone /tmp/pretend_cards --port 8770   # a copy of ./my_cards, pretend scanner and models
-python scripts/page_shot.py "http://localhost:8770/#tools" tools.png --width 390 --full   # the page at phone width
+python scripts/pretend_server.py --demo --port 8770
+python scripts/page_shot.py "http://127.0.0.1:8770/#tools" tools.png --width 390 --full
 ```
 
-`<clone>/pretend.json` switches the pretend card reader and AI grader on and off and sets how long a scan and a read take, while the app runs.
+Use `--empty` for first launch. Both modes use temporary folders unless you add `--clone <test-folder>`.
+For private data, use `--library my_cards --clone <new-test-folder> --auto off` instead of `--demo`.
+`--fresh` only replaces a folder marked by the tool. Edit `<test-folder>/pretend.json` while the app
+runs to simulate outages and adjust scan and recognition times. The screenshot script finds Chrome or
+Chromium automatically, or accepts the path to the executable in `CHROME`.
+
+Check the Python and Swift contract on macOS without starting a server.
+
+```bash
+sample="$(mktemp)"
+python scripts/pretend_server.py --demo --state-out "$sample"
+swift run --package-path apple CardGradingSelfTest --strict "$sample"
+rm "$sample"
+```
 
 ## Project Layout
 
@@ -746,7 +764,7 @@ python scripts/page_shot.py "http://localhost:8770/#tools" tools.png --width 390
 pyproject.toml              package metadata, dependencies, CLI entry points, and lint/test config
 src/card_grading/
   app.py                    local HTTP server, library API, background jobs, and what a card is sent with
-  app_static/index.html     single-page browser UI (Scan, Cards, Sets, Tools)
+  app_static/index.html     single-page browser UI (Home, Add, Cards, Sets, Tools)
   capture.py                SANE duplex scanning, FastFoto/folder import, sleeve/edge extraction, failed-scan rescue
   sane_client.py            direct libsane client and Epson Wi-Fi scanner discovery, for where scanimage cannot reach the scanner
   scans.py                  card contour detection, perspective cropping, size classification, flatbed splitting

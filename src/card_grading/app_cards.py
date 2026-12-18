@@ -161,6 +161,9 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
             if column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites")}
     view["edit_version"] = activity.version(row)
+    # New libraries acquire this column on the first image edit. Both clients
+    # should receive the same shape before and after that edit.
+    view["image_revision"] = row.get("image_revision") or ""
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)

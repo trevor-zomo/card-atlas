@@ -24,7 +24,7 @@ train = ["tensorflow>=2.16"]
 scrape = ["requests>=2.31", "beautifulsoup4>=4.12", "pandas>=2", "lxml>=5"]
 vision = ["torch>=2.4", "transformers==4.56.2", "scipy>=1.11", "tensorboard>=2.16"]
 notebooks = ["pandas>=2.0", "matplotlib>=3.8", "seaborn>=0.13", "jupyter"]
-dev = ["pytest>=8.0", "ruff>=0.6", "requests>=2.31", "pyyaml>=6"]
+dev = ["pytest>=8.0", "ruff>=0.6", "requests>=2.31", "pyyaml>=6", "websockets>=12"]
 all = ["card-grading[notebooks,dev,scan,train,scrape,vision]"]
 
 [project.scripts]

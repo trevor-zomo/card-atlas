@@ -5,7 +5,13 @@ the Mac, and the library is a copy. It is for looking at the app's screens in ev
 and of the cards that wait.
 
 USAGE:
+    python scripts/pretend_server.py --demo [--state-out state.json]
+    python scripts/pretend_server.py --empty
     python scripts/pretend_server.py --clone /tmp/pretend_cards [--port 8770] [--fresh] [--auto off] [--lan]
+
+The demo and empty library are temporary unless --clone names a folder to keep.
+--state-out writes the app response and exits without opening a port. --auto also
+applies when a test copy already exists. --fresh only clears a marked test folder.
 
 ``--clone`` is made from ``--library`` (./my_cards; on a Mac a clone that takes no space) when it does
 not exist, or anew with ``--fresh``. ``--src`` runs the server of another checkout. How the pretend
@@ -24,42 +30,43 @@ Resampling a test page cannot recover details that the original scan did not cap
 import argparse
 import hashlib
 import json
-import shutil
-import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
 REPO = Path(__file__).resolve().parent.parent
 parser.add_argument("--src", default=str(REPO / "src"), help="the src folder of the checkout whose server is run")
-parser.add_argument("--library", default=str(REPO / "my_cards"), help="the library that the clone is made from")
-parser.add_argument("--clone", required=True)
+source = parser.add_mutually_exclusive_group()
+source.add_argument("--library", type=Path, help="source for a copy (default ./my_cards)")
+source.add_argument("--demo", action="store_true", help="use fictional baseball cards")
+source.add_argument("--empty", action="store_true", help="start with an empty library")
+parser.add_argument("--clone", type=Path, help="where to keep the private test copy")
+parser.add_argument("--state-out", type=Path, help="save the initial /api/state and exit")
 parser.add_argument("--port", type=int, default=8770)
 parser.add_argument("--fresh", action="store_true", help="make the clone anew")
-parser.add_argument("--auto", choices=("on", "off"), default="on")
+parser.add_argument("--auto", choices=("on", "off"))
 parser.add_argument("--lan", action="store_true", help="listen on all interfaces (for a simulator or a phone)")
 args = parser.parse_args()
 
-clone = Path(args.clone)
-if args.fresh and clone.exists():
-    shutil.rmtree(clone)
-if not clone.exists():
-    # (-c: a clone on APFS, which takes no space; elsewhere a plain copy)
-    if subprocess.run(["cp", "-Rc", args.library, str(clone)], capture_output=True, check=False).returncode:
-        shutil.copytree(args.library, clone)
-    settings = {"fee": 25.0, "min_gain": 50.0, "keep_value": 5.0, "auto": args.auto == "on", "notify": False,
-                "reader_url": "http://127.0.0.1:9", "grader_url": "http://127.0.0.1:9"}
-    (clone / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-control = clone / "pretend.json"
-if not control.exists():
-    control.write_text(json.dumps({"reader": True, "grader": True, "read_seconds": 1.0, "grade_seconds": 0.4,
-                                   "scan_cards": 8, "scan_seconds_per_card": 1.0, "scanner": True}, indent=1) + "\n")
+if not args.clone and not (args.demo or args.empty):
+    parser.error("Choose a --clone destination, --demo, or --empty.")
 
 sys.path.insert(0, args.src)
 from PIL import Image  # noqa: E402
+from pretend_library import ENDPOINT, prepare  # noqa: E402
 
 from card_grading import app, capture, grader, identify  # noqa: E402
+
+temporary = None if args.clone else tempfile.TemporaryDirectory(prefix="card-demo-")
+try:
+    clone = prepare(args.clone or Path(temporary.name) / ("Sample cards" if args.demo else "First library"),
+                    None if args.demo or args.empty else (args.library or REPO / "my_cards"),
+                    demo=args.demo, fresh=args.fresh, auto=args.auto)
+except ValueError as error:
+    parser.error(str(error))
+control = clone / "pretend.json"
 
 
 def pretend() -> dict:
@@ -78,7 +85,7 @@ def list_scanners(*_, **__):
 
 
 def scan_pages(folder, resolution=capture.DEFAULT_RESOLUTION, device=None, duplex=True, *_, on_process=None,
-               stop_event=None, **__):
+               stop_event=None, on_pages=None, **__):
     """Feed copies of cards of the library, one every so often, as the feeder would."""
     how = pretend()
     _, rows = capture.read_catalogue(clone / capture.CATALOGUE_FILE)
@@ -87,6 +94,10 @@ def scan_pages(folder, resolution=capture.DEFAULT_RESOLUTION, device=None, duple
         rows = [r for r in rows if r["card_id"] == how["replay_card"] and r.get("card_code")]
         if not rows:
             raise capture.CaptureError("Choose an identified two-sided card in the test library.")
+    if not how.get("scanner", True):
+        raise capture.CaptureError("The pretend scanner is switched off.")
+    if not rows:
+        raise capture.CaptureError("Add a two-sided photo first, or start the test server with --demo.")
     start = int(time.time()) % max(1, len(rows) - 50)
     pages = []
     for index in range(1 if how.get("replay_card") else int(how.get("scan_cards", 8))):
@@ -108,6 +119,8 @@ def scan_pages(folder, resolution=capture.DEFAULT_RESOLUTION, device=None, duple
                 path = Path(folder) / f"page_{len(pages) + 1:04d}.tif"
                 page.save(path, dpi=(resolution, resolution))
                 pages.append(path)
+                if on_pages:
+                    on_pages(len(pages))
     return pages
 
 
@@ -119,19 +132,21 @@ def check_reader(url, model=identify.DEFAULT_MODEL, timeout=0.0):
 _known = None
 
 
-def identify_row(row, library, url, model, back_rotation, turn_images, likely=None, verified=None, found=None):
+def identify_row(row, library, url, model, back_rotation, turn_images=True, likely=None, verified=None, found=None):
     """Read a card as some card of the library that was read before (the same one for the same image)."""
     global _known
     how = pretend()
     time.sleep(float(how.get("read_seconds", 1.0)))
     if not how.get("reader", True):
         return None, False, f"{row['card_id']}: {url} does not answer"
-    if _known is None:
+    if not _known:
         _, rows = capture.read_catalogue(clone / capture.CATALOGUE_FILE)
         _known = [other for other in rows if other.get("card_code")]
+    if not _known:
+        return None, False, "Add an identified example or start the test server with --demo."
     pick = _known[int(hashlib.sha1(row["card_id"].encode()).hexdigest(), 16) % len(_known)]
     if how.get("replay_card") and row.get("rescan_step"):
-        pick = next(r for r in _known if r["card_id"] == how["replay_card"])
+        pick = next((r for r in _known if r["card_id"] == how["replay_card"]), pick)
     return {column: pick.get(column, "") for column in identify.IDENTITY_COLUMNS}, False, ""
 
 
@@ -156,6 +171,12 @@ def grade_card_images(front_path, back_path=None, url=grader.DEFAULT_GRADER_URL,
     return {"grade": centre, "expected_grade": round(expected, 3), "probs": probs, "model": "convnext-v2-large-v2"}
 
 
+def inspect_scanner(*_, **__):
+    raise capture.CaptureError("Hardware inspection is unavailable on the pretend server.")
+
+
+capture.scanner_installed = lambda: pretend().get("scanner", True)
+capture.inspect_scanner = inspect_scanner
 capture.list_scanners = list_scanners
 capture.find_scanner = lambda *_, **__: SCANNER if pretend().get("scanner", True) else None
 capture.scan_pages = scan_pages
@@ -167,9 +188,20 @@ identify.DEFAULT_WORKERS = 1
 grader.fetch_health = fetch_health
 grader.grade_card_images = grade_card_images
 
-argv = ["--library", str(clone), "--port", str(args.port), "--no_browser", "--url", "http://127.0.0.1:9",
-        "--grader-url", "http://127.0.0.1:9"]
-if args.lan:
-    argv.append("--lan")
-print(f"pretend server on port {args.port}, library {clone}, source {args.src}", flush=True)
-app.main(argv)
+try:
+    if args.state_out:
+        api = app.CardApp(clone, ENDPOINT, grader_url=ENDPOINT)
+        try:
+            args.state_out.write_text(json.dumps(api.state(), ensure_ascii=False) + "\n")
+        finally:
+            api.close()
+    else:
+        argv = ["--library", str(clone), "--port", str(args.port), "--no_browser", "--url", ENDPOINT,
+                "--grader-url", ENDPOINT]
+        if args.lan:
+            argv.append("--lan")
+        print(f"pretend server on port {args.port}, library {clone}, source {args.src}", flush=True)
+        app.main(argv)
+finally:
+    if temporary:
+        temporary.cleanup()

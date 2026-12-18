@@ -964,32 +964,11 @@ def test_index_html_api_and_field_contract():
 
 
 def test_static_assets_and_traversal_guard(server):
-    for asset, mime in (
-        ("/static/styles.css", "text/css"),
-        ("/static/intake.css", "text/css"),
-        ("/static/review.css", "text/css"),
-        ("/static/cards.svg", "image/svg+xml"),
-        ("/static/js/intake.js", "application/javascript"),
-        ("/static/severity.css", "text/css"),
-        ("/static/precision.css", "text/css"),
-        ("/static/recovery.css", "text/css"),
-        ("/static/js/precision.js", "application/javascript"),
-        ("/static/js/recovery.js", "application/javascript"),
-        ("/static/js/severity.js", "application/javascript"),
-        ("/static/js/core.js", "application/javascript"),
-        ("/static/js/home.js", "application/javascript"),
-        ("/static/js/activity.js", "application/javascript"),
-        ("/static/js/repairs.js", "application/javascript"),
-        ("/static/collection.css", "text/css"),
-        ("/static/js/views.js", "application/javascript"),
-        ("/static/js/detail.js", "application/javascript"),
-        ("/static/js/review.js", "application/javascript"),
-        ("/static/js/duplex.js", "application/javascript"),
-        ("/static/js/defects.js", "application/javascript"),
-        ("/static/js/workbench.js", "application/javascript"),
-        ("/static/js/calibration.js", "application/javascript"),
-        ("/static/js/jobs.js", "application/javascript"),
-    ):
+    types = {".css": "text/css", ".svg": "image/svg+xml", ".js": "application/javascript"}
+    assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', app.INDEX_FILE.read_text())
+    assert assets and len(assets) == len(set(assets))
+    for asset in assets:
+        mime = types[Path(asset).suffix]
         req = urllib.request.Request(server + asset)
         with urllib.request.urlopen(req) as resp:
             assert resp.status == 200
@@ -1009,19 +988,17 @@ def _load_page(server, tmp_path, *flags):
     done = subprocess.run(
         [node, str(Path(__file__).with_name("page_harness.js")), str(app.INDEX_FILE.parent), str(state_file), *flags],
         capture_output=True, text=True, timeout=60, check=False)
-    assert done.returncode == 0, done.stderr
+    assert done.returncode == 0, done.stderr or done.stdout
     return json.loads(done.stdout)
 
 
 def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     report = _load_page(server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
-    assert report["scripts"] == ["js/core.js", "js/home.js", "js/views.js", "js/detail.js",
-                                 "js/review.js", "js/duplex.js", "js/precision.js", "js/recovery.js",
-                                 "js/severity.js", "js/defects.js",
-                                 "js/workbench.js", "js/calibration.js", "js/intake.js", "js/rescans.js",
-                                 "js/workspace.js", "js/identities.js", "js/activity.js", "js/repairs.js",
-                                 "js/jobs.js"]
+    # The harness loads scripts in HTML order. Every module must be included once.
+    scripts = [f"js/{p.name}" for p in (app.INDEX_FILE.parent / "js").glob("*.js")]
+    assert sorted(report["scripts"]) == sorted(scripts)
+    assert report["scripts"][0] == "js/core.js" and report["scripts"][-1] == "js/jobs.js"
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3

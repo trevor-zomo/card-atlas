@@ -498,6 +498,11 @@ def _parse_scanner_lines(stdout: str) -> list[dict]:
     return items
 
 
+def scanner_installed() -> bool:
+    """Can this computer enumerate scanners? This does not contact a feeder."""
+    return shutil.which("scanimage") is not None or sane_client.find_libsane() is not None
+
+
 def list_scanners(timeout: float = SCANNER_LIST_TIMEOUT, wifi_ips: list[str] | None = None) -> list[dict]:
     """List available SANE scanners as dicts ``{device, label, preferred}``, preferred first."""
     use_real_subproc = subprocess.run is _REAL_SUBPROCESS_RUN
