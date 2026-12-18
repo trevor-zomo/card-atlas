@@ -75,7 +75,7 @@ def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
-def queue(library, rows: list[dict], views: list[dict]) -> dict:
+def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
     saved = identity_drafts.records(library)
     items, confirmed = [], 0
     for row, view in zip(rows, views, strict=True):
@@ -86,7 +86,11 @@ def queue(library, rows: list[dict], views: list[dict]) -> dict:
                 confirmed += 1
             continue
         record = identity_drafts.current(library, row, saved)
-        items.append(_item(library, row, record))
+        item = _item(library, row, record)
+        if guide and item["check_pair"]:
+            if clue := checklist_conflict(guide, _reading(row, record)):
+                item["pair_hint"] = clue
+        items.append(item)
         if record:
             view.update(unread=False, needs_look=True)
     return {"confirmed": confirmed, "items": items}
@@ -135,6 +139,27 @@ class _Index:
 @lru_cache(maxsize=2)
 def _index(data: bytes) -> _Index:
     return _Index(data)
+
+
+def checklist_conflict(guide, reading: dict) -> str:
+    """Prioritize exact, distinct entries in one set. Never infer a swap from this hint."""
+    front, back = (_name(reading.get("read_" + face) or "") for face in ("front", "back"))
+    number = (reading.get("read_number") or "").strip().lstrip("#").lower()
+    year, maker, _ = prices._key(reading)
+    if not all((front, back, number, year, maker)) or front == back:
+        return ""
+    try:
+        index = _index(guide()[0])
+    except (ApiError, OSError):
+        return ""  # Comparing the scans still works when set lists are unavailable.
+    match = index.by_key.get((year, maker, number, back))
+    if not match:
+        return ""
+    alternatives = {key[2] for key in index.by_name.get(front, ()) if key[:2] == (year, maker)}
+    if len(alternatives) != 1 or number in alternatives or "" in alternatives:
+        return ""
+    return (f"{year} {identify._title(match['brand'])} checklist · Front name matches "
+            f"#{next(iter(alternatives)).upper()}. Back name and number match #{number.upper()}.")
 
 
 def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
@@ -246,7 +271,7 @@ def detail(app, card_id: str, query: str = "") -> dict:
     reading = _reading(row, record)
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
     options = _candidates(_index(app.guide()[0]), row, record, hint, size, query.strip()[:120])
-    warning = _warning(reading)
+    warning = checklist_conflict(app.guide, reading) or _warning(reading)
     if size == "conflict":
         warning = SIZE_WARNING
     if not warning and not options and not query:

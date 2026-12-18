@@ -109,13 +109,36 @@ def test_load_neighbors_and_read_only_preview(library):
     assert detail["card"]["place"] == 2 and detail["card"]["total"] == 3
     assert detail["card"]["front_name"] == "HANK AARON" and detail["card"]["back_name"] == "PETE ROSE"
     assert [r["card_id"] for r in detail["neighbors"]] == [A, C]
-    assert api.state()["scan_repairs"][:2] == [
-        {"card_id": cid, "kind": "pair", "reason": "Check both sides"} for cid in (A, B)]
+    repairs_list = api.state()["scan_repairs"]
+    assert [item["card_id"] for item in repairs_list[:2] if item["kind"] == "pair"] == [A, B]
+    assert "Front name matches #1" in repairs_list[1]["reason"]
+    assert "Back name and number match #320" in detail["issues"][0]["advice"]
     for data in (options(api, B, B), options(api, A, D), options(api) | {"side": "top"},
                  options(api) | {"other_id": "../oops"}, options(api) | {"photo": encoded(card(6))}):
         with pytest.raises(app.ApiError):
             repairs.preview(api, data)
     assert content == before.read_bytes()
+
+
+def test_two_exact_checklist_entries_come_before_unreliable_text_without_hiding_it(library):
+    api = library
+    raw = ROSE | {"evidence": {"front": "PETE ROSE", "back": "TEAM RECORDS", "number": "320"}}
+    identity_review.decide(api, dict(action="stage", card_id=A, reading=raw,
+                                    version=identity_review.detail(api, A)["version"]))
+    before = rows(api), pics(api)
+    state = api.state()
+    pairs = [i for i in state["scan_repairs"] if i["kind"] == "pair"]
+    assert [item["card_id"] for item in pairs] == [B, A]
+    assert pairs[1]["reason"] == "Check both sides"
+    assert next(i for i in state["home"]["tasks"] if i["kind"] == "pairs") == dict(kind="pairs", count=2, card_id=B)
+    assert identity_review.detail(api, B)["warning"] == pairs[0]["reason"]
+    assert identity_review.detail(api, A)["check_pair"]
+    evidence = ROSE | dict(read_front="PETE ROSE", read_back="HANK AARON", read_number="1")
+    assert "1975 Topps" in identity_review.checklist_conflict(api.guide, evidence)
+    for replacement in [dict(year="1976"), dict(read_number="320"), dict(read_front="PETE"),
+                        dict(read_front="HANK AARON"), dict(brand="")]:
+        assert not identity_review.checklist_conflict(api.guide, evidence | replacement)
+    assert (rows(api), pics(api)) == before
 
 
 def test_exchanging_backs_reads_both_and_restores_drafts_and_original_bytes(library, monkeypatch):

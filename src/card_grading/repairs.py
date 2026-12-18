@@ -35,7 +35,7 @@ CHANGED = "A scan or its review changed. Reopen Scan repair and check both sides
 
 def queue(rows, identities):
     """Existing scans participate without reprocessing or changing any card to open Home."""
-    conflicts = {item["card_id"] for item in identities["items"] if item["check_pair"]}
+    conflicts = {item["card_id"]: item.get("pair_hint") for item in identities["items"] if item["check_pair"]}
     items = []
     for row in rows:
         if not duplicates.original(row):
@@ -44,7 +44,7 @@ def queue(rows, identities):
         checks = [i for i in capture_quality.recorded(row) if i["code"] != "duplicate"]
         if cid in conflicts or any(i["code"] == "pair" for i in checks) or "a page of this feeder load" in (
                 row.get("note") or ""):
-            kind, reason = "pair", "Check both sides"
+            kind, reason = "pair", conflicts.get(cid) or "Check both sides"
         elif not row.get("front_file") or not row.get("back_file"):
             kind, reason = "missing", "Missing " + ("front" if not row.get("front_file") else "back")
         elif checks:
@@ -52,7 +52,7 @@ def queue(rows, identities):
         else:
             continue
         items.append({"card_id": cid, "kind": kind, "reason": reason})
-    return sorted(items, key=lambda item: item["kind"] != "pair")
+    return sorted(items, key=lambda item: (item["kind"] != "pair", not conflicts.get(item["card_id"])))
 
 
 def _load(row) -> tuple:
@@ -79,12 +79,15 @@ def _describe(app, row, records, places):
     draft = identity_drafts.current(app.library, row, records)
     reading = identity_review._reading(row, draft)
     place, total = places[row["card_id"]]
+    problem = identity_review._pair_problem(reading, match_evidence.scan_size(app.library, row))
+    if problem and problem != identity_review.SIZE_WARNING:
+        problem = identity_review.checklist_conflict(app.guide, reading) or problem
     return {"card_id": row["card_id"], "place": place, "total": total,
             "version": _version(app.library, row, records), "manual": row.get("read_by") == identify.BY_HAND,
             "front_name": reading.get("read_front") or "", "back_name": reading.get("read_back") or "",
             "number": reading.get("read_number") or row.get("card_number") or "",
             "front_rotation": draft.get("front_rotation", 0), "back_rotation": draft.get("back_rotation", 0),
-            "warning": identity_review._pair_problem(reading, match_evidence.scan_size(app.library, row))}
+            "warning": problem}
 
 
 def _bytes(library: Path, row: dict, side: str) -> bytes:
@@ -130,7 +133,7 @@ def detail(app, card_id, around="") -> dict:
             issues.append(capture_quality.issue("edge", advice="Check the edge that entered the scanner first."))
         if focus["warning"]:
             issues = [i for i in issues if i["code"] != "pair"]
-            issues.append(capture_quality.issue("pair", advice=focus["warning"]))
+            issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))
         return {"card": focus, "neighbors": neighbors, "issues": issues,
                 "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
                 "previous": load[max(0, start - 3)]["card_id"] if start else "",
