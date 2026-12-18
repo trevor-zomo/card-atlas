@@ -94,7 +94,7 @@ function laneRow(lane) {
       const progress = progressOf(job);
       body.append(h("div", { className: "lane-bar" + (progress ? "" : " unknown") },
         h("i", { style: progress ? `width:${Math.min(100, 100 * progress[0] / Math.max(1, progress[1]))}%` : "" })));
-      if (job.cancellable) actions.append(h("button", { className: "small", type: "button",
+      if (job.cancellable && !job.quality_review) actions.append(h("button", { className: "small", type: "button",
         onclick: () => run("/api/cancel", { lane }) }, "Stop"));
     } else {
       actions.append(h("button", { className: "small ghost close", type: "button", title: "Dismiss", ariaLabel: "Dismiss",

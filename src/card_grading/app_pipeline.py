@@ -86,6 +86,10 @@ class PipelineMixin:
         def run() -> None:
             try:
                 job.ended("done", work(job) or "Done")
+            except capture.ReviewStopped as stopped:
+                job.cancelled = True
+                job.at("stopped")
+                job.ended("done", str(stopped))
             except (capture.CaptureError, identify.IdentifyError, prices.PriceError, pricedb.PriceDbError,
                     backup.BackupError, sets.SetError, grader.GraderError, ApiError) as error:
                 job.ended("failed", str(error))

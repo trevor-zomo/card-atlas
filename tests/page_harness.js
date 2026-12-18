@@ -151,6 +151,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     state.home.source.key = "new";
     await run("refresh()");
     result.newSource = run('visits.get("last-visit.new")');
+    result.newPosition = run('lastIdentity()');
     const reply = json => ({ok:true, json:async () => json});
     const standard = page.fetch;
     const issue = {code:"blur", side:"back", title:"Soft detail", advice:"Hold steady."};

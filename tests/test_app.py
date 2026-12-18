@@ -1051,7 +1051,7 @@ def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
     assert not report["errors"], report["errors"]
     result = report["collection"]
     assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
-    assert result["sameSession"] == result["lastVisit"] and result["newSource"] == ""
+    assert result["sameSession"] == result["lastVisit"] and result["newSource"] == result["newPosition"] == ""
     assert result["resume"] == ["review", "box01-0002"]
     assert result["session"] == "session"
     assert result["filtered"] == [["box01-0002"], ["box01-0003"]]

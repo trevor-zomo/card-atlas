@@ -196,7 +196,7 @@ function homeSource() {
 
 function homeTasks() {
   const tasks = [...state.home.tasks], first = tasks[0];
-  const saved = remember(identityKey(), ""), review = identityQueue().items.find(r => r.card_id === saved);
+  const saved = lastIdentity(), review = identityQueue().items.find(r => r.card_id === saved);
   const kind = review?.status === "later" ? "" : review?.check_pair ? "pairs" : review?.status;
   const chosen = tasks.findIndex(t => t.kind === kind);
   if (chosen >= 0 && !["session","matches"].includes(first?.kind)) {

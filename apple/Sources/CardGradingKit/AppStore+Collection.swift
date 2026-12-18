@@ -31,8 +31,12 @@ extension AppStore {
         let source = collectionSource
         if visitSource != source {
             let legacy = "IdentityReview.\(serverURLString).\(state.library)"
-            resumedIdentityID = defaults.string(forKey: "cardgrading.review." + source) ??
-                defaults.string(forKey: legacy) ?? ""
+            let key = "cardgrading.review." + source
+            if let old = defaults.string(forKey: legacy) {
+                if defaults.string(forKey: key) == nil { defaults.set(old, forKey: key) }
+                defaults.removeObject(forKey: legacy)
+            }
+            resumedIdentityID = defaults.string(forKey: key) ?? ""
             visitSource = source
             visitSummary = ""
             if toastUndoID != nil { showToast("Library changed") }

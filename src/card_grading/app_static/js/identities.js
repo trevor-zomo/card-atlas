@@ -3,7 +3,18 @@ const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
   choices:[], timer:null, readJob:null, library:null, checkedPair:false};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
-const identityKey = () => "identify." + state.library;
+const identityKey = () => "identify." + (state.home?.source?.key || state.library);
+function lastIdentity() {
+  const key = identityKey(), previous = "identify." + state.library;
+  const saved = remember(key, null);
+  if (saved !== null || previous === key) return saved || "";
+  const legacy = remember(previous, "");
+  if (legacy) {
+    store(key, legacy);
+    store(previous, "");
+  }
+  return legacy;
+}
 const identityFields = ["year", "brand", "card_number", "player"];
 
 function identityEntry() {
@@ -91,8 +102,8 @@ function refreshIdentities() {
 }
 
 function openIdentities(filter = "", preferred = "") {
-  if (idReview.library !== state.library)
-    Object.assign(idReview, {library:state.library, box:"", filter:"active", card:remember(identityKey(), "")});
+  if (idReview.library !== identityKey())
+    Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity()});
   if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
   if (!identityItems().length && identityQueue().items.length) {
     idReview.box = "";

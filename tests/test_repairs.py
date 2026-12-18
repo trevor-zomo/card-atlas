@@ -349,6 +349,9 @@ def test_folder_check_holds_no_lock_and_requires_the_current_load(library, tmp_p
         assert len(rows(api)) == 4 + int(keep) and rows(api)[A]["note"] == "concurrent"
         if keep:
             assert json.loads(rows(api)["new-0001"]["capture_checks"])[0]["code"] == "duplicate"
+        else:
+            assert job.state == "done" and job.step == "stopped" and "Original files kept" in job.message
+            assert sorted(p.name for p in folder.iterdir()) == ["1.jpg", "1_b.jpg"]
     finally:
         job.stop.set()
 
@@ -405,6 +408,7 @@ def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatc
         assert check["items"][0]["issues"][0]["code"] == "blur"
         quality.decide(api, {"token": check["token"], "action": "stop"})
         wait_until(lambda: job.state != "running")
+        assert job.state == "done" and job.step == "stopped" and "saved for retry" in job.message
         assert len(rows(api)) == 4
         kept = api.state()["failed_scans"]
         assert len(kept) == 1 and kept[0]["pages"] == 2

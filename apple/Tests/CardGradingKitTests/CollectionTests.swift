@@ -33,7 +33,10 @@ struct CollectionTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         var store = AppStore(userDefaults: defaults)
         store.state = try state()
+        let legacy = "IdentityReview.\(store.serverURLString).\(store.state.library)"
+        defaults.set("C", forKey: legacy)
         store.noteLibraryVisit()
+        #expect(store.resumedIdentityID == "C" && defaults.string(forKey: legacy) == nil)
         #expect(store.visitSummary.isEmpty)
         store.rememberIdentity("B")
         store = AppStore(userDefaults: defaults)

@@ -16,7 +16,13 @@ def source(library: Path) -> dict:
     path = library.resolve()
     host = socket.gethostname().removesuffix(".local")
     label = os.getenv("CARD_LIBRARY_LABEL", "").strip() or ("Mac" if sys.platform == "darwin" else "Server")
-    return {"key": hashlib.sha256(f"{label}/{host}/{path}".encode()).hexdigest()[:24],
+    # Browser storage and the Apple app already separate origins. A NAS container can get a
+    # new hostname on every update, while the mounted library stays in the same place.
+    try:
+        folder = path.stat().st_ino
+    except OSError:
+        folder = 0
+    return {"key": hashlib.sha256(f"{label}/{path}/{folder}".encode()).hexdigest()[:24],
             "name": path.name, "host": host, "label": label}
 
 

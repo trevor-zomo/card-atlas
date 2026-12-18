@@ -267,9 +267,9 @@ def load_review(app, job, options):
         try:
             while not job.keep_load.wait(0.25):
                 if job.stop.is_set() or app._closed.is_set():
-                    raise capture.CaptureError("Stopped before saving this load.")
+                    raise capture.ReviewStopped("Stopped before adding cards. Original files kept.")
             if job.stop.is_set():
-                raise capture.CaptureError("Stopped before saving this load.")
+                raise capture.ReviewStopped("Stopped before adding cards. Original files kept.")
         finally:
             job.quality_review = None
         return flagged

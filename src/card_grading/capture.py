@@ -162,6 +162,10 @@ class CaptureError(Exception):
     """The scan or import could not be carried out."""
 
 
+class ReviewStopped(CaptureError):
+    """The collector stopped a reviewed load before any cards were added."""
+
+
 @dataclass(frozen=True)
 class CardScan:
     """The scans of one card, as files that still have to be imported."""
@@ -1320,6 +1324,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
             except OSError as copy_error:
                 raise CaptureError(f"The {len(pages)} scanned page(s) could not be added to the library ({reason}), "
                                    f"and could not be kept either ({copy_error})") from error
+            if isinstance(error, ReviewStopped):
+                raise ReviewStopped("Stopped before adding cards. Scanned pages saved for retry.") from error
             raise CaptureError(
                 f"The {len(pages)} scanned page(s) could not be added to the library ({reason}). They were kept in "
                 f"{kept}: once the cause is put right, import that folder instead of feeding the cards again."

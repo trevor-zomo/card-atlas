@@ -46,6 +46,13 @@ def test_sources_and_since_last_visit_totals_are_private_to_a_library(tmp_path, 
     first = dashboard.source(a)
     assert first["name"] == "cards" and first["label"] == "NAS" and first["host"] == "Cards"
     assert first["key"] == dashboard.source(a)["key"] != dashboard.source(b)["key"]
+    monkeypatch.setattr(dashboard.socket, "gethostname", lambda: "new-container")
+    assert first["key"] == dashboard.source(a)["key"]
+    a.rename(a.with_name("previous"))
+    a.mkdir()
+    assert first["key"] != dashboard.source(a)["key"]
+    a.rmdir()
+    a.with_name("previous").rename(a)
     monkeypatch.setenv("CARD_LIBRARY_LABEL", "Mac")
     assert dashboard.source(a)["key"] != first["key"]
     activity.added(a, [dict(card_id=str(i), batch="a") for i in range(3)])
