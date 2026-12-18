@@ -105,9 +105,9 @@ function refreshIdentities() {
 }
 
 function openIdentities(filter = "", preferred = "") {
-  idReview.only = cleanupDialog.open ? preferred : "";
+  idReview.only = cleanupDialog.open || inboxDialog.open ? preferred : "";
   for (const id of ["identity-filters","identity-progress","identity-nav"]) $(id).hidden = !!idReview.only;
-  $("identity-close").textContent = idReview.only ? "Back to cleanup" : "Done";
+  $("identity-close").textContent = idReview.only ? (inboxDialog.open ? "Back to review" : "Back to cleanup") : "Done";
   if (idReview.library !== identityKey())
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity()});
   if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
@@ -333,7 +333,8 @@ async function identityDecision(action, fields) {
     idReview.writing = false;
     if (idReview.only) {
       identityDialog.close();
-      cleanupReceipt(message, result.activity_id);
+      if (inboxDialog.open) flowNote(reviewFlow, message, result.activity_id);
+      else cleanupReceipt(message, result.activity_id);
       return;
     }
     identityMessage(message);

@@ -95,7 +95,7 @@ function repairQueue(kind) {
 function openRepairs(cardId = "", kind = "") {
   if (repairState.writing) return;
   repairState.kind = kind;
-  repairState.selection = cleanupDialog.open && cardId ? [cardId] : repairQueue(kind).map(i => i.card_id);
+  repairState.selection = (cleanupDialog.open || inboxDialog.open) && cardId ? [cardId] : repairQueue(kind).map(i => i.card_id);
   if (!repairDialog.open) repairDialog.showModal();
   if (cardId) return showRepair(cardId);
   repairList();
@@ -182,6 +182,7 @@ function repairFace(entry, side, options = {}) {
   return figure;
 }
 function repairNav(cardId) {
+  if (inboxDialog.open) return centerButton("Back to review", () => repairDialog.close());
   if (cleanupDialog.open) return centerButton("Back to cleanup", () => repairDialog.close());
   const ids = repairState.selection, index = ids.indexOf(cardId);
   const nav = h("div", {className:"repair-nav"}, centerButton("All scans", () => openRepairs()));
@@ -303,10 +304,11 @@ async function applyRepair(change, preview, dismiss = false) {
     }
     await refresh();
     if (selected && !cardEdits.has(selected)) fillDetail(true);
-    if (cleanupDialog.open) {
+    if (cleanupDialog.open || inboxDialog.open) {
       repairDialog.close();
       if (identityDialog.open && !idReview.editing) identityDialog.close();
-      cleanupReceipt(dismiss ? "Reminder dismissed." : "Repair saved. " +
+      const report = inboxDialog.open ? (text, id) => flowNote(reviewFlow, text, id) : cleanupReceipt;
+      report(dismiss ? "Reminder dismissed." : "Repair saved. " +
         (receipt.needs_read.length ? "Check the updated scans in Identify cards." : "Measurements updated."), receipt.activity_id);
       return;
     }

@@ -80,7 +80,9 @@ def _bookmark(library):
 
 def view(library, rows, cards, identities, checks, records, loads):
     items = [i for i, _, _ in _issues(library, rows, identities, checks, records)]
-    items.sort(key=lambda i: (i["later"], ORDER.index(i["kind"])))
+    # Scan repair already puts contradictions in the checklist ahead of ambiguous readings.
+    repair_order = {item["card_id"]: n for n, item in enumerate(checks)}
+    items.sort(key=lambda i: (i["later"], ORDER.index(i["kind"]), repair_order.get(i["card_id"], 0)))
     active = {i["card_id"] for i in items}
     bookmark = _bookmark(library)
     resume = next((load["id"] for load in loads if load["id"] == bookmark["load_id"]

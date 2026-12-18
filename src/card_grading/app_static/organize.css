@@ -1,0 +1,126 @@
+/* Collection overview and shared review actions */
+.guide-home { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.guide-home h2, .receipt-title, .walk-progress, .issue-heading, .flow-bar {
+  display:flex; gap:10px; align-items:center;
+}
+.guide-home h2 svg, .receipt-title svg, .organize-link > svg:first-child { color:var(--accent); }
+.guide-home .home-section-head { margin-bottom:14px; }
+.inbox-overview, .portfolio-overview, .last-import, .home-actions { display:flex; flex-direction:column; min-width:0; }
+.inbox-overview .next-task { flex:1; }
+.inbox-overview > small { margin-top:12px; color:var(--muted); }
+.inbox-overview .next-copy h3 { font-size:clamp(22px,2.1vw,28px); }
+.inbox-overview .next-copy p, .portfolio-overview p, .optional-note, .home-processing .center-note {
+  color:var(--muted); font-size:15px; line-height:1.45; margin:5px 0 14px;
+}
+.inbox-overview .next-copy p { margin-bottom:2px; }
+.portfolio-overview .box-progress { margin-top:auto; }
+.portfolio-overview .box-progress strong { color:var(--ink); }
+.guide-home .hero-value { font-size:clamp(27px,2.5vw,35px); }
+.last-import .recent-photos, #inbox-dialog .recent-photos { margin:2px 0 12px; }
+.organize-link {
+  display:flex; justify-content:flex-start; width:100%; padding:11px 6px; gap:14px; color:var(--ink);
+  text-align:left; font-size:16px; background:transparent; align-items:center;
+}
+.organize-link > span { flex:1; display:grid; gap:3px; min-width:0; overflow-wrap:anywhere; }
+.organize-link strong { font-weight:620; }
+.organize-link small, .flow-bar span, .receipt-facts small {
+  color:var(--muted); font-size:14px; line-height:1.32; font-weight:450;
+}
+.organize-link > svg:last-child { color:var(--muted); width:16px; }
+.home-actions .organize-link { flex:1; }
+.home-actions .home-section-head { margin-bottom:4px; }
+.last-import > div:last-child { display:flex; flex-direction:column; flex:1; justify-content:space-between; }
+.home-processing .small { flex:0 1 auto; }
+#inbox-body .organize-link + .organize-link, #inbox-body .import-row + .import-row { margin-top:0; }
+#inbox-body > *, #storage-body > *, #inbox-actions, #storage-actions { overflow-wrap:anywhere; }
+.flow-bar, .issue-heading { justify-content:space-between; flex-wrap:wrap; }
+.issue-heading .center-note, .copy-pair .center-note { margin-top:4px; }
+.issue-heading button { max-width:100%; overflow-wrap:anywhere; text-align:left; }
+.issue-faces .find-pair:not(:first-child) { margin-top:12px; }
+.copy-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; text-align:center; }
+.copy-pair figure { margin:8px 0; }
+.copy-pair figcaption { display:none; }
+.copy-pair b { font-size:15px; line-height:1.3; }
+.copy-pair > div { min-width:0; }
+.copy-pair .repair-face, .find-pair .repair-face { height:clamp(175px,32dvh,380px); }
+.receipt-facts { display:grid; gap:8px; grid-template-columns:repeat(4,minmax(0,1fr)); }
+.receipt-facts div { padding:14px; display:grid; gap:4px; border-radius:12px; background:var(--panel-2); }
+.receipt-facts strong { font-size:21px; letter-spacing:-.02em; }
+.receipt-progress, .location-form, .location-form label { display:grid; gap:10px; }
+.receipt-progress { padding:16px 0 5px; border-top:1px solid var(--line); }
+.stage-count { display:grid; align-items:center; grid-template-columns:6em minmax(0,1fr) auto; gap:12px; font-size:14px; }
+.stage-count span, .walk-progress strong { font-variant-numeric:tabular-nums; }
+.stage-count progress, .walk-progress progress { width:100%; height:8px; accent-color:var(--accent); }
+.walk-progress { display:grid; grid-template-columns:auto 1fr; }
+/* Physical storage */
+.storage-container { background:var(--panel-2); padding:6px 14px 14px; border-radius:14px; }
+.storage-container .small { background:var(--panel); }
+.storage-container .organize-link { padding-inline:0; }
+.storage-fields, .pull-filters { display:grid; gap:12px; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr); }
+.location-form label { font-size:15px; color:var(--muted); gap:6px; min-width:0; }
+.location-form .storage-fields { grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr)); }
+.location-form select, .location-form input, .storage-fields input, .storage-fields select, .pull-filters select {
+  width:100%; min-width:0; min-height:44px; font-size:16px; color:var(--ink);
+}
+.pull-filters { grid-template-columns:minmax(0,1.2fr) repeat(2,minmax(0,1fr)); gap:8px; }
+.shelf-label { color:var(--accent); font-weight:640; background:var(--accent-soft); font-size:18px; padding:12px 14px; border-radius:12px; }
+.physical-row .change-copy small { display:block; }
+.physical-row .change-copy > small:first-of-type { color:var(--ink); }
+.physical-row + .physical-row { border-top:1px solid var(--line); border-radius:0; }
+#inbox-dialog .small, #storage-dialog .small { min-height:42px; }
+#inbox-actions button, #storage-actions button { white-space:normal; max-width:100%; flex:1 1 auto; }
+#inbox-note, #storage-note { gap:6px; flex-wrap:nowrap; font-size:14px; }
+#inbox-note button, #storage-note button { flex:none; }
+@media (max-width:790px) {
+  .guide-home { grid-template-columns:minmax(0,1fr); gap:14px; }
+  .guide-home .small { min-height:40px; font-size:14px; }
+  .guide-home .home-section-head { margin-bottom:10px; }
+  .inbox-overview .next-task { gap:12px; }
+  .inbox-overview .next-task .primary { width:100%; padding:10px; gap:6px; }
+}
+@media (max-width:560px) {
+  .inbox-overview .continue-photo { width:76px; }
+  .guide-home h2 { font-size:18px; }
+  .receipt-facts { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .receipt-facts div { padding:10px 12px; }
+  .receipt-facts strong { font-size:19px; }
+  .storage-fields { grid-template-columns:minmax(0,1fr); }
+  .pull-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .pull-filters > :first-child { grid-column:1 / -1; }
+  #inbox-actions .primary, #storage-actions .primary { flex-basis:100%; min-height:48px; }
+  #inbox-actions, #storage-actions { padding-bottom:max(12px,env(safe-area-inset-bottom)); }
+  .copy-pair .repair-face, .find-pair .repair-face { height:clamp(150px,26dvh,270px); }
+  .issue-heading { gap:6px; }
+  .copy-pair { gap:8px; }
+  .guide-home .home-section-head, .home-section-head { flex-wrap:wrap; }
+}
+@media print {
+  body.printing-storage > :not(#storage-paper), body.printing-storage dialog::backdrop { display:none !important; }
+  body.printing-storage { background:white; overflow:visible !important; color:black; padding:0; margin:0; height:auto; }
+  body.printing-storage #storage-paper[hidden] { display:block !important; font:11pt system-ui,sans-serif; overflow-wrap:anywhere; }
+  #storage-paper section { break-inside:avoid; color:black; }
+  #storage-paper h1 { font-size:16pt; }
+  #storage-paper table { table-layout:fixed; width:100%; border-collapse:collapse; line-height:1.3; }
+  #storage-paper thead { display:table-header-group; }
+  #storage-paper tr { break-inside:avoid; }
+  #storage-paper th { text-align:left; border-bottom:1.5pt solid #333; }
+  #storage-paper th:first-child { width:27%; }
+  #storage-paper th:nth-child(2) { width:34%; }
+  #storage-paper th:last-child { width:16%; }
+  #storage-paper td, #storage-paper th { padding:6pt 5pt; }
+  #storage-paper td { border-bottom:.6pt solid #aaa; font-size:10pt; vertical-align:middle; }
+  #storage-paper td span { display:block; white-space:nowrap; }
+  #storage-paper td i { display:inline-block; width:10pt; height:10pt; vertical-align:middle; margin-right:5pt; border:1px solid #555; line-height:9pt; font-style:normal; }
+  #storage-paper td span + span { margin-top:3pt; }
+  #storage-paper small { display:block; font-size:10pt; }
+  #storage-paper.box-labels h1 { display:none; }
+  #storage-paper.box-labels section { display:inline-block; vertical-align:top; box-sizing:border-box; border:1px dashed #777; width:49%; min-height:1.75in; padding:12pt; }
+  #storage-paper.box-labels h2 { font-size:19pt; margin:0 0 6pt; }
+}
+
+@media (max-width:560px) {
+  #inbox-body:has(.copy-pair) .repair-face { height:clamp(130px,23dvh,240px); }
+  .copy-pair .center-note { font-size:14px; }
+  #inbox-body:has(.copy-pair) ~ #inbox-actions button:not(.primary) { padding-inline:7px; font-size:13.5px; }
+  #inbox-body:has(.copy-pair) > .center-note { font-size:14px; line-height:1.38; }
+}

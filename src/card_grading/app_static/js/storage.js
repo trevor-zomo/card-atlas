@@ -1,0 +1,337 @@
+// A card's assigned location and its scan history are different coordinates.
+const storageDialog = $("storage-dialog");
+const storageFlow = {name:"storage", busy:false, displayed:"", page:"", stack:[], refresh:refreshStorage};
+const pullKinds = {review:"Review", aside:"Set aside", rescan:"Rescan", submit:"PSA queue", personal:"My picks"};
+const pullStates = {waiting:"To pull",pulled:"Pulled",returned:"Returned"};
+const storageOrder = () => new Map((state.home?.storage?.containers || []).flatMap(c => c.card_ids).map((id,i) => [id,i]));
+const containerName = place => (place.kind === "binder" ? "Binder " : "") + place.name;
+const cardLocation = card => card?.location?.title || card?.batch || "";
+const pullReasons = item => item.kinds.map(k => pullKinds[k]).join(" · ") || "Return to storage";
+
+function openStorage(page = "boxes", options = {}) {
+  if (storageFlow.busy || !state.home?.storage) return;
+  storageFlow.stack = [];
+  storagePage(page,options);
+}
+function storagePage(page, options = {}, back = false) {
+  const flow = storageFlow;
+  if (flow.busy) return;
+  if (storageDialog.open && !back) flow.stack.push([flow.page,flow.options,$("storage-body").scrollTop]);
+  Object.assign(flow,{page,options:{...options},displayed:""});
+  if (!storageDialog.open) storageDialog.showModal();
+  flowNote(flow,"");
+  refreshStorage();
+}
+function storageBack() {
+  if (storageFlow.busy) return;
+  const entry = storageFlow.stack.pop();
+  if (!entry) return storageDialog.close();
+  storagePage(entry[0],entry[1],true);
+  $("storage-body").scrollTop = entry[2];
+}
+function refreshStorage() {
+  const data = state.home?.storage, flow = storageFlow;
+  $("storage-sort").hidden = $("tool-storage").hidden = $("tool-pulls").hidden = !data;
+  if (!storageDialog.open || flow.busy) return;
+  if (!data) return storageDialog.close();
+  const key = [state.jobs?.revision,disconnected()].join("|");
+  if (flow.displayed && (flow.displayed === key || flow.page === "move")) {
+    if (flow.page === "move" && disconnected()) flowNote(flow,"Reconnect to save this move.");
+    return;
+  }
+  const body = $("storage-body"), actions = $("storage-actions");
+  const scroll = body.scrollTop;
+  const search = document.activeElement?.id === "storage-search";
+  const fresh = !flow.displayed;
+  flow.displayed = key;
+  body.replaceChildren();
+  actions.replaceChildren();
+  $("storage-title").textContent = {boxes:"Boxes & binders",find:"Find a card",card:"Find this card",
+    move:"Move cards",pulls:"Pull list",walk:"Walk through box"}[flow.page];
+  $("storage-close").textContent = flow.page === "walk" ? "Pause" : flow.page === "move" ? "Cancel" : "Done";
+  const renderers = {boxes:storageBoxes,find:storageFind,card:storageCard,move:storageMove,pulls:storagePulls,walk:storageWalk};
+  renderers[flow.page](body,actions,data,flow.options);
+  if (flow.stack.length && flow.page !== "move") actions.append(centerButton("Back", storageBack));
+  actions.hidden = !actions.children.length;
+  body.scrollTop = fresh || flow.page === "walk" ? 0 : scroll;
+  if (search && $("storage-search")) $("storage-search").focus();
+}
+function storageBoxes(body,actions,data) {
+  body.append(h("div", {className:"continue-links"},
+    centerButton("Find a card", () => storagePage("find")),centerButton("Pull list", () => storagePage("pulls"))),
+    centerText("Cards start in scan order. Move them to record their current box, row, divider or binder page."));
+  const cards = centerCards();
+  for (const place of data.containers) {
+    const group = place.card_ids.map(id => cards.get(id)).filter(Boolean);
+    const count = group.filter(c => c.location.custom).length;
+    body.append(h("div", {className:"storage-container"},
+      homeLink("library",containerName(place),cardsOf(group.length) + (count ? " · " + count + " assigned" : " · Scan order"),
+        () => storagePage("find",{container:place.id})),
+      h("div", {className:"continue-links"}, centerButton("Browse", () => showCardGroup(place.card_ids,containerName(place),"storage")),
+        centerButton("Walk through", () => storagePage("pulls",{container:place.id})),
+        centerButton("Print label", () => printLabels([place])))));
+  }
+  if (data.containers.length) actions.append(centerButton("Print all labels", () => printLabels(data.containers)));
+}
+function storageChoice(label, options, current, changed) {
+  const field = h("select", {ariaLabel:label}, options.map(([value,title]) => h("option", {value},title)));
+  field.value = current || "";
+  field.onchange = () => changed(field.value);
+  return field;
+}
+function storageContainerField(data,options,change) {
+  const places = data.containers.map(c => [c.id,containerName(c)]);
+  if (options.container && !places.some(([id]) => id === options.container)) places.push([options.container,"Storage has changed"]);
+  return storageChoice("Storage location",[["","All locations"],...places],options.container,value => {
+    options.container = value; change();
+  });
+}
+function physicalRow(card, subtitle = "", action = () => storagePage("card",{cid:card.card_id})) {
+  return h("button", {className:"change-row physical-row",type:"button",onclick:action},
+    card.front_file ? h("img", {loading:"lazy",alt:"",src:imageUrl(card,"front",144)}) : collectionIcon("scan"),
+    h("span", {className:"change-copy"},h("strong", {}, cardTitle(card)),h("small", {},cardLocation(card)),
+      subtitle && h("small", {},subtitle)), collectionIcon("next"));
+}
+function storageFind(body,actions,data,options) {
+  const cards = centerCards(), list = h("div", {className:"storage-list"});
+  const search = h("input", {type:"search",id:"storage-search",placeholder:"Player, #number, card ID or location",
+    ariaLabel:"Find a card",value:options.query || ""});
+  const matches = () => {
+    const words = (options.query || "").trim().toLowerCase().split(/\s+/);
+    const rows = data.containers.filter(c => !options.container || c.id === options.container)
+      .flatMap(c => c.card_ids).map(id => cards.get(id)).filter(c => c && words.every(word => word.startsWith("#") ?
+        numberKey(c.card_number) === numberKey(word) :
+        [c.player,c.card_code,c.card_id,c.team,c.year,c.brand,c.card_number,cardLocation(c)]
+          .some(value => (value || "").toLowerCase().includes(word))));
+    list.replaceChildren(centerText(rows.length ? cardsOf(rows.length) + " in storage order" : "No matching cards."));
+    const more = start => {
+      for (const c of rows.slice(start,start+36)) list.append(physicalRow(c,[nice(c.brand),c.year,copyName(c)].filter(Boolean).join(" · ")));
+      if (rows.length > start+36) list.append(centerButton("Show more", e => { e.currentTarget.remove(); more(start+36); }));
+    };
+    more(0);
+  };
+  search.oninput = () => { options.query = search.value; matches(); };
+  body.append(h("div", {className:"storage-fields"}, search, storageContainerField(data,options,matches)),list);
+  matches();
+}
+function showPhysicalCard(card) {
+  if (inboxDialog.open) inboxDialog.close();
+  storageDialog.close();
+  openDetail(card.card_id,[card.card_id]);
+}
+function storageCard(body,actions,data,{cid}) {
+  const card = centerCards().get(cid);
+  const box = data.containers.find(c => c.card_ids.includes(cid));
+  if (!card || !box) return body.append(centerText("This copy changed. Resolve its match or open the original."));
+  const index = box.card_ids.indexOf(cid);
+  const copies = data.copies.find(g => g.card_ids.includes(cid));
+  const pull = data.pulls.find(p => p.card_id === cid);
+  const item = state.home.inbox.items.find(i => i.card_id === cid);
+  body.append(h("h3", {},centerCardLabel(card)), h("div", {className:"shelf-label"},cardLocation(card)),
+    scanPair(card),
+    centerText("Original scan · " + card.batch + " · Position " + card.position + " · " +
+      (card.load_place || "–") + " of " + (card.load_size || "–") + " in this import · " + scannedAt(card)),
+    h("div", {className:"continue-links"}, centerButton("Open card", () => showPhysicalCard(card)),
+      item && centerButton(reviewName(item.kind), () => {
+        storageDialog.close();
+        if (item.kind === "match") return showPair(card);
+        openInbox("review","",item.later ? "later" : item.kind,cid);
+      }),
+      centerButton(pull?.kinds.includes("personal") ? "Remove my pick" : "Add to pull list",
+        () => changePull(card,pull,pull?.kinds.includes("personal") ? "remove" : "add"))));
+  if (pull) body.append(centerText([pullStates[pull.state],pullReasons(pull)].join(" · ")));
+  if (copies) {
+    const lead = copies.leaders.length === 1 ? copies.leaders[0] : "";
+    const n = copies.measured;
+    body.append(h("h3", {}, "Compare physical copies"),
+      centerText(!copies.leaders.length ? "More measurements are needed before comparing limits." :
+        (lead ? "Highest measured limit · " + lead : "Tied for highest measured limit") + " · " + copies.limit +
+        " across " + n + " measured copies. A scan limit is an upper bound."));
+    for (const c of cardsFor(copies.card_ids)) body.append(physicalRow(c,[c.card_id,
+      copies.leaders.includes(c.card_id) && (lead ? "Highest limit" : "Tied"),
+      c.scan_grade ? "Limit " + c.scan_grade : "No limit"].filter(Boolean).join(" · "),
+      () => storagePage("card",{cid:c.card_id},true)));
+    body.append(centerButton("Compare side by side", () => showPair(card,cardsFor(copies.card_ids.filter(id => id !== cid)))));
+  }
+  const neighbors = cardsFor([box.card_ids[index-1],box.card_ids[index+1]].filter(Boolean));
+  if (neighbors.length) body.append(h("h3", {}, "Nearby in storage"),
+    ...neighbors.map(c => physicalRow(c,c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card",
+      () => storagePage("card",{cid:c.card_id},true))));
+  if (pull) actions.append(centerButton(pull.state === "pulled" ? "Mark returned" : "Mark pulled",
+    () => changePull(card,pull,pull.state === "pulled" ? "return" : "pull")));
+  actions.append(centerButton("Move card", () => storagePage("move",{ids:[cid]}),"primary"));
+}
+
+function storageMove(body,actions,data,{ids}) {
+  const cards = cardsFor(ids), selection = freezeCards(ids);
+  const single = cards.length === 1;
+  const current = single && cards[0].location;
+  const values = current?.custom ? current : {box:single ? current.box : ""};
+  $("storage-title").textContent = single ? "Move card" : "Move " + cardsOf(cards.length);
+  const fields = {};
+  const field = (key,label,number = false) => {
+    const input = h("input", {type:"text", value:values[key] || "", maxLength:number ? 7 : 60,
+      inputMode:number ? "numeric" : "text", autocomplete:"off", id:"location-" + key});
+    fields[key] = input;
+    const options = data.containers.filter(box => box.kind === key);
+    if (options.length) input.setAttribute("list","existing-" + key);
+    return h("label", {},label,input,!!options.length && h("datalist",{id:"existing-" + key},
+      options.map(box => h("option",{value:box.name}))));
+  };
+  const box = h("div", {className:"storage-fields"},field("box","Box"),field("row","Row"),field("divider","Divider"));
+  const binder = h("div", {className:"storage-fields"},field("binder","Binder"),field("page","Page",true));
+  const choose = value => {box.hidden = value !== "box"; binder.hidden = value !== "binder";};
+  const mode = storageChoice("Storage type",[["box","Box"],["binder","Binder"]],current?.binder ? "binder" : "box",choose);
+  choose(mode.value);
+  body.append(h("h3", {}, single ? centerCardLabel(cards[0]) : cardsOf(cards.length) + " selected"),
+    centerText(single ? "Currently in " + cardLocation(cards[0]) : "Moves in selection order. Enter a starting slot to number the cards consecutively."),
+    h("div", {className:"location-form"},h("label", {}, "Store in",mode),box,binder,
+      field("slot",single ? "Slot (optional)" : "First slot (optional)",true)),
+    centerText("Only the physical location changes. The import, position and saved scans stay the same."));
+  if (!single) {
+    const preview = h("details", {}, h("summary", {}, "Check selected cards"));
+    for (const c of cards) preview.append(centerText(centerCardLabel(c) + " · " + cardLocation(c)));
+    body.append(preview);
+  }
+  function move(reset) {
+    const keys = mode.value === "binder" ? ["binder","page","slot"] : ["box","row","divider","slot"];
+    const location = Object.fromEntries(keys.map(key => [key,fields[key].value.trim()]));
+    if (!reset && !location[mode.value]) return flowNote(storageFlow,"Enter a " + mode.value + " name.");
+    return saveFlow(storageFlow, () => confirmCards("/api/storage/move",selection,ids,reset ? {reset:true} : {location}),
+      result => {
+        const previous = storageFlow.stack.pop();
+        storageFlow.page = previous?.[0] || "boxes";
+        storageFlow.options = previous?.[1] || {};
+        if (!single) toggleSelectMode(false);
+        return result.changed ? (reset ? "Original storage restored." : cardsOf(result.changed) + " moved.") : "Location unchanged.";
+      });
+  }
+  if (cards.some(c => c.location?.custom)) actions.append(centerButton("Use scan order", () => move(true)));
+  actions.append(centerButton(single ? "Save location" : "Move selected cards", () => move(false),"primary"));
+}
+
+function changePull(card,pull,action,advance = false) {
+  const id = card.card_id;
+  const request = {library_key:state.home.source.key,_versions:{[id]:card.edit_version},card_id:id,action,
+    version:pull?.version || "",kinds:pull?.kinds || []};
+  return saveFlow(storageFlow, () => api("/api/storage/pull",request), () => {
+    if (advance) storageFlow.options.offset = 0;
+    return ({pull:"Pulled",return:"Returned",add:"Added to my picks",remove:"Removed from my picks",reset:"Reopened"})[action] +
+      " · " + cardTitle(card);
+  });
+}
+function pullRows(data,options) {
+  let set;
+  if (options.container) set = new Set(data.containers.find(c => c.id === options.container)?.card_ids || []);
+  if (options.scope) {
+    const load = state.home.loads.find(l => l.id === options.scope);
+    set = new Set((load?.card_ids || []).filter(id => !set || set.has(id)));
+  }
+  return data.pulls.filter(p => (!set || set.has(p.card_id)) && (!options.kind || p.kinds.includes(options.kind)));
+}
+function pullSummary(list) {
+  return Object.entries(pullStates).map(([key,label]) => list.filter(p => p.state === key).length + " " + label.toLowerCase()).join(" · ");
+}
+function storagePulls(body,actions,data,options) {
+  const redraw = () => { storageFlow.displayed = ""; refreshStorage(); };
+  const filter = (key,label,all,choices) => storageChoice(label,[["",all],...Object.entries(choices)],options[key],
+    value => { options[key] = value; redraw(); });
+  const load = state.home.loads.find(l => l.id === options.scope);
+  if (options.scope) body.append(homeLink("history",load ? loadName(load) : "Import unavailable","Show all imports",() => {
+    options.scope = ""; redraw();
+  }));
+  body.append(h("div",{className:"pull-filters"},storageContainerField(data,options,redraw),
+    filter("kind","Reason","All reasons",pullKinds),filter("status","Progress","All stages",pullStates)));
+  const rows = pullRows(data,options);
+  const shown = rows.filter(r => !options.status || r.state === options.status);
+  body.append(centerText(pullSummary(rows)), h("h3", {}, shown.length ? cardsOf(shown.length) + " in storage order" : "No pulls here"));
+  const cards = centerCards();
+  const list = h("div", {className:"storage-list"});
+  const more = start => {
+    for (const p of shown.slice(start,start+36)) {
+      const card = cards.get(p.card_id);
+      if (card) list.append(physicalRow(card,pullStates[p.state] + " · " + pullReasons(p)));
+    }
+    if (shown.length > start+36) list.append(centerButton("Show more",e => {e.currentTarget.remove();more(start+36);}));
+  };
+  more(0);
+  body.append(list);
+  if (!shown.length) body.append(centerText("Use Find this card to add a personal pick. Cards that need attention also appear automatically."));
+  const walk = mode => storagePage("walk",{...options,status:mode,offset:0});
+  if (shown.some(p => p.state === "waiting")) actions.append(centerButton("Walk through box", () => walk("waiting"),"primary"));
+  if (shown.some(p => p.state === "pulled")) actions.append(centerButton("Return cards", () => walk("pulled")));
+  if (shown.length) actions.append(centerButton("Print pull sheet", () => printPulls(shown)));
+}
+function storageWalk(body,actions,data,options) {
+  const rows = pullRows(data,options), pending = rows.filter(p => p.state === options.status);
+  const returning = options.status === "pulled";
+  $("storage-title").textContent = returning ? "Return cards" : "Walk through box";
+  body.append(h("div", {className:"walk-progress"},h("strong", {role:"status"}, pending.length + " left to " + (returning ? "return" : "pull")),
+    h("progress", {max:rows.length || 1,value:rows.length - pending.length,ariaLabel:"Walk progress"})));
+  if (!pending.length) {
+    body.append(h("div",{className:"collection-empty"}, collectionIcon("check"),
+      h("h3", {}, returning ? "Cards returned" : "Pulls complete"), centerText(pullSummary(rows))));
+    if (!returning && rows.some(p => p.state === "pulled"))
+      actions.append(centerButton("Return cards", () => storagePage("walk",{...options,status:"pulled",offset:0},true),"primary"));
+    return;
+  }
+  const index = (options.offset || 0) % pending.length, pull = pending[index], card = centerCards().get(pull.card_id);
+  if (!card) return body.append(centerText("The list changed. Reload to continue."));
+  const reason = state.home.inbox.items.find(i => i.card_id === pull.card_id);
+  body.append(h("div", {className:"shelf-label"},cardLocation(card)),
+    h("h3", {}, centerCardLabel(card)),scanPair(card),
+    centerText([reason && reviewName(reason.kind),card.set_aside && card.kept_apart !== "yes" && card.set_aside,
+      pull.kinds.includes("rescan") && "Rescan",pull.kinds.includes("submit") && "PSA queue",
+      pull.kinds.includes("personal") && "My pick"].filter(Boolean).join(" · ") || "Return to storage"),
+    centerButton("Nearby cards & location", () => storagePage("card",{cid:card.card_id})));
+  actions.append(centerButton(returning ? "Mark returned" : "Mark pulled",
+    () => changePull(card,pull,returning ? "return" : "pull",true),"primary"));
+  if (pending.length > 1) actions.append(centerButton("Skip for now", () => {
+    options.offset = index+1; flowNote(storageFlow,""); storageFlow.displayed = ""; refreshStorage();
+  }));
+}
+function printStorage(text, nodes, classes) {
+  const paper = $("storage-paper");
+  paper.className = classes;
+  paper.replaceChildren(h("h1", {},text),...nodes);
+  document.body.classList.add("printing-storage");
+  window.addEventListener("afterprint", () => {
+    document.body.classList.remove("printing-storage");
+    paper.replaceChildren();
+  }, {once:true});
+  window.print();
+}
+function printLabels(containers) {
+  const cards = centerCards();
+  printStorage("Storage labels",containers.map(box => {
+    const contents = box.card_ids.map(id => cards.get(id)).filter(Boolean);
+    const details = [...new Set(contents.map(c => c.location.divider || (c.card_code && c.year && c.brand && c.year + " " + nice(c.brand))).filter(Boolean))];
+    return h("section", {},h("h2", {},containerName(box)),h("strong", {},cardsOf(contents.length)),
+      h("p", {},details.slice(0,4).join(" · ") + (details.length > 4 ? " and more" : "")), h("small", {},state.home.source.name));
+  }),"box-labels");
+}
+function printPulls(pulls) {
+  const cards = centerCards();
+  const rows = pulls.map(p => {
+    const card = cards.get(p.card_id);
+    const check = (label,on) => h("span", {}, h("i", {}, on ? "✓" : ""),label);
+    return h("tr", {},
+      h("td", {},h("b", {},cardLocation(card)),h("small", {},card.card_id)),
+      h("td", {},h("b", {},[nice(card.player) || "Unidentified",card.card_number && "#" + card.card_number].filter(Boolean).join(" ")),
+        h("small", {},card.card_code ? [card.year,nice(card.brand),copyName(card)].filter(Boolean).join(" · ") : "Check identity")),
+      h("td", {},pullReasons(p)),
+      h("td", {},check("Pull",p.state !== "waiting"),check("Return",p.state === "returned")));
+  });
+  const header = h("thead", {},h("tr", {},["Location","Card","Reason","Status"].map(text => h("th", {},text))));
+  printStorage("Pull list · " + state.home.source.name + " · " + cardsOf(pulls.length),
+    [h("table", {},header,h("tbody", {},rows))],"printed-pulls");
+}
+
+$("tool-storage").onclick = () => openStorage();
+$("tool-pulls").onclick = () => openStorage("pulls");
+$("storage-close").onclick = () => {
+  if (storageFlow.page === "move") storageBack();
+  else storageDialog.close();
+};
+storageDialog.oncancel = event => { if (storageFlow.busy) event.preventDefault(); };
+storageDialog.onclose = () => { if (!storageDialog.open) storageFlow.stack = []; };

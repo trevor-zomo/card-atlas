@@ -241,7 +241,7 @@ const closerLook = card => !!card.closer_look;
 // what grading the card could earn: as it is judged when that is enough, else as its long shot
 const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
 const expectedNet = card => card.ai_ev && card.ai_ev.expected_net != null ? Number(card.ai_ev.expected_net) : gain(card);
-const loadOf = card => card.batch + "|" + (card.scanned_at || "");
+const loadOf = card => card.batch + "|" + (card.load_id || card.scanned_at || "");
 const scannedAt = card => (card.scanned_at || "").slice(0, 10) === new Date().toLocaleDateString("sv")
   ? "today " + (card.scanned_at || "").slice(11, 16)
   : (card.scanned_at || "").slice(0, 16).replace("T", " ");

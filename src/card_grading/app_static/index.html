@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/rescans.css">
   <link rel="stylesheet" href="/static/workspace.css">
   <link rel="stylesheet" href="/static/collection.css">
+  <link rel="stylesheet" href="/static/organize.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -245,7 +246,7 @@
       </section>
 
       <section class="panel" id="lastload" hidden>
-        <div class="head"><h2>Recently added</h2><span class="grow" id="lastinfo"></span><button id="lastall" class="small">View all</button></div>
+        <div class="head"><h2>Recently added</h2><span class="grow" id="lastinfo"></span><button id="review-last" class="small" hidden>Review import</button><button id="lastall" class="small">View all</button></div>
         <div class="recent-photos" id="lastgrid"></div>
       </section>
 
@@ -316,6 +317,7 @@
         </select>
         <select id="sort" aria-label="Sort">
           <option value="scan">Scan order</option>
+          <option value="storage" id="storage-sort" hidden>Storage order</option>
           <option value="newest">Newest stack first</option>
           <option value="value">Value, highest first</option>
           <option value="psa10">Gain from grading, highest first</option>
@@ -368,6 +370,10 @@
   <div class="view" id="view-tools" hidden>
     <div class="toolwrap">
       <div class="review-actions" id="tool-review" hidden>
+        <button type="button" id="tool-inbox" hidden>Review inbox</button>
+        <button type="button" id="tool-loads" hidden>Import history</button>
+        <button type="button" id="tool-storage" hidden>Boxes &amp; binders</button>
+        <button type="button" id="tool-pulls" hidden>Pull list</button>
         <button type="button" id="tool-cleanup" hidden>Guided cleanup</button>
         <button type="button" id="tool-identities">Identify cards</button>
         <button type="button" id="tool-center">Rescan Center</button>
@@ -576,6 +582,7 @@
           <div class="review-actions">
             <button type="button" id="compare-card" class="small">Compare cards</button>
             <button type="button" id="rescan-card" class="small">Prepare rescan</button>
+            <button type="button" id="find-card" class="small" hidden>Find this card</button>
             <button type="button" id="repair-card" class="small" hidden>Repair scans</button>
             <button type="button" id="card-activity" class="small" hidden>Card history</button>
           </div>
@@ -715,6 +722,19 @@
   <div class="collection-scroll" id="activity-body"></div>
   <div id="history-note" class="collection-note" role="status" hidden></div>
 </dialog>
+<dialog id="inbox-dialog" class="collection-dialog" aria-labelledby="inbox-title">
+  <header><h2 id="inbox-title">Review inbox</h2><button type="button" id="inbox-close">Done</button></header>
+  <div class="collection-scroll" id="inbox-body"></div>
+  <div id="inbox-note" class="collection-note" role="status" hidden></div>
+  <footer id="inbox-actions"></footer>
+</dialog>
+<dialog id="storage-dialog" class="collection-dialog" aria-labelledby="storage-title">
+  <header><h2 id="storage-title">Boxes &amp; binders</h2><button type="button" id="storage-close">Done</button></header>
+  <div class="collection-scroll" id="storage-body"></div>
+  <div id="storage-note" class="collection-note" role="status" hidden></div>
+  <footer id="storage-actions"></footer>
+</dialog>
+<div id="storage-paper" hidden></div>
 <dialog id="cleanup-dialog" class="collection-dialog" aria-labelledby="cleanup-title">
   <header><h2 id="cleanup-title">Guided cleanup</h2><button type="button" id="cleanup-close">Pause</button></header>
   <div class="collection-scroll" id="cleanup-body"></div>
@@ -911,6 +931,8 @@
 <script src="/static/js/activity.js"></script>
 <script src="/static/js/repairs.js"></script>
 <script src="/static/js/cleanup.js"></script>
+<script src="/static/js/inbox.js"></script>
+<script src="/static/js/storage.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

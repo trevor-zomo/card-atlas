@@ -34,6 +34,8 @@ function render() {
   for (const id of [...selectedIds]) if (!validIds.has(id)) selectedIds.delete(id);
 
   renderHome();
+  refreshInbox();
+  refreshStorage();
   renderCenterEntry();
   renderFailedScans();
   renderAside();
@@ -49,6 +51,12 @@ function renderSummary(kept) {
   const priced = kept.filter(valued).length;
   $("summary").textContent = totals.cards ? cardsOf(totals.cards) + (priced ? " · " + money(totals.value) : "") : "No cards yet";
   $("summary").title = priced < totals.cards ? `${priced} of ${totals.cards} cards have a value` : "";
+  if (state.home?.inbox) {
+    $("stats").replaceChildren(centerButton("Import history", () => openInbox("history")),
+      centerButton("Pull list", () => openStorage("pulls")),
+      ...(state.submission?.cards ? [centerButton(state.submission.cards + " in PSA queue", () => showCards("submit"))] : []));
+    return;
+  }
   const pills = [
     [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").open = true; $("aside").scrollIntoView({ block: "start" }); }],
     [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "psa10")],
@@ -151,6 +159,9 @@ async function openAdded(ids, openSingle = true) {
     try { await refresh(); } catch (error) { toast(error.message); return; }
   }
   const cards = state.cards.filter(card => added.has(card.card_id));
+  const load = state.home?.loads?.find(entry => entry.card_ids.some(id => added.has(id)) &&
+    [...added].every(id => entry.card_ids.includes(id)));
+  if (load && openSingle && state.home.inbox) return openInbox("receipt", load.id);
   if (cards.some(awaitingMatch)) { openCenter("matches"); return; }
   const keptIds = new Set(cards.map(card => isRescan(card) && card.same_as ? card.same_as : card.card_id));
   const found = state.cards.filter(card => keptIds.has(card.card_id)).map(card => card.card_id);
@@ -160,10 +171,14 @@ async function openAdded(ids, openSingle = true) {
 }
 
 function renderLastLoad() {
-  const newest = (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
+  const latest = state.home?.loads?.find(item => item.card_ids.length);
+  $("review-last").hidden = !latest;
+  if (latest) $("review-last").onclick = () => openInbox("receipt", latest.id);
+  const newest = (latest && state.cards.find(c => c.card_id === latest.card_ids[0])) || (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
   $("lastload").hidden = !newest;
   if (!newest) return;
-  const cards = state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => a.load_place - b.load_place);
+  const cards = latest ? cardsFor(latest.card_ids) :
+    state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => a.load_place - b.load_place);
   const count = test => cards.filter(test).length;
   const unread = count(isUnread), look = count(needsLook);
   $("lastinfo").textContent = [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,
@@ -258,6 +273,7 @@ function renderSelectBar() {
       h("button", { type: "button", className: "small", onclick: () => bulkTriage(ids, "pass") }, "Pass"),
       h("button", { type: "button", className: "small ghost", onclick: () => bulkTriage(ids, "") }, "Clear triage"),
       h("button", { type: "button", className: "small", onclick: () => bulkAiGrade(ids) }, "AI Grade"),
+      ...(state.home?.storage ? [centerButton("Move cards", () => openStorage("move",{ids}))] : []),
       delBtn,
       h("button", {
         type: "button", className: "small ghost",
@@ -341,7 +357,7 @@ function renderGrid() {
   const matchesWord = (card, word) => word.startsWith("#")
     ? numberKey(card.card_number) === numberKey(word)
     : [card.card_id, card.card_code, card.card_number, card.player, card.player_position,
-        card.team, card.brand, card.year, card.category, card.rarity, card.note, card.triage]
+        card.team, card.brand, card.year, card.category, card.rarity, card.note, card.triage, card.location?.title]
       .some(text => (text || "").toLowerCase().includes(word));
   const pool = state.cards.filter(card =>
     (!batch || card.batch === batch) && matchesSet(card) && words.every(word => matchesWord(card, word)));
@@ -362,7 +378,9 @@ function renderGrid() {
   const netOf = card => expectedNet(card) ?? -1e12;
   const gradeSource = card => card.own_grade ? 3 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
   const gradeSub = card => card.own_grade ? Number(card.own_grade) : card.ai_grade ? Number(card.ai_expected || card.ai_grade) : Number(card.scan_grade || 0);
+  const physicalOrder = $("sort").value === "storage" ? storageOrder() : null;
   const sorts = {
+    storage: (a,b) => (physicalOrder.get(a.card_id) ?? Infinity) - (physicalOrder.get(b.card_id) ?? Infinity),
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
     psa10: (a, b) => (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)),

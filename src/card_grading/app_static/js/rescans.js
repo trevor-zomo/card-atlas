@@ -8,7 +8,7 @@ const centerMatches = () => centerRows().filter(p => p.kind === "match");
 const centerCaptures = () => centerRows().filter(p => p.kind === "capture");
 const cardTitle = card => [nice(card.player), card.card_number && "#" + card.card_number].filter(Boolean).join(" ") || card.card_id;
 const copyName = card => card.copy_count > 1 ? "Copy " + card.copy_number + " of " + card.copy_count : "";
-const locateCard = card => [card.batch, card.load_place && "Card " + card.load_place + " of " + card.load_size,
+const locateCard = card => [card.location?.title || card.batch, card.load_place && "Card " + card.load_place + " of " + card.load_size,
   copyName(card), card.card_id].filter(Boolean).join(" · ");
 const centerButton = (title, handler, kind = "") => reviewButton(title, handler, "small " + kind);
 const centerText = text => h("p", {className: "center-note"}, text);
@@ -108,8 +108,11 @@ function openCenter(page = "pull") {
 function centerDetail(card, edit = false) {
   const scroll = centerContent.scrollTop, page = centerState.page;
   centerDialog.close();
+  const reviewing = inboxDialog.open;
+  if (reviewing) inboxDialog.close();
   if (cleanupDialog.open) cleanupDialog.close();
-  centerState.returnTo = page === "pull" ? () => openCenter("pull") : page === "history" ? () => openRun(centerState.run)
+  centerState.returnTo = reviewing ? () => openInbox(reviewFlow.page, reviewFlow.scope, reviewFlow.filter)
+    : page === "pull" ? () => openCenter("pull") : page === "history" ? () => openRun(centerState.run)
     : page === "session" || state.rescan_session?.current?.scan_id === card.card_id ? () => openCenter("session")
     : () => openCenter("matches");
   centerState.scroll = scroll;
@@ -211,11 +214,11 @@ function drawMatches() {
   if (linked.length) centerContent.append(h("h3", {className:"center-section"}, "Linked rescans"),
     ...linked.map(c => row(c, "Original · " + centerCardLabel(byId.get(c.same_as)), "Compare scans")));
 }
-function pairSummary(card, side) {
+function pairSummary(card, side, includeCopy = true) {
   const seen = side === "back" ? card.back_corners_seen : card.corners_seen;
   const count = seen === "" || seen == null ? card.grade_review?.[side + "_corners"] : seen;
   const limit = card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
-  return [copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
+  return [includeCopy && copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
 }
 function showPair(scan, otherCopies) {
   const byId = centerCards(), item = centerMatches().find(p => p.card_id === scan.card_id);
@@ -299,11 +302,16 @@ async function resolveMatch(scan, original) {
   try {
     const answer = await api("/api/rescans/match", {card_id:scan.card_id, stamp:scan.scanned_at,
       decision:original ? "link" : "separate", target_id:original?.card_id, target_stamp:original?.scanned_at,
-      code:scan.card_code});
+      code:scan.card_code, ...(state.home?.inbox && {library_key:state.home.source.key,
+        _versions:Object.fromEntries([scan,original].filter(Boolean).map(c => [c.card_id,c.edit_version]))})});
     await refresh();
     if (!centerDialog.open || version !== centerState.version) return;
     if (state.rescan_session?.current?.scan_id === scan.card_id || state.rescan_session?.current?.phase === "separate")
       openCenter("session");
+    else if (inboxDialog.open) {
+      centerDialog.close();
+      flowNote(reviewFlow,original ? "Linked rescan. Check measurement history for proposed changes." : "Kept as a separate copy.");
+    }
     else if (answer.run_id) await openRun(answer.run_id);
     else { openCenter("matches"); centerMessage("Saved as a separate card."); }
   } catch (e) { if (version === centerState.version) centerMessage(e.message); }

@@ -16,6 +16,7 @@ function renderHome() {
       "Add your first card");
     host.replaceChildren(...(state.home ? [homeSource(), first] : [first]));
     if (state.home?.cleanup?.active) host.append(centerButton("Finish cleanup", openCleanup));
+    if (state.home?.loads?.length) host.append(centerButton("Import history", () => openInbox("history")));
     if (state.activity?.cursor) host.append(centerButton("Recover deleted cards", () => openActivity("", "", true)));
 
     return;
@@ -23,6 +24,7 @@ function renderHome() {
   const kept = all.filter(card => !isRescan(card));
   const priced = kept.filter(valued).length;
   const totals = state.totals || { cards: kept.length, value: "" };
+  if (state.home?.inbox && state.home?.storage) return collectionOverview(host, kept, priced, totals);
   const sub = state.submission || { cards: 0 };
 
   const asideCards = kept.filter(toSetAside);
@@ -113,7 +115,11 @@ function renderHome() {
       h("div", {className: "top-cards-grid"}, ...recent.map(card => tile(card, ids, false)))));
   }
 
-  // Sets & Boxes overview
+  homeSetsAndBoxes(kept, children);
+  host.replaceChildren(...children);
+}
+
+function homeSetsAndBoxes(kept, children, companion = null) {
   const sets = browseSets(state.sets || []).slice(0, 5);
   const batches = [...new Set(kept.map(c => c.batch).filter(Boolean))];
   if (sets.length || batches.length) {
@@ -150,10 +156,9 @@ function renderHome() {
           }))
         : h("p", { className: "muted" }, "Scan your first stack to create a box."));
 
-    children.push(h("div", { className: "home-cols" }, setsCard, boxesCard));
+    children.push(h("div", { className: "home-cols" }, setsCard, companion || boxesCard));
   }
 
-  host.replaceChildren(...children);
 }
 
 function funnelCard(label, num, sub, tone, onclick) {
@@ -284,7 +289,10 @@ function continuation() {
 
 function recentPhotos(cards, ids) {
   return cards.slice(0, 6).map(card => h("button", {type:"button",
-    title:cardTitle(card), ariaLabel:"Open " + cardTitle(card), onclick:() => openDetail(card.card_id,ids)},
+    title:cardTitle(card), ariaLabel:"Open " + cardTitle(card), onclick:() => {
+      if (inboxDialog.open) inboxDialog.close();
+      openDetail(card.card_id,ids);
+    }},
     card.front_file ? h("img", {alt:"", loading:"lazy", src:imageUrl(card,"front",200)}) : collectionIcon("scan")));
 }
 
@@ -301,4 +309,96 @@ function recentWork(kept) {
     edits.length ? h("div", {className:"latest-edits"}, edits.map(item => activityRow(item, () => openActivity("", item.id))))
       : h("div", {className:"history-empty"}, collectionIcon("history"),
         h("p", {}, "Your next edits will appear here. You can undo changes and recover deleted cards in Activity.")));
+}
+
+// Home puts a decision and a way to find the physical copy ahead of the processing tools.
+function homeLink(icon, title, subtitle, action) {
+  return h("button", {type:"button", className:"organize-link", onclick:action},
+    collectionIcon(icon), h("span", {}, h("strong", {}, title), subtitle && h("small", {}, subtitle)), collectionIcon("next"));
+}
+
+function reviewHome(inbox, resume) {
+  const current = state.rescan_session?.current;
+  const available = inbox.items.filter(i => !i.later);
+  const next = (resume && itemsInLoad(resume)[0]) || available[0] || inbox.items[0];
+  const first = current || next;
+  const card = first && centerCards().get(first.card_id);
+  const title = current ? "Rescan in progress" : !inbox.items.length ? "You’re caught up" :
+    available.length ? cardsOf(inbox.items.length) + " to review" : cardsOf(inbox.items.length) + " saved for later";
+  const text = current ? current.message : next ? reviewName(next.kind) + " · " + (card?.location?.title || first.card_id)
+    : "Your scans and copy decisions are up to date.";
+  const primary = current ? () => openCenter("session") : first ?
+    () => openInbox("review", resume?.id, next.later ? "later" : "") : () => showTab("scan");
+  const front = card?.front_file && h("img", {className:"continue-photo", alt:"", src:imageUrl(card,"front",280)});
+  return h("section", {className:"panel inbox-overview"},
+    h("div", {className:"home-section-head"}, h("h2", {}, collectionIcon("check"), "Review inbox"),
+      !!inbox.items.length && centerButton("See list", () => openInbox("groups"))),
+    h("div", {className:"next-task"}, front,
+      h("div", {className:"next-copy"}, h("h3", {}, title), h("p", {}, text)),
+      h("button", {className:"primary", type:"button", onclick:primary},
+        first ? "Continue reviewing" : "Add cards", collectionIcon("arrow"))),
+    resume && !current && h("small", {}, "Resuming " + loadName(resume)));
+}
+
+function collectionOverview(host, kept, priced, totals) {
+  const {inbox, loads, storage} = state.home;
+  const active = loads.find(load => load.id === inbox.resume);
+  const load = loads.find(load => load.card_ids.length), count = kept.length;
+  const allIDs = load?.card_ids || [];
+  const recent = load && cardsFor(allIDs);
+  const estimated = h("section", {className:"panel portfolio-overview"},
+    h("div", {className:"home-section-head"}, h("h2", {}, "Your collection"),
+      centerButton("Browse cards", () => showCards(""))),
+    h("strong", {className:"hero-value"}, priced ? money(totals.value) : "No prices yet"),
+    h("p", {className:"muted"}, priced ? "Estimated from " + cardsOf(priced) + " with a value" :
+      "Add your own value or match a card to the local guide."),
+    h("div", {className:"box-progress"},
+      h("div", {}, h("strong", {}, cardsOf(count)), h("span", {}, inbox.identified.toLocaleString() + " identified")),
+      h("progress", {max:count || 1, value:inbox.identified, ariaLabel:"Identified cards"})));
+  const latest = h("section", {className:"panel last-import"},
+    h("div", {className:"home-section-head"}, h("h2", {}, "Latest import"),
+      centerButton("All imports", () => openInbox("history"))),
+    load ? h("div", {}, h("div", {className:"recent-photos"}, recentPhotos(recent, allIDs)),
+      homeLink("history", loadName(load), receiptLine(load), () => openInbox("receipt",load.id)))
+      : centerText("Add a card to start an import."));
+  const pulls = storage.pulls.filter(i => i.state === "waiting").length;
+  const out = storage.pulls.filter(i => i.state === "pulled").length;
+  const tools = h("section", {className:"panel home-actions"},
+    h("div", {className:"home-section-head"}, h("h2", {}, "Find & organize"),
+      centerButton("Add cards", () => showTab("scan"))),
+    homeLink("search","Find a card", "Search by player, #number or location", () => openStorage("find")),
+    homeLink("library","Boxes & binders", "Browse storage, move cards or print labels", () => openStorage()),
+    homeLink("compare","Pull list", [pulls ? pulls + " to pull" : "All pulls done", out && out + " out"].filter(Boolean).join(" · "),
+      () => openStorage("pulls")));
+  const children = [homeSource(), h("div", {className:"home-work guide-home"}, reviewHome(inbox,active), estimated),
+    h("div", {className:"home-work guide-home"}, latest, tools)];
+  const ids = inbox.opportunities;
+  if (ids.length) {
+    const cards = cardsFor(ids);
+    const gains = cards.filter(worthGrading).length;
+    children.push(h("section", {className:"panel"},
+      h("div", {className:"home-section-head"}, h("h2", {}, "Grading opportunities"),
+        centerButton("View " + ids.length, () => showCardGroup(ids, "Grading opportunities", "psa10"))),
+      h("p", {className:"optional-note"}, "Optional · " + (gains ? gains + " meet your gain target. " : "") +
+        (cards.length > gains ? "The higher grades are possibilities. Check condition before submitting." : "")),
+      h("div", {className:"top-cards-grid"}, cards.slice(0,6).map(c => tile(c,ids,false)))));
+  }
+  const edits = state.activity?.items || [];
+  homeSetsAndBoxes(kept, children, h("section", {className:"panel"},
+    h("div", {className:"home-section-head"}, h("h2", {}, "Recent changes"), centerButton("Activity", () => openActivity())),
+    edits.length ? h("div", {className:"latest-edits"}, edits.slice(0,4).map(item => activityRow(item, () => openActivity("",item.id)))) :
+      centerText("Your next edits will appear here. Use Activity to undo changes or recover deleted cards.")));
+  const completed = kept.filter(c => c.ai_grade).length;
+  const button = (name, info, field) => centerButton(name + " · " +
+    (info?.reachable == null ? "checking" : info.reachable ? "online" : "offline"), () => openModelSettings(field));
+  children.push(h("section", {className:"panel home-processing"},
+    h("div", {className:"home-section-head"}, h("h2", {}, "Processing"), centerButton("Tools", () => showTab("tools"))),
+    centerText([state.queue?.state === "paused" ? "Automatic processing paused" :
+      state.queue?.cards ? cardsOf(state.queue.cards) + " waiting" : "Up to date",
+      completed.toLocaleString() + " of " + count.toLocaleString() + " AI graded"].join(" · ")),
+    h("div", {className:"continue-links"}, button("Reader",state.reader,"readerurl"),
+      button("AI grader",state.grader,"graderurl"), centerButton("Identify cards", () => openIdentities()),
+      centerButton("Scan repair", () => openRepairs()), centerButton("Rescan Center", () => openCenter()),
+      state.home.cleanup && centerButton(state.home.cleanup.active ? "Resume cleanup" : "Guided cleanup", openCleanup))));
+  host.replaceChildren(...children);
 }

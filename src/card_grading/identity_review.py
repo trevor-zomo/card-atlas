@@ -346,7 +346,10 @@ def detail(app, card_id: str, query: str = "") -> dict:
             printed = (reading.get("read_number") or "").strip().lstrip("#").lower()
             if printed == number and player and _name(reading.get("read_front") or "") == player:
                 quick = matches[0]
-    return item | {"quick": quick,
+    clue = None
+    if not query and (item["check_pair"] or item["status"] == "review"):
+        clue = cleanup_clue(app, rows, row, {cid: record})
+    return item | {"quick": quick, "clue": clue,
         "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
         "warning": warning or "", "source": record.get("source", ""), "facts": match_evidence.facts(reading),
         "front_rotation": record.get("front_rotation", 0), "back_rotation": record.get("back_rotation", 0)}

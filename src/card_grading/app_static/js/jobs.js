@@ -72,7 +72,7 @@ function laneRow(lane) {
       line.append(centerButton("Review scans", () => showLoadCheck(job.quality_review), "primary"));
     if (job.state === "done" && job.card_ids?.length) {
       line.append(h("button", {type: "button", className: "small primary", onclick: () => openAdded(job.card_ids)},
-        job.card_ids.length === 1 ? "View card" : "View added cards"));
+        state.home?.inbox ? "Review import" : job.card_ids.length === 1 ? "View card" : "View added cards"));
     }
     if (job.state === "done" && job.run_id)
       line.append(h("button", {type: "button", className: "small", onclick: () => openRun(job.run_id)}, "Review results"));
@@ -168,6 +168,8 @@ function renderConnection() {
   $("reconnect").textContent = signInPaused ? "Sign in" : "Retry";
   gateIntake();
   refreshCleanup();
+  refreshInbox();
+  refreshStorage();
 }
 
 // A successful jobs poll alone cannot recover the library if the previous state request failed.

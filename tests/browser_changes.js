@@ -97,5 +97,64 @@ async function checkLibraryChanges(expectedLibrary) {
       image.close();
     }
   }
-  return "Cleanup with identity confirmation and Undo, grade explanation, pair check, idle refresh, edit conflict, delete, Undo and four scans passed";
+  // Keep the review scoped to this intake through pause, later, confirmation and Undo.
+  showTab("home");
+  const home = () => state.home, load = () => home().loads[0];
+  check(document.querySelectorAll(".inbox-overview button.primary").length === 1, "Expected a single primary action");
+  check(home().inbox.items.length === 3 && !home().inbox.items.some(item => item.kind === "duplicate"),
+    "Unverified look-alikes should appear once");
+  click(".inbox-overview", "Continue reviewing");
+  check($("inbox-body").innerText.includes(pair) && !$("inbox-actions").innerText.includes("Confirm "),
+    "A scan conflict bypassed the pair check");
+  $("inbox-close").click();
+  await openAdded(load().card_ids);
+  check($("inbox-title").textContent === "Import summary", "Wrong import receipt");
+  click("#inbox-actions", "Continue reviewing");
+  click("#inbox-actions", "Review later");
+  await until(() => !reviewFlow.busy && $("inbox-body").innerText.includes(uncertain), "Did not advance");
+  $("inbox-close").click();
+  await until(() => !inboxDialog.open && home().inbox.resume === load().id, "Review did not pause");
+  click(".inbox-overview", "Continue reviewing");
+  check(reviewFlow.scope === load().id && $("inbox-body").innerText.includes(uncertain), "Wrong resumed scope");
+  click("#inbox-actions", "Review later");
+  await until(() => !reviewFlow.busy && $("inbox-actions").innerText.includes("Confirm Jules Park"), "No quick action");
+  click("#inbox-actions", "Confirm Jules Park");
+  await until(() => !reviewFlow.busy && card("demo-0004").card_number === "4" && load().identified === 4,
+    "A confirmed identity did not update this import");
+  click("#inbox-note", "Undo");
+  await until(() => !reviewFlow.busy && !card("demo-0004").card_code && load().identified === 3, "Undo failed");
+  $("inbox-close").click();
+
+  // Move a real selection, then walk a filtered list. The neighboring scans never change.
+  const [id, neighbor] = ids;
+  const beforeMove = ids.map(id => [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision]);
+  const pull = () => home().storage.pulls.find(p => p.card_id === id);
+  openStorage("move",{ids});
+  for (const [key,value] of Object.entries({box:"Case 2",row:"B",divider:"Rookies",slot:"9"}))
+    $("location-" + key).value = value;
+  click("#storage-actions", "Move selected cards");
+  await until(() => !storageFlow.busy && card(id).location.box === "Case 2", "Move failed");
+  check(card(neighbor).location.slot === "10" && ids.every((id,n) =>
+    [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision].join() === beforeMove[n].join()),
+    "Move disturbed original order");
+  storagePage("card",{cid:id});
+  check($("storage-body").innerText.includes("Next card"), "Missing physical neighbor");
+  click("#storage-body","Add to pull list");
+  await until(() => !storageFlow.busy && pull()?.kinds.includes("personal"),"Personal pull lost");
+  storagePage("pulls",{kind:"personal",container:"box:Case 2"});
+  click("#storage-actions","Walk through box");
+  check($("storage-body").innerText.includes("Slot 9"),"Walk lost location");
+  click("#storage-actions","Mark pulled");
+  await until(() => !storageFlow.busy && pull()?.state === "pulled", "Card not pulled");
+  $("storage-close").click();
+  await refresh();
+  openStorage("pulls",{kind:"personal"});
+  click("#storage-actions","Return cards");
+  click("#storage-actions","Mark returned");
+  await until(() => !storageFlow.busy && pull()?.state === "returned", "Return lost");
+  click("#storage-note","Undo");
+  await until(() => !storageFlow.busy && pull()?.state === "pulled", "Return undo failed");
+  $("storage-close").click();
+  showTab("cards");
+  return "Cleanup, recovery, conflicts, scoped review, quick confirmation, storage, pulls, returns and Undo passed";
 }

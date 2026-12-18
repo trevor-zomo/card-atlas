@@ -826,10 +826,12 @@ function fillDetail(fields) {
   const card = current();
   if (!card) return;
   $("dcode").textContent = nice(card.player) || "Unidentified card";
+  $("find-card").hidden = !state.home?.storage || isRescan(card);
+  $("find-card").onclick = () => openStorage("card", {cid:card.card_id});
   $("edit-card").textContent = card.card_code ? "Edit" : "Add details";
   $("edit-card").setAttribute("aria-label", card.card_code ? "Edit card details and prices" : "Add details and prices");
   $("did").textContent = [[card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" "), nice(card.team),
-    card.batch, place(card) && place(card) + " in its stack"].filter(Boolean).join(" \u00b7 ");
+    card.location?.title || card.batch, !card.location && place(card) && place(card) + " in its stack"].filter(Boolean).join(" \u00b7 ");
   $("dmeta").textContent = [
     card.card_id,
     card.card_code,
