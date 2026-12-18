@@ -7,6 +7,42 @@ import UniformTypeIdentifiers
 
 @Suite("Library work, edits and capture review")
 struct CollectionTests {
+    @Test("Set search, progress and number filters agree across collection views")
+    func setBrowse() throws {
+        let sets = try JSONDecoder().decode([SetInventory].self, from: Data("""
+        [{"year":"1968","brand":"TCG","cards":"","have":1,"value":60},
+         {"year":"1975","brand":"O-PEE-CHEE","cards":300,"have":41,"value":25,"doubles":{"58A":3},
+          "missing":[{"card_number":"58","player":"DAVE FROST"},{"card_number":"#58A","player":"NOLAN RYAN"}]},
+         {"year":"1981","brand":"FLEER","cards":40,"have":38,"value":30}]
+        """.utf8))
+        #expect(SetInventory.browse(sets).first?.year == "1975")
+        #expect(SetInventory.browse(sets, order: .year).first?.displayTitle == "1968 TCG")
+        #expect(SetInventory.browse(sets, order: .value).first?.year == "1968")
+        #expect(SetInventory.browse(sets, order: .progress).first?.year == "1981")
+        let match = try #require(SetInventory.browse(sets, search: "o pee chee 75").first)
+        #expect(match.displayTitle == "1975 O-Pee-Chee" && match.extraCopiesCount == 2)
+        let missing = match.missingCards(matching: "#58a ryan")
+        #expect(MissingCard.plainText(missing) == "#58A  Nolan Ryan")
+        #expect(MissingCard.csv(missing) == "card_number,player\n\"#58A\",\"NOLAN RYAN\"\n")
+        #expect(match.missingCards(matching: "#58").count == 1)
+        #expect(match.missingCards(matching: "#58b").isEmpty)
+        let filter = ActiveSetFilter(year: match.year, brand: match.brand, name: match.displayTitle, cardNumbers: ["#58a"])
+        let card = Card(cardId: "C", year: "1975", brand: "O PEE CHEE", cardNumber: "58A")
+        #expect(filter.matches(card))
+    }
+
+    @Test("Older measurements stay within the selected box even across saved snapshots")
+    func previewScope() throws {
+        let data = Data(#"{"stale_measurements":12,"stale_by_batch":{"A":8,"B":4}}"#.utf8)
+        let active = try JSONDecoder().decode(AppState.self, from: data)
+        let stored = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(active))
+        #expect(stored.olderMeasurementCount(batch: "A") == 8)
+        #expect(stored.olderMeasurementCount(batch: "C") == 0)
+        #expect(stored.olderMeasurementCount(batch: "") == 12)
+        #expect(MeasurementScope.stale(batch: "B").parameters == ["scope":"stale","batch":"B"])
+        #expect(MeasurementScope.stale.parameters == ["scope":"stale"])
+    }
+
     private func state(_ key: String = "mac", count: Int = 1, extra: String = "") throws -> AppState {
         let json = """
         {"library":"my_cards","home":{"source":{"key":"\(key)","label":"Mac","host":"Office","name":"my_cards"},

@@ -58,6 +58,16 @@ public struct MissingCard: Codable, Sendable, Equatable, Identifiable {
         case cardNumber = "card_number"
     }
 
+    public static func plainText(_ cards: [Self]) -> String {
+        cards.map { "#\(GuideSet.numberKey($0.cardNumber).uppercased())  \(CardLogic.nice($0.player))" }.joined(separator: "\n")
+    }
+
+    public static func csv(_ cards: [Self]) -> String {
+        func cell(_ field: String) -> String { "\"\(field.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+        let rows = cards.map { "\(cell($0.cardNumber)),\(cell($0.player))" }
+        return (["card_number,player"] + rows).joined(separator: "\n") + "\n"
+    }
+
     public init(cardNumber: String, player: String) {
         self.cardNumber = cardNumber
         self.player = player
@@ -88,12 +98,48 @@ public struct SetInventory: Codable, Sendable, Equatable, Identifiable {
 
     /// A set as it is named: its year and its maker ("1975 Topps Mini").
     public static func title(year: String, brand: String) -> String {
-        let titled = brand.lowercased().split(separator: " ").map { part in
-            part.split(separator: "-").map { sub in
-                sub.prefix(1).uppercased() + sub.dropFirst()
-            }.joined(separator: "-")
-        }.joined(separator: " ")
-        return "\(year) \(titled)".trimmingCharacters(in: .whitespaces)
+        "\(year) \(CardLogic.nice(brand))".trimmingCharacters(in: .whitespaces)
+    }
+
+    public enum Order: String, CaseIterable, Sendable {
+        case owned = "Most owned"
+        case progress = "Most complete"
+        case year = "Year"
+        case value = "Highest value"
+    }
+
+    /// Keep Home's top sets and the Sets tab in the same order. Extra copies do not increase progress.
+    public static func browse(_ sets: [Self], search: String = "", order: Order = .owned) -> [Self] {
+        let words = search.split(whereSeparator: \.isWhitespace).map { GuideSet.makerKey(String($0)) }.filter { !$0.isEmpty }
+        let matches = sets.filter { set in
+            let key = GuideSet.makerKey(set.year + set.brand)
+            return words.allSatisfy { key.contains($0) }
+        }
+        return matches.sorted { a, b in
+            switch order {
+            case .year, .owned: break
+            case .value:
+                if a.value != b.value { return a.value > b.value }
+            case .progress:
+                if (a.cardsCount == nil) != (b.cardsCount == nil) { return a.cardsCount != nil }
+                if a.completionFraction != b.completionFraction { return a.completionFraction > b.completionFraction }
+            }
+            if order != .year && a.have != b.have { return a.have > b.have }
+            return a.displayTitle.localizedStandardCompare(b.displayTitle) == .orderedAscending
+        }
+    }
+
+    public func missingCards(matching search: String) -> [MissingCard] {
+        let words = search.lowercased().split(whereSeparator: \.isWhitespace).filter { $0 != "#" }
+        guard !words.isEmpty else { return missing }
+        return missing.filter { card in
+            words.allSatisfy { word in
+                if word.first == "#" {
+                    return GuideSet.numberKey(String(word)) == GuideSet.numberKey(card.cardNumber)
+                }
+                return (card.cardNumber + " " + card.player).lowercased().contains(word)
+            }
+        }
     }
 
     public var extraCopiesCount: Int {

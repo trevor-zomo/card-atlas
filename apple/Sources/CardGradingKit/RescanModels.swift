@@ -118,11 +118,13 @@ public struct MatchResult: Decodable, Sendable {
 }
 
 public enum MeasurementScope: Sendable, Hashable {
-    case stale, waiting(batch: String), all(batch: String), card(String)
+    case stale(batch: String), waiting(batch: String), all(batch: String), card(String)
+
+    public static var stale: Self { .stale(batch: "") }
 
     var parameters: [String: String] {
         switch self {
-        case .stale: ["scope": "stale"]
+        case .stale(let batch): batch.isEmpty ? ["scope": "stale"] : ["scope": "stale", "batch": batch]
         case .waiting(let batch): ["scope": "waiting", "batch": batch]
         case .all(let batch): ["scope": "all", "batch": batch]
         case .card(let id): ["scope": "card", "card_id": id]

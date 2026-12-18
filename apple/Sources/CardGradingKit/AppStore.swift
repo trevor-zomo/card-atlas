@@ -231,7 +231,7 @@ public final class AppStore: ObservableObject {
     public let cache: OfflineCache
     public let guideStore: OfflineGuideStore
     public let uploadQueue: UploadQueue
-    public let visionEngine = OnDeviceVisionEngine()
+    public let visionEngine: OnDeviceVisionEngine
     let defaults: UserDefaults
     /// The session that the server is asked through; `nil` for one of the app's own (the tests have theirs).
     private let session: URLSession?
@@ -282,6 +282,7 @@ public final class AppStore: ObservableObject {
     ) {
         self.session = session
         self.cache = cache
+        self.visionEngine = OnDeviceVisionEngine(storageURL: cache.featurePrintsURL)
         self.guideStore = guideStore
         self.uploadQueue = uploadQueue
         self.defaults = userDefaults

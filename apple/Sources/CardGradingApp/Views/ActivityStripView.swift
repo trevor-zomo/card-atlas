@@ -12,9 +12,9 @@ struct ActivityStripView: View {
     var body: some View {
         // (the seconds until the server asks a model server again are counted down between two looks at it)
         TimelineView(.periodic(from: .now, by: store.queue?.retryIn == nil ? 3600 : 1)) { context in
-            let idleHome = store.selectedTab == .home && store.state.home != nil && !store.state.cards.isEmpty
-                && store.queue?.state == .paused && store.jobs.work == nil
-            let rows = [store.scannerRow, idleHome ? nil : store.labelAndScoreRow(at: context.date)].compactMap { $0 }
+            // A paused queue stays in Tools and the menu bar. A running job or failure takes priority here.
+            let rows = [store.scannerRow, store.labelAndScoreRow(at: context.date, includePaused: false)]
+                .compactMap { $0 }
             if !rows.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(rows, id: \.lane) { row in

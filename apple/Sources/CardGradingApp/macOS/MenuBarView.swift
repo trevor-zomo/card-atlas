@@ -55,7 +55,7 @@ struct MenuBarView: View {
 
             if !store.setAsideCards.isEmpty {
                 Button {
-                    store.selectedTab = .scan
+                    store.showCards(filter: .aside)
                     activateApp()
                 } label: {
                     HStack {

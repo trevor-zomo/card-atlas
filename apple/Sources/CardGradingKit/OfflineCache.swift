@@ -33,6 +33,7 @@ public struct CacheStats: Sendable, Equatable {
 /// Persistent offline cache for `AppState` and card JPEG thumbnails (used on iOS for card shows and fast launch on Mac).
 public actor OfflineCache {
     private let rootURL: URL
+    nonisolated var featurePrintsURL: URL { rootURL.appendingPathComponent("featureprints.bin") }
     private let imagesURL: URL
     private let snapshotURL: URL
     private var memoryImages: [String: Data] = [:]

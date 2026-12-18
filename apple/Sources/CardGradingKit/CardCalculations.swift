@@ -4,6 +4,7 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
     case all = ""
     case submitQueue = "submit_queue"
     case aside = "aside"
+    case closerLook = "closer"
     case kept = "kept"
     case review = "review"
     case unread = "unread"
@@ -32,6 +33,7 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
         case .all: "All cards"
         case .submitQueue: "PSA Submit Queue"
         case .aside: "To set aside"
+        case .closerLook: "Closer look"
         case .kept: "Kept apart"
         case .review: "Needs a look"
         case .unread: "Not read yet"
@@ -106,7 +108,7 @@ public struct ActiveSetFilter: Equatable, Sendable {
         self.brand = brand
         self.name = name
         self.cardIds = cardIds
-        self.cardNumbers = cardNumbers
+        self.cardNumbers = cardNumbers.map { Set($0.map { GuideSet.numberKey($0).uppercased() }) }
         self.label = label ?? name
     }
 
@@ -330,7 +332,7 @@ public enum CardLogic {
             card.gradingGainAmount ?? card.longGainAmount ?? -.infinity
         }
         return cards
-            .filter { !$0.closerLook.isEmpty }
+            .filter { !$0.closerLook.isEmpty && !isRescan($0) }
             .enumerated()
             .sorted { a, b in
                 let ga = gain(a.element), gb = gain(b.element)
@@ -392,6 +394,7 @@ public enum CardLogic {
             case .all: true
             case .submitQueue: triageStatus(of: card) == .submit
             case .aside: isToSetAside(card)
+            case .closerLook: !card.closerLook.isEmpty
             case .kept: card.keptApart == "yes"
             case .review: card.needsLook
             case .unread: card.unread

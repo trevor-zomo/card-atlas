@@ -826,6 +826,16 @@ struct LanesTests {
             session: LaneServer.session()
         )
 
+        // Pausing automation should not pin a banner above the library or cover a failed job.
+        store.queue = try JSONDecoder().decode(QueueStatus.self, from: Data(queue("paused", read: 4, cards: 4, auto: false).utf8))
+        #expect(store.labelAndScoreRow()?.tone == .quiet)
+        #expect(store.labelAndScoreRow(includePaused: false) == nil)
+        let failure = job(19, "Price", lane: "work", kind: "price", state: "failed", message: "Try again")
+        store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(failure.utf8))
+        #expect(store.labelAndScoreRow(includePaused: false)?.tone == .failed)
+        store.jobs = LaneJobs()
+        store.queue = nil
+
         let labelling = job(20, "Label and score", lane: "work", kind: "pipeline", step: "read", done: 3, total: 9, automatic: true)
         let reading = queue("running", read: 6, grade: 9, cards: 9, step: "read", done: 3, total: 9)
 

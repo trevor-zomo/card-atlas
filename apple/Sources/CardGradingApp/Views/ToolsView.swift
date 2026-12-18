@@ -50,8 +50,8 @@ struct ToolsView: View {
                 if !store.connectionStatus.isOnline { macServerPanel }
                 #endif
 
-                group("Label & score", note: "What happens to every card after it is scanned.") {
-                    if store.state.recentActivity != nil {
+                group("Label & score", note: "Review scans or run pending steps in the background.") {
+                    if let activity = store.state.recentActivity, activity.cursor > 0 || !store.state.cards.isEmpty {
                         SectionCard(padding: 16) {
                             Text("Library history and scans").font(.heading)
                             Text("Undo edits, recover deleted cards or check the two sides of a scan.")
@@ -66,17 +66,27 @@ struct ToolsView: View {
                     }
                     if store.state.identityQueue != nil && !store.state.cards.isEmpty { IdentityReviewLink() }
                     if !store.state.cards.isEmpty { RescanCenterLink(showHistory: true) }
-                    pipelinePanel
+                    if store.state.cards.isEmpty {
+                        SectionCard {
+                            Text("Add a photo or scan to measure centering and corners. Then come back here to identify, price and grade cards.")
+                                .font(.reading).foregroundStyle(AppColors.muted)
+                            Button("Add your first card", systemImage: "plus") { store.selectedTab = .scan }
+                                .buttonStyle(.primary)
+                            automaticSteps
+                        }
+                    } else {
+                        pipelinePanel
+                    }
                 }
 
-                group("Set up", note: "The servers that read and grade the cards, and the rules a card is judged by.") {
+                group("Set up", note: "Choose how cards are identified and graded.") {
                     panelGrid {
                         modelServersPanel
                         gradingRulesPanel
                     }
                 }
 
-                group("Data", note: "The prices the cards are held against, and a copy of the library.") {
+                group("Data", note: "Manage the price guide and back up your library.") {
                     panelGrid {
                         priceDataPanel
                         libraryPanel
@@ -199,8 +209,8 @@ struct ToolsView: View {
     /// Whether a model server answers, as a dot with a few words.
     private func serverStatus(_ name: String, reachable: Bool?) -> some View {
         let (word, tone): (String, BadgeTone) = switch reachable {
-        case true?: ("\(name) answers", .good)
-        case false?: ("\(name) does not answer", .warn)
+        case true?: ("\(name) ready", .good)
+        case false?: ("\(name) offline", .warn)
         case nil: ("\(name) not checked yet", .neutral)
         }
         return HStack(spacing: 6) {
@@ -233,17 +243,17 @@ struct ToolsView: View {
         ),
         PipelineStep(
             id: "read", number: 2, title: "Read", icon: "text.viewfinder",
-            what: "The card reader (a vision model) turns each card upright and reads player, year, maker and number.",
+            what: "Identify the player, year, maker and card number from the scans.",
             run: "Read", redo: "Read every card again"
         ),
         PipelineStep(
             id: "price", number: 3, title: "Price", icon: "dollarsign.circle",
-            what: "Each card is checked against the list of its set, and its prices are looked up, raw and graded.",
+            what: "Match cards to the checklist and look up raw and graded prices in your guide.",
             run: "Price", redo: "Look up again, replacing prices typed in by hand"
         ),
         PipelineStep(
             id: "grade", number: 4, title: "AI grade", icon: "rosette",
-            what: "The AI grader (a ConvNeXt model trained on PSA slabs) estimates a PSA grade from 1 to 10 for each card.",
+            what: "Estimate the likelihood of each PSA grade using both sides and the corners.",
             run: "AI grade", redo: "Grade every card again"
         ),
     ]
@@ -287,12 +297,10 @@ struct ToolsView: View {
         }
         switch step.id {
         case "measure":
-            let stale = store.toolsBatch.isEmpty ? store.state.staleMeasurements : 0
-            let stood = counted(
+            return counted(
                 kept.filter { !$0.cornersSeen.isEmpty }.count, "measured",
                 waiting: store.waitingCount(step: "measure", batch: store.toolsBatch)
             )
-            return stale > 0 ? (stood.0 + " \u{00b7} \(stale.formatted()) by older rules", stood.1) : stood
         case "read":
             return counted(
                 cards.filter { !$0.unread }.count, "read",
@@ -324,10 +332,30 @@ struct ToolsView: View {
         }
     }
 
+    private var automaticSteps: some View {
+        Toggle(isOn: Binding(
+            get: { store.state.settings.auto },
+            set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Automatically identify and grade new cards in all boxes")
+                    .font(.reading.weight(.medium))
+                Text(store.state.settings.auto
+                     ? "You can keep scanning while the steps run."
+                     : "New cards are still measured. Run the other steps here when you’re ready.")
+                    .font(.note)
+                    .foregroundStyle(AppColors.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .tint(AppColors.accentFill)
+        .disabled(!store.connectionStatus.isOnline)
+    }
+
     private var pipelinePanel: some View {
         let blocked = toolsBlockedReason
         let waiting = store.queue
-        let scope = store.toolsBatch.isEmpty ? "every box" : store.toolsBatch
+        let stale = store.state.olderMeasurementCount(batch: store.toolsBatch)
 
         return SectionCard(spacing: 14) {
             // which cards, and whether it happens by itself
@@ -345,30 +373,14 @@ struct ToolsView: View {
                 }
             }
 
-            Toggle(isOn: Binding(
-                get: { store.state.settings.auto },
-                set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Label and score new cards automatically")
-                        .font(.reading.weight(.medium))
-                    Text(store.state.settings.auto
-                         ? "New cards go through the four steps by themselves after a scan, while the next stack goes in."
-                         : "Off: new cards are only measured. Run the steps here when you want them.")
-                        .font(.note)
-                        .foregroundStyle(AppColors.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(AppColors.accentFill)
-            .disabled(!store.connectionStatus.isOnline)
+            automaticSteps
 
             if let blocked {
                 Label(blocked, systemImage: store.connectionStatus.isOnline ? "hourglass" : "wifi.slash")
                     .font(.note.weight(.medium))
                     .foregroundStyle(AppColors.warn)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if let waiting, waiting.cards > 0 {
+            } else if store.toolsBatch.isEmpty, let waiting, waiting.cards > 0 {
                 Label(
                     Activity.waitingPhrase(waiting) + (Activity.waitingBreakdown(waiting.waiting).isEmpty
                         ? "." : ": " + Activity.waitingBreakdown(waiting.waiting) + "."),
@@ -379,6 +391,17 @@ struct ToolsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
+            if stale > 0 {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("\(stale.formatted()) \(stale == 1 ? "card has" : "cards have") older measurements.", systemImage: "ruler")
+                        .font(.note.weight(.medium))
+                        .foregroundStyle(AppColors.muted)
+                    Button("Preview changes") { reviewPage = .preview(.stale(batch: store.toolsBatch)) }
+                        .buttonStyle(.tonal)
+                        .disabled(blocked != nil)
+                }
+            }
+
             VStack(spacing: 0) {
                 ForEach(Self.steps) { step in
                     Divider()
@@ -386,11 +409,6 @@ struct ToolsView: View {
                         .padding(.vertical, 12)
                 }
             }
-
-            Text("\u{201C}Run everything now\u{201D} and the steps work on \(scope). Price always checks the whole library.")
-                .font(.fine)
-                .foregroundStyle(AppColors.muted)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -399,10 +417,10 @@ struct ToolsView: View {
             Image(systemName: "shippingbox")
                 .font(.item)
                 .foregroundStyle(AppColors.muted)
-            Text("Cards of")
+            Text("Box")
                 .font(.item.weight(.semibold))
             Picker("Box", selection: $store.toolsBatch) {
-                Text("every box").tag("")
+                Text("All boxes").tag("")
                 ForEach(store.batches, id: \.self) { batch in
                     let n = store.state.cards.filter { $0.batch == batch }.count
                     Text("\(batch) (\(n.formatted()))").tag(batch)
@@ -421,7 +439,7 @@ struct ToolsView: View {
             Button {
                 Task { await store.startProcess(redo: false) }
             } label: {
-                Label("Run everything now", systemImage: "play.fill")
+                Label("Run all steps", systemImage: "play.fill")
             }
             .buttonStyle(.primary)
             .disabled(blocked)

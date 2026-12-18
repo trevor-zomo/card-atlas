@@ -20,10 +20,6 @@ struct HomeView: View {
                     }
                     gradingFunnelSection
                     setsAndBoxesSection
-                    if store.state.home != nil, store.queue?.state == .paused, store.jobs.work == nil,
-                       let row = store.labelAndScoreRow(at: Date()) {
-                        ActivityRowView(row: row)
-                    }
                 }
             }
             .frame(maxWidth: 1100)
@@ -224,7 +220,7 @@ struct HomeView: View {
                     systemImage: "tray.and.arrow.up.fill",
                     tint: AppColors.alert
                 ) {
-                    store.selectedTab = .scan
+                    store.showCards(filter: .aside)
                 }
 
                 funnelTile(
@@ -242,11 +238,11 @@ struct HomeView: View {
                 funnelTile(
                     title: "Closer look",
                     value: "\(closerLookCount)",
-                    subtitle: closerLookCount == 0 ? "Nothing to scan again" : "Scan again at 600 dpi",
+                    subtitle: closerLookCount == 0 ? "Nothing to scan again" : "View cards to rescan",
                     systemImage: "scope",
                     tint: AppColors.warn
                 ) {
-                    store.selectedTab = .scan
+                    store.showCards(filter: .closerLook)
                 }
             }
         }
@@ -328,7 +324,7 @@ struct HomeView: View {
 
                 if !store.state.sets.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
-                        ForEach(store.state.sets.prefix(6)) { set in
+                        ForEach(SetInventory.browse(store.state.sets).prefix(6)) { set in
                             Button {
                                 store.showCards(
                                     filter: .all,

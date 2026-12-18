@@ -22,7 +22,8 @@ struct ScanView: View {
     @State private var confirmingDiscardId: String?
     @State private var isMarkingAside: Bool = false
     @State private var closerLookExpanded: Bool = false
-    @State private var reviewPage: RescanPage?
+    @State private var asideExpanded = false
+    private static let stackPreview = 6
     #if os(iOS)
     @State private var showCaptureSheet: Bool = false
     #endif
@@ -32,22 +33,14 @@ struct ScanView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
+                if !store.state.failedScans.isEmpty { failedScansCard }
+                let recent = store.lastLoadCards
+                if let newest = recent.first { lastLoadCard(recent, newest: newest) }
                 if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
-                if store.state.staleMeasurements > 0 {
-                    staleMeasurementsNotice
-                }
-                if !store.state.failedScans.isEmpty {
-                    failedScansCard
-                }
-                if !store.setAsideCards.isEmpty {
-                    setAsideCard
-                }
-                if !store.closerLookCards.isEmpty {
-                    closerLookCard
-                }
-                if !store.lastLoadCards.isEmpty {
-                    lastLoadCard
-                }
+                let aside = store.setAsideCards
+                if !aside.isEmpty { setAsideCard(aside) }
+                let closer = store.closerLookCards
+                if !closer.isEmpty { closerLookCard(closer) }
             }
             .frame(maxWidth: 900)
             .frame(maxWidth: .infinity)
@@ -55,7 +48,6 @@ struct ScanView: View {
         }
         .background(AppColors.pageBackground)
         .photoChecks(reviewer)
-        .sheet(item: $reviewPage) { RescanCenterView(initial: $0) }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
             if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
@@ -731,34 +723,6 @@ struct ScanView: View {
         .background(AppColors.warnSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    /// Cards whose condition was measured by rules the server has since replaced.
-    private var staleMeasurementsNotice: some View {
-        let count = store.state.staleMeasurements
-
-        return SectionCard(spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: "ruler.fill")
-                    .font(.title3)
-                    .foregroundStyle(AppColors.accent)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(count) \(count == 1 ? "card was" : "cards were") measured by the older rules")
-                        .font(.heading)
-                    Text("Preview changes to these older scans. You decide what to save.")
-                        .font(.note)
-                        .foregroundStyle(AppColors.muted)
-                }
-
-                Spacer(minLength: 6)
-
-                Button("Preview") { reviewPage = .preview(.stale) }
-                .buttonStyle(.primary)
-                .controlSize(.small)
-                .disabled(!store.canRunTools)
-            }
-        }
-    }
-
     // MARK: - Failed Scans Recovery
 
     private var failedScansCard: some View {
@@ -820,36 +784,25 @@ struct ScanView: View {
 
     // MARK: - Set Aside Pull Deck
 
-    private var setAsideCard: some View {
-        let cards = store.setAsideCards
-        let allIds = cards.map(\.cardId)
-
-        return SectionCard(tone: .alert) {
-            HStack {
-                HStack(spacing: 8) {
-                    Image(systemName: "tray.and.arrow.up.fill")
-                        .foregroundStyle(AppColors.alert)
-                    Text("Set aside")
-                        .font(.heading)
-                    PillBadge(text: "\(cards.count)", tone: .alert, compact: true)
-                }
-                Spacer()
-                Button(isMarkingAside ? "Saving\u{2026}" : "Mark all pulled") {
-                    isMarkingAside = true
-                    Task {
-                        await store.setKeptApart(cards: cards, value: "yes")
-                        isMarkingAside = false
-                    }
-                }
-                .buttonStyle(.tonal)
-                .controlSize(.small)
-                .disabled(isMarkingAside || !store.connectionStatus.isOnline)
+    private func setAsideCard(_ cards: [Card]) -> some View {
+        SectionCard {
+            DisclosureGroup(isExpanded: $asideExpanded) {
+                if asideExpanded { pullList(cards) }
+            } label: {
+                Label("Set aside · \(cards.count.formatted())", systemImage: "tray.and.arrow.up")
+                    .font(.heading).foregroundStyle(AppColors.ink)
             }
-            Text("Pull these cards from the stack by their place in it, and keep them apart.")
+        }
+    }
+
+    private func pullList(_ cards: [Card]) -> some View {
+        let allIds = cards.map(\.cardId)
+        let shown = Array(cards.prefix(Self.stackPreview))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Pull these cards from the stack. Count from the first card through the scanner.")
                 .font(.note)
                 .foregroundStyle(AppColors.muted)
-
-            ForEach(Array(cards.prefix(60).enumerated()), id: \.element.id) { index, card in
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, card in
                 if index == 0 || CardLogic.loadKey(card) != CardLogic.loadKey(cards[index - 1]) {
                     let size = card.loadSize ?? 0
                     Text("\(card.batch) \u{00b7} \(CardLogic.shortScannedAt(card.scannedAt)) \u{00b7} \(size) \(size == 1 ? "card" : "cards")")
@@ -929,66 +882,68 @@ struct ScanView: View {
                 }
             }
 
-            if cards.count > 60 {
-                Button("See all \(cards.count) in Cards") {
-                    store.showCards(filter: .aside)
+            if cards.count > shown.count {
+                Button("View all \(cards.count) cards") { store.showCards(filter: .aside) }
+                    .buttonStyle(.tonal)
+            }
+            if shown.count > 1 {
+                Button(isMarkingAside ? "Saving…" : "Mark \(shown.count) cards as pulled") {
+                    isMarkingAside = true
+                    Task {
+                        await store.setKeptApart(cards: shown, value: "yes")
+                        isMarkingAside = false
+                    }
                 }
-                .buttonStyle(.plain)
-                .font(.note.weight(.semibold))
-                .foregroundStyle(AppColors.accent)
+                .buttonStyle(.tonal)
+                .disabled(isMarkingAside || !store.connectionStatus.isOnline)
             }
         }
+        .padding(.top, 10)
     }
 
     // MARK: - Closer Look
 
-    /// How many closer-look cards show before "Show All".
-    private static let closerLookPreview = 30
-
-    /// The cards the server wants scanned once more, with the one scan that does it.
-    private var closerLookCard: some View {
-        let cards = store.closerLookCards
-        let allIds = cards.map(\.cardId)
-        let shown = closerLookExpanded ? cards : Array(cards.prefix(Self.closerLookPreview))
-        let box = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canScan = store.canScan
-
-        return SectionCard {
-            HStack(spacing: 8) {
-                Image(systemName: "scope")
-                    .foregroundStyle(AppColors.warn)
-                Text("Closer look")
-                    .font(.heading)
-                PillBadge(text: "\(cards.count)", tone: .warn, compact: true)
-                Spacer()
+    private func closerLookCard(_ cards: [Card]) -> some View {
+        SectionCard {
+            DisclosureGroup(isExpanded: $closerLookExpanded) {
+                if closerLookExpanded { closerList(cards) }
+            } label: {
+                Label("Closer look · \(cards.count.formatted())", systemImage: "scope")
+                    .font(.heading).foregroundStyle(AppColors.ink)
             }
-            Text("Pull these cards and feed them once more, turned so the other long edge goes in first. They scan at \(AppStore.closerLookResolution) dpi as a second look\(box.isEmpty ? "" : " into \(box)"); the resolution saved for your stacks stays at \(store.scanResolution) dpi.")
+        }
+    }
+
+    private func closerList(_ cards: [Card]) -> some View {
+        let allIds = cards.map(\.cardId)
+        let box = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Turn each card 180° so the other long edge goes in first. Scan both sides\(box.isEmpty ? "" : " into \(box)"). Your usual settings stay in place for the next stack.")
                 .font(.note)
                 .foregroundStyle(AppColors.muted)
 
+            if store.preparedTarget != nil {
+                Text("Finish or cancel your prepared rescan first.").font(.note).foregroundStyle(AppColors.muted)
+            }
             Button {
                 Task { await store.startCloserLookScan() }
             } label: {
-                Label("Scan these at \(AppStore.closerLookResolution) dpi", systemImage: "scanner")
+                Label("Rescan at \(AppStore.closerLookResolution) dpi", systemImage: "scanner")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.primary)
-            .disabled(!canScan)
+            .disabled(!store.canScan || store.preparedTarget != nil)
 
-            ForEach(shown) { card in
+            ForEach(cards.prefix(Self.stackPreview)) { card in
                 Divider()
                 closerLookRow(card, allIds: allIds)
             }
-
-            if cards.count > shown.count {
-                Button("Show all \(cards.count)") {
-                    closerLookExpanded = true
-                }
-                .buttonStyle(.plain)
-                .font(.note.weight(.semibold))
-                .foregroundStyle(AppColors.accent)
+            if cards.count > Self.stackPreview {
+                Button("View all \(cards.count) cards") { store.showCards(filter: .closerLook) }
+                    .buttonStyle(.tonal)
             }
         }
+        .padding(.top, 10)
     }
 
     private func closerLookRow(_ card: Card, allIds: [String]) -> some View {
@@ -1086,9 +1041,7 @@ struct ScanView: View {
 
     // MARK: - Last Stack
 
-    private var lastLoadCard: some View {
-        let cards = store.lastLoadCards
-        let newest = cards.first!
+    private func lastLoadCard(_ cards: [Card], newest: Card) -> some View {
         let ids = cards.map(\.cardId)
         let unread = cards.filter(\.unread).count
         let look = cards.filter(\.needsLook).count
@@ -1110,22 +1063,15 @@ struct ScanView: View {
                         .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                Button(cards.count > 12 ? "See all \(cards.count)" : "Open in Cards") {
+                Button("View all") {
                     Task { await store.showAddedCards(ids) }
                 }
                 .buttonStyle(.tonal)
                 .controlSize(.small)
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 10)], spacing: 10) {
-                ForEach(cards.prefix(12)) { card in
-                    Button {
-                        selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: ids)
-                    } label: {
-                        CardTileView(card: card, compact: true)
-                    }
-                    .buttonStyle(.plain)
-                }
+            RecentCardStrip(cards: cards) { card in
+                selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: ids)
             }
         }
     }

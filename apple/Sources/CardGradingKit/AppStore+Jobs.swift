@@ -51,7 +51,7 @@ extension AppStore {
 
     /// What is becoming of the cards behind the scenes (see `Activity.labelAndScoreRow`), with
     /// the seconds that the server named counted on to `now`.
-    public func labelAndScoreRow(at now: Date = Date()) -> ActivityRow? {
+    public func labelAndScoreRow(at now: Date = Date(), includePaused: Bool = true) -> ActivityRow? {
         if isReadingOnDevice, let progress = deviceReadProgress {
             return Activity.deviceReadingRow(
                 done: progress.done,
@@ -67,7 +67,7 @@ extension AppStore {
         }
         return Activity.labelAndScoreRow(
             job: jobs.work,
-            queue: waiting,
+            queue: !includePaused && waiting?.state == .paused ? nil : waiting,
             dismissed: dismissedRows,
             disconnected: pollDisconnected,
             canReadOnDevice: canReadOnDevice && unreadCount > 0

@@ -10,6 +10,8 @@ import UIKit
 struct SetsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var missingSet: SetInventory?
+    @State private var query = ""
+    @State private var order = SetInventory.Order.owned
 
     private var totalSetsValue: Double {
         store.state.sets.reduce(0) { $0 + $1.value }
@@ -43,8 +45,20 @@ struct SetsView: View {
                 } else {
                     setsSummaryStrip
 
-                    ForEach(store.state.sets) { set in
-                        setCard(set)
+                    searchAndSort
+                    let matches = SetInventory.browse(store.state.sets, search: query, order: order)
+                    if matches.isEmpty {
+                        ContentUnavailableView {
+                            Label("No matching sets", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("Try a different year or maker.")
+                        } actions: {
+                            Button("Clear search") { query = "" }.buttonStyle(.tonal)
+                        }
+                    } else {
+                        LazyVStack(spacing: 14) {
+                            ForEach(matches) { set in setCard(set) }
+                        }
                     }
                 }
             }
@@ -61,11 +75,41 @@ struct SetsView: View {
         }
     }
 
+    private var searchAndSort: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                setSearch.frame(minWidth: 160)
+                setOrder.fixedSize()
+            }
+            VStack(alignment: .leading) {
+                setSearch
+                setOrder
+            }
+        }
+    }
+
+    private var setSearch: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(AppColors.muted)
+            TextField("Year or maker", text: $query)
+            if !query.isEmpty {
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+        }.fieldSurface()
+    }
+
+    private var setOrder: some View {
+        Picker("Sort sets by", selection: $order) {
+            ForEach(SetInventory.Order.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden().pickerStyle(.menu)
+    }
+
     private var setsSummaryStrip: some View {
         HStack(spacing: 12) {
             summaryPill(title: "Sets", value: "\(store.state.sets.count)")
-            summaryPill(title: "Unique Cards", value: totalUniqueCards.formatted())
-            summaryPill(title: "Est. Set Value", value: CollectorStyle.compactMoney(totalSetsValue))
+            summaryPill(title: "Unique cards", value: totalUniqueCards.formatted())
+            summaryPill(title: "Est. value", value: CollectorStyle.compactMoney(totalSetsValue))
         }
     }
 
@@ -118,7 +162,7 @@ struct SetsView: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text(name)
                             .font(.heading)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         if set.value > 0 {
                             Text(CardLogic.formatMoney(set.value))
@@ -148,7 +192,7 @@ struct SetsView: View {
             }
 
             FlowLayout(spacing: 8) {
-                if set.cardsCount != nil {
+                if !set.missing.isEmpty {
                     Button {
                         missingSet = set
                     } label: {
@@ -164,7 +208,7 @@ struct SetsView: View {
                         setFilter: ActiveSetFilter(year: set.year, brand: set.brand, name: name)
                     )
                 } label: {
-                    Label("Show the cards", systemImage: "rectangle.grid.2x2")
+                    Label("View cards", systemImage: "rectangle.grid.2x2")
                 }
                 .buttonStyle(.tonal)
                 .controlSize(.small)
@@ -187,15 +231,15 @@ struct SetsView: View {
                 }
 
                 if !set.doubles.isEmpty {
-                    Button("\(set.doubles.count) Extra Copies") {
+                    Button("Duplicates") {
                         store.showCards(
                             filter: .all,
                             setFilter: ActiveSetFilter(
                                 year: set.year,
                                 brand: set.brand,
                                 name: name,
-                                cardNumbers: Set(set.doubles.keys.map { $0.uppercased() }),
-                                label: "\(name) \u{2014} extra copies"
+                                cardNumbers: Set(set.doubles.keys),
+                                label: "\(name) \u{2014} duplicates"
                             )
                         )
                     }
@@ -214,32 +258,17 @@ private struct MissingCardsSheet: View {
     let set: SetInventory
     @State private var search: String = ""
 
-    private var filtered: [MissingCard] {
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return set.missing }
-        return set.missing.filter {
-            $0.cardNumber.lowercased().contains(q) || $0.player.lowercased().contains(q)
-        }
-    }
-
-    private var plainListText: String {
-        if set.missing.isEmpty { return "Nothing: the set is complete." }
-        return set.missing.map { "#\($0.cardNumber)  \($0.player)" }.joined(separator: "\n")
-    }
-
-    private var csvText: String {
-        func cell(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
-        return "card_number,player\n" + set.missing.map { "\(cell($0.cardNumber)),\(cell($0.player))" }.joined(separator: "\n") + "\n"
-    }
-
     var body: some View {
+        let filtered = set.missingCards(matching: search)
+        let isFiltered = filtered.count < set.missing.count
+        let csvText = MissingCard.csv(filtered)
         NavigationStack {
             VStack(spacing: 0) {
                 if !set.missing.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(AppColors.muted)
-                        TextField("Filter missing cards...", text: $search)
+                        TextField("Player or #number", text: $search)
                     }
                     .fieldSurface()
                     .padding(12)
@@ -252,7 +281,7 @@ private struct MissingCardsSheet: View {
                     } else {
                         ForEach(filtered) { card in
                             HStack(spacing: 10) {
-                                Text("#\(card.cardNumber)")
+                                Text("#\(GuideSet.numberKey(card.cardNumber).uppercased())")
                                     .font(.item.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(AppColors.muted)
                                     .frame(width: 60, alignment: .leading)
@@ -263,25 +292,25 @@ private struct MissingCardsSheet: View {
                     }
                 }
             }
-            .navigationTitle("\(set.displayTitle): \(set.missing.count) missing")
+            .navigationTitle(isFiltered ? "\(filtered.count) of \(set.missing.count) missing" : "\(set.displayTitle) · \(set.missing.count) missing")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
-                    Button("Copy List") {
-                        copyText(plainListText)
-                        store.showToast("Missing list copied")
-                    }
+                    Button(!isFiltered ? "Copy list" : "Copy matches") {
+                        copyText(MissingCard.plainText(filtered))
+                        store.showToast("Copied \(filtered.count) missing cards")
+                    }.disabled(filtered.isEmpty)
 
                     #if os(macOS)
-                    Button("Save CSV\u{2026}") {
-                        saveCSVMac()
-                    }
+                    Button(!isFiltered ? "Save CSV…" : "Save matches…") {
+                        saveCSVMac(csvText)
+                    }.disabled(filtered.isEmpty)
                     #else
                     ShareLink(item: csvText, subject: Text("\(set.displayTitle) Missing Cards")) {
-                        Label("Share CSV", systemImage: "square.and.arrow.up")
-                    }
+                        Label(!isFiltered ? "Share CSV" : "Share matches", systemImage: "square.and.arrow.up")
+                    }.disabled(filtered.isEmpty)
                     #endif
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -305,7 +334,7 @@ private struct MissingCardsSheet: View {
     }
 
     #if os(macOS)
-    private func saveCSVMac() {
+    private func saveCSVMac(_ csvText: String) {
         let panel = NSSavePanel()
         let slug = "\(set.year)-\(set.brand)".lowercased().replacingOccurrences(of: " ", with: "-")
         panel.nameFieldStringValue = "missing-\(slug).csv"

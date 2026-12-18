@@ -1407,7 +1407,13 @@ struct CardGradingKitTests {
         // A card is on the list because the server gave it a reason, and for no other cause.
         let ordered = CardLogic.closerLookOrder([small, noGain, notListed, longOnly, big, tied])
         #expect(ordered.map(\.cardId) == ["b", "c", "f", "a", "d"])
-        #expect(CardLogic.closerLookOrder([notListed]).isEmpty)
+        var rescan = small
+        rescan.cardId = "second-pass"
+        rescan.duplicate = "rescan"
+        #expect(CardLogic.closerLookOrder([notListed, rescan]).isEmpty)
+        let filtered = CardLogic.filterAndSort(cards: [notListed, small, rescan], search: "", batch: "",
+                                               filter: .closerLook, sort: .scan, activeSet: nil)
+        #expect(filtered.map(\.cardId) == [small.cardId])
     }
 
     @Test("A card without a scan grade says Not measured, with the corners a scan showed")

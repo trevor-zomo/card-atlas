@@ -111,9 +111,19 @@ struct RootNavigationView: View {
             )) {
                 Section("Library") {
                     ForEach(AppTab.allCases) { tab in
-                        Label(tab.title, systemImage: tab.systemImage)
-                            .tag(tab)
-                            .badge(badgeCount(for: tab))
+                        HStack(spacing: 8) {
+                            Image(systemName: tab.systemImage)
+                                .foregroundStyle(store.selectedTab == tab ? AppColors.accent : AppColors.muted)
+                                .frame(width: 20)
+                            Text(tab.title).fontWeight(store.selectedTab == tab ? .semibold : .regular)
+                            Spacer()
+                            let count = badgeCount(for: tab)
+                            if count > 0 {
+                                Text(count.formatted()).font(.fine.monospacedDigit()).foregroundStyle(AppColors.muted)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .tag(tab)
                     }
                 }
 
@@ -153,45 +163,19 @@ struct RootNavigationView: View {
                     .buttonStyle(.plain)
                 }
 
-                Section("To look at") {
-                    if !store.setAsideCards.isEmpty {
-                        attentionButton(
-                            count: store.setAsideCards.count,
-                            label: "Set aside",
-                            color: AppColors.alert
-                        ) { store.selectedTab = .scan }
-                    }
-                    if store.needsLookCount > 0 {
-                        attentionButton(
-                            count: store.needsLookCount,
-                            label: "Needs a look",
-                            color: AppColors.warn
-                        ) { store.showCards(filter: .review) }
-                    }
-                    if store.undecidedDuplicatesCount > 0 {
-                        attentionButton(
-                            count: store.undecidedDuplicatesCount,
-                            label: "Possible duplicates",
-                            color: AppColors.warn
-                        ) { store.showCards(filter: .undecided) }
-                    }
-                    if store.worthGradingCount > 0 {
-                        attentionButton(
-                            count: store.worthGradingCount,
-                            label: "Worth grading",
-                            color: AppColors.good
-                        ) { store.showCards(filter: .worth) }
-                    }
-                    if store.unreadCount > 0 {
-                        attentionButton(
-                            count: store.unreadCount,
-                            label: "Not read yet",
-                            color: AppColors.muted
-                        ) { store.showCards(filter: .unread) }
+                let attention = attentionLinks
+                if !attention.isEmpty {
+                    Section("To look at") {
+                        ForEach(attention, id: \.filter) { item in
+                            attentionButton(count: item.count, label: item.label, color: item.color) {
+                                store.showCards(filter: item.filter)
+                            }
+                        }
                     }
                 }
             }
             .listStyle(.sidebar)
+            .foregroundStyle(AppColors.ink)
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 4) {
                     Divider()
@@ -231,7 +215,7 @@ struct RootNavigationView: View {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !store.setAsideCards.isEmpty {
                         Button {
-                            store.selectedTab = .scan
+                            store.showCards(filter: .aside)
                         } label: {
                             PillBadge(
                                 text: "\(store.setAsideCards.count) to set aside",
@@ -264,6 +248,19 @@ struct RootNavigationView: View {
                 }
             }
         }
+    }
+
+    private typealias AttentionLink = (filter: CardFilter, count: Int, label: String, color: Color)
+
+    private var attentionLinks: [AttentionLink] {
+        let links: [AttentionLink] = [
+            (.aside, store.setAsideCards.count, "Set aside", AppColors.alert),
+            (.review, store.needsLookCount, "Needs a look", AppColors.warn),
+            (.undecided, store.undecidedDuplicatesCount, "Possible duplicates", AppColors.warn),
+            (.worth, store.worthGradingCount, "Worth grading", AppColors.good),
+            (.unread, store.unreadCount, "Not read yet", AppColors.muted)
+        ]
+        return links.filter { $0.count > 0 }
     }
 
     private func attentionButton(count: Int, label: String, color: Color, action: @escaping () -> Void) -> some View {
@@ -304,7 +301,7 @@ struct RootNavigationView: View {
                 )
             }
             .tabItem { Label(AppTab.scan.title, systemImage: AppTab.scan.systemImage) }
-            .badge(store.setAsideCards.count)
+            .badge(badgeCount(for: .scan))
             .tag(AppTab.scan)
 
             iosTabWrap(.cards) {
@@ -459,7 +456,7 @@ struct RootNavigationView: View {
     private func badgeCount(for tab: AppTab) -> Int {
         switch tab {
         case .home: 0
-        case .scan: store.setAsideCards.count
+        case .scan: store.waitingCardCount + store.state.failedScans.count
         case .cards: store.attentionCount
         case .sets: 0
         case .tools: 0

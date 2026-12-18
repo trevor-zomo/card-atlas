@@ -68,6 +68,26 @@ private struct NextWork {
     }
 }
 
+struct RecentCardStrip: View {
+    @EnvironmentObject private var store: AppStore
+    let cards: [Card]
+    let open: (Card) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 6), count: 6), spacing: 6) {
+            ForEach(cards.prefix(6)) { card in
+                Button { open(card) } label: {
+                    CachedCardImage(relativePath: card.frontFile, width: 240, version: store.imageVersions[card.id] ?? 0)
+                        .aspectRatio(5.0 / 7, contentMode: .fit)
+                        .background(AppColors.raisedBackground).clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(CardLogic.displayTitle(card))
+            }
+        }
+    }
+}
+
 struct CollectionHomeView: View {
     @EnvironmentObject private var store: AppStore
     let home: LibraryHome
@@ -198,12 +218,7 @@ struct CollectionHomeView: View {
                     .buttonStyle(.tonal).controlSize(.small)
             }
             if !cards.isEmpty {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 6), count: 6), spacing: 6) {
-                    ForEach(cards) { card in
-                        Button { page = .card(card.id, home.recent) } label: { thumbnail(card) }
-                            .buttonStyle(.plain).accessibilityLabel(CardLogic.displayTitle(card))
-                    }
-                }
+                RecentCardStrip(cards: cards) { page = .card($0.id, home.recent) }
             }
             HStack {
                 Text("Recent changes").font(.heading)

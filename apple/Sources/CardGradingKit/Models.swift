@@ -96,6 +96,12 @@ public struct AppState: Codable, Sendable, Equatable {
     public var totals: LibraryTotals?
     public var submission: SubmissionTotals?
     public var staleMeasurements: Int
+    public var staleByBatch: [String: Int] = [:]
+
+    public func olderMeasurementCount(batch: String) -> Int {
+        batch.isEmpty ? staleMeasurements : staleByBatch[batch, default: 0]
+    }
+
     /// Nil for a snapshot from an older library without a Rescan Center.
     public var rescanCenter: [RescanItem]?
     public var guidedRescans = false
@@ -124,7 +130,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case reader, grader, jobs, queue, totals, submission
         case priceDb = "price_db"
         case failedScans = "failed_scans"
-        case staleMeasurements = "stale_measurements"
+        case staleMeasurements = "stale_measurements", staleByBatch = "stale_by_batch"
         case rescanCenter = "rescan_center"
         case guidedRescans = "guided_rescans", rescanSession = "rescan_session", identityQueue = "identity_queue"
         case home, recentActivity = "activity", scanRepairs = "scan_repairs"
@@ -187,6 +193,7 @@ public struct AppState: Codable, Sendable, Equatable {
         totals = try? c.decodeIfPresent(LibraryTotals.self, forKey: .totals)
         submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)
         staleMeasurements = c.decodeFlexibleInt(.staleMeasurements) ?? 0
+        staleByBatch = try c.decodeIfPresent([String: Int].self, forKey: .staleByBatch) ?? [:]
         rescanCenter = try c.decodeIfPresent([RescanItem].self, forKey: .rescanCenter)
         guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: c.contains(.rescanSession))
         rescanSession = try c.decodeIfPresent(RescanSession.self, forKey: .rescanSession)

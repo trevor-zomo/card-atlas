@@ -18,7 +18,7 @@ struct CardTileView: View {
             return ("AI \(grade)", low ? .warn : (grade >= 9 ? .good : .accent), false)
         }
         if let n = Int(card.scanGrade) {
-            return ("≤\(n)", low ? .warn : (n >= 9 ? .good : .neutral), true)
+            return ("Scan ≤\(n)", low ? .warn : (n >= 9 ? .good : .neutral), true)
         }
         return nil
     }
@@ -31,13 +31,13 @@ struct CardTileView: View {
         if card.gradeReview?.edgeStatus == "sensitive" { return ("Check edges", .warn) }
         if card.gradeReview?.conflict == true { return ("Check grade", .warn) }
         if CardLogic.isToSetAside(card) {
-            return ("Set Aside", .alert)
+            return ("Set aside", .alert)
         }
         if card.worthGrading {
             return ("Grade ROI", .good)
         }
         if CardLogic.isUndecidedDuplicate(card) {
-            return ("Dup?", .warn)
+            return ("Duplicate?", .warn)
         }
         if card.needsLook {
             return ("Review", .warn)
@@ -85,7 +85,7 @@ struct CardTileView: View {
             // the name and what the card is, then one row: what it is worth, and what most needs saying
             VStack(alignment: .leading, spacing: compact ? 4 : 7) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(CardLogic.displayTitle(card))
+                    Text(card.player.isEmpty ? (card.unread && store.state.settings.auto ? "Awaiting ID" : "Unidentified card") : CardLogic.displayTitle(card))
                         .font((compact ? Font.note : Font.item).weight(.semibold))
                         .foregroundStyle(AppColors.ink)
                         .lineLimit(1)
