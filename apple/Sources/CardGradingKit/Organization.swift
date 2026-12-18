@@ -7,8 +7,10 @@ public struct ReviewInbox: Codable, Sendable, Equatable {
     public let identified: Int
     public let opportunities: [String]
     public let resume, resumeVersion: String
+    public var resumeCard, resumeGroup: String?
     enum CodingKeys: String, CodingKey {
         case items, identified, opportunities, resume, resumeVersion = "resume_version"
+        case resumeCard = "resume_card", resumeGroup = "resume_group"
     }
 }
 

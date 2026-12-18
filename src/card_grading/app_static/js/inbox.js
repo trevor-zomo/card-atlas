@@ -43,32 +43,53 @@ function flowNote(flow, text, id) {
 }
 
 async function saveFlow(flow, write, success) {
-  if (flow.busy || disconnected()) return;
+  if (flow.busy) return;
+  if (disconnected()) return flowNote(flow,"Reconnect to save changes.");
   flow.busy = true;
   const dialog = $(flow.name + "-dialog");
   const controls = [...dialog.querySelectorAll("button, input, select")].filter(c => !c.disabled);
   controls.forEach(c => { c.disabled = true; });
   flowNote(flow, "Saving…");
-  let saved = false;
+  let saved = false, result, message;
   try {
-    const result = await write();
+    result = await write();
     refreshPending = saved = true;
-    await refresh();
-    if (!dialog.open) return;
-    const message = success(result);
-    if (message) flowNote(flow, message, result.activity_id);
+    try {
+      await refresh();
+    } finally {
+      // Leave the form after a confirmed write, even if the following read failed.
+      if (dialog.open) message = success(result);
+    }
+    if (dialog.open && message) flowNote(flow, message, result.activity_id);
   } catch (error) {
     refreshPending = true;
+    if (saved) {
+      pollErrors = Math.max(pollErrors,3);
+      renderConnection();
+      flow.receipt = {message:message || "Saved.",id:result.activity_id};
+    }
+    if (!dialog.open) return;
     flowNote(flow, saved ? "Saved. Reload to see the updated library." : error.message);
     $(flow.name + "-note").append(centerButton("Reload", async () => {
-      try { await refresh(); flowNote(flow,""); } catch (e) { flowNote(flow,e.message); }
+      try {
+        await refresh();
+        if (!saved && flow.page === "move") return reloadMove();
+        if (!saved) flowNote(flow,"");
+      } catch (e) { flowNote(flow,e.message); }
     }));
   } finally {
     controls.forEach(c => { c.disabled = false; });
     flow.busy = false;
-    flow.displayed = "";
+    if (saved || flow.page !== "move") flow.displayed = "";
     flow.refresh();
   }
+}
+
+function recoveredReceipt(flow) {
+  if (!flow.receipt || disconnected()) return;
+  const {message,id} = flow.receipt;
+  flow.receipt = null;
+  flowNote(flow,message,id);
 }
 
 const inboxDialog = $("inbox-dialog");
@@ -77,7 +98,7 @@ const reviewFlow = {name:"inbox", page:"groups", scope:"", filter:"", busy:false
 
 function openInbox(page = "groups", scope = "", filter = "", preferred = "") {
   if (!state.home?.inbox || reviewFlow.busy) return;
-  Object.assign(reviewFlow, {page, scope, filter, preferred, displayed:""});
+  Object.assign(reviewFlow, {page, scope, filter, preferred, displayed:"", receipt:null});
   flowNote(reviewFlow,"");
   if (!inboxDialog.open) inboxDialog.showModal();
   refreshInbox();
@@ -86,16 +107,20 @@ function openInbox(page = "groups", scope = "", filter = "", preferred = "") {
 function pauseInbox() {
   const inbox = state.home?.inbox;
   if (reviewFlow.busy) return;
-  if (reviewFlow.page !== "review" || !inbox || disconnected() || reviewFlow.scope === inbox.resume)
+  const {scope,filter,focus,preferred} = reviewFlow;
+  const card = scope || filter || preferred ? focus : "";
+  if (reviewFlow.page !== "review" || !focus || !inbox || disconnected() ||
+      (scope === inbox.resume && filter === (inbox.resume_group || "") && card === (inbox.resume_card || "")))
     return inboxDialog.close();
   return saveFlow(reviewFlow, () => api("/api/inbox", {action:"pause", library_key:state.home.source.key,
-    load_id:reviewFlow.scope, version:inbox.resume_version}), () => { inboxDialog.close(); toast("Review paused."); });
+    load_id:scope, group:filter, card_id:card, version:inbox.resume_version}), () => { inboxDialog.close(); toast("Review paused."); });
 }
 
 function refreshInbox() {
   const inbox = state.home?.inbox;
   $("tool-inbox").hidden = $("tool-loads").hidden = !inbox;
   if (!inboxDialog.open || reviewFlow.busy) return;
+  recoveredReceipt(reviewFlow);
   if (!inbox) return inboxDialog.close();
   const {scope, page, filter} = reviewFlow;
   const load = scope && state.home.loads.find(item => item.id === scope);
@@ -104,6 +129,7 @@ function refreshInbox() {
   const list = items.filter(i => filter === "later" ? i.later : !i.later && (!filter || i.kind === filter));
   const current = list.find(i => i.card_id === reviewFlow.preferred) || list[0];
   if (current && reviewFlow.preferred !== current.card_id) reviewFlow.preferred = "";
+  reviewFlow.focus = current?.card_id || "";
   const first = current && centerCards().get(current.card_id);
   const key = JSON.stringify([scope,page,filter,disconnected(),state.rescan_session?.version,
     page === "review" && current ? [current.version, list.length, first?.image_revision,
@@ -274,6 +300,16 @@ async function reviewEvidence({serial,card,pending,evidence,reason,full,kind}) {
           clearIdentityDraft(cid);
           return nice(data.quick.player) + " confirmed" + (result.price ? " · " + money(result.price) : " · No local price");
         }),"primary");
+    const images = [...evidence.querySelectorAll("img")];
+    if (images.length !== 2) return;
+    const availability = () => {
+      if (serial !== reviewFlow.serial || reviewFlow.busy) return;
+      confirm.disabled = !images.every(image => image.complete && image.naturalWidth > 0);
+      if (images.some(image => image.complete && !image.naturalWidth))
+        reason.textContent = "A scan couldn’t load. Open the details to check this card before confirming.";
+    };
+    for (const image of images) { image.onload = image.onerror = availability; }
+    availability();
     full.before(confirm);
   } catch (error) {
     if (reviewFlow.serial === serial && inboxDialog.open) reason.textContent = error.message;

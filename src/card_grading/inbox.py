@@ -78,6 +78,27 @@ def _bookmark(library):
     return json.loads(data[0][0]) if data else {"load_id": "", "version": ""}
 
 
+def _resume(bookmark, loads, items):
+    """Stay in the chosen group while it has work. A vanished import must not
+    carry its old card ID or filter over to a different part of the library.
+    """
+    scope = bookmark["load_id"]
+    group = bookmark.get("group", "")
+    if scope:
+        ids = next((set(load["card_ids"]) for load in loads if load["id"] == scope), set())
+        items = [item for item in items if item["card_id"] in ids]
+        if not items:
+            return "", "", ""
+    visible = [item for item in items if (item["later"] if group == "later" else
+                                           not item["later"] and (not group or item["kind"] == group))]
+    preferred = bookmark.get("card_id", "")
+    if preferred and any(i["card_id"] == preferred for i in visible):
+        return scope, group, preferred
+    if group and visible:
+        return scope, group, visible[0]["card_id"]
+    return scope, "", ""
+
+
 def view(library, rows, cards, identities, checks, records, loads):
     items = [i for i, _, _ in _issues(library, rows, identities, checks, records)]
     # Scan repair already puts contradictions in the checklist ahead of ambiguous readings.
@@ -85,8 +106,7 @@ def view(library, rows, cards, identities, checks, records, loads):
     items.sort(key=lambda i: (i["later"], ORDER.index(i["kind"]), repair_order.get(i["card_id"], 0)))
     active = {i["card_id"] for i in items}
     bookmark = _bookmark(library)
-    resume = next((load["id"] for load in loads if load["id"] == bookmark["load_id"]
-                   and active.intersection(load["card_ids"])), "")
+    resume, group, card = _resume(bookmark, loads, items)
     opportunities = [c for c in cards if duplicates.original(c) and c["card_id"] not in active
                      and c.get("triage") not in ("pass", "submit") and not c.get("grading_status")
                      and (c["worth_grading"] or c["closer_look"] or c["long_shot"])]
@@ -94,15 +114,24 @@ def view(library, rows, cards, identities, checks, records, loads):
                        reverse=True)
     return {"items": items, "identified": sum(load["identified"] for load in loads),
             "opportunities": [c["card_id"] for c in opportunities], "resume": resume,
-            "resume_version": bookmark["version"]}
+            "resume_version": bookmark["version"], "resume_group": group, "resume_card": card}
 
 
 def _pause(library, rows, options):
     key = options.get("load_id")
-    if (not isinstance(key, str) or (key and key not in load_history._groups(library, rows))
+    group = options.get("group", "")
+    card = options.get("card_id", "")
+    if (not isinstance(key, str) or not isinstance(card, str) or group not in (*ORDER, "later", "")
             or options.get("version") != _bookmark(library)["version"]):
         raise ApiError(CHANGED, HTTPStatus.CONFLICT)
-    bookmark = json.dumps({"load_id": key, "version": uuid.uuid4().hex})
+    if key:
+        load = load_history._groups(library, rows).get(key)
+        if not load:
+            raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+        rows = load[2]
+    if card and not any(row["card_id"] == card for row in rows):
+        raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+    bookmark = json.dumps({"load_id": key, "group": group, "card_id": card, "version": uuid.uuid4().hex})
     catalogue.commit_review(library, lambda db: db.execute(
         "INSERT OR REPLACE INTO meta VALUES ('inbox_bookmark', ?)", (bookmark,)))
     return {"load_id": key}

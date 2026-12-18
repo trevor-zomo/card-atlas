@@ -17,7 +17,7 @@ function storagePage(page, options = {}, back = false) {
   const flow = storageFlow;
   if (flow.busy) return;
   if (storageDialog.open && !back) flow.stack.push([flow.page,flow.options,$("storage-body").scrollTop]);
-  Object.assign(flow,{page,options:{...options},displayed:""});
+  Object.assign(flow,{page,options:{...options},displayed:"",receipt:null});
   if (!storageDialog.open) storageDialog.showModal();
   flowNote(flow,"");
   refreshStorage();
@@ -34,9 +34,10 @@ function refreshStorage() {
   $("storage-sort").hidden = $("tool-storage").hidden = $("tool-pulls").hidden = !data;
   if (!storageDialog.open || flow.busy) return;
   if (!data) return storageDialog.close();
+  recoveredReceipt(flow);
   const key = [state.jobs?.revision,disconnected()].join("|");
   if (flow.displayed && (flow.displayed === key || flow.page === "move")) {
-    if (flow.page === "move" && disconnected()) flowNote(flow,"Reconnect to save this move.");
+    if (flow.page === "move") gateStorage();
     return;
   }
   const body = $("storage-body"), actions = $("storage-actions");
@@ -52,9 +53,24 @@ function refreshStorage() {
   const renderers = {boxes:storageBoxes,find:storageFind,card:storageCard,move:storageMove,pulls:storagePulls,walk:storageWalk};
   renderers[flow.page](body,actions,data,flow.options);
   if (flow.stack.length && flow.page !== "move") actions.append(centerButton("Back", storageBack));
+  gateStorage();
   actions.hidden = !actions.children.length;
   body.scrollTop = fresh || flow.page === "walk" ? 0 : scroll;
   if (search && $("storage-search")) $("storage-search").focus();
+}
+function storageCommand(label, action, style = "") {
+  const button = centerButton(label,action,style);
+  button.dataset.storageCommand = "true";
+  return button;
+}
+function gateStorage() {
+  const offline = disconnected();
+  for (const button of storageDialog.querySelectorAll("[data-storage-command]")) button.disabled = offline;
+  const note = $("storage-note");
+  if (offline && !note.textContent) {
+    flowNote(storageFlow,"Reconnect to save changes.");
+    note.append(centerButton("Retry", () => tick(true)));
+  } else if (!offline && note.textContent.startsWith("Reconnect to save changes.")) flowNote(storageFlow,"");
 }
 function storageBoxes(body,actions,data) {
   body.append(h("div", {className:"continue-links"},
@@ -137,7 +153,7 @@ function storageCard(body,actions,data,{cid}) {
         if (item.kind === "match") return showPair(card);
         openInbox("review","",item.later ? "later" : item.kind,cid);
       }),
-      centerButton(pull?.kinds.includes("personal") ? "Remove my pick" : "Add to pull list",
+      storageCommand(pull?.kinds.includes("personal") ? "Remove my pick" : "Add to pull list",
         () => changePull(card,pull,pull?.kinds.includes("personal") ? "remove" : "add"))));
   if (pull) body.append(centerText([pullStates[pull.state],pullReasons(pull)].join(" · ")));
   if (copies) {
@@ -157,16 +173,32 @@ function storageCard(body,actions,data,{cid}) {
   if (neighbors.length) body.append(h("h3", {}, "Nearby in storage"),
     ...neighbors.map(c => physicalRow(c,c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card",
       () => storagePage("card",{cid:c.card_id},true))));
-  if (pull) actions.append(centerButton(pull.state === "pulled" ? "Mark returned" : "Mark pulled",
-    () => changePull(card,pull,pull.state === "pulled" ? "return" : "pull")));
+  if (pull) {
+    const next = {waiting:["Mark pulled","pull"],pulled:["Mark returned","return"],returned:["Pull again","reset"]}[pull.state];
+    actions.append(storageCommand(next[0], () => changePull(card,pull,next[1])));
+  }
   actions.append(centerButton("Move card", () => storagePage("move",{ids:[cid]}),"primary"));
 }
 
+function reloadMove() {
+  const draft = {mode:$("storage-body").querySelector("select")?.value};
+  for (const field of $("storage-body").querySelectorAll("input")) draft[field.id] = field.value;
+  storageFlow.displayed = "";
+  refreshStorage();
+  const mode = $("storage-body").querySelector("select");
+  if (!mode) return;
+  mode.value = draft.mode;
+  mode.onchange();
+  for (const field of $("storage-body").querySelectorAll("input")) field.value = draft[field.id] || "";
+  flowNote(storageFlow,"Check the current locations, then save your move again.");
+}
 function storageMove(body,actions,data,{ids}) {
   const cards = cardsFor(ids), selection = freezeCards(ids);
+  if (!ids.length || cards.length !== ids.length || cards.some(isRescan))
+    return body.append(centerText("This selection changed. Choose the physical cards again."));
   const single = cards.length === 1;
   const current = single && cards[0].location;
-  const values = current?.custom ? current : {box:single ? current.box : ""};
+  const values = current || {};
   $("storage-title").textContent = single ? "Move card" : "Move " + cardsOf(cards.length);
   const fields = {};
   const field = (key,label,number = false) => {
@@ -206,8 +238,8 @@ function storageMove(body,actions,data,{ids}) {
         return result.changed ? (reset ? "Original storage restored." : cardsOf(result.changed) + " moved.") : "Location unchanged.";
       });
   }
-  if (cards.some(c => c.location?.custom)) actions.append(centerButton("Use scan order", () => move(true)));
-  actions.append(centerButton(single ? "Save location" : "Move selected cards", () => move(false),"primary"));
+  if (cards.some(c => c.location?.custom)) actions.append(storageCommand("Use scan order", () => move(true)));
+  actions.append(storageCommand(single ? "Save location" : "Move selected cards", () => move(false),"primary"));
 }
 
 function changePull(card,pull,action,advance = false) {
@@ -284,7 +316,7 @@ function storageWalk(body,actions,data,options) {
       pull.kinds.includes("rescan") && "Rescan",pull.kinds.includes("submit") && "PSA queue",
       pull.kinds.includes("personal") && "My pick"].filter(Boolean).join(" · ") || "Return to storage"),
     centerButton("Nearby cards & location", () => storagePage("card",{cid:card.card_id})));
-  actions.append(centerButton(returning ? "Mark returned" : "Mark pulled",
+  actions.append(storageCommand(returning ? "Mark returned" : "Mark pulled",
     () => changePull(card,pull,returning ? "return" : "pull",true),"primary"));
   if (pending.length > 1) actions.append(centerButton("Skip for now", () => {
     options.offset = index+1; flowNote(storageFlow,""); storageFlow.displayed = ""; refreshStorage();

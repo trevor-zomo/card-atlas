@@ -181,7 +181,7 @@ function renderLastLoad() {
     state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => a.load_place - b.load_place);
   const count = test => cards.filter(test).length;
   const unread = count(isUnread), look = count(needsLook);
-  $("lastinfo").textContent = [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,
+  $("lastinfo").textContent = latest ? [loadName(latest),receiptLine(latest)].join(" · ") : [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,
     unread ? `${unread} not read yet` : `${count(card => card.card_code)} identified`, look && `${look} to look at`].filter(Boolean).join(" \u00b7 ");
   const lastIds = cards.map(card => card.card_id);
   $("lastgrid").replaceChildren(...recentPhotos(cards, lastIds));

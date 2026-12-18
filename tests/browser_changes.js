@@ -107,6 +107,13 @@ async function checkLibraryChanges(expectedLibrary) {
   check($("inbox-body").innerText.includes(pair) && !$("inbox-actions").innerText.includes("Confirm "),
     "A scan conflict bypassed the pair check");
   $("inbox-close").click();
+  openInbox("review", "", "identity", uncertain);
+  $("inbox-close").click();
+  await until(() => !inboxDialog.open && home().inbox.resume_card === uncertain, "Filtered bookmark lost");
+  await refresh();
+  click(".inbox-overview", "Continue reviewing");
+  check(reviewFlow.filter === "identity" && reviewFlow.focus === uncertain, "Resumed outside the paused group");
+  $("inbox-close").click();
   await openAdded(load().card_ids);
   check($("inbox-title").textContent === "Import summary", "Wrong import receipt");
   click("#inbox-actions", "Continue reviewing");
@@ -117,7 +124,8 @@ async function checkLibraryChanges(expectedLibrary) {
   click(".inbox-overview", "Continue reviewing");
   check(reviewFlow.scope === load().id && $("inbox-body").innerText.includes(uncertain), "Wrong resumed scope");
   click("#inbox-actions", "Review later");
-  await until(() => !reviewFlow.busy && $("inbox-actions").innerText.includes("Confirm Jules Park"), "No quick action");
+  await until(() => !reviewFlow.busy && [...$("inbox-actions").querySelectorAll("button")]
+    .some(b => b.textContent === "Confirm Jules Park" && !b.disabled), "No quick action");
   click("#inbox-actions", "Confirm Jules Park");
   await until(() => !reviewFlow.busy && card("demo-0004").card_number === "4" && load().identified === 4,
     "A confirmed identity did not update this import");
@@ -132,8 +140,35 @@ async function checkLibraryChanges(expectedLibrary) {
   openStorage("move",{ids});
   for (const [key,value] of Object.entries({box:"Case 2",row:"B",divider:"Rookies",slot:"9"}))
     $("location-" + key).value = value;
+  $("location-slot").value = "0";
   click("#storage-actions", "Move selected cards");
-  await until(() => !storageFlow.busy && card(id).location.box === "Case 2", "Move failed");
+  await until(() => !storageFlow.busy && $("storage-note").innerText.includes("positive"), "Missing slot validation");
+  check($("location-divider").value === "Rookies" && $("location-box").value === "Case 2", "Move lost the draft");
+  $("location-slot").value = "9";
+  await api("/api/card/" + neighbor, {_version:card(neighbor).edit_version, note:"Changed during move"});
+  click("#storage-actions", "Move selected cards");
+  await until(() => !storageFlow.busy && $("storage-note").innerText.includes("changed"), "Stale move was accepted");
+  click("#storage-note","Reload");
+  await until(() => $("storage-note").innerText.includes("current locations"), "Move did not reopen");
+  check($("location-divider").value === "Rookies" && $("location-slot").value === "9" &&
+    card(neighbor).note === "Changed during move" && card(id).location.box !== "Case 2", "Stale move lost data");
+
+  // A successful write followed by a failed read must not invite a second write.
+  const fetchBeforeMove = window.fetch;
+  let writes = 0;
+  try {
+    window.fetch = async (url, ...args) => {
+      if (url === "/api/storage/move") ++writes;
+      if (url === "/api/state") throw new TypeError("Lost refresh");
+      return fetchBeforeMove(url, ...args);
+    };
+    click("#storage-actions", "Move selected cards");
+    await until(() => !storageFlow.busy && $("storage-note").innerText.includes("Saved."), "Write was reported lost");
+    check(!document.getElementById("location-slot") && disconnected(), "Saved form was still active");
+  } finally { window.fetch = fetchBeforeMove; }
+  click("#storage-note","Reload");
+  await until(() => !disconnected() && card(id).location.box === "Case 2", "Move failed");
+  check(writes === 1 && $("storage-note").innerText.includes("Undo"), "Lost move receipt");
   check(card(neighbor).location.slot === "10" && ids.every((id,n) =>
     [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision].join() === beforeMove[n].join()),
     "Move disturbed original order");

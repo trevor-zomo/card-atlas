@@ -16,7 +16,7 @@ struct OrganizationTests {
             {"card_id":"3","kind":"pair","target_id":"","reason":"Different players","later":false,"version":"v1"},
             {"card_id":"2","kind":"duplicate","target_id":"3","reason":"Compare","later":false,"version":"v2"},
             {"card_id":"1","kind":"identity","target_id":"","reason":"Name","later":true,"version":"v3"}],
-            "identified":1,"opportunities":[],"resume":"new","resume_version":"first"},
+            "identified":1,"opportunities":[],"resume":"new","resume_version":"first","resume_group":"duplicate","resume_card":"2"},
           "storage":{"containers":[{"id":"box:A","kind":"box","name":"A","card_ids":["3"]},
             {"id":"binder:B","kind":"binder","name":"B","card_ids":["2","1"]}],
             "pulls":[{"card_id":"3","state":"pulled","kinds":[],"version":"out"},
@@ -44,6 +44,7 @@ struct OrganizationTests {
         #expect(load.valueLabel == "$2.75")
         #expect(load.summary(remaining: 2) == "2 added · 1 removed · 2 to review")
         #expect(home.inbox?.resume == load.id)
+        #expect(home.inbox?.resumeGroup == "duplicate" && home.inbox?.resumeCard == "2")
         #expect(home.reviewItems(group: "").map(\.id) == ["3","2"])
         #expect(home.reviewItems(loadID: load.id).map(\.id) == ["2","1"])
         #expect(home.reviewItems(loadID: load.id, group: "").map(\.id) == ["2"])

@@ -320,7 +320,10 @@ function homeLink(icon, title, subtitle, action) {
 function reviewHome(inbox, resume) {
   const current = state.rescan_session?.current;
   const available = inbox.items.filter(i => !i.later);
-  const next = (resume && itemsInLoad(resume)[0]) || available[0] || inbox.items[0];
+  const next = inbox.items.find(item => item.card_id === inbox.resume_card) ||
+    (resume && itemsInLoad(resume)[0]) || available[0] || inbox.items[0];
+  const group = inbox.resume_group || (next?.later ? "later" : "");
+  const bookmark = [resume && loadName(resume), inbox.resume_group && groupNames[inbox.resume_group]].filter(Boolean).join(" · ");
   const first = current || next;
   const card = first && centerCards().get(first.card_id);
   const title = current ? "Rescan in progress" : !inbox.items.length ? "You’re caught up" :
@@ -328,7 +331,7 @@ function reviewHome(inbox, resume) {
   const text = current ? current.message : next ? reviewName(next.kind) + " · " + (card?.location?.title || first.card_id)
     : "Your scans and copy decisions are up to date.";
   const primary = current ? () => openCenter("session") : first ?
-    () => openInbox("review", resume?.id, next.later ? "later" : "") : () => showTab("scan");
+    () => openInbox("review", resume?.id, group, inbox.resume_card || "") : () => showTab("scan");
   const front = card?.front_file && h("img", {className:"continue-photo", alt:"", src:imageUrl(card,"front",280)});
   return h("section", {className:"panel inbox-overview"},
     h("div", {className:"home-section-head"}, h("h2", {}, collectionIcon("check"), "Review inbox"),
@@ -337,7 +340,7 @@ function reviewHome(inbox, resume) {
       h("div", {className:"next-copy"}, h("h3", {}, title), h("p", {}, text)),
       h("button", {className:"primary", type:"button", onclick:primary},
         first ? "Continue reviewing" : "Add cards", collectionIcon("arrow"))),
-    resume && !current && h("small", {}, "Resuming " + loadName(resume)));
+    bookmark && !current && h("small", {}, "Resuming " + bookmark));
 }
 
 function collectionOverview(host, kept, priced, totals) {

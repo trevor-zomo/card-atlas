@@ -30,6 +30,9 @@ struct CardGradingKitTests {
         try await client.pauseReview(loadID: "import", version: "prior")
         #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
             "action":"pause", "load_id":"import", "version":"prior", "library_key":"abc"])
+        try await client.pauseReview(loadID: "import", version: "prior", group: "duplicate", cardID: "B")
+        let bookmark = try #require(seen.last(path: "/api/inbox")?.json)
+        #expect(bookmark["card_id"] as? String == "B" && bookmark["group"] as? String == "duplicate")
         _ = try await client.toggleLater(item)
         #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
             "action":"later", "card_id":"B", "version":"work", "library_key":"abc"])

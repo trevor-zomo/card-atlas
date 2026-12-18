@@ -84,3 +84,34 @@ def test_both_copies_are_checked_and_new_issue_surfaces_even_after_defer(api):
     event = activity.recent(api.library)["items"][0]
     activity.undo(api, {"id": event["id"]})
     assert next(i for i in api.state()["home"]["inbox"]["items"] if i["card_id"] == "d")["later"]
+
+def test_resume_selected_group_and_card_and_expire_the_filter(api):
+    home = api.state()["home"]
+    key = next(load["id"] for load in home["loads"] if load["batch"] == "One")
+    pause = dict(action="pause", library_key=home["source"]["key"], load_id=key,
+                 version=home["inbox"]["resume_version"], group="identity", card_id="pending")
+    for extra in ({"card_id": "waiting"}, {"group": "other"}, {"card_id": ["pending"]}):
+        with pytest.raises(app.ApiError, match="review changed"):
+            inbox.update(api, pause | extra)
+    inbox.update(api, pause)
+    restored = app.CardApp(api.library).state()["home"]["inbox"]
+    assert (restored["resume"], restored["resume_group"], restored["resume_card"]) == (key, "identity", "pending")
+    inbox.update(api, request(api, "pending"))
+    updated = api.state()["home"]["inbox"]
+    assert (updated["resume"], updated["resume_group"], updated["resume_card"]) == (key, "", "")
+    inbox.update(api, pause | {"version": updated["resume_version"], "group": "later", "load_id": ""})
+    saved = api.state()["home"]["inbox"]
+    assert (saved["resume"], saved["resume_group"], saved["resume_card"]) == ("", "later", "pending")
+    inbox.update(api, request(api, "pending", "resume"))
+    assert not api.state()["home"]["inbox"]["resume_card"]
+
+
+def test_resume_follows_next_available_check_without_changing_imports(api):
+    items = [dict(card_id="x", kind="pair", later=False), dict(card_id="a", kind="identity", later=False),
+             dict(card_id="b", kind="identity", later=False)]
+    loads = [dict(id="A", card_ids=["a", "b"]), dict(id="B", card_ids=["x"])]
+    pause = dict(load_id="A", group="identity", card_id="b")
+    assert inbox._resume(pause, loads, items) == ("A", "identity", "b")
+    assert inbox._resume(pause, loads, items[:-1]) == ("A", "identity", "a")
+    assert inbox._resume(pause, loads, items[:1]) == ("", "", "")
+    assert inbox._resume(pause, loads[1:], items) == ("", "", "")

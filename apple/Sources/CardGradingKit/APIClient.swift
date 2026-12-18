@@ -566,9 +566,11 @@ public struct APIClient: Sendable {
         return libraryKey
     }
 
-    public func pauseReview(loadID: String, version: String) async throws {
-        let _: OrganizationResult = try await sendJSON(path: "/api/inbox", method: "POST",
-            bodyDict: ["library_key": try checkedLibrary(), "action": "pause", "load_id": loadID, "version": version])
+    public func pauseReview(loadID: String, version: String, group: String = "", cardID: String = "") async throws {
+        var body = ["library_key": try checkedLibrary(), "action": "pause", "load_id": loadID, "version": version]
+        if !group.isEmpty { body["group"] = group }
+        if !cardID.isEmpty { body["card_id"] = cardID }
+        let _: OrganizationResult = try await sendJSON(path: "/api/inbox", method: "POST", bodyDict: body)
     }
 
     public func toggleLater(_ item: ReviewItem) async throws -> OrganizationResult {

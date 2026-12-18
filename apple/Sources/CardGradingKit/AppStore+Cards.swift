@@ -75,7 +75,7 @@ extension AppStore {
     }
 
     public var lastLoadCards: [Card] {
-        if let receipt = state.home?.loads?.first {
+        if let receipt = state.home?.loads?.first(where: { !$0.cardIDs.isEmpty }) {
             let cards = Dictionary(uniqueKeysWithValues: state.cards.map { ($0.id, $0) })
             return receipt.cardIDs.compactMap { cards[$0] }
         }

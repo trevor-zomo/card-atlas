@@ -30,6 +30,11 @@ struct StorageCard: View {
                     CatalogPair(card: card, height: 205)
                     FlowLayout(spacing: 9) {
                         Button("Open card") { presented = .card(card.id, [card.id]) }.buttonStyle(.tonal)
+                        if let item = store.state.home?.inbox?.items.first(where: { $0.id == card.id }) {
+                            Button(item.title) {
+                                presented = .inbox(.review(group: item.group, preferred: item.id))
+                            }.buttonStyle(.tonal(.accent))
+                        }
                         Button("Move card") { move = StorageMove(cards: [card]) }
                             .buttonStyle(.tonal(.accent)).disabled(!store.connectionStatus.isOnline)
                         let mine = entry?.kinds.contains("personal") == true

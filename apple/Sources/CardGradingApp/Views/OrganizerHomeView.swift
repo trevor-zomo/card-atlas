@@ -57,7 +57,10 @@ struct OrganizerHomeView: View {
     private var nextReview: some View {
         let session = store.state.rescanSession?.current
         let resumed = home.receipt(inbox.resume)
-        let next = resumed.flatMap { home.reviewItems(loadID: $0.id).first } ?? inbox.items.first
+        let next = inbox.items.first(where: { $0.id == inbox.resumeCard }) ??
+            resumed.flatMap { home.reviewItems(loadID: $0.id).first } ?? inbox.items.first
+        let group = inbox.resumeGroup.flatMap { $0.isEmpty ? nil : $0 }
+        let bookmark = [resumed?.title, group.map(ReviewItem.groupName)].compactMap { $0 }.joined(separator: " · ")
         let card = (session?.cardID ?? next?.cardID).flatMap { store.card(withId: $0) }
         let count = inbox.items.count
         let title = session != nil ? "Rescan in progress" : next == nil ? "You’re caught up" :
@@ -91,12 +94,15 @@ struct OrganizerHomeView: View {
                     }
                 }.fixedSize(horizontal: false, vertical: true)
             }
-            if let resumed, session == nil {
-                Text("Resuming \(resumed.title)").font(.note).foregroundStyle(AppColors.muted)
+            if !bookmark.isEmpty, session == nil {
+                Text("Resuming \(bookmark)").font(.note).foregroundStyle(AppColors.muted)
             }
             Button {
                 if session != nil { page = .rescan(.session) }
-                else if let next { page = .inbox(.review(load: resumed?.id ?? "", group: next.later ? "later" : "")) }
+                else if let next {
+                    page = .inbox(.review(load: resumed?.id ?? "", group: group ?? (next.later ? "later" : ""),
+                                          preferred: inbox.resumeCard ?? ""))
+                }
                 else { store.selectedTab = .scan }
             } label: {
                 HStack {

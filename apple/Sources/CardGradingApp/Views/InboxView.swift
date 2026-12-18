@@ -2,12 +2,12 @@ import CardGradingKit
 import SwiftUI
 
 enum InboxPage: Hashable {
-    case history, receipt(String), groups(String = ""), review(load: String = "", group: String = "")
+    case history, receipt(String), groups(String = ""), review(load: String = "", group: String = "", preferred: String = "")
 
     var scope: String {
         switch self {
         case .history: ""
-        case .groups(let id), .receipt(let id), .review(let id, _): id
+        case .groups(let id), .receipt(let id), .review(let id, _, _): id
         }
     }
 
@@ -16,7 +16,7 @@ enum InboxPage: Hashable {
         case .history: "Import history"
         case .receipt: "Import summary"
         case .groups: "Review inbox"
-        case .review(let id, let group):
+        case .review(let id, let group, _):
             group.isEmpty ? (id.isEmpty ? "Review inbox" : "Review import") : ReviewItem.groupName(group)
         }
     }
@@ -36,8 +36,9 @@ struct InboxView: View {
     private var load: ImportReceipt? { home?.receipt(page.scope) }
 
     private var current: ReviewItem? {
-        guard case .review(let id, let group) = page else { return nil }
-        return home?.reviewItems(loadID: id, group: group).first
+        guard case .review(let id, let group, let preferred) = page else { return nil }
+        let list = home?.reviewItems(loadID: id, group: group) ?? []
+        return list.first(where: { $0.id == preferred }) ?? list.first
     }
 
     var body: some View {
@@ -66,7 +67,7 @@ struct InboxView: View {
         }
         .background(AppColors.pageBackground)
         .disabled(save.busy)
-        .interactiveDismissDisabled(save.busy || (item != nil && page.scope != home?.inbox?.resume))
+        .interactiveDismissDisabled(save.busy || needsBookmark)
         .sheet(item: $presented) { $0 }
         .sheet(item: $editor) { step in
             let handoff = CleanupReview(cardID: step.id, backTitle: "Back to review") { message, receipt in
@@ -86,16 +87,27 @@ struct InboxView: View {
     }
 
     private var group: String {
-        if case .review(_, let group) = page { return group }
+        if case .review(_, let group, _) = page { return group }
         return ""
     }
 
+    private var bookmarkCard: String {
+        guard case .review(let load, let group, let preferred) = page,
+              !load.isEmpty || !group.isEmpty || !preferred.isEmpty else { return "" }
+        return current?.id ?? ""
+    }
+
+    private var needsBookmark: Bool {
+        guard current != nil, let inbox = home?.inbox, store.connectionStatus.isOnline else { return false }
+        return inbox.resume != page.scope || (inbox.resumeGroup ?? "") != group ||
+            (inbox.resumeCard ?? "") != bookmarkCard
+    }
+
     private func close() {
-        guard current != nil, let inbox = home?.inbox, inbox.resume != page.scope,
-              store.connectionStatus.isOnline else { dismiss(); return }
-        let scope = page.scope
+        guard needsBookmark, let inbox = home?.inbox else { dismiss(); return }
+        let scope = page.scope, filter = group, focus = bookmarkCard
         save.perform(store) { client in
-            try await client.pauseReview(loadID: scope, version: inbox.resumeVersion)
+            try await client.pauseReview(loadID: scope, version: inbox.resumeVersion, group: filter, cardID: focus)
             return ("", nil)
         } after: { dismiss() }
     }
@@ -107,7 +119,7 @@ struct InboxView: View {
                 switch page {
                 case .history: history(home)
                 case .groups: groups(items)
-                case .review(_, let group) where !group.isEmpty && !items.isEmpty:
+                case .review(_, let group, _) where !group.isEmpty && !items.isEmpty:
                     SectionCard {
                         Label("This group is clear", systemImage: "checkmark.circle").font(.heading)
                         Text("\(items.count) still to review.").font(.reading)
