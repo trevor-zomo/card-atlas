@@ -93,3 +93,40 @@ def test_evidence_stale_writes_frozen_prediction_and_corrections(api):
     snapshot = json.loads(catalogue.review_data(api.library, "SELECT snapshot FROM grading_submissions")[0][0])
     assert "grade" not in snapshot and snapshot["ai_grade"] == "7"
     assert len(snapshot["hashes"]) == 2
+
+
+def test_scanner_reference_matches_only_confirmed_frozen_copy(api, tmp_path):
+    import csv
+    import hashlib
+
+    from card_grading import scanner_reference
+
+    folder = tmp_path / "pilot"
+    folder.mkdir()
+    card = app.read_catalogue(api.library)[1][0]
+    pilot = {k: card[k] for k in (*specimens.IDENTITY, "dpi", "card_id")}
+    pilot.update(physical_card_id="scanner-c0", missing_dpi=600,
+                 files={k: {"sha256": v} for k, v in specimens.face_hashes(api.library, card).items()})
+    data = json.dumps(pilot).encode()
+    (folder / "pending.jsonl").write_bytes(data)
+    (folder / "SHA256SUMS").write_text(hashlib.sha256(data).hexdigest() + "  pending.jsonl\n")
+
+    def working(name):
+        out = tmp_path / name
+        scanner_reference.export(api.library, folder, out)
+        with (out / "reference_grades.csv").open() as f:
+            return next(csv.DictReader(f))
+
+    initial = working("first")
+    assert initial["second_scan_reference"] == "c1" and not initial["independent_grade"]
+    result = specimens.record(api, returned(submit(api)))
+    answer = working("verified")
+    assert answer["independent_grade"] == "8" and answer["evaluation_status"] == "eligible"
+    assert answer["specimen_id"] == result["specimen_id"]
+    assert "ai_grade" not in answer
+    (api.library / card["front_file"]).write_bytes(b"changed")
+    changed = working("changed")
+    assert changed["match_status"] == "check_scans" and not changed["independent_grade"]
+    assert data == (folder / "pending.jsonl").read_bytes()
+    with pytest.raises(ValueError):
+        working("pilot/output")
