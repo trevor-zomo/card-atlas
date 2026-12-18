@@ -61,7 +61,16 @@ async function activityList(before = 0) {
     card && "card_id=" + encodeURIComponent(card)].filter(Boolean).join("&");
   const loading = centerText("Loading changes…");
   if (before) activityBody.append(loading);
-  else activityBody.replaceChildren(tabs, loading);
+  else {
+    activityBody.replaceChildren(tabs);
+    const row = card && state.cards.find(r => r.card_id === card);
+    if (row?.specimen_id) {
+      const host = h("section", {className:"change-group psa-panel"}, centerText("Loading grading history…"));
+      activityBody.append(host);
+      gradingPanel(host, row, version);
+    }
+    activityBody.append(loading);
+  }
   try {
     const page = await api("/api/activity" + (params && "?" + params));
     if (version !== historyState.version || !activityDialog.open) return;
@@ -194,3 +203,105 @@ $("card-activity").onclick = () => openActivity(selected);
 $("activity-close").onclick = () => activityDialog.close();
 activityDialog.oncancel = event => { if (historyState.writing) event.preventDefault(); };
 activityDialog.onclose = () => { ++historyState.version; };
+
+// This copy's confirmed submissions are separate from its shortlist and editable personal grade.
+async function gradingPanel(host, card, version) {
+  const fresh = () => activityDialog.open && version === historyState.version;
+  const retry = error => host.replaceChildren(centerText(error.message),
+    centerButton("Reload grading history", () => activityList()));
+  let info;
+  try { info = await api("/api/grading?card_id=" + encodeURIComponent(card.card_id)); }
+  catch (error) { if (fresh()) retry(error); return; }
+  if (!fresh()) return;
+  const latest = info.records.find(item => item.status !== "voided");
+  const waiting = latest?.status === "submitted";
+  const subject = [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ");
+  const heading = h("div", {className:"psa-heading"},
+    h("h3", {}, nice(card.player) || "Professional grading"), centerText(subject || card.card_id),
+    centerText("Copy " + info.specimen_id.slice(0,8) + " · " + info.captures.length +
+      (info.captures.length === 1 ? " scan" : " scans")));
+  const actions = h("div", {className:"psa-actions"});
+  host.replaceChildren(heading, actions);
+  for (const item of info.records) {
+    const score = item.grade ? "PSA " + item.grade : "At PSA";
+    const label = item.status === "voided" ? "Voided submission" : score;
+    const prediction = item.ai_grade ? "AI estimate " + item.ai_grade +
+      (item.difference ? " · Difference " + item.difference : "") : "No AI estimate at submission";
+    const record = h("div", {className:"psa-record"}, h("strong", {}, label),
+      centerText(["Submitted " + item.submitted, item.reference].filter(Boolean).join(" · ")),
+      item.grade && centerText("Cert. " + item.certificate + " · " + item.evidence + " · " + item.verified_date),
+      centerText(prediction));
+    host.append(record);
+  }
+  function buttons() {
+    actions.replaceChildren();
+    if (info.blocked) actions.append(centerText(info.blocked));
+    if (info.original_card_id !== card.card_id)
+      actions.append(centerButton("Original card history", () => openActivity(info.original_card_id)));
+    if (waiting && latest.card_id === card.card_id)
+      actions.append(centerButton("Record returned grade", () => edit("return"), "primary"));
+    else if (!waiting && !info.blocked)
+      actions.append(centerButton(latest ? "Record another submission" : "Record PSA submission",
+        () => edit("submit"), "primary"));
+    if (latest?.card_id === card.card_id)
+      actions.append(centerButton("Void record", () => edit("void")));
+  }
+  function edit(action) {
+    const form = h("form", {className:"psa-form"});
+    const fields = {};
+    function add(key, title, input) {
+      fields[key] = input;
+      form.append(h("label", {}, h("span", {}, title), input));
+    }
+    const date = h("input", {type:"date", value:info.today, max:info.today, required:true});
+    const choices = labels => h("select", {required:true},
+      ...labels.map(label => h("option", {value:label}, label || "Choose grade")));
+    if (action === "submit") {
+      form.append(centerText("Record a card you already sent and keep its current estimate. This does not contact PSA."));
+      add("submitted", "Submitted on", date);
+      add("reference", "Order reference (optional)", h("input", {type:"text", maxLength:80}));
+    } else if (action === "return") {
+      date.min = latest.submitted;
+      add("verified_date", "Checked on", date);
+      add("certificate", "PSA certificate", h("input", {type:"text", inputMode:"numeric", required:true,
+        maxLength:10, pattern:"[0-9]{7,10}", placeholder:"7–10 digits"}));
+      add("grade", "Returned grade", choices(["","10","9","8.5","8","7.5","7","6.5","6","5.5","5",
+        "4.5","4","3.5","3","2.5","2","1.5","1"]));
+      add("evidence", "Checked against", choices(["PSA holder", "PSA grade report"]));
+    }
+    if (action !== "submit") {
+      fields.confirmed = h("input", {type:"checkbox", required:true});
+      form.append(h("label", {className:"psa-confirm"}, fields.confirmed, h("span", {},
+        action === "return" ? "I checked this exact copy, certificate and grade." :
+        "Void this submission and exclude its result from evaluation. Keep it in history.")));
+    }
+    const save = h("button", {type:"submit", className:"primary"},
+      {submit:"Save submission",return:"Save grade",void:"Confirm void"}[action]);
+    form.append(h("div", {className:"psa-actions"}, save, centerButton("Cancel", buttons)));
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (!fresh() || historyState.writing) return;
+      const body = {card_id:info.card_id, version:info.version, action, submission_id:latest?.id};
+      for (const [key, element] of Object.entries(fields))
+        body[key] = element.type === "checkbox" ? element.checked : element.value;
+      historyState.writing = true;
+      $("activity-close").disabled = true;
+      activityBody.inert = true;
+      collectionNote("history-note", "Saving…");
+      try {
+        await api("/api/grading", body);
+        await refresh();
+        if (fresh()) await activityList();
+      } catch (error) {
+        collectionNote("history-note", error.message);
+      } finally {
+        historyState.writing = false;
+        $("activity-close").disabled = false;
+        activityBody.inert = false;
+      }
+    };
+    actions.replaceChildren(form);
+    form.querySelector("input")?.focus();
+  }
+  buttons();
+}

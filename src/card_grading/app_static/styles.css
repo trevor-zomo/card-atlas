@@ -244,14 +244,14 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); 
 label.check { display: flex; gap: 10px; align-items: flex-start; color: var(--ink); font-weight: 450; margin: 9px 0; font-size: 14.5px; cursor: pointer; }
 label.check input { margin-top: 3px; flex: none; width: 16px; height: 16px; accent-color: var(--accent-solid); }
 
-input[type=text], input[type=search], input[type=password], input[type=number], select, textarea {
+input[type=date], input[type=text], input[type=search], input[type=password], input[type=number], select, textarea {
   width: 100%; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: var(--radius-sm); background: var(--panel-2); color: var(--ink);
   font: inherit; transition: border-color .15s, background .15s, box-shadow .15s;
 }
 input:hover, select:hover, textarea:hover { border-color: var(--line-strong); }
 textarea { resize: vertical; min-height: 58px; }
-input[type=text]:focus, input[type=search]:focus, input[type=password]:focus, input[type=number]:focus, select:focus, textarea:focus {
+input[type=date]:focus, input[type=text]:focus, input[type=search]:focus, input[type=password]:focus, input[type=number]:focus, select:focus, textarea:focus {
   outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
 }
 button:focus-visible, a:focus-visible, input[type=checkbox]:focus-visible {

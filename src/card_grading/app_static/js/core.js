@@ -239,6 +239,8 @@ const gainScore = card => worthGrading(card) ? gain(card) : longShot(card) ? gai
 const FILTER_TESTS = {
   aside: toSetAside,
   submit: card => card.triage === "submit",
+  submitted: card => card.grading_status === "submitted",
+  returned: card => card.grading_status === "returned",
   closer: closerLook,
   evaluate: card => card.triage === "evaluate",
   pass: card => card.triage === "pass",

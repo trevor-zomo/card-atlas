@@ -201,3 +201,17 @@ button.repair-face { cursor:zoom-in; }
   .continue-links .small { font-size:12.5px; }
   .repair-controls .small { font-size:13px; }
 }
+
+/* A submission is a record of an external event. No marketplace data is loaded here. */
+.psa-panel, .psa-heading, .psa-record, .psa-form, .psa-form label { display:grid; min-width:0; gap:6px; }
+.psa-panel { gap:14px; }
+.psa-panel .center-note { margin:0; line-height:1.4; }
+.psa-panel .psa-record strong { color:var(--accent); font-size:17px; }
+.psa-actions { display:flex; gap:9px; align-items:center; flex-wrap:wrap; }
+.psa-panel button { min-height:42px; font-size:15px; }
+.psa-form { width:100%; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
+.psa-form > p, .psa-form .psa-confirm, .psa-form .psa-actions { grid-column:1/-1; }
+.psa-form label { color:var(--ink); font-weight:500; font-size:15px; }
+.psa-form input:not([type=checkbox]), .psa-form select { width:100%; min-width:0; min-height:44px; font-size:16px; }
+.psa-form .psa-confirm { display:flex; align-items:center; gap:10px; min-height:44px; }
+.psa-confirm input { flex:none; width:19px; height:19px; accent-color:var(--accent-solid); }
