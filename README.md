@@ -49,7 +49,9 @@ A native multiplatform SwiftUI app for **macOS 14+** and **iOS / iPadOS 17+** li
   1. Install Xcode from the Mac App Store (if not installed yet) and open `apple/CardGrading.xcodeproj`.
   2. Select the **`CardGrading-iOS`** scheme, pick your iPhone, iPad, or Simulator, set your Signing Team in *Signing & Capabilities*, and press **Run (`⌘R`)**.
   3. Tap the connection status or **Connect** to choose a server. Select a discovered Mac or enter a network address and the server's access token if required.
-  4. Open **Add cards → Camera or Photos**. With the camera, scan front then back for each card or turn on **Fronts only**. In Photos, choose the fronts and attach backs to individual cards. Review the pairs, then upload or keep them for later.
+  4. Open **Add cards → Camera or Photos**. Choose **Photograph front and back**. Hold the phone parallel to the card against a plain background with all four edges visible. A steady outline means the framing looks good. If you see **Possible glare**, move the light to one side. You can still use the shutter.
+  5. Check the still photo for blur, glare and missing corners. Choose **Retake** or **Use front and take back**. Flip the same card over. Its front stays visible while you photograph the back. **Add back later** keeps the accepted front in this draft. Choose **Save** to keep the draft on the device.
+  6. For separate front photos, use **Fronts only** or choose fronts from Photos and attach backs to individual cards. **Scan several pages** expects alternating fronts and backs unless **Fronts only** is on. Check each pair before saving.
 
   **At a card show or while the Mac is asleep**, the iPhone can use saved set lists and keep photos until you reconnect.
 
@@ -113,7 +115,17 @@ Cards that wait for a model server that does not answer are tried again by thems
 
 Open **Home** in a browser or **Discover** on Mac, iPhone or iPad. Check the library name and host above the next card. The local engine says **Mac** and the supplied Docker setup says **NAS**. Set `CARD_LIBRARY_LABEL` to distinguish other servers. Update the server that hosts your cards to enable the new controls on connected devices.
 
-An active rescan session or a scan awaiting comparison comes first. Otherwise, pick up the identity you were reviewing or start with **Review suggestions**. The other rows open **Check details**, **Compare scans** or a guided session for urgent rescans. Select the box name to see those cards in scan order. Each browser or app remembers your review position and changes since your last visit separately for each library. The library shares saved decisions and guided rescan progress across devices.
+An active rescan session or a scan awaiting comparison comes first. **Guided cleanup** groups flagged scan pairs, uncertain identities and urgent rescan requests. Routine matches remain in **Review suggestions**. Select a box name to browse in scan order.
+
+#### Guided cleanup
+
+Open **Guided cleanup** from Home, Discover or Tools. Review the counts and choose **Start cleanup**. Each physical copy has one place in the list. If it needs several checks, you can see it again after the first decision.
+
+1. **Check the scan pair** against the physical card. The captions are text read from the images and can be wrong. **Compare with the checklist** shows a possible match when a printed name or number points to one entry in the common set for that box. Nothing is selected for you. Choose **Compare and repair** to inspect neighboring scans or correct a side. Choose **Verify identity** only after checking both faces.
+2. **Check details** against the printed name, set, year and number. Confirm a suggestion or edit it. After a decision, **Undo** restores the previous details and brings the check back.
+3. **Start rescan** only when you have that exact copy in hand. Compare the proposed result with the original before changing a protected measurement.
+
+**Pause** leaves this pass available on every device connected to the same library. **Skip for now** keeps a check open. **Revisit** returns skipped cards to the pass. **Finish cleanup** closes the pass once you reach the end. Any remaining checks and newly flagged cards are included next time. If another device has moved on, reload before acting.
 
 #### Activity and recovery
 
@@ -315,18 +327,26 @@ On Mac and iPhone, each saved picture and its visual match now belong to one ser
 
 The library stores review drafts, the current session and measurement history in `cards.db`. Use `card-grading-backup` to preserve this progress together with the scans. The CSV contains the saved catalogue fields.
 
-Open a card to see its AI prediction, scan ceiling, visible corners on each face, limiting measurement and recommended next step. **Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
+### Why a card got its estimate
+
+Open a card and select **Why?** or its confidence label to see **Grade evidence and confidence**. The heading tells you whether you are looking at your grade, an AI estimate or a scan limit. The model does not report deductions for individual defects.
+
+**Front centering** and **Condition** each show the highest grade that check allows. The lower number sets the scan limit. For example, a 76/24 split allows a 6. Even if condition allows an 8, the scan limit stays at 6. Both rows are marked when they tie below 10. If either check is missing, the combined limit stays blank. Choose a row to see the border overlay or inspect the relevant face and findings. If the current image shows a different number of corners, the findings compare that count with the saved one. The saved grade can combine more than one scan.
+
+**Would another scan help?** explains whether to measure the saved images, capture another view or inspect the physical surface under angled light. A pair warning takes priority. For camera photos and copies measured with a photo, wear is approximate and the explanation omits physical distances.
+
+**Grade confidence** describes support for the AI prediction. Without a prediction, **Scan confidence** describes the evidence behind the ceiling. The ceiling (≤) is the highest grade allowed by measured defects. A lower prediction is consistent with that limit. The owner's grade remains independent and still takes precedence.
 
 The confidence labels are rules for reviewing evidence. They have not been calibrated against human grades on this collection.
 
 | Level | Interpretation |
 |---|---|
 | Unrated | Both the scan ceiling and AI prediction are missing. |
-| Low | Measurements are missing or outdated, fewer than two front corners or no back corners were measurable, the feed edge can change the result, the edge check was incomplete, the prediction exceeds the ceiling, or the model assigns less than 50% probability within one grade. |
-| High | All four corners on each face were measured, the finest scan was at least 500 dpi, and there was no feed-edge tie. An AI prediction also needs at least 80% model probability within one grade. A low-confidence condition always takes priority. |
+| Low | The scan pair needs verification, measurements are missing or outdated, fewer than two front corners or no back corners were measurable, the feed edge can change the result, the edge check was incomplete, the prediction exceeds the ceiling, or the model assigns less than 50% probability within one grade. |
+| High | All four corners on each face were measured, every image used for measurement was a scan and the finest was at least 500 dpi, and there was no feed-edge tie. An AI prediction also needs at least 80% model probability within one grade. A low-confidence condition always takes priority. |
 | Moderate | The remaining cases, including partial coverage, a stable feed-edge tie, or an AI prediction without a usable distribution. |
 
-For a flagged pair, the app tests every equally supported feed-edge choice on each face. It recomputes centring and condition together, preserving the usual grade and reporting alternatives separately. More than 16 combinations across linked rescans leave the check incomplete. One duplex pair always fits the check.
+When the feed edge is ambiguous, the app tests each equally supported choice on both faces. It recomputes centring and condition together, preserving the usual grade and reporting alternatives separately. More than 16 combinations across linked rescans leave the check incomplete. One duplex pair always fits the check.
 
 In **Cards**, filter by **Feed edge changes grade**, **AI above scan ceiling**, **Low confidence** or **Rescan recommended**. Rescan advice reflects image quality. **Closer look** separately considers whether the card could justify grading costs. On older records, use **Re-measure** on a card or **Measure them again** to refresh measurements from stored scans. Turning an image clears its previous AI prediction. The next AI grading pass uses the updated images.
 
@@ -752,16 +772,18 @@ node tests/page_harness.js --first-card
 node tests/page_harness.js --browse
 node tests/page_harness.js --sync
 node tests/page_harness.js --bulk
+node tests/page_harness.js --cleanup
+node tests/page_harness.js --review
 ```
 
 For visual checks, use Chrome or Chromium. These commands each create a fresh library, serve it on
 a temporary loopback port and stop the test server on exit. Choose a new output directory each time.
 The phone check uses a 390-pixel light layout and the desktop check uses a 1366-pixel dark layout.
 A page error, a missing tab or horizontal page overflow fails the check. Inspect the PNGs for spacing,
-clipped text and whether the important action is obvious. On a temporary demo the check also edits two
-fictional cards from a second client, verifies a stale deletion is blocked, and checks that one Undo
-restores both cards and their four scans after a new confirmation. This exercise never runs on a
-`--clone` library.
+clipped text and whether the important action is obvious. On a temporary demo the check also
+pauses and revisits cleanup, confirms and undoes a fictional identity, opens a flagged pair from
+its grade explanation, then exercises a conflicting edit and group deletion with Undo. The
+mutating walkthrough runs only on disposable demo data.
 
 ```bash
 python scripts/pretend_server.py --empty --check-ui logs/ui-first-launch
