@@ -1,0 +1,173 @@
+import Foundation
+
+public struct QuickReviewSummary: Codable, Equatable, Sendable {
+    public let version, loadID: String
+    public let count, reviewed: Int
+    enum CodingKeys: String, CodingKey { case version, count, reviewed, loadID = "load_id" }
+}
+
+public enum QuickChoice: String, Decodable, Sendable {
+    case clear = "", confirm, later
+}
+
+public struct QuickCandidate: Identifiable, Decodable, Sendable {
+    public let id, version, year, brand, player, number, ungraded, frontName, printedNumber: String
+    public let choice: QuickChoice
+    enum CodingKeys: String, CodingKey {
+        case id = "card_id", version, year, brand, player, number = "card_number", ungraded, choice
+        case frontName = "front_name", printedNumber = "printed_number"
+    }
+}
+
+public struct QuickScans: Decodable, Sendable {
+    /// Fractions of the upright preview, with the origin at the top left.
+    public struct Box: Decodable, Sendable {
+        public let x, y, width, height: Double
+    }
+    public struct Face: Decodable, Sendable {
+        public let jpeg: Data
+        public let box: Box?
+    }
+    public let front, back: Face
+}
+
+public struct QuickSession: Decodable, Sendable {
+    public let version, loadID: String
+    public let items: [QuickCandidate]
+    public let activityID: String?
+    public let confirmed: [String]?
+    public let priced, later, remaining: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case version, items, confirmed, priced, later, remaining, loadID = "load_id", activityID = "activity_id"
+    }
+    public var marked: [QuickCandidate] { items.filter { $0.choice != .clear } }
+    public func next(after index: Int) -> Int? {
+        items.indices.first { $0 > index && items[$0].choice == .clear }
+            ?? items.firstIndex { $0.choice == .clear }
+    }
+}
+
+public enum QuickAction: Sendable {
+    case open, start(size: Int, loadID: String), mark(String, QuickChoice), discard, finish
+}
+
+public struct RepairSuggestion: Decodable, Sendable {
+    public struct Move: Identifiable, Decodable, Sendable {
+        public var id: String { target.id }
+        public let sourceID, reason, year, brand, player, number, ungraded: String
+        public let target: RepairScan
+        enum CodingKeys: String, CodingKey {
+            case sourceID = "source_id", reason, year, brand, player, number, ungraded, target
+        }
+    }
+    public let title, key, reason, missingID, displacedID: String
+    public let moves: [Move]
+    enum CodingKeys: String, CodingKey {
+        case title, key, reason, moves, missingID = "missing_id", displacedID = "displaced_id"
+    }
+}
+
+public struct GradeDraftSummary: Codable, Equatable, Sendable {
+    public let count: Int
+}
+
+public struct GradeDecision: Identifiable, Decodable, Sendable {
+    public struct Inspection: Decodable, Sendable {
+        public static let areas = ["corners", "edges", "surface", "scratches", "creases", "gloss"]
+        public let checks: [String: String]
+        public let note: String
+        public let stale: Bool
+    }
+    public struct Scenario: Identifiable, Decodable, Sendable {
+        public var id: Int { grade }
+        public let grade: Int
+        public let price, net, gain: Int?
+        public let aboveLimit: Bool
+        enum CodingKeys: String, CodingKey {
+            case grade, price, net, gain, aboveLimit = "above_limit"
+        }
+    }
+    public let id, editVersion, group, reason: String
+    public let inFocus, queued: Bool
+    public let inspection: Inspection
+    public let copies: PhysicalCopies?
+    public let raw, gain, breakEven, targetGrade: Int?
+    public let cost: Int
+    public let ladder: [Scenario]
+    enum CodingKeys: String, CodingKey {
+        case id = "card_id", editVersion = "edit_version", group, reason, inFocus = "in_focus", queued, inspection
+        case copies, raw, cost, gain, breakEven = "break_even", targetGrade = "target_grade", ladder
+    }
+    public static let groups = ["focus", "ready", "inspect", "rescan", "price", "raw", "hold", "recorded", "all"]
+    public static func title(_ key: String) -> String {
+        switch key {
+        case "focus": "Opportunities"
+        case "ready": "Ready to consider"
+        case "inspect": "Inspect in hand"
+        case "rescan": "Rescan first"
+        case "price": "Price needed"
+        case "raw": "Keep raw"
+        case "hold": "Check details"
+        case "recorded": "At PSA or returned"
+        default: "All copies"
+        }
+    }
+    public var canAdd: Bool { !queued && group != "hold" && group != "recorded" }
+    public func matches(_ key: String) -> Bool { key == "all" || (key == "focus" ? inFocus : key == group) }
+}
+
+/// Amounts use integer cents. Missing quotes stay nil even if a lower grade is priced.
+public struct GradeDraft: Decodable, Sendable {
+    public let ids, proposed, changed, blocked: [String]
+    public let budget, remaining, gain: Int?
+    public let shipping, insurance, total, fees: Int
+    public let canQueue: Bool
+    enum CodingKeys: String, CodingKey {
+        case ids, proposed, changed, blocked, budget, remaining, gain, shipping, insurance, total, fees
+        case canQueue = "can_queue"
+    }
+
+    public static func cents(_ text: String) -> Int? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard value.wholeMatch(of: /(?:[0-9]{1,6}(?:\.[0-9]{0,2})?|\.[0-9]{1,2})/) != nil else { return nil }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        let dollars = Int(parts[0]) ?? 0
+        let cents = parts.count == 2 ? Int((parts[1] + "00").prefix(2)) ?? 0 : 0
+        return dollars * 100 + cents
+    }
+}
+
+public struct GradeOutcomes: Decodable, Sendable {
+    public struct Comparison: Decodable, Sendable {
+        public let cardID, year, player, number, model, actual, date: String
+        public let predicted: Int?
+        public let difference: Double?
+        enum CodingKeys: String, CodingKey {
+            case cardID = "card_id", year, player, number, model, actual, date, predicted, difference
+        }
+    }
+    public struct Pattern: Decodable, Sendable {
+        public let model, direction: String
+        public let count: Int
+    }
+    public let comparisons: [Comparison]
+    public let high, low, exact: Int
+    public let recurring: [Pattern]
+}
+
+public struct GradingCenter: Decodable, Sendable {
+    public let version, activityID: String
+    public let fee, target: Int
+    public let items: [GradeDecision]
+    public let plan: GradeDraft
+    public let outcomes: GradeOutcomes
+    enum CodingKeys: String, CodingKey { case version, activityID = "activity_id", fee, target, items, plan, outcomes }
+    public func decision(_ id: String) -> GradeDecision? { items.first { $0.id == id } }
+}
+
+public enum GradingCenterAction: Sendable {
+    case open, inspect(String, checks: [String: String], note: String)
+    case costs(budget: Int, shipping: Int, insurance: Int)
+    case add(String), remove(String), recheck(String), propose, queue([String])
+}

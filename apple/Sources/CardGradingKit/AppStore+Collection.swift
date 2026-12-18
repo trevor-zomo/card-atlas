@@ -98,9 +98,12 @@ extension AppStore {
     }
 
     /// Use the new bytes and the exact, unmodified opposite face. Never train or confirm a match here.
-    public func repairScans(_ request: RepairRequest, preview: RepairPreview, verified: Bool) async throws -> RepairResult {
+    public func repairScans(_ request: RepairRequest, preview: RepairPreview, verified: Bool,
+                            checkedIDs: Set<String> = []) async throws -> RepairResult {
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
-        guard verified else { throw APIError.decodeError("Check the physical cards first.") }
+        guard verified, request.suggestion == nil || Set(request.scans.map(\.id)) == checkedIDs else {
+            throw APIError.decodeError("Check the physical cards first.")
+        }
         let source = collectionSource
         let matcher = guideMatcher, engine = visionEngine, cards = keptCards, device = deviceReaderName
         let sets = Self.ownedSetIds(from: cards)
@@ -114,7 +117,7 @@ extension AppStore {
                     guard let bytes, !bytes.isEmpty else { throw URLError(.cannotDecodeContentData) }
                     return bytes
                 }
-                if case .replacement(let bytes) = request.source { return bytes }
+                if let bytes = request.replacement { return bytes }
                 throw URLError(.resourceUnavailable)
             }
             try Task.checkCancellation()
@@ -132,7 +135,8 @@ extension AppStore {
         }
         try Task.checkCancellation()
         guard source == collectionSource else { throw CancellationError() }
-        let result = try await client.applyRepair(request, preview: preview, verified: verified, readings: readings)
+        let result = try await client.applyRepair(request, preview: preview, verified: verified,
+                                                  readings: readings, checkedIDs: checkedIDs)
         guard source == collectionSource else { throw CancellationError() }
         await refresh()
         guard isCurrent(client) else { throw CancellationError() }

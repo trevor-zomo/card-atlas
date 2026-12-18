@@ -26,6 +26,13 @@ public struct LibraryHome: Codable, Sendable, Equatable {
     public var inbox: ReviewInbox?
     public var loads: [ImportReceipt]?
     public var storage: CollectionStorage?
+    public var quickReview: QuickReviewSummary?
+    public var gradingCenter: GradeDraftSummary?
+
+    enum CodingKeys: String, CodingKey {
+        case source, tasks, boxes, batch, recent, cleanup, inbox, loads, storage
+        case quickReview = "quick_review", gradingCenter = "grading_center"
+    }
 
     public func actions(resuming cardID: String?, queue: IdentityQueue?) -> [Action] {
         var result = orderedActions(resuming: cardID, queue: queue)
@@ -163,7 +170,10 @@ public struct RepairDetail: Decodable, Sendable {
     public let issues: [CaptureIssue]
     public let previous, next: String
     public let canDismiss: Bool?
-    enum CodingKeys: String, CodingKey { case card, neighbors, issues, previous, next, canDismiss = "can_dismiss" }
+    public let suggestion: RepairSuggestion?
+    enum CodingKeys: String, CodingKey {
+        case card, neighbors, issues, previous, next, suggestion, canDismiss = "can_dismiss"
+    }
 }
 
 public enum RepairSide: String, CaseIterable, Sendable { case front, back }
@@ -172,6 +182,7 @@ public struct RepairRequest: Sendable {
     public enum Source: Sendable {
         case replacement(Data)
         case exchange(RepairScan)
+        case suggested(RepairSuggestion, photo: Data?)
     }
     public let card: RepairScan
     public let side: RepairSide
@@ -184,8 +195,23 @@ public struct RepairRequest: Sendable {
     }
 
     public var scans: [RepairScan] {
-        if case .exchange(let other) = source { return [card, other] }
-        return [card]
+        switch source {
+        case .exchange(let other): [card, other]
+        case .replacement: [card]
+        case .suggested(let plan, _): plan.moves.map(\.target)
+        }
+    }
+
+    public var replacement: Data? {
+        switch source {
+        case .replacement(let bytes), .suggested(_, .some(let bytes)): bytes
+        default: nil
+        }
+    }
+
+    public var suggestion: RepairSuggestion? {
+        if case .suggested(let plan, _) = source { return plan }
+        return nil
     }
 
     /// The preview and on-device reads must use the identical proposed pairs.
@@ -194,6 +220,9 @@ public struct RepairRequest: Sendable {
         switch source {
         case .exchange(let other): return scan.id == card.id ? other : card
         case .replacement: return nil
+        case .suggested(let plan, _):
+            guard let id = plan.moves.first(where: { $0.id == scan.id })?.sourceID, !id.isEmpty else { return nil }
+            return plan.moves.first { $0.id == id }?.target
         }
     }
 }
@@ -214,7 +243,8 @@ public struct RepairResult: Decodable, Sendable {
     public let cardIDs, manual, needsRead: [String]
     public let activityID: String
     public let reviewed: Bool?
+    public let quotes: [String: String]?
     enum CodingKeys: String, CodingKey {
-        case manual, reviewed, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
+        case manual, reviewed, quotes, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
     }
 }

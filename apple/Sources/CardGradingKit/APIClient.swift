@@ -566,6 +566,69 @@ public struct APIClient: Sendable {
         return libraryKey
     }
 
+    public func quickReview(_ action: QuickAction, session: QuickSession? = nil) async throws -> QuickSession {
+        var body: [String: Any] = ["library_key": try checkedLibrary(), "version": session?.version ?? ""]
+        switch action {
+        case .open: body["action"] = "open"
+        case .start(let size, let scope):
+            body["action"] = "start"
+            body["load_id"] = scope
+            body["size"] = size
+        case .mark(let id, let choice):
+            guard session?.items.contains(where: { $0.id == id }) == true else {
+                throw APIError.decodeError("Open this review group again.")
+            }
+            body["action"] = "mark"
+            body["card_id"] = id
+            body["choice"] = choice.rawValue
+        case .discard: body["action"] = "discard"
+        case .finish:
+            guard let marks = session?.marked, !marks.isEmpty, Set(marks.map(\.id)).count == marks.count else {
+                throw APIError.decodeError("Review at least one suggestion first.")
+            }
+            body["action"] = "finish"
+            body["choices"] = Dictionary(uniqueKeysWithValues: marks.map { ($0.id, $0.choice.rawValue) })
+        }
+        return try await sendJSON(path: "/api/quick-review", method: "POST", bodyDict: body, timeout: 90)
+    }
+
+    public func quickScans(_ candidate: QuickCandidate) async throws -> QuickScans {
+        try await sendJSON(path: "/api/quick-review/scans", method: "POST",
+            bodyDict: ["library_key": try checkedLibrary(), "card_id": candidate.id, "version": candidate.version],
+            timeout: 60)
+    }
+
+    public func gradingCenter(_ action: GradingCenterAction, shown: GradingCenter? = nil) async throws -> GradingCenter {
+        var body: [String: Any] = ["library_key": try checkedLibrary(), "version": shown?.version ?? ""]
+        switch action {
+        case .open: body["action"] = "open"
+        case .inspect(let id, let checks, let note):
+            body["action"] = "inspect"
+            body["card_id"] = id
+            body["checks"] = checks
+            body["note"] = note
+        case .costs(let budget, let shipping, let insurance):
+            body["action"] = "costs"
+            body["budget"] = budget
+            body["shipping"] = shipping
+            body["insurance"] = insurance
+        case .add(let id): body["action"] = "add"; body["card_id"] = id
+        case .remove(let id): body["action"] = "remove"; body["card_id"] = id
+        case .recheck(let id): body["action"] = "recheck"; body["card_id"] = id
+        case .propose:
+            body["action"] = "propose"
+            body["card_ids"] = shown?.plan.proposed ?? []
+        case .queue(let ids):
+            guard let plan = shown?.plan, plan.canQueue, !ids.isEmpty, ids == plan.ids else {
+                throw APIError.decodeError("Check the current draft and costs first.")
+            }
+            body["action"] = "queue"
+            body["confirmed"] = true
+            body["card_ids"] = ids
+        }
+        return try await sendJSON(path: "/api/grading-center", method: "POST", bodyDict: body, timeout: 90)
+    }
+
     public func pauseReview(loadID: String, version: String, group: String = "", cardID: String = "") async throws {
         var body = ["library_key": try checkedLibrary(), "action": "pause", "load_id": loadID, "version": version]
         if !group.isEmpty { body["group"] = group }
@@ -975,7 +1038,7 @@ extension APIClient {
         return try await sendJSON(path: "/api/repairs", query: query)
     }
 
-    private func repairPayload(_ change: RepairRequest) -> [String: Any] {
+    private func repairPayload(_ change: RepairRequest) throws -> [String: Any] {
         var payload: [String: Any] = ["card_id": change.card.id, "version": change.card.version,
                                       "side": change.side.rawValue]
         switch change.source {
@@ -984,6 +1047,15 @@ extension APIClient {
             payload["other_version"] = other.version
         case .replacement(let data):
             payload["photo"] = data.base64EncodedString()
+        case .suggested(let plan, let photo):
+            let targets = Set(change.scans.map(\.id))
+            guard change.side == .back, !plan.key.isEmpty, targets.contains(change.card.id),
+                  targets.count == plan.moves.count, plan.missingID.isEmpty == (photo == nil),
+                  plan.moves.allSatisfy({ $0.sourceID.isEmpty ? $0.id == plan.missingID : targets.contains($0.sourceID) })
+            else { throw APIError.decodeError("Reload the suggested repair and check every back.") }
+            payload["library_key"] = try checkedLibrary()
+            payload["plan"] = plan.key
+            if let photo { payload["photo"] = photo.base64EncodedString() }
         }
         return payload
     }
@@ -998,11 +1070,16 @@ extension APIClient {
     }
 
     public func applyRepair(_ change: RepairRequest, preview: RepairPreview, verified: Bool,
-                            readings: [String: DeviceCardReading] = [:]) async throws -> RepairResult {
+                            readings: [String: DeviceCardReading] = [:], checkedIDs: Set<String> = []) async throws -> RepairResult {
         guard verified, preview.checks.map(\.id) == change.scans.map(\.id) else {
             throw APIError.decodeError("Check the preview against the physical cards before saving.")
         }
-        var payload = repairPayload(change)
+        var payload = try repairPayload(change)
+        if change.suggestion != nil {
+            let ids = change.scans.map(\.id)
+            guard Set(ids) == checkedIDs else { throw APIError.decodeError("Check every physical card first.") }
+            payload["checked_ids"] = ids
+        }
         payload["preview"] = preview.preview
         payload["verified"] = verified
         payload["readings"] = try readings.mapValues(Self.stagedReading)

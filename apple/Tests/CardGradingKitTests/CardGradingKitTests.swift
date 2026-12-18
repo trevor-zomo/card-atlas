@@ -112,6 +112,69 @@ struct CardGradingKitTests {
         #expect(seen.last(path: "/api/card/A")?.json as? [String: String] == ["value": "17.28", "_version": "v2"])
     }
 
+    @Test("Quick Review applies only shown marks and the PSA queue uses the exact draft")
+    func collectorRequests() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let client = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config),
+                               libraryKey: "home")
+        let quick = """
+        {"load_id":"first","version":"group","items":[
+          {"card_id":"A","version":"face","year":"1971","brand":"TOPPS","player":"BOB HEISE",
+           "card_number":"691","front_name":"BOB HEISE","printed_number":"691","ungraded":"3.29","choice":"confirm"},
+          {"card_id":"B","version":"b","year":"1971","brand":"TOPPS","player":"BOB MOOSE",
+           "card_number":"690","front_name":"BOB MOOSE","printed_number":"690","ungraded":"2.75","choice":""}]}
+        """
+        let grading = """
+        {"activity_id":"","version":"draft","fee":2500,"target":5000,"items":[{
+          "card_id":"A","edit_version":"a","group":"ready","in_focus":true,"reason":"Checked","queued":false,
+          "raw":329,"cost":3100,"gain":9900,"target_grade":8,"break_even":7,"copies":null,
+          "ladder":[{"grade":7,"price":null,"net":null,"gain":null,"above_limit":false}],
+          "inspection":{"checks":{"edges":"ok"},"note":"","stale":false}}],
+          "plan":{"ids":["A"],"proposed":[],"changed":[],"blocked":[],"can_queue":true,
+          "budget":3100,"total":3100,"fees":2500,"shipping":499,"insurance":101,"remaining":0,"gain":9300},
+          "outcomes":{"high":0,"low":0,"exact":0,"recurring":[],"comparisons":[]}}
+        """
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            #expect(request.value(forHTTPHeaderField: "X-Card-Library") == "home")
+            let body = switch url.path {
+            case "/api/quick-review": quick
+            case "/api/quick-review/scans":
+                #"{"front":{"jpeg":"YQ==","box":{"x":0.5,"y":0.2,"width":0.2,"height":0.1}},"back":{"jpeg":"Yg==","box":null}}"#
+            default: grading
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let group = try await client.quickReview(.start(size: 25, loadID: "first"))
+        #expect(seen.last(path: "/api/quick-review")?.json["size"] as? Int == 25)
+        #expect(group.next(after: 0) == 1 && group.next(after: 1) == 1)
+        let scans = try await client.quickScans(group.items[0])
+        #expect(scans.front.box?.x == 0.5 && scans.back.jpeg == Data("b".utf8))
+        #expect(seen.last(path: "/api/quick-review/scans")?.json["version"] as? String == "face")
+        await #expect(throws: APIError.self) { try await client.quickReview(.mark("C", .confirm), session: group) }
+        _ = try await client.quickReview(.finish, session: group)
+        let sent = try #require(seen.last(path: "/api/quick-review")?.json)
+        #expect(sent["choices"] as? [String: String] == ["A":"confirm"])
+        #expect(sent["version"] as? String == "group" && sent["library_key"] as? String == "home")
+        for invalid in ["", "-4", "0.005", "3e2", "1,200.00", "1000000", "NaN"] {
+            #expect(GradeDraft.cents(invalid) == nil)
+        }
+        #expect(GradeDraft.cents("0.01") == 1 && GradeDraft.cents("3,5") == 350 && GradeDraft.cents(".1") == 10)
+        let board = try await client.gradingCenter(.open)
+        #expect(board.decision("A")?.matches("focus") == true && board.items[0].ladder[0].gain == nil)
+        _ = try await client.gradingCenter(.inspect("A", checks: ["gloss": "issue"], note: "Corner"), shown: board)
+        #expect(seen.last(path: "/api/grading-center")?.json["checks"] as? [String: String] == ["gloss":"issue"])
+        await #expect(throws: APIError.self) { try await client.gradingCenter(.queue(["B"]), shown: board) }
+        _ = try await client.gradingCenter(.queue(["A"]), shown: board)
+        let queue = try #require(seen.last(path: "/api/grading-center")?.json)
+        #expect(queue["version"] as? String == "draft" && queue["confirmed"] as? Bool == true)
+        #expect(queue["card_ids"] as? [String] == ["A"] && queue["library_key"] as? String == "home")
+    }
+
     @Test("Repair requires the reviewed photos, both versions and the collector's approval")
     func repairAndRecover() async throws {
         let seen = RequestLog()
@@ -154,6 +217,24 @@ struct CardGradingKitTests {
         let different = RepairRequest(card: cards.card, side: .back, source: .replacement(Data([2, 3])))
         await #expect(throws: APIError.self) { try await api.applyRepair(different, preview: preview, verified: true) }
         #expect(seen.last(path: "/api/repairs/apply") == nil)
+        let home = APIClient(baseURL: api.baseURL, session: URLSession(configuration: config), libraryKey: "home")
+        let plan = try JSONDecoder().decode(RepairSuggestion.self, from: Data("""
+        {"title":"Exchange backs","reason":"Check both","key":"plan","missing_id":"","displaced_id":"","moves":[
+          {"target":\(scan),"source_id":"B","reason":"Matched","player":"A","year":"1971","brand":"TOPPS","number":"1","ungraded":"1.50"},
+          {"target":\(other),"source_id":"A","reason":"Matched","player":"B","year":"1971","brand":"TOPPS","number":"2","ungraded":""}]}
+        """.utf8))
+        let group = RepairRequest(card: cards.card, side: .back, source: .suggested(plan, photo: nil))
+        #expect(group.scans.map(\.id) == ["A", "B"])
+        #expect(group.original(for: group.scans[0], side: .front)?.id == "A")
+        #expect(group.original(for: group.scans[0], side: .back)?.id == "B")
+        await #expect(throws: APIError.self) {
+            try await home.applyRepair(group, preview: preview, verified: true, checkedIDs: ["A"])
+        }
+        #expect(seen.last(path: "/api/repairs/apply") == nil)
+        _ = try await home.applyRepair(group, preview: preview, verified: true, checkedIDs: ["B", "A"])
+        let verified = try #require(seen.last(path: "/api/repairs/apply")?.json)
+        #expect(verified["plan"] as? String == "plan" && verified["checked_ids"] as? [String] == ["A","B"])
+        #expect(verified["library_key"] as? String == "home" && verified["other_id"] == nil)
         var reading = DeviceCardReading(cardNumber: "691", player: "BOB HEISE", backRotationCW: 90)
         reading.evidence = FaceEvidence(front: "BOB HEISE", number: "691")
         let result = try await api.applyRepair(request, preview: preview, verified: true, readings: ["A": reading])
