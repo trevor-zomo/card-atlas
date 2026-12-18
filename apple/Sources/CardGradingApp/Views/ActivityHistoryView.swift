@@ -82,6 +82,7 @@ private extension LibraryChange {
         switch kind {
         case "delete": "trash"
         case "undo": "arrow.uturn.backward"
+        case "grading": "checkmark.seal"
         case "identity": "person.crop.rectangle"
         case "link": "link"
         case "repair": "viewfinder"
@@ -170,6 +171,10 @@ struct ActivityHistoryView: View {
                             if cardID != nil { Text("This card").tag(Scope.card) }
                             Text("Deleted cards").tag(Scope.deleted)
                         }.labelsHidden().pickerStyle(.segmented)
+                    }
+                    if scope == .card, changeID == nil, let cardID,
+                       let card = store.card(withId: cardID), card.specimenID != nil {
+                        GradingHistoryPanel(card: card, saving: $saving) { attempt += 1 }
                     }
                     if let notice { NoticeBanner(text: notice, tone: .accent) }
                     if let error {
@@ -301,5 +306,160 @@ struct ActivityHistoryView: View {
                 changeID = nil
             } catch { self.error = error.localizedDescription }
         }
+    }
+}
+
+private struct GradingHistoryPanel: View {
+    @EnvironmentObject private var store: AppStore
+    let card: Card
+    @Binding var saving: Bool
+    let onSaved: () -> Void
+    private enum Edit { case submit, returned, void }
+    @State private var edit: Edit?
+    @State private var history: GradingHistory?
+    @State private var reference = ""
+    @State private var date = Date()
+    @State private var certificate = ""
+    @State private var grade = ""
+    @State private var evidence = "PSA holder"
+    @State private var confirmed = false
+    @State private var error: String?
+    private let grades = ["10", "9", "8.5", "8", "7.5", "7", "6.5", "6", "5.5", "5", "4.5", "4",
+                          "3.5", "3", "2.5", "2", "1.5", "1"]
+
+    var body: some View {
+        SectionCard {
+            Text(CardLogic.displayTitle(card)).font(.item.bold())
+            Text(CardLogic.displaySubtitle(card)).font(.note).foregroundStyle(AppColors.muted)
+            if let history {
+                let n = history.captures.count
+                Text("Copy \(history.specimenID.prefix(8)) · \(n) \(n == 1 ? "scan" : "scans")")
+                    .font(.note).foregroundStyle(AppColors.muted)
+                if let edit {
+                    editor(edit, history)
+                } else {
+                    if !history.blocked.isEmpty { Text(history.blocked).font(.note) }
+                    if history.latest?.status == "submitted" {
+                        if history.latest?.cardID == card.cardId {
+                            Button("Record returned grade") { begin(.returned) }.buttonStyle(.primary)
+                        }
+                    } else if history.blocked.isEmpty {
+                        Button(history.latest == nil ? "Record PSA submission" : "Record another submission") {
+                            begin(.submit)
+                        }.buttonStyle(.primary)
+                    }
+                    if history.latest?.cardID == card.cardId {
+                        Button("Void record") { begin(.void) }.buttonStyle(.tonal)
+                    }
+                }
+                ForEach(history.records) { item in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.status == "voided" ? "Voided submission" : item.grade.map { "PSA " + $0 } ?? "At PSA")
+                            .font(.item.bold()).foregroundStyle(AppColors.accent)
+                        Text(["Submitted " + item.submitted, item.reference].filter { !$0.isEmpty }.joined(separator: " · "))
+                        if let cert = item.certificate {
+                            Text(["Cert. " + cert, item.evidence, item.verifiedDate].compactMap { $0 }.joined(separator: " · "))
+                        }
+                        Text(item.aiGrade.isEmpty ? "No AI estimate at submission" :
+                            "AI estimate " + item.aiGrade + (item.difference.map { " · Difference " + $0 } ?? ""))
+                    }.font(.note).foregroundStyle(AppColors.muted)
+                }
+            } else if error == nil { ProgressView() }
+            if let error {
+                NoticeBanner(text: error, tone: .alert)
+                Button("Reload grading history") { Task { await load() } }.buttonStyle(.tonal)
+            }
+        }.task(id: card.cardId) { await load() }
+    }
+
+    private func begin(_ kind: Edit) {
+        edit = kind
+        error = nil
+        confirmed = false
+        certificate = ""
+        grade = ""
+        reference = ""
+        evidence = "PSA holder"
+        date = Date()
+    }
+
+    @ViewBuilder private func editor(_ mode: Edit, _ value: GradingHistory) -> some View {
+        if mode != .void {
+            if mode == .submit {
+                Text("Record a card you already sent and keep its current estimate. This does not contact PSA.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
+            DatePicker(mode == .submit ? "Submitted on" : "Checked on", selection: $date, in: ...Date(),
+                       displayedComponents: .date)
+        }
+        switch mode {
+        case .submit:
+            TextField("Order reference (optional)", text: $reference).textFieldStyle(.roundedBorder)
+        case .returned:
+            TextField("PSA certificate", text: $certificate).textFieldStyle(.roundedBorder)
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
+            Picker("Returned grade", selection: $grade) {
+                Text("Choose grade").tag("")
+                ForEach(grades, id: \.self) { Text($0).tag($0) }
+            }
+            Picker("Checked against", selection: $evidence) {
+                Text("PSA holder").tag("PSA holder")
+                Text("PSA grade report").tag("PSA grade report")
+            }
+            Toggle("I checked this exact copy, certificate and grade.", isOn: $confirmed)
+        case .void:
+            Toggle("Void this submission and exclude its result from evaluation. Keep it in history.", isOn: $confirmed)
+        }
+        HStack {
+            Button(mode == .submit ? "Save submission" : mode == .returned ? "Save grade" : "Confirm void") {
+                Task { await save(mode, value) }
+            }.buttonStyle(.primary)
+                .disabled((mode != .submit && !confirmed) || (mode == .returned && (grade.isEmpty || certificate.isEmpty)))
+            Button("Cancel") { edit = nil; error = nil }.buttonStyle(.tonal)
+        }
+    }
+
+    private func load() async {
+        guard let client = store.client, store.connectionStatus.isOnline else {
+            error = "Connect to this library to see PSA records."
+            return
+        }
+        let source = store.collectionSource
+        do {
+            let response = try await client.gradingHistory(card.cardId)
+            guard source == store.collectionSource, !Task.isCancelled else { return }
+            history = response
+            edit = nil
+            error = nil
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    private func save(_ mode: Edit, _ value: GradingHistory) async {
+        guard !saving, let client = store.client, store.connectionStatus.isOnline else {
+            error = "Connect to this library to save changes."
+            return
+        }
+        let source = store.collectionSource
+        let day = date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+        let action: GradingAction
+        switch mode {
+        case .submit: action = .submit(day: day, reference: reference)
+        case .returned: action = .returned(day: day, certificate: certificate, grade: grade,
+                                             evidence: evidence, confirmed: confirmed)
+        case .void: action = .void(confirmed: confirmed)
+        }
+        saving = true
+        defer { saving = false }
+        do {
+            let updated = try await client.recordGrading(value, action: action)
+            guard source == store.collectionSource else { return }
+            history = updated
+            edit = nil
+            error = nil
+            await store.refresh()
+            if source == store.collectionSource { onSaved() }
+        } catch { self.error = error.localizedDescription }
     }
 }

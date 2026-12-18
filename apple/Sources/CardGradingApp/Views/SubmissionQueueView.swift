@@ -10,6 +10,7 @@ struct SubmissionQueueView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var historyPage: CollectionPage?
     @State private var inspectedDetail: CardDetailContext?
     @State private var isExporting: Bool = false
     @State private var cachedCSV: String = ""
@@ -24,6 +25,24 @@ struct SubmissionQueueView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     submissionSummaryStrip
                     submissionCardsList
+                    let submitted = store.keptCards.filter { $0.gradingStatus == "submitted" }
+                    if !submitted.isEmpty {
+                        SectionCard {
+                            Text("At PSA").font(.headline)
+                            ForEach(submitted) { card in
+                                Button {
+                                    historyPage = .history(cardID: card.cardId)
+                                } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(CardLogic.displayTitle(card)).font(.item.weight(.semibold))
+                                        Text(CardLogic.displaySubtitle(card) + " · " + card.cardId).font(.note)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                }.buttonStyle(.tonal)
+                            }
+                        }
+                    }
                 }
                 .padding(16)
             }
@@ -53,6 +72,7 @@ struct SubmissionQueueView: View {
                 }
                 #endif
             }
+            .sheet(item: $historyPage) { $0 }
             .sheet(item: $inspectedDetail) { ctx in
                 CardDetailView(initialCardId: ctx.initialCardId, cardIds: ctx.cardIds)
             }

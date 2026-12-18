@@ -1779,3 +1779,36 @@ struct AppAppearanceTests {
     #expect(AIGradeValue(pProfitable: 0.8, pCovered: 0.7).profitChance == nil)
     #expect(AIGradeValue(pProfitable: 0.8, pCovered: 1).profitChance == 0.8)
 }
+
+extension CardGradingKitTests {
+    @Test("PSA results are bound to a server submission and preserve certificate digits")
+    func gradingHistoryContract() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let body = """
+            {"card_id":"A","capture_id":"cap","specimen_id":"copy","original_card_id":"A",
+             "today":"2026-12-17","blocked":"","version":"v1","captures":[{"card_id":"A","capture_id":"cap"}],
+             "records":[{"id":"order","status":"submitted","reference":"test","submitted":"2026-12-17",
+             "card_id":"A","ai_grade":"7","ai_model":"old"}]}
+            """
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let history = try await api.gradingHistory("A")
+        #expect(seen.last(path: "/api/grading")?.query == "card_id=A")
+        #expect(history.latest?.aiGrade == "7" && history.specimenID == "copy")
+        _ = try await api.recordGrading(history, action: .returned(day: history.today, certificate: "01234567",
+            grade: "8", evidence: "PSA holder", confirmed: true))
+        let result = try #require(seen.last(path: "/api/grading")?.json)
+        #expect(result["version"] as? String == "v1" && result["submission_id"] as? String == "order")
+        #expect(result["certificate"] as? String == "01234567" && result["confirmed"] as? Bool == true)
+        #expect(result["ai_grade"] == nil)
+        _ = try await api.recordGrading(history, action: .void(confirmed: true))
+        #expect(seen.last(path: "/api/grading")?.json["action"] as? String == "void")
+    }
+}

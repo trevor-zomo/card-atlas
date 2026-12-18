@@ -964,3 +964,65 @@ extension APIClient: UploadTransport {
         return try await fetchJob()
     }
 }
+
+extension APIClient {
+    public func gradingHistory(_ cardID: String) async throws -> GradingHistory {
+        try await sendJSON(path: "/api/grading", query: [.init(name: "card_id", value: cardID)])
+    }
+
+    public func recordGrading(_ history: GradingHistory, action: GradingAction) async throws -> GradingHistory {
+        var body: [String: Any] = ["card_id": history.cardID, "version": history.version]
+        switch action {
+        case .submit(let day, let reference):
+            body["action"] = "submit"
+            body["submitted"] = day
+            body["reference"] = reference
+        case .returned(let day, let certificate, let grade, let evidence, let confirmed):
+            body["action"] = "return"
+            body["submission_id"] = history.latest?.id
+            body["verified_date"] = day
+            body["certificate"] = certificate
+            body["grade"] = grade
+            body["evidence"] = evidence
+            body["confirmed"] = confirmed
+        case .void(let confirmed):
+            body["action"] = "void"
+            body["submission_id"] = history.latest?.id
+            body["confirmed"] = confirmed
+        }
+        return try await sendJSON(path: "/api/grading", method: "POST", bodyDict: body)
+    }
+}
+
+/// Private library records. The original estimate remains frozen when later models reassess the scan.
+public struct GradingHistory: Decodable, Sendable {
+    public struct Capture: Decodable, Sendable {
+        public let cardID, captureID: String
+        enum CodingKeys: String, CodingKey { case cardID = "card_id", captureID = "capture_id" }
+    }
+
+    public struct Record: Decodable, Identifiable, Sendable {
+        public let id, cardID, status, submitted, reference, aiGrade, aiModel: String
+        public let grade, certificate, evidence, verifiedDate, difference: String?
+        enum CodingKeys: String, CodingKey {
+            case id, status, submitted, reference, grade, certificate, evidence, difference
+            case cardID = "card_id", aiGrade = "ai_grade", aiModel = "ai_model", verifiedDate = "verified_date"
+        }
+    }
+
+    public let cardID, specimenID, captureID, originalCardID, version, today, blocked: String
+    public let records: [Record]
+    public let captures: [Capture]
+    public var latest: Record? { records.first { $0.status != "voided" } }
+
+    enum CodingKeys: String, CodingKey {
+        case records, captures, version, today, blocked
+        case cardID = "card_id", specimenID = "specimen_id", captureID = "capture_id", originalCardID = "original_card_id"
+    }
+}
+
+public enum GradingAction: Sendable {
+    case submit(day: String, reference: String)
+    case returned(day: String, certificate: String, grade: String, evidence: String, confirmed: Bool)
+    case void(confirmed: Bool)
+}

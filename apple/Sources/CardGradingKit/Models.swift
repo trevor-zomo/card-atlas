@@ -451,6 +451,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var category: String
     public var keptApart: String
     public var triage: String
+    public var specimenID: String?
+    public var captureID: String?
+    public var gradingStatus: String?
 
     // Computed server fields
     public var judgedGrade: String
@@ -495,6 +498,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
         case value, rarity, category, triage, unread, worth, ladder
         case aiGrade = "ai_grade"
+        case specimenID = "specimen_id", captureID = "capture_id", gradingStatus = "grading_status"
         case gradeReview = "grade_review"
         case reviewSummary = "review_summary"
         case aiExpected = "ai_expected"
@@ -756,6 +760,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         category = c.decodeFlexibleString(.category)
         keptApart = c.decodeFlexibleString(.keptApart)
         triage = c.decodeFlexibleString(.triage)
+        specimenID = try? c.decode(String.self, forKey: .specimenID)
+        captureID = try? c.decode(String.self, forKey: .captureID)
+        gradingStatus = try? c.decode(String.self, forKey: .gradingStatus)
         judgedGrade = c.decodeFlexibleString(.judgedGrade)
         judgedPrice = c.decodeFlexibleString(.judgedPrice)
         centringGrade = c.decodeFlexibleString(.centringGrade)
