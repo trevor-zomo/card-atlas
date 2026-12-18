@@ -159,13 +159,15 @@ public struct GuideInfo: Codable, Sendable, Equatable {
     public var version: String
     public var fetchedAt: Date
     public var serverURL: String
+    public var libraryKey: String?
     public var cards: Int
     public var sets: Int
 
-    public init(version: String, fetchedAt: Date, serverURL: String, cards: Int, sets: Int) {
+    public init(version: String, fetchedAt: Date, serverURL: String, cards: Int, sets: Int, libraryKey: String? = nil) {
         self.version = version
         self.fetchedAt = fetchedAt
         self.serverURL = serverURL
+        self.libraryKey = libraryKey
         self.cards = cards
         self.sets = sets
     }
@@ -224,7 +226,8 @@ public actor OfflineGuideStore {
 
     /// Keeps what the server sent, in place of what was kept before. Throws when it is no export.
     @discardableResult
-    public func save(_ data: Data, serverURL: String, fetchedAt: Date = Date()) throws -> (guide: OfflineGuide, info: GuideInfo) {
+    public func save(_ data: Data, serverURL: String, fetchedAt: Date = Date(),
+                     libraryKey: String? = nil) throws -> (guide: OfflineGuide, info: GuideInfo) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["sets"] is [Any],
               let guide = try? JSONDecoder().decode(OfflineGuide.self, from: data) else {
             throw GuideStoreError.notAGuide
@@ -234,7 +237,8 @@ public actor OfflineGuideStore {
             fetchedAt: fetchedAt,
             serverURL: serverURL,
             cards: guide.cardCount,
-            sets: guide.sets.count
+            sets: guide.sets.count,
+            libraryKey: libraryKey
         )
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try data.write(to: guideURL, options: .atomic)

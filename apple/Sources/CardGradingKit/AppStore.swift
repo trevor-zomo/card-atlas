@@ -93,7 +93,7 @@ public final class AppStore: ObservableObject {
         didSet {
             if state.library != oldValue.library || state.home?.source.key != oldValue.home?.source.key {
                 if preparedRescanID != nil { scanSecondLook = false }
-                stopUploads()
+                resetLibraryWork()
             }
             // A new scan can reuse a filename after deletion or a library change.
             var stamps = [String: String]()
@@ -105,6 +105,7 @@ public final class AppStore: ObservableObject {
             scanStamps = stamps
         }
     }
+    private(set) var legacyImageOwner: String?
     private(set) var scanStamps: [String: String] = [:]
     @Published public internal(set) var scanners: [ScannerInfo] = []
     @Published public internal(set) var scannersLoaded: Bool = false
@@ -201,7 +202,8 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var guideInfo: GuideInfo?
     /// Finds a photographed card in those lists; `nil` when the device keeps none.
     @Published public internal(set) var guideMatcher: GuideMatcher?
-    @Published public internal(set) var isFetchingGuide: Bool = false
+    @Published var guideRequest: UUID?
+    public var isFetchingGuide: Bool { guideRequest != nil }
     /// Why the lists could not be fetched; "" when nothing is wrong.
     @Published public internal(set) var guideNote: String = ""
     /// The set that the owner is looking through at a table (see `GuideSet.id`); "" for none.
@@ -369,16 +371,25 @@ public final class AppStore: ObservableObject {
 
     // MARK: - Boot, Connection & Core Refresh
 
+    private func resetLibraryWork() {
+        cancelPrefetch()
+        cancelDeviceRead()
+        cancelOfflineVisionIndexing()
+        stopUploads()
+        visionIndexStats = .empty
+        guideRequest = nil
+        guideInfo = nil
+        guideMatcher = nil
+        guideNote = ""
+    }
+
     /// An unreachable replacement server must never inherit another library's cards or jobs.
     private func leaveServer() {
         refreshGeneration += 1
         pollTask?.cancel()
         pollTask = nil
         pollGeneration += 1
-        cancelPrefetch()
-        cancelDeviceRead()
-        cancelOfflineVisionIndexing()
-        stopUploads()
+        if state.library.isEmpty && state.home == nil { resetLibraryWork() }
         scanSecondLook = false
         lastSyncedAt = nil
         connectionStatus = .connecting
@@ -390,9 +401,6 @@ public final class AppStore: ObservableObject {
         selectedDevice = ""
         visitSummary = ""
         resumedIdentityID = ""
-        guideInfo = nil
-        guideMatcher = nil
-        guideNote = ""
         activeSetFilter = nil
         selectedCardBatch = ""
         toolsBatch = ""
@@ -412,14 +420,24 @@ public final class AppStore: ObservableObject {
         bootTask = nil
     }
 
-    private func loadInitialLibrary() async {
-        if lastSyncedAt == nil, let cached = await cache.loadSnapshot(), isCurrentServer(cached.serverURL) {
-            state = cached.state
-            lastSyncedAt = cached.savedAt
-            if scanBatch.isEmpty {
-                scanBatch = batches.last ?? "box01"
-            }
+    // The Mac engine can refresh before bootstrap. Whichever arrives first records the
+    // owner of any pre-upgrade cache, even when launching against a different server.
+    private func restoreSnapshot() async {
+        guard lastSyncedAt == nil else { return }
+        let generation = refreshGeneration
+        let cached = await cache.loadSnapshot()
+        if legacyImageOwner == nil {
+            legacyImageOwner = cached?.legacyImageOwner ?? cached?.state.home?.source.key ?? ""
         }
+        guard generation == refreshGeneration, lastSyncedAt == nil, let cached,
+              isCurrentServer(cached.serverURL) else { return }
+        state = cached.state
+        lastSyncedAt = cached.savedAt
+        if scanBatch.isEmpty { scanBatch = batches.last ?? "box01" }
+    }
+
+    private func loadInitialLibrary() async {
+        await restoreSnapshot()
         cacheStats = await cache.stats()
         await loadKeptGuide()
         waitingCaptures = await uploadQueue.captures()
@@ -462,6 +480,10 @@ public final class AppStore: ObservableObject {
         // may update the displayed library, its cached copy or the connection banner.
         refreshGeneration += 1
         let generation = refreshGeneration
+        if legacyImageOwner == nil {
+            await restoreSnapshot()
+            guard generation == refreshGeneration else { return }
+        }
         guard let client else {
             connectionStatus = .offline("Invalid server address")
             return
@@ -470,7 +492,7 @@ public final class AppStore: ObservableObject {
         do {
             let fetched = try await client.fetchState()
             guard generation == refreshGeneration else { return }
-            await visionEngine.selectSource(ScanSource(server: serverURLString, library: fetched.library))
+            await visionEngine.selectSource(scanSource(for: fetched))
             guard generation == refreshGeneration else { return }
             state = fetched
             noteLibraryVisit()
@@ -489,7 +511,8 @@ public final class AppStore: ObservableObject {
                 toolsBatch = ""
             }
 
-            await cache.saveSnapshot(fetched, serverURL: CaptureDestination.endpoint(serverURLString) ?? "")
+            await cache.saveSnapshot(fetched, serverURL: CaptureDestination.endpoint(serverURLString) ?? "",
+                                     legacyImageOwner: legacyImageOwner ?? "")
             let stats = await cache.stats()
             guard generation == refreshGeneration else { return }
             cacheStats = stats
@@ -505,11 +528,8 @@ public final class AppStore: ObservableObject {
             guard generation == refreshGeneration else { return }
             let msg = error.localizedDescription
             connectionStatus = .offline(msg)
-            if lastSyncedAt == nil, let cached = await cache.loadSnapshot(), isCurrentServer(cached.serverURL) {
-                guard generation == refreshGeneration else { return }
-                state = cached.state
-                lastSyncedAt = cached.savedAt
-            }
+            await restoreSnapshot()
+            guard generation == refreshGeneration else { return }
             if hasCapturesToSend {
                 uploadNote = Self.outOfReachNote
                 scheduleUploadRetry()

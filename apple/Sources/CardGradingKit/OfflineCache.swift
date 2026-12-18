@@ -6,9 +6,10 @@ import Foundation
 struct ScanSource: Equatable, Sendable {
     let server: String
     let library: String
+    var libraryKey: String?
 
     func key(_ path: String, stamp: String) -> String {
-        [server, library, stamp, path].joined(separator: "\0")
+        [server, library, libraryKey, stamp, path].compactMap { $0 }.joined(separator: "\0")
     }
 }
 
@@ -16,6 +17,8 @@ public struct CachedSnapshot: Codable, Sendable {
     public var savedAt: Date
     public var serverURL: String
     public var state: AppState
+    // On upgrade only the previously saved library may reuse unscoped image and Vision keys.
+    var legacyImageOwner: String?
 }
 
 public struct CacheStats: Sendable, Equatable {
@@ -56,8 +59,8 @@ public actor OfflineCache {
 
     // MARK: - State Snapshot
 
-    public func saveSnapshot(_ state: AppState, serverURL: String) {
-        let snap = CachedSnapshot(savedAt: Date(), serverURL: serverURL, state: state)
+    public func saveSnapshot(_ state: AppState, serverURL: String, legacyImageOwner: String = "") {
+        let snap = CachedSnapshot(savedAt: Date(), serverURL: serverURL, state: state, legacyImageOwner: legacyImageOwner)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(snap) else { return }

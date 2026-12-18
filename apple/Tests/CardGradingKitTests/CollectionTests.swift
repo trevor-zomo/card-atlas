@@ -104,6 +104,10 @@ struct CollectionTests {
         let first = store.imageCacheKey("f.jpg")
         let corner = try #require(CornerPosition.allCases.first)
         let firstCorner = store.cornerCacheKey(cardId: "A", side: "front", corner: corner)
+        store.state = try state("new-mount")
+        #expect(store.imageCacheKey("f.jpg") != first)
+        #expect(store.cornerCacheKey(cardId: "A", side: "front", corner: corner) != firstCorner)
+        store.state = try state()
         store.state.cards[0].imageRevision = "repair"
         #expect(store.imageCacheKey("f.jpg") != first)
         #expect(store.cornerCacheKey(cardId: "A", side: "front", corner: corner) != firstCorner)

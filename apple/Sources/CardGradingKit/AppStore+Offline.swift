@@ -14,10 +14,20 @@ extension AppStore {
     }
 
     func loadKeptGuide() async {
-        guard let kept = await guideStore.load(), isCurrentServer(kept.info.serverURL) else { return }
+        let source = collectionSource
+        guard let kept = await guideStore.load(), source == collectionSource,
+              isCurrentServer(kept.info.serverURL), kept.guide.version == kept.info.version else { return }
+        if let key = state.home?.source.key {
+            if let saved = kept.info.libraryKey {
+                guard key == saved else { return }
+            } else {
+                // An older guide can be verified by the version in its library snapshot.
+                guard !state.guideVersion.isEmpty, state.guideVersion == kept.info.version else { return }
+            }
+        }
         let guide = kept.guide
         let matcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
-        guard isCurrentServer(kept.info.serverURL) else { return }
+        guard source == collectionSource else { return }
         guideInfo = kept.info
         guideMatcher = matcher
     }
@@ -29,16 +39,17 @@ extension AppStore {
             return
         }
         guard !isFetchingGuide else { return }
-        isFetchingGuide = true
-        defer { isFetchingGuide = false }
+        let request = UUID()
+        guideRequest = request
+        defer { if guideRequest == request { guideRequest = nil } }
         do {
             let server = CaptureDestination.endpoint(client.baseURL.absoluteString) ?? ""
             let data = try await client.fetchGuideData()
-            guard isCurrentServer(server) else { return }
-            let saved = try await guideStore.save(data, serverURL: server)
+            guard guideRequest == request else { return }
+            let saved = try await guideStore.save(data, serverURL: server, libraryKey: client.libraryKey)
             let guide = saved.guide
             let matcher = await Task.detached(priority: .userInitiated) { GuideMatcher(guide: guide) }.value
-            guard isCurrentServer(server) else { return }
+            guard guideRequest == request else { return }
             guideInfo = saved.info
             guideMatcher = matcher
             guideNote = ""
@@ -46,9 +57,11 @@ extension AppStore {
                 showToast("Set lists saved: \(saved.info.cards.formatted()) cards of \(saved.info.sets) sets")
             }
         } catch APIError.httpError(404, _) {
+            guard guideRequest == request else { return }
             guideNote = "This server does not send set lists yet. They come with its next update."
             if notify { showToast(guideNote) }
         } catch {
+            guard guideRequest == request else { return }
             guideNote = "The set lists could not be fetched: \(error.localizedDescription)"
             if notify { showToast(guideNote) }
         }
@@ -270,7 +283,13 @@ extension AppStore {
 
     // MARK: - Image Loading & Offline Prefetch
 
-    var scanSource: ScanSource { ScanSource(server: serverURLString, library: state.library) }
+    func scanSource(for snapshot: AppState) -> ScanSource {
+        let key = snapshot.home?.source.key
+        return ScanSource(server: serverURLString, library: snapshot.library,
+                          libraryKey: key == legacyImageOwner ? nil : key)
+    }
+
+    var scanSource: ScanSource { scanSource(for: state) }
 
     /// A local identifier only. The server still receives the original relative filename.
     public func imageCacheKey(_ path: String) -> String {

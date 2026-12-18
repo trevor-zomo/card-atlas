@@ -288,6 +288,69 @@ struct LanesTests {
         resumed.stopUploads()
     }
 
+    @Test("An upgrade preserves existing downloads and separates a replacement at the same address")
+    @MainActor func offlineCacheOwnership() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CacheOwner.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let endpoint = "http://cards.local:8765"
+        let disk = OfflineCache(directory: folder)
+        let lists = OfflineGuideStore(directory: folder.appendingPathComponent("guide"))
+        func open() -> AppStore {
+            AppStore(defaultServerURL: endpoint, cache: disk, guideStore: lists,
+                     uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                     userDefaults: defaults, session: LaneServer.session())
+        }
+        func snapshot(_ key: String) -> String {
+            let source = """
+            "home":{"source":{"key":"\(key)","label":"Mac","host":"local","name":"my_cards"},
+                     "tasks":[],"boxes":[],"batch":"box03","recent":[]},
+            "guide_version":"same-version","scanner":false
+            """
+            return state(jobs: nil, queue: nil).replacingOccurrences(of: #""scanner": true"#, with: source)
+        }
+        let initial = snapshot("A")
+        let library = try JSONDecoder().decode(AppState.self, from: Data(initial.utf8))
+        let old = CachedSnapshot(savedAt: Date(), serverURL: endpoint, state: library)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(old).write(to: folder.appendingPathComponent("snapshot.json"))
+        let oldKey = ScanSource(server: endpoint, library: library.library).key("f.jpg", stamp: "")
+        let jpeg = Data([1, 2, 3])
+        await disk.saveImage(jpeg, etag: "1", relativePath: oldKey, width: 360)
+        let guide = Data(#"{"sets":[],"version":"same-version"}"#.utf8)
+        try await lists.save(guide, serverURL: endpoint)
+        LaneServer.handler = { _, _, _ in (503, "{}") }
+        let store = open()
+        await store.bootstrap()
+        #expect(store.guideMatcher != nil)
+        #expect(store.imageCacheKey("f.jpg") == oldKey)
+        #expect(await store.loadImageData(relativePath: "f.jpg", width: 360) == jpeg)
+
+        try await lists.save(guide, serverURL: endpoint, libraryKey: "A")
+        let replacement = snapshot("B")
+        LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, replacement) : (503, "{}") }
+        await store.refresh()
+        #expect(store.guideMatcher == nil && store.imageCacheKey("f.jpg") != oldKey)
+        #expect(await store.loadImageData(relativePath: "f.jpg", width: 360) == nil)
+
+        LaneServer.handler = { _, _, _ in (503, "{}") }
+        let restarted = open()
+        await restarted.bootstrap()
+        #expect(restarted.state.home?.source.key == "B" && restarted.guideMatcher == nil)
+        #expect(await restarted.loadImageData(relativePath: "f.jpg", width: 360) == nil)
+        LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, initial) : (503, "{}") }
+        await restarted.refresh()
+        await restarted.loadKeptGuide()
+        #expect(restarted.guideInfo?.libraryKey == "A" && restarted.guideMatcher != nil)
+        #expect(await restarted.loadImageData(relativePath: "f.jpg", width: 360) == jpeg)
+    }
+
     @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
     @MainActor
     func overlappingRefreshes() async throws {
