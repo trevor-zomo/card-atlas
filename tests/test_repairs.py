@@ -325,7 +325,7 @@ def test_preview_checks_photos_without_saving_and_distinguishes_art_from_glare(l
     corner = card(19)
     ImageDraw.Draw(corner).polygon([(0, 0), (36, 0), (0, 36)], fill="black")
     reports = quality.check(api, {"cards": [
-        dict(front=encoded(front), back=encoded(card(20))),
+        dict(front=encoded(card(3)), back=encoded(card(20))),
         dict(front=encoded(front), back=encoded(front)),
         dict(front=encoded(poorly_lit)),
         dict(front=encoded(corner)),
@@ -338,6 +338,27 @@ def test_preview_checks_photos_without_saving_and_distinguishes_art_from_glare(l
     for bad in ([], "string", [None], [{"front": "!!"}]):
         with pytest.raises(app.ApiError):
             quality.check(api, {"cards": bad})
+
+
+def test_disputed_pair_is_a_duplicate_but_never_a_reference_for_another_back(library):
+    api = library
+    actual = rows(api)
+    known = quality.index(api.library, list(actual.values()))
+    # A and B have existing drafts with contradictory names, even without persisted photo flags.
+    assert {row["card_id"] for _, row in known if row.get("_suspect")} == {A, B}
+    front, back = card(3), card(13)
+    # An exact front on an earlier bad upload must not outrank a slightly recompressed, clean pair.
+    fp = int(duplicates.fingerprint(front), 16)
+    disputed = actual[A] | {"fingerprint": f"{fp:064x}", "capture_checks": '[{"code":"pair","side":""}]'}
+    good = actual[C] | {"fingerprint": f"{fp ^ 7:064x}"}
+    known = quality.index(api.library, [disputed, good], drafts={})
+    assert quality.nearest(duplicates.fingerprint(front), known)[1]["card_id"] == A
+    assert quality.nearest(duplicates.fingerprint(front), known, for_pair=True)[1]["card_id"] == C
+    for picture, warning in [(back, False), (card(11), True)]:
+        issues = quality.inspect_pair(api.library, dict(front=front, back=picture), {}, known)
+        assert any(i["code"] == "duplicate" and i["card_id"] == A for i in issues)
+        assert any(i["code"] == "pair" and i["card_id"] == C for i in issues) == warning
+    assert "_suspect" not in disputed
 
 
 def wait_until(condition):

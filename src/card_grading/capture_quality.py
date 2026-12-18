@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import capture, duplicates
+from card_grading import capture, duplicates, identity_drafts, match_evidence
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
 
 PAIR = "The two sides may not belong together. Check the names and number on the physical card."
@@ -128,17 +128,36 @@ def visual(image: Image.Image, side: str, note: str = "") -> list[dict]:
     return issues
 
 
-def index(rows, exclude=()) -> list[tuple[int, dict]]:
-    return [(int(row["fingerprint"], 16), row) for row in rows if row["card_id"] not in exclude
-            and duplicates.original(row) and duplicates._is_fingerprint(row.get("fingerprint"))]
+def _unreliable(issues) -> bool:
+    return any(item["code"] in {"pair", "missing", "blur", "glare"} for item in issues)
 
 
-def nearest(fingerprint: str, known: list) -> tuple[int, dict | None]:
+def index(library, rows, exclude=(), *, drafts=None) -> list[tuple[int, dict]]:
+    """Use all fronts for duplicates. A disputed pair cannot say which back belongs to a front."""
+    saved = identity_drafts.records(library) if drafts is None else drafts
+    known = []
+    for row in rows:
+        cid = row["card_id"]
+        if cid in exclude or not duplicates.original(row) or not duplicates._is_fingerprint(row.get("fingerprint")):
+            continue
+        reading = (saved.get(cid) or {}).get("reading", {})
+        suspect = (not row.get("back_file") or _unreliable(recorded(row))
+                   or "a page of this feeder load is missing" in (row.get("note") or "")
+                   or match_evidence.face_conflict(row)
+                   or (reading and match_evidence.face_conflict(reading)
+                       and identity_drafts.current(library, row, saved)))
+        known.append((int(row["fingerprint"], 16), row | {"_suspect": True} if suspect else row))
+    return known
+
+
+def nearest(fingerprint: str, known: list, *, for_pair=False) -> tuple[int, dict | None]:
     if not fingerprint:
         return 257, None
     upright, inverted = int(fingerprint, 16), int(duplicates._upside_down(fingerprint), 16)
     best, match = 257, None
     for candidate, row in known:
+        if for_pair and row.get("_suspect"):
+            continue
         distance = min((candidate ^ upright).bit_count(), (candidate ^ inverted).bit_count())
         if distance < best:
             best, match = distance, row
@@ -171,7 +190,8 @@ def _back_conflict(library, known, match, fingerprint):
     load = (match.get("batch"), match.get("scanned_at"))
     position = next(i for i, (_, r) in enumerate(known) if r is match)
     for _, candidate in known[max(0, position - 4):position + 5]:
-        if candidate is match or (candidate.get("batch"), candidate.get("scanned_at")) != load:
+        if (candidate is match or candidate.get("_suspect")
+                or (candidate.get("batch"), candidate.get("scanned_at")) != load):
             continue
         other = _known_back(library, candidate)
         if other and duplicates.distance(fingerprint, other) <= min(16, difference // 3):
@@ -197,6 +217,8 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
         location = cid or f"card {match.get('_index')} in this selection"
         issues.append(issue("duplicate", card_id=cid,
                             advice=f"Compare with {location}. Keep both if they are separate copies."))
+    if match and match.get("_suspect"):
+        distance, match = nearest(a, known, for_pair=True)
     if a and b and duplicates.distance(a, b) <= 12:
         issues.append(issue("pair", advice="Both photos look alike. Check that one shows the back."))
     elif match and distance <= 32 and expected and match["card_id"] != expected:
@@ -206,7 +228,8 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
         issues.append(issue("pair", card_id=match["card_id"],
                             advice="The front resembles a saved card but the backs differ. Check both names."))
     if number and a:
-        known.append((int(a, 16), {"card_id": "", "_index": number, "_back": b}))
+        known.append((int(a, 16), {"card_id": "", "_index": number, "_back": b,
+                                   "_suspect": not b or _unreliable(issues)}))
     return issues
 
 
@@ -215,7 +238,7 @@ def check(app, options: dict) -> dict:
     cards = options.get("cards")
     if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_UPLOAD_CARDS:
         raise ApiError(f"Choose between 1 and {MAX_UPLOAD_CARDS} cards.")
-    known = index(read_catalogue(app.library)[1])
+    known = index(app.library, read_catalogue(app.library)[1])
     results = []
     for number, card in enumerate(cards, 1):
         if not isinstance(card, dict):
@@ -236,7 +259,7 @@ def load_review(app, job, options):
         return None
 
     def review(loaded, swaps, mispaired):
-        known = index(read_catalogue(app.library)[1])
+        known = index(app.library, read_catalogue(app.library)[1])
         flagged = {}
         for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
             if job.stop.is_set() or app._closed.is_set():

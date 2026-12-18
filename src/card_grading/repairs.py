@@ -212,7 +212,7 @@ def _prepare(app, options) -> Proposal:
             first[side], second[side] = second[side], first[side]
         else:
             photos[selected[0]["card_id"]][side] = data
-    known = capture_quality.index(rows, photos)
+    known = capture_quality.index(app.library, rows, photos, drafts=records)
     checks = []
     digest = hashlib.sha256()
     digest.update(str(side).encode())
