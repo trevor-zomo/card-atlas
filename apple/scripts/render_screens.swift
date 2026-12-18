@@ -45,11 +45,13 @@ struct RenderScreens {
         store.connectionStatus = .online
         store.scanBatch = store.batches.last ?? "box01"
 
-        for dark in [false, true] {
-            let size = dark ? NSSize(width: 1000, height: 748) : NSSize(width: 1220, height: 840)
+        @MainActor
+        func capture<Content: View>(_ content: Content, dark: Bool, sheet: String? = nil) async throws {
+            let rootSize = dark ? NSSize(width: 1000, height: 748) : NSSize(width: 1220, height: 840)
+            let size = sheet == nil ? rootSize : NSSize(width: 720, height: 825)
             let name = dark ? "dark" : "light"
             app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let root = RootNavigationView()
+            let root = content
                 .environmentObject(store).environmentObject(manager)
                 .frame(width: size.width, height: size.height)
                 .preferredColorScheme(dark ? .dark : .light)
@@ -63,7 +65,8 @@ struct RenderScreens {
             view.frame = rect
             defer { window.close() }
 
-            for tab in AppTab.allCases {
+            let tabs = sheet == nil ? AppTab.allCases : [store.selectedTab]
+            for tab in tabs {
                 store.selectedTab = tab
                 view.layoutSubtreeIfNeeded()
                 window.displayIfNeeded()
@@ -71,7 +74,7 @@ struct RenderScreens {
                 try await Task.sleep(for: .seconds(1))
                 view.layoutSubtreeIfNeeded()
                 view.displayIfNeeded()
-                let file = "mac-\(name)-\(tab.rawValue).png"
+                let file = "mac-\(name)-\(sheet ?? tab.rawValue).png"
                 guard store.selectedTab == tab, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
                     throw RequestError("Unable to render \(file)")
                 }
@@ -81,6 +84,27 @@ struct RenderScreens {
                 }
                 try data.write(to: output.appendingPathComponent(file), options: .withoutOverwriting)
                 print("Saved \(file)")
+            }
+        }
+
+        for dark in [false, true] {
+            try await capture(RootNavigationView(), dark: dark)
+            guard let home = snapshot.home else { continue }
+            if home.inbox != nil {
+                try await capture(InboxView(initial: .groups()), dark: dark, sheet: "inbox")
+                if !home.reviewItems(group: "").isEmpty {
+                    try await capture(InboxView(initial: .review()), dark: dark, sheet: "review")
+                }
+            }
+            if let load = home.loads?.first {
+                try await capture(InboxView(initial: .receipt(load.id)), dark: dark, sheet: "receipt")
+            }
+            if home.storage != nil {
+                try await capture(StorageView(initial: .boxes), dark: dark, sheet: "storage")
+                try await capture(StorageView(initial: .pulls()), dark: dark, sheet: "pulls")
+                if let card = snapshot.cards.first(where: { $0.location != nil && !CardLogic.isRescan($0) }) {
+                    try await capture(StorageView(initial: .card(card.id)), dark: dark, sheet: "location")
+                }
             }
         }
     }

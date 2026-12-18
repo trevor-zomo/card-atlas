@@ -115,11 +115,26 @@ Cards that wait for a model server that does not answer are tried again by thems
 
 Open **Home** in a browser or **Discover** on Mac, iPhone or iPad. Check the library name and host above the next card. The local engine says **Mac** and the supplied Docker setup says **NAS**. Set `CARD_LIBRARY_LABEL` to distinguish other servers. Update the server that hosts your cards to enable the new controls on connected devices.
 
-An active rescan session or a scan awaiting comparison comes first. **Guided cleanup** groups flagged scan pairs, uncertain identities and urgent rescan requests. Routine matches remain in **Review suggestions**. Select a box name to browse in scan order.
+Choose **Continue reviewing** to resume a paused check or start with the highest priority card. The **Review inbox** counts each copy once. A scan conflict takes priority over an identity suggestion. When you finish one check, the same card can return for a different decision. **See list** lets you work on a single group. **Review later** saves a card for another pass. **Pause** remembers your place, including the group or import, on other devices connected to this library. Grading opportunities are optional and have their own count.
+
+#### Finish a stack
+
+1. After adding cards, open **Latest import**. **All imports** opens older stacks, including separate scans into the same box. The summary tracks measuring, identification, local prices and AI grading as they finish. You can review the cards while processing continues.
+2. Choose **Continue reviewing** in the summary to stay within that import. Check the printed details on both sides before confirming a suggested name. **Check details** lets you correct it. For conflicting scans, compare the images against the physical card and use **Verify identity** or repair the scans first.
+3. Compare possible duplicates side by side. Choose **Separate copy** if you have both physical cards. Choose **Same card** and confirm the rescan if you scanned one card twice. The next check opens automatically.
+4. Return to **Import summary** to see the cards added, value, set-aside count and remaining checks. Value uses current prices for the copies kept from this import. A linked rescan adds no second copy or value. **Review complete** means you have no open checks for that import. Automatic grading can still be running.
+
+#### Find and pull cards
+
+Under **Find & organize**, open **Find a card** or **Boxes & binders**. Until you record a move, each card uses its original box and position in scan order. **Find this card** shows both faces, its current location and nearby cards. When several copies have measurements, compare the estimated grade limits and any ties. A scan can miss damage. Inspect the actual card before deciding which copy to submit.
+
+- **Move cards** records a box, row and divider or a binder and page. Enter a starting slot to number the selection consecutively. Moving preserves the original scan history. **Use scan order** restores the default location.
+- **Pull list** puts each copy in storage order once, even if it needs a review, rescan and PSA submission. Filter by reason, location or status. Use **Set aside** for cards to separate, or choose **Add to pull list** on an individual card to include it in **My picks**.
+- Choose **Walk through box** and **Mark pulled** as you go. **Return cards** helps you put the cards back. Pull and return status is shared across devices. Print the filtered pull sheet or storage labels from the browser, or use the PDF controls in the Apple app.
 
 #### Guided cleanup
 
-Open **Guided cleanup** from Home, Discover or Tools. Review the counts and choose **Start cleanup**. Each physical copy has one place in the list. If it needs several checks, you can see it again after the first decision.
+Open **Guided cleanup** from Tools for a shorter pass focused on scan pairs, uncertain identities and urgent rescans. Review the counts and choose **Start cleanup**. Each physical copy has one place in the list. If it needs several checks, you can see it again after the first decision.
 
 1. **Check the scan pair** against the physical card. The captions are text read from the images and can be wrong. **Compare with the checklist** shows a possible match when a printed name or number points to one entry in the common set for that box. Nothing is selected for you. Choose **Compare and repair** to inspect neighboring scans or correct a side. Choose **Verify identity** only after checking both faces.
 2. **Check details** against the printed name, set, year and number. Confirm a suggestion or edit it. After a decision, **Undo** restores the previous details and brings the check back.
@@ -764,8 +779,9 @@ Install the development dependencies with `python -m pip install -e ".[dev]"`. W
 `node tests/page_harness.js` runs the browser scripts against a temporary sample library and exits
 with a nonzero status on script failures. No scanner, model server or personal cards are needed.
 
-Run the focused scenarios one at a time. The first covers a lost upload response, the second checks
-set search and scoped tools, and the last two exercise other devices editing the same library.
+Run the focused scenarios one at a time. They cover lost upload responses, search, scoped tools,
+concurrent edits, group deletion, review and rescan recovery. The collection and center scenarios
+also exercise import summaries, storage order and shared pull status.
 
 ```bash
 node tests/page_harness.js --first-card
@@ -774,6 +790,10 @@ node tests/page_harness.js --sync
 node tests/page_harness.js --bulk
 node tests/page_harness.js --cleanup
 node tests/page_harness.js --review
+node tests/page_harness.js --edits
+node tests/page_harness.js --rescan
+node tests/page_harness.js --collection
+node tests/page_harness.js --center
 ```
 
 For visual checks, use Chrome or Chromium. These commands each create a fresh library, serve it on
@@ -782,15 +802,18 @@ The phone check uses a 390-pixel light layout and the desktop check uses a 1366-
 A page error, a missing tab or horizontal page overflow fails the check. Inspect the PNGs for spacing,
 clipped text and whether the important action is obvious. On a temporary demo the check also
 pauses and revisits cleanup, confirms and undoes a fictional identity, opens a flagged pair from
-its grade explanation, then exercises a conflicting edit and group deletion with Undo. The
-mutating walkthrough runs only on disposable demo data.
+its grade explanation, resumes a filtered inbox and checks a storage move after a failed refresh.
+It also exercises a conflicting edit and group deletion with Undo. The mutating walkthrough runs
+only on disposable demo data.
 
 ```bash
 python scripts/pretend_server.py --empty --check-ui logs/ui-first-launch
 python scripts/pretend_server.py --demo --check-ui logs/ui-sample
 ```
 
-On macOS add `--mac` to either command to capture the five SwiftUI tabs in light and dark mode.
+On macOS add `--mac` to either command to capture the five SwiftUI tabs, review inbox, storage
+and pull list in light and dark mode. When there are cards, it also captures the first available
+review, import summary and location.
 This compiles the Mac views with a separate offscreen entry point, temporary preferences and an
 isolated offline cache. It requires Xcode and a graphical macOS session. Test window restoration,
 menus, camera capture and hardware separately. For a Python HTTP integration test, use the
