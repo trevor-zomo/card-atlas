@@ -13,6 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from card_grading import (
+    activity,
     boundary_reviews,
     capture,
     card_evidence,
@@ -59,7 +60,6 @@ from card_grading.app_settings import (
     Job,
     _safe_card_id,
     read_catalogue,
-    write_catalogue,
 )
 from card_grading.centering import Centering, measure_scan, scan_start_candidates
 
@@ -374,7 +374,8 @@ class CardOpsMixin:
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows)
         return view
 
-    def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False) -> dict:
+    def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,
+              *, title="Edited card", version=None) -> dict:
         """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
 
         ``new_code`` says that the card's code may have changed, and with it which cards are the same.
@@ -385,6 +386,7 @@ class CardOpsMixin:
             row = next((row for row in rows if row["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            activity.check_version(row, version)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
             change(row)
@@ -405,10 +407,12 @@ class CardOpsMixin:
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
-            write_catalogue(self.library, columns, rows)
-            return self._card_result(row, rows)
+            change_id = activity.commit(self.library, title, (columns, rows), focus=card_id)
+            return self._card_result(row, rows) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:
+        changes = dict(changes)
+        version = changes.pop("_version", None)
         unknown = set(changes) - set(EDITABLE_FIELDS)
         if unknown or not changes:
             raise ApiError(f"Cannot change: {', '.join(sorted(unknown)) or 'nothing given'}")
@@ -441,8 +445,10 @@ class CardOpsMixin:
                 # Immediately look up the corrected card in the local price guide if present
                 if row["card_code"] and not any(field in cleaned for field in prices.PRICE_FIELDS):
                     prices.price_row(row, self.library)
-        return self._edit(card_id, change, new_code=any(field in cleaned for field in CODE_FIELDS),
-                          request_link=request_link)
+        new_code = any(field in cleaned for field in CODE_FIELDS)
+        title = ("Corrected identity" if new_code else "Changed copy decision" if "duplicate" in changes else
+                 "Edited prices" if set(cleaned) & {*prices.PRICE_FIELDS, "value"} else "Edited card")
+        return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version)
 
     def device_read_card(self, card_id: str, reading: dict) -> dict:
         """Save an on-device (iPhone/Mac) fallback read for one card.
@@ -518,51 +524,53 @@ class CardOpsMixin:
                 if conflict:
                     raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
 
-            for side, deg in rotations.items():
-                rel = row.get(f"{side}_file") or ""
-                if not rel:
-                    continue
-                path = self.library / rel
-                if not path.is_file():
-                    continue
-                capture.keep_original(self.library, rel)
-                with Image.open(path) as image:
-                    dpi = image.info.get("dpi")
-                    turned = image.rotate(-deg, expand=True)
-                turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
-                rotated = True
+            with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
+                for side, deg in rotations.items():
+                    rel = row.get(f"{side}_file") or ""
+                    if not rel:
+                        continue
+                    path = self.library / rel
+                    if not path.is_file():
+                        continue
+                    capture.keep_original(self.library, rel)
+                    with Image.open(path) as image:
+                        dpi = image.info.get("dpi")
+                        turned = image.rotate(-deg, expand=True)
+                    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                    rotated = True
 
-            before = same_card(rows)
-            old_code = row.get("card_code") or ""
-            row.update(cleaned)
-            row[identify.READ_BY_COLUMN] = read_by
-            tidied = identify.tidy(row)
-            if tidied:
-                row.update(tidied)
-            if proof:
-                row["read_source"] = "device"
-                note = match_evidence.apply_device(self.library, row, proof, note)
-            new_code = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
-            row["card_code"] = new_code
-            missing_msg = "year, maker, card number or player is missing"
-            row["identify_note"] = note if note else ("" if new_code else missing_msg)
-            row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
-                                          if row.get("player") else "")
-            if new_code != old_code:
-                prices.forget_prices(row)
-                if new_code:
-                    prices.price_row(row, self.library)
-            duplicates.mark_same_codes(rows)
-            after = same_card(rows)
-            to_measure = {other["card_id"] for other in rows
-                          if [scan["card_id"] for scan in before.get(other["card_id"], [])]
-                          != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
-            if rotated:
-                grader.clear_grade_from_row(row)
-                to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
-            if to_measure:
-                measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
-            write_catalogue(self.library, columns, rows)
+                before = same_card(rows)
+                old_code = row.get("card_code") or ""
+                row.update(cleaned)
+                row[identify.READ_BY_COLUMN] = read_by
+                tidied = identify.tidy(row)
+                if tidied:
+                    row.update(tidied)
+                if proof:
+                    row["read_source"] = "device"
+                    note = match_evidence.apply_device(self.library, row, proof, note)
+                new_code = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
+                row["card_code"] = new_code
+                missing_msg = "year, maker, card number or player is missing"
+                row["identify_note"] = note if note else ("" if new_code else missing_msg)
+                row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
+                                              if row.get("player") else "")
+                if new_code != old_code:
+                    prices.forget_prices(row)
+                    if new_code:
+                        prices.price_row(row, self.library)
+                duplicates.mark_same_codes(rows)
+                after = same_card(rows)
+                to_measure = {other["card_id"] for other in rows
+                              if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                              != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
+                if rotated:
+                    grader.clear_grade_from_row(row)
+                    to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
+                if to_measure:
+                    measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+                activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
+                                subjects=[card_id], images=saved)
             if rotated:
                 with self._thumbnails_lock:
                     self._thumbnails.clear()
@@ -587,16 +595,18 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
-            capture.keep_original(self.library, row[f"{side}_file"])
-            path = self.library / row[f"{side}_file"]
-            with Image.open(path) as image:
-                dpi = image.info.get("dpi")
-                turned = image.rotate(-degrees, expand=True)
-            turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
-            # re-measure the card together with any rescans of it
-            grader.clear_grade_from_row(row)
-            measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
-            write_catalogue(self.library, columns, rows)
+            with activity.media(self.library, activity.image_paths([row], [side])) as saved:
+                capture.keep_original(self.library, row[f"{side}_file"])
+                path = self.library / row[f"{side}_file"]
+                with Image.open(path) as image:
+                    dpi = image.info.get("dpi")
+                    turned = image.rotate(-degrees, expand=True)
+                turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                # re-measure the card together with any rescans of it
+                grader.clear_grade_from_row(row)
+                measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
+                activity.commit(self.library, f"Rotated {side}", (columns, rows), focus=card_id,
+                                subjects=[card_id], images=saved)
             return self._card_result(row, rows)
 
     def swap_card(self, card_id: str) -> dict:
@@ -607,21 +617,23 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            try:
-                capture.swap_sides(self.library, row)
-            except capture.CaptureError as error:
-                raise ApiError(str(error)) from error
-            before = same_card(rows)
-            sides_changed(row, read_again=False)
-            row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
-            duplicates.mark_look_alikes(self.library, rows, again=True)
-            duplicates.mark_same_codes(rows)
-            after = same_card(rows)
-            to_measure = {row["card_id"]}
-            for group in (before.get(card_id, []), after.get(card_id, [])):
-                to_measure.update(scan["card_id"] for scan in group)
-            measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
-            write_catalogue(self.library, columns, rows)
+            with activity.media(self.library, activity.image_paths([row], ("front", "back"))) as saved:
+                try:
+                    capture.swap_sides(self.library, row)
+                except capture.CaptureError as error:
+                    raise ApiError(str(error)) from error
+                before = same_card(rows)
+                sides_changed(row, read_again=False)
+                row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
+                duplicates.mark_look_alikes(self.library, rows, again=True)
+                duplicates.mark_same_codes(rows)
+                after = same_card(rows)
+                to_measure = {row["card_id"]}
+                for group in (before.get(card_id, []), after.get(card_id, [])):
+                    to_measure.update(scan["card_id"] for scan in group)
+                measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+                activity.commit(self.library, "Swapped front and back", (columns, rows), focus=card_id,
+                                subjects=[card_id], images=saved)
             return self._card_result(row, rows)
 
     def measure_card(self, card_id: str) -> dict:
@@ -668,17 +680,18 @@ class CardOpsMixin:
             if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)
-            write_catalogue(self.library, columns, rows)
+            activity.commit(self.library, "Saved AI estimate", (columns, rows), focus=card_id)
             return self._card_result(row, rows)
 
-    def delete_card(self, card_id: str) -> dict:
-        """Remove a card from the catalogue and delete its images."""
+    def delete_card(self, card_id: str, version=None) -> dict:
+        """Remove the card, keeping its scans and review decisions recoverable in Activity."""
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            activity.check_version(row, version)
             before = same_card(rows)
             remaining = [other for other in rows if other["card_id"] != card_id]
             for other in remaining:
@@ -692,22 +705,20 @@ class CardOpsMixin:
                         != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if affected:
                 measure_centering(self.library, affected, remaining)
-            write_catalogue(self.library, columns, remaining)
-            images_root = (self.library / "images").resolve()
-            originals_root = (self.library / capture.ORIGINALS_DIR).resolve()
-            for side in ("front_file", "back_file"):
-                rel = row.get(side) or ""
-                if not rel:
-                    continue
-                path = (self.library / rel).resolve()
-                if path.is_relative_to(images_root) and path.is_file():
-                    path.unlink(missing_ok=True)
-                try:
-                    orig = (self.library / capture.ORIGINALS_DIR / Path(rel).relative_to("images")).resolve()
-                except ValueError:
-                    orig = None
-                if orig is not None and orig.is_relative_to(originals_root) and orig.is_file():
-                    orig.unlink(missing_ok=True)
+            # Shared legacy paths must stay available to the surviving copy.
+            shared = {r.get(key) for r in remaining for key in ("front_file", "back_file")}
+            sides = [side for side in ("front", "back") if row.get(side + "_file") not in shared
+                     and (row.get(side + "_file") or "").startswith("images/")]
+
+            def forget(db):
+                db.execute("DELETE FROM identity_reviews WHERE card_id=?", (card_id,))
+                db.execute("DELETE FROM rescan_queue WHERE card_id=?", (card_id,))
+
+            with activity.media(self.library, activity.image_paths([row], sides)) as saved:
+                for rel in saved:
+                    (self.library / rel).unlink(missing_ok=True)
+                activity.commit(self.library, "Deleted card", (columns, remaining), focus=card_id,
+                                review=forget, images=saved, kind="delete")
             with self._thumbnails_lock:
                 self._thumbnails.clear()
         return {"deleted": card_id}
@@ -735,7 +746,7 @@ class CardOpsMixin:
                 if joined:
                     rescan_center.commit_links(self, columns, rows, joined)
                 else:
-                    write_catalogue(self.library, columns, rows)
+                    activity.commit(self.library, "Requested rescan match", (columns, rows))
                 waiting = sum(duplicates.pending(row) for row in changed)
                 return {"changed": len(changed) - waiting} | ({"to_confirm": waiting} if waiting else {})
             together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
@@ -747,7 +758,7 @@ class CardOpsMixin:
                      and [other["card_id"] for other in before.get(row["card_id"], [])]
                      != [other["card_id"] for other in after.get(row["card_id"], [])]]
             measure_centering(self.library, again, rows)
-            write_catalogue(self.library, columns, rows)
+            activity.commit(self.library, "Changed copy decision", (columns, rows))
         return {"changed": len(changed)}
 
     def set_kept_apart(self, options: dict) -> dict:
@@ -766,7 +777,7 @@ class CardOpsMixin:
                     row[KEPT_APART_COLUMN] = value
                     changed += 1
             if changed:
-                write_catalogue(self.library, columns, rows)
+                activity.commit(self.library, "Updated set-aside list", (columns, rows))
         return {"changed": changed}
 
     def set_triage(self, options: dict) -> dict:
@@ -785,5 +796,5 @@ class CardOpsMixin:
                     row[TRIAGE_COLUMN] = value
                     changed += 1
             if changed:
-                write_catalogue(self.library, columns, rows)
+                activity.commit(self.library, "Updated grading queue", (columns, rows))
         return {"changed": changed}

@@ -11,7 +11,7 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import capture, catalogue, condition, confidence, duplicates, prices
+from card_grading import activity, capture, catalogue, condition, confidence, duplicates, prices
 from card_grading.app_cards import MEASURE_COLUMNS, cards_of, finest_scans, is_stale, measure_centering, same_card
 from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogue
 
@@ -255,7 +255,9 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             if on_commit:
                 on_commit(db)
 
-        catalogue.commit_review(app.library, persist, update)
+        title = {"apply": "Applied measurements", "undo": "Undid measurements",
+                 "dismiss": "Dismissed measurements"}[action]
+        activity.commit(app.library, title, update, review=persist, kind="measure", run_id=run["id"], subjects=ids)
         return _summary(run)
 
 
@@ -304,7 +306,14 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             _store(run, db)
             _record_protected(db, run, fresh)
 
-        catalogue.commit_review(app.library, persist, update)
+        if linked:
+            originals = {r["same_as"] for r in current if r["card_id"] in wanted and r.get("same_as")}
+            activity.commit(app.library, "Linked rescans", update, review=persist, subjects=wanted | originals,
+                            kind="link", focus=min(wanted), run_id=run["id"])
+        elif update:
+            activity.commit(app.library, "Measured scans", update, review=persist, kind="measure", run_id=run["id"])
+        else:
+            catalogue.commit_review(app.library, persist)
         if job:
             job.run_id = run["id"]
         return centred, _summary(run)

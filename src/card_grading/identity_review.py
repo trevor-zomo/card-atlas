@@ -8,6 +8,7 @@ from functools import lru_cache
 from http import HTTPStatus
 
 from card_grading import (
+    activity,
     catalogue,
     duplicates,
     grader,
@@ -317,9 +318,12 @@ def decide(app, options: dict) -> dict:
             update = columns, rows
         else:
             raise ApiError("Choose a suggestion, edit details or review later.")
-        catalogue.commit_review(app.library, lambda db: identity_drafts.store(db, cid, record), update)
-        return {"card_id": cid, "confirmed": bool(update), "price": row.get("price_ungraded") or "",
-                "price_note": row.get("price_note") or ""}
+        title = {"confirm": "Confirmed identity", "later": "Saved for later", "resume": "Resumed identification",
+                 "stage": "Read scans on device"}[action]
+        change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
+                                 review=lambda db: identity_drafts.store(db, cid, record))
+        return {"card_id": cid, "activity_id": change, "confirmed": bool(update),
+                "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}
 
 
 def read_missing(app, options: dict) -> dict:
@@ -392,7 +396,8 @@ def read_missing(app, options: dict) -> dict:
                 else:
                     angles = tuple((-(angle or 0)) % 360 for angle in found.get(key, (0, 0)))
                     draft = _record(app, now, reading, "Card reader", None, angles)
-                    catalogue.commit_review(app.library, lambda db, k=key, d=draft: identity_drafts.store(db, k, d))
+                    activity.commit(app.library, "Read scans", kind="identity", subjects=[key],
+                                    review=lambda db, k=key, d=draft: identity_drafts.store(db, k, d))
                     kept += 1
             job.at(STEP_READ, index + 1, len(todo))
         prefix = "Stopped. " if job.stop.is_set() else ""

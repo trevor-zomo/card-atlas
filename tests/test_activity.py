@@ -1,0 +1,279 @@
+"""A device may ask to undo a decision, never supply the replacement state or paths."""
+
+import json
+import threading
+
+import pytest
+from PIL import Image
+
+from card_grading import (
+    activity,
+    app,
+    backup,
+    capture,
+    catalogue,
+    identity_drafts,
+    identity_review,
+    measurement_review,
+    prices,
+    rescan_center,
+    sets,
+)
+
+CARD = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
+A, B, C = (f"box-{i:04d}" for i in (1, 2, 3))
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    def refuse(*a, **kw):
+        pytest.fail("scanner called")
+
+    monkeypatch.setattr(capture, "scan_pages", refuse)
+    monkeypatch.setattr(capture, "list_scanners", refuse)
+    monkeypatch.setattr(app, "measured_row", lambda *_: dict(centering_worst="52", condition_grade="7",
+                                                            corners_seen="4", back_corners_seen="4"))
+    root = tmp_path / "library"
+    (root / "images/box").mkdir(parents=True)
+    sets.add_set(root, "1975", "Topps", ["Pete Rose #320|2.50|4|5", "Hank Aaron #1|5.00|7|8"], "test")
+    rows = []
+    for i, cid in enumerate((A, B, C), 1):
+        row = dict(card_id=cid, batch="box", position=str(i), scanned_at="today", status="ok", own_grade="6")
+        for side in ("front", "back"):
+            name = f"images/box/{cid}_{side}.jpg"
+            image = Image.new("RGB", (150, 210), (120 * (side == "front"), i * 70, 140))
+            image.paste("black", (5, 10, 100, 80))
+            image.save(root / name)
+            row[side + "_file"] = name
+        rows.append(row)
+    rows[0].update(CARD, card_code="1975-TOPPS-320-ROSE", price_ungraded="2.50", read_by="hand")
+    rows[1].update(player="UNKNOWN", price_ungraded="9.95", price_product="old", identify_note="check")
+    app.write_catalogue(root, [], rows)
+    return app.CardApp(root)
+
+
+def read(api):
+    return {r["card_id"]: activity._sparse(r) for r in app.read_catalogue(api.library)[1]}
+
+
+def latest(api):
+    return activity.history(api.library)["items"][0]
+
+
+def undo(api, event):
+    return activity.undo(api, {"id": event["id"]})
+
+
+def stage(api, cid=B):
+    item = identity_review.detail(api, cid)
+    return identity_review.decide(api, dict(action="stage", card_id=cid, version=item["version"], reading=CARD,
+                                             suggestions=[CARD]))
+
+
+def test_confirmation_restores_draft_price_links_and_unrelated_changes(library):
+    api = library
+    stage(api)
+    original, draft = read(api), identity_drafts.records(api.library)
+    item = identity_review.detail(api, B)
+    res = identity_review.decide(api, dict(action="confirm", card_id=B, version=item["version"], fields=CARD))
+    event = activity.detail(api.library, res["activity_id"])
+    assert res["price"] == "2.50" and event["can_undo"]
+    assert read(api)[B]["same_as"] == A
+    fields = {c["field"]: (c["before"], c["after"]) for c in event["cards"][0]["changes"]}
+    assert fields["player"] == ("UNKNOWN", "PETE ROSE") and fields["price_ungraded"] == ("9.95", "2.50")
+    assert fields["review"] == ("Suggested", "Confirmed") and "expected" not in json.dumps(event)
+    other = app.CardApp(api.library)
+    other.update_card(C, {"note": "another device"})
+    restored = undo(other, event)
+    assert read(api) == original | {C: original[C] | {"note": "another device"}}
+    assert identity_drafts.records(api.library) == draft
+    assert not activity.detail(api.library, event["id"])["can_undo"]
+    inverse = activity.detail(api.library, restored["id"])
+    assert inverse["kind"] == "undo" and not inverse["can_undo"]
+    assert inverse["cards"][0]["changes"][0]["after"] == "UNKNOWN"
+    with pytest.raises(app.ApiError):
+        undo(api, event)
+
+
+def test_edit_versions_stale_history_and_undo_stack(library):
+    api = library
+    before = read(api)
+    version = activity.version(before[A])
+    priced = api.update_card(A, {"price_ungraded": "9.00", "_version": version})
+    assert priced["price_product"] == prices.BY_HAND
+    edit = latest(api)
+    with pytest.raises(app.ApiError, match="another device"):
+        api.update_card(A, {"note": "stale", "_version": version})
+    with pytest.raises(app.ApiError, match="another device"):
+        api.delete_card(A, version)
+    other = app.CardApp(api.library)
+    other.update_card(A, {"note": "elsewhere"})
+    newest = latest(other)
+    with pytest.raises(app.ApiError) as error:
+        undo(api, edit)
+    assert error.value.status == 409 and read(api)[A]["note"] == "elsewhere"
+    assert not activity.detail(api.library, edit["id"])["can_undo"]
+    undo(api, newest)
+    undo(api, edit)
+    assert read(api) == before
+
+
+@pytest.mark.parametrize("kind", ["photo", "csv", "review", "related"])
+def test_untracked_change_stops_undo(library, kind):
+    api = library
+    api.update_card(A, {"player": "Sam Jones"})
+    edit = latest(api)
+    columns, rows = app.read_catalogue(api.library)
+    if kind == "photo":
+        (api.library / rows[0]["front_file"]).write_bytes(b"updated")
+    elif kind == "review":
+        catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, A, {"pulled": True}))
+    else:
+        if kind == "csv":
+            rows[0].update(price_psa9="19")
+        else:
+            rows[1].update(same_as=A, duplicate="rescan")
+        app.write_catalogue(api.library, columns, rows)
+    with pytest.raises(app.ApiError, match="changed"):
+        undo(api, edit)
+    assert read(api)[A]["player"] == "SAM JONES"
+
+
+def test_recover_deleted_card_including_both_faces_originals_drafts_and_links_from_backup(library, tmp_path):
+    api = library
+    stage(api, C)
+    columns, rows = app.read_catalogue(api.library)
+    rows[1].update(same_as=C, duplicate="copy")
+    app.write_catalogue(api.library, columns, rows)
+    original, draft = read(api), identity_drafts.records(api.library)
+    capture.keep_original(api.library, original[C]["front_file"])
+    files = {str(p.relative_to(api.library)): p.read_bytes() for p in api.library.rglob("*.jpg")}
+    api.delete_card(C)
+    assert C not in read(api) and C not in identity_drafts.records(api.library)
+    assert not (api.library / original[C]["back_file"]).exists()
+    assert capture._next_position(api.library, "box", list(read(api).values())) == 4
+    entry = activity.history(api.library, deleted=True)["items"][0]
+    assert entry["card_id"] == C
+    copy = tmp_path / "backup"
+    copy.mkdir()
+    backup.back_up(api.library, copy)
+    copy = copy / api.library.name
+    restored = app.CardApp(copy)
+    assert undo(restored, entry)["restored"]
+    assert read(restored) == original and list(read(restored)) == [A, B, C]
+    assert identity_drafts.records(copy) == draft
+    assert {str(p.relative_to(copy)): p.read_bytes() for p in copy.rglob("*.jpg")} == files
+    assert not activity.history(copy, deleted=True)["items"]
+
+
+def test_recovery_never_overwrites_new_scan(library):
+    api = library
+    front = api.library / read(api)[A]["front_file"]
+    api.delete_card(A)
+    front.write_bytes(b"new")
+    with pytest.raises(app.ApiError, match="changed"):
+        undo(api, latest(api))
+    assert front.read_bytes() == b"new" and A not in read(api)
+
+
+def test_rotate_swap_and_failed_commit_restore_exact_bytes(library, monkeypatch):
+    api = library
+    row = read(api)[A]
+    paths = [api.library / row[key] for key in ("front_file", "back_file")]
+    original = [path.read_bytes() for path in paths]
+    with monkeypatch.context() as patch:
+        patch.setattr(activity, "_event", lambda *a, **k: (_ for _ in ()).throw(OSError("full")))
+        with pytest.raises(OSError, match="full"):
+            api.rotate_card(A, "front", 90)
+    assert [path.read_bytes() for path in paths] == original
+    assert not activity.history(api.library)["items"]
+    api.rotate_card(A, "front", 90)
+    rotation = latest(api)
+    changed = [path.read_bytes() for path in paths]
+    assert changed[0] != original[0]
+    api.swap_card(A)
+    assert [path.read_bytes() for path in paths] == changed[::-1]
+    undo(api, latest(api))
+    assert [path.read_bytes() for path in paths] == changed
+    undo(api, rotation)
+    assert [path.read_bytes() for path in paths] == original and read(api)[A] == row
+
+
+def test_startup_finishes_interrupted_filesystem_rollback(library):
+    api = library
+    path = read(api)[A]["front_file"]
+    data = (api.library / path).read_bytes()
+
+    def interrupt(db):
+        saved = activity._images(api.library, [path], db)
+        db.execute("INSERT INTO image_recovery VALUES (1,?)", (json.dumps(saved),))
+
+    catalogue.commit_review(api.library, interrupt)
+    (api.library / path).unlink()
+    app.CardApp(api.library)
+    assert (api.library / path).read_bytes() == data
+    assert not catalogue.review_data(api.library, "SELECT * FROM image_recovery")
+
+
+@pytest.mark.parametrize("decision", ["link", "separate"])
+def test_reversing_rescan_decisions_restores_pending_comparison(library, decision):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    code = rows[0]["card_code"]
+    rows[1].update(CARD, card_code=code, second_look="review", rescan_reason="check")
+    app.write_catalogue(api.library, columns, rows)
+    before = read(api)
+    result = rescan_center.resolve(api, dict(card_id=B, stamp="today", decision=decision, target_id=A,
+                                             target_stamp="today", code=code))
+    edit = latest(api)
+    assert read(api)[B]["duplicate"] == ("rescan" if decision == "link" else "copy")
+    undo(api, edit)
+    assert read(api) == before
+    if decision == "link":
+        run = measurement_review.history(api.library, result["run_id"])
+        assert not run["pending"] and not run["saved"]
+
+
+def test_competing_devices_only_one_undo_and_no_half_applied_bulk_change(library):
+    api = library
+    api.set_triage({"card_ids": [A, B], "triage": "submit"})
+    edit = latest(api)
+    api.update_card(B, {"note": "newer"})
+    with pytest.raises(app.ApiError):
+        undo(api, edit)
+    assert read(api)[A]["triage"] == "submit"
+    undo(api, latest(api))
+    devices = [api, app.CardApp(api.library)]
+    results = []
+
+    def revert(device):
+        try:
+            undo(device, edit)
+            results.append("done")
+        except app.ApiError as error:
+            results.append(error.status)
+
+    threads = [threading.Thread(target=revert, args=(device,)) for device in devices]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(map(str, results)) == ["409", "done"]
+    assert "triage" not in read(api)[A] and "triage" not in read(api)[B]
+
+
+def test_history_paging_filter_and_before_after_for_guide_prices(library):
+    api = library
+    for i in range(4):
+        api.update_card(A if i % 2 else C, {"note": str(i)})
+    api.update_card(A, {"price_ungraded": "15.00"})
+    prices.price_library(api.library, redo=True)
+    update = latest(api)
+    assert update["kind"] == "prices" and read(api)[A]["price_ungraded"] == "2.50"
+    page = activity.history(api.library, limit=2)
+    assert page["more"] and len(page["items"]) == 2
+    cursor = page["items"][-1]["seq"]
+    assert all(r["seq"] < cursor for r in activity.history(api.library, before=cursor)["items"])
+    assert len(activity.history(api.library, card_id=C)["items"]) == 2
+    undo(api, update)
+    assert read(api)[A]["price_ungraded"] == "15.00"

@@ -1,0 +1,427 @@
+"""Per-library activity and recovery. The client only chooses a server-issued event id.
+
+Hold the catalogue lock through a change. Save the field deltas, previous review decisions
+and exact postconditions in the same transaction as the new rows. Photos are kept once by
+content hash in cards.db, including in backups. A short-lived write-ahead record covers the
+gap between changing the image files and committing SQLite.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+import tempfile
+import uuid
+from http import HTTPStatus
+from pathlib import Path
+
+from card_grading import catalogue, identity_drafts
+from card_grading.app_settings import APP_COLUMNS, ApiError, read_catalogue
+
+CONFLICT = "This card or its scans changed. Refresh Activity and undo the newer change first."
+PAGE_SIZE = 25
+SUMMARY = "a.seq, a.id, a.created, a.kind, a.title, a.card_id, a.player, a.quantity, a.run_id, a.undone_by"
+REVIEWS = ("identity_reviews", "rescan_queue")
+INTERNAL = {"fingerprint", "measurement_revision", "measured_sites", "feed_edge_ceilings", "rescan_step",
+            "rescan_run", "rescan_sites", "rescan_stamp", "card_id"}
+ORDER = ("player", "year", "brand", "card_number", "price_ungraded", "value", "own_grade", "scan_grade",
+         "duplicate", "same_as", "triage", "note", "status", "identify_note", "price_note")
+LABELS = {"brand": "Maker", "card_number": "Number", "price_ungraded": "Ungraded price", "value": "My value",
+          "own_grade": "My grade", "same_as": "Linked card", "duplicate": "Copy decision", "read_by": "Read by",
+          "identify_note": "Identification note", "kept_apart": "Set aside", "price_product": "Price source",
+          "scan_grade": "Scan limit", "ai_grade": "AI estimate", "second_look": "Rescan review"}
+for _grade in range(6, 11):
+    LABELS["price_psa" + str(_grade)] = f"PSA {_grade} price"
+
+
+def _sparse(row: dict) -> dict:
+    # The catalogue adds empty columns to all rows on first use. That isn't an edit.
+    return {k: str(v) for k, v in row.items() if k and v is not None and v != ""}
+
+
+def _hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def version(row: dict) -> str:
+    return _hash(_sparse(row))
+
+
+def check_version(row: dict, shown) -> None:
+    if shown is not None and shown != version(row):
+        raise ApiError("This card changed on another device. Refresh before saving.", HTTPStatus.CONFLICT)
+
+
+def image_paths(rows: list[dict], sides=("front", "back")) -> set[str]:
+    paths = set()
+    for row in rows:
+        for side in sides:
+            rel = row.get(side + "_file")
+            if rel:
+                try:
+                    original = Path("originals") / Path(rel).relative_to("images")
+                except ValueError as error:
+                    raise ApiError("Only images inside the library can be changed.") from error
+                paths.update((rel, str(original)))
+    return paths
+
+
+def _path(library: Path, rel: str) -> Path:
+    root = library.resolve()
+    name = Path(rel)
+    path = root / name
+    if (not name.parts or name.parts[0] not in ("images", "originals") or ".." in name.parts
+            or name.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff", ".png", ".webp", ".bmp")
+            or path.resolve() != path or (path.exists() and not path.is_file())):
+        raise ApiError("This image is outside the library or cannot be safely replaced.")
+    return path
+
+
+def _images(library: Path, paths, db=None) -> dict:
+    result = {}
+    for rel in paths:
+        path = _path(library, rel)
+        if not path.exists():
+            result[rel] = ""
+            continue
+        data = path.read_bytes()
+        key = hashlib.sha256(data).hexdigest()
+        if db is not None:
+            db.execute("INSERT OR IGNORE INTO activity_images VALUES (?, ?)", (key, data))
+        result[rel] = key
+    return result
+
+
+def write_image(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _restore(library: Path, images: dict) -> None:
+    for rel, digest in images.items():
+        path = _path(library, rel)
+        if not digest:
+            path.unlink(missing_ok=True)
+            continue
+        saved = catalogue.review_data(library, "SELECT body FROM activity_images WHERE digest=?", (digest,))
+        if not saved or hashlib.sha256(saved[0][0]).hexdigest() != digest:
+            raise ApiError("The saved scan is missing or damaged. Restore the library backup.", HTTPStatus.CONFLICT)
+        if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            write_image(path, saved[0][0])
+
+
+def recover(library: Path) -> None:
+    """Called under the library lock on startup and after an interrupted media change."""
+    pending = catalogue.review_data(library, "SELECT files FROM image_recovery")
+    if pending:
+        _restore(library, json.loads(pending[0][0]))
+        catalogue.commit_review(library, lambda db: db.execute("DELETE FROM image_recovery"))
+
+
+@contextlib.contextmanager
+def media(library: Path, paths):
+    """Save durable originals before touching either side. Clear recovery only at commit."""
+    if not paths:
+        yield {}
+        return
+    recover(library)
+    saved = {}
+
+    def begin(db):
+        saved.update(_images(library, sorted(paths), db))
+        db.execute("INSERT INTO image_recovery VALUES (1, ?)", (json.dumps(saved),))
+
+    catalogue.commit_review(library, begin)
+    try:
+        yield saved
+    finally:
+        # Also handles an early return and a failed CSV export *after* a successful commit.
+        recover(library)
+
+
+def _metadata(db, ids) -> dict:
+    records = {}
+    for table in REVIEWS:
+        for cid, raw in db.execute(f"SELECT card_id, record FROM {table}"):
+            if cid in ids:
+                records.setdefault(cid, {})[table] = raw
+    return records
+
+
+def _links(rows) -> dict:
+    refs = {}
+    for r in rows:
+        for field in ("same_as", "rescan_target"):
+            if r.get(field):
+                refs.setdefault(r[field], []).append([field, r["card_id"]])
+    return refs
+
+
+def _guard(library, row, records, links) -> str:
+    return _hash([_sparse(row), identity_drafts.signature(library, row) if row else "", records, sorted(links)])
+
+
+def _event(db, event_id, kind, title, ids, first, player, payload, run_id=""):
+    created = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    cursor = db.execute("INSERT INTO activity (id,created,kind,title,card_id,player,quantity,run_id,payload) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)", (event_id, created, kind, title, first, player, len(ids),
+                                                       run_id, json.dumps(payload, separators=(",", ":"))))
+    db.executemany("INSERT INTO activity_cards VALUES (?,?)", [(cursor.lastrowid, cid) for cid in ids])
+
+
+def added(library: Path, rows: list[dict]) -> None:
+    """A receipt for a load. Removing a particular capture is always a separate, recoverable edit."""
+    if not rows:
+        return
+    ids = [r["card_id"] for r in rows]
+    first = rows[0]
+    catalogue.commit_review(library, lambda db: _event(db, uuid.uuid4().hex, "add",
+                            f"Added to {first.get('batch') or 'library'}", ids, ids[0], first.get("player") or "",
+                            {"ids": ids}))
+
+
+def commit(library: Path, title: str, update=None, *, review=None, subjects=(), kind="edit", focus="",
+           images=None, run_id="") -> str:
+    """Record only actual changes, including secondary copy links and derived prices.
+
+    The review callback runs while the old catalogue is still visible in the same transaction.
+    Metadata-only decisions do not rewrite the CSV. A measurement run keeps its existing undo UI.
+    """
+    event_id = uuid.uuid4().hex
+    result = ""
+    if update is not None:
+        columns, rows = update
+        update = (list(dict.fromkeys([*columns, *APP_COLUMNS])), rows)
+
+    def save(db):
+        nonlocal result
+        old = {cid: json.loads(raw) for cid, raw in db.execute("SELECT card_id,data_json FROM cards ORDER BY seq")}
+        new = {r["card_id"]: r for r in rows} if update is not None else old
+        ids = set(subjects)
+        deltas = {}
+        if update is not None:
+            for cid in old.keys() | new.keys():
+                a, b = _sparse(old.get(cid, {})), _sparse(new.get(cid, {}))
+                if a != b:
+                    deltas[cid] = {k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys())
+                                   if a.get(k) != b.get(k)}
+                    ids.add(cid)
+        before = _metadata(db, ids)
+        if review:
+            review(db)
+        after = _metadata(db, ids) if review else before
+        photos = _images(library, images) if images else {}
+        if images:
+            db.execute("DELETE FROM image_recovery")
+        if not deltas and before == after and (images or {}) == photos and not run_id:
+            return
+        links = _links(new.values())
+        cards = {}
+        for cid in sorted(ids):
+            item = {"values": deltas.get(cid, {}),
+                    "expected": _guard(library, new.get(cid, {}), after.get(cid, {}), links.get(cid, []))}
+            if before.get(cid) != after.get(cid):
+                item["review"] = before.get(cid, {})
+                item["new_review"] = after.get(cid, {})
+            if cid not in new and cid in old:
+                order = list(old)
+                item["index"] = i = order.index(cid)
+                item["previous"] = order[i - 1] if i else ""
+                item["next"] = order[i + 1] if i + 1 < len(order) else ""
+            cards[cid] = item
+        first = focus if focus in ids else next(iter(cards), "")
+        player = (new.get(first) or {}).get("player") or (old.get(first) or {}).get("player") or ""
+        payload = {"cards": cards, "originals": images or {}, "images": photos}
+        if kind == "link":
+            payload["run"] = _run_hash(db, run_id)
+        _event(db, event_id, kind, title, cards, first, player, payload, run_id)
+        result = event_id
+
+    catalogue.commit_review(library, save, update)
+    return result
+
+
+def _run_hash(db, run_id):
+    return _hash(db.execute("SELECT summary,changes FROM measurement_runs WHERE id=?", (run_id,)).fetchone())
+
+
+def _summary(row) -> dict:
+    seq, key, created, kind, title, cid, player, count, run, undone, newer = row
+    reason = ("Restored" if kind == "delete" else "Undone") if undone else (
+        "View the cards" if kind == "add" else "Reversed" if kind == "undo" else
+        "Measurement history" if kind == "measure" else "Newer changes" if newer else "")
+    return dict(seq=seq, id=key, created=created, kind=kind, title=title, card_id=cid, player=player, count=count,
+                run_id=run, can_undo=not reason, status=reason)
+
+
+# An older action can become available again once the intervening edits have been undone.
+_NEWER = """EXISTS (SELECT 1 FROM activity_cards AS c
+             JOIN activity_cards later ON later.card_id=c.card_id AND later.seq>c.seq
+             JOIN activity AS b ON b.seq=later.seq
+             WHERE c.seq=a.seq AND b.undone_by='' AND b.kind NOT IN ('undo','add','measure'))"""
+
+
+def history(library: Path, *, before="", card_id="", deleted=False, limit=PAGE_SIZE) -> dict:
+    args, where = [], []
+    if before:
+        if not str(before).isdigit() or len(str(before)) > 18:
+            raise ApiError("Choose a valid activity page.")
+        args.append(int(before))
+        where.append("a.seq < ?")
+    if card_id:
+        args.append(card_id)
+        where.append("a.seq IN (SELECT seq FROM activity_cards WHERE card_id=?)")
+    if deleted:
+        where.append("a.kind='delete' AND a.undone_by=''")
+    clause = " WHERE " + " AND ".join(where) if where else ""
+    rows = catalogue.review_data(library, f"SELECT {SUMMARY},{_NEWER} FROM activity a{clause} "
+                                  "ORDER BY a.seq DESC LIMIT ?", (*args, limit + 1))
+    return {"items": [_summary(row) for row in rows[:limit]], "more": len(rows) > limit}
+
+
+def recent(library: Path) -> dict:
+    totals = catalogue.review_data(library, "SELECT COALESCE(MAX(seq),0), COALESCE(SUM(CASE WHEN kind='add' "
+                                   "THEN quantity ELSE 0 END),0) FROM activity")
+    cursor, count = totals[0] if totals else (0, 0)
+    return {"cursor": cursor, "added": count, "items": history(library, limit=3)["items"]}
+
+
+def _load(library: Path, event_id: str) -> tuple[dict, dict]:
+    if not isinstance(event_id, str):
+        raise ApiError("Select a change from Activity.")
+    rows = catalogue.review_data(library, f"SELECT {SUMMARY},{_NEWER},a.payload FROM activity a WHERE a.id=?",
+                                 (event_id,))
+    if not rows:
+        raise ApiError("This change is no longer in this library.", HTTPStatus.NOT_FOUND)
+    return _summary(rows[0][:-1]), json.loads(rows[0][-1])
+
+
+def _review_labels(record: dict) -> dict:
+    labels = {}
+    if raw := record.get("identity_reviews"):
+        draft = json.loads(raw)
+        labels["review"] = ("Confirmed" if draft.get("confirmed") else "Later" if draft.get("later")
+                            else "Suggested" if draft.get("suggestions") else "Check details")
+        reading = draft.get("reading") or {}
+        for face in ("front", "back"):
+            if name := reading.get("read_" + face):
+                labels[face + "_reading"] = name
+    if raw := record.get("rescan_queue"):
+        request = json.loads(raw)
+        labels["location"] = "Pulled" if request.get("pulled") else "In box"
+        labels["rescan_reason"] = request.get("reason") or ""
+    return labels
+
+
+def _differences(cid, item, payload):
+    values = dict(item["values"])
+    if "review" in item:
+        a, b = _review_labels(item["review"]), _review_labels(item["new_review"])
+        values.update({k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)})
+    if "index" not in item:
+        for path, digest in payload.get("images", {}).items():
+            if (path.startswith("images/") and payload["originals"][path] != digest
+                    and Path(path).stem.startswith(cid + "_")):
+                side = Path(path).stem[len(cid) + 1:]
+                values[side + "_scan"] = ["Previous image" if payload["originals"][path] else "", "New image"]
+    return [{"field": k, "label": LABELS.get(k, k.replace("_", " ").capitalize()),
+             "before": values[k][0], "after": values[k][1]}
+            for k in sorted(values, key=lambda k: ORDER.index(k) if k in ORDER else len(ORDER)) if k not in INTERNAL]
+
+
+def detail(library: Path, event_id: str) -> dict:
+    entry, payload = _load(library, event_id)
+    if "reverses" in payload:
+        _, payload = _load(library, payload["reverses"])
+    cards = [{"card_id": cid, "changes": _differences(cid, item, payload)}
+             for cid, item in payload.get("cards", {}).items()]
+    if entry["kind"] == "undo":
+        for card in cards:
+            for change in card["changes"]:
+                change["before"], change["after"] = change["after"], change["before"]
+    if entry["kind"] == "add":
+        cards = [{"card_id": cid, "changes": []} for cid in payload["ids"]]
+    return entry | {"cards": cards}
+
+
+def _restore_review(db, cid, records):
+    for table in REVIEWS:
+        if table in records:
+            db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?)", (cid, records[table]))
+        else:
+            db.execute(f"DELETE FROM {table} WHERE card_id=?", (cid,))
+
+
+def undo(app, options: dict) -> dict:
+    """Restore the whole decision or refuse. Never accept replacement values from a client."""
+    with app.lock:
+        app._require_idle_writer()
+        library = app.library
+        columns, rows = read_catalogue(library)
+        event, saved = _load(library, options.get("id"))
+        if not event["can_undo"]:
+            raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        cards = saved["cards"]
+        current, links = {r["card_id"]: r for r in rows}, _links(rows)
+        files = _images(library, saved["images"])
+        # Incremental backups can retain an exact original from before deletion.
+        if any(digest != saved["images"][rel] and
+               (event["kind"] != "delete" or digest != saved["originals"][rel]) for rel, digest in files.items()):
+            raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        checks = {}
+        catalogue.commit_review(library, lambda db: checks.update(_metadata(db, cards)))
+        for cid, change in cards.items():
+            row = current.get(cid, {})
+            if (("index" in change) == bool(row)
+                    or _guard(library, row, checks.get(cid, {}), links.get(cid, [])) != change["expected"]):
+                raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        for cid, change in cards.items():
+            row = current.get(cid, {})
+            row.update({key: values[0] for key, values in change["values"].items()})
+            if "index" in change:
+                order = list(current)
+                index = (order.index(change["next"]) if change["next"] in current else
+                         order.index(change["previous"]) + 1 if change["previous"] in current else change["index"])
+                rows.insert(index, row)
+        undo_id = uuid.uuid4().hex
+        restored = event["kind"] == "delete"
+
+        def save(db):
+            if event["kind"] == "link":
+                run_id = event["run_id"]
+                if _run_hash(db, run_id) != saved["run"]:
+                    raise ApiError("This measurement review changed. Check Measurement history.", HTTPStatus.CONFLICT)
+                # Old measurement proposals cannot be applied after the physical link is gone.
+                from card_grading import measurement_review
+                run = measurement_review._load(library, run_id)
+                for item in run["changes"]:
+                    item["state"] = "undone" if item["state"] == "saved" else "dismissed"
+                measurement_review._store(run, db)
+            for cid, change in cards.items():
+                if "review" in change:
+                    _restore_review(db, cid, change["review"])
+            db.execute("UPDATE activity SET undone_by=? WHERE id=?", (undo_id, event["id"]))
+            if saved["images"]:
+                db.execute("DELETE FROM image_recovery")
+            _event(db, undo_id, "undo", "Restored card" if restored else "Undid · " + event["title"],
+                   cards, event["card_id"], event["player"], {"reverses": event["id"]})
+
+        with media(library, saved["images"]):
+            _restore(library, saved["originals"])
+            update = (columns, rows) if any(c["values"] for c in cards.values()) else None
+            catalogue.commit_review(library, save, update)
+        if saved["images"]:
+            with app._thumbnails_lock:
+                app._thumbnails.clear()
+        return {"id": undo_id, "card_id": event["card_id"], "restored": restored}

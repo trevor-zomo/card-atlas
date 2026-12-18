@@ -20,7 +20,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from card_grading import calibration, grader, guided, identify, identity_review, measurement_review, rescan_center
+from card_grading import (
+    activity,
+    calibration,
+    grader,
+    guided,
+    identify,
+    identity_review,
+    measurement_review,
+    rescan_center,
+)
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
     DEFAULT_PORT,
@@ -69,6 +78,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
     posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+             "/api/activity/undo": lambda options: activity.undo(app, options),
              "/api/rescans/pull": lambda options: rescan_center.pull(app, options),
              "/api/rescans/session": lambda options: guided.update(app, options),
              "/api/rescans/match": lambda options: rescan_center.resolve(app, options),
@@ -202,6 +212,14 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
                     self._json(app.state())
+                elif url.path == "/api/activity":
+                    args = urllib.parse.parse_qs(url.query)
+                    if "id" in args:
+                        self._json(activity.detail(app.library, args["id"][0]))
+                    else:
+                        self._json(activity.history(app.library, before=args.get("before", [""])[0],
+                                                    card_id=args.get("card_id", [""])[0],
+                                                    deleted=args.get("deleted", [""])[0] == "1"))
                 elif url.path == "/api/rescans/alignment":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(rescan_center.alignment(app, args.get("card_id", [""])[0],
@@ -311,7 +329,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif card and card.group(2) == "/device_read":
                     self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/delete":
-                    self._json(app.delete_card(urllib.parse.unquote(card.group(1))))
+                    self._json(app.delete_card(urllib.parse.unquote(card.group(1)), body.get("_version")))
                 elif card and card.group(2) == "/rotate":
                     self._json(app.rotate_card(urllib.parse.unquote(card.group(1)), body.get("side"),
                                                int(body.get("degrees") or 0)))

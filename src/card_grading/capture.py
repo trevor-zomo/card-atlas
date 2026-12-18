@@ -844,6 +844,10 @@ def _next_position(library: Path, batch: str, rows: list[dict]) -> int:
         if row.get("batch") == batch and str(row.get("position") or "").strip().isdigit():
             taken.append(int(row["position"]))
     name = re.compile(re.escape(batch) + r"-(\d+)_", re.IGNORECASE)
+    # A deleted scan may be restored to its original position, even after the next load.
+    reserved = catalogue_store.review_data(library, "SELECT card_id FROM activity "
+                                            "WHERE kind='delete' AND undone_by=''")
+    taken.extend(int(m.group(1)) for (cid,) in reserved if (m := name.fullmatch(cid + "_")))
     for folder in ("images", ORIGINALS_DIR):
         if (library / folder / batch).is_dir():
             taken += [int(match.group(1)) for path in (library / folder / batch).iterdir()

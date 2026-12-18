@@ -12,6 +12,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 from card_grading import (
+    activity,
     backup,
     calibration,
     capture,
@@ -123,6 +124,8 @@ class PipelineMixin:
             raise ApiError("No cards were scanned")
         batch = rows[0]["batch"]   # as the library spells it, which may not be how it was typed
         job.card_ids = [row["card_id"] for row in rows]
+        with self.lock:
+            activity.added(self.library, rows)
         to_review = sum(row["status"] == capture.STATUS_REVIEW for row in rows)
         fronts_only = sum(row.get("note") == "no back image" for row in rows)
         look_alikes = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)

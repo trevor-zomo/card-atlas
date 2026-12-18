@@ -73,6 +73,32 @@ CREATE TABLE IF NOT EXISTS identity_reviews (
     card_id TEXT PRIMARY KEY,
     record TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS activity (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT UNIQUE NOT NULL,
+    created TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    player TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    undone_by TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS activity_cards (
+    seq INTEGER NOT NULL,
+    card_id TEXT NOT NULL,
+    PRIMARY KEY (card_id, seq)
+);
+CREATE TABLE IF NOT EXISTS activity_images (
+    digest TEXT PRIMARY KEY,
+    body BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS image_recovery (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    files TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cards (
     seq INTEGER PRIMARY KEY,
     card_id TEXT NOT NULL DEFAULT '',

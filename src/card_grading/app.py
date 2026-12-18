@@ -28,6 +28,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from card_grading import (
+    activity,
     assess,
     backup,
     capture,
@@ -163,6 +164,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self._closed = threading.Event()
         self._watcher: threading.Thread | None = None
         self.lock = LibraryLock(library)
+        if (library / catalogue.CATALOGUE_DB_FILE).exists():
+            with self.lock:
+                activity.recover(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
         self._reader_monitor = _EndpointMonitor({"url": "", "model": ""})
@@ -296,6 +300,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         records = measurement_review.queue_records(self.library)
         return {
             "library": str(self.library.resolve()),
+            "activity": activity.recent(self.library),
             "cards": cards,
             "rescan_center": rescan_center.center(rows, cards, records),
             "guided_rescans": True,

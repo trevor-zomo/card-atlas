@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import catalogue, defect_evidence, duplicates, identify, match_evidence, measurement_review
+from card_grading import activity, defect_evidence, duplicates, identify, match_evidence, measurement_review
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
@@ -214,7 +214,7 @@ def resolve(app, options: dict) -> dict:
                 remeasure_groups(app.library, rows, detached)
             if row.get("same_as"):
                 row["duplicate"] = duplicates.COPY
-            write_catalogue(app.library, columns, rows)
+            activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid)
             return {"card_id": cid, "linked": False}
         if decision != "link":
             raise ApiError("Choose the same physical card or keep the scans separate.")
@@ -248,7 +248,8 @@ def pull(app, options: dict) -> dict:
         if not row or options.get("stamp") != (row.get("scanned_at") or ""):
             raise ApiError("The card changed. Refresh the list.", HTTPStatus.CONFLICT)
         existing = pull_record(app.library, row, pulled)
-        catalogue.commit_review(app.library, lambda db: measurement_review.save_record(db, cid, existing))
+        activity.commit(app.library, "Pulled card" if pulled else "Returned card to box", subjects=[cid],
+                        review=lambda db: measurement_review.save_record(db, cid, existing))
     return {"card_id": cid, "pulled": pulled}
 
 

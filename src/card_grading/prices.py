@@ -43,7 +43,7 @@ import re
 from pathlib import Path
 
 from card_grading import identity_drafts, pricedb
-from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue, write_catalogue
+from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words
 
 PRICE_FIELDS = pricedb.PRICE_FIELDS
@@ -506,8 +506,8 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None) -> t
         if uncovered:
             say(f"The price guide ({GUIDE_FILE}) does not cover: {', '.join(sorted(uncovered))}")
         if rows != before:
-            write_catalogue(catalogue_path, columns + [column for column in PRICE_COLUMNS if column not in columns],
-                            rows)
+            from card_grading import activity
+            activity.commit(library, "Updated prices", (columns + list(PRICE_COLUMNS), rows), kind="prices")
     return len(looked_up), len(found)
 
 
