@@ -79,10 +79,12 @@ def _glare(rgb: np.ndarray) -> bool:
                 or x + width > 0.965 * w or y + height > 0.965 * h):
             continue
         patch = (labels == i).astype(np.uint8)
-        # Printed uniforms, autographs and team logos contain holes and irregular
-        # outlines. A clipped highlight or sleeve streak is usually solid.
+        # Uniforms and logos often have holes or taper to a point. Check the
+        # rotated bounds so a thin diagonal reflection can still fill its box.
         outline = cv2.findNonZero(patch)
-        if area < cv2.contourArea(cv2.convexHull(outline)) * 0.84:
+        hull = cv2.convexHull(outline)
+        _, (length, breadth), _ = cv2.minAreaRect(hull)
+        if area < 0.84 * cv2.contourArea(hull) or area < 0.70 * (length + 1) * (breadth + 1):
             continue
         ring = cv2.dilate(patch, np.ones((13, 13), np.uint8)) > patch
         if ring.any() and np.median(rgb[ring]) < 206:

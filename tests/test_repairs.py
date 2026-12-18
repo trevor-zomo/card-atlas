@@ -340,6 +340,18 @@ def test_preview_checks_photos_without_saving_and_distinguishes_art_from_glare(l
             quality.check(api, {"cards": bad})
 
 
+def test_glare_check_ignores_tapered_uniform_but_catches_diagonal_reflection(library):
+    def codes(outline):
+        image = card(9)
+        ImageDraw.Draw(image).polygon(outline, fill="white")
+        result = quality.check(library, {"cards": [dict(front=encoded(image))]})
+        return {i["code"] for i in result["items"][0]["issues"]}
+
+    # Both are solid white regions on dark print. A sleeve tapers toward the elbow.
+    assert "glare" not in codes([(86, 250), (220, 160), (304, 219), (106, 281)])
+    assert "glare" in codes([(110, 110), (270, 270), (285, 255), (125, 95)])
+
+
 def test_disputed_pair_is_a_duplicate_but_never_a_reference_for_another_back(library):
     api = library
     actual = rows(api)

@@ -113,6 +113,35 @@ enum LocalCaptureQuality {
         return false
     }
 
+    /// A light reflected in a sleeve can be almost a solid rectangle along its
+    /// long axis even when it covers very little of the upright bounding box.
+    private static func isDiagonalStreak(_ component: [Int], width: Int) -> Bool {
+        var sx = 0.0, sy = 0.0, xx = 0.0, yy = 0.0, xy = 0.0
+        for i in component {
+            let x = Double(i % width), y = Double(i / width)
+            sx += x
+            sy += y
+            xx += x * x
+            yy += y * y
+            xy += x * y
+        }
+        let count = Double(component.count)
+        // Project onto the principal axes of the bright pixels.
+        let angle = 0.5 * atan2(2 * (xy - sx * sy / count), xx - yy - (sx * sx - sy * sy) / count)
+        let c = cos(angle), s = sin(angle)
+        var x0 = Double.infinity, x1 = -Double.infinity, y0 = Double.infinity, y1 = -Double.infinity
+        for i in component {
+            let x = Double(i % width), y = Double(i / width)
+            let u = c * x + s * y, v = c * y - s * x
+            x0 = min(x0, u)
+            x1 = max(x1, u)
+            y0 = min(y0, v)
+            y1 = max(y1, v)
+        }
+        let length = x1 - x0 + 1, breadth = y1 - y0 + 1
+        return length >= 2 * breadth && count >= 0.70 * length * breadth
+    }
+
     /// Test entire highlights. A white patch inside a printed statistics table or jersey
     /// can look solid locally while the larger shape contains text, holes and dark outlines.
     private static func highlight(_ bright: inout [Bool], _ p: [UInt8], width w: Int, height h: Int) -> Bool {
@@ -138,7 +167,8 @@ enum LocalCaptureQuality {
             }
             guard component.count * 1000 >= 15 * w * h,
                   x0 > w/28, w-x1 > w/28, y0 > h/28, h-y1 > h/28,
-                  component.count * 100 > 68 * (x1-x0+1) * (y1-y0+1) else { continue }
+                  component.count * 100 >= 70 * (x1-x0+1) * (y1-y0+1) ||
+                    isDiagonalStreak(component, width: w) else { continue }
             var left = [Int](repeating: w, count: h), right = [Int](repeating: 0, count: h)
             for index in component {
                 let y = index/w, x = index%w

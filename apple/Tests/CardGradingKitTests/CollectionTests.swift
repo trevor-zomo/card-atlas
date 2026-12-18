@@ -144,6 +144,18 @@ struct CollectionTests {
                 }
             }
         }
+        if style == "reflection" || style == "shirt" {
+            context.setFillColor(gray: 1, alpha: 1)
+            context.translateBy(x: 150, y: 210)
+            context.rotate(by: .pi / 5)
+            if style == "reflection" {
+                context.fill(CGRect(x: -110, y: -8, width: 220, height: 16))
+            } else {
+                context.addLines(between: [CGPoint(x: -85, y: -35), CGPoint(x: 85, y: -10),
+                                           CGPoint(x: 85, y: 10), CGPoint(x: -85, y: 35)])
+                context.fillPath()
+            }
+        }
         if style == "corner" {
             context.setFillColor(gray: 1, alpha: 1)
             context.fill(CGRect(x: 0, y: 0, width: 22, height: 22))
@@ -153,6 +165,13 @@ struct CollectionTests {
         CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
         #expect(CGImageDestinationFinalize(dest))
         return data as Data
+    }
+
+    @Test("Offline glare checks detect diagonal reflections and ignore a tapered uniform")
+    func diagonalGlare() throws {
+        let card = try CapturedCard(front: image("shirt"), back: image("reflection"))
+        let issues = LocalCaptureQuality.report([card], secondLook: false).items[0].issues
+        #expect(issues.filter { $0.code == "glare" }.map(\.side) == ["back"])
     }
 
     @Test("Offline warnings distinguish printed statistics from glare and never remove cards")
