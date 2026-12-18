@@ -95,6 +95,19 @@ def test_evidence_stale_writes_frozen_prediction_and_corrections(api):
     assert len(snapshot["hashes"]) == 2
 
 
+def test_no_return_after_scan_replacement_even_on_refreshed_form(api):
+    v = submit(api)
+    view = api.update_card("c0", {"note": "Mailed"})
+    assert view["specimen_id"] == v["specimen_id"] and view["grading_status"] == "submitted"
+    photo = api.library / "images/c0_front.jpg"
+    photo.write_bytes(b"a different card")
+    current = specimens.detail(api, "c0")
+    assert current["blocked"]
+    with pytest.raises(ApiError, match="original submission"):
+        specimens.record(api, returned(current))
+    assert specimens.record(api, returned(current, action="void"))["records"][0]["status"] == "voided"
+
+
 def test_scanner_reference_matches_only_confirmed_frozen_copy(api, tmp_path):
     import csv
     import hashlib

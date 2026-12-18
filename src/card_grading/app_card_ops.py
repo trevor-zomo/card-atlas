@@ -35,6 +35,7 @@ from card_grading import (
     scanner_bands,
     scans,
     severity,
+    specimens,
     texture,
 )
 from card_grading.app_cards import (
@@ -372,6 +373,7 @@ class CardOpsMixin:
     def _card_result(self, row: dict, rows: list[dict]) -> dict:
         """Keep the copy label and any protected findings when the UI replaces a single row."""
         view = card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+        specimens.enrich(self.library, rows, [view])
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows)
         return view
 

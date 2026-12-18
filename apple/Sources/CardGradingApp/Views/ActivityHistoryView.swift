@@ -340,7 +340,7 @@ private struct GradingHistoryPanel: View {
                 } else {
                     if !history.blocked.isEmpty { Text(history.blocked).font(.note) }
                     if history.latest?.status == "submitted" {
-                        if history.latest?.cardID == card.cardId {
+                        if history.latest?.cardID == card.cardId && history.blocked.isEmpty {
                             Button("Record returned grade") { begin(.returned) }.buttonStyle(.primary)
                         }
                     } else if history.blocked.isEmpty {

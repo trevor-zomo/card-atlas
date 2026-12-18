@@ -10,7 +10,7 @@ import uuid
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import activity, catalogue, duplicates, prices
+from card_grading import activity, capture, catalogue, duplicates, prices
 from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
 
 STALE = "This grading record changed. Reopen Card history before saving."
@@ -44,7 +44,8 @@ def registry(library, rows):
             db.executemany("INSERT OR IGNORE INTO capture_identities VALUES(?,?,?,?)",
                            [(cid, stamp, str(uuid.uuid4()), str(uuid.uuid4())) for cid, stamp in missing])
             keys.update(index(db.execute(query)))
-        catalogue.commit_review(library, add)
+        with capture.catalogue_lock(library):
+            catalogue.commit_review(library, add)
     lookup = {r["card_id"]: r for r in rows}
     result = {}
     for row in rows:
@@ -124,6 +125,14 @@ def _context(library, rows, cid):
         block = "Confirm the year, maker, number and player before recording a submission."
     elif len(hashes) != 2:
         block = "Both scans are needed to identify this copy."
+    else:
+        for cap, snapshot in catalogue.review_data(
+                library, "SELECT capture_id,snapshot FROM grading_submissions "
+                         "WHERE specimen_id=? AND result IS NULL AND voided_at IS NULL", (sid,)):
+            saved = json.loads(snapshot)
+            if (link["capture_id"] != cap or hashes != saved["hashes"]
+                    or any(saved[k] != (row.get(k) or "") for k in (*IDENTITY, "dpi"))):
+                block = "The scans or identification changed. Check the original submission before recording a grade."
     captures = [dict(card_id=i, capture_id=v["capture_id"]) for i, v in links.items() if v["specimen_id"] == sid]
     token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link],
                                       sort_keys=True).encode()).hexdigest()
@@ -170,6 +179,7 @@ def record(app, body):
     cid = _safe_card_id(body.get("card_id"))
     action = body.get("action")
     with app.lock:
+        app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
         row, hashes, info = _context(app.library, rows, cid)
         if info["version"] != body.get("version"):
@@ -208,9 +218,9 @@ def record(app, body):
             if cid != active["card_id"]:
                 raise ApiError("Open the original submitted scan to update this record.")
             if action == "return":
+                if info["blocked"]:
+                    raise ApiError(info["blocked"])
                 result = _result(body, active["submitted"])
-                if any(active[k] != row.get(k) for k in IDENTITY):
-                    raise ApiError("The card identification changed. Check the original submission first.")
 
                 def save(db):
                     key = "psa:" + result["certificate"].lstrip("0")

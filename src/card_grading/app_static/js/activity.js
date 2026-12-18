@@ -238,7 +238,7 @@ async function gradingPanel(host, card, version) {
     if (info.blocked) actions.append(centerText(info.blocked));
     if (info.original_card_id !== card.card_id)
       actions.append(centerButton("Original card history", () => openActivity(info.original_card_id)));
-    if (waiting && latest.card_id === card.card_id)
+    if (waiting && latest.card_id === card.card_id && !info.blocked)
       actions.append(centerButton("Record returned grade", () => edit("return"), "primary"));
     else if (!waiting && !info.blocked)
       actions.append(centerButton(latest ? "Record another submission" : "Record PSA submission",
