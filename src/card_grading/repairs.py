@@ -77,7 +77,7 @@ def _version(library, row, records) -> str:
 
 def _describe(app, row, records, places):
     draft = identity_drafts.current(app.library, row, records)
-    reading = draft.get("reading") or row
+    reading = identity_review._reading(row, draft)
     place, total = places[row["card_id"]]
     return {"card_id": row["card_id"], "place": place, "total": total,
             "version": _version(app.library, row, records), "manual": row.get("read_by") == identify.BY_HAND,
@@ -123,13 +123,46 @@ def detail(app, card_id, around="") -> dict:
         neighbors = [_describe(app, r, records, places) for r in load[start:end] if r is not row]
         images = {side: _image(_bytes(app.library, row, side)) for side in SIDES}
         issues = capture_quality.inspect_pair(app.library, images, {}, [], second=True)
+        # The original uncropped page can reveal problems lost when looking at the saved JPEG.
+        saved = capture_quality.recorded(row)
+        _merge_warnings(issues, saved)
         if capture.is_cut_off(row) and not any(i["code"] == "edge" for i in issues):
             issues.append(capture_quality.issue("edge", advice="Check the edge that entered the scanner first."))
         if focus["warning"]:
+            issues = [i for i in issues if i["code"] != "pair"]
             issues.append(capture_quality.issue("pair", advice=focus["warning"]))
         return {"card": focus, "neighbors": neighbors, "issues": issues,
+                "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
                 "previous": load[max(0, start - 3)]["card_id"] if start else "",
                 "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
+
+
+def _merge_warnings(issues, saved):
+    seen = {(i["code"], i["side"]) for i in issues}
+    for item in saved:
+        key = item["code"], item["side"]
+        if key not in seen and item["code"] in capture_quality.PHOTO_CHECKS:
+            issues.append(item)
+            seen.add(key)
+
+
+def dismiss_quality(app, options: dict) -> dict:
+    """Clear a reviewed photo reminder. Never resolve identity, missing sides or measurement evidence."""
+    with app.lock:
+        app._require_idle_writer()
+        columns, rows = read_catalogue(app.library)
+        cid = _safe_card_id(options.get("card_id"))
+        row = _original(rows, cid)
+        if options.get("version") != _version(app.library, row, identity_drafts.records(app.library)):
+            raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+        checks = capture_quality.recorded(row)
+        remaining = [{"code": i["code"], "side": i["side"]} for i in checks
+                     if i["code"] not in capture_quality.PHOTO_CHECKS]
+        if len(remaining) == len(checks):
+            raise ApiError("There are no photo reminders left on this card.", HTTPStatus.CONFLICT)
+        row["capture_checks"] = json.dumps(remaining) if remaining else ""
+        event = activity.commit(app.library, "Checked photo quality", (columns, rows), kind="repair", focus=cid)
+        return {"activity_id": event, "card_ids": [cid], "manual": [], "needs_read": [], "reviewed": True}
 
 
 @dataclass
@@ -188,8 +221,13 @@ def _prepare(app, options) -> Proposal:
         if images[side] is None:
             raise ApiError("This scan cannot be read. Choose a replacement photo.")
         issues = capture_quality.inspect_pair(app.library, images, {side: note}, known)
+        # If an advisory came from the original uncropped page, keep it with that face.
+        _merge_warnings(issues, (i for i in capture_quality.recorded(row) if i["side"] != side))
+        if len(selected) == 2:
+            other = next(r for r in selected if r is not row)
+            _merge_warnings(issues, (i for i in capture_quality.recorded(other) if i["side"] == side))
         evidence = _evidence(app.library, row, side, selected, records)
-        if _different_faces(evidence):
+        if _different_faces(evidence) and not any(i["code"] == "pair" for i in issues):
             issues.append(capture_quality.issue("pair", advice="The names still differ. Check the proposed pairing."))
         checks.append({"card_id": cid, "issues": issues})
         digest.update(hashlib.sha256(photos[cid][side]).digest())
@@ -236,6 +274,8 @@ def _read(app, options, proposal: Proposal) -> dict:
     online = None
     for row in proposal.rows:
         cid = row["card_id"]
+        if row.get("read_by") == identify.BY_HAND:
+            continue
         if cid in device:
             readings[cid] = ("Apple Vision", device[cid], (0, 0))
             continue
@@ -336,10 +376,10 @@ def apply(app, options) -> dict:
                     capture.keep_original(app.library, rel)
                 activity.write_image(activity._path(app.library, rel), proposal.pictures[cid][side])
                 _refresh(row, proposal, checked["issues"])
-                source, reading, angles = readings[cid]
                 if row.get("read_by") == identify.BY_HAND:
                     retained.append(cid)
                     continue
+                source, reading, angles = readings[cid]
                 if source == "Apple Vision":
                     draft = identity_review._stage(app, reading, row)
                 else:

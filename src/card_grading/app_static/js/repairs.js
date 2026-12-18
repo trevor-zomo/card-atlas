@@ -213,6 +213,11 @@ async function showRepair(cardId, around = "") {
     repairBody.replaceChildren(nav, repairHeadline(entry),
       h("div", {className:"repair-pair"}, repairFace(entry,"front"), repairFace(entry,"back")));
     if (issues.length) repairBody.append(captureIssues(issues));
+    if (data.can_dismiss) {
+      repairBody.append(centerText("Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open."),
+        centerButton("Dismiss quality reminder", () =>
+          applyRepair({card_id:cardId, version:entry.version}, null, true)));
+    }
     if (entry.manual) repairBody.append(centerText("Your manually saved identity will be kept."));
     if (identity) repairBody.append(h("div", {className:"repair-controls"}, identity));
     if (data.neighbors.length) {
@@ -276,29 +281,32 @@ async function previewRepair(entry, side, other, photo) {
     if (version === repairState.version) repairBody.replaceChildren(back, centerText(error.message));
   }
 }
-async function applyRepair(change, preview) {
+async function applyRepair(change, preview, dismiss = false) {
   if (repairState.writing) return;
   repairState.writing = $("repair-close").disabled = true;
   for (const el of repairBody.querySelectorAll("button,input")) el.disabled = true;
-  collectionNote("repair-note","Saving scans and checking measurements…");
+  collectionNote("repair-note", dismiss ? "Saving your review…" : "Saving scans and checking measurements…");
   const id = change.card_id;
   let receipt;
   try {
-    receipt = await api("/api/repairs/apply", {...change, preview, verified:true});
-    lastSidesKey = lastLoupeKey = "";
-    inspectCache = {};
+    receipt = dismiss ? await api("/api/repairs/dismiss", change)
+      : await api("/api/repairs/apply", {...change, preview, verified:true});
+    if (!dismiss) {
+      lastSidesKey = lastLoupeKey = "";
+      inspectCache = {};
+    }
     await refresh();
     if (selected && !cardEdits.has(selected)) fillDetail(true);
     repairPage("Scan repair");
-    const undo = centerButton("Undo repair", async () => {
+    const undo = centerButton(dismiss ? "Undo dismissal" : "Undo repair", async () => {
       if (repairState.writing) return;
       repairState.writing = $("repair-close").disabled = true;
       undo.disabled = true;
-      collectionNote("repair-note","Restoring the original scans…");
+      collectionNote("repair-note", dismiss ? "Restoring the reminder…" : "Restoring the original scans…");
       try {
         await reverseChange(receipt.activity_id);
         await showRepair(id);
-        collectionNote("repair-note","Repair undone. Original scans and details restored.");
+        collectionNote("repair-note", dismiss ? "Photo reminder restored." : "Repair undone. Original scans and details restored.");
       } catch (error) { collectionNote("repair-note",error.message); }
       finally { repairState.writing = $("repair-close").disabled = false; }
     });
@@ -306,7 +314,7 @@ async function applyRepair(change, preview) {
     const index = repairState.selection.indexOf(id);
     const next = index >= 0 && repairState.selection.slice(index + 1).find(cid => !receipt.card_ids.includes(cid));
     repairBody.replaceChildren(h("div", {className:"collection-empty"}, collectionIcon("check"),
-      h("h3", {}, "Scans saved and remeasured"), centerText(receipt.card_ids.join(" · ")),
+      h("h3", {}, dismiss ? "Quality reminder dismissed" : "Scans saved and remeasured"), centerText(receipt.card_ids.join(" · ")),
       !!receipt.manual.length && centerText("Manually entered identities were kept."),
       !!receipt.needs_read.length && centerText("A fresh read is still needed. Open Identify cards to read the new scans."),
       h("div", {className:"repair-controls"},

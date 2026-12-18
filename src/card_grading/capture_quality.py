@@ -28,6 +28,7 @@ GUIDANCE = {
     "missing": ("Missing image", "Retake this side or add it later in Scan repair."),
 }
 SIDES = ("front", "back")
+PHOTO_CHECKS = frozenset({"blur", "edge", "corner", "glare"})
 
 
 def issue(code, side="", *, advice="", card_id="") -> dict:

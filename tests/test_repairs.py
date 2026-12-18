@@ -190,6 +190,7 @@ def test_save_must_match_the_verified_display(library, change, monkeypatch):
 
 def test_retake_preserves_manual_work_and_can_add_a_missing_face(library):
     api = library
+    api.reader_state = lambda **kw: pytest.fail("A hand-entered identity needs no remote reading")
     columns, records = app.read_catalogue(api.library)
     path = api.library / records[2]["back_file"]
     path.unlink()
@@ -204,6 +205,49 @@ def test_retake_preserves_manual_work_and_can_add_a_missing_face(library):
     assert saved["status"] == "ok" and "note" not in saved
     activity.undo(api, {"id": result["activity_id"]})
     assert not path.exists() and rows(api) == original
+
+
+def test_capture_reminders_follow_only_the_moved_face_and_are_reversible(library):
+    api = library
+    columns, records = app.read_catalogue(api.library)
+    records[0]["capture_checks"] = '[{"code":"edge","side":"back"},{"code":"glare","side":"front"}]'
+    app.write_catalogue(api.library, columns, records)
+    before = rows(api)
+    detail = repairs.detail(api, A)
+    assert detail["can_dismiss"]
+    assert {"edge", "glare", "pair"}.issubset(i["code"] for i in detail["issues"])
+    result = repairs.apply(api, checked(api, options(api)))
+    saved = rows(api)
+    for cid, expected in [(A, {"glare"}), (B, {"edge"})]:
+        assert {i["code"] for i in quality.recorded(saved[cid]) if i["code"] in quality.PHOTO_CHECKS} == expected
+    with pytest.raises(app.ApiError, match="changed"):
+        repairs.dismiss_quality(api, detail["card"])
+    activity.undo(api, {"id": result["activity_id"]})
+    assert rows(api) == before
+
+
+def test_checked_photos_do_not_silence_pair_warnings_or_change_scans_or_measurements(library):
+    api = library
+    columns, records = app.read_catalogue(api.library)
+    records[2]["capture_checks"] = '[{"code":"edge","side":"front"},{"code":"pair","side":""}]'
+    records[2]["note"] = capture.NOTE_CUT_OFF
+    app.write_catalogue(api.library, columns, records)
+    before, images = rows(api), pics(api)
+    detail = repairs.detail(api, C)
+    assert detail["can_dismiss"]
+    result = repairs.dismiss_quality(api, detail["card"])
+    after = rows(api)
+    assert result["reviewed"] and not repairs.detail(api, C)["can_dismiss"]
+    assert [i["code"] for i in quality.recorded(after[C])] == ["pair"]
+    assert after[C] == before[C] | {"capture_checks": after[C]["capture_checks"]}
+    assert pics(api) == images and capture.is_cut_off(after[C])
+    event = activity.detail(api.library, result["activity_id"])
+    assert event["cards"][0]["changes"] == [{"field": "scan_reminders", "label": "Scan reminders",
+        "before": "Front · Check the edges, Check both sides", "after": "Check both sides"}]
+    with pytest.raises(app.ApiError, match="no photo reminders"):
+        repairs.dismiss_quality(api, repairs.detail(api, C)["card"])
+    activity.undo(api, {"id": result["activity_id"]})
+    assert rows(api) == before and repairs.detail(api, C)["can_dismiss"]
 
 
 def test_retake_and_exchange_offline_never_carry_over_the_wrong_face(library):
@@ -333,6 +377,7 @@ def test_staging_does_not_remove_a_capture_pair_warning(library):
                                       suggestions=[ROSE]))
     detail = identity_review.detail(api, A)
     assert detail["check_pair"] and detail["status"] == "review"
+    assert [i["code"] for i in repairs.detail(api, A)["issues"]].count("pair") == 1
     confirm = dict(action="confirm", card_id=A, version=detail["version"], fields=ROSE)
     with pytest.raises(app.ApiError, match="Check that"):
         identity_review.decide(api, confirm)

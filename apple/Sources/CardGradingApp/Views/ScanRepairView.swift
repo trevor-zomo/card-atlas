@@ -74,7 +74,8 @@ struct ScanRepairView: View {
             if saving {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text(saved != nil ? "Restoring original scans…" : "Reading scans and checking measurements…")
+                    Text(saved != nil ? "Undoing change…" :
+                            proposal == nil ? "Saving your review…" : "Reading scans and checking measurements…")
                         .font(.reading)
                 }.padding()
             }
@@ -159,6 +160,12 @@ struct ScanRepairView: View {
                 }
             }
             CaptureIssuesView(issues: detail.issues)
+            if detail.canDismiss == true {
+                Text("Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+                Button("Dismiss quality reminder") { dismissReminder(current) }
+                    .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
+            }
             if current.manual {
                 Text("Your manually saved identity will be kept.").font(.note).foregroundStyle(AppColors.muted)
             }
@@ -245,7 +252,8 @@ struct ScanRepairView: View {
 
     private func finished(_ result: RepairResult) -> some View {
         SectionCard(spacing: 16) {
-            Label("Scans saved and remeasured", systemImage: "checkmark.circle").font(.heading)
+            Label(result.reviewed == true ? "Quality reminder dismissed" : "Scans saved and remeasured",
+                  systemImage: "checkmark.circle").font(.heading)
             Text(result.cardIDs.joined(separator: " · ")).font(.item)
             if !result.manual.isEmpty { Text("Manually entered identities were kept.").font(.reading) }
             if !result.needsRead.isEmpty {
@@ -256,7 +264,8 @@ struct ScanRepairView: View {
             }
             HStack {
                 Button("Check scans") { select(focus) }
-                Button("Undo repair") { undo(result) }.disabled(!store.connectionStatus.isOnline)
+                Button(result.reviewed == true ? "Undo dismissal" : "Undo repair") { undo(result) }
+                    .disabled(!store.connectionStatus.isOnline)
             }.buttonStyle(.tonal)
             if let focus, let index = sequence.firstIndex(of: focus),
                let next = sequence.dropFirst(index + 1).first(where: { !result.cardIDs.contains($0) }) {
@@ -331,6 +340,22 @@ struct ScanRepairView: View {
         }
     }
 
+    private func dismissReminder(_ card: RepairScan) {
+        guard !saving, let client = store.client, store.connectionStatus.isOnline else { return }
+        saving = true
+        error = nil
+        let source = store.collectionSource
+        Task {
+            defer { saving = false }
+            do {
+                let result = try await client.dismissQualityReminder(card)
+                guard source == store.collectionSource else { return }
+                saved = result
+                await store.refresh()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func save(_ proposal: Proposal) {
         guard verified && !saving else { return }
         saving = true
@@ -353,7 +378,8 @@ struct ScanRepairView: View {
             do {
                 try await store.undoChange(result.activityID)
                 select(focus)
-                message = "Repair undone. Original scans and details restored."
+                message = result.reviewed == true ? "Photo reminder restored." :
+                    "Repair undone. Original scans and details restored."
             } catch { self.error = error.localizedDescription }
         }
     }

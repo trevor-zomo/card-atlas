@@ -1,5 +1,5 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
-const cardsOf = count => `${Number(count).toLocaleString()} ${count === 1 ? "card" : "cards"}`;
+const cardsOf = count => `${Number(count).toLocaleString()} ${Number(count) === 1 ? "card" : "cards"}`;
 const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the prices up", grade: "AI grading",
   crop: "Cropping", check:"Checking scans", review:"Check scans before adding" };
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];

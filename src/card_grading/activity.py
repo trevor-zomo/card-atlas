@@ -18,7 +18,7 @@ import uuid
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, identity_drafts
+from card_grading import capture_quality, catalogue, identity_drafts
 from card_grading.app_settings import APP_COLUMNS, ApiError, read_catalogue
 
 CONFLICT = "This card or its scans changed. Refresh Activity and undo the newer change first."
@@ -327,6 +327,13 @@ def _review_labels(record: dict) -> dict:
 
 def _differences(cid, item, payload):
     values = dict(item["values"])
+    if "capture_checks" in values:
+        def reminders(raw):
+            return ", ".join((i["side"].capitalize() + " · " if i["side"] else "") + i["title"]
+                             for i in capture_quality.recorded({"capture_checks": raw}))
+        before, after = map(reminders, values["capture_checks"])
+        if before != after:
+            values["scan_reminders"] = [before, after]
     if "review" in item:
         a, b = _review_labels(item["review"]), _review_labels(item["new_review"])
         values.update({k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)})

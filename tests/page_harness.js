@@ -159,7 +159,11 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const neighbor = {...entry,card_id:second,version:"w",place:2};
     page.fetch = async (url, options) => {
       const body = options?.body && JSON.parse(options.body);
-      if (url.startsWith("/api/repairs?")) return reply({card:entry,neighbors:[neighbor],issues:[issue]});
+      if (url.startsWith("/api/repairs?")) return reply({card:entry,neighbors:[neighbor],issues:[issue],can_dismiss:true});
+      if (url === "/api/repairs/dismiss") {
+        result.dismissedQuality = body.version === "v" && body.card_id === first && !body.photo && !body.other_id;
+        return reply({card_ids:[first],activity_id:"checked",reviewed:true,manual:[],needs_read:[]});
+      }
       if (url === "/api/repairs/preview") {
         result.preview = body.version === "v" && body.other_version === "w" && body.side === "back";
         return reply({preview:"verified-preview", checks:[entry,neighbor].map(c => ({...c,issues:[]}))});
@@ -169,7 +173,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         return reply({card_ids:[first,second],activity_id:"receipt",manual:[],needs_read:[]});
       }
       if (url === "/api/activity/undo") {
-        result.undo = body.id === "receipt";
+        if (body.id === "checked") result.reminderRestored = true;
+        else result.undo = body.id === "receipt";
         return reply({card_id:first});
       }
       if (url === "/api/capture/decision") { result.choices.push(body); return reply({accepted:true}); }
@@ -191,6 +196,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.manualCheck &&= !button.disabled;
     await button.onclick();
     await control("repair-body","Undo repair").onclick();
+    await control("repair-body","Dismiss quality reminder").onclick();
+    await control("repair-body","Undo dismissal").onclick();
     getElementById("repair-dialog").close();
     const review = {token:"one",total:1,items:flagged};
     run("adopt(" + JSON.stringify({scan:{number:1,state:"running",kind:"scan",step:"review",

@@ -882,6 +882,11 @@ extension APIClient {
         try await sendJSON(path: "/api/repairs/preview", method: "POST", bodyDict: repairPayload(change), timeout: 60)
     }
 
+    public func dismissQualityReminder(_ card: RepairScan) async throws -> RepairResult {
+        try await sendJSON(path: "/api/repairs/dismiss", method: "POST",
+                           bodyDict: ["card_id": card.id, "version": card.version])
+    }
+
     public func applyRepair(_ change: RepairRequest, preview: RepairPreview, verified: Bool,
                             readings: [String: DeviceCardReading] = [:]) async throws -> RepairResult {
         guard verified, preview.checks.map(\.id) == change.scans.map(\.id) else {

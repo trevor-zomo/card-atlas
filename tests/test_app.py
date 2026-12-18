@@ -1056,6 +1056,7 @@ def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
     assert result["session"] == "session"
     assert result["filtered"] == [["box01-0002"], ["box01-0003"]]
     assert result["preview"] and result["manualCheck"] and result["undo"]
+    assert result["dismissedQuality"] and result["reminderRestored"]
     assert result["paused"] and result["choices"] == [{"token": "one", "action": "keep"}]
     assert result["flagged"] and result["checks"] == 1 and result["uploads"] == 1
     assert result["replaced"] and result["reset"]

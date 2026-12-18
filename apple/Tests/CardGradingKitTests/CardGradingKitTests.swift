@@ -23,6 +23,8 @@ struct CardGradingKitTests {
                 body = #"{"preview":"verified-pixels","checks":[{"card_id":"A","issues":[]},{"card_id":"B","issues":[]}]}"#
             case "/api/repairs/apply":
                 body = #"{"activity_id":"change","card_ids":["A","B"],"manual":[],"needs_read":[]}"#
+            case "/api/repairs/dismiss":
+                body = #"{"activity_id":"dismissal","card_ids":["A"],"manual":[],"needs_read":[],"reviewed":true}"#
             case "/api/activity/undo":
                 body = #"{"id":"reversal","card_id":"A","restored":false}"#
             case "/api/activity":
@@ -36,6 +38,8 @@ struct CardGradingKitTests {
         defer { MockURLProtocol.handler = nil }
         let cards = try await api.repairDetail("A", around: "B")
         #expect(seen.last(path: "/api/repairs")?.query.contains("around=B") == true)
+        #expect(try await api.dismissQualityReminder(cards.card).reviewed == true)
+        #expect(seen.last(path: "/api/repairs/dismiss")?.json as? [String: String] == ["version": "a1", "card_id": "A"])
         let request = RepairRequest(card: cards.card, side: .back, source: .exchange(try #require(cards.neighbors.first)))
         let preview = try await api.previewRepair(request)
         await #expect(throws: APIError.self) { try await api.applyRepair(request, preview: preview, verified: false) }

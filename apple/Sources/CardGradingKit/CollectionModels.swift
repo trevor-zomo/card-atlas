@@ -137,6 +137,8 @@ public struct RepairDetail: Decodable, Sendable {
     public let neighbors: [RepairScan]
     public let issues: [CaptureIssue]
     public let previous, next: String
+    public let canDismiss: Bool?
+    enum CodingKeys: String, CodingKey { case card, neighbors, issues, previous, next, canDismiss = "can_dismiss" }
 }
 
 public enum RepairSide: String, CaseIterable, Sendable { case front, back }
@@ -186,7 +188,8 @@ public struct RepairPreview: Decodable, Sendable {
 public struct RepairResult: Decodable, Sendable {
     public let cardIDs, manual, needsRead: [String]
     public let activityID: String
+    public let reviewed: Bool?
     enum CodingKeys: String, CodingKey {
-        case manual, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
+        case manual, reviewed, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
     }
 }
