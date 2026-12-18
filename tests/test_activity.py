@@ -167,6 +167,31 @@ def test_jobs_change_token_tracks_commits_not_reads_or_failed_writes(library, mo
     assert fourth != api.jobs_view()["revision"]
 
 
+@pytest.mark.parametrize("order", [[A, B, C], [C, B, A], [A, C], [C, B]])
+def test_bulk_deletion_and_restore_are_one_decision_with_original_order_and_images(library, order):
+    api = library
+    stage(api, C)
+    columns, rows = app.read_catalogue(api.library)
+    app.write_catalogue(api.library, columns, [rows[1], rows[2], rows[0]])
+    original, drafts = read(api), identity_drafts.records(api.library)
+    capture.keep_original(api.library, original[C]["front_file"])
+
+    def photos():
+        return {p: p.read_bytes() for p in api.library.rglob("*.jpg")}
+
+    before = photos()
+    state = api.state()
+    request = {"card_ids": order, "library_key": state["home"]["source"]["key"],
+               "_versions": {c["card_id"]: c["edit_version"] for c in state["cards"] if c["card_id"] in order}}
+    result = api.delete_cards(request)
+    assert result["deleted"] == len(order) and len(photos()) < len(before)
+    assert list(read(api)) == [cid for cid in original if cid not in order]
+    assert activity.history(api.library, deleted=True)["items"][0]["id"] == result["activity_id"]
+    assert undo(api, latest(api))["restored"]
+    assert list(read(api)) == list(original) and read(api) == original
+    assert photos() == before and identity_drafts.records(api.library) == drafts
+
+
 def test_recover_deleted_card_including_both_faces_originals_drafts_and_links_from_backup(library, tmp_path):
     api = library
     stage(api, C)

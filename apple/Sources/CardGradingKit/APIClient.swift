@@ -452,11 +452,12 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: path, method: "DELETE")
     }
 
-    public func decideDuplicates(cardIds: [String], duplicate: String) async throws -> ChangedResponse {
+    public func decideDuplicates(_ selection: DuplicateSelection, duplicate: String) async throws -> ChangedResponse {
         try await sendJSON(
-            path: "/api/duplicates",
+            path: "/api/duplicates/confirm",
             method: "POST",
-            bodyDict: ["card_ids": cardIds, "duplicate": duplicate]
+            bodyDict: ["card_ids": selection.versions.keys.sorted(), "duplicate": duplicate,
+                       "_versions": selection.versions, "library_key": selection.libraryKey]
         )
     }
 

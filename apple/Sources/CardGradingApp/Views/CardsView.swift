@@ -6,7 +6,7 @@ struct CardsView: View {
     @Binding var selectedDetail: CardDetailContext?
 
     @State private var visibleLimit: Int = 180
-    @State private var pendingBulkDecision: String?
+    @State private var pendingBulkDecision: (selection: DuplicateSelection, decision: String)?
 
     private struct QuickChip: Identifiable {
         let filter: CardFilter
@@ -226,9 +226,9 @@ struct CardsView: View {
                 }
             }
         }
-        .onChange(of: store.searchText) { _, _ in visibleLimit = 180 }
+        .onChange(of: store.searchText) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
         .onChange(of: store.selectedFilter) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
-        .onChange(of: store.selectedCardBatch) { _, _ in visibleLimit = 180 }
+        .onChange(of: store.selectedCardBatch) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
         .onChange(of: store.selectedSort) { _, _ in visibleLimit = 180 }
     }
 
@@ -345,38 +345,31 @@ struct CardsView: View {
     }
 
     private func bulkDuplicateBar(filtered: [Card]) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "doc.on.doc.fill")
-                .foregroundStyle(AppColors.warn)
-            if let decision = pendingBulkDecision {
-                let desc = decision == "rescan" ? "rescans (hidden)" : "other copies"
-                Text("Mark \(filtered.count) card(s) as \(desc)?")
-                    .font(.note.weight(.medium))
-                Spacer()
+        let current = DuplicateSelection(cards: filtered, source: store.collectionSource,
+                                         libraryKey: store.state.home?.source.key)
+        return FlowLayout(spacing: 8) {
+            if let proposal = pendingBulkDecision, proposal.selection == current {
+                let desc = proposal.decision == "rescan" ? "rescans (hidden)" : "other copies"
+                let box = store.selectedCardBatch.isEmpty ? "" : " in \(store.selectedCardBatch)"
+                Text("Mark \(Activity.cards(filtered.count))\(box) as \(desc)?").font(.note.weight(.medium))
                 Button("Confirm") {
-                    let ids = filtered.map(\.cardId)
                     pendingBulkDecision = nil
-                    Task { await store.decideDuplicates(cardIds: ids, duplicate: decision) }
-                }
-                .buttonStyle(.primary)
-                .controlSize(.small)
-                Button("Cancel") { pendingBulkDecision = nil }
-                    .buttonStyle(.tonal)
-                    .controlSize(.small)
+                    Task { await store.decideDuplicates(proposal.selection, duplicate: proposal.decision) }
+                }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline)
+                Button("Cancel") { pendingBulkDecision = nil }.buttonStyle(.tonal)
+            } else if let current {
+                Label("\(filtered.count) possible \(filtered.count == 1 ? "duplicate" : "duplicates")",
+                      systemImage: "doc.on.doc.fill").font(.note.weight(.medium))
+                Button("All rescans") { pendingBulkDecision = (current, "rescan") }
+                    .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
+                Button("All copies") { pendingBulkDecision = (current, "copy") }
+                    .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
             } else {
-                Text("\(filtered.count) possible duplicate(s):")
-                    .font(.note.weight(.medium))
-                Spacer()
-                Button("All rescans") { pendingBulkDecision = "rescan" }
-                    .buttonStyle(.tonal)
-                    .controlSize(.small)
-                    .disabled(!store.connectionStatus.isOnline)
-                Button("All copies") { pendingBulkDecision = "copy" }
-                    .buttonStyle(.tonal)
-                    .controlSize(.small)
-                    .disabled(!store.connectionStatus.isOnline)
+                Text("Refresh or update the server to confirm multiple cards.").font(.note)
             }
         }
+        .onChange(of: current) { _, _ in pendingBulkDecision = nil }
+        .onDisappear { pendingBulkDecision = nil }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(AppColors.warnSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))

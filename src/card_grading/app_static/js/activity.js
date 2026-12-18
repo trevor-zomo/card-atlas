@@ -115,7 +115,7 @@ async function showChange(id) {
   try {
     const event = await api("/api/activity?id=" + encodeURIComponent(id));
     if (version !== historyState.version || !activityDialog.open) return;
-    const undo = event.kind === "delete" ? "Restore card" : "Undo change";
+    const undo = event.kind === "delete" ? (event.count === 1 ? "Restore card" : "Restore cards") : "Undo change";
     const action = event.can_undo ? centerButton(undo, () => undoChange(event), "primary") :
       event.kind === "measure" && event.run_id ? centerButton("Review measurements", () => {
         activityDialog.close();
@@ -124,7 +124,7 @@ async function showChange(id) {
     activityBody.replaceChildren(h("div", {className:"change-top"}, back, action),
       h("h3", {}, event.title), centerText(centerTime(event.created) + " · " + cardsOf(event.count)));
     if (event.kind === "delete" && event.can_undo)
-      activityBody.append(centerText("Restore both scans, the card details and its previous review decisions."));
+      activityBody.append(centerText("Restore the scans, details and previous review decisions."));
     if (event.can_undo && event.count > 1)
       activityBody.append(centerText("Undo applies to all of these cards together."));
     if (event.status === "Newer changes")
@@ -158,7 +158,7 @@ async function reverseChange(id) {
   const result = await api("/api/activity/undo", {id});
   lastSidesKey = lastLoupeKey = "";
   inspectCache = {};
-  await refresh();
+  await refreshAfterSave("Change undone");
   if (selected && !cardEdits.has(selected)) fillDetail(true);
   return result;
 }
@@ -173,7 +173,7 @@ async function undoChange(event) {
   try {
     const result = await reverseChange(event.id);
     await activityList();
-    collectionNote("history-note", result.restored ? "Restored " + result.card_id + " and its scans." : "Change undone.");
+    collectionNote("history-note", result.restored ? "Deleted cards and scans restored." : "Change undone.");
   } catch (error) {
     collectionNote("history-note", error.message);
     for (const button of controls) button.disabled = false;
@@ -190,7 +190,7 @@ function offerUndo(text, id) {
     button.disabled = true;
     try {
       const result = await reverseChange(id);
-      toast(result.restored ? "Card restored." : "Change undone.");
+      toast(result.restored ? "Scans restored." : "Change undone.");
     } catch (error) { toast(error.message); }
   });
   $("toast").append(button);

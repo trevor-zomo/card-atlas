@@ -1054,6 +1054,31 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     assert report["shown"] == ["home"]
 
 
+def test_bulk_actions_reject_wrong_library_incomplete_or_stale_selection_before_any_write(server, library):
+    state = call(server + "/api/state")[1]
+    versions = {card["card_id"]: card["edit_version"] for card in state["cards"]}
+    ids = list(versions)
+    request = {"card_ids": ids, "_versions": versions, "library_key": state["home"]["source"]["key"]}
+    assert call(server + "/api/cards/delete", request | {"library_key": "another"})[0] == 409
+    for bad in ({}, {ids[0]: "missing"}, versions | {ids[1]: None}):
+        assert call(server + "/api/cards/delete", request | {"_versions": bad})[0] == 400
+    assert call(server + "/api/card/" + ids[-1], {"value": "42"})[0] == 200
+    assert call(server + "/api/cards/delete", request)[0] == 409
+    assert call(server + "/api/duplicates/confirm", request | {"duplicate": "copy"})[0] == 409
+    current = call(server + "/api/state")[1]
+    assert len(current["cards"]) == len(ids) and float(current["cards"][-1]["value"]) == 42
+    for card in current["cards"]:
+        assert (library / card["front_file"]).exists() and (library / card["back_file"]).exists()
+
+
+def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(server, tmp_path):
+    report = _load_page(server, tmp_path, "--bulk")
+    assert not report["errors"]
+    outcome = report["bulk"]
+    assert outcome["stale"] and outcome["conflict"] and outcome["verified"] and outcome["success"]
+    assert outcome["legacy"] == 0 and len(outcome["calls"]) == 2
+
+
 def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server, tmp_path):
     report = _load_page(server, tmp_path, "--sync")
     assert not report["errors"]

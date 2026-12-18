@@ -512,15 +512,23 @@ extension AppStore {
 
     // MARK: - Duplicates & Settings
 
-    public func decideDuplicates(cardIds: [String], duplicate: String) async {
-        guard let client, !cardIds.isEmpty else { return }
+    public func decideDuplicates(_ selection: DuplicateSelection, duplicate: String) async {
+        guard let client, connectionStatus.isOnline, selectedFilter == .undecided,
+              selection == DuplicateSelection(cards: filteredCards, source: collectionSource,
+                                              libraryKey: state.home?.source.key) else {
+            showToast("Selection changed. Review the cards and confirm again.")
+            return
+        }
         do {
-            let res = try await client.decideDuplicates(cardIds: cardIds, duplicate: duplicate)
+            let res = try await client.decideDuplicates(selection, duplicate: duplicate)
+            guard selection.source == collectionSource else { return }
             if let count = res.toConfirm, count > 0 { showToast("\(count) to confirm in Rescan Center") }
-            else { showToast("\(res.changed) card(s) updated") }
+            else { showToast("\(Activity.cards(res.changed)) updated") }
             await refresh()
         } catch {
-            showToast(error.localizedDescription)
+            guard selection.source == collectionSource else { return }
+            if case APIError.httpError(409, _) = error { await refresh() }
+            if selection.source == collectionSource { showToast(error.localizedDescription) }
         }
     }
 

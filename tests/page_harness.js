@@ -3,7 +3,7 @@
 // page before, and a script that stopped while it loaded went unnoticed.
 //
 //   node tests/page_harness.js                  (temporary sample library, no server required)
-//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync]
+//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
 //       [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
@@ -136,6 +136,42 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     page.FileReader = class {
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
+  }
+  if (flags.includes("--bulk") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.bulk = {calls:[], legacy:0};
+    const ordinary = page.fetch;
+    const ids = state.cards.slice(0, 2).map(c => c.card_id);
+    const $ = getElementById;
+    page.fetch = async (url, options) => {
+      if (options?.method === "DELETE") result.legacy++;
+      if (url === "/api/cards/delete") {
+        const body = JSON.parse(options.body);
+        result.calls.push(body);
+        if (result.calls.length === 1) {
+          state.cards[1].edit_version = "other device";
+          return {ok:false, status:409, json:async () => ({error:"Card changed."})};
+        }
+        state.cards = state.cards.filter(c => !ids.includes(c.card_id));
+        return {ok:true, json:async () => ({deleted:2,activity_id:"batch"})};
+      }
+      return ordinary(url, options);
+    };
+    const click = () => run('bulkDelete($("bulk-test"), [...selectedIds])');
+    run('state.cards.slice(0,2).forEach(c => selectedIds.add(c.card_id))');
+    await click();
+    run('state.cards[0].edit_version = "different"');
+    await click();
+    result.stale = !result.calls.length && $("toast").textContent.includes("selection changed");
+    await click();
+    await click();
+    result.conflict = $("toast").textContent === "Card changed." && run("selectedIds.size") === 2;
+    await click();
+    await click();
+    result.success = run("selectedIds.size") === 0 && result.calls[1]?._versions[ids[1]] === "other device";
+    result.verified = result.calls.every(body => body.library_key === state.home.source.key &&
+      body.card_ids.length === 2 && ids.every(id => !!body._versions[id]));
+    page.fetch = ordinary;
   }
   if (flags.includes("--sync") && !errors.length) {
     const run = script => vm.runInContext(script, page);

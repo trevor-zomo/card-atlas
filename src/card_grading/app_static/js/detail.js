@@ -107,31 +107,47 @@ function openLightbox(src, caption, boundaryKey = "", corner = "", angle = 0) {
 function resetDeleteButton() {
   $("deletebox").replaceChildren(h("button", { className: "danger small", type: "button", onclick: confirmDelete }, "Delete card"));
 }
-function confirmDelete() {
-  $("deletebox").replaceChildren(
-    h("span", { className: "muted" }, state.activity ? "Delete this card? You can restore it in Activity." : "Delete card and its scans?"),
-    h("button", { className: "danger small", type: "button", onclick: deleteSelected }, "Yes, delete"),
-    h("button", { className: "small", type: "button", onclick: resetDeleteButton }, "Cancel"));
+// Bind every confirmation to the exact library, IDs and revisions that were on screen.
+function freezeCards(ids) {
+  const versions = new Map(state.cards.map(c => [c.card_id, c.edit_version]));
+  return {library_key:state.home?.source?.key, card_ids:[...ids],
+    _versions:Object.fromEntries(ids.map(id => [id, versions.get(id)]))};
 }
-async function deleteSelected() {
-  const cardId = selected;
-  if (!cardId) return;
-  const list = detailList.slice();
-  const idx = list.indexOf(cardId);
-  try {
-    const version = current()?.edit_version;
-    const path = "/api/card/" + encodeURIComponent(cardId);
-    const answer = version ? await api(path + "/delete", {_version:version}) : await api(path, undefined, "DELETE");
-    offerUndo("Deleted " + cardId, answer.activity_id);
-    detailList = list.filter(id => id !== cardId);
-    const nextId = detailList[idx] || detailList[idx - 1] || null;
-    await refresh();
-    if (nextId && state.cards.some(card => card.card_id === nextId)) openDetail(nextId, detailList);
-    else closeDetail();
-  } catch (error) {
-    toast(error.message);
-    resetDeleteButton();
-  }
+function sameSelection(proposal, ids) {
+  const current = freezeCards(ids);
+  return proposal.library_key && proposal.library_key === current.library_key &&
+    proposal.card_ids.length === current.card_ids.length &&
+    proposal.card_ids.every(id => proposal._versions[id] && proposal._versions[id] === current._versions[id]);
+}
+async function confirmCards(path, proposal, ids, extra = {}) {
+  if (!sameSelection(proposal, ids))
+    throw new Error("The selection changed. Review the cards and confirm again.");
+  return api(path, {...proposal, ...extra});
+}
+async function selectionError(error) {
+  toast(error.message);
+  await refresh().catch(() => { refreshPending = true; });
+}
+function confirmDelete() {
+  const proposal = freezeCards([selected]);
+  $("deletebox").replaceChildren(
+    h("span", {className:"muted"}, "Delete this card? You can restore it in Activity."),
+    h("button", {className:"danger small", type:"button", onclick:() => deleteSelected(proposal)}, "Yes, delete"),
+    h("button", {className:"small", type:"button", onclick:resetDeleteButton}, "Cancel"));
+}
+async function deleteSelected(proposal) {
+  const [cardId] = proposal.card_ids;
+  if (cardId !== selected) return;
+  const list = detailList.slice(), idx = list.indexOf(cardId);
+  let answer;
+  try { answer = await confirmCards("/api/cards/delete", proposal, [selected]); }
+  catch (error) { resetDeleteButton(); await selectionError(error); return; }
+  offerUndo("Deleted " + cardId, answer.activity_id);
+  const remaining = list.filter(id => id !== cardId);
+  const nextId = remaining[idx] || remaining[idx - 1];
+  if (selected === cardId) closeDetail();
+  await refreshAfterSave("Card deleted");
+  if (!selected && nextId && state.cards.some(card => card.card_id === nextId)) openDetail(nextId, remaining);
 }
 
 async function setTriage(cardId, value, fromDetail = false) {
@@ -958,18 +974,19 @@ function sameNotice(card) {
 
 function askAll(duplicate) {
   const ids = view.map(card => card.card_id);
+  const proposal = freezeCards(ids);
   const what = duplicate === "rescan" ? "rescans: they are hidden from the library" : "other copies: they stay cards of their own";
   $("bulk").replaceChildren(`Mark ${ids.length} ${ids.length === 1 ? "card" : "cards"} as ${what}? `,
-    h("button", { className: "primary small", onclick: () => decideAll(ids, duplicate) }, "Yes, mark them"), " ",
+    h("button", { className: "primary small", onclick: () => decideAll(proposal, duplicate) }, "Yes, mark them"), " ",
     h("button", { className: "small", onclick: renderGrid }, "Cancel"));
 }
 
-async function decideAll(ids, duplicate) {
+async function decideAll(proposal, duplicate) {
   try {
-    const answer = await api("/api/duplicates", { card_ids: ids, duplicate });
+    const answer = await confirmCards("/api/duplicates/confirm", proposal, view.map(c => c.card_id), {duplicate});
     toast(answer.to_confirm ? answer.to_confirm + " to confirm in Rescan Center" : cardsOf(answer.changed) + " updated");
-    await refresh();
-  } catch (error) { toast(error.message); }
+    await refreshAfterSave();
+  } catch (error) { await selectionError(error); }
 }
 
 const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value",

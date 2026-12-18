@@ -20,6 +20,7 @@ from card_grading import (
     capture_quality,
     card_evidence,
     condition,
+    dashboard,
     defects,
     duplex_index,
     duplicates,
@@ -701,19 +702,50 @@ class CardOpsMixin:
             activity.commit(self.library, "Saved AI estimate", (columns, rows), focus=card_id)
             return self._card_result(row, rows)
 
+    def _check_selection(self, rows: list[dict], ids: list, options: dict) -> None:
+        """Check every displayed version under the same library lock as the mutation."""
+        versions = options.get("_versions")
+        if (not isinstance(versions, dict) or not ids or not all(isinstance(i, str) and i for i in ids)
+                or set(ids) != versions.keys() or len(ids) != len(versions)
+                or not all(isinstance(v, str) and v for v in versions.values())):
+            raise ApiError("Select the cards again to confirm their current versions.")
+        if options.get("library_key") != dashboard.source(self.library)["key"]:
+            raise ApiError("The library changed. Select the cards again.", HTTPStatus.CONFLICT)
+        current = {r["card_id"]: r for r in rows if r["card_id"] in versions}
+        if current.keys() != versions.keys():
+            raise ApiError("A selected card is no longer in the library. Refresh and try again.", HTTPStatus.CONFLICT)
+        for cid, version in versions.items():
+            activity.check_version(current[cid], version)
+
     def delete_card(self, card_id: str, version=None) -> dict:
-        """Remove the card, keeping its scans and review decisions recoverable in Activity."""
+        receipt = self._delete([card_id], version=version)
+        return {"deleted": card_id} | ({"activity_id": receipt} if version is not None else {})
+
+    def delete_cards(self, options: dict) -> dict:
+        ids = options.get("card_ids")
+        if not isinstance(ids, list) or not ids:
+            raise ApiError("Select the cards to delete.")
+        receipt = self._delete(ids, selection=options)
+        return {"deleted": len(ids), "activity_id": receipt}
+
+    def _delete(self, ids: list[str], *, version=None, selection=None) -> str:
+        """Delete one confirmed selection in a single recoverable Activity entry."""
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
-            row = next((other for other in rows if other["card_id"] == card_id), None)
-            if row is None:
-                raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            activity.check_version(row, version)
+            if selection is not None:
+                self._check_selection(rows, ids, selection)
+            else:
+                row = next((r for r in rows if r["card_id"] == ids[0]), None)
+                if row is None:
+                    raise ApiError(f"No card {ids[0]}", HTTPStatus.NOT_FOUND)
+                activity.check_version(row, version)
+            wanted = set(ids)
             before = same_card(rows)
-            remaining = [other for other in rows if other["card_id"] != card_id]
+            removed = [r for r in rows if r["card_id"] in wanted]
+            remaining = [r for r in rows if r["card_id"] not in wanted]
             for other in remaining:
-                if other.get(duplicates.SAME_AS_COLUMN) == card_id:
+                if other.get(duplicates.SAME_AS_COLUMN) in wanted:
                     other[duplicates.SAME_AS_COLUMN] = ""
                     other[duplicates.DUPLICATE_COLUMN] = ""
             duplicates.mark_same_codes(remaining)
@@ -725,24 +757,30 @@ class CardOpsMixin:
                 measure_centering(self.library, affected, remaining)
             # Shared legacy paths must stay available to the surviving copy.
             shared = {r.get(key) for r in remaining for key in ("front_file", "back_file")}
-            sides = [side for side in ("front", "back") if row.get(side + "_file") not in shared
-                     and (row.get(side + "_file") or "").startswith("images/")]
+            paths = set()
+            for row in removed:
+                sides = [side for side in ("front", "back") if row.get(side + "_file") not in shared
+                         and (row.get(side + "_file") or "").startswith("images/")]
+                paths.update(activity.image_paths([row], sides))
 
             def forget(db):
-                db.execute("DELETE FROM identity_reviews WHERE card_id=?", (card_id,))
-                db.execute("DELETE FROM rescan_queue WHERE card_id=?", (card_id,))
+                db.executemany("DELETE FROM identity_reviews WHERE card_id=?", [(cid,) for cid in ids])
+                db.executemany("DELETE FROM rescan_queue WHERE card_id=?", [(cid,) for cid in ids])
 
-            with activity.media(self.library, activity.image_paths([row], sides)) as saved:
+            with activity.media(self.library, paths) as saved:
                 for rel in saved:
                     (self.library / rel).unlink(missing_ok=True)
-                receipt = activity.commit(self.library, "Deleted card", (columns, remaining), focus=card_id,
+                title = "Deleted card" if len(ids) == 1 else f"Deleted {len(ids)} cards"
+                receipt = activity.commit(self.library, title, (columns, remaining), focus=ids[0],
                                           review=forget, images=saved, kind="delete")
             with self._thumbnails_lock:
                 self._thumbnails.clear()
-        return {"deleted": card_id} | ({"activity_id": receipt} if version is not None else {})
+        return receipt
 
-    # ---- jobs
-
+    def confirm_duplicates(self, options: dict) -> dict:
+        if "_versions" not in options:
+            raise ApiError("Select the cards again to confirm their current versions.")
+        return self.decide_duplicates(options)
 
     def decide_duplicates(self, options: dict) -> dict:
         """Say of several look-alikes at once that they are rescans, other copies, or undecided."""
@@ -753,6 +791,8 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
+            if "_versions" in options:
+                self._check_selection(rows, wanted, options)
             wanted_ids = set(map(str, wanted))
             changed = [row for row in rows if row["card_id"] in wanted_ids
                        and row.get(duplicates.SAME_AS_COLUMN)]

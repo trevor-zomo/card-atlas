@@ -315,30 +315,27 @@ async function bulkAiGrade(ids) {
   if (started) toast(`Queued AI grading for ${ids.length} selected card${ids.length === 1 ? "" : "s"}`);
 }
 
+const pendingDeletions = new WeakMap();
 async function bulkDelete(btn, ids) {
-  if (btn.dataset.confirm !== "1") {
-    btn.dataset.confirm = "1";
+  const proposal = pendingDeletions.get(btn);
+  if (!proposal) {
+    pendingDeletions.set(btn, freezeCards(ids));
     btn.textContent = `Confirm delete ${ids.length}?`;
-    setTimeout(() => { btn.dataset.confirm = ""; btn.textContent = `Delete (${ids.length})`; }, 4500);
+    setTimeout(() => { pendingDeletions.delete(btn); btn.textContent = `Delete (${ids.length})`; }, 4500);
     return;
   }
   btn.disabled = true;
-  let removed = 0;
+  pendingDeletions.delete(btn);
   try {
-    for (const id of ids) {
-      await api("/api/card/" + encodeURIComponent(id), undefined, "DELETE");
-      selectedIds.delete(id);
-      removed += 1;
-    }
-    toast(`Deleted ${removed} card${removed === 1 ? "" : "s"}`);
+    const answer = await confirmCards("/api/cards/delete", proposal, [...selectedIds]);
+    for (const id of proposal.card_ids) selectedIds.delete(id);
     if (selectedIds.size === 0) selectMode = false;
-    const toggle = $("selecttoggle");
-    if (toggle) toggle.setAttribute("aria-pressed", String(selectMode));
-    await refresh();
+    $("selecttoggle").setAttribute("aria-pressed", String(selectMode));
+    offerUndo("Deleted " + cardsOf(answer.deleted), answer.activity_id);
+    await refreshAfterSave("Cards deleted");
   } catch (error) {
-    toast(`Deleted ${removed} before error: ${error.message}`);
-    await refresh();
-  }
+    await selectionError(error);
+  } finally { btn.disabled = false; }
 }
 
 function renderFilterChips(pool) {

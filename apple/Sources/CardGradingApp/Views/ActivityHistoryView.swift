@@ -252,7 +252,7 @@ struct ActivityHistoryView: View {
                 if event.count > 1 {
                     Text("Undo applies to all of these cards together.").font(.reading)
                 }
-                Button(event.kind == "delete" ? "Restore card" : "Undo change") { undo(event) }
+                Button(event.kind == "delete" ? (event.count == 1 ? "Restore card" : "Restore cards") : "Undo change") { undo(event) }
                     .buttonStyle(.primary).disabled(!store.connectionStatus.isOnline || saving)
             } else if event.kind == "measure", !event.runID.isEmpty {
                 Button("Review measurements") { page = .rescan(.run(event.runID)) }.buttonStyle(.tonal)
@@ -302,7 +302,7 @@ struct ActivityHistoryView: View {
             defer { saving = false }
             do {
                 let result = try await store.undoChange(event.id)
-                notice = result.restored ? "Restored \(result.cardID) and its scans." : "Change undone."
+                notice = result.restored ? "Deleted cards and scans restored." : "Change undone."
                 changeID = nil
             } catch { self.error = error.localizedDescription }
         }

@@ -348,6 +348,53 @@ struct LanesTests {
         #expect(store.connectionStatus.isOnline && store.unreadCount == 1)
     }
 
+    @Test("A duplicate confirmation never follows an equal-count box, changed card, search or library")
+    @MainActor func duplicateSelection() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        LaneServer.forget()
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = AppStore(defaultServerURL: "http://lanes.local:8765",
+                             cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                             guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: LaneServer.session())
+        let fixture = """
+        {"library":"my_cards","home":{"source":{"key":"mac","label":"Mac","host":"Office","name":"my_cards"},
+         "tasks":[],"recent":[],"batch":"one","boxes":[]},
+         "cards":[{"card_id":"A","batch":"one","player":"First","same_as":"O","edit_version":"a"},
+                  {"card_id":"B","batch":"two","player":"Second","same_as":"O","edit_version":"b"}]}
+        """
+        let endpoint = "/api/duplicates/confirm"
+        LaneServer.handler = { _, path, _ in (200, path == endpoint ? #"{"changed":1}"# : fixture) }
+        await store.refresh()
+        store.selectedFilter = .undecided
+        store.selectedCardBatch = "one"
+        let frozen = try #require(DuplicateSelection(cards: store.filteredCards, source: store.collectionSource,
+                                                     libraryKey: store.state.home?.source.key))
+        store.selectedCardBatch = "two"
+        await store.decideDuplicates(frozen, duplicate: "rescan")
+        store.selectedCardBatch = "one"
+        store.searchText = "Second"
+        await store.decideDuplicates(frozen, duplicate: "copy")
+        store.searchText = ""
+        store.state.cards[0].editVersion = "new"
+        await store.decideDuplicates(frozen, duplicate: "copy")
+        store.state.cards[0].editVersion = "a"
+        let other = try #require(DuplicateSelection(cards: store.filteredCards, source: "other", libraryKey: "mac"))
+        await store.decideDuplicates(other, duplicate: "copy")
+        #expect(LaneServer.requests(to: endpoint).isEmpty)
+        await store.decideDuplicates(frozen, duplicate: "copy")
+        let sent = LaneServer.requests(to: endpoint)
+        #expect(sent.count == 1 && sent.first?["library_key"] as? String == "mac")
+        #expect(sent.first?["_versions"] as? [String: String] == ["A": "a"])
+    }
+
     @Test("Decodes the jobs of both lanes, the waiting cards, the AI grader and a card's AI grade")
     func decoding() throws {
         let json = """

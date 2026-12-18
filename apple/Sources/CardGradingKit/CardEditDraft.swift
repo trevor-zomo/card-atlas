@@ -84,3 +84,22 @@ public struct CardEditDraft {
         return conflict
     }
 }
+
+/// A duplicate decision covers exactly the copies the collector saw at the first tap.
+public struct DuplicateSelection: Equatable, Sendable {
+    let source, libraryKey: String
+    let versions: [String: String]
+
+    public init?(cards: [Card], source: String, libraryKey: String?) {
+        guard let libraryKey, !libraryKey.isEmpty, !cards.isEmpty else { return nil }
+        var versions: [String: String] = [:]
+        for card in cards {
+            guard CardLogic.isUndecidedDuplicate(card), let version = card.editVersion, !version.isEmpty,
+                  versions[card.cardId] == nil else { return nil }
+            versions[card.cardId] = version
+        }
+        self.versions = versions
+        self.source = source
+        self.libraryKey = libraryKey
+    }
+}

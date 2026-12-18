@@ -235,6 +235,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
             return
         links = _links(new.values())
         cards = {}
+        indices = {cid: i for i, cid in enumerate(old)} if old.keys() - new.keys() else {}
+        order = list(old) if indices else []
         for cid in sorted(ids):
             item = {"values": deltas.get(cid, {}),
                     "expected": _guard(library, new.get(cid, {}), after.get(cid, {}), links.get(cid, []))}
@@ -242,8 +244,7 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 item["review"] = before.get(cid, {})
                 item["new_review"] = after.get(cid, {})
             if cid not in new and cid in old:
-                order = list(old)
-                item["index"] = i = order.index(cid)
+                item["index"] = i = indices[cid]
                 item["previous"] = order[i - 1] if i else ""
                 item["next"] = order[i + 1] if i + 1 < len(order) else ""
             cards[cid] = item
@@ -402,14 +403,16 @@ def undo(app, options: dict) -> dict:
             if (("index" in change) == bool(row)
                     or _guard(library, row, checks.get(cid, {}), links.get(cid, [])) != change["expected"]):
                 raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
-        for cid, change in cards.items():
+        # Re-insert adjacent deletions in original scan order, independent of selection and card ID order.
+        order = list(current)
+        for cid, change in sorted(cards.items(), key=lambda item: item[1].get("index", -1)):
             row = current.get(cid, {})
             row.update({key: values[0] for key, values in change["values"].items()})
             if "index" in change:
-                order = list(current)
-                index = (order.index(change["next"]) if change["next"] in current else
-                         order.index(change["previous"]) + 1 if change["previous"] in current else change["index"])
+                index = (order.index(change["next"]) if change["next"] in order else
+                         order.index(change["previous"]) + 1 if change["previous"] in order else change["index"])
                 rows.insert(index, row)
+                order.insert(index, cid)
         undo_id = uuid.uuid4().hex
         restored = event["kind"] == "delete"
 
@@ -430,7 +433,9 @@ def undo(app, options: dict) -> dict:
             db.execute("UPDATE activity SET undone_by=? WHERE id=?", (undo_id, event["id"]))
             if saved["images"]:
                 db.execute("DELETE FROM image_recovery")
-            _event(db, undo_id, "undo", "Restored card" if restored else "Undid · " + event["title"],
+            count = sum("index" in change for change in cards.values())
+            title = f"Restored {count} cards" if count > 1 else "Restored card"
+            _event(db, undo_id, "undo", title if restored else "Undid · " + event["title"],
                    cards, event["card_id"], event["player"], {"reverses": event["id"]})
 
         with media(library, saved["images"]):
