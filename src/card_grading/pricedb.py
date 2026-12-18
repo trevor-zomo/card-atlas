@@ -306,12 +306,41 @@ def ensure_db(library: Path) -> Path:
 def _connect(library: Path, check_same_thread: bool = True) -> sqlite3.Connection:
     library.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(library / DB_FILE), timeout=30.0, check_same_thread=check_same_thread)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    _init_db(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        _init_db(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+@contextlib.contextmanager
+def _price_transaction(conn: sqlite3.Connection):
+    """Version the guide and checklist in the same transaction as their edits."""
+    with conn:
+        before = conn.total_changes
+        yield
+        if conn.total_changes != before:
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('revision', lower(hex(randomblob(16))))")
+
+
+def revision(library: Path) -> tuple:
+    """Read the last committed change without building a database or syncing any CSVs."""
+    path = library / DB_FILE
+    try:
+        identity = path.stat().st_ino
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()
+            if row:
+                return identity, row[0]
+        # A database made by an older release has no token until its first write.
+        return identity, _file_sig(path)
+    except (OSError, sqlite3.Error):
+        return ()
 
 
 def _get_meta(conn: sqlite3.Connection, key: str) -> str:
@@ -498,7 +527,7 @@ def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool =
 
     with catalogue_lock(library):
         with contextlib.closing(_connect(library)) as conn:
-            with conn:
+            with _price_transaction(conn):
                 if sync_guide:
                     _sync_guide_csv(conn, library)
                 if sync_checklist:
@@ -555,7 +584,8 @@ class _SqliteView:
     used by two threads at the same moment: a scan of 26 cards ended with "InterfaceError: bad
     parameter or other API misuse" after 86 cards, when two threads asked for a card number at
     once. So everything that touches the connection, and what was looked up before, is done
-    under the view's lock.
+    under the view's lock. Expose lazy maps as properties so their bound methods
+    cannot keep the view and its connection alive in a reference cycle.
     """
 
     def __init__(self, library: Path):
@@ -598,8 +628,14 @@ class SqliteGuide(_SqliteView):
         self._cache_sets: dict[tuple[str, str], bool] = {}
         self._cache_multiples: dict[tuple[str, str], float | None] = {}
         self._has_db = ensure_synced(library, sync_guide=True, sync_checklist=False)
-        self.cards = _LazyMap(self._get_card)
-        self.sets = _LazyMap(self._has_set, self._has_set)
+
+    @property
+    def cards(self) -> _LazyMap:
+        return _LazyMap(self._get_card)
+
+    @property
+    def sets(self) -> _LazyMap:
+        return _LazyMap(self._has_set, self._has_set)
 
     def grade9_multiple(self, set_key: tuple[str, str]) -> float | None:
         """What a card of a set usually sells for in grade 9, as a multiple of ungraded (see ``grade9_multiple``)."""
@@ -650,9 +686,18 @@ class SqliteChecklist(_SqliteView):
         self._cache_cards: dict[tuple[str, str, str], dict | None] = {}
         self._cache_numbered: dict[str, list[dict]] = {}
         self._has_db = ensure_synced(library, sync_guide=False, sync_checklist=True)
-        self.cards = _LazyMap(self._get_card)
-        self.sets = _LazyMap(self._get_set, self._has_set)
-        self.numbered = _LazyMap(self._get_numbered)
+
+    @property
+    def cards(self) -> _LazyMap:
+        return _LazyMap(self._get_card)
+
+    @property
+    def sets(self) -> _LazyMap:
+        return _LazyMap(self._get_set, self._has_set)
+
+    @property
+    def numbered(self) -> _LazyMap:
+        return _LazyMap(self._get_numbered)
 
     def _get_set(self, set_key: tuple[str, str]) -> list[dict] | None:
         if not self._has_db:
@@ -958,7 +1003,7 @@ def import_pricecharting_csv(
 
     with catalogue_lock(library):
         with contextlib.closing(_connect(library)) as conn:
-            with conn:
+            with _price_transaction(conn):
                 for set_key, numbers in sets_names.items():
                     set_year, brand_key = set_key
                     display_brand = sets_display_brand[set_key]
@@ -1178,7 +1223,7 @@ def _upsert_api_entry(library: Path, row: dict, product: dict, amounts: dict[str
     source = "PriceCharting API"
     with catalogue_lock(library):
         with contextlib.closing(_connect(library)) as conn:
-            with conn:
+            with _price_transaction(conn):
                 conn.execute(
                     "DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ? AND origin = 'api'",
                     (year, brand_key, num_key),

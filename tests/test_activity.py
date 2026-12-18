@@ -1,5 +1,6 @@
 """A device may ask to undo a decision, never supply the replacement state or paths."""
 
+import contextlib
 import json
 import threading
 
@@ -15,6 +16,7 @@ from card_grading import (
     identity_drafts,
     identity_review,
     measurement_review,
+    pricedb,
     prices,
     rescan_center,
     sets,
@@ -165,6 +167,32 @@ def test_jobs_change_token_tracks_commits_not_reads_or_failed_writes(library, mo
     assert fourth != third
     catalogue.delete_card(api.library, A)
     assert fourth != api.jobs_view()["revision"]
+
+
+def test_jobs_and_offline_guide_follow_price_imports_but_ignore_wal_checkpoints(library, tmp_path, monkeypatch):
+    api = library
+    api.state()
+    before = api.state()
+    imported = tmp_path / "price-update.csv"
+    imported.write_text("console-name,product-name,loose-price,genre\n"
+                        "Baseball Cards 1975 Topps,Pete Rose #320,$11.11,Baseball Cards\n")
+    with contextlib.closing(pricedb._connect(api.library)) as reader:
+        pricedb.import_pricecharting_csv(api.library, imported)
+        revision = api.jobs_view()["revision"]
+        assert revision != before["jobs"]["revision"]
+        guide = api.guide_version()
+        assert guide != before["guide_version"]
+        assert reader.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+
+    # Closing the final reader should not make an idle client reload thousands of cards.
+    with monkeypatch.context() as patch:
+        patch.setattr(app.offline, "guide_export", lambda _: pytest.fail("rebuilt unchanged prices"))
+        assert api.jobs_view()["revision"] == revision
+        assert api.guide_version() == guide
+
+    sets.add_set(api.library, "1976", "Topps", ["Hank Aaron #1|9.00|12|13"], "test")
+    assert api.jobs_view()["revision"] != revision
+    assert api.guide_version() != guide
 
 
 @pytest.mark.parametrize("order", [[A, B, C], [C, B, A], [A, C], [C, B]])

@@ -46,18 +46,11 @@ REMARKS = re.compile(r"\s*\([^)]*\)")
 
 
 def signature(library: Path) -> tuple:
-    """What tells at little cost that the lists or the prices may have changed: the files that they are kept in.
-
-    The export is made again when this differs, and its version says whether anything did change.
-    (Of what the database has written and not yet put into its file, only the size is taken: that
-    file comes and goes with every look at the database.)
+    """Track CSV edits and committed imports. A SQLite checkpoint moves the same
+    rows from the write-ahead log into the database without changing the guide.
     """
-    try:
-        waiting = (library / (pricedb.DB_FILE + "-wal")).stat().st_size
-    except OSError:
-        waiting = 0
-    return (*(pricedb._file_sig(library / name)
-              for name in (pricedb.CHECKLIST_FILE, pricedb.GUIDE_FILE, pricedb.DB_FILE)), waiting)
+    return (pricedb._file_sig(library / pricedb.CHECKLIST_FILE),
+            pricedb._file_sig(library / pricedb.GUIDE_FILE), pricedb.revision(library))
 
 
 def _card(year: str, brand: str, number: str, player: str, guide: prices._Guide) -> dict:
