@@ -129,3 +129,30 @@ def test_highlights_require_an_exact_local_word_match_and_belong_to_the_group(ap
     request(api, "discard", session)
     with pytest.raises(app.ApiError):
         quick_review.scans(api, options)
+
+
+def test_printed_number_stays_visible_with_a_bright_scanner_margin(monkeypatch):
+    back = Image.new("RGB", (1000, 750), "#555555")
+    back.paste("white", (0, 0, 1000, 15))
+    back.paste("black", (40, 25, 60, 59))
+    back.paste("black", (67, 25, 86, 59))
+
+    def read_digits(crop, single):
+        assert single and crop.size == (70, 58)
+        return [(["1"], "53", 12, 12, 58, 46)]
+
+    monkeypatch.setattr(printed_clues, "_ocr", read_digits)
+    assert printed_clues._topps_number(back, "53") == pytest.approx(
+        dict(x=.04, y=25 / 750, width=.046, height=34 / 750))
+    assert printed_clues._topps_number(back, "35") is None
+
+
+def test_topps_name_line_requires_exact_text_and_maps_back_to_the_whole_scan(monkeypatch):
+    front = Image.new("RGB", (800, 1000), "black")
+    words = [(["1"], "bob", 31, 24, 64, 46), (["1"], "smith", 78, 24, 184, 46)]
+    monkeypatch.setattr(printed_clues, "_ocr", lambda crop, single: words if single else [])
+    bounds = printed_clues._highlight(front, "Bob Smith", "front", ("1971", "TOPPS"))
+    assert .04 < bounds["x"] < .05 and .11 < bounds["y"] < .12
+    assert .20 < bounds["width"] < .22 and .03 < bounds["height"] < .04
+    assert printed_clues._highlight(front, "Bob Jones", "front", ("1971", "TOPPS")) is None
+    assert printed_clues._highlight(front, "Bob Smith", "front", ("1975", "TOPPS")) is None

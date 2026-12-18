@@ -77,7 +77,11 @@ def _topps_number(image, expected):
     w, h = image.size
     left = int(.017 * w)
     panel = image.convert("L").crop((left, 0, int(.168 * w), int(.132 * h)))
-    _, bw = cv2.threshold(np.asarray(panel), 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    # A bright strip of scanner bed can make Otsu separate the whole card from the bed.
+    # Cap highlights at the panel's median so the dark ink still separates from the stock.
+    pixels = np.asarray(panel)
+    ink = np.minimum(pixels, int(np.median(pixels)))
+    _, bw = cv2.threshold(ink, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(bw)
     digits = [i for i, (x, _, width, height, _) in enumerate(stats)
               if i and .22 * panel.height < height < .48 * panel.height
@@ -105,7 +109,11 @@ def _highlight(image, expected, side, series):
             return box
         regions.append((.03, .02, .15, .09, True))
     if side == "front":
-        regions.extend([(0, 0, 1, .32, False), (0, .68, 1, 1, False)])
+        regions.append((0, 0, 1, .32, False))
+        if series == ("1971", "TOPPS") and w < h:
+            # Retry the single line of coloured type between the team heading and photo.
+            regions.append((.025, .105, .95, .18, True))
+        regions.append((0, .68, 1, 1, False))
     else:
         regions.append((0, 0, 1, .32, False))
     for x1, y1, x2, y2, single in regions:
