@@ -73,6 +73,11 @@ def original_cards(rows):
     return result
 
 
+def submitted_ids(library):
+    return {sid for sid, in catalogue.review_data(
+        library, "SELECT DISTINCT specimen_id FROM grading_submissions WHERE voided_at IS NULL")}
+
+
 def enrich(library, rows, views):
     links = registry(library, rows)
     status = {}

@@ -517,3 +517,117 @@ def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatc
         assert len(rows(api)) == 5 and not api.state()["failed_scans"]
     finally:
         job.stop.set()
+
+
+def suggested(api, cid=A):
+    detail = repairs.detail(api, cid)
+    plan = detail["suggestion"]
+    assert plan and plan["moves"]
+    request = dict(card_id=cid, version=detail["card"]["version"], side="back", plan=plan["key"],
+                   library_key=api.state()["home"]["source"]["key"])
+    return plan, request
+
+
+def test_suggested_exchange_checks_every_copy_and_prices_new_drafts(library):
+    api = library
+    before, images, originals = rows(api), pics(api), identity_drafts.records(api.library)
+    plan, request = suggested(api)
+    assert [(m["target_id"], m["source_id"]) for m in plan["moves"]] == [(A, B), (B, A)]
+    assert plan["moves"][0]["target"]["back_name"] == AARON["player"]
+    assert plan["moves"][0]["player"] == ROSE["player"]
+    for change in ({"plan": "changed"}, {"side": "front"}, {"other_id": C}, {"library_key": "elsewhere"},
+                   {"photo": encoded(card(7))}):
+        with pytest.raises(app.ApiError):
+            repairs.preview(api, request | change)
+    data = checked(api, request)
+    for wrong_ids in (None, [], [A], [B, A], [A, B, C]):
+        with pytest.raises(app.ApiError, match="each proposed"):
+            repairs.apply(api, data | {"checked_ids": wrong_ids})
+    assert before == rows(api) and images == pics(api)
+    result = repairs.apply(api, data | {"checked_ids": [A, B]})
+    assert result["card_ids"] == [A, B] and not result["needs_read"]
+    assert result["quotes"] == {A: "2.50", B: "5.00"}
+    for cid, donor, entry in ((A, B, ROSE), (B, A, AARON)):
+        assert pics(api)[cid + "_back.jpg"] == images[donor + "_back.jpg"]
+        item = identity_review.detail(api, cid)
+        assert item["source"] == "Matched scan text" and item["quick"] == entry
+        assert "price_ungraded" not in rows(api)[cid]
+        assert rows(api)[cid]["condition_grade"] == "7"
+    activity.undo(app.CardApp(api.library), {"id": result["activity_id"]})
+    assert rows(api) == before and images == pics(api) and originals == identity_drafts.records(api.library)
+
+
+def three_card_load(api, gap=False, ambiguous=False, extra=False):
+    sets.add_set(api.library, "1975", "Topps",
+                 ["Pete Rose #320|2.50", "Hank Aaron #1|5.00", "George Brett #228|8.00"], "test")
+    brett = ROSE | dict(player="GEORGE BRETT", card_number="228")
+    fields, cards = app.read_catalogue(api.library)
+    cards[2].update({key: "" for key in (*ROSE, "read_by", "price_product", "card_code")})
+    if gap:
+        cards[0]["note"] = capture.MISSING_PAGE
+        if not extra:
+            (api.library / cards[0]["back_file"]).unlink()
+            cards[0]["back_file"] = ""
+    app.write_catalogue(api.library, fields, cards)
+    for cid, front, back in ((A, ROSE, {} if gap else brett), (B, AARON, ROSE),
+                             (C, ROSE if ambiguous else brett, AARON)):
+        reading = front | {"evidence": dict(front=front["player"], back=back.get("player", ""),
+                                            number=back.get("card_number", ""))}
+        identity_review.decide(api, dict(action="stage", card_id=cid, reading=reading,
+                                          version=identity_review.detail(api, cid)["version"]))
+
+
+@pytest.mark.parametrize("gap,extra", [(False, False), (True, False), (True, True)])
+def test_shifted_load_from_middle_and_missing_page_retake(library, gap, extra):
+    api = library
+    three_card_load(api, gap=gap, extra=extra)
+    before, images = rows(api), pics(api)
+    plan, request = suggested(api, B)
+    moves = {m["target_id"]: m["source_id"] for m in plan["moves"]}
+    assert moves == {A: B, B: C, C: "" if gap else A}
+    assert plan["displaced_id"] == (A if extra else "")
+    assert plan["missing_id"] == (C if gap else "")
+    if gap:
+        with pytest.raises(app.ApiError, match="missing back"):
+            repairs.preview(api, request)
+        request["photo"] = encoded(card(83))
+    check = repairs.preview(api, request)
+    assert [r["card_id"] for r in check["checks"]] == list(moves) and bool(check.get("thumbnail")) == gap
+    data = request | dict(preview=check["preview"], checked_ids=list(moves), verified=True)
+    if gap:
+        with pytest.raises(app.ApiError, match="Preview"):
+            repairs.apply(api, data | {"photo": encoded(card(84))})
+    result = repairs.apply(api, data)
+    assert set(result["card_ids"]) == {A, B, C} and result["needs_read"] == ([C] if gap else [])
+    for target, source in moves.items():
+        if source:
+            assert pics(api)[target + "_back.jpg"] == images[source + "_back.jpg"]
+        else:
+            assert rows(api)[target]["capture_source"] == "photo"
+    activity.undo(api, {"id": result["activity_id"]})
+    assert before == rows(api) and images == pics(api)
+
+
+def test_suggested_shift_rechecks_every_version_and_rejects_ambiguous_donors(library):
+    api = library
+    three_card_load(api)
+    plan, request = suggested(api, B)
+    data = checked(api, request) | {"checked_ids": [m["target_id"] for m in plan["moves"]]}
+    fields, cards = app.read_catalogue(api.library)
+    cards[2]["note"] = "Updated elsewhere"
+    app.write_catalogue(api.library, fields, cards)
+    before = pics(api)
+    with pytest.raises(app.ApiError, match="changed"):
+        repairs.apply(api, data)
+    assert before == pics(api)
+    three_card_load(api, ambiguous=True)
+    assert not repairs.detail(api, B)["suggestion"]["moves"]
+
+
+def test_retake_preserves_hand_price_without_hand_identity(library):
+    api = library
+    fields, cards = app.read_catalogue(api.library)
+    cards[0].update(price_product=prices.BY_HAND, price_ungraded="39.95")
+    app.write_catalogue(api.library, fields, cards)
+    repairs.apply(api, checked(api, options(api, other=None)))
+    assert rows(api)[A]["price_ungraded"] == "39.95"
