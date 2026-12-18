@@ -18,6 +18,7 @@ struct CachedCardImage: View {
     let version: Int
     var contentMode: ContentMode = .fit
     var darkStage: Bool = false
+    var onAvailability: ((Bool) -> Void)?
 
     @State private var image: PlatformImage?
     @State private var isLoading: Bool = false
@@ -52,6 +53,7 @@ struct CachedCardImage: View {
             }
         }
         .task(id: taskKey) {
+            onAvailability?(false)
             // An unavailable comparison face must never keep showing the previous image.
             image = nil
             guard !relativePath.isEmpty else {
@@ -67,6 +69,7 @@ struct CachedCardImage: View {
             if !Task.isCancelled {
                 if let data, let decoded = PlatformImage(data: data) {
                     image = decoded
+                    onAvailability?(true)
                 }
                 isLoading = false
             }

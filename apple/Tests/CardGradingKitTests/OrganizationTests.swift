@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import Testing
 @testable import CardGradingKit
 
@@ -70,6 +71,33 @@ struct OrganizationTests {
         let ordered = CardLogic.filterAndSort(cards: state.cards, search: "", batch: "", filter: .all,
                                              sort: .storage, activeSet: nil, storage: storage)
         #expect(ordered.map(\.id) == ["3","2","1"])
+    }
+
+    @Test("PDFs repeat headings, follow physical order and hide unconfirmed set guesses")
+    func printStorage() throws {
+        let state = try library()
+        let storage = try #require(state.home?.storage)
+        let entries = Array(repeating: storage.pulls, count: 4).flatMap { $0 }
+        let data = try StoragePaper.pulls(entries).render(library: "Cards", cards: state.cards)
+        let document = try #require(PDFDocument(data: data))
+        #expect(document.pageCount == 2)
+        for i in 0..<document.pageCount {
+            let text = try #require(document.page(at: i)?.string)
+            #expect(text.contains("Location") && text.contains("Reasons") && text.contains("Page \(i + 1) of 2"))
+        }
+        let text = try #require(document.page(at: 0)?.string)
+        let outside = try #require(text.range(of: "Ready to return"))
+        let waiting = try #require(text.range(of: "Set aside"))
+        #expect(outside.lowerBound < waiting.lowerBound)
+        var cards = state.cards
+        cards[0].year = "1982"
+        cards[0].brand = "Unchecked"
+        let labels = try StoragePaper.labels(storage.containers).render(library: "Cards", cards: cards)
+        let names = try #require(PDFDocument(data: labels)?.string)
+        #expect(names.contains("Binder B") && names.contains("2 cards") && !names.contains("Unchecked"))
+        #expect(throws: APIError.self) {
+            try StoragePaper.pulls(storage.pulls).render(library: "Changed", cards: [])
+        }
     }
 
     @Test("A move omits inactive fields and validates the final consecutive slot")

@@ -13,6 +13,7 @@ struct ScanView: View {
     @Binding var showWaitingCaptures: Bool
 
     @State private var optionsExpanded: Bool = false
+    @State private var collectionPage: CollectionPage?
     @StateObject private var reviewer = PhotoCheckController()
     #if os(macOS)
     @State private var isDropTargeted = false
@@ -48,6 +49,7 @@ struct ScanView: View {
         }
         .background(AppColors.pageBackground)
         .photoChecks(reviewer)
+        .sheet(item: $collectionPage) { $0 }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
             if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
@@ -1043,6 +1045,8 @@ struct ScanView: View {
 
     private func lastLoadCard(_ cards: [Card], newest: Card) -> some View {
         let ids = cards.map(\.cardId)
+        let receipt = store.state.home?.receipt(for: ids)
+        let checks = receipt.flatMap { store.state.home?.reviewItems(loadID: $0.id) } ?? []
         let unread = cards.filter(\.unread).count
         let look = cards.filter(\.needsLook).count
         let info = [
@@ -1058,13 +1062,14 @@ struct ScanView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Recently added")
                         .font(.heading)
-                    Text(info)
+                    Text(receipt?.title ?? info)
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                Button("View all") {
-                    Task { await store.showAddedCards(ids) }
+                Button(receipt == nil ? "View all" : "All imports") {
+                    if receipt != nil { collectionPage = .inbox(.history) }
+                    else { Task { await store.showAddedCards(ids) } }
                 }
                 .buttonStyle(.tonal)
                 .controlSize(.small)
@@ -1072,6 +1077,12 @@ struct ScanView: View {
 
             RecentCardStrip(cards: cards) { card in
                 selectedDetail = CardDetailContext(initialCardId: card.cardId, cardIds: ids)
+            }
+            if let receipt {
+                OrganizerLink(symbol: "checklist", title: "Review import",
+                              subtitle: receipt.summary(remaining: checks.count)) {
+                    collectionPage = .inbox(.receipt(receipt.id))
+                }
             }
         }
     }

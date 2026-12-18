@@ -149,6 +149,11 @@ struct CardDetailView: View {
                         .disabled(!store.connectionStatus.isOnline)
 
                         Menu {
+                            if card.location != nil && !CardLogic.isRescan(card) {
+                                Button("Find this card", systemImage: "shippingbox") {
+                                    collectionPage = .storage(.card(card.id))
+                                }
+                            }
                             if store.state.recentActivity != nil {
                                 Button("Card history", systemImage: "clock.arrow.circlepath") {
                                     collectionPage = .history(cardID: card.cardId)
@@ -570,6 +575,11 @@ struct CardDetailView: View {
                     .disabled(CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
             }
             .buttonStyle(.tonal).controlSize(.small)
+            if let location = card.location, !CardLogic.isRescan(card) {
+                OrganizerLink(symbol: "shippingbox", title: "Find this card", subtitle: location.title) {
+                    collectionPage = .storage(.card(card.id))
+                }
+            }
             if store.state.recentActivity != nil {
                 HStack(spacing: 8) {
                     Button { collectionPage = .history(cardID: card.cardId) } label: {

@@ -610,7 +610,7 @@ struct ThinProgressBar: View {
                 Capsule().fill(AppColors.chipBackground)
                 Capsule()
                     .fill(tint)
-                    .frame(width: max(5, proxy.size.width * min(1, max(0, fraction))))
+                    .frame(width: proxy.size.width * min(1, max(0, fraction)))
             }
         }
         .frame(height: 5)

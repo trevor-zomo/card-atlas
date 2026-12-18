@@ -1,10 +1,10 @@
 import CardGradingKit
 import SwiftUI
 
-/// Only the selected card is available in a cleanup editor. Its receipt goes
-/// back to the pass, where Undo remains available after the next card appears.
+/// Limit a guided editor to the displayed card and keep Undo available when the next card appears.
 struct CleanupReview {
     let cardID: String
+    var backTitle = "Back to cleanup"
     let complete: (String, String?) -> Void
 }
 

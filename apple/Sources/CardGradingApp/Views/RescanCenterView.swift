@@ -382,12 +382,16 @@ struct RescanCenterView: View {
 extension Card {
     var rescanTitle: String { CardLogic.displayTitle(self) + (cardNumber.isEmpty ? "" : " #\(cardNumber)") }
 
+    private var storageTitle: String {
+        location?.title ?? [batch, CardLogic.placeText(self)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     var physicalLocation: String {
-        [batch, CardLogic.placeText(self), copyLabel, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
+        [storageTitle, copyLabel, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var boxLocation: String {
-        [batch, CardLogic.placeText(self), cardId].filter { !$0.isEmpty }.joined(separator: " · ")
+        [storageTitle, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var scanSummary: String {

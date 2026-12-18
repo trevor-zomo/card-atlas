@@ -9,9 +9,14 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if let home = store.state.home { CollectionHomeView(home: home) }
+                if let home = store.state.home {
+                    CollectionHomeView(home: home, showQueue: { showSubmissionQueue = true },
+                                       showScanner: { showCardShowScanner = true })
+                }
                 if store.state.cards.isEmpty {
                     firstCard
+                } else if store.state.home?.inbox != nil {
+                    setsAndBoxesSection
                 } else {
                     portfolioHeroCard
                     if store.state.home == nil {
@@ -300,10 +305,10 @@ struct HomeView: View {
 
     @ViewBuilder
     private var setsAndBoxesSection: some View {
-        if !store.state.sets.isEmpty || !store.batches.isEmpty {
+        if !store.state.sets.isEmpty || (store.state.home?.storage == nil && !store.batches.isEmpty) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Sets and boxes")
+                    Text(store.state.home?.storage == nil ? "Sets and boxes" : "Top sets")
                         .font(.sectionTitle)
                     Spacer()
                     if !store.state.sets.isEmpty {
@@ -338,7 +343,7 @@ struct HomeView: View {
                     }
                 }
 
-                if !store.batches.isEmpty {
+                if store.state.home?.storage == nil, !store.batches.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(store.batches, id: \.self) { batch in

@@ -6,6 +6,7 @@ struct CardsView: View {
     @Binding var selectedDetail: CardDetailContext?
 
     @State private var visibleLimit: Int = 180
+    @State private var storagePage: CollectionPage?
     @State private var pendingBulkDecision: (selection: DuplicateSelection, decision: String)?
 
     private struct QuickChip: Identifiable {
@@ -75,7 +76,7 @@ struct CardsView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.item)
                         .foregroundStyle(AppColors.muted)
-                    TextField("Search player, #number, team, year, maker...", text: $store.searchText)
+                    TextField("Player, #number, team, year, location…", text: $store.searchText)
                         .textFieldStyle(.plain)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -89,6 +90,17 @@ struct CardsView: View {
                                 .foregroundStyle(AppColors.muted)
                         }
                         .buttonStyle(.plain)
+                    }
+                    if store.state.home?.storage != nil {
+                        Menu {
+                            Button("Find or move these cards") { storagePage = .storage(.find(ids: viewIds)) }
+                                .disabled(filtered.isEmpty || store.selectedFilter == .rescans)
+                            Button("Boxes & binders") { storagePage = .storage(.boxes) }
+                            Button("Pull list") { storagePage = .storage(.pulls()) }
+                        } label: {
+                            Image(systemName: "shippingbox").foregroundStyle(AppColors.accent)
+                        }
+                        .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Organize cards")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -226,6 +238,7 @@ struct CardsView: View {
                 }
             }
         }
+        .sheet(item: $storagePage) { $0 }
         .onChange(of: store.searchText) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
         .onChange(of: store.selectedFilter) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }
         .onChange(of: store.selectedCardBatch) { _, _ in visibleLimit = 180; pendingBulkDecision = nil }

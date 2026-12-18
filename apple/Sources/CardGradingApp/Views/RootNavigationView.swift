@@ -7,6 +7,7 @@ struct RootNavigationView: View {
     @EnvironmentObject private var server: LocalServerManager
     #endif
 
+    @State private var libraryPage: CollectionPage?
     @State private var selectedDetail: CardDetailContext?
     @State private var showSubmissionQueue: Bool = false
     @State private var showConnectionSheet: Bool = false
@@ -30,6 +31,8 @@ struct RootNavigationView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
         .tint(AppColors.accent)
+        .sheet(item: $libraryPage) { $0 }
+        .onChange(of: store.collectionSource) { _, _ in libraryPage = nil }
         .sheet(item: $selectedDetail) { ctx in
             CardDetailView(initialCardId: ctx.initialCardId, cardIds: ctx.cardIds)
                 .tint(AppColors.accent)
@@ -173,7 +176,17 @@ struct RootNavigationView: View {
                 }
 
                 let attention = attentionLinks
-                if !attention.isEmpty {
+                if let home = store.state.home, let inbox = home.inbox {
+                    Section("Organize") {
+                        organizerButton("Review inbox", "checklist", .inbox(.groups()), count: inbox.items.count)
+                        organizerButton("Import history", "tray.and.arrow.down", .inbox(.history))
+                        if let storage = home.storage {
+                            organizerButton("Boxes & binders", "shippingbox", .storage(.boxes))
+                            organizerButton("Pull list", "list.bullet", .storage(.pulls()),
+                                            count: storage.pulls.filter { $0.state == "waiting" }.count)
+                        }
+                    }
+                } else if !attention.isEmpty {
                     Section("To look at") {
                         ForEach(attention, id: \.filter) { item in
                             attentionButton(count: item.count, label: item.label, color: item.color) {
@@ -257,6 +270,20 @@ struct RootNavigationView: View {
                 }
             }
         }
+    }
+
+    private func organizerButton(_ label: String, _ symbol: String, _ page: CollectionPage,
+                                 count: Int? = nil) -> some View {
+        Button { libraryPage = page } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).foregroundStyle(AppColors.accent).frame(width: 20)
+                Text(label)
+                Spacer()
+                if let count {
+                    Text(count.formatted()).font(.fine.monospacedDigit()).foregroundStyle(AppColors.muted)
+                }
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 
     private typealias AttentionLink = (filter: CardFilter, count: Int, label: String, color: Color)

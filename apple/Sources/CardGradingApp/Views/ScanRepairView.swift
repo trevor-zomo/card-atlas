@@ -47,7 +47,7 @@ struct ScanRepairView: View {
     var body: some View {
         VStack(spacing: 0) {
             CollectionHeader(title: proposal == nil ? "Scan repair" : "Preview repair",
-                             closeTitle: cleanup == nil ? "Done" : "Back to cleanup", saving: saving)
+                             closeTitle: cleanup?.backTitle ?? "Done", saving: saving)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {

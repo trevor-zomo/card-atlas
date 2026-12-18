@@ -98,6 +98,7 @@ struct RecentCardStrip: View {
 struct CollectionHomeView: View {
     @EnvironmentObject private var store: AppStore
     let home: LibraryHome
+    let showQueue, showScanner: () -> Void
     @State private var page: CollectionPage?
     @State private var starting = false
     @State private var problem: String?
@@ -105,7 +106,9 @@ struct CollectionHomeView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             source
-            if !store.state.cards.isEmpty {
+            if let inbox = home.inbox, !store.state.cards.isEmpty {
+                OrganizerHomeView(home: home, inbox: inbox, page: $page, showQueue: showQueue, showScanner: showScanner)
+            } else if !store.state.cards.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 410, maximum: 720), spacing: 16, alignment: .top)],
                           alignment: .leading, spacing: 16) {
                     continuation

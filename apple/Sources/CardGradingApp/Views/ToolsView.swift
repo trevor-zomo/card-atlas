@@ -57,6 +57,12 @@ struct ToolsView: View {
                             Text("Undo edits, recover deleted cards or check the two sides of a scan.")
                                 .font(.note).foregroundStyle(AppColors.muted)
                             FlowLayout(spacing: 8) {
+                                if store.state.home?.inbox != nil {
+                                    Button("Review inbox", systemImage: "checklist") { collectionPage = .inbox(.groups()) }
+                                    Button("Import history", systemImage: "tray") { collectionPage = .inbox(.history) }
+                                    Button("Boxes & binders", systemImage: "shippingbox") { collectionPage = .storage(.boxes) }
+                                    Button("Pull list", systemImage: "list.bullet") { collectionPage = .storage(.pulls()) }
+                                }
                                 if let pass = store.state.home?.cleanup {
                                     Button(pass.action, systemImage: "checklist") { collectionPage = .cleanup }
                                 }

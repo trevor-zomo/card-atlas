@@ -4,6 +4,62 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("Storage, reviews and copy decisions send their displayed versions and library")
+    func organizationRequests() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let client = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config),
+                               libraryKey: "abc")
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            let key = request.value(forHTTPHeaderField: "X-Card-Library")
+            #expect(key == "abc")
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let reply = #"{"changed":1,"card_id":"B","linked":true,"activity_id":"event"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(reply.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        var original = Card(cardId: "A")
+        original.editVersion = "a1"
+        var scan = Card(cardId: "B")
+        scan.sameAs = "A"
+        scan.editVersion = "b2"
+        let item = try JSONDecoder().decode(ReviewItem.self, from: Data(
+            #"{"card_id":"B","kind":"duplicate","target_id":"A","reason":"Compare","version":"work","later":false}"#.utf8))
+        try await client.pauseReview(loadID: "import", version: "prior")
+        #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
+            "action":"pause", "load_id":"import", "version":"prior", "library_key":"abc"])
+        _ = try await client.toggleLater(item)
+        #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
+            "action":"later", "card_id":"B", "version":"work", "library_key":"abc"])
+        _ = try await client.compareDuplicate(scan, with: original, sameCopy: true)
+        let comparison = try #require(seen.last(path: "/api/duplicates/confirm")?.json)
+        #expect(comparison["_versions"] as? [String: String] == ["B":"b2"])
+        #expect(comparison["comparison"] as? [String: String] == ["A":"a1"])
+        #expect(comparison["duplicate"] as? String == "rescan")
+        _ = try await client.resolveRescan(scan, original: original)
+        #expect(seen.last(path: "/api/rescans/match")?.json["_versions"] as? [String: String] == ["B":"b2","A":"a1"])
+        var draft = StorageDestination()
+        draft.inBinder = true
+        draft.binder = "Summer"
+        draft.slot = "8"
+        _ = try await client.moveCards([scan, original], to: draft)
+        let saved = try #require(seen.last(path: "/api/storage/move")?.json)
+        #expect(saved["card_ids"] as? [String] == ["B","A"])
+        #expect(saved["location"] as? [String: String] == draft.fields)
+        #expect(saved["_versions"] as? [String: String] == ["B":"b2","A":"a1"])
+        let entry = try JSONDecoder().decode(PullEntry.self, from: Data(
+            #"{"card_id":"B","kinds":["review","aside"],"state":"waiting","version":"pick"}"#.utf8))
+        let action = try await client.changePull(.pull, card: scan, entry: entry)
+        #expect(action.activityID == "event")
+        let pull = try #require(seen.last(path: "/api/storage/pull")?.json)
+        #expect(pull["version"] as? String == "pick" && pull["kinds"] as? [String] == ["review","aside"])
+        #expect(pull["library_key"] as? String == "abc" && pull["action"] as? String == "pull")
+        await #expect(throws: APIError.self) { try await client.changePull(.pull, card: original, entry: entry) }
+        await #expect(throws: APIError.self) { try await client.moveCards([scan, scan], to: draft) }
+    }
+
     @Test("A rejected edit reloads saved values and a deliberate retry touches only the edited fields")
     @MainActor func editConflict() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

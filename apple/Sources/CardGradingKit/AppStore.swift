@@ -338,7 +338,7 @@ public final class AppStore: ObservableObject {
 
     /// Compare on the main actor after an await. Even switching away and back
     /// to the same URL and card IDs invalidates the earlier responses.
-    func isCurrent(_ client: APIClient) -> Bool {
+    public func isCurrent(_ client: APIClient) -> Bool {
         keptClient?.client.instanceID == client.instanceID
     }
 

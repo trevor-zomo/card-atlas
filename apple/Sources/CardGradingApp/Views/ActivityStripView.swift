@@ -73,6 +73,7 @@ struct ActivityRowView: View {
     @State private var logExpanded: Bool = false
     @State private var openedLogOf: String = ""
     @State private var reviewPage: RescanPage?
+    @State private var receipt: ImportReceipt?
 
     /// On a phone, and with very large type, a row has no room for a wide button beside its
     /// words: "Check now" and "Run now" go under them there. "Stop" and the cross are small
@@ -106,9 +107,12 @@ struct ActivityRowView: View {
                 .buttonStyle(.tonal).controlSize(.small).fixedSize()
                 .sheet(item: $reviewPage) { RescanCenterView(initial: $0) }
         } else if row.lane == .scan, let job = store.jobs.scan, job.isDone, !job.cardIds.isEmpty {
-            Button(job.cardIds.count == 1 ? "View card" : "View added cards") {
-                Task { await store.showAddedCards(job.cardIds, openSingle: openCard) }
+            let load = store.state.home?.receipt(for: job.cardIds)
+            Button(load != nil ? "Review import" : job.cardIds.count == 1 ? "View card" : "View added cards") {
+                if let load { receipt = load }
+                else { Task { await store.showAddedCards(job.cardIds, openSingle: openCard) } }
             }
+            .sheet(item: $receipt) { InboxView(initial: .receipt($0.id)) }
             .buttonStyle(.tonal)
             .controlSize(.small)
             .fixedSize()

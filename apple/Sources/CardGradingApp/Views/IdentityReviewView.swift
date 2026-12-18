@@ -126,7 +126,7 @@ struct IdentityReviewView: View {
             VStack(alignment: .leading, spacing: 0) {
                 if draft == nil && cleanup == nil { header }
                 #if os(macOS)
-                if cleanup != nil { CollectionHeader(title: "Identify card", closeTitle: "Back to cleanup", saving: busy) }
+                if let cleanup { CollectionHeader(title: "Identify card", closeTitle: cleanup.backTitle, saving: busy) }
                 #endif
                 #if os(macOS)
                 if draft != nil {
@@ -190,7 +190,7 @@ struct IdentityReviewView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(cleanup == nil ? "Done" : "Back to cleanup") { dismiss() }.disabled(busy)
+                    Button(cleanup?.backTitle ?? "Done") { dismiss() }.disabled(busy)
                 }
             }
             #endif
@@ -271,7 +271,7 @@ struct IdentityReviewView: View {
             VStack(spacing: 16) {
                 Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(AppColors.accent)
                 Text(queue.isEmpty ? "All caught up" : "This list is clear").font(.heading)
-                if cleanup != nil { Button("Back to cleanup") { dismiss() }.buttonStyle(.primary) }
+                if let cleanup { Button(cleanup.backTitle) { dismiss() }.buttonStyle(.primary) }
                 else if queue.isEmpty { Button("Done") { dismiss() }.buttonStyle(.primary) }
                 else if scoped.contains(where: { $0.status == .later }) && filter != .later {
                     Button("Review set-aside cards") { filter = .later }.buttonStyle(.primary)

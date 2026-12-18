@@ -38,6 +38,8 @@ struct LibraryToast: View {
 
 enum CollectionPage: Hashable, Identifiable, View {
     case history(cardID: String? = nil, change: String? = nil, deleted: Bool = false)
+    case inbox(InboxPage)
+    case storage(StoragePage)
     case cleanup
     case repairs(cardID: String? = nil, kind: String? = nil)
     case identity(kind: String? = nil, cardID: String? = nil)
@@ -49,6 +51,10 @@ enum CollectionPage: Hashable, Identifiable, View {
         switch self {
         case .history(let cardID, let change, let deleted):
             ActivityHistoryView(cardID: cardID, change: change, deleted: deleted)
+        case .inbox(let page):
+            InboxView(initial: page)
+        case .storage(let page):
+            StorageView(initial: page)
         case .cleanup:
             CleanupView()
         case .repairs(let cardID, let kind):
@@ -68,13 +74,14 @@ struct CollectionHeader: View {
     let title: String
     var closeTitle = "Done"
     var saving = false
+    var closeAction: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         HStack {
             Text(title).font(.title2.bold()).foregroundStyle(AppColors.ink)
             Spacer()
             if saving { ProgressView().controlSize(.small) }
-            Button(closeTitle) { dismiss() }.buttonStyle(.tonal(.accent))
+            Button(closeTitle) { if let closeAction { closeAction() } else { dismiss() } }.buttonStyle(.tonal(.accent))
                 .keyboardShortcut(.cancelAction).disabled(saving)
         }.padding(.horizontal, 16).padding(.vertical, 12).background(AppColors.panelBackground)
     }
