@@ -97,8 +97,8 @@ pip install -e .
 The base install stays lightweight (`numpy`, `pillow`, `opencv-python-headless`). Install optional extras only if you need them:
 
 ```bash
-# Development, linting, scraping, barcode/scanning tools, and main CI test suite
-pip install -e ".[train,scrape,scan,dev]"
+# Development, linting, barcode/scanning tools, and main CI test suite
+pip install -e ".[scan,dev]"
 
 # PyTorch + Transformers vision training & tests
 pip install -e ".[vision]"
@@ -171,8 +171,6 @@ Then open `http://localhost:8765` (or `http://<server-ip>:8765` on your LAN). Se
 
 Run any command with `--help` for all flags.
 
-### Core Collection Commands
-
 | Command | Purpose |
 | --- | --- |
 | `card-grading-app` | Launch the local HTTP server & web UI (`--library`, `--lan`, `--token`, `--url`, `--grader-url`) |
@@ -183,14 +181,6 @@ Run any command with `--help` for all flags.
 | `card-grading-backup` | Incrementally back up images, `cards.db`, and timestamped `cards.csv` snapshots |
 | `card-grading-split-scan` | Split multi-card flatbed scans or overhead photos into individual upright cards |
 | `card-grading-assess` | Measure front centring across a folder of cropped card images into a CSV |
-
-### Original Capstone Training Commands
-
-| Command | Purpose |
-| --- | --- |
-| `card-grading-train` | Original capstone CNN grade-training script |
-| `card-grading-scrape` | Original capstone scraping utility |
-| `card-grading-flip` | Original capstone image flip augmentation helper |
 
 ---
 
@@ -266,22 +256,20 @@ src/card_grading/
   dashboard.py, inbox.py, quick_review.py, guided.py, cleanup.py, repairs.py,
   rescan_center.py, grading_center.py, storage.py, activity.py, specimens.py, backup.py
                             collector workflows, physical storage, PSA tracking, and undoable history
-  psa_api.py, scraping.py, cropping.py, augmentation.py, data.py, training.py
-                            archived modules from the original capstone project (unused by the app)
 apple/                      native SwiftUI macOS & iOS/iPadOS apps (CardGradingKit, CardGradingApp, SelfTest)
 docs/                       user guides, inspection workbench docs, developer docs, screenshots, and ML docs
 drivers/ff680w/             experimental private SANE epsonds build script and read-only inspect patch
 ops/                        author's homelab auto-start systemd units and Docker Compose setups
 scripts/                    check.py, pretend_server.py, page_shot.py, deploy_nas.sh, v6/v7 ML pipelines
 tests/                      Python unit/integration suites and Node.js browser script harness
-notebooks/                  archived exploratory notebooks from the original capstone project
-testing_data_folder/        archived sample images from the original capstone project
 ```
 
 ---
 
-## Project Origins & License Notes
+## License & Project Origins
 
-CardAtlas began as a fork of [Brian Miller and Sean Wendlandt's baseball card grading capstone](https://github.com/BrianMillerS/trading_card_grading_capstone), which used convolutional neural networks to estimate grades from card images. We thank them for the original research, code, and notebooks.
+CardAtlas is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`)—free for personal, hobby, educational, and noncommercial use; commercial use is prohibited without separate written permission.
 
-Note: No repository-wide `LICENSE` file is currently included; the optional private scanner build script in [`drivers/ff680w/`](drivers/ff680w/README.md) compiles a local patch against the **GPL-2.0-only** SANE `epsonds` backend.
+The optional private scanner driver files in [`drivers/ff680w/`](drivers/ff680w/README.md) (`card-inspect.h` and `epsonds-card.patch`) patch SANE's `epsonds` backend and are separately licensed under **`GPL-2.0-only`**.
+
+CardAtlas was inspired by [Brian Miller and Sean Wendlandt's baseball card grading capstone](https://github.com/BrianMillerS/trading_card_grading_capstone), which explored using convolutional neural networks to estimate card grades from images. We thank them for the original inspiration.

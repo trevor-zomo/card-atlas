@@ -42,7 +42,6 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 | **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
 | **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |
 | **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
-| **Original capstone modules** | `psa_api.py`, `scraping.py`, `cropping.py`, `augmentation.py`, `data.py`, `training.py` (unused by `card-grading-app`) |
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
@@ -243,8 +242,8 @@ Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** 
 
 | Job | Runner | What it verifies |
 | --- | --- | --- |
-| **`quick`** | `ubuntu-latest` | `scripts/check.py` (Ruff + Node browser harness + core workflows), `bash -n` syntax check on all `.sh` scripts, and JSON validation on `notebooks/*.ipynb` |
-| **`checks`** | `ubuntu-latest` | Full `pytest` suite (`[train,scrape,scan,dev]`) and Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
+| **`quick`** | `ubuntu-latest` | `scripts/check.py` (Ruff + Node browser harness + core workflows) and `bash -n` syntax check on all `.sh` scripts |
+| **`checks`** | `ubuntu-latest` | Full `pytest` suite (`[scan,dev]`) and Chromium phone/desktop UI checks (`pretend_server.py --demo --check-ui`) |
 | **`vision`** | `ubuntu-latest` | CPU PyTorch + Transformers tests for v7 dataset/loaders, multiview & ConvNeXt DDP resume, CV features/fusion, and VLM distillation |
 | **`apple`** | `macos-latest` | `swift build --build-tests`, strict Swift–Python contract check (`CardGradingSelfTest --strict`), and full `swift test` suite |
 | **`ios`** | `macos-latest` | Unsigned `xcodebuild` compile check of the `CardGrading-iOS` scheme (iPhone views and camera integration) |

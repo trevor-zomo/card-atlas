@@ -42,11 +42,6 @@ jobs:
           for script in scripts/*.sh scripts/v*/*.sh; do
             bash -n "$script"
           done
-      - name: Check that the notebooks are valid JSON
-        run: |
-          for notebook in notebooks/*.ipynb; do
-            python -m json.tool "$notebook" > /dev/null
-          done
 
   checks:
     runs-on: ubuntu-latest
@@ -57,7 +52,7 @@ jobs:
       - *setup-python
       - *cache-pip
       - name: Install the package
-        run: python -m pip install -e ".[train,scrape,scan,dev]"
+        run: python -m pip install -e ".[scan,dev]"
       - name: Run the full Python suite
         run: python -m pytest --durations=10
       - name: Check phone and desktop layouts on sample cards

@@ -32,7 +32,7 @@ tar -C "$REPO_DIR" \
   --exclude='*.pyc' \
   --exclude='*.egg-info' \
   -czf "$TMP_TAR" \
-  Dockerfile .dockerignore docker-compose.yml pyproject.toml README.md src
+  Dockerfile .dockerignore docker-compose.yml pyproject.toml README.md LICENSE src
 
 echo "==> Uploading source to ${NAS_HOST} (CT ${CT_ID}:/opt/card-grading)..."
 ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- mkdir -p /opt/card-grading"

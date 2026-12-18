@@ -25,3 +25,7 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 | [`card-inspect.h`](card-inspect.h) | Read-only scanner maintenance/capability inspection helper |
 
 Rebuild after modifying any file in this directory. Remove `src/card_grading/_epsonds_card_v1.so` while the app is closed to uninstall.
+
+## License
+
+`card-inspect.h` and `epsonds-card.patch` are licensed under **`GPL-2.0-only`** to match SANE's `epsonds` backend (separate from the repository's root [PolyForm Noncommercial 1.0.0](../../LICENSE) license).
