@@ -512,12 +512,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 raise ApiError(f"Wait until '{job.name}' has finished: it is working on the catalogue",
                                HTTPStatus.CONFLICT)
 
-    def _check_sets(self) -> int:
-        """Hold every card in the catalogue against its set checklist and watchlist. Returns rows updated."""
+    def _check_sets(self, batch: str | None = None) -> int:
+        """Keep cross-box matches visible without writing to cards outside the selection."""
         with self.lock:
             columns, rows = read_catalogue(self.library)
             changed = sets.check_rows(rows, sets.load_checklist(self.library),
-                                      identify.load_watchlist(self.library), library=self.library)
+                                      identify.load_watchlist(self.library), library=self.library, batch=batch)
             if changed:
                 write_catalogue(self.library, columns, rows)
             return changed

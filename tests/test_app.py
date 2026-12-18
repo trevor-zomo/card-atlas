@@ -194,6 +194,25 @@ def test_prices_can_be_typed_in(server, library):
     assert (card["price_product"], card["priced_at"]) == ("", "")
 
 
+def test_price_tools_only_update_the_selected_box(server, library):
+    columns, rows = capture.read_catalogue(library / "cards.csv")
+    for index, row in enumerate(rows):
+        row.update(year="1981", brand="FLEER", card_number="200", player="TOM SEAVR" if index == 2 else "TOM SEAVER",
+                   card_code="1981-FLEER-200", price_product=app.prices.BY_HAND if index else "",
+                   price_ungraded="63.25" if index else "", batch="box02" if index == 2 else "box01")
+    capture.write_catalogue(library / "cards.csv", columns + list(rows[-1]), rows)
+    app.sets.add_set(library, "1981", "Fleer", ["Tom Seaver #200|1.44|13.28|40.84"])
+    protected = capture.read_catalogue(library / "cards.csv")[1][-1]
+    assert call(server + "/api/prices/box", {"redo": True})[0] == 400
+    for path, redo in (("/api/prices", False), ("/api/prices/box", True)):
+        assert call(server + path, {"batch": "box01", "redo": redo})[0] == 200
+        assert wait_for_job(server)["state"] == "done"
+        first, hand, other = capture.read_catalogue(library / "cards.csv")[1]
+        assert first["price_ungraded"] == "1.44"
+        assert hand["price_ungraded"] == ("1.44" if redo else "63.25")
+        assert {k: v for k, v in other.items() if v} == {k: v for k, v in protected.items() if v}
+
+
 def photo_card(seed):
     """A card whose inside is a picture of many colours, as a front is."""
     hues = Image.linear_gradient("L").rotate(seed * 37).resize((670, 970))
@@ -1162,6 +1181,10 @@ def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
     assert len(result["partial"]) == 3
     assert result["attention"] == ["box01-0001", "box01-0002"]
     assert result["unpriced"] and result["zero"]
+    assert result["copies"] == ["box01-0001", "box01-0002"]
+    assert result["doubled"] == result["copies"]
+    assert result["priceRequests"] == [["/api/prices/box", {"batch": "B", "redo": True}],
+                                       ["/api/prices/box", {"batch": "A", "redo": False}]]
 
 
 def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, tmp_path, monkeypatch):

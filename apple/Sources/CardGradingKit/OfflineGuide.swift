@@ -82,7 +82,7 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     /// How a set is told from the others: its year and its maker, however the maker is spelled.
     public static func id(year: String, brand: String) -> String {
-        let maker = brand.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let maker = brand.lowercased().unicodeScalars.filter { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
         return "\(year.trimmingCharacters(in: .whitespaces))|\(String(String.UnicodeScalarView(maker)))"
     }
 

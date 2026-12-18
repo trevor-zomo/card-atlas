@@ -663,8 +663,9 @@ extension AppStore {
         state.rescanCenter?[index].pulled = result.pulled
     }
 
-    public func startPrices(redo: Bool) async {
-        await startTool("look prices up") { try await $0.startPrices(redo: redo) }
+    public func startPrices(redo: Bool, batch: String? = nil) async {
+        let selection = batch ?? toolsBatch
+        await startTool("look prices up") { try await $0.startPrices(redo: redo, batch: selection) }
     }
 
     /// Has the AI grader grade the cards of the chosen box (or of all) that it has not graded; with `redo`, all of them.

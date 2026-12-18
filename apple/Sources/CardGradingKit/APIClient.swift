@@ -810,8 +810,9 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/ai_grade", method: "POST", bodyDict: payload)
     }
 
-    public func startPrices(redo: Bool) async throws -> JobStatus {
-        try await sendJSON(path: "/api/prices", method: "POST", bodyDict: ["redo": redo])
+    public func startPrices(redo: Bool, batch: String = "") async throws -> JobStatus {
+        try await sendJSON(path: batch.isEmpty ? "/api/prices" : "/api/prices/box", method: "POST",
+                           bodyDict: ["redo": redo, "batch": batch])
     }
 
     public func startImportPricesCSV(source: String, year: String, brand: String, sport: String) async throws -> JobStatus {

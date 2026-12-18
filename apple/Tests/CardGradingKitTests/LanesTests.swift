@@ -449,6 +449,8 @@ struct LanesTests {
                 return (200, labelling)
             case ("GET", "/api/grader"):
                 return (200, "{\"url\": \"http://spark2:8010\", \"model\": \"convnextv2\", \"reachable\": false, \"detail\": \"timed out\", \"checked_at\": \"\", \"temperature\": null, \"epoch\": null, \"best_val_mae\": null}")
+            case ("POST", "/api/prices"), ("POST", "/api/prices/box"):
+                return (200, job(22, "Prices", lane: "work", kind: "tool"))
             case ("POST", "/api/ai_grade"):
                 return (200, job(21, "AI grade (box03)", lane: "work", kind: "tool"))
             case ("POST", "/api/card/box03-0001/ai_grade"):
@@ -469,6 +471,11 @@ struct LanesTests {
 
         let grader = try await client.fetchGrader(refresh: true)
         #expect(grader.reachable == false && grader.detail == "timed out" && grader.bestValMae == nil)
+        _ = try await client.startPrices(redo: true, batch: "box03")
+        #expect(LaneServer.requests(to: "/api/prices/box").last?["batch"] as? String == "box03")
+        #expect(LaneServer.requests(to: "/api/prices/box").last?["redo"] as? Bool == true)
+        _ = try await client.startPrices(redo: false)
+        #expect(LaneServer.requests(to: "/api/prices").last?["redo"] as? Bool == false)
         _ = try await client.startAIGrade(batch: "box03", redo: false)
         #expect(LaneServer.requests(to: "/api/ai_grade").last?["batch"] as? String == "box03")
         #expect(LaneServer.requests(to: "/api/ai_grade").last?["redo"] as? Bool == false)

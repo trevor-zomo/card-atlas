@@ -26,6 +26,12 @@ struct ToolsView: View {
     @State private var apiOnlyMissing: Bool = true
     @State private var showServerLogs: Bool = false
     @State private var reviewPage: RescanPage?
+    private struct PriceScope {
+        let batch: String
+        let source: String
+        var label: String { batch.isEmpty ? "all boxes" : batch }
+    }
+    @State private var priceScope: PriceScope?
     #if os(macOS)
     @StateObject private var macDiscovery = BonjourDiscovery()
     @State private var remoteURLDraft: String = ""
@@ -96,6 +102,24 @@ struct ToolsView: View {
         }
         .background(AppColors.pageBackground)
         .sheet(item: $reviewPage) { RescanCenterView(initial: $0) }
+        .confirmationDialog(
+            "Replace prices in \(priceScope?.label ?? "this selection")?",
+            isPresented: Binding(get: { priceScope != nil }, set: { if !$0 { priceScope = nil } }),
+            titleVisibility: .visible, presenting: priceScope
+        ) { scope in
+            Button("Replace prices", role: .destructive) {
+                Task {
+                    guard scope.source == store.collectionSource, scope.batch == store.toolsBatch else {
+                        store.showToast("The selection changed. Choose a box and try again.")
+                        return
+                    }
+                    await store.startPrices(redo: true, batch: scope.batch)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This includes prices you typed in by hand. Cards without a guide match may lose their prices.")
+        }
         .onAppear {
             syncSettingFields()
             #if os(macOS)
@@ -578,7 +602,11 @@ struct ToolsView: View {
                         .disabled(stood.waiting == 0 || !store.canReadOnDevice)
                     }
                     Button(step.redo) {
-                        start(step, redo: true)
+                        if step.id == "price" {
+                            priceScope = PriceScope(batch: store.toolsBatch, source: store.collectionSource)
+                        } else {
+                            start(step, redo: true)
+                        }
                     }
                 }
             }

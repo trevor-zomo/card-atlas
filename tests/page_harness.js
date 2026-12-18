@@ -272,9 +272,32 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         showCards(filter, search);
         return view.map(card => card.card_id);
       };
-      return {number: find("Ryan #58"), suffix: find("#58a"), partial: find("58"),
+      const found = {number: find("Ryan #58"), suffix: find("#58a"), partial: find("58"),
         attention: find("", "attention"), unpriced: !valued(a), zero: valued({value:"0.00"})};
+      const set = {year:"1975", brand:"O-PEE-CHEE", name:"OPC"};
+      Object.assign(a, {year:"1975", brand:set.brand, card_number:"#58A"});
+      Object.assign(b, {year:"1975", brand:"O Pee Chee", card_number:"58a", duplicate:"copy"});
+      Object.assign(c, {year:"1975", brand:set.brand, card_number:"58A", duplicate:"rescan"});
+      showCards("", "", "", undefined, set);
+      found.copies = view.map(card => card.card_id);
+      showCards("", "", "", undefined, {...set, numbers:new Set(["58A"])});
+      found.doubled = view.map(card => card.card_id);
+      return found;
     })()`, page);
+    const standard = page.fetch;
+    const prices = report.library.priceRequests = [];
+    page.fetch = async (url, options) => {
+      prices.push([url, JSON.parse(options.body)]);
+      return {ok:true, json:async () => ({})};
+    };
+    getElementById("tbatch").value = "A";
+    await getElementById("pricesall").onclick();
+    getElementById("tbatch").value = "B";
+    await getElementById("pricesall").onclick();
+    await getElementById("pricesall").onclick();
+    getElementById("tbatch").value = "A";
+    await getElementById("prices").onclick();
+    page.fetch = standard;
   }
   if (flags.includes("--review") && !errors.length) {
     const run = script => vm.runInContext(script, page);

@@ -114,11 +114,13 @@ public struct ActiveSetFilter: Equatable, Sendable {
         if let ids = cardIds {
             return ids.contains(card.cardId)
         }
-        guard card.year == year, card.brand.uppercased() == brand.uppercased() else {
+        let number = GuideSet.numberKey(card.cardNumber)
+        guard !number.isEmpty,
+              GuideSet.id(year: card.year, brand: card.brand) == GuideSet.id(year: year, brand: brand) else {
             return false
         }
         if let numbers = cardNumbers {
-            return numbers.contains(card.cardNumber.uppercased())
+            return numbers.contains(number.uppercased())
         }
         return true
     }

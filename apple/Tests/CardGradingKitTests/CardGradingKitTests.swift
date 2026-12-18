@@ -1519,6 +1519,10 @@ struct CardGradingKitTests {
         let exactSet = ActiveSetFilter(year: "1975", brand: "TOPPS", name: "1975 Topps")
         #expect(exactSet.matches(reg))
         #expect(!exactSet.matches(mini))
+        let copies = ActiveSetFilter(year: "1975", brand: "O-PEE-CHEE", name: "OPC", cardNumbers: ["58A"])
+        #expect(copies.matches(Card(cardId: "c1", year: "1975", brand: "O Pee Chee", cardNumber: "#58a")))
+        #expect(!copies.matches(Card(cardId: "c2", year: "1975", brand: "O Pee Chee", cardNumber: "58")))
+        #expect(!exactSet.matches(Card(cardId: "c3", year: "1975", brand: "TOPPS")))
     }
 
     @Test("OfflineCache persists and invalidates snapshots and thumbnails")

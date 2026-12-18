@@ -456,9 +456,11 @@ def price_row(row: dict, library: Path, redo: bool = False) -> bool:
     return any(row.get(col, "") != before[col] for col in PRICE_COLUMNS)
 
 
-def price_library(library: Path, redo: bool = False, say=lambda line: None) -> tuple[int, int]:
+def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
+                  batch: str | None = None) -> tuple[int, int]:
     """Fill in the prices of the cards of a library from its price guide.
 
+    Only cards in the requested box are eligible, including when replacing hand-entered prices.
     Every card whose year, maker and card number are known is looked up again, as the guide may
     have changed, but for the cards whose prices were typed into the app: those are only replaced
     with ``redo``. Cards in identity review retain their prices until confirmation. Other cards
@@ -482,7 +484,7 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None) -> t
         looked_up, found, uncovered = set(), set(), set()
         for row in rows:
             # A previous, disputed number can still be a valid key for a different player.
-            if row.get("card_id") in held:
+            if (batch is not None and row.get("batch") != batch) or row.get("card_id") in held:
                 continue
             if row.get("price_product") == BY_HAND and not redo:
                 continue

@@ -195,7 +195,7 @@ function renderSets() {
       year: set.year, brand: set.brand, name, ids: new Set(set.unknown), label: `${name} \u2014 unknown numbers`
     }) }, `Check ${set.unknown.length} unknown #`));
     if (doubles.length) actions.push(h("button", { onclick: () => showCards("", "", "", undefined, {
-      year: set.year, brand: set.brand, name, numbers: new Set(doubles.map(([num]) => num.toUpperCase())), label: `${name} \u2014 extra copies`
+      year: set.year, brand: set.brand, name, numbers: new Set(doubles.map(([num]) => numberKey(num))), label: `${name} \u2014 extra copies`
     }) }, `Show ${doubles.length} doubled #`));
     return h("section", { className: "panel setrow" },
       h("div", { className: "name" }, h("b", {}, name), h("span", { className: "have" }, `${set.have} of ${set.cards} \u00b7 ${set.have ? Math.max(1, Math.floor(pct)) : 0}%`)),
@@ -360,6 +360,10 @@ function renderFilterChips(pool) {
   FILTER_CHIPS.forEach((chip, i) => buttons[i] && buttons[i].setAttribute("aria-pressed", String(active === chip.key)));
 }
 
+// Keep these in sync with pricedb.card_key and GuideSet so set totals match their drill-downs.
+const makerKey = value => (value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const numberKey = value => String(value || "").trim().replace(/^#+/, "").toUpperCase();
+
 function renderGrid() {
   const words = $("search").value.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
   const batch = $("fbatch").value, filter = $("filter").value;
@@ -371,12 +375,13 @@ function renderGrid() {
   const matchesSet = card => {
     if (!activeSet) return true;
     if (activeSet.ids) return activeSet.ids.has(card.card_id);
-    if (card.year !== activeSet.year || (card.brand || "").toUpperCase() !== activeSet.brand.toUpperCase()) return false;
-    if (activeSet.numbers) return activeSet.numbers.has((card.card_number || "").toUpperCase());
-    return true;
+    const number = numberKey(card.card_number);
+    if (!number || (card.year || "").trim() !== activeSet.year.trim() ||
+        makerKey(card.brand) !== makerKey(activeSet.brand)) return false;
+    return !activeSet.numbers || activeSet.numbers.has(number);
   };
   const matchesWord = (card, word) => word.startsWith("#")
-    ? String(card.card_number || "").toLowerCase().replace(/^#/, "") === word.slice(1)
+    ? numberKey(card.card_number) === numberKey(word)
     : [card.card_id, card.card_code, card.card_number, card.player, card.player_position,
         card.team, card.brand, card.year, card.category, card.rarity, card.note, card.triage]
       .some(text => (text || "").toLowerCase().includes(word));

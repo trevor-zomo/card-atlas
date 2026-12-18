@@ -656,7 +656,7 @@ class PipelineMixin:
         Cards that could not be read stay unread, and the rest is done all the same (see ``_read``).
         """
         said = self._read(job, batch, redo)
-        said += self._check_and_price(job)
+        said += self._check_and_price(job, batch)
         said += rescan_center.join(self, job)
 
         settings = self.settings()
@@ -688,15 +688,15 @@ class PipelineMixin:
         remaining = wanted - identity_drafts.held_ids(self.library, rows)
         return sum(1 for row in rows if row["card_id"] in remaining and is_unread(row))
 
-    def _check_and_price(self, job: Job) -> list[str]:
+    def _check_and_price(self, job: Job, batch: str | None = None) -> list[str]:
         """Hold the cards against the lists of their sets and look their prices up. Returns what there is to say."""
         said = []
-        changed = self._check_sets()
+        changed = self._check_sets(batch)
         if changed:
             said.append(f"{changed} checked against the list of their set")
         job.at(STEP_PRICE)
         job.say("Looking the prices up ...")
-        looked_up, found = prices.price_library(self.library, say=self._price_remarks(job))
+        looked_up, found = prices.price_library(self.library, batch=batch, say=self._price_remarks(job))
         if looked_up:
             said.append(f"prices found for {found} of {looked_up}")
         return said
@@ -762,7 +762,7 @@ class PipelineMixin:
             if left and not stopped:
                 job.went_wrong(f"{cards_of(left)} could not be read")
             # what was read is held against the lists of the sets, which puts a name right that was read a letter off
-            self._check_sets()
+            self._check_sets(batch)
             if not job.stop.is_set():
                 for message in rescan_center.join(self, job):
                     job.say(message)
@@ -873,17 +873,25 @@ class PipelineMixin:
         )
         return self.start(name, work, writes_catalogue=False)
 
+    def price_box(self, options: dict) -> dict:
+        # A dedicated route fails closed when a newer phone talks to a server that ignores batch.
+        if not str(options.get("batch") or "").strip():
+            raise ApiError("Choose a box to look up prices.")
+        return self.prices(options)
+
     def prices(self, options: dict) -> dict:
+        batch = str(options.get("batch") or "").strip() or None
+
         def work(job: Job) -> str:
             # first the lists of the sets: a card that was misread gets no prices
-            self._check_sets()
+            self._check_sets(batch)
             job.say("Looking the prices up ...")
-            looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")),
+            looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), batch=batch,
                                                     say=self._price_remarks(job))
             if not looked_up:
                 return "No identified cards to look up: identify the cards first"
             return f"Prices found for {found} of {looked_up} different cards"
-        return self.start("Prices", work)
+        return self.start(f"Prices ({batch})" if batch else "Prices", work)
 
     def import_prices_csv(self, options: dict) -> dict:
         source = str(options.get("source") or "").strip()
@@ -912,7 +920,7 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
-            self._check_sets()
+            self._check_sets(batch)
             job.say("Querying the PriceCharting / SportsCardsPro API ...")
             looked_up, found = pricedb.sync_from_api(
                 self.library, token=token, batch=batch, only_missing=only_missing, redo=redo,

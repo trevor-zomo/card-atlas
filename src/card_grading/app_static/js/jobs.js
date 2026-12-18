@@ -215,19 +215,28 @@ async function run(path, options) {
     return false;
   }
 }
-// a button that does a lot (every card of the library again) asks once more before it does
+// A second click must confirm the same box in the same library, even after a background refresh.
 function confirmed(button, action) {
   const label = button.textContent;
+  let pending, timer;
+  const reset = () => {
+    clearTimeout(timer);
+    pending = undefined;
+    button.textContent = label;
+  };
+  $("tbatch").addEventListener("change", reset);
   button.onclick = () => {
-    if (button.dataset.confirm !== "1") {
-      button.dataset.confirm = "1";
-      button.textContent = "Press again to confirm";
-      setTimeout(() => { button.dataset.confirm = ""; button.textContent = label; }, 4000);
+    const batch = $("tbatch").value;
+    const scope = JSON.stringify([state.home?.source?.key || state.library, batch]);
+    if (pending !== scope) {
+      reset();
+      pending = scope;
+      button.textContent = "Confirm for " + (batch || "all boxes");
+      timer = setTimeout(reset, 5000);
       return;
     }
-    button.dataset.confirm = "";
-    button.textContent = label;
-    action();
+    reset();
+    return action(batch);
   };
 }
 
@@ -296,7 +305,7 @@ for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"
   $(id).addEventListener("change", () => { if (id === "device") store("device", $("device").value); updateScanMode(); });
 $("process").onclick = () => run("/api/process", { batch: $("tbatch").value });
 $("identify").onclick = () => run("/api/identify", { batch: $("tbatch").value });
-confirmed($("identifyall"), () => run("/api/identify", { redo: true, batch: $("tbatch").value }));
+confirmed($("identifyall"), batch => run("/api/identify", { redo: true, batch }));
 $("tbatch").addEventListener("change", renderPipeline);
 $("readercheck2").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
@@ -307,10 +316,13 @@ $("graderurl").addEventListener("change", async () => { if (await setting("grade
 $("assess").onclick = () => previewMeasurements("waiting", {batch: $("tbatch").value});
 $("assessall").onclick = () => previewMeasurements("all", {batch: $("tbatch").value});
 $("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value });
-confirmed($("aigradeall"), () => run("/api/ai_grade", { batch: $("tbatch").value, redo: true }));
+confirmed($("aigradeall"), batch => run("/api/ai_grade", { batch, redo: true }));
 $("remeasureall").onclick = $("remeasureall2").onclick = () => previewMeasurements("stale");
-$("prices").onclick = () => run("/api/prices", {});
-confirmed($("pricesall"), () => run("/api/prices", { redo: true }));
+function lookUpPrices(batch, redo) {
+  return run(batch ? "/api/prices/box" : "/api/prices", { batch, redo });
+}
+$("prices").onclick = () => lookUpPrices($("tbatch").value, false);
+confirmed($("pricesall"), batch => lookUpPrices(batch, true));
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });
 $("fetchapi").onclick = () => run("/api/prices/api", { token: $("pctoken").value, only_missing: $("pconlymissing").checked, redo: false, batch: $("tbatch").value });
 $("backup").onclick = () => { store("backupto", $("backupto").value.trim()); run("/api/backup", { folder: $("backupto").value }); };

@@ -435,7 +435,7 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
 
 
 def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None, *,
-               library: Path | None = None) -> int:
+               library: Path | None = None, batch: str | None = None) -> int:
     """Hold the cards of a catalogue against the lists of their sets (see ``check_identity``), and put their
     team and position in one form (see ``identify.tidy``). Returns how many changed.
 
@@ -446,8 +446,17 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
     changed = 0
     of_loads = load_sets(rows, checklist)
     held = identity_drafts.held_ids(library, rows) if library else set()
+    if batch is not None:
+        from card_grading import app_cards
+
+        # Duplicate checks need the whole catalogue, but may only write the selected box.
+        # Defer identity changes for a physical card spanning boxes to a library-wide check.
+        for cid, group in app_cards.same_card(rows).items():
+            if any(r.get("batch") != batch for r in group):
+                held.add(cid)
+        rows = [r if r.get("batch") == batch else r.copy() for r in rows]
     for row in rows:
-        if row.get("card_id") in held:
+        if (batch is not None and row.get("batch") != batch) or row.get("card_id") in held:
             continue
         if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
                                                                          or row.get("identify_note")):
