@@ -239,7 +239,7 @@ extension AppStore {
     }
 
     public func cornerCacheKey(cardId: String, side: String, corner: CornerPosition) -> String {
-        scanSource.key("corner/\(cardId)/\(side)/\(corner.rawValue)", stamp: card(withId: cardId)?.scannedAt ?? "")
+        scanSource.key("corner/\(cardId)/\(side)/\(corner.rawValue)", stamp: card(withId: cardId)?.imageStamp ?? "")
     }
 
     func invalidateCornerImages(cardId: String, sides: [String]) async {
@@ -578,7 +578,7 @@ extension AppStore {
         }
     }
 
-    private static func ownedSetIds(from cards: [Card]) -> Set<String> {
+    static func ownedSetIds(from cards: [Card]) -> Set<String> {
         Set(cards.compactMap { card in
             let year = card.year.trimmingCharacters(in: .whitespaces)
             let brand = card.brand.trimmingCharacters(in: .whitespaces)

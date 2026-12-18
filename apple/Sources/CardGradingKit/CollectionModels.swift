@@ -1,0 +1,192 @@
+import Foundation
+
+/// The server owns the queues. Each device only remembers its position and the last counters it saw.
+public struct LibraryHome: Codable, Sendable, Equatable {
+    public struct Source: Codable, Sendable, Equatable {
+        public let key, label, host, name: String
+    }
+    public struct Box: Codable, Sendable, Equatable, Identifiable {
+        public var id: String { batch }
+        public let batch: String
+        public let identified, total: Int
+    }
+    public struct Action: Codable, Sendable, Equatable, Identifiable {
+        public let kind: String
+        public let count: Int
+        public var cardID: String
+        public var id: String { kind }
+        enum CodingKeys: String, CodingKey { case kind, count, cardID = "card_id" }
+    }
+    public let source: Source
+    public let tasks: [Action]
+    public let boxes: [Box]
+    public let batch: String
+    public let recent: [String]
+
+    public func actions(resuming cardID: String?, queue: IdentityQueue?) -> [Action] {
+        guard let cardID, !cardID.isEmpty, let lead = tasks.first, !["matches", "session"].contains(lead.kind),
+              let card = queue?.items.first(where: { $0.cardID == cardID }), card.status != .later else { return tasks }
+        let kind = card.checkPair == true ? "pairs" : card.status.rawValue
+        guard let index = tasks.firstIndex(where: { $0.kind == kind }) else { return tasks }
+        var result = tasks
+        var current = result.remove(at: index)
+        current.cardID = cardID
+        result.insert(current, at: 0)
+        return result
+    }
+}
+
+public struct LibraryActivity: Codable, Sendable, Equatable {
+    public let cursor, added, edits: Int
+    public let items: [LibraryChange]
+}
+
+public struct LibraryChange: Codable, Sendable, Equatable, Identifiable {
+    public let seq, count: Int
+    public let id, kind, created, title, cardID, player, runID, status: String
+    public let canUndo: Bool
+    enum CodingKeys: String, CodingKey {
+        case seq, count, id, kind, created, title, player, status
+        case cardID = "card_id", runID = "run_id", canUndo = "can_undo"
+    }
+}
+
+public struct ChangePage: Decodable, Sendable {
+    public let items: [LibraryChange]
+    public let more: Bool
+}
+
+public struct ChangeDetail: Decodable, Sendable, Identifiable {
+    public struct Field: Decodable, Sendable, Identifiable {
+        public var id: String { field }
+        public let field, label, before, after: String
+        enum CodingKeys: String, CodingKey { case field, label, before, after }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            field = try c.decode(String.self, forKey: .field)
+            label = try c.decode(String.self, forKey: .label)
+            before = c.decodeFlexibleString(.before)
+            after = c.decodeFlexibleString(.after)
+        }
+    }
+    public struct Entry: Decodable, Sendable, Identifiable {
+        public var id: String { cardID }
+        public let cardID: String
+        public let changes: [Field]
+        enum CodingKeys: String, CodingKey { case changes, cardID = "card_id" }
+    }
+    public var id: String { event.id }
+    public let event: LibraryChange
+    public let cards: [Entry]
+    enum CodingKeys: String, CodingKey { case cards }
+    public init(from decoder: Decoder) throws {
+        event = try LibraryChange(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cards = try c.decode([Entry].self, forKey: .cards)
+    }
+}
+
+public struct UndoResult: Decodable, Sendable {
+    public let id, cardID: String
+    public let restored: Bool
+    enum CodingKeys: String, CodingKey { case restored, id, cardID = "card_id" }
+}
+
+public struct CaptureIssue: Codable, Sendable, Equatable {
+    public let code, side, title, advice, cardID: String
+    enum CodingKeys: String, CodingKey { case code, side, title, advice, cardID = "card_id" }
+}
+
+public struct CaptureReport: Codable, Sendable, Equatable {
+    public struct Item: Codable, Sendable, Equatable, Identifiable {
+        public var id: Int { index }
+        public let index: Int
+        public let issues: [CaptureIssue]
+    }
+    public let items: [Item]
+    public var flagged: [Item] { items.filter { !$0.issues.isEmpty } }
+}
+
+public struct LoadReview: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { token }
+    public let token: String
+    public let total: Int
+    public let items: [CaptureReport.Item]
+}
+
+public struct RepairItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { cardID }
+    public let cardID, kind, reason: String
+    enum CodingKeys: String, CodingKey { case kind, reason, cardID = "card_id" }
+}
+
+public struct RepairScan: Decodable, Sendable, Identifiable {
+    public var id: String { cardID }
+    public let cardID, version, frontName, backName, number, warning: String
+    public let place, total, frontRotation, backRotation: Int
+    public let manual: Bool
+    enum CodingKeys: String, CodingKey {
+        case cardID = "card_id", version, number, manual, warning, place, total
+        case frontName = "front_name", backName = "back_name"
+        case frontRotation = "front_rotation", backRotation = "back_rotation"
+    }
+}
+
+public struct RepairDetail: Decodable, Sendable {
+    public let card: RepairScan
+    public let neighbors: [RepairScan]
+    public let issues: [CaptureIssue]
+    public let previous, next: String
+}
+
+public enum RepairSide: String, CaseIterable, Sendable { case front, back }
+
+public struct RepairRequest: Sendable {
+    public enum Source: Sendable {
+        case replacement(Data)
+        case exchange(RepairScan)
+    }
+    public let card: RepairScan
+    public let side: RepairSide
+    public let source: Source
+
+    public init(card: RepairScan, side: RepairSide, source: Source) {
+        self.card = card
+        self.side = side
+        self.source = source
+    }
+
+    public var scans: [RepairScan] {
+        if case .exchange(let other) = source { return [card, other] }
+        return [card]
+    }
+
+    /// The preview and on-device reads must use the identical proposed pairs.
+    public func original(for scan: RepairScan, side face: RepairSide) -> RepairScan? {
+        guard face == side else { return scan }
+        switch source {
+        case .exchange(let other): return scan.id == card.id ? other : card
+        case .replacement: return nil
+        }
+    }
+}
+
+public struct RepairPreview: Decodable, Sendable {
+    public struct Check: Decodable, Sendable, Identifiable {
+        public var id: String { cardID }
+        public let cardID: String
+        public let issues: [CaptureIssue]
+        enum CodingKeys: String, CodingKey { case issues, cardID = "card_id" }
+    }
+    public let preview: String
+    public let checks: [Check]
+    public let thumbnail: Data?
+}
+
+public struct RepairResult: Decodable, Sendable {
+    public let cardIDs, manual, needsRead: [String]
+    public let activityID: String
+    enum CodingKeys: String, CodingKey {
+        case manual, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
+    }
+}

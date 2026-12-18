@@ -182,7 +182,13 @@ public enum Activity {
             let line = plain(job.latestLogLine)
             var title = runningName(job)
             var detail = line
-            if job.step == "crop", let counted = job.counted {
+            if let review = job.qualityReview {
+                title = "Paused before adding"
+                detail = "\(review.items.count) of \(cards(review.total)) flagged. Review the scans to continue."
+            } else if job.step == "check", let counted = job.counted {
+                title = "Checking \(counted.done.formatted()) of \(counted.total.formatted())"
+                detail = job.name
+            } else if job.step == "crop", let counted = job.counted {
                 title = "Cropping \(counted.done.formatted()) of \(counted.total.formatted())"
                 detail = job.name
             }
@@ -191,7 +197,7 @@ public enum Activity {
                 lane: .scan, tone: .working, systemImage: "scanner", title: title,
                 detail: disconnected ? lostConnection : detail,
                 fraction: job.progressFraction,
-                actions: job.cancellable ? [.stop] : [], signature: signature
+                actions: job.cancellable && job.qualityReview == nil ? [.stop] : [], signature: signature
             )
         }
         if dismissed.contains(signature) { return nil }

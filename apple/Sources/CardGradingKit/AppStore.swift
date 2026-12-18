@@ -94,8 +94,8 @@ public final class AppStore: ObservableObject {
             var stamps = [String: String]()
             stamps.reserveCapacity(state.cards.count * 2)
             for card in state.cards {
-                if !card.frontFile.isEmpty { stamps[card.frontFile] = card.scannedAt }
-                if !card.backFile.isEmpty { stamps[card.backFile] = card.scannedAt }
+                if !card.frontFile.isEmpty { stamps[card.frontFile] = card.imageStamp }
+                if !card.backFile.isEmpty { stamps[card.backFile] = card.imageStamp }
             }
             scanStamps = stamps
         }
@@ -217,12 +217,17 @@ public final class AppStore: ObservableObject {
     // MARK: - Toast / Feedback
 
     @Published public private(set) var toastMessage: String?
+    @Published public private(set) var toastUndoID: String?
+    @Published public internal(set) var visitSummary = ""
+    @Published public internal(set) var resumedIdentityID = ""
+    var visitSource = ""
+    var visitSummaries = [String: String]()
 
     public let cache: OfflineCache
     public let guideStore: OfflineGuideStore
     public let uploadQueue: UploadQueue
     public let visionEngine = OnDeviceVisionEngine()
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     /// The session that the server is asked through; `nil` for one of the app's own (the tests have theirs).
     private let session: URLSession?
     /// The client of the server that the app is set to, kept so that every request goes through
@@ -341,13 +346,15 @@ public final class AppStore: ObservableObject {
         selectedTab = .cards
     }
 
-    public func showToast(_ text: String) {
+    public func showToast(_ text: String, undo id: String? = nil) {
+        toastUndoID = id
         toastMessage = text
         toastTask?.cancel()
         toastTask = Task {
-            try? await Task.sleep(for: .seconds(4.2))
+            try? await Task.sleep(for: .seconds(id == nil ? 4.2 : 9))
             if !Task.isCancelled {
                 toastMessage = nil
+                toastUndoID = nil
             }
         }
     }
@@ -415,6 +422,7 @@ public final class AppStore: ObservableObject {
             await visionEngine.selectSource(ScanSource(server: serverURLString, library: fetched.library))
             guard generation == refreshGeneration else { return }
             state = fetched
+            noteLibraryVisit()
             connectionStatus = .online
             pollErrors = 0
             pollDisconnected = false

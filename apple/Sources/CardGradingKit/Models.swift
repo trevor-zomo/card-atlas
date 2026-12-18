@@ -101,6 +101,9 @@ public struct AppState: Codable, Sendable, Equatable {
     public var guidedRescans = false
     public var rescanSession: RescanSession?
     public var identityQueue: IdentityQueue?
+    public var home: LibraryHome?
+    public var recentActivity: LibraryActivity?
+    public var scanRepairs: [RepairItem]?
     /// Which set lists and prices the server hands out at /api/guide; "" from a server that has none to hand out.
     public var guideVersion: String
 
@@ -124,6 +127,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case staleMeasurements = "stale_measurements"
         case rescanCenter = "rescan_center"
         case guidedRescans = "guided_rescans", rescanSession = "rescan_session", identityQueue = "identity_queue"
+        case home, recentActivity = "activity", scanRepairs = "scan_repairs"
         case guideVersion = "guide_version"
     }
 
@@ -187,6 +191,9 @@ public struct AppState: Codable, Sendable, Equatable {
         guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: c.contains(.rescanSession))
         rescanSession = try c.decodeIfPresent(RescanSession.self, forKey: .rescanSession)
         identityQueue = try c.decodeIfPresent(IdentityQueue.self, forKey: .identityQueue)
+        home = try c.decodeIfPresent(LibraryHome.self, forKey: .home)
+        recentActivity = try c.decodeIfPresent(LibraryActivity.self, forKey: .recentActivity)
+        scanRepairs = try c.decodeIfPresent([RepairItem].self, forKey: .scanRepairs)
         guideVersion = c.decodeFlexibleString(.guideVersion)
     }
 }
@@ -384,6 +391,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var id: String { cardId }
 
     public var cardId: String
+    public var editVersion: String?
+    public var imageRevision: String?
+    public var activityID: String?
     public var batch: String
     public var position: Int
     public var frontFile: String
@@ -492,6 +502,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case aiProbMap = "ai_prob_map"
         case aiEV = "ai_ev"
         case cardId = "card_id"
+        case editVersion = "edit_version", imageRevision = "image_revision", activityID = "activity_id"
         case frontFile = "front_file"
         case backFile = "back_file"
         case scannedAt = "scanned_at"
@@ -693,6 +704,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cardId = c.decodeFlexibleString(.cardId)
+        editVersion = try c.decodeIfPresent(String.self, forKey: .editVersion)
+        imageRevision = try c.decodeIfPresent(String.self, forKey: .imageRevision)
+        activityID = try c.decodeIfPresent(String.self, forKey: .activityID)
         batch = c.decodeFlexibleString(.batch)
         position = c.decodeFlexibleInt(.position) ?? 0
         frontFile = c.decodeFlexibleString(.frontFile)

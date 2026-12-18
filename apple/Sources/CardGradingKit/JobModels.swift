@@ -169,6 +169,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     /// The IDs saved by this import. Older servers omit the field.
     public var cardIds: [String]
     public var runID: String?
+    public var qualityReview: LoadReview?
 
     // What a server with lanes says of the job besides. All of it is empty, false or 0 from a
     // server from before the lanes, and from a snapshot that was kept of one.
@@ -195,6 +196,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         case uploadId = "upload_id"
         case cardIds = "card_ids"
         case runID = "run_id"
+        case qualityReview = "quality_review"
         case startedAt = "started_at"
         case finishedAt = "finished_at"
     }
@@ -284,6 +286,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         uploadId = c.decodeFlexibleString(.uploadId)
         cardIds = (try? c.decode([String].self, forKey: .cardIds)) ?? []
         runID = try c.decodeIfPresent(String.self, forKey: .runID)
+        qualityReview = try c.decodeIfPresent(LoadReview.self, forKey: .qualityReview)
         lane = c.decodeFlexibleString(.lane)
         kind = c.decodeFlexibleString(.kind)
         automatic = c.decodeFlexibleBool(.automatic, default: false)

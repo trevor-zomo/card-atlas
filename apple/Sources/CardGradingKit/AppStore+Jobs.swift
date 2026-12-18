@@ -299,7 +299,7 @@ extension AppStore {
         started(job, in: .work)
     }
 
-    public func importSessionFolder(_ path: String, target: RescanTarget) async throws {
+    public func importSessionFolder(_ path: String, target: RescanTarget, review: PhotoReviewer? = nil) async throws {
         guard !isPreparingFolder else { return }
         isPreparingFolder = true
         defer { isPreparingFolder = false }
@@ -314,7 +314,15 @@ extension AppStore {
             throw APIError.httpError(412, "The session changed. Check the selected copy before importing.")
         }
         if isRemoteServer || !connectionStatus.isOnline {
-            let kept = await keepCapture(batch: target.batch, cards: images, singleSided: false,
+            var approved = images
+            if let review {
+                guard let checked = await review(images, true, target) else { return }
+                approved = checked
+            }
+            guard target.library == state.library, target.step == state.rescanSession?.step else {
+                throw APIError.httpError(412, "The session changed. Check the selected card.")
+            }
+            let kept = await keepCapture(batch: target.batch, cards: approved, singleSided: false,
                                          secondLook: true, preserveSides: false, sessionTarget: target)
             if !kept { throw APIError.httpError(412, toastMessage ?? "The capture could not be saved.") }
         } else {
@@ -374,7 +382,7 @@ extension AppStore {
         }
     }
 
-    public func startImportFolder(_ folderOverride: String? = nil) async {
+    public func startImportFolder(_ folderOverride: String? = nil, review: PhotoReviewer? = nil) async {
         guard !isPreparingFolder else { return }
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -394,7 +402,7 @@ extension AppStore {
                 URL(fileURLWithPath: expandedPath),
                 batch: batch,
                 singleSided: target == nil && scanSingleSided,
-                secondLook: wasSecond, target: target
+                secondLook: wasSecond, target: target, review: review
             )
             return
         }
@@ -418,7 +426,8 @@ extension AppStore {
         batch: String,
         singleSided: Bool,
         secondLook: Bool,
-        target: RescanTarget?
+        target: RescanTarget?,
+        review: PhotoReviewer?
     ) async {
         isPreparingFolder = true
         defer { isPreparingFolder = false }
@@ -431,8 +440,13 @@ extension AppStore {
             showToast(error.localizedDescription)
             return
         }
+        var approved = cards
+        if let review {
+            guard let checked = await review(cards, secondLook, target) else { return }
+            approved = checked
+        }
         guard preparedTarget == target else { showToast("The selected card changed. Choose the folder again."); return }
-        if await keepCapture(batch: batch, cards: cards, singleSided: singleSided, secondLook: secondLook,
+        if await keepCapture(batch: batch, cards: approved, singleSided: singleSided, secondLook: secondLook,
                              preserveSides: false) {
             showToast("Queued \(cards.count) card\(cards.count == 1 ? "" : "s") for \(batch).")
         }

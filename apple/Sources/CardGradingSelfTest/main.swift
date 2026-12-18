@@ -192,7 +192,7 @@ func testLiveServer(urlString: String) async throws {
 let addedCardFields = [
     "unread", "needs_look", "worth", "grading_gain", "worth_grading", "long_gain", "long_shot",
     "grading_note", "corners_seen", "closer_look", "ladder",
-    "grade_review", "ai_grade", "ai_expected", "ai_model", "ai_prob_map", "ai_ev",
+    "grade_review", "ai_grade", "ai_expected", "ai_model", "ai_prob_map", "ai_ev", "edit_version", "image_revision",
 ]
 let currentAIFields: Set<String> = ["ai_grade", "ai_expected", "ai_probs", "ai_model", "ai_prob_map", "ai_ev"]
 let removedCardFields = [
@@ -312,6 +312,8 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         }
         if !sameNumber(rawCard["load_place"], card.loadPlace) { mismatch("load_place", card.cardId) }
         if !sameNumber(rawCard["load_size"], card.loadSize) { mismatch("load_size", card.cardId) }
+        if !sameText(rawCard["edit_version"], card.editVersion ?? "") { mismatch("edit_version", card.cardId) }
+        if !sameText(rawCard["image_revision"], card.imageRevision ?? "") { mismatch("image_revision", card.cardId) }
         if let rawReview = rawCard["grade_review"] {
             if let fields = rawReview as? [String: Any], let review = card.gradeReview {
                 if !sameText(fields["level"], review.level) || !sameText(fields["action"], review.action)
@@ -348,6 +350,30 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         if let without = cardsWithout[field], without > 0 {
             notSent.append(without == state.cards.count ? "cards[].\(field)" : "cards[].\(field) (on \(without) of \(state.cards.count) cards)")
         }
+    }
+
+    // The app also reads older offline snapshots. In strict mode a current server must supply
+    // these queues, including an explicit empty list when there is no repair or activity.
+    for key in ["home", "activity", "scan_repairs"] where isAbsent(raw[key]) { notSent.append(key) }
+    if let home = state.home, let written = raw["home"] as? [String: Any] {
+        let tasks = written["tasks"] as? [[String: Any]] ?? []
+        if home.tasks.count != tasks.count || !zip(tasks, home.tasks).allSatisfy({ json, action in
+            sameText(json["card_id"], action.cardID) && sameText(json["kind"], action.kind)
+                && sameNumber(json["count"], action.count)
+        }) || (written["recent"] as? [String]) != home.recent {
+            failures.append("Home tasks or recently added cards differ from the file")
+        }
+    }
+    if let activity = state.recentActivity, let written = raw["activity"] as? [String: Any] {
+        let ids = (written["items"] as? [[String: Any]])?.compactMap { $0["id"] as? String }
+        if !sameNumber(written["cursor"], activity.cursor) || !sameNumber(written["added"], activity.added)
+            || !sameNumber(written["edits"], activity.edits) || ids != activity.items.map(\.id) {
+            failures.append("Activity counters or recent changes differ from the file")
+        }
+    }
+    if let repairs = raw["scan_repairs"] as? [[String: Any]],
+       repairs.compactMap({ $0["card_id"] as? String }) != state.scanRepairs?.map(\.cardID) {
+        failures.append("Scan repair order differs from the file")
     }
 
     // ---- reader, totals, submission, stale measurements, settings, job

@@ -4,6 +4,109 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("Repair requires the reviewed photos, both versions and the collector's approval")
+    func repairAndRecover() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        let scan = #"{"card_id":"A","version":"a1","manual":false,"front_name":"","back_name":"","number":"","warning":"","place":1,"total":2,"front_rotation":0,"back_rotation":0}"#
+        let other = scan.replacingOccurrences(of: "\"A\"", with: "\"B\"").replacingOccurrences(of: "a1", with: "b1")
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let body: String
+            switch url.path {
+            case "/api/repairs":
+                body = #"{"card":\#(scan),"neighbors":[\#(other)],"issues":[],"previous":"","next":""}"#
+            case "/api/repairs/preview":
+                body = #"{"preview":"verified-pixels","checks":[{"card_id":"A","issues":[]},{"card_id":"B","issues":[]}]}"#
+            case "/api/repairs/apply":
+                body = #"{"activity_id":"change","card_ids":["A","B"],"manual":[],"needs_read":[]}"#
+            case "/api/activity/undo":
+                body = #"{"id":"reversal","card_id":"A","restored":false}"#
+            case "/api/activity":
+                body = #"{"items":[],"more":false}"#
+            case "/api/card/A/delete":
+                body = #"{"deleted":"A","activity_id":"removal"}"#
+            default: body = #"{"card_id":"A","edit_version":"a2","activity_id":"edit"}"#
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let cards = try await api.repairDetail("A", around: "B")
+        #expect(seen.last(path: "/api/repairs")?.query.contains("around=B") == true)
+        let request = RepairRequest(card: cards.card, side: .back, source: .exchange(try #require(cards.neighbors.first)))
+        let preview = try await api.previewRepair(request)
+        await #expect(throws: APIError.self) { try await api.applyRepair(request, preview: preview, verified: false) }
+        let different = RepairRequest(card: cards.card, side: .back, source: .replacement(Data([2, 3])))
+        await #expect(throws: APIError.self) { try await api.applyRepair(different, preview: preview, verified: true) }
+        #expect(seen.last(path: "/api/repairs/apply") == nil)
+        var reading = DeviceCardReading(cardNumber: "691", player: "BOB HEISE", backRotationCW: 90)
+        reading.evidence = FaceEvidence(front: "BOB HEISE", number: "691")
+        let result = try await api.applyRepair(request, preview: preview, verified: true, readings: ["A": reading])
+        let sent = try #require(seen.last(path: "/api/repairs/apply")?.json)
+        #expect(sent["version"] as? String == "a1" && sent["other_version"] as? String == "b1")
+        #expect(sent["preview"] as? String == "verified-pixels" && sent["verified"] as? Bool == true)
+        #expect(sent["side"] as? String == "back" && sent["other_id"] as? String == "B")
+        let proof = try #require((sent["readings"] as? [String: [String: Any]])?["A"])
+        #expect(proof["back_rotation"] as? Int == 90)
+        let read = try #require(proof["reading"] as? [String: Any])
+        #expect((read["evidence"] as? [String: Any])?["front"] as? String == "BOB HEISE")
+        #expect(try await api.undoChange(result.activityID).cardID == "A")
+        #expect(seen.last(path: "/api/activity/undo")?.json["id"] as? String == "change")
+        let edit = try await api.updateCard("A", changes: ["value": "12"], version: "a1")
+        #expect(edit.activityID == "edit" && seen.last(path: "/api/card/A")?.json["_version"] as? String == "a1")
+        let deleted = try await api.deleteCard("A", version: edit.editVersion)
+        #expect(deleted.activityID == "removal" && seen.last(path: "/api/card/A/delete")?.json["_version"] as? String == "a2")
+        _ = try await api.changes(cardID: "A", deleted: true, before: 24)
+        let query = try #require(seen.last(path: "/api/activity")?.query)
+        #expect(query.contains("deleted=1") && query.contains("card_id=A") && query.contains("before=24"))
+    }
+
+    @Test("Photographs are checked before upload and feeder decisions are scoped to the current load")
+    func reviewBeforeAdding() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        let items = #"[{"index":1,"issues":[{"code":"blur","side":"back","title":"Soft detail","advice":"Check the back","card_id":""}]}]"#
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
+            let body: String
+            switch url.path {
+            case "/api/capture/check": body = #"{"items":\#(items)}"#
+            case "/api/capture/decision": body = #"{"accepted":true}"#
+            default:
+                body = #"{"number":1,"name":"Import","state":"running","step":"review","quality_review":{"token":"current","total":1,"items":\#(items)}}"#
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let pair = CapturedCard(front: Data([1]), back: Data([2]))
+        let report = try await api.checkPhotos([pair], secondLook: true)
+        #expect(report.flagged.first?.issues.first?.side == "back")
+        let check = try #require(seen.last(path: "/api/capture/check")?.json)
+        #expect(check["second_look"] as? Bool == true)
+        #expect((check["cards"] as? [[String: String]])?.first?["back"] == pair.back?.base64EncodedString())
+        _ = try await api.startScan(batch: "b", resolution: 300, device: "mock", fullArea: false,
+                                    flip: false, singleSided: false, secondLook: false)
+        _ = try await api.retryFailedScan(name: "test", batch: "b")
+        let job = try await api.startImportFolder(batch: "b", folder: "/mock", singleSided: false, secondLook: false)
+        for path in ["/api/scan", "/api/failed_scans/retry", "/api/import"] {
+            #expect(seen.last(path: path)?.json["check_before_add"] as? Bool == true)
+        }
+        let review = try #require(job.qualityReview)
+        #expect(review.items == report.items)
+        for keep in [true, false] {
+            try await api.decideLoad(review, keep: keep)
+            let body = try #require(seen.last(path: "/api/capture/decision")?.json)
+            #expect(body["token"] as? String == "current")
+            #expect(body["action"] as? String == (keep ? "keep" : "stop"))
+        }
+    }
+
     @Test("A saved grade keeps its source and range, and older offline snapshots stay usable")
     func cardReviewSummary() throws {
         let json = """

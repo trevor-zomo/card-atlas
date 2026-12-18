@@ -90,5 +90,6 @@ public enum IdentityDecision: Sendable {
 public struct IdentityResult: Decodable, Sendable {
     public let confirmed: Bool
     public let price, priceNote: String
-    enum CodingKeys: String, CodingKey { case confirmed, price, priceNote = "price_note" }
+    public let activityID: String?
+    enum CodingKeys: String, CodingKey { case confirmed, price, priceNote = "price_note", activityID = "activity_id" }
 }

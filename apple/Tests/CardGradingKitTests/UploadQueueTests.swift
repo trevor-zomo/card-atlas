@@ -414,7 +414,8 @@ struct UploadAnswerTests {
         // what is sent: the upload's name, its box and how it was taken; nothing of what the phone made of the card
         #expect(Answers.lastBody["upload_id"] as? String == capture.id && Answers.lastBody["batch"] as? String == "box04")
         #expect(Answers.lastBody["single_sided"] as? Bool == true && Answers.lastBody["second_look"] as? Bool == true)
-        #expect(Set(Answers.lastBody.keys) == ["batch", "cards", "single_sided", "second_look", "upload_id"])
+        #expect(Answers.lastBody["check_before_add"] as? Bool == true)
+        #expect(Set(Answers.lastBody.keys) == ["batch", "cards", "single_sided", "second_look", "upload_id", "check_before_add"])
         var chosen = capture
         chosen.preserveSides = true
         _ = try await client().upload(chosen, items: items)

@@ -180,12 +180,14 @@ extension AppStore {
         "triage",
     ]
 
-    public func updateCard(_ cardId: String, changes: [String: String]) async -> Bool {
+    public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to edit"); return false }
         do {
-            let updated = try await client.updateCard(cardId, changes: changes)
+            let updated = try await client.updateCard(cardId, changes: changes,
+                                                      version: version ?? card(withId: cardId)?.editVersion)
             replaceCard(updated)
-            if changes.keys.contains(where: Self.refreshFields.contains) {
+            if let id = updated.activityID { showToast("Card saved", undo: id) }
+            if updated.activityID != nil || changes.keys.contains(where: Self.refreshFields.contains) {
                 await refresh()
             }
             return true
@@ -198,12 +200,14 @@ extension AppStore {
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         do {
-            let updated = try await client.rotateCard(cardId, side: side, degrees: degrees)
+            let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
+                                                      version: card(withId: cardId)?.editVersion)
             let path = side == "front" ? updated.frontFile : updated.backFile
             if !path.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(path)) }
             await invalidateCornerImages(cardId: cardId, sides: [side])
             imageVersions[cardId, default: 0] += 1
             replaceCard(updated)
+            if let id = updated.activityID { showToast("Rotated \(side)", undo: id) }
             await refresh()
         } catch {
             showToast(error.localizedDescription)
@@ -213,11 +217,12 @@ extension AppStore {
     public func swapCard(_ cardId: String) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         do {
-            let updated = try await client.swapCard(cardId)
+            let updated = try await client.swapCard(cardId, version: card(withId: cardId)?.editVersion)
             if !updated.frontFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(updated.frontFile)) }
             if !updated.backFile.isEmpty { await cache.invalidateImage(relativePath: imageCacheKey(updated.backFile)) }
             await invalidateCornerImages(cardId: cardId, sides: ["front", "back"])
             imageVersions[cardId, default: 0] += 1
+            if let id = updated.activityID { showToast("Swapped front and back", undo: id) }
             await refresh()
         } catch {
             showToast(error.localizedDescription)
@@ -245,8 +250,8 @@ extension AppStore {
     public func deleteCard(_ cardId: String) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to delete"); return false }
         do {
-            _ = try await client.deleteCard(cardId)
-            showToast("Deleted \(cardId)")
+            let receipt = try await client.deleteCard(cardId, version: card(withId: cardId)?.editVersion)
+            showToast("Deleted \(cardId)", undo: receipt.activityID)
             await refresh()
             return true
         } catch {
@@ -259,8 +264,13 @@ extension AppStore {
         guard let client, !cards.isEmpty else { return }
         do {
             if cards.count == 1 {
-                let updated = try await client.updateCard(cards[0].cardId, changes: ["kept_apart": value])
+                let updated = try await client.updateCard(cards[0].cardId, changes: ["kept_apart": value],
+                                                          version: cards[0].editVersion)
                 replaceCard(updated)
+                if let id = updated.activityID {
+                    showToast("Set-aside list updated", undo: id)
+                    await refresh()
+                }
             } else {
                 _ = try await client.setKeptApart(cardIds: cards.map(\.cardId), keptApart: value)
                 await refresh()
@@ -278,14 +288,14 @@ extension AppStore {
         }
         let ids = cards.map(\.cardId)
         do {
-            _ = try await client.setTriage(cardIds: ids, triage: status.rawValue)
+            let result = try await client.setTriage(cardIds: ids, triage: status.rawValue)
             let idSet = Set(ids)
             for idx in state.cards.indices where idSet.contains(state.cards[idx].cardId) {
                 state.cards[idx].triage = status.rawValue
             }
             let verb = status == .none ? "Cleared triage on" : "Marked"
             let suffix = status == .none ? "" : " as \(status.label)"
-            showToast("\(verb) \(cards.count) card\(cards.count == 1 ? "" : "s")\(suffix)")
+            showToast("\(verb) \(cards.count) card\(cards.count == 1 ? "" : "s")\(suffix)", undo: result.activityID)
             await refresh()
         } catch {
             showToast(error.localizedDescription)

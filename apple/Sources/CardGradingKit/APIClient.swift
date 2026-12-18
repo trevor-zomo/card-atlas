@@ -24,11 +24,14 @@ private struct ErrorEnvelope: Decodable {
 public struct ChangedResponse: Codable, Sendable {
     public let changed: Int
     public let toConfirm: Int?
-    enum CodingKeys: String, CodingKey { case changed, toConfirm = "to_confirm" }
+    public let activityID: String?
+    enum CodingKeys: String, CodingKey { case changed, toConfirm = "to_confirm", activityID = "activity_id" }
 }
 
 public struct DeletedResponse: Codable, Sendable {
     public let deleted: String
+    public let activityID: String?
+    enum CodingKeys: String, CodingKey { case deleted, activityID = "activity_id" }
 }
 
 public struct APIClient: Sendable {
@@ -367,8 +370,10 @@ public struct APIClient: Sendable {
 
     // MARK: - Card Edits
 
-    public func updateCard(_ cardId: String, changes: [String: String]) async throws -> Card {
-        try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))", method: "POST", bodyDict: changes)
+    public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async throws -> Card {
+        var fields = changes
+        fields["_version"] = version
+        return try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))", method: "POST", bodyDict: fields)
     }
 
     /// Saves an on-device (iPhone/Mac) fallback read for one card. Falls back to `rotateCard` +
@@ -415,16 +420,19 @@ public struct APIClient: Sendable {
         }
     }
 
-    public func rotateCard(_ cardId: String, side: String, degrees: Int) async throws -> Card {
-        try await sendJSON(
+    public func rotateCard(_ cardId: String, side: String, degrees: Int, version: String? = nil) async throws -> Card {
+        var payload: [String: Any] = ["side": side, "degrees": degrees]
+        payload["_version"] = version
+        return try await sendJSON(
             path: "/api/card/\(Self.encodedCardId(cardId))/rotate",
             method: "POST",
-            bodyDict: ["side": side, "degrees": degrees]
+            bodyDict: payload
         )
     }
 
-    public func swapCard(_ cardId: String) async throws -> Card {
-        try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/swap", method: "POST")
+    public func swapCard(_ cardId: String, version: String? = nil) async throws -> Card {
+        try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/swap", method: "POST",
+                           bodyDict: version.map { ["_version": $0] })
     }
 
     public func measureCard(_ cardId: String) async throws -> Card {
@@ -436,8 +444,12 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))/ai_grade", method: "POST", timeout: 120)
     }
 
-    public func deleteCard(_ cardId: String) async throws -> DeletedResponse {
-        try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))", method: "DELETE")
+    public func deleteCard(_ cardId: String, version: String? = nil) async throws -> DeletedResponse {
+        let path = "/api/card/\(Self.encodedCardId(cardId))"
+        if let version {
+            return try await sendJSON(path: path + "/delete", method: "POST", bodyDict: ["_version": version])
+        }
+        return try await sendJSON(path: path, method: "DELETE")
     }
 
     public func decideDuplicates(cardIds: [String], duplicate: String) async throws -> ChangedResponse {
@@ -460,7 +472,7 @@ public struct APIClient: Sendable {
         try await sendJSON(
             path: "/api/triage",
             method: "POST",
-            bodyDict: ["card_ids": cardIds, "triage": triage]
+            bodyDict: ["card_ids": cardIds, "triage": triage, "receipt": true]
         )
     }
 
@@ -546,23 +558,26 @@ public struct APIClient: Sendable {
             if item.checkPair == true && checkedPair { payload["checked_pair"] = true }
         case .stage(let reading):
             payload["action"] = "stage"
-            var values: [String: Any] = [
-                "year": reading.year, "brand": reading.brand, "card_number": reading.cardNumber,
-                "player": reading.player, "team": reading.team, "player_position": reading.playerPosition,
-                "identify_note": reading.identifyNote, "read_by": reading.readBy
-            ]
-            if let evidence = reading.evidence {
-                values["evidence"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(evidence))
-            }
-            payload["reading"] = values
-            payload["front_rotation"] = reading.frontRotationCW
-            payload["back_rotation"] = reading.backRotationCW
-            payload["suggestions"] = reading.suggestions.prefix(5).map { candidate in
-                IdentityFields(year: candidate.year, brand: candidate.brand, number: candidate.card.number,
-                               player: candidate.card.names.first ?? candidate.card.player).payload
-            }
+            payload.merge(try Self.stagedReading(reading)) { _, new in new }
         }
         return try await sendJSON(path: "/api/identities/decide", method: "POST", bodyDict: payload, timeout: 90)
+    }
+
+    private static func stagedReading(_ reading: DeviceCardReading) throws -> [String: Any] {
+        var values: [String: Any] = [
+            "year": reading.year, "brand": reading.brand, "card_number": reading.cardNumber,
+            "player": reading.player, "team": reading.team, "player_position": reading.playerPosition,
+            "identify_note": reading.identifyNote, "read_by": reading.readBy
+        ]
+        if let evidence = reading.evidence {
+            values["evidence"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(evidence))
+        }
+        let candidates = reading.suggestions.prefix(5).map { candidate in
+            IdentityFields(year: candidate.year, brand: candidate.brand, number: candidate.card.number,
+                           player: candidate.card.names.first ?? candidate.card.player).payload
+        }
+        return ["reading": values, "front_rotation": reading.frontRotationCW,
+                "back_rotation": reading.backRotationCW, "suggestions": candidates]
     }
 
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws -> JobStatus {
@@ -606,6 +621,7 @@ public struct APIClient: Sendable {
             "batch": batch,
             "resolution": resolution,
             "full_area": fullArea,
+            "check_before_add": true,
             "flip": flip,
             "single_sided": singleSided,
             "second_look": secondLook,
@@ -628,7 +644,7 @@ public struct APIClient: Sendable {
         target: RescanTarget? = nil
     ) async throws -> JobStatus {
         try await checkTarget(target, batch: batch, secondLook: secondLook)
-        var payload: [String: Any] = ["batch": batch, "folder": folder,
+        var payload: [String: Any] = ["batch": batch, "folder": folder, "check_before_add": true,
                                       "single_sided": singleSided, "second_look": secondLook]
         payload["rescan_target"] = target?.cardID
         payload["rescan_stamp"] = target?.stamp
@@ -652,6 +668,7 @@ public struct APIClient: Sendable {
         struct UploadBody: Encodable {
             let batch: String
             let cards: [CardUploadItem]
+            let check_before_add = true
             let single_sided: Bool
             let second_look: Bool
             let preserve_sides: Bool?
@@ -743,7 +760,7 @@ public struct APIClient: Sendable {
         try await sendJSON(
             path: "/api/failed_scans/retry",
             method: "POST",
-            bodyDict: ["name": name, "batch": batch]
+            bodyDict: ["name": name, "batch": batch, "check_before_add": true]
         )
     }
 
@@ -820,6 +837,80 @@ public struct APIClient: Sendable {
     /// Stops the job that is running in a lane. A server from before the lanes has one job, and stops that.
     public func cancelJob(lane: JobLane) async throws -> JobStatus {
         try await sendJSON(path: "/api/cancel", method: "POST", bodyDict: ["lane": lane.rawValue])
+    }
+}
+
+// MARK: - Library history, scan repair and capture checks
+
+extension APIClient {
+    public func changes(cardID: String? = nil, deleted: Bool = false, before: Int? = nil) async throws -> ChangePage {
+        var query = [URLQueryItem]()
+        if let cardID { query.append(.init(name: "card_id", value: cardID)) }
+        if deleted { query.append(.init(name: "deleted", value: "1")) }
+        if let before { query.append(.init(name: "before", value: String(before))) }
+        return try await sendJSON(path: "/api/activity", query: query)
+    }
+
+    public func changeDetail(_ id: String) async throws -> ChangeDetail {
+        try await sendJSON(path: "/api/activity", query: [.init(name: "id", value: id)])
+    }
+
+    public func undoChange(_ id: String) async throws -> UndoResult {
+        try await sendJSON(path: "/api/activity/undo", method: "POST", bodyDict: ["id": id], timeout: 120)
+    }
+
+    public func repairDetail(_ cardID: String, around: String? = nil) async throws -> RepairDetail {
+        var query = [URLQueryItem(name: "card_id", value: cardID)]
+        if let around { query.append(.init(name: "around", value: around)) }
+        return try await sendJSON(path: "/api/repairs", query: query)
+    }
+
+    private func repairPayload(_ change: RepairRequest) -> [String: Any] {
+        var payload: [String: Any] = ["card_id": change.card.id, "version": change.card.version,
+                                      "side": change.side.rawValue]
+        switch change.source {
+        case .exchange(let other):
+            payload["other_id"] = other.id
+            payload["other_version"] = other.version
+        case .replacement(let data):
+            payload["photo"] = data.base64EncodedString()
+        }
+        return payload
+    }
+
+    public func previewRepair(_ change: RepairRequest) async throws -> RepairPreview {
+        try await sendJSON(path: "/api/repairs/preview", method: "POST", bodyDict: repairPayload(change), timeout: 60)
+    }
+
+    public func applyRepair(_ change: RepairRequest, preview: RepairPreview, verified: Bool,
+                            readings: [String: DeviceCardReading] = [:]) async throws -> RepairResult {
+        guard verified, preview.checks.map(\.id) == change.scans.map(\.id) else {
+            throw APIError.decodeError("Check the preview against the physical cards before saving.")
+        }
+        var payload = repairPayload(change)
+        payload["preview"] = preview.preview
+        payload["verified"] = verified
+        payload["readings"] = try readings.mapValues(Self.stagedReading)
+        return try await sendJSON(path: "/api/repairs/apply", method: "POST", bodyDict: payload, timeout: 180)
+    }
+
+    public func checkPhotos(_ cards: [CapturedCard], secondLook: Bool = false,
+                            target: RescanTarget? = nil) async throws -> CaptureReport {
+        struct Check: Encodable {
+            let cards: [CardUploadItem]
+            let second_look: Bool
+            let rescan_target: String?
+        }
+        let body = Check(cards: cards.map { CardUploadItem(frontJPEG: $0.front, backJPEG: $0.back) },
+                         second_look: secondLook, rescan_target: target?.cardID)
+        return try await sendEncodable(path: "/api/capture/check", body: body, timeout: 60)
+    }
+
+    public func decideLoad(_ review: LoadReview, keep: Bool) async throws {
+        struct Answer: Decodable { let accepted: Bool }
+        let result: Answer = try await sendJSON(path: "/api/capture/decision", method: "POST",
+                                                bodyDict: ["token": review.token, "action": keep ? "keep" : "stop"])
+        if !result.accepted { throw APIError.decodeError("The load changed. Check the current scans.") }
     }
 }
 

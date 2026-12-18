@@ -1,0 +1,172 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import CardGradingKit
+
+@Suite("Library work, edits and capture review")
+struct CollectionTests {
+    private func state(_ key: String = "mac", count: Int = 1, extra: String = "") throws -> AppState {
+        let json = """
+        {"library":"my_cards","home":{"source":{"key":"\(key)","label":"Mac","host":"Office","name":"my_cards"},
+          "tasks":[\(extra){"kind":"suggested","count":1,"card_id":"A"},{"kind":"review","count":1,"card_id":"B"},
+                   {"kind":"pairs","count":1,"card_id":"C"}],"batch":"box","recent":["A","B"],
+          "boxes":[{"batch":"box","identified":8,"total":10}]},
+         "cards":[{"card_id":"A","batch":"box","scanned_at":"today","front_file":"f.jpg","back_file":"b.jpg",
+                   "edit_version":"old"}],
+         "activity":{"cursor":\(count),"added":\(count+3),"edits":\(count),"items":[]},
+         "scan_repairs":[{"card_id":"C","kind":"pair","reason":"Different names"},
+                         {"card_id":"D","kind":"missing","reason":"No back"}],
+         "identity_queue":{"confirmed":8,"items":[
+            {"card_id":"A","version":"a","status":"suggested","read":true,"can_read":true},
+            {"card_id":"B","version":"b","status":"review","read":true,"can_read":true},
+            {"card_id":"C","version":"c","status":"review","read":true,"can_read":true,"check_pair":true}]}}
+        """
+        return try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+    }
+
+    @Test("Each library remembers the previous visit, without moving the baseline on every refresh")
+    @MainActor func visits() throws {
+        let suite = "CollectionVisit.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var store = AppStore(userDefaults: defaults)
+        store.state = try state()
+        store.noteLibraryVisit()
+        #expect(store.visitSummary.isEmpty)
+        store.rememberIdentity("B")
+        store = AppStore(userDefaults: defaults)
+        store.state = try state(count: 3)
+        store.noteLibraryVisit()
+        #expect(store.visitSummary == "Since your last visit · 2 cards added · 2 changes")
+        #expect(store.homeActions.first?.cardID == "B")
+        store.state = try state(count: 4)
+        store.noteLibraryVisit()
+        #expect(store.visitSummary == "Since your last visit · 2 cards added · 2 changes")
+        store.state = try state("nas", count: 6)
+        store.noteLibraryVisit()
+        #expect(store.visitSummary.isEmpty && store.resumedIdentityID.isEmpty)
+        #expect(store.homeActions.first?.cardID == "A")
+        #expect(store.repairs(kind: "pair").map(\.id) == ["C"])
+        #expect(store.repairs(kind: "quality").map(\.id) == ["D"])
+        store.rememberIdentity("C")
+        #expect(store.homeActions.first?.kind == "pairs")
+        store.state = try state("nas", extra: #"{"kind":"session","count":1,"card_id":"A"},"#)
+        #expect(store.homeActions.first?.kind == "session")
+        store.state = try state("nas", extra: #"{"kind":"matches","count":1,"card_id":"A"},"#)
+        #expect(store.homeActions.first?.kind == "matches")
+    }
+
+    @Test("Repair and undo select the correct cached faces and corners, even with identical paths")
+    @MainActor func revision() throws {
+        let store = AppStore()
+        store.state = try state()
+        let first = store.imageCacheKey("f.jpg")
+        let corner = try #require(CornerPosition.allCases.first)
+        let firstCorner = store.cornerCacheKey(cardId: "A", side: "front", corner: corner)
+        store.state.cards[0].imageRevision = "repair"
+        #expect(store.imageCacheKey("f.jpg") != first)
+        #expect(store.cornerCacheKey(cardId: "A", side: "front", corner: corner) != firstCorner)
+        let data = try JSONEncoder().encode(store.state)
+        let copy = try JSONDecoder().decode(AppState.self, from: data)
+        #expect(copy.cards.first?.editVersion == "old" && copy.cards.first?.imageRevision == "repair")
+        #expect(copy.home == store.state.home && copy.scanRepairs == store.state.scanRepairs)
+        #expect(copy.recentActivity == store.state.recentActivity)
+        store.state.cards[0].imageRevision = ""
+        #expect(store.imageCacheKey("f.jpg") == first)
+        #expect(store.cornerCacheKey(cardId: "A", side: "front", corner: corner) == firstCorner)
+        let legacy = try JSONDecoder().decode(AppState.self, from: Data(#"{"cards":[{"card_id":"OLD"}]}"#.utf8))
+        #expect(legacy.home == nil && legacy.recentActivity == nil && legacy.scanRepairs == nil)
+        #expect(legacy.cards.first?.editVersion == nil)
+    }
+
+    @Test("Exchange and replacement use the same pairs in the preview and on-device read")
+    func proposedScans() throws {
+        func scan(_ id: String) throws -> RepairScan {
+            let json = """
+            {"card_id":"\(id)","version":"v","place":1,"total":3,"manual":false,"warning":"",
+             "front_name":"","back_name":"","number":"","front_rotation":0,"back_rotation":180}
+            """
+            return try JSONDecoder().decode(RepairScan.self, from: Data(json.utf8))
+        }
+        let a = try scan("A"), b = try scan("B")
+        for side in RepairSide.allCases {
+            let other: RepairSide = side == .front ? .back : .front
+            let swap = RepairRequest(card: a, side: side, source: .exchange(b))
+            #expect(swap.scans.map(\.id) == ["A", "B"])
+            #expect(swap.original(for: a, side: other)?.id == a.id)
+            #expect(swap.original(for: b, side: other)?.id == b.id)
+            #expect(swap.original(for: a, side: side)?.id == b.id)
+            #expect(swap.original(for: b, side: side)?.id == a.id)
+            let retake = RepairRequest(card: a, side: side, source: .replacement(Data([17])))
+            #expect(retake.scans.count == 1)
+            #expect(retake.original(for: a, side: other)?.id == a.id)
+            #expect(retake.original(for: a, side: side) == nil)
+        }
+    }
+
+    @Test("A paused scan is recognizable in the activity strip and a retry is bound to its token")
+    func review() throws {
+        let json = """
+        {"number":20,"lane":"scan","kind":"scan","state":"running","step":"review","cancellable":true,
+        "quality_review":{"token":"unique","total":2,"items":[{"index":2,"issues":[
+          {"code":"edge","side":"back","title":"Check the edges","advice":"Feed card flat.","card_id":""}]}]}}
+        """
+        let job = try JSONDecoder().decode(JobStatus.self, from: Data(json.utf8))
+        #expect(job.qualityReview?.id == "unique" && job.qualityReview?.items.first?.issues.first?.side == "back")
+        let row = try #require(Activity.scannerRow(job: job))
+        #expect(row.title == "Paused before adding" && row.detail.contains("1 of 2 cards"))
+        #expect(!row.actions.contains(.stop))
+    }
+
+    private func image(_ style: String) throws -> Data {
+        let context = try #require(CGContext(data: nil, width: 300, height: 420, bitsPerComponent: 8,
+            bytesPerRow: 1200, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(gray: 0.2, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 300, height: 420))
+        if style != "blur" {
+            context.setFillColor(gray: 0.75, alpha: 1)
+            for y in stride(from: 30, to: 380, by: 8) {
+                context.fill(CGRect(x: 40, y: y, width: 220, height: 2))
+            }
+        }
+        if style == "glare" || style == "table" {
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(CGRect(x: 75, y: 160, width: 150, height: 100))
+            if style == "table" {
+                context.setFillColor(gray: 0, alpha: 1)
+                for y in stride(from: 178, to: 250, by: 8) {
+                    context.fill(CGRect(x: 84, y: y, width: 130, height: 3))
+                }
+            }
+        }
+        if style == "corner" {
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 22, height: 22))
+        }
+        let data = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
+        #expect(CGImageDestinationFinalize(dest))
+        return data as Data
+    }
+
+    @Test("Offline warnings distinguish printed statistics from glare and never remove cards")
+    func photoChecks() throws {
+        let clean = try image("sharp")
+        let cards = try [CapturedCard(front: clean, back: clean),
+                         CapturedCard(front: clean, back: image("glare")),
+                         CapturedCard(front: image("blur"), back: image("corner")),
+                         CapturedCard(front: image("table"))]
+        let result = LocalCaptureQuality.report(cards, secondLook: false)
+        #expect(result.items.count == 4)
+        #expect(result.items[0].issues.map(\.code) == ["pair"])
+        #expect(result.items[1].issues.map(\.code) == ["glare", "duplicate"])
+        #expect(result.items[2].issues.map(\.code) == ["blur", "corner"])
+        #expect(result.items[3].issues.isEmpty)
+        #expect(result.flagged.map(\.index) == [1, 2, 3])
+        let second = LocalCaptureQuality.report(cards, secondLook: true)
+        #expect(second.items[1].issues.map(\.code) == ["glare"])
+    }
+}

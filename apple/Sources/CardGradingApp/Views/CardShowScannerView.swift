@@ -23,6 +23,7 @@ struct CardShowScannerView: View {
     @State private var indexingProgress: (done: Int, total: Int)?
     @State private var isScanning: Bool = false
     @State private var isUploadingNewCard: Bool = false
+    @StateObject private var reviewer = PhotoCheckController()
     @State private var lastScannedImageData: Data?
     @State private var scanResult: OnDeviceCardScanResult?
     @State private var errorMessage: String?
@@ -76,6 +77,7 @@ struct CardShowScannerView: View {
             macOSTesterBody
             #endif
         }
+        .photoChecks(reviewer)
         .task(id: "\(store.keptCards.count)|\(store.cacheStats.cachedImages)") {
             indexStats = await engine.stats(for: store.keptCards, cache: store.cache)
         }
@@ -828,7 +830,9 @@ struct CardShowScannerView: View {
             Task {
                 isUploadingNewCard = true
                 defer { isUploadingNewCard = false }
-                if await upload(imageData, backPhotoData) {
+                let photo = CapturedCard(front: imageData, back: backPhotoData)
+                guard let checked = await reviewer.review([photo], store: store)?.first else { return }
+                if await upload(checked.front, checked.back) {
                     keptNote = store.connectionStatus.isOnline
                         ? "Queued for \(store.scanBatch). Check the upload in Add cards."
                         : "Saved on this device. It will upload to \(store.scanBatch) when you reconnect."

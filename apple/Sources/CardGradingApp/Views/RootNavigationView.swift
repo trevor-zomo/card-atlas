@@ -21,21 +21,12 @@ struct RootNavigationView: View {
             iOSLayout
             #endif
 
-            if let toast = store.toastMessage {
-                Text(toast)
-                    .font(.reading.weight(.semibold))
-                    .foregroundStyle(AppColors.pageBackground)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(AppColors.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
-                    #if os(iOS)
-                    .padding(.bottom, 92)
-                    #else
-                    .padding(.bottom, 22)
-                    #endif
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            LibraryToast()
+                #if os(iOS)
+                .padding(.bottom, 92)
+                #else
+                .padding(.bottom, 22)
+                #endif
         }
         .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
         .tint(AppColors.accent)

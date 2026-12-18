@@ -45,6 +45,7 @@ struct CardDetailView: View {
     @State private var showEditSheet: Bool = false
     @State private var confirmingDelete: Bool = false
     @State private var reviewPage: RescanPage?
+    @State private var collectionPage: CollectionPage?
     private var isMeasuring: Bool { store.jobs.work?.kind == "preview" && store.jobs.work?.isRunning == true }
     @State private var saveLabel: String = ""
     @State private var showComparison = false
@@ -148,6 +149,16 @@ struct CardDetailView: View {
                         .disabled(!store.connectionStatus.isOnline)
 
                         Menu {
+                            if store.state.recentActivity != nil {
+                                Button("Card history", systemImage: "clock.arrow.circlepath") {
+                                    collectionPage = .history(cardID: card.cardId)
+                                }
+                            }
+                            if store.state.scanRepairs != nil && !CardLogic.isRescan(card) {
+                                Button("Repair scans", systemImage: "viewfinder") {
+                                    collectionPage = .repairs(cardID: card.cardId)
+                                }
+                            }
                             if !card.frontFile.isEmpty {
                                 Section("Front") {
                                     Button("Turn the front 90\u{00b0} left") {
@@ -244,6 +255,8 @@ struct CardDetailView: View {
                     dismiss()
                 }
             }
+            .overlay(alignment: .bottom) { LibraryToast().padding(.bottom, 12) }
+            .sheet(item: $collectionPage, onDismiss: reloadGeometry) { $0 }
             .sheet(isPresented: $showEditSheet) {
                 if let card {
                     EditCardDetailsSheet(card: card)
@@ -301,7 +314,8 @@ struct CardDetailView: View {
                 }
             }
             .confirmationDialog(
-                "Delete this card and its scanned images?",
+                store.state.recentActivity == nil ? "Delete this card and its scanned images?" :
+                    "Delete this card? You can restore it in Activity.",
                 isPresented: $confirmingDelete,
                 titleVisibility: .visible
             ) {
@@ -532,6 +546,18 @@ struct CardDetailView: View {
                     .disabled(CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
             }
             .buttonStyle(.tonal).controlSize(.small)
+            if store.state.recentActivity != nil {
+                HStack(spacing: 8) {
+                    Button { collectionPage = .history(cardID: card.cardId) } label: {
+                        Text("Card history").frame(maxWidth: .infinity)
+                    }
+                    if store.state.scanRepairs != nil && !CardLogic.isRescan(card) {
+                        Button { collectionPage = .repairs(cardID: card.cardId) } label: {
+                            Text("Repair scans").frame(maxWidth: .infinity)
+                        }
+                    }
+                }.buttonStyle(.tonal).controlSize(.small)
+            }
             Text("The PSA queue is a shortlist. Adding a card here doesn’t submit it to PSA.")
                 .font(.note).foregroundStyle(AppColors.muted)
                 .fixedSize(horizontal: false, vertical: true)

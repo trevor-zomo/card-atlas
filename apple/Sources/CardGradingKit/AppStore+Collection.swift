@@ -1,0 +1,136 @@
+import Foundation
+
+extension Card {
+    /// Unchanged cards keep their pre-repair cache keys, including the offline Vision index.
+    var imageStamp: String {
+        guard let revision = imageRevision, !revision.isEmpty else { return scannedAt }
+        return scannedAt + "|" + revision
+    }
+}
+
+extension AppStore {
+    public var collectionSource: String {
+        let origin = client?.baseURL.absoluteString ?? serverURLString
+        return origin + "|" + (state.home?.source.key ?? state.library)
+    }
+
+    public var homeActions: [LibraryHome.Action] {
+        state.home?.actions(resuming: resumedIdentityID, queue: state.identityQueue) ?? []
+    }
+
+    public var libraryLocation: String {
+        let remote = client?.baseURL.host ?? ""
+        if let info = state.home?.source {
+            let host = (info.label == "Mac" || remote.isEmpty) ? info.host : remote
+            return [info.label, host].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        return isRemoteServer ? remote : "This Mac"
+    }
+
+    func noteLibraryVisit() {
+        let source = collectionSource
+        if visitSource != source {
+            let legacy = "IdentityReview.\(serverURLString).\(state.library)"
+            resumedIdentityID = defaults.string(forKey: "cardgrading.review." + source) ??
+                defaults.string(forKey: legacy) ?? ""
+            visitSource = source
+            visitSummary = ""
+            if toastUndoID != nil { showToast("Library changed") }
+        }
+        guard let log = state.recentActivity else { return }
+        let key = "cardgrading.visit." + source
+        if visitSummaries[key] == nil {
+            var message = ""
+            if let old = defaults.dictionary(forKey: key) as? [String: Int],
+               let cursor = old["cursor"], let additions = old["added"], let changes = old["edits"],
+               log.cursor >= cursor, log.added >= additions, log.edits >= changes {
+                var work = [String]()
+                if log.added > additions { work.append("\(Activity.cards(log.added - additions)) added") }
+                let count = log.edits - changes
+                if count > 0 { work.append(count == 1 ? "1 change" : "\(count) changes") }
+                message = work.isEmpty ? "No changes since your last visit" :
+                    "Since your last visit · " + work.joined(separator: " · ")
+            }
+            visitSummaries[key] = message
+        }
+        visitSummary = visitSummaries[key] ?? ""
+        defaults.set(["cursor": log.cursor, "added": log.added, "edits": log.edits], forKey: key)
+    }
+
+    public func rememberIdentity(_ id: String) {
+        resumedIdentityID = id
+        defaults.set(id, forKey: "cardgrading.review." + collectionSource)
+    }
+
+    public func repairs(kind: String?) -> [RepairItem] {
+        let later = Set((state.identityQueue?.items ?? []).filter { $0.status == .later }.map(\.cardID))
+        return (state.scanRepairs ?? []).filter {
+            if kind == "pair" { return $0.kind == "pair" && !later.contains($0.id) }
+            if kind == "quality" { return $0.kind != "pair" }
+            return true
+        }
+    }
+
+    @discardableResult
+    public func undoChange(_ id: String) async throws -> UndoResult {
+        guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
+        let source = collectionSource
+        let result = try await client.undoChange(id)
+        guard source == collectionSource else { throw CancellationError() }
+        await refresh()
+        guard source == collectionSource else { throw CancellationError() }
+        showToast(result.restored ? "Card and scans restored" : "Change undone")
+        return result
+    }
+
+    public func decideLoad(_ review: LoadReview, keep: Bool) async throws {
+        guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
+        guard jobs.scan?.qualityReview?.id == review.id else {
+            throw APIError.httpError(409, "This load has changed. Check the current scans.")
+        }
+        try await client.decideLoad(review, keep: keep)
+        await refreshJobs()
+    }
+
+    /// Use the new bytes and the exact, unmodified opposite face. Never train or confirm a match here.
+    public func repairScans(_ request: RepairRequest, preview: RepairPreview, verified: Bool) async throws -> RepairResult {
+        guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
+        guard verified else { throw APIError.decodeError("Check the physical cards first.") }
+        let source = collectionSource
+        let matcher = guideMatcher, engine = visionEngine, cards = keptCards, device = deviceReaderName
+        let sets = Self.ownedSetIds(from: cards)
+        var readings = [String: DeviceCardReading]()
+        for scan in request.scans where !scan.manual {
+            func data(for side: RepairSide) async throws -> Data? {
+                if let original = request.original(for: scan, side: side) {
+                    guard let card = card(withId: original.id) else { throw URLError(.resourceUnavailable) }
+                    let path = side == .front ? card.frontFile : card.backFile
+                    guard !path.isEmpty else { return nil }
+                    let bytes = try await client.fetchImageData(relativePath: path, width: 1600).data
+                    guard let bytes, !bytes.isEmpty else { throw URLError(.cannotDecodeContentData) }
+                    return bytes
+                }
+                if case .replacement(let bytes) = request.source { return bytes }
+                throw URLError(.resourceUnavailable)
+            }
+            try Task.checkCancellation()
+            guard source == collectionSource else { throw CancellationError() }
+            let front = try await data(for: .front), back = try await data(for: .back)
+            let reading = await Task.detached(priority: .userInitiated) {
+                await OnDeviceCardReader.readCard(frontData: front, backData: back, matcher: matcher,
+                    visionEngine: engine, cards: cards, ownedSets: sets, deviceName: device)
+            }.value
+            // A local read without any text leaves the library reader a chance to try.
+            if !reading.player.isEmpty || !reading.cardNumber.isEmpty ||
+                !reading.suggestions.isEmpty || reading.evidence != nil {
+                readings[scan.id] = reading
+            }
+        }
+        try Task.checkCancellation()
+        guard source == collectionSource else { throw CancellationError() }
+        let result = try await client.applyRepair(request, preview: preview, verified: verified, readings: readings)
+        guard source == collectionSource else { throw CancellationError() }
+        await refresh()
+        return result
+    }
+}

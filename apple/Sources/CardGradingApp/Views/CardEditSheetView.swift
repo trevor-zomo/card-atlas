@@ -71,7 +71,10 @@ struct EditCardDetailsSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    let card: Card
+    // A refresh can replace the parent's Card while this editor is open. Compare and save
+    // against the exact version used to populate the form, including all price fields.
+    @State private var card: Card
+    @State private var saveProblem: String?
 
     @State private var player: String
     @State private var year: String
@@ -93,7 +96,7 @@ struct EditCardDetailsSheet: View {
     @State private var isSaving: Bool = false
 
     init(card: Card) {
-        self.card = card
+        _card = State(initialValue: card)
         _player = State(initialValue: card.player)
         _year = State(initialValue: card.year)
         _cardNumber = State(initialValue: card.cardNumber)
@@ -172,12 +175,19 @@ struct EditCardDetailsSheet: View {
             .formStyle(.grouped)
             #endif
             .navigationTitle("Edit details")
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let saveProblem {
+                    NoticeBanner(text: saveProblem, tone: .alert)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                }
+            }
+            .onChange(of: store.collectionSource) { _, _ in dismiss() }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isSaving ? "Saving..." : "Save") {
@@ -236,12 +246,15 @@ struct EditCardDetailsSheet: View {
             dismiss()
             return
         }
+        saveProblem = nil
         isSaving = true
-        let ok = await store.updateCard(card.cardId, changes: diff)
+        let ok = await store.updateCard(card.cardId, changes: diff, version: card.editVersion)
         isSaving = false
         if ok {
-            store.showToast("Card details saved")
+            if store.toastUndoID == nil { store.showToast("Card details saved") }
             dismiss()
+        } else {
+            saveProblem = store.toastMessage ?? "Couldn’t save this card. Check your connection and try again."
         }
     }
 }

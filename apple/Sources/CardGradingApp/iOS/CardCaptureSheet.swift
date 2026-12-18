@@ -32,6 +32,7 @@ struct CardCaptureSheet: View {
     @State private var confirmDiscard = false
     @State private var backPickerItem: PhotosPickerItem?
     @State private var isUploading: Bool = false
+    @StateObject private var reviewer = PhotoCheckController()
     @State private var errorMessage: String?
 
     var body: some View {
@@ -246,6 +247,7 @@ struct CardCaptureSheet: View {
                 guard let item, let id = pendingBackID else { return }
                 Task { await loadPickedBack(item, for: id) }
             }
+            .photoChecks(reviewer)
             .sheet(isPresented: $showDocScanner) {
                 DocumentCameraView(
                     onScan: { images in
@@ -324,10 +326,15 @@ struct CardCaptureSheet: View {
             }
             cards.append(CapturedCard(front: frontData, back: backData))
         }
-        // kept on the device before anything is sent: nothing is lost when the server does not answer
+        let selected = target
+        guard let approved = await reviewer.review(cards, store: store, secondLook: secondLook, target: selected) else { return }
+        guard selected == target else {
+            errorMessage = "The selected card changed. Check the current rescan before adding."
+            return
+        }
         let kept = await store.keepCapture(
             batch: batch,
-            cards: cards,
+            cards: approved,
             singleSided: singleSided,
             secondLook: secondLook,
             sessionTarget: sessionTarget
@@ -340,7 +347,7 @@ struct CardCaptureSheet: View {
     }
 }
 
-private struct DocumentCameraView: UIViewControllerRepresentable {
+struct DocumentCameraView: UIViewControllerRepresentable {
     var onScan: ([UIImage]) -> Void
     var onCancel: () -> Void
     var onError: (Error) -> Void

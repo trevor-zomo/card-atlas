@@ -13,6 +13,7 @@ struct ScanView: View {
     @Binding var showWaitingCaptures: Bool
 
     @State private var optionsExpanded: Bool = false
+    @StateObject private var reviewer = PhotoCheckController()
     #if os(macOS)
     @State private var isDropTargeted = false
     @State private var chosenFolder: URL?
@@ -53,6 +54,7 @@ struct ScanView: View {
             .padding(16)
         }
         .background(AppColors.pageBackground)
+        .photoChecks(reviewer)
         .sheet(item: $reviewPage) { RescanCenterView(initial: $0) }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
@@ -382,7 +384,7 @@ struct ScanView: View {
                             .foregroundStyle(AppColors.muted)
                             .fixedSize(horizontal: false, vertical: true)
                         Button {
-                            Task { await store.startImportFolder() }
+                            Task { await importFolder() }
                         } label: {
                             Label("Import into \(store.scanBatch.isEmpty ? "box01" : store.scanBatch)", systemImage: "folder.badge.plus")
                                 .frame(maxWidth: .infinity)
@@ -401,6 +403,12 @@ struct ScanView: View {
                         .foregroundStyle(AppColors.ink)
                 }
             }
+        }
+    }
+
+    private func importFolder(_ path: String? = nil) async {
+        await store.startImportFolder(path) { cards, second, target in
+            await reviewer.review(cards, store: store, secondLook: second, target: target)
         }
     }
 
@@ -521,7 +529,7 @@ struct ScanView: View {
                             return
                         }
                         chosenFolder = nil
-                        Task { await store.startImportFolder(folder.path) }
+                        Task { await importFolder(folder.path) }
                     }
                     .buttonStyle(.primary)
                     .disabled(!store.canTakeCardsIn || CardLogic.boxNameError(store.scanBatch) != nil)

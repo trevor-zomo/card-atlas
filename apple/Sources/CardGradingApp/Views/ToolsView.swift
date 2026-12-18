@@ -35,6 +35,8 @@ struct ToolsView: View {
     @State private var remoteStatusIsError: Bool = false
     #endif
 
+    @State private var collectionPage: CollectionPage?
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -43,6 +45,19 @@ struct ToolsView: View {
                 #endif
 
                 group("Label & score", note: "What happens to every card after it is scanned.") {
+                    if store.state.recentActivity != nil {
+                        SectionCard(padding: 16) {
+                            Text("Library history and scans").font(.heading)
+                            Text("Undo edits, recover deleted cards or check the two sides of a scan.")
+                                .font(.note).foregroundStyle(AppColors.muted)
+                            HStack {
+                                Button("Activity", systemImage: "clock.arrow.circlepath") { collectionPage = .history() }
+                                if store.state.scanRepairs != nil && !store.state.cards.isEmpty {
+                                    Button("Scan repair", systemImage: "viewfinder") { collectionPage = .repairs() }
+                                }
+                            }.buttonStyle(.tonal)
+                        }.sheet(item: $collectionPage) { $0 }
+                    }
                     if store.state.identityQueue != nil && !store.state.cards.isEmpty { IdentityReviewLink() }
                     if !store.state.cards.isEmpty { RescanCenterLink(showHistory: true) }
                     pipelinePanel

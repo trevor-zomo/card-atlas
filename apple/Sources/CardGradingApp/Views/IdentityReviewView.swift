@@ -8,7 +8,7 @@ struct IdentityReviewLink: View {
     var body: some View {
         let items = store.state.identityQueue?.items ?? []
         let waiting = items.filter { $0.status == .waiting }.count
-        let check = items.filter { $0.status == .review }.count
+        let check = items.filter { $0.status == .review && $0.checkPair != true }.count
         let suffix = waiting > 0 ? "\(waiting) unread" : check > 0 ? "Check details on \(check)" : "Compare both sides"
         SectionCard(padding: 16) {
             Button { presented = true } label: {
@@ -34,9 +34,9 @@ private enum ReviewList: String, CaseIterable {
     func includes(_ item: IdentityItem) -> Bool {
         switch self {
         case .active: item.status != .later
-        case .waiting: item.status == .waiting
-        case .suggested: item.status == .suggested
-        case .review: item.status == .review
+        case .waiting: item.status == .waiting && item.checkPair != true
+        case .suggested: item.status == .suggested && item.checkPair != true
+        case .review: item.status == .review && item.checkPair != true
         case .pairs: item.checkPair == true && item.status != .later
         case .later: item.status == .later
         }
@@ -67,7 +67,22 @@ struct IdentityReviewView: View {
     @FocusState private var searching: Bool
 
     private var queue: [IdentityItem] { store.state.identityQueue?.items ?? [] }
-    private var key: String { "IdentityReview.\(store.serverURLString).\(store.state.library)" }
+    @State private var started = false
+    @State private var page: CollectionPage?
+    @State private var undoReceipt: String?
+    @State private var undoCardID = ""
+    init(kind: String? = nil, cardID: String? = nil) {
+        let view: ReviewList = switch kind {
+        case "suggested": .suggested
+        case "waiting": .waiting
+        case "review": .review
+        case "later": .later
+        case "pairs": .pairs
+        default: .active
+        }
+        _filter = State(initialValue: view)
+        _selection = State(initialValue: cardID ?? "")
+    }
     private var boxesByID: [String: String] {
         Dictionary(store.state.cards.map { ($0.cardId, $0.batch) }, uniquingKeysWith: { first, _ in first })
     }
@@ -99,8 +114,14 @@ struct IdentityReviewView: View {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 if !notice.isEmpty {
-                    Text(notice).font(.note.weight(.medium)).padding(.horizontal).padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading).background(AppColors.accentSoft)
+                    HStack {
+                        Text(notice).font(.note.weight(.medium))
+                        Spacer()
+                        if let undoReceipt {
+                            Button("Undo") { undo(undoReceipt) }.buttonStyle(.tonal(.accent))
+                                .disabled(busy || !store.connectionStatus.isOnline)
+                        }
+                    }.padding(.horizontal).padding(.vertical, 8).background(AppColors.accentSoft)
                 }
                 if !problem.isEmpty {
                     HStack {
@@ -117,9 +138,12 @@ struct IdentityReviewView: View {
             .background(AppColors.pageBackground)
             .task(id: lookup) { await load(lookup) }
             .onAppear {
-                selection = UserDefaults.standard.string(forKey: key) ?? ""
+                guard !started else { return }
+                started = true
+                if selection.isEmpty { selection = store.resumedIdentityID }
                 if !queue.isEmpty && items.isEmpty { filter = .later }
             }
+            .sheet(item: $page) { $0 }
             .onChange(of: filter) { _, _ in reset(); selection = "" }
             .onChange(of: box) { _, _ in reset(); selection = ""; filter = .active }
             .onChange(of: store.serverURLString) { _, _ in dismiss() }
@@ -250,6 +274,12 @@ struct IdentityReviewView: View {
             if let fields = Binding($correction) {
                 correctionForm(fields)
             } else {
+                if store.state.scanRepairs != nil {
+                    Button(info.item.checkPair == true ? "Compare and repair scans" : "Repair scans",
+                           systemImage: "viewfinder") {
+                        page = .repairs(cardID: info.item.cardID)
+                    }.buttonStyle(.tonal).disabled(busy || !store.connectionStatus.isOnline)
+                }
                 TextField("Search player or #number", text: $search)
                     .textFieldStyle(.roundedBorder).autocorrectionDisabled().focused($searching)
                     .onSubmit { searching = false }
@@ -339,6 +369,7 @@ struct IdentityReviewView: View {
     }
 
     private func reset() {
+        undoReceipt = nil
         attempt += 1
         checkedVersion = nil
         detail = nil
@@ -371,12 +402,26 @@ struct IdentityReviewView: View {
                 problem = "The card changed. Reload it before confirming."
                 return
             }
-            UserDefaults.standard.set(requested.cardID, forKey: key)
+            store.rememberIdentity(requested.cardID)
             if requested.query.isEmpty || detail == nil { detail = result }
             choices = result.candidates
             problem = ""
         } catch {
             if !Task.isCancelled && lookup == requested { problem = error.localizedDescription }
+        }
+    }
+
+    private func undo(_ receipt: String) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await store.undoChange(receipt)
+                reset()
+                selection = undoCardID
+                notice = "Decision undone. Previous details and prices restored."
+            } catch { problem = error.localizedDescription }
         }
     }
 
@@ -395,6 +440,8 @@ struct IdentityReviewView: View {
                 reset()
                 selection = next
                 await store.refresh()
+                undoCardID = item.cardID
+                undoReceipt = saved.activityID
                 switch decision {
                 case .confirm(let fields):
                     let money = Double(saved.price).map { " · " + CardLogic.formatMoney($0) } ?? " · No local price"

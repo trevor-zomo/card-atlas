@@ -9,14 +9,21 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                if let home = store.state.home { CollectionHomeView(home: home) }
                 if store.state.cards.isEmpty {
                     firstCard
                 } else {
                     portfolioHeroCard
-                    if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
-                    if store.state.identityQueue?.items.isEmpty == false { IdentityReviewLink() }
+                    if store.state.home == nil {
+                        if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
+                        if store.state.identityQueue?.items.isEmpty == false { IdentityReviewLink() }
+                    }
                     gradingFunnelSection
                     setsAndBoxesSection
+                    if store.state.home != nil, store.queue?.state == .paused, store.jobs.work == nil,
+                       let row = store.labelAndScoreRow(at: Date()) {
+                        ActivityRowView(row: row)
+                    }
                 }
             }
             .frame(maxWidth: 1100)
@@ -134,7 +141,7 @@ struct HomeView: View {
                         Label("Add cards", systemImage: "plus")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.primary)
+                    .buttonStyle(store.state.home == nil ? AppButtonStyle.primary : .tonal)
 
                     Button {
                         showSubmissionQueue = true

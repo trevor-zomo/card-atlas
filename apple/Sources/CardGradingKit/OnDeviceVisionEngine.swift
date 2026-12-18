@@ -170,7 +170,7 @@ public actor OnDeviceVisionEngine {
     private func indexedIDs(for cards: [Card]) -> Set<String> {
         Set(cards.compactMap { card in
             guard !CardLogic.isRescan(card) else { return nil }
-            if let source, entries[card.cardId]?.frontFile != source.key(card.frontFile, stamp: card.scannedAt) {
+            if let source, entries[card.cardId]?.frontFile != source.key(card.frontFile, stamp: card.imageStamp) {
                 return nil
             }
             return card.cardId
@@ -298,7 +298,7 @@ public actor OnDeviceVisionEngine {
         var indexed = 0
 
         for card in eligible {
-            let path = source?.key(card.frontFile, stamp: card.scannedAt) ?? card.frontFile
+            let path = source?.key(card.frontFile, stamp: card.imageStamp) ?? card.frontFile
             let hasCached = await Self.cachedThumbnailData(path: path, cache: cache) != nil
             if hasCached {
                 totalCached += 1
@@ -331,7 +331,7 @@ public actor OnDeviceVisionEngine {
         cachedCards.reserveCapacity(eligible.count)
 
         for card in eligible {
-            let path = source?.key(card.frontFile, stamp: card.scannedAt) ?? card.frontFile
+            let path = source?.key(card.frontFile, stamp: card.imageStamp) ?? card.frontFile
             if let data = await Self.cachedThumbnailData(path: path, cache: cache) {
                 cachedCards.append((card, path, data))
             }
@@ -389,7 +389,7 @@ public actor OnDeviceVisionEngine {
 
         let indexedCount = eligible.filter { card in
             guard let entry = entries[card.cardId] else { return false }
-            let path = source?.key(card.frontFile, stamp: card.scannedAt) ?? card.frontFile
+            let path = source?.key(card.frontFile, stamp: card.imageStamp) ?? card.frontFile
             return (source == nil && entry.frontFile.isEmpty) || entry.frontFile == path
         }.count
 

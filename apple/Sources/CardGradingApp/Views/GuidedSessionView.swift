@@ -66,6 +66,7 @@ struct GuidedSessionView: View {
     @State private var photoTarget: RescanTarget?
     @State private var error: String?
     @State private var startedJob: Int?
+    @StateObject private var reviewer = PhotoCheckController()
 
     private var busyJob: JobStatus? {
         [store.jobs.scan, store.jobs.work].compactMap { $0 }.first { $0.isRunning }
@@ -86,7 +87,10 @@ struct GuidedSessionView: View {
             Text("\(session.accepted) accepted · \(session.aside) set aside · \(session.skipped) skipped")
                 .font(.note).foregroundStyle(AppColors.muted)
             if let error { NoticeBanner(text: error, tone: .alert) }
-            if let job = busyJob {
+            if let review = store.jobs.scan?.qualityReview {
+                Text("The load is paused before adding.").font(.reading)
+                LoadReviewButton(review: review, guided: true).id(review.id)
+            } else if let job = busyJob {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(job.latestLogLine.isEmpty ? job.name : job.latestLogLine).font(.note)
@@ -103,6 +107,7 @@ struct GuidedSessionView: View {
             if let item = session.current { request(item) }
             else { summary }
         }
+        .photoChecks(reviewer)
         .sheet(item: $photoTarget) { target in
             #if os(iOS)
             CardCaptureSheet(sessionTarget: target)
@@ -219,7 +224,9 @@ struct GuidedSessionView: View {
             Button("Import folder") {
                 if let path = pickFolderMac(title: "Select the front and back of \(card.rescanTitle)") {
                     perform {
-                        try await store.importSessionFolder(path, target: target)
+                        try await store.importSessionFolder(path, target: target) { cards, second, selected in
+                            await reviewer.review(cards, store: store, secondLook: second, target: selected)
+                        }
                         startedJob = store.jobs.scan?.number
                     }
                 }
@@ -303,6 +310,7 @@ private struct SessionPhotoPair: View {
     @Environment(\.dismiss) private var dismiss
     let target: RescanTarget
     @State private var front: Data?
+    @StateObject private var reviewer = PhotoCheckController()
     @State private var back: Data?
     @State private var saving = false
     @State private var error: String?
@@ -319,15 +327,17 @@ private struct SessionPhotoPair: View {
                     guard let front, let back else { return }
                     saving = true
                     Task {
-                        if await store.keepCapture(batch: target.batch, cards: [CapturedCard(front: front, back: back)],
+                        defer { saving = false }
+                        let cards = [CapturedCard(front: front, back: back)]
+                        guard let checked = await reviewer.review(cards, store: store, secondLook: true, target: target) else { return }
+                        if await store.keepCapture(batch: target.batch, cards: checked,
                                                    singleSided: false, secondLook: true, sessionTarget: target) {
                             dismiss()
                         } else { error = store.toastMessage ?? "The photos could not be saved." }
-                        saving = false
                     }
                 }.buttonStyle(.primary).disabled(front == nil || back == nil || saving)
             }
-        }.padding(20).frame(width: 520)
+        }.padding(20).frame(width: 520).photoChecks(reviewer)
     }
 
     private func choose(_ side: String, _ photo: Binding<Data?>) -> some View {
