@@ -147,7 +147,7 @@ public struct GradeOutcomes: Decodable, Sendable {
             case cardID = "card_id", year, player, number, model, actual, date, predicted, difference
         }
     }
-    public struct Pattern: Decodable, Sendable {
+    public struct Pattern: Decodable, Sendable, Hashable {
         public let model, direction: String
         public let count: Int
     }

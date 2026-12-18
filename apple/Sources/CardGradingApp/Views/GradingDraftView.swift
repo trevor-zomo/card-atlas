@@ -142,8 +142,8 @@ struct GradingReturnsView: View {
                 Button("Find a card", action: find)
             }.buttonStyle(.tonal)
         }
-        ForEach(results.recurring.indices, id: \.self) { i in
-            let pattern = results.recurring[i]
+        // Patterns and return rows share a lazy stack. Give them distinct identities.
+        ForEach(results.recurring, id: \.self) { pattern in
             let direction = pattern.direction == "over" ? "too high" : "too low"
             NoticeBanner(text: "\(pattern.model) estimated \(direction) on \(pattern.count) cards.", tone: .warn)
         }
