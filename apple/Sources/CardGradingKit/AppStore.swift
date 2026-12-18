@@ -318,10 +318,11 @@ public final class AppStore: ObservableObject {
     public var client: APIClient? {
         guard let url = APIClient.normalizeURLString(serverURLString) else { return nil }
         let server = "\(url.absoluteString)|\(authToken)"
-        if let keptClient, keptClient.server == server {
+        let key = state.home?.source.key
+        if let keptClient, keptClient.server == server, keptClient.client.libraryKey == key {
             return keptClient.client
         }
-        let made = APIClient(baseURL: url, token: authToken, session: session)
+        let made = APIClient(baseURL: url, token: authToken, session: session, libraryKey: key)
         keptClient = (server, made)
         return made
     }

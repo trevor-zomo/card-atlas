@@ -61,8 +61,8 @@ let turns = {};
 let scannersLoaded = false, detectedScanners = [], scannerError = "";
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
-let awaitingState = false;
-const disconnected = () => awaitingState || signInPaused || pollErrors >= 3;
+let awaitingState = false, libraryChanged = false;
+const disconnected = () => awaitingState || libraryChanged || signInPaused || pollErrors >= 3;
 // the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
 let lanes = { scan: null, work: null }, queue = null, activityShown = "";
 const dismissedJobs = { scan: 0, work: 0 }, openLogs = { scan: false, work: false }, openedFailed = { scan: 0, work: 0 };
@@ -148,12 +148,19 @@ async function api(path, body, method) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
+  // Only the state request can select a new library. A poll for a different
+  // library must not finish an upload, rescan or review from this tab.
+  const key = state.home?.source?.key;
+  if (key && path !== "/api/state") {
+    opts.headers = {...opts.headers, "X-Card-Library": key};
+  }
   let response = await fetch(path, opts);
   if (response.status === 401) {
     await signIn();
     response = await fetch(path, opts);
   }
   const data = await response.json().catch(() => ({ error: response.statusText }));
+  if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
   if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
   return data;
 }
@@ -279,11 +286,32 @@ async function refreshAfterSave(message = "Saved") {
   }
 }
 
+function hasLibraryWork() {
+  return selected || selectedIds.size || cardEdits.size || preparedRescan || photos.length ||
+    document.querySelector("dialog[open]") || document.activeElement?.matches("input, textarea, select");
+}
+function holdLibrary() {
+  libraryChanged = refreshPending = true;
+  renderConnection();
+  gate();
+}
+
 async function refresh() {
   const request = ++stateRequest;
   const snapshot = await api("/api/state");
   if (request < appliedRequest) return;
   appliedRequest = request;
+  const previous = state.home?.source?.key || state.library;
+  const incoming = snapshot.home?.source?.key || snapshot.library;
+  if (previous && previous !== incoming) {
+    if (hasLibraryWork()) {
+      holdLibrary();
+      throw new Error("Reconnect to the original library to finish your changes.");
+    }
+    inspectCache = {};
+    activeSet = null;
+  }
+  libraryChanged = false;
   state = snapshot;
   rememberVisit();
   pollErrors = 0;

@@ -37,10 +37,12 @@ public struct DeletedResponse: Codable, Sendable {
 public struct APIClient: Sendable {
     public let baseURL: URL
     public let token: String?
+    let libraryKey: String?
     private let session: URLSession
 
-    public init(baseURL: URL, token: String? = nil, session: URLSession? = nil) {
+    public init(baseURL: URL, token: String? = nil, session: URLSession? = nil, libraryKey: String? = nil) {
         self.baseURL = baseURL
+        self.libraryKey = libraryKey
         let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.token = trimmed.isEmpty ? nil : trimmed
         if let session {
@@ -95,6 +97,11 @@ public struct APIClient: Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = method
         if let timeout { req.timeoutInterval = timeout }
+        // An in-flight request still belongs to the snapshot that created this client.
+        // Discovery and an explicit refresh must be able to see a replacement library.
+        if let libraryKey, path != "/api/ping", path != "/api/state" {
+            req.setValue(libraryKey, forHTTPHeaderField: "X-Card-Library")
+        }
         if let token {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }

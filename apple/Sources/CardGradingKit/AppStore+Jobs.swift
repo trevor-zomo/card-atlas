@@ -201,6 +201,10 @@ extension AppStore {
             if !connectionStatus.isOnline || ended || (isAnyJobRunning ? pollTicks % 5 == 0 : changed) {
                 await refresh()
             }
+        } catch APIError.httpError(409, _) {
+            // The endpoint was remounted. Never consume its jobs as completions for the old library.
+            guard source == collectionSource, generation == pollGeneration, !Task.isCancelled else { return }
+            await refresh()
         } catch {
             guard source == collectionSource, generation == pollGeneration, !Task.isCancelled else { return }
             pollErrors += 1

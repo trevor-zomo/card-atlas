@@ -1072,6 +1072,24 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
     assert result["request"] == {"scope": "stale", "batch": "box"} and result["noOlder"]
 
 
+def test_another_library_with_the_same_cards_rejects_an_old_edit_before_dispatch(library, serve_library, tmp_path):
+    other = shutil.copytree(library, tmp_path / "new" / "library")
+    with serve_library(library, url=NO_READER) as (_, first), serve_library(other, url=NO_READER) as (_, second):
+        old = call(first + "/api/state")[1]
+        current = call(second + "/api/state")[1]
+        assert old["cards"][0]["edit_version"] == current["cards"][0]["edit_version"]
+        headers = {"X-Card-Library": old["home"]["source"]["key"]}
+        edit = {"note": "My copy", "_version": old["cards"][0]["edit_version"]}
+        url = "/api/card/" + old["cards"][0]["card_id"]
+        assert call(first + url, edit, headers)[0] == 200
+        for path, body, method in [(url, edit, "POST"), (url, None, "DELETE"),
+                                   ("/api/prices", {"redo": True}, "POST"), ("/api/jobs", None, "GET")]:
+            status, result = call(second + path, body, headers, method)
+            assert status == 409 and result["library_changed"]
+        assert call(second + "/api/state")[1]["cards"] == current["cards"]
+        assert call(second + "/api/jobs")[1]["work"] is None
+
+
 def test_bulk_actions_reject_wrong_library_incomplete_or_stale_selection_before_any_write(server, library):
     state = call(server + "/api/state")[1]
     versions = {card["card_id"]: card["edit_version"] for card in state["cards"]}
@@ -1103,6 +1121,7 @@ def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server,
     result = report["sync"]
     assert result["external"] and result["advance"] and result["pending"] and result["recovered"]
     assert result["table"] and result["writes"] == 2
+    assert result["destination"] and result["held"] and result["reconnected"]
 
 
 def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_path):
@@ -2544,7 +2563,7 @@ def test_browser_session_covers_refresh_and_images(library, serve_library):
         api = code[code.index("let signingIn;"):code.index("function toast(")]
         subprocess.run(["node", "-", base], input="const originalFetch = globalThis.fetch; {\n" + api + """
 const assert = require("node:assert/strict");
-let cookie = "", prompts = 0;
+let cookie = "", prompts = 0, state = {};
 const deadline = setTimeout(() => process.exit(1), 7000);
 const input = {focus() {}};
 const form = {reset() { input.value = ""; }};
@@ -2564,8 +2583,12 @@ async function fetch(path, opts={}) {
     return response;
 }
 (async () => {
-    const state = await api("/api/state");
+    state = await api("/api/state");
     assert.equal(state.cards.length, 3);
+    // The first read can build the local price index and advance the revision.
+    const jobs = await api("/api/jobs");
+    assert.ok(jobs.revision);
+    assert.equal(jobs.revision, (await api("/api/state")).jobs.revision);
     assert.equal(input.value, "");
     assert.ok(cookie.startsWith("cards_session="));
     assert.equal((await api("/api/state")).cards.length, 3);
@@ -2573,6 +2596,9 @@ async function fetch(path, opts={}) {
     assert.equal(image.status, 200);
     assert.equal(image.headers.get("content-type"), "image/jpeg");
     assert.equal(prompts, 1);
+    cookie = "";  // the session expired, but the tab still has the original library open
+    assert.equal((await api("/api/jobs")).revision, jobs.revision);
+    assert.equal(prompts, 2);
     clearTimeout(deadline);
 })().catch(e => {console.error(e); process.exit(1);});
 }\n""", text=True, check=True, timeout=12)

@@ -81,7 +81,7 @@ const page = {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
     createElement: tag => element("", { tagName: String(tag).toUpperCase() }),
     createElementNS: (space, tag) => element("", { tagName: String(tag) }),
-    querySelectorAll: selector => lists[selector] || [], querySelector: () => null,
+    querySelectorAll: selector => lists[selector] || [], querySelector: () => null, querySelector: () => null,
     addEventListener(type, fn) { if (type === "keydown") keyHandlers.push(fn); },
   },
   location: { hash: "" },
@@ -244,6 +244,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         const body = JSON.parse(options.body);
         state.cards.find(c => c.card_id === body.card_ids[0]).triage = body.triage;
         result.writes++;
+        result.destination = options.headers["X-Card-Library"] === state.home.source.key;
         failRead = true;
         return {ok:true, json:async () => ({changed:1})};
       }
@@ -267,6 +268,15 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await run('setTriage(state.cards[0].card_id, "evaluate")');
     result.table = run('refreshPending && state.cards[0].triage === "evaluate" && selected === state.cards[1].card_id');
     await run('tick()');
+    const key = state.home.source.key;
+    state.home.source.key = "another-library";
+    state.jobs.revision = "other-copy";
+    await run("tick()");
+    result.held = !getElementById("connection-notice").hidden &&
+      run('state.home.source.key') === key && run('selected') === second.card_id;
+    state.home.source.key = key;
+    await run("tick()");
+    result.reconnected = getElementById("connection-notice").hidden && run("!disconnected()");
     run('selected = null; showCards("")');
     page.fetch = ordinary;
   }

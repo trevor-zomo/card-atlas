@@ -6,7 +6,7 @@ import Testing
 private final class LaneServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((String, String, [String: Any]) -> (Int, String))?
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any])] = []
+    nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any], library: String?)] = []
     typealias Reply = @Sendable (Int, String) -> Void
     nonisolated(unsafe) private static var delayed: AsyncStream<Reply>.Continuation?
 
@@ -18,6 +18,10 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return asked.filter { $0.path == path }.map(\.body)
+    }
+
+    static func destinations(for path: String) -> [String?] {
+        lock.withLock { asked.filter { $0.path == path }.map(\.library) }
     }
 
     static func forget() {
@@ -52,7 +56,7 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
         let method = request.httpMethod ?? "GET"
         let path = request.url?.path ?? ""
         Self.lock.lock()
-        Self.asked.append((method, path, body))
+        Self.asked.append((method, path, body, request.value(forHTTPHeaderField: "X-Card-Library")))
         let pending = path == "/api/state" ? Self.delayed : nil
         if pending != nil { Self.delayed = nil }
         Self.lock.unlock()
@@ -205,6 +209,7 @@ struct LanesTests {
                 case "/api/state": return (200, response)
                 case "/api/jobs": return (200, #"{"scan":null,"work":null}"#)
                 case "/api/ping": return (200, #"{"ok":true,"library":"/data/my_cards","library_key":"\#(ping ?? key)"}"#)
+                case "/api/triage": return (200, #"{"changed":1}"#)
                 case "/api/upload":
                     let id = body["upload_id"] as? String ?? ""
                     return (200, #"{"already_added":true,"upload_id":"\#(id)"}"#)
@@ -253,9 +258,16 @@ struct LanesTests {
         serve("B")
         _ = await resumed.connect(to: first + "/")
         #expect(!resumed.canUploadWaitingCaptures && LaneServer.requests(to: "/api/upload").isEmpty)
+        let prior = try #require(resumed.client)
         serve("A")
         await resumed.refresh()
         try await settle(resumed)
+        let current = try #require(resumed.client)
+        _ = try await prior.setTriage(cardIds: ["box03-0001"], triage: "evaluate")
+        _ = try await current.setTriage(cardIds: ["box03-0001"], triage: "pass")
+        #expect(LaneServer.destinations(for: "/api/triage") == ["B", "A"])
+        #expect(LaneServer.destinations(for: "/api/state").allSatisfy { $0 == nil })
+        #expect(LaneServer.destinations(for: "/api/upload") == ["A"])
         let sent = LaneServer.requests(to: "/api/upload")
         #expect(sent.count == 1 && sent.first?["upload_id"] as? String == pending.id)
         #expect(sent.first?["library_key"] as? String == "A")

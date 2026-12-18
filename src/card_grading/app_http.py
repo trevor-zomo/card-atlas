@@ -24,6 +24,7 @@ from card_grading import (
     activity,
     calibration,
     capture_quality,
+    dashboard,
     grader,
     guided,
     identify,
@@ -202,6 +203,14 @@ def make_handler(app: CardApp, check_host: bool = True,
                     raise ApiError("Not allowed from here", HTTPStatus.FORBIDDEN)
                 if not self._authorized(urllib.parse.urlsplit(self.path)):
                     raise ApiError("Authorization required", HTTPStatus.UNAUTHORIZED)
+                # A replacement server can have the same address, filenames and card versions.
+                # Verify the source the user saw before dispatching a request for that library.
+                expected = self.headers.get("X-Card-Library")
+                if expected is not None and expected != dashboard.source(app.library)["key"]:
+                    self._json({"library_changed": True,
+                                "error": "This address serves a different library. Check the library before saving."},
+                               HTTPStatus.CONFLICT)
+                    return
                 respond()
             except ApiError as error:
                 self._json({"error": str(error)}, error.status)

@@ -160,7 +160,9 @@ function adopt(jobs) {
 function renderConnection() {
   $("connection-notice").hidden = !disconnected();
   $("connection-notice").classList.toggle("initial", awaitingState);
+  $("open-new-library").hidden = !libraryChanged;
   $("connection-status").textContent = signInPaused ? "Sign in to open your library."
+    : libraryChanged ? "This address now serves a different library. Reconnect to the original library to finish your changes."
     : awaitingState ? "Can’t reach your library. Check that Card Grading is running. We’ll keep trying."
     : "Connection lost. You’re seeing the last saved library. We’ll keep trying.";
   $("reconnect").textContent = signInPaused ? "Sign in" : "Retry";
@@ -175,6 +177,9 @@ async function tick(retry = false) {
   clearTimeout(pollTimer);
   try {
     const first = awaitingState;
+    // A mismatched server will reject this lightweight check. Until the original is back,
+    // avoid repeatedly downloading the entire replacement library over a phone connection.
+    if (!retry && libraryChanged && hasLibraryWork()) await api("/api/jobs");
     if (retry || disconnected() || refreshPending || adopt(await api("/api/jobs")) ||
         ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) {
       refreshPending = true;
@@ -194,6 +199,7 @@ async function tick(retry = false) {
     if (!signInPaused) pollTimer = setTimeout(tick, busy("scan") || busy("work") ? 1000 : 5000);
   }
 }
+$("open-new-library").onclick = () => window.open(location.href, "_blank", "noopener");
 $("reconnect").onclick = async () => {
   signInPaused = false;
   $("reconnect").disabled = true;
