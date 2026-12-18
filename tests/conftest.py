@@ -5,9 +5,11 @@ and ``8002`` as well), and they are busy. So no test asks a real reader whether 
 test that forgets to stand in for the model gets a refusal instead of an answer from it.
 """
 
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 
 import pytest
 
@@ -44,3 +46,31 @@ def no_real_reader(monkeypatch):
         return
     monkeypatch.setattr(app, "PIPELINE_START_SECONDS", None)
     monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", None)
+
+
+@pytest.fixture
+def serve_library(monkeypatch):
+    """An isolated loopback app. Tests can replace individual scanner stubs after setup."""
+    from card_grading import app, capture
+
+    def no_device(*args, **kwargs):
+        raise capture.CaptureError("No scanner in the test library. Supply a fake scanner for this test.")
+
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    monkeypatch.setattr(capture, "list_scanners", lambda *a, **kw: [])
+    monkeypatch.setattr(capture, "find_scanner", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "inspect_scanner", no_device)
+    monkeypatch.setattr(capture, "scan_pages", no_device)
+
+    @contextmanager
+    def serving(library, **options):
+        with app.make_server(library, port=0, **options) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True)
+            thread.start()
+            try:
+                yield server.card_app, f"http://127.0.0.1:{server.server_port}"
+            finally:
+                server.shutdown()
+                thread.join()
+
+    return serving

@@ -219,7 +219,7 @@ def test_backup_copies_sqlite_db_cleanly_without_wal_files(tmp_path):
         conn.close()
 
 
-def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch):
+def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve_library):
     scans = tmp_path / "scans"
     scans.mkdir()
     Image.new("RGB", (750, 1050), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
@@ -229,10 +229,6 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch):
     rows[0].update(year="1975", brand="TOPPS MINI", card_number="228", player="GEORGE BRETT",
                    card_code="1975-TOPPSMINI-228-BRETT", card_size="mini")
     app.write_catalogue(library, columns, rows)
-
-    server = app.make_server(library, port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
 
     def call(path, body=None):
         req = urllib.request.Request(base + path, None if body is None else json.dumps(body).encode())
@@ -250,7 +246,7 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch):
             threading.Event().wait(0.05)
         raise AssertionError("job did not finish")
 
-    try:
+    with serve_library(library) as (_, base):
         scp_csv = tmp_path / "scp.csv"
         scp_csv.write_text("console-name,product-name,loose-price,new-price,graded-price\n"
                            "Baseball Cards 1975 Topps Mini,George Brett #228 [RC],$70.00,$1100.00,$2800.00\n")
@@ -274,9 +270,6 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch):
         job = wait_job()
         assert job["state"] == "done" and "matched 1 of 1" in job["message"]
         assert call("/api/state")[1]["cards"][0]["price_psa8"] == "1250.00"
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_editing_price_guide_csv_preserves_sportscardspro_rows_for_same_set(tmp_path):

@@ -46,12 +46,9 @@ NO_READER = "http://127.0.0.1:9"
 
 
 @pytest.fixture
-def server(library):
-    server = app.make_server(library, port=0, url=NO_READER)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
+def server(library, serve_library):
+    with serve_library(library, url=NO_READER) as (_, address):
+        yield address
 
 
 def call(url, body=None, headers=None, method=None):
@@ -736,6 +733,11 @@ def test_hardened_inputs_and_lock_cleanup(server, library, monkeypatch):
     # model server URLs must use http:// or https://
     with pytest.raises(identify.IdentifyError, match="http://"):
         identify._ask([], "hi", {"type": "object"}, "file:///etc/passwd", "card-reader")
+
+
+def test_test_server_starts_without_any_hardware(server):
+    assert call(server + "/api/scanners") == (200, {"installed": False, "scanners": []})
+    assert call(server + "/api/state")[1]["scanner"] is False
 
 
 def test_scanners_endpoint(server, monkeypatch):
@@ -1460,11 +1462,8 @@ def test_box_and_photo_errors_prevent_an_unusable_upload(server, library):
     assert len(app.read_catalogue(library)[1]) == 3
 
 
-def test_optional_bearer_token_protects_lan_server(library):
-    srv = app.make_server(library, host="127.0.0.1", port=0, token="secret-123")
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-    try:
+def test_optional_bearer_token_protects_lan_server(library, serve_library):
+    with serve_library(library, token="secret-123") as (_, base):
         # /api/ping remains reachable for Bonjour discovery and advertises auth_required=True
         status, ping = call(base + "/api/ping")
         assert status == 200 and ping["auth_required"] is True
@@ -1483,9 +1482,6 @@ def test_optional_bearer_token_protects_lan_server(library):
         with urlopen(Request(base + "/image/" + state["cards"][0]["front_file"], headers=headers)) as image:
             assert image.status == 200 and image.headers["Content-Type"] == "image/jpeg"
         assert call(base + "/api/state", headers={"Cookie": headers["Cookie"] + "x"})[0] == 401
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 def test_triage_bulk_endpoint(server, library, monkeypatch):
@@ -2240,7 +2236,7 @@ def test_the_job_behind_the_scenes_can_be_stopped_and_a_stack_still_goes_through
     assert call(server + "/api/state")[1]["queue"]["waiting"]["read"] == 0
 
 
-def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(library, monkeypatch):
+def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(library, monkeypatch, serve_library):
     monkeypatch.setattr(app, "PIPELINE_START_SECONDS", 0.05)
     monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", 0.05)
     answers, asked = threading.Event(), []
@@ -2252,9 +2248,7 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
     monkeypatch.setattr(identify, "check_reader", check)
     monkeypatch.setattr(identify, "_identify_row", _nothing_read)
     app.save_settings(library, {"auto": True})
-    server = app.make_server(library, port=0, url=NO_READER)
-    card_app = server.card_app
-    try:
+    with serve_library(library, url=NO_READER) as (card_app, address):
         # started with cards that wait: they are measured, and the reader is asked now and then
         for _ in range(100):
             if len(asked) >= 3 and card_app.running(app.WORK_LANE) is None:
@@ -2280,8 +2274,6 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
         monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", 3600.0)
         card_app._try_again_in(3600.0)
         answers.set()                                            # the reader is back
-        address = f"http://127.0.0.1:{server.server_address[1]}"
-        threading.Thread(target=server.serve_forever, daemon=True).start()
         assert call(address + "/api/reader?refresh=1")[1]["reachable"] is True
         for _ in range(100):
             if not card_app.queue_state()["waiting"]["read"] and card_app.running(app.WORK_LANE) is None:
@@ -2296,9 +2288,6 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
         assert second.message.endswith("2 to set aside")
         assert [line for line in second.log if line.startswith("To set aside")] == [
             "To set aside: card 2 of 3 Dave Frost #275, card 3 of 3 Dave Frost #275"]
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
@@ -2543,14 +2532,11 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
-def test_browser_session_covers_refresh_and_images(library):
+def test_browser_session_covers_refresh_and_images(library, serve_library):
     """Run the shipped sign-in code against a real local server with a minimal form and cookie jar."""
     if int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"])) < 18:
         pytest.skip("requires Node.js fetch")
-    srv = app.make_server(library, port=0, url=NO_READER, grader_url=NO_READER, token="fixture-token")
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-    try:
+    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (_, base):
         with urllib.request.urlopen(base + "/") as page:
             assert b'id="sign-in-form"' in page.read()
         with urllib.request.urlopen(base + "/static/js/core.js") as script:
@@ -2590,9 +2576,6 @@ async function fetch(path, opts={}) {
     clearTimeout(deadline);
 })().catch(e => {console.error(e); process.exit(1);});
 }\n""", text=True, check=True, timeout=12)
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
 
 @pytest.mark.parametrize("bulk", [False, True])

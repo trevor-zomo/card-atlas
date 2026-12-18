@@ -4,6 +4,7 @@ import json
 import threading
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -182,7 +183,7 @@ def test_grader_client_transport_downscaling_and_errors(tmp_path):
         grader.grade_card_images(tmp_path / "missing.jpg", url=url)
 
 
-def test_app_endpoints_settings_and_batch_ai_grade(tmp_path):
+def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
     scans = tmp_path / "scans"
     scans.mkdir()
     for i in range(1, 4):
@@ -193,12 +194,11 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path):
     app.save_settings(library, {"auto": False, "notify": False})
 
     gstate = _FakeGraderState()
-    gserver, gurl = _start_fake_grader(gstate)
-    web = app.make_server(library, port=0, url="http://127.0.0.1:9", grader_url=gurl)
-    threading.Thread(target=web.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{web.server_address[1]}"
-
-    try:
+    with ExitStack() as stack:
+        gserver, gurl = _start_fake_grader(gstate)
+        stack.callback(gserver.server_close)
+        stack.callback(gserver.shutdown)
+        _, base = stack.enter_context(serve_library(library, url="http://127.0.0.1:9", grader_url=gurl))
         # /api/grader?refresh=1 health check
         status, ginfo = _call(base + "/api/grader?refresh=1")
         assert status == 200
@@ -256,11 +256,6 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path):
             assert col in cols
         row2 = next(r for r in rows if r["card_id"] == "box01-0002")
         assert row2["ai_grade"] == "8"
-    finally:
-        web.shutdown()
-        web.server_close()
-        gserver.shutdown()
-        gserver.server_close()
 
 
 def test_profit_uses_the_same_fallback_as_expected_value():

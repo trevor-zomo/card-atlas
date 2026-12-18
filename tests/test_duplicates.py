@@ -1,6 +1,5 @@
 import csv
 import json
-import threading
 import urllib.request
 
 import numpy as np
@@ -109,13 +108,11 @@ def test_the_scan_is_kept_before_an_image_is_turned(tmp_path):
     assert (library / "originals/box01/box01-0001_front.jpg").read_bytes() == scanned
 
 
-def test_a_rescan_is_decided_in_the_app(tmp_path):
+def test_a_rescan_is_decided_in_the_app(tmp_path, serve_library):
     library = tmp_path / "library"
     add_cards(tmp_path, library, "one", [picture_card(1), picture_card(1, shift=4)])
-    server = app.make_server(library, port=0)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        url = f"http://127.0.0.1:{server.server_address[1]}/api/card/box01-0002"
+    with serve_library(library) as (_, base):
+        url = f"{base}/api/card/box01-0002"
 
         def post(body):
             with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode())) as response:
@@ -123,9 +120,6 @@ def test_a_rescan_is_decided_in_the_app(tmp_path):
         assert post({"duplicate": "rescan", "own_grade": "8"})["duplicate"] == "rescan"
         with pytest.raises(urllib.error.HTTPError):
             post({"duplicate": "twin"})
-    finally:
-        server.shutdown()
-        server.server_close()
     rows = list(catalogue(library).values())
     assert rows[1]["duplicate"] == "rescan"
     assert [row["card_id"] for row in app.same_card(rows)["box01-0001"]] == ["box01-0001", "box01-0002"]
