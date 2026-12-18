@@ -176,6 +176,13 @@ struct OrganizerHomeView: View {
                           subtitle: "\(waiting.formatted()) to pull · \(out.formatted()) out") {
                 page = .storage(.pulls())
             }
+            if let draft = home.gradingCenter {
+                OrganizerLink(symbol: "checkmark.seal", title: "Grading decisions",
+                              subtitle: draft.count == 0 ? "Compare copies, costs and PSA returns" :
+                                "\(draft.count) in draft · Review costs and returns") {
+                    page = .grading()
+                }
+            }
         }
     }
 
@@ -187,15 +194,18 @@ struct OrganizerHomeView: View {
                 Text("Grading opportunities").font(.heading)
                 Spacer()
                 Button("View \(ids.count.formatted())") {
-                    store.showCards(filter: .all, sort: .gradingGain,
-                        setFilter: ActiveSetFilter(year: "", brand: "", name: "Grading opportunities", cardIds: ids))
+                    if home.gradingCenter != nil { page = .grading() }
+                    else {
+                        store.showCards(filter: .all, sort: .gradingGain,
+                            setFilter: ActiveSetFilter(year: "", brand: "", name: "Grading opportunities", cardIds: ids))
+                    }
                 }.buttonStyle(.tonal).controlSize(.small)
             }
             Text(gains > 0 ? "Optional · \(gains) meet your gain target. Check condition before submitting." :
                     "Optional · A higher grade could make these worth submitting. Check condition first.")
                 .font(.reading).foregroundStyle(AppColors.muted)
             RecentCardStrip(cards: inbox.opportunities.prefix(6).compactMap { store.card(withId: $0) }) {
-                page = .card($0.id, inbox.opportunities)
+                page = home.gradingCenter == nil ? .card($0.id, inbox.opportunities) : .grading($0.id)
             }.frame(maxWidth: 620)
         }
     }

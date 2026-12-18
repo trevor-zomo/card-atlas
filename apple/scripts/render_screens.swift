@@ -90,6 +90,13 @@ struct RenderScreens {
         for dark in [false, true] {
             try await capture(RootNavigationView(), dark: dark)
             guard let home = snapshot.home else { continue }
+            if home.gradingCenter != nil {
+                try await capture(GradingCenterView(), dark: dark, sheet: "grading")
+                try await capture(GradingCenterView(initial: .draft), dark: dark, sheet: "draft")
+                if let copy = snapshot.cards.first(where: { !CardLogic.isRescan($0) && !$0.cardCode.isEmpty }) {
+                    try await capture(GradingCenterView(cardID: copy.id), dark: dark, sheet: "inspect")
+                }
+            }
             if home.quickReview != nil {
                 try await capture(QuickReviewView(scope: ""), dark: dark, sheet: "quick")
             }

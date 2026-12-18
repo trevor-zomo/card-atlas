@@ -117,6 +117,9 @@ struct InHandReview: View {
                 Button("Verify identity") { editor = InboxEditor(id: id) }
             }
             if !CardLogic.isRescan(card) {
+                if store.state.home?.gradingCenter != nil, !card.cardCode.isEmpty {
+                    Button("Inspect for grading") { presented = .grading(id) }
+                }
                 PrepareCopyRescan(card: card) { dismiss() }
                 Button("Find this card") { presented = .storage(.card(id)) }
             }

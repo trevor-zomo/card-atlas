@@ -84,6 +84,9 @@
 		FE703E8032CE0F2B166C02C1 /* OrganizationControls.swift */ = {isa = PBXBuildFile; fileRef = CFA6C408D60C693264054FF4 /* OrganizationControls.swift */; };
 		BBAF0D5CC7F9460B3DEEF63D /* OrganizerHomeView.swift */ = {isa = PBXBuildFile; fileRef = 110190809CF175718C33D27B /* OrganizerHomeView.swift */; };
 		D69022969BCEA4DD480A9BCE /* InboxView.swift */ = {isa = PBXBuildFile; fileRef = DE0569BB6FF042BA60800822 /* InboxView.swift */; };
+		2C5B7E39F7E747BCA2D668F6 /* GradingDraftView.swift */ = {isa = PBXBuildFile; fileRef = 7F2EF3EDEF36493D8F038D35 /* GradingDraftView.swift */; };
+		8454A0B357354E6699194398 /* GradingDecisionView.swift */ = {isa = PBXBuildFile; fileRef = D2B1D92FC1654D04BFA50DA9 /* GradingDecisionView.swift */; };
+		3FF57BD97E574E19BE156429 /* GradingCenterView.swift */ = {isa = PBXBuildFile; fileRef = A383E7FE261F4AB28D9A0894 /* GradingCenterView.swift */; };
 		C28AA633DE2F439990C9E29C /* InHandReview.swift */ = {isa = PBXBuildFile; fileRef = 1EDF5F7720404B5B860D57EF /* InHandReview.swift */; };
 		58F68E0D057C4F90B88522C4 /* QuickReviewView.swift */ = {isa = PBXBuildFile; fileRef = D973480A833B4C809C5FAD9E /* QuickReviewView.swift */; };
 		989F22DE39EAF74CFDF79E07 /* InboxCardView.swift */ = {isa = PBXBuildFile; fileRef = 82A6F633ED6FD72F879AF19D /* InboxCardView.swift */; };
@@ -129,6 +132,9 @@
 		FE198477ADA0069E3B96D88A /* OrganizationControls.swift */ = {isa = PBXBuildFile; fileRef = CFA6C408D60C693264054FF4 /* OrganizationControls.swift */; };
 		3082146C0DF87E3B22BAD9ED /* OrganizerHomeView.swift */ = {isa = PBXBuildFile; fileRef = 110190809CF175718C33D27B /* OrganizerHomeView.swift */; };
 		ADD37496BB8EB961A4BDF32A /* InboxView.swift */ = {isa = PBXBuildFile; fileRef = DE0569BB6FF042BA60800822 /* InboxView.swift */; };
+		CD11D476AE8E4462A1B0DF25 /* GradingDraftView.swift */ = {isa = PBXBuildFile; fileRef = 7F2EF3EDEF36493D8F038D35 /* GradingDraftView.swift */; };
+		6F2ED67BC5544AE7BD4C540A /* GradingDecisionView.swift */ = {isa = PBXBuildFile; fileRef = D2B1D92FC1654D04BFA50DA9 /* GradingDecisionView.swift */; };
+		D57A7D90EB0246FF95778FA0 /* GradingCenterView.swift */ = {isa = PBXBuildFile; fileRef = A383E7FE261F4AB28D9A0894 /* GradingCenterView.swift */; };
 		0FE03CFB98B74AC399639FE1 /* InHandReview.swift */ = {isa = PBXBuildFile; fileRef = 1EDF5F7720404B5B860D57EF /* InHandReview.swift */; };
 		A249558302EC4E2BB666C064 /* QuickReviewView.swift */ = {isa = PBXBuildFile; fileRef = D973480A833B4C809C5FAD9E /* QuickReviewView.swift */; };
 		8C20CFF6C46B58A64BF934D8 /* InboxCardView.swift */ = {isa = PBXBuildFile; fileRef = 82A6F633ED6FD72F879AF19D /* InboxCardView.swift */; };
@@ -228,6 +234,9 @@
 		CFA6C408D60C693264054FF4 /* OrganizationControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OrganizationControls.swift"; path = "Sources/CardGradingApp/Views/OrganizationControls.swift"; sourceTree = "<group>"; };
 		110190809CF175718C33D27B /* OrganizerHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OrganizerHomeView.swift"; path = "Sources/CardGradingApp/Views/OrganizerHomeView.swift"; sourceTree = "<group>"; };
 		DE0569BB6FF042BA60800822 /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InboxView.swift"; path = "Sources/CardGradingApp/Views/InboxView.swift"; sourceTree = "<group>"; };
+		7F2EF3EDEF36493D8F038D35 /* GradingDraftView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GradingDraftView.swift"; path = "Sources/CardGradingApp/Views/GradingDraftView.swift"; sourceTree = "<group>"; };
+		D2B1D92FC1654D04BFA50DA9 /* GradingDecisionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GradingDecisionView.swift"; path = "Sources/CardGradingApp/Views/GradingDecisionView.swift"; sourceTree = "<group>"; };
+		A383E7FE261F4AB28D9A0894 /* GradingCenterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GradingCenterView.swift"; path = "Sources/CardGradingApp/Views/GradingCenterView.swift"; sourceTree = "<group>"; };
 		1EDF5F7720404B5B860D57EF /* InHandReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InHandReview.swift"; path = "Sources/CardGradingApp/Views/InHandReview.swift"; sourceTree = "<group>"; };
 		D973480A833B4C809C5FAD9E /* QuickReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickReviewView.swift"; path = "Sources/CardGradingApp/Views/QuickReviewView.swift"; sourceTree = "<group>"; };
 		82A6F633ED6FD72F879AF19D /* InboxCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InboxCardView.swift"; path = "Sources/CardGradingApp/Views/InboxCardView.swift"; sourceTree = "<group>"; };
@@ -384,6 +393,9 @@
 				CFA6C408D60C693264054FF4,
 				110190809CF175718C33D27B,
 				DE0569BB6FF042BA60800822,
+				7F2EF3EDEF36493D8F038D35,
+				D2B1D92FC1654D04BFA50DA9,
+				A383E7FE261F4AB28D9A0894,
 				1EDF5F7720404B5B860D57EF,
 				D973480A833B4C809C5FAD9E,
 				82A6F633ED6FD72F879AF19D,
@@ -683,6 +695,9 @@
 				FE703E8032CE0F2B166C02C1,
 				BBAF0D5CC7F9460B3DEEF63D,
 				D69022969BCEA4DD480A9BCE,
+				2C5B7E39F7E747BCA2D668F6,
+				8454A0B357354E6699194398,
+				3FF57BD97E574E19BE156429,
 				C28AA633DE2F439990C9E29C,
 				58F68E0D057C4F90B88522C4,
 				989F22DE39EAF74CFDF79E07,
@@ -735,6 +750,9 @@
 				FE198477ADA0069E3B96D88A,
 				3082146C0DF87E3B22BAD9ED,
 				ADD37496BB8EB961A4BDF32A,
+				CD11D476AE8E4462A1B0DF25,
+				6F2ED67BC5544AE7BD4C540A,
+				D57A7D90EB0246FF95778FA0,
 				0FE03CFB98B74AC399639FE1,
 				A249558302EC4E2BB666C064,
 				8C20CFF6C46B58A64BF934D8,

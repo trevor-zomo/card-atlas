@@ -40,6 +40,8 @@ enum CollectionPage: Hashable, Identifiable, View {
     case history(cardID: String? = nil, change: String? = nil, deleted: Bool = false)
     case inbox(InboxPage)
     case quick(String)
+    case grading(String? = nil)
+    case submissionQueue
     case storage(StoragePage)
     case cleanup
     case repairs(cardID: String? = nil, kind: String? = nil)
@@ -52,6 +54,10 @@ enum CollectionPage: Hashable, Identifiable, View {
         switch self {
         case .history(let cardID, let change, let deleted):
             ActivityHistoryView(cardID: cardID, change: change, deleted: deleted)
+        case .submissionQueue:
+            SubmissionQueueView()
+        case .grading(let cardID):
+            GradingCenterView(cardID: cardID)
         case .quick(let scope):
             QuickReviewView(scope: scope)
         case .inbox(let page):

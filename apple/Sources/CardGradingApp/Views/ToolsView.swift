@@ -67,6 +67,11 @@ struct ToolsView: View {
                                     Button("Import history", systemImage: "tray") { collectionPage = .inbox(.history) }
                                     Button("Boxes & binders", systemImage: "shippingbox") { collectionPage = .storage(.boxes) }
                                     Button("Pull list", systemImage: "list.bullet") { collectionPage = .storage(.pulls()) }
+                                    if store.state.home?.gradingCenter != nil {
+                                        Button("Grading decisions", systemImage: "checkmark.seal") {
+                                            collectionPage = .grading()
+                                        }
+                                    }
                                 }
                                 if let pass = store.state.home?.cleanup {
                                     Button(pass.action, systemImage: "checklist") { collectionPage = .cleanup }

@@ -575,6 +575,12 @@ struct CardDetailView: View {
                     .disabled(CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
             }
             .buttonStyle(.tonal).controlSize(.small)
+            if store.state.home?.gradingCenter != nil, !CardLogic.isRescan(card) {
+                OrganizerLink(symbol: "checkmark.seal", title: "Grading decisions",
+                              subtitle: "Inspect this copy and compare grades after costs") {
+                    collectionPage = .grading(card.id)
+                }
+            }
             if let location = card.location, !CardLogic.isRescan(card) {
                 OrganizerLink(symbol: "shippingbox", title: "Find this card", subtitle: location.title) {
                     collectionPage = .storage(.card(card.id))
