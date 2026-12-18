@@ -70,6 +70,14 @@ extension AppStore {
             : "\(failed) captures could not be uploaded. They are kept here."
     }
 
+    /// Card Show Mode can also be opened from a prepared physical copy in Add cards.
+    public func keepCardShowPhoto(front: Data, back: Data?) async -> Bool {
+        let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await keepCapture(batch: batch.isEmpty ? "card-show" : batch,
+                                 cards: [CapturedCard(front: front, back: back)],
+                                 singleSided: back == nil, secondLook: preparedTarget != nil)
+    }
+
     /// Keeps a capture on the device and uploads it as soon as the server can take it: at once
     /// when it is in reach and no other cards are coming in. Returns whether the capture was kept.
     public func keepCapture(

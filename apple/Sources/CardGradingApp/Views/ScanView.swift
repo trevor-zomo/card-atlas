@@ -804,13 +804,14 @@ struct ScanView: View {
                         }
                         .buttonStyle(.primary(.alert))
                         .controlSize(.small)
+                        .disabled(!store.canTakeCardsIn)
                     } else {
                         Button("Discard", role: .destructive) {
                             confirmingDiscardId = item.id
                         }
                         .buttonStyle(.tonal)
                         .controlSize(.small)
-                        .disabled(!store.connectionStatus.isOnline)
+                        .disabled(!store.canTakeCardsIn)
                     }
                 }
             }

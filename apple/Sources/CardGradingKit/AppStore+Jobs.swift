@@ -130,6 +130,7 @@ extension AppStore {
 
     private func take(_ lanes: LaneJobs, queue next: QueueStatus?, hasLanes lanesKnown: Bool) {
         jobs = lanes
+        finishRescan(lanes.scan)
         queue = next
         queueAskedAt = Date()
         hasLanes = lanesKnown
@@ -271,7 +272,7 @@ extension AppStore {
         guard CardLogic.boxNameError(card.batch) == nil, !CardLogic.isRescan(card) else { return }
         scanBatch = card.batch
         preparedRescan = (RescanTarget(card, library: state.library, step: step),
-                          preparedRescan?.previousSingleSided ?? scanSingleSided)
+                          preparedRescan?.previousSingleSided ?? scanSingleSided, nil)
         scanSingleSided = false
         scanSecondLook = true
         selectedTab = .scan
@@ -333,6 +334,29 @@ extension AppStore {
         }
     }
 
+    /// Receiving a job number is not confirmation that the feeder picked up the card.
+    func submittedScan(_ job: JobStatus, secondLook: Bool, target: RescanTarget?) {
+        if secondLook && target == preparedTarget {
+            if target != nil {
+                preparedRescan?.job = job.number
+                finishRescan(job)
+            } else {
+                scanSecondLook = false
+            }
+        }
+        started(job, in: .scan)
+    }
+
+    private func finishRescan(_ job: JobStatus?) {
+        guard let number = preparedRescan?.job, let job, job.number >= number else { return }
+        if job.number != number || job.savedScan != nil || (job.state == "done" && job.step != "stopped") {
+            scanSecondLook = false
+        } else if !job.isRunning {
+            preparedRescan?.job = nil
+            showToast("The scan failed. The same card is ready to retry.")
+        }
+    }
+
     public func startScan() async {
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -349,8 +373,8 @@ extension AppStore {
                 singleSided: target == nil && scanSingleSided,
                 secondLook: wasSecond, target: target
             )
-            if wasSecond && target == preparedTarget { scanSecondLook = false }
-            self.started(started, in: .scan)
+            guard self.client?.baseURL == client.baseURL else { return }
+            submittedScan(started, secondLook: wasSecond, target: target)
         } catch {
             showToast(error.localizedDescription)
         }
@@ -414,8 +438,8 @@ extension AppStore {
                 singleSided: target == nil && scanSingleSided,
                 secondLook: wasSecond, target: target
             )
-            if wasSecond && target == preparedTarget { scanSecondLook = false }
-            self.started(started, in: .scan)
+            guard self.client?.baseURL == client.baseURL else { return }
+            submittedScan(started, secondLook: wasSecond, target: target)
         } catch {
             showToast(error.localizedDescription)
         }

@@ -186,14 +186,14 @@ function showRescanSetup(card) {
   setupCard = card;
   $("rescan-copy").textContent = "Find " + cardTitle(card) + " · " + locateCard(card) + ". Include both sides of this card only.";
   $("rescan-feeder").hidden = !state.scanner;
-  const draft = submitting || photos.length > 0;
+  const draft = submitting || !!preparedRescan?.job || photos.length > 0;
   $("rescan-draft").hidden = !draft;
   for (const kind of ["photos", "feeder", "folder"]) $("rescan-" + kind).disabled = draft;
   $("rescan-dialog").showModal();
 }
 function prepareRescan(source, sessionCard, step) {
   const card = sessionCard || setupCard || current();
-  if (!card || isRescan(card) || submitting || photos.length) return;
+  if (!card || isRescan(card) || submitting || preparedRescan?.job || photos.length) return;
   clearPreparedRescan();
   setupCard = null;
   centerState.returnTo = null;

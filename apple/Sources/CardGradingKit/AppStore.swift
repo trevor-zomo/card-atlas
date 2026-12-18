@@ -169,7 +169,7 @@ public final class AppStore: ObservableObject {
             }
         }
     }
-    @Published var preparedRescan: (target: RescanTarget, previousSingleSided: Bool)?
+    @Published var preparedRescan: (target: RescanTarget, previousSingleSided: Bool, job: Int?)?
     public var preparedRescanID: String? { preparedRescan?.target.cardID }
     public var preparedTarget: RescanTarget? { preparedRescan?.target }
     public var nextScanResolution: Int { preparedRescanID == nil ? scanResolution : Self.closerLookResolution }

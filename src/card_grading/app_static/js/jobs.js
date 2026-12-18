@@ -131,7 +131,7 @@ function gate() {
   const scanBusy = busy("scan") || disconnected(), workBusy = busy("work") || disconnected();
   gateCalibration();
   gateIntake();
-  for (const button of document.querySelectorAll("#failedlist button.primary")) button.disabled = scanBusy;
+  for (const button of document.querySelectorAll("#failedlist button")) button.disabled = scanBusy;
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
   for (const id of ["auto", "auto2", "notify"]) $(id).disabled = disconnected();
   renderStale();
@@ -147,6 +147,7 @@ function adopt(jobs) {
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
   queue = jobs.queue || queue;
   finishPhotos(lanes.scan);
+  finishPreparedScan(lanes.scan);
   reviewProgress(lanes.work);
   workspaceProgress();
   watchLoadCheck(lanes.scan);

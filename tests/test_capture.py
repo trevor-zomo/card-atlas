@@ -775,10 +775,12 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     monkeypatch.setattr(capture.subprocess, "run", run)
     orig_write = capture.write_catalogue
     monkeypatch.setattr(capture, "write_catalogue", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+    saved = []
     with pytest.raises(capture.CaptureError, match="kept in"):
-        capture.scan_into_library(tmp_path, "retry01", resolution=600)
+        capture.scan_into_library(tmp_path, "retry01", resolution=600, on_saved=saved.append)
     monkeypatch.setattr(capture, "write_catalogue", orig_write)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    assert saved == [kept.name] and capture.failed_batch(kept.name) == "retry01"
     rows = capture.import_folder(kept, tmp_path, "retry01")
     assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"
 

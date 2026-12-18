@@ -227,7 +227,7 @@ def list_failed_scans(library: Path) -> list[dict]:
         pages = [p for p in path.iterdir() if p.is_file() and p.suffix.lower() in scans.SCAN_SUFFIXES]
         if pages:
             meta = capture._load_failed_meta(library, path)
-            default_batch = re.sub(r"-\d{8}-\d{6}$", "", path.name)
+            default_batch = capture.failed_batch(path.name)
             found.append({"name": path.name, "pages": len(pages), "batch": default_batch, "dpi": meta.get("dpi")})
     return found
 
@@ -267,6 +267,7 @@ class Job:
         self.card_ids: list[str] = []  # cards saved by this job, even if another stack arrives in the same second
         self.run_id = ""
         self.quality_review: dict | None = None
+        self.saved_scan = ""
         self.keep_load = threading.Event()
         self.lane = lane
         # what the job is: "scan", "import" or "upload" in the scan lane; in the work lane "pipeline" (the
@@ -317,6 +318,7 @@ class Job:
                 "lane": self.lane, "kind": self.kind, "automatic": self.automatic,
                 "step": self.step, "done": self.done, "total": self.total,
                 "started_at": self.started_at, "finished_at": self.finished_at,
+                **({"saved_scan": self.saved_scan} if self.saved_scan else {}),
                 **({"run_id": self.run_id} if self.run_id else {}),
                 **({"quality_review": self.quality_review} if self.quality_review else {}),
                 **({"card_ids": self.card_ids} if self.card_ids and self.state == "done" else {}),

@@ -213,6 +213,36 @@ struct CardGradingKitTests {
         #expect(!store.scanSecondLook && store.nextScanResolution == 300 && store.scanSingleSided)
     }
 
+    @Test("A prepared feeder retry stays targeted until the job succeeds or hands off saved pages")
+    @MainActor func retryRescan() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        let card = Card(cardId: "box01-0004", batch: "box01")
+        store.scanResolution = 300
+        store.scanSingleSided = true
+        store.prepareRescan(for: card)
+        let target = try #require(store.preparedTarget)
+        var job = JobStatus(number: 9, name: "Scan", state: "running", message: "", log: [], cancellable: true, lane: "scan")
+        store.submittedScan(job, secondLook: true, target: target)
+        #expect(store.preparedTarget == target)
+        job.state = "failed"
+        var state = store.state
+        state.jobs = LaneJobs(scan: job, work: nil)
+        store.takeLanes(of: state)
+        #expect(store.preparedTarget == target && store.nextScanResolution == 600 && !store.scanSingleSided)
+        job.number = 10
+        job.state = "done"
+        store.submittedScan(job, secondLook: true, target: target)
+        #expect(store.preparedTarget == nil && store.nextScanResolution == 300 && store.scanSingleSided)
+        store.prepareRescan(for: card)
+        job.state = "failed"
+        job.savedScan = "saved"
+        store.submittedScan(job, secondLook: true, target: target)
+        #expect(store.preparedTarget == nil && store.scanSingleSided)
+    }
+
     @Test("A prepared capture retains one immutable original across relaunch and all three intake paths")
     @MainActor func rescanTarget() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -228,7 +258,7 @@ struct CardGradingKitTests {
         let pair = CapturedCard(front: Data([1, 2]), back: Data([3, 4]))
         let refused = await store.keepCapture(batch: "box01", cards: [pair, pair], singleSided: false, secondLook: true)
         #expect(!refused && store.preparedTarget == target)
-        let saved = await store.keepCapture(batch: "box01", cards: [pair], singleSided: false, secondLook: true)
+        let saved = await store.keepCardShowPhoto(front: pair.front, back: pair.back)
         #expect(saved && store.preparedTarget == nil && !store.scanSecondLook)
         let reopened = UploadQueue(directory: folder)
         let captures = await reopened.captures()

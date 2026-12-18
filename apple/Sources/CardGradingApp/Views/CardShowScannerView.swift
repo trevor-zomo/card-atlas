@@ -756,6 +756,11 @@ struct CardShowScannerView: View {
                 .fixedSize(horizontal: false, vertical: true)
         } else if let imageData = lastScannedImageData, let onUploadNewCard {
             VStack(spacing: 8) {
+                if let target = store.preparedTarget {
+                    Label("Rescanning \(target.cardID). Use photos of this physical copy.", systemImage: "viewfinder")
+                        .font(.note.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 backControls
                 HStack {
                     Text("Box").font(.note.weight(.medium))
@@ -772,6 +777,7 @@ struct CardShowScannerView: View {
                         .fixedSize()
                     }
                 }
+                .disabled(store.preparedTarget != nil)
                 BoxNameHelp(name: $store.scanBatch)
                 addPhotoButton(imageData, primary: primary, upload: onUploadNewCard)
                     .disabled(isWaitingForBack || CardLogic.boxNameError(store.scanBatch) != nil)
@@ -830,8 +836,13 @@ struct CardShowScannerView: View {
             Task {
                 isUploadingNewCard = true
                 defer { isUploadingNewCard = false }
+                let target = store.preparedTarget, source = store.collectionSource, batch = store.scanBatch
                 let photo = CapturedCard(front: imageData, back: backPhotoData)
                 guard let checked = await reviewer.review([photo], store: store)?.first else { return }
+                guard target == store.preparedTarget, source == store.collectionSource, batch == store.scanBatch else {
+                    errorMessage = "The destination or selected copy changed. Review the photos again."
+                    return
+                }
                 if await upload(checked.front, checked.back) {
                     keptNote = store.connectionStatus.isOnline
                         ? "Queued for \(store.scanBatch). Check the upload in Add cards."
@@ -849,6 +860,7 @@ struct CardShowScannerView: View {
                 }
                 Text(isUploadingNewCard
                     ? "Saving\u{2026}"
+                    : store.preparedTarget != nil ? "Save rescan"
                     : (backPhotoData == nil ? "Add to Library" : "Add to Library (Front and Back)"))
             }
             .frame(maxWidth: .infinity)

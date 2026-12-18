@@ -1047,6 +1047,11 @@ def _save_failed_meta(library: Path, folder_name: str, meta: dict) -> None:
         pass
 
 
+def failed_batch(name: str) -> str:
+    """Saved loads now include microseconds, so rapid retries never share a directory."""
+    return re.sub(r"-\d{8}-\d{6}(?:-\d{6})?$", "", name)
+
+
 def _load_failed_meta(library: Path, folder: Path) -> dict:
     """Read saved scan metadata for ``folder`` when re-importing a ``failed_scans`` load."""
     path = library / FAILED_META_FILE
@@ -1272,7 +1277,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       stop_event: threading.Event | None = None,
                       on_progress: Callable[[int, int, str], None] | None = None,
                       on_pages: Callable[[int], None] | None = None, rescan: dict | None = None,
-                      on_check: Callable | None = None) -> list[dict]:
+                      on_check: Callable | None = None, on_saved: Callable[[str], None] | None = None) -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -1286,6 +1291,20 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     turned_sides = ("back",) if flip else ("front",)
     with tempfile.TemporaryDirectory() as temporary:
         temp_dir = Path(temporary)
+
+        def keep(pages_to_save: list[Path]) -> Path:
+            kept = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
+            kept.mkdir(parents=True, exist_ok=False)
+            for page in pages_to_save:
+                shutil.copy2(page, kept / page.name)
+            _save_failed_meta(library, kept.name, {
+                "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided,
+                **(rescan or {}),
+            })
+            if on_saved:
+                on_saved(kept.name)
+            return kept
+
         try:
             pages = scan_pages(temp_dir, resolution, device, duplex=not single_sided,
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
@@ -1294,15 +1313,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
         except Exception as error:
             partial = sorted(temp_dir.glob("page_*.tif"), key=_natural_key)
             if partial:
-                kept = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S}"
                 try:
-                    kept.mkdir(parents=True, exist_ok=True)
-                    for page in partial:
-                        shutil.copy2(page, kept / page.name)
-                    _save_failed_meta(library, kept.name, {
-                        "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided,
-                        **(rescan or {}),
-                    })
+                    kept = keep(partial)
                 except OSError:
                     pass
                 else:
@@ -1316,16 +1328,9 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
                                 stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check)
         except Exception as error:
-            kept = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S}"
             reason = f"{type(error).__name__}: {error}"
             try:
-                kept.mkdir(parents=True, exist_ok=True)
-                for page in pages:
-                    shutil.copy2(page, kept / page.name)
-                _save_failed_meta(library, kept.name, {
-                    "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided,
-                    **(rescan or {}),
-                })
+                kept = keep(pages)
             except OSError as copy_error:
                 raise CaptureError(f"The {len(pages)} scanned page(s) could not be added to the library ({reason}), "
                                    f"and could not be kept either ({copy_error})") from error

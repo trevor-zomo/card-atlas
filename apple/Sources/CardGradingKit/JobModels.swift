@@ -168,6 +168,8 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var uploadId: String
     /// The IDs saved by this import. Older servers omit the field.
     public var cardIds: [String]
+    /// A failed feeder job handed its pages and target to Saved scans.
+    public var savedScan: String?
     public var runID: String?
     public var qualityReview: LoadReview?
 
@@ -195,6 +197,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         case lane, kind, automatic, step, done, total
         case uploadId = "upload_id"
         case cardIds = "card_ids"
+        case savedScan = "saved_scan"
         case runID = "run_id"
         case qualityReview = "quality_review"
         case startedAt = "started_at"
@@ -285,6 +288,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         problem = c.decodeFlexibleString(.problem).trimmingCharacters(in: .whitespacesAndNewlines)
         uploadId = c.decodeFlexibleString(.uploadId)
         cardIds = (try? c.decode([String].self, forKey: .cardIds)) ?? []
+        savedScan = try c.decodeIfPresent(String.self, forKey: .savedScan)
         runID = try c.decodeIfPresent(String.self, forKey: .runID)
         qualityReview = try c.decodeIfPresent(LoadReview.self, forKey: .qualityReview)
         lane = c.decodeFlexibleString(.lane)

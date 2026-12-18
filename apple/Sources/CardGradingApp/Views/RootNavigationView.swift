@@ -79,14 +79,7 @@ struct RootNavigationView: View {
                     )
                 },
                 onUploadNewCard: { front, back in
-                    // the capture is kept on the device first, and goes to the server when it can take it
-                    let trimmed = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return await store.keepCapture(
-                        batch: trimmed.isEmpty ? "card-show" : trimmed,
-                        cards: [CapturedCard(front: front, back: back)],
-                        singleSided: back == nil,
-                        secondLook: false
-                    )
+                    await store.keepCardShowPhoto(front: front, back: back)
                 }
             )
             .navigationTitle("Card Show Mode")

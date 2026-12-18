@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import threading
 import time
@@ -452,6 +451,7 @@ class PipelineMixin:
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
+                on_saved=lambda name: setattr(job, "saved_scan", name),
                 on_progress=lambda done, total, _: self._cropping(job, done, total),
                 # how many cards have left the feeder so far (how many there are in it is not known)
                 on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
@@ -559,12 +559,6 @@ class PipelineMixin:
                 pass
 
     def retry_failed_scan(self, options: dict) -> dict:
-        folder = self._failed_scan_folder(options.get("name") or "")
-        default_batch = re.sub(r"-\d{8}-\d{6}$", "", folder.name)
-        batch = str(options.get("batch") or default_batch).strip()
-        _check_batch(batch)
-        rescan = rescan_center.prepare(self.library, options | {"batch": batch})
-
         def work(job: Job) -> str:
             job.stoppable = True
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
@@ -576,13 +570,25 @@ class PipelineMixin:
             shutil.rmtree(folder, ignore_errors=True)
             self._remove_failed_meta(folder.name)
             return summary
-        return self.start(f"Retry {folder.name}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
+        # Resolve the folder and reserve the lane under the same lock as discard. The worker
+        # can then wait for a quality decision without holding the catalogue lock.
+        with self.lock:
+            folder = self._failed_scan_folder(options.get("name") or "")
+            default_batch = capture.failed_batch(folder.name)
+            batch = str(options.get("batch") or default_batch).strip()
+            _check_batch(batch)
+            rescan = rescan_center.prepare(self.library, options | {"batch": batch})
+            return self.start(f"Retry {folder.name}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def delete_failed_scan(self, options: dict) -> dict:
-        folder = self._failed_scan_folder(options.get("name") or "")
-        shutil.rmtree(folder)
-        self._remove_failed_meta(folder.name)
-        return {"deleted": folder.name}
+        with self.lock:
+            if self.running(SCAN_LANE):
+                raise ApiError("Wait for the current scan or import to finish before discarding pages.",
+                               HTTPStatus.CONFLICT)
+            folder = self._failed_scan_folder(options.get("name") or "")
+            shutil.rmtree(folder)
+            self._remove_failed_meta(folder.name)
+            return {"deleted": folder.name}
 
     @staticmethod
     def _cropping(job: Job, done: int, total: int) -> None:

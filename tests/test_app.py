@@ -875,6 +875,36 @@ def test_delete_card_removes_row_images_and_clears_same_as(server, library):
     assert call(server + "/api/card/box01-0001", method="DELETE")[0] == 404
 
 
+def test_discard_cannot_remove_saved_pages_during_retry(server, library, monkeypatch):
+    kept = library / capture.FAILED_SCANS_DIR / "box02-20261119-120000-123456"
+    kept.mkdir(parents=True)
+    page = kept / "page_0001.tif"
+    make_card((40, 120, 160)).save(page, dpi=(300, 300))
+    original = page.read_bytes()
+    meta = {"dpi": 300, "turned_sides": ["front"], "single_sided": True}
+    capture._save_failed_meta(library, kept.name, meta)
+    arrived = threading.Event()
+
+    def pause(folder, target, batch, *args, stop_event, **kwargs):
+        assert (folder, target, batch) == (kept, library, "box02")
+        arrived.set()
+        assert stop_event.wait(10)
+        raise capture.ReviewStopped("Stopped before adding cards.")
+
+    monkeypatch.setattr(capture, "import_folder", pause)
+    options = {"name": kept.name}
+    assert call(server + "/api/failed_scans/retry", options)[0] == 200
+    assert arrived.wait(3)
+    try:
+        assert call(server + "/api/failed_scans/delete", options)[0] == 409
+        assert call(server + "/api/failed_scans/retry", options)[0] == 409
+    finally:
+        assert call(server + "/api/cancel", {"lane": "scan"})[0] == 200
+    assert wait_for_job(server, "scan")["step"] == "stopped"
+    assert page.read_bytes() == original and capture._load_failed_meta(library, kept) == meta
+    assert call(server + "/api/failed_scans/delete", options)[0] == 200
+
+
 def test_failed_scans_list_retry_and_delete(server, library):
     kept = library / capture.FAILED_SCANS_DIR / "box02-20261119-120000"
     kept.mkdir(parents=True)
@@ -1113,6 +1143,9 @@ def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path)
     rescan = report["rescan"]
     assert rescan["prepared"] == ["600", False, True, False]
     assert rescan["request"]["resolution"] == 600 and rescan["request"]["second_look"]
+    assert rescan["waiting"] == rescan["afterFailure"] == rescan["prepared"]
+    assert rescan["firstAttempt"] == rescan["request"]
+    assert rescan["afterRecovery"] == rescan["afterScan"]
     card = call(server + "/api/state")[1]["cards"][0]
     assert rescan["request"]["rescan_target"] == card["card_id"]
     assert rescan["request"]["rescan_stamp"] == card["scanned_at"]

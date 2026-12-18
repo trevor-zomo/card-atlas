@@ -89,10 +89,10 @@ function gateIntake() {
   $("upload").textContent = checkingPhotos ? "Checking photos…" : submitting && addSource === "photos" ?
     "Uploading…" : photoApproval ? "Add anyway" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
-  const locked = submitting || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
+  const locked = submitting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
   $("batch").disabled = $("photo-second").disabled = $("prepared-cancel").disabled = !!locked;
   for (const source of sources) $("source-" + source).disabled = !!locked;
-  $("second").disabled = submitting;
+  $("second").disabled = !!locked;
   $("single").disabled = submitting || !!preparedRescan;
   $("resolution").disabled = submitting || preparedRescan?.source === "feeder";
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
@@ -262,6 +262,23 @@ function finishPhotos(job) {
   if (uploadKey && job?.upload_id === uploadKey.id && (job.already_added || job.state === "done")) setPhotos([]);
 }
 
+// An accepted request can still fail before the feeder picks up the first page.
+// Keep the chosen copy and 600 dpi until this job adds it or transfers it to saved scans.
+function finishPreparedScan(job) {
+  if (!preparedRescan?.job || !job) return;
+  if (job.number !== preparedRescan.job) {
+    if (job.number > preparedRescan.job) clearPreparedRescan();
+    return;
+  }
+  if (job.state === "running") return;
+  if (job.saved_scan || (job.state === "done" && job.step !== "stopped")) {
+    clearPreparedRescan();
+  } else {
+    delete preparedRescan.job;
+    $("prepared-label").textContent = "Ready to retry " + preparedRescan.id + ". Use the same card or cancel this rescan.";
+  }
+}
+
 async function addCards(source) {
   if (disconnected() || busy("scan") || submitting || (source === "photos" && !photos.length)) return;
   if (!validateBox()) { $("batch").focus(); return; }
@@ -297,7 +314,10 @@ async function addCards(source) {
     store("batch", batch);
     store("source", source);
     if (source !== "photos" && options.second_look) {
-      if (preparedRescan) clearPreparedRescan();
+      if (preparedRescan && !job.already_added && job.number) {
+        preparedRescan.job = job.number;
+        finishPreparedScan(job);
+      } else if (preparedRescan) clearPreparedRescan();
       else { $("second").checked = false; updateScanMode(); }
     }
     if (job.already_added) {
