@@ -111,18 +111,27 @@ struct RootNavigationView: View {
             )) {
                 Section("Library") {
                     ForEach(AppTab.allCases) { tab in
+                        let selected = store.selectedTab == tab
+                        let secondary = selected ? Color.white : AppColors.muted
                         HStack(spacing: 8) {
                             Image(systemName: tab.systemImage)
-                                .foregroundStyle(store.selectedTab == tab ? AppColors.accent : AppColors.muted)
+                                .foregroundStyle(secondary)
                                 .frame(width: 20)
-                            Text(tab.title).fontWeight(store.selectedTab == tab ? .semibold : .regular)
+                            Text(tab.title)
+                                .fontWeight(selected ? .semibold : .regular)
+                                .foregroundStyle(selected ? Color.white : AppColors.ink)
                             Spacer()
                             let count = badgeCount(for: tab)
                             if count > 0 {
-                                Text(count.formatted()).font(.fine.monospacedDigit()).foregroundStyle(AppColors.muted)
+                                Text(count.formatted()).font(.fine.monospacedDigit()).foregroundStyle(secondary)
                             }
                         }
                         .contentShape(Rectangle())
+                        .listRowBackground(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(selected ? AppColors.accentFill : Color.clear)
+                                .padding(.horizontal, 10)
+                        )
                         .tag(tab)
                     }
                 }
@@ -457,7 +466,7 @@ struct RootNavigationView: View {
         switch tab {
         case .home: 0
         case .scan: store.waitingCardCount + store.state.failedScans.count
-        case .cards: store.attentionCount
+        case .cards: store.libraryCardCount
         case .sets: 0
         case .tools: 0
         }
