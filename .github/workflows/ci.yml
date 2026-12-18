@@ -4,39 +4,39 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  checks:
+  quick:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - &setup-node
+        uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: actions/setup-python@v5
+      - &setup-python
+        uses: actions/setup-python@v5
+        id: python
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - name: Install the package
-        run: pip install -e ".[train,scrape,scan,dev]"
-      - name: Lint
-        run: ruff check .
-      - name: Run tests
-        run: pytest
-      - name: Check phone and desktop layouts on sample cards
-        run: python scripts/pretend_server.py --demo --check-ui "$RUNNER_TEMP/card-screens"
-      - name: Keep the sample screenshots on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
+      # The three Linux jobs install different extras from the same pyproject.toml.
+      - &cache-pip
+        uses: actions/cache@v4
         with:
-          name: sample-card-screens
-          path: ${{ runner.temp }}/card-screens/
-          if-no-files-found: ignore
-          retention-days: 7
+          path: ~/.cache/pip
+          key: pip-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
+      - run: python -m pip install -e ".[dev]"
+      - name: Lint, load the browser scripts and test core collector workflows
+        run: python scripts/check.py
       - name: Check shell script syntax
         run: |
           for script in scripts/*.sh scripts/v*/*.sh; do
@@ -48,23 +48,50 @@ jobs:
             python -m json.tool "$notebook" > /dev/null
           done
 
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - *setup-node
+      - *setup-python
+      - *cache-pip
+      - name: Install the package
+        run: python -m pip install -e ".[train,scrape,scan,dev]"
+      - name: Run the full Python suite
+        run: python -m pytest --durations=10
+      - name: Check phone and desktop layouts on sample cards
+        timeout-minutes: 5
+        run: python scripts/pretend_server.py --demo --check-ui "$RUNNER_TEMP/card-screens"
+      - name: Keep the sample screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sample-card-screens
+          path: ${{ runner.temp }}/card-screens/
+          if-no-files-found: ignore
+          retention-days: 7
+
   vision:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       OMP_NUM_THREADS: "2"
       HF_HUB_OFFLINE: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+      - *setup-python
+      - *cache-pip
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -e ".[vision,dev,scan]"
-      - run: python -m pytest tests/test_v7*.py tests/test_multiview_ordinal_grader.py tests/test_convnext_ddp_resume.py tests/test_card_cv_features_and_fusion.py tests/test_vlm_distill_pipeline.py
+      - name: Run the vision tests
+        run: |
+          python -m pytest --durations=10 tests/test_v7*.py tests/test_multiview_ordinal_grader.py \
+            tests/test_convnext_ddp_resume.py tests/test_card_cv_features_and_fusion.py tests/test_vlm_distill_pipeline.py
+
   apple:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -72,12 +99,25 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - name: Check the Swift client against a fresh server response
+      - name: Build the Mac app, Swift tests and server contract checker
+        timeout-minutes: 8
+        run: swift build --package-path apple --build-tests
+      - name: Generate a sample library response
         run: |
           python -m pip install -e .
           python scripts/pretend_server.py --demo --state-out "$RUNNER_TEMP/sample.json"
-          swift run --package-path apple CardGradingSelfTest --strict "$RUNNER_TEMP/sample.json"
-      - run: swift test --package-path apple
+      - name: Check the Swift client against the server response
+        timeout-minutes: 2
+        run: swift run --package-path apple --skip-build CardGradingSelfTest --strict "$RUNNER_TEMP/sample.json"
+      - name: Run Swift tests without rebuilding
+        timeout-minutes: 3
+        run: swift test --package-path apple --skip-build
+
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
       - name: Compile iPhone views and camera integration
         run: |
           xcodebuild -quiet -project apple/CardGrading.xcodeproj -scheme CardGrading-iOS \

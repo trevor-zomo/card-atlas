@@ -4,6 +4,10 @@
 
 CardAtlas is a local-first sports card collection manager for the web, Mac, iPhone and iPad. Photograph a card or scan a stack with a duplex scanner such as the Epson FastFoto FF-680W. Identify cards, compare condition and prices, track each physical copy and plan grading submissions.
 
+## Project origins
+
+CardAtlas began as a fork of [Brian Miller and Sean Wendlandt’s baseball card grading capstone](https://github.com/BrianMillerS/trading_card_grading_capstone). Their project used convolutional neural networks to estimate grades from card images. We thank them for the original research, code and notebooks.
+
 ## Setup
 
 Install the package (`card_grading`, Python 3.10+):
@@ -793,17 +797,34 @@ A library keeps its settings in `<library>/settings.json`. Use **Add cards** and
 
 ## Development
 
-The two PSA dataset builders share `scripts/slab_crop.py` and `scripts/extract_card_cv_features.py`. Keep both modules alongside the builders when copying scripts to a training machine. For raw slab photos the builders locate each label independently, check the card outline on both faces and skip uncertain or mismatched pairs before making corner views. The multisource builder still reuses existing six-view Collector Crypt exports as supplied. Rebuild from raw photos to apply the new boundary checks to those cards.
+Install Node.js (CI uses Node 22) and run the quick check from the repository root in your Python environment.
 
 ```bash
-ruff check .
-pytest
-swift test --package-path apple  # on macOS
+python -m pip install -e ".[dev]"
+python scripts/check.py
 ```
 
-Install the development dependencies with `python -m pip install -e ".[dev]"`. With Node installed,
-`node tests/page_harness.js` runs the browser scripts against a temporary sample library and exits
-with a nonzero status on script failures. No scanner, model server or personal cards are needed.
+The check runs Ruff, loads the web app against a temporary library and exercises intake, editing,
+review, scan repair and submission planning. No scanner, model server or personal cards are needed.
+Before committing, pass the pytest files or individual tests that cover your change. These replace
+the quick test selection while keeping lint and the browser check.
+
+```bash
+python scripts/check.py tests/test_prices.py
+swift test --package-path apple --filter PhotoCaptureTests  # on macOS
+```
+
+[CI](.github/workflows/ci.yml) runs the quick check, full Python and browser checks, vision tests,
+Mac build and Swift tests, and iOS build in parallel. Pushes to `main` and updates to pull requests
+run the full workflow automatically. You can also run it manually from **Actions → CI → Run workflow**.
+For release verification, see [AGENTS.md](AGENTS.md#verification--quality-bar). To run the full
+suites locally, install the optional dependencies in [Setup](#setup), then run `python -m pytest`
+and, on macOS, `swift test --package-path apple`.
+
+### Browser checks
+
+`node tests/page_harness.js` runs the browser scripts on their own and exits with a nonzero status
+on script failures.
 
 Run the focused scenarios one at a time. They cover lost upload responses, search, scoped tools,
 concurrent edits, group deletion, review and rescan recovery. The collection and center scenarios
@@ -860,6 +881,8 @@ For private data, use `--library my_cards --clone <new-test-folder> --auto off` 
 runs to simulate outages and adjust scan and recognition times. The screenshot script finds Chrome or
 Chromium automatically, or accepts the path to the executable in `CHROME`.
 
+### Swift compatibility
+
 Check the Python and Swift contract on macOS without starting a server.
 
 ```bash
@@ -868,6 +891,10 @@ python scripts/pretend_server.py --demo --state-out "$sample"
 swift run --package-path apple CardGradingSelfTest --strict "$sample"
 rm "$sample"
 ```
+
+### PSA dataset builders
+
+The two PSA dataset builders share `scripts/slab_crop.py` and `scripts/extract_card_cv_features.py`. Keep both modules alongside the builders when copying scripts to a training machine. For raw slab photos the builders locate each label independently, check the card outline on both faces and skip uncertain or mismatched pairs before making corner views. The multisource builder still reuses existing six-view Collector Crypt exports as supplied. Rebuild from raw photos to apply the new boundary checks to those cards.
 
 ## Project Layout
 
