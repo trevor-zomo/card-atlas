@@ -98,7 +98,7 @@ def _view(app, rows, plan):
         entry["version"] = _revision([entry, card["specimen_id"], card["grade_review"], fee, target])
         items[cid] = entry
     estimate = grading_plan.estimate(plan, items, cards, fee, target)
-    entries = sorted(items.values(), key=lambda e: (grading_plan.GROUPS.index(e["group"]), not e["opportunity"],
+    entries = sorted(items.values(), key=lambda e: (grading_plan.GROUPS.index(e["group"]), not e["in_focus"],
                                                      e["gain"] is None, -(e["gain"] or 0), e["card_id"]))
     version = _revision([plan, list(plan["members"]), fee, target, [e["version"] for e in entries]])
     return dict(version=version, fee=fee, target=target, items=entries, plan=estimate, outcomes=outcomes(app.library),

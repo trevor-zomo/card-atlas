@@ -73,12 +73,12 @@ def _group(card, issue, check, gain, target, copies):
     return "ready", f"In-hand checks complete. {basis}, the gain over raw is ${gain / 100:,.2f} before postage."
 
 
-def decision(card, issue, check, copies, fee, target, opportunity):
+def decision(card, issue, check, copies, fee, target, in_focus):
     raw = quote(card, "price_ungraded")
     gain = _outlook(card, fee, raw)
     group, reason = _group(card, issue, check, gain, target, copies)
     return dict(card_id=card["card_id"], edit_version=card["edit_version"], group=group, reason=reason,
-                opportunity=opportunity or group == "ready", raw=raw, gain=gain, inspection=check,
+                in_focus=in_focus or group == "ready", raw=raw, gain=gain, inspection=check,
                 queued=card["triage"] == "submit", copies=copies)
 
 

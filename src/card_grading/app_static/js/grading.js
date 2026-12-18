@@ -67,7 +67,7 @@ function openGradingCenter(id = "") {
   collectionNote("grading-note");
   gradeActions();
   return gradingRequest("open",{},data => {
-    if (!data.items.some(i => i.opportunity)) grading.group = "all";
+    if (!data.items.some(i => i.in_focus)) grading.group = "all";
   });
 }
 function gradeGo(page, id = "") {
@@ -116,7 +116,7 @@ function gradeRow(item, cards = centerCards()) {
 function gradeList() {
   const items = grading.data.items, cards = centerCards();
   const filter = h("select",{ariaLabel:"Decision group"});
-  const matches = (i,key) => key === "all" || (key === "focus" ? i.opportunity : i.group === key);
+  const matches = (i,key) => key === "all" || (key === "focus" ? i.in_focus : i.group === key);
   for (const [key,title] of Object.entries(gradeGroups)) {
     const count = items.filter(i => matches(i,key)).length;
     filter.append(h("option",{value:key,selected:key === grading.group},title + " · " + count));
