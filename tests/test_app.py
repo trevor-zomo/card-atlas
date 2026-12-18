@@ -1266,6 +1266,12 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert result["pulled"] and result["preview"] == {"scope": "stale"}
     assert "Kept 6 · Proposed 9" in result["review"] and "Missing back corner" in result["review"]
     assert "Apply" not in result["review"] and "Prepare rescan" in result["review"]
+    pending, saved, dismissed, undone, protected = result["results"]
+    assert pending == saved and "2 → 3/4" in pending["facts"] and pending["more"][0] == "2 corners"
+    assert dismissed == undone and undone["label"] == "Discarded measurement"
+    assert undone["limits"] == "Scan limit unchanged · 9"
+    assert undone["facts"] == "Front 2/4 · Back — · Low confidence" and undone["reason"] == "2 corners"
+    assert "Moderate confidence" in undone["more"][1] and protected["facts"] == undone["facts"]
 
 
 def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):

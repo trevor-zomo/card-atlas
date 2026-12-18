@@ -683,6 +683,9 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
     await settled();
     result.review = content(getElementById("center-content"));
+    result.results = run(`["pending","saved","dismissed","undone","protected"].map(state =>
+      measurementResult({state,old:9,new:9,old_front:"2",old_back:"",front:"3",back:"3",
+        reason:"3 corners",previous_reason:"2 corners",level:"moderate",previous_level:"low"}))`);
     page.fetch = ordinaryFetch;
   }
   if (flags.includes("--workspace") && !errors.length) {

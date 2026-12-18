@@ -71,6 +71,34 @@ def test_stale_preview_apply_partial_undo_and_restart(collection):
     assert catalogue._read_csv_raw(csv) == app.read_catalogue(api.library)
 
 
+def test_measurement_history_keeps_confidence_for_both_results_across_undo(collection):
+    api = collection
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(dpi="600", ai_grade="9", condition_grade="8", scan_grade="8")
+    app.write_catalogue(api.library, columns, rows)
+    run = run_review(api, scope="card", card_id="0")
+    change, = run["changes"]
+    assert change["old"] == change["new"] == 8
+    assert change["previous_level"] == "low" and change["level"] == "high"
+    act(api, run, ["0"])
+    act(api, run, ["0"], "undo")
+    restored, = review.history(api.library, run["id"])["changes"]
+    assert restored == change | {"state": "undone"}
+
+
+def test_mixed_photos_cannot_claim_measured_distances_or_high_confidence_in_history(collection):
+    api = collection
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(dpi="600", condition_note="front top-left corner worn back 0.14 mm")
+    rows[1].update(same_as="0", duplicate="rescan", card_code="code-0", capture_source="photo")
+    app.write_catalogue(api.library, columns, rows)
+    run = run_review(api, scope="card", card_id="0")
+    change, = run["changes"]
+    assert change["level"] == "moderate" and change["previous_level"] == "low"
+    assert "apparent wear" in change["reason"] and "apparent wear" in change["previous_reason"]
+    assert "mm" not in change["reason"] + change["previous_reason"]
+
+
 def test_batch_undo_stale_image_and_other_copy_link(collection):
     api = collection
     data = run_review(api, scope="all", batch="a")

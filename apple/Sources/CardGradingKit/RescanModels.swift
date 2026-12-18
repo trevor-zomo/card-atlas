@@ -153,22 +153,52 @@ public struct MeasurementChange: Decodable, Sendable, Identifiable {
     public let cardID, batch, player: String
     public let old, new: Int?
     public let reason, previousReason, level: String
+    public let previousLevel: String?
     public let oldFront, oldBack, front, back: String
     public let state: Status
     public let locations: [String]
 
     enum CodingKeys: String, CodingKey {
-        case cardID = "card_id", previousReason = "previous_reason", oldFront = "old_front", oldBack = "old_back"
+        case cardID = "card_id", previousReason = "previous_reason", previousLevel = "previous_level"
+        case oldFront = "old_front", oldBack = "old_back"
         case batch, player, old, new, reason, level, state, locations, front, back
     }
 
     public var limits: String {
+        if let old, old == new { return "Scan limit unchanged · \(old)" }
         let before = old.map(String.init) ?? "—", after = new.map(String.init) ?? "—"
         switch state {
         case .pending: return "Current \(before) · Proposed \(after)"
         case .saved: return "Saved \(after) · Was \(before)"
         case .undone: return "Restored \(before) · Was \(after)"
         case .protected, .dismissed: return "Kept \(before) · Proposed \(after)"
+        }
+    }
+
+    /// Use the measurements from the decision. The card may have changed since then.
+    public var result: (reason: String, facts: String, label: String, more: [String]) {
+        func coverage(_ front: String, _ back: String, _ level: String?) -> String {
+            var parts = ["Front " + (front.isEmpty ? "—" : front + "/4"),
+                         "Back " + (back.isEmpty ? "—" : back + "/4")]
+            if let level, !level.isEmpty {
+                parts.append(level == "unrated" ? "Unrated" : "\(CardLogic.nice(level)) confidence")
+            }
+            return parts.joined(separator: " · ")
+        }
+        func change(_ from: String, _ to: String) -> String {
+            from != to && !to.isEmpty ? (from.isEmpty ? "—" : from) + " → " + to : to
+        }
+        let previous = coverage(oldFront, oldBack, previousLevel)
+        let proposal = coverage(front, back, level)
+        switch state {
+        case .pending, .saved:
+            let updated = coverage(change(oldFront, front), change(oldBack, back), level)
+            return (reason, updated, "Previous finding", old == nil ? [] : [previousReason, previous].filter { !$0.isEmpty })
+        case .protected:
+            return (reason, previous, "Compare measurements",
+                    [previousReason, "Proposed · " + proposal].filter { !$0.isEmpty })
+        case .dismissed, .undone:
+            return (previousReason, previous, "Discarded measurement", [reason, proposal].filter { !$0.isEmpty })
         }
     }
 }

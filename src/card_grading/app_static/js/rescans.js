@@ -381,6 +381,30 @@ async function openRun(id, preserve = false) {
       centerButton("Try again", () => openRun(id)));
   }
 }
+// History describes the decision at that time. Today's card might have been measured again.
+function measurementResult(c) {
+  const kept = ["undone", "dismissed", "protected"].includes(c.state);
+  const before = c.old ?? "—", after = c.new ?? "—";
+  const limits = c.old != null && c.old === c.new ? "Scan limit unchanged · " + before :
+    c.state === "saved" ? "Saved " + after + " · Was " + before :
+    c.state === "undone" ? "Restored " + before + " · Was " + after :
+    (kept ? "Kept " : "Current ") + before + " · Proposed " + after;
+  const coverage = (front, back, level) => {
+    const confidence = !level ? "" : level === "unrated" ? "Unrated" : nice(level) + " confidence";
+    return ["Front " + (front ? front + "/4" : "—"), "Back " + (back ? back + "/4" : "—"),
+      confidence].filter(Boolean).join(" · ");
+  };
+  const previous = coverage(c.old_front, c.old_back, c.previous_level);
+  const proposal = coverage(c.front, c.back, c.level);
+  const change = (from, to) => from !== to && to ? (from || "—") + " → " + to : to;
+  if (!kept) return {limits, reason:c.reason, label:"Previous finding",
+    facts:coverage(change(c.old_front, c.front), change(c.old_back, c.back), c.level),
+    more:c.old != null ? [c.previous_reason, previous].filter(Boolean) : []};
+  if (c.state === "protected") return {limits, reason:c.reason, facts:previous,
+    label:"Compare measurements", more:[c.previous_reason, "Proposed · " + proposal].filter(Boolean)};
+  return {limits, reason:c.previous_reason, facts:previous, label:"Discarded measurement",
+    more:[c.reason, proposal].filter(Boolean)};
+}
 function drawRun(data) {
   const byId = centerCards();
   const ids = status => data.changes.filter(c => c.state === status).map(c => c.card_id);
@@ -396,8 +420,7 @@ function drawRun(data) {
   const renderItems = () => {
     const q = search.value.trim().toLowerCase();
     const matches = data.changes.filter(c => (!status.value || status.value === c.state) &&
-      [c.player, c.batch, c.card_id, c.reason].join(" ").toLowerCase().includes(q));
-    const grade = v => v ?? "—";
+      [c.player, c.batch, c.card_id, c.reason, c.previous_reason].join(" ").toLowerCase().includes(q));
     const visible = [];
     for (const c of matches) {
       const card = byId.get(c.card_id);
@@ -407,17 +430,13 @@ function drawRun(data) {
       if (c.state === "saved") actions.append(centerButton("Undo", () => decide("undo",[c.card_id])));
       if (c.state === "protected" && card && !isRescan(card))
         actions.append(centerButton("Prepare rescan", () => showRescanSetup(card)));
-      const corners = [c.front && "Front " + (c.old_front || "—") + " → " + c.front + "/4",
-        c.back && "Back " + (c.old_back || "—") + " → " + c.back + "/4"].filter(Boolean);
-      const limits = c.state === "saved" ? "Saved " + grade(c.new) + " · Was " + grade(c.old)
-        : c.state === "undone" ? "Restored " + grade(c.old) + " · Was " + grade(c.new)
-        : (c.state === "pending" ? "Current " : "Kept ") + grade(c.old) + " · Proposed " + grade(c.new);
+      const result = measurementResult(c);
       visible.push(h("article", {className:"pull-row review-change"}, card ? centerPhoto(card) : h("span", {}),
         h("div", {className:"pull-copy"}, h("strong", {}, card ? cardTitle(card) : nice(c.player) || c.card_id),
           h("small", {}, c.card_id + " · " + runStatus[c.state]),
-          h("div", {className:"center-limit"}, limits),
-          h("p", {}, c.reason), h("small", {}, [...corners, c.level === "unrated" ? "Unrated" : nice(c.level) + " confidence"].join(" · ")),
-          c.old && c.previous_reason && h("details", {}, h("summary", {}, "Previous finding"), centerText(c.previous_reason))),
+          h("div", {className:"center-limit"}, result.limits),
+          result.reason && h("p", {}, result.reason), h("small", {}, result.facts),
+          result.more.length > 0 && h("details", {}, h("summary", {}, result.label), result.more.map(text => centerText(text)))),
         actions));
     }
     list.replaceChildren(...(visible.length ? visible : [centerText("No changes match this filter.")]));

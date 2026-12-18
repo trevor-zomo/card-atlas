@@ -113,7 +113,9 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     if not guided and all(all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
         return None
     # A personal grade or model estimate does not strengthen or weaken physical evidence.
-    review = confidence.review(new | {"ai_grade": ""}, dpi, {})
+    has_photo = any(scan.get("capture_source") == "photo" for scan in scans)
+    previous = confidence.review(row | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
+    review = confidence.review(new | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
     if guided:
@@ -128,7 +130,7 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
             blocked = blocked or "There is still too little evidence for a scan limit."
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
             "old": _limit(row), "new": _limit(new), "reason": blocked or review["limiter"],
-            "previous_reason": confidence.review(row, dpi, {})["limiter"],
+            "previous_reason": previous["limiter"], "previous_level": previous["level"],
             "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
             "front": new.get("corners_seen") or "", "back": new.get("back_corners_seen") or "",
             "level": review["level"], "locations": sites, "state": "protected" if blocked else "pending",

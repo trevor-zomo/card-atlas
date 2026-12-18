@@ -199,7 +199,7 @@ struct MeasurementRunView: View {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = changes.filter {
             (status == nil || $0.state == status) &&
-            (search.isEmpty || [$0.player, $0.batch, $0.cardID, $0.reason].joined(separator: " ").localizedCaseInsensitiveContains(search))
+            (search.isEmpty || [$0.player, $0.batch, $0.cardID, $0.reason, $0.previousReason].joined(separator: " ").localizedCaseInsensitiveContains(search))
         }
         VStack(alignment: .leading, spacing: 5) {
             Text(run.label).font(.heading)
@@ -244,9 +244,7 @@ struct MeasurementRunView: View {
 
     private func changeRow(_ change: MeasurementChange) -> some View {
         let card = store.card(withId: change.cardID)
-        let facts = [change.front.isEmpty ? nil : "Front \(change.oldFront.isEmpty ? "—" : change.oldFront) → \(change.front)/4",
-                     change.back.isEmpty ? nil : "Back \(change.oldBack.isEmpty ? "—" : change.oldBack) → \(change.back)/4",
-                     change.level == "unrated" ? "Unrated" : "\(CardLogic.nice(change.level)) confidence"]
+        let result = change.result
         return SectionCard(padding: 14) {
             HStack(alignment: .top, spacing: 12) {
                 if let card { RescanThumb(card: card, open: open) }
@@ -254,10 +252,14 @@ struct MeasurementRunView: View {
                     Text(card?.rescanTitle ?? CardLogic.nice(change.player)).font(.item.weight(.semibold))
                     Text("\(change.cardID) · \(change.state.title)").font(.fine).foregroundStyle(AppColors.muted)
                     Text(change.limits).font(.item.weight(.semibold)).foregroundStyle(AppColors.accent)
-                    Text(change.reason).font(.note)
-                    Text(facts.compactMap { $0 }.joined(separator: " · ")).font(.fine).foregroundStyle(AppColors.muted)
-                    if change.old != nil && !change.previousReason.isEmpty {
-                        DisclosureGroup("Previous finding") { Text(change.previousReason).font(.note) }.font(.note)
+                    if !result.reason.isEmpty { Text(result.reason).font(.note) }
+                    Text(result.facts).font(.fine).foregroundStyle(AppColors.muted)
+                    if !result.more.isEmpty {
+                        DisclosureGroup(result.label) {
+                            ForEach(result.more.indices, id: \.self) { index in
+                                Text(result.more[index]).font(.note)
+                            }
+                        }.font(.note)
                     }
                 }.fixedSize(horizontal: false, vertical: true)
             }

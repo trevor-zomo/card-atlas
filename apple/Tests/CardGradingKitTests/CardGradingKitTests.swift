@@ -460,6 +460,23 @@ struct CardGradingKitTests {
         #expect(history.first?.summary == "1 protected")
         let result = try await api.measurementRun("r")
         #expect(result.changes?.first?.limits == "Kept 6 · Proposed 9")
+        let protected = try #require(result.changes?.first?.result)
+        #expect(protected.reason == "Check wear" && protected.facts == "Front 4/4 · Back —")
+        #expect(protected.more.last?.contains("Proposed · Front 2/4") == true)
+        for decision in ["undone", "dismissed", "saved", "pending"] {
+            let json = run.replacingOccurrences(of: #""state":"protected""#, with: #""state":"\#(decision)""#)
+                .replacingOccurrences(of: #""new":9"#, with: #""new":6,"previous_level":"high""#)
+            let decoded = try JSONDecoder().decode(MeasurementRun.self, from: Data(json.utf8))
+            let change = try #require(decoded.changes?.first)
+            #expect(change.limits == "Scan limit unchanged · 6")
+            if decision == "undone" || decision == "dismissed" {
+                #expect(change.result.reason == "Corner wear" && change.result.facts.contains("Front 4/4 · Back — · High"))
+                #expect(change.result.label == "Discarded measurement" && change.result.more.first == "Check wear")
+            } else {
+                #expect(change.result.reason == "Check wear" && change.result.facts.contains("4 → 2/4"))
+                #expect(change.result.more.first == "Corner wear")
+            }
+        }
         #expect(seen.last(path: "/api/measurements")?.query == "run_id=r")
         _ = try await api.decideMeasurements(.undo, runID: "r", cardIDs: ["a", "c"])
         let undo = try #require(seen.last(path: "/api/measurements/decide")?.json)
