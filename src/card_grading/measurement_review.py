@@ -308,17 +308,19 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             _store(run, db)
             _record_protected(db, run, fresh)
 
+        reply = _summary(run)
         if linked:
             originals = {r["same_as"] for r in current if r["card_id"] in wanted and r.get("same_as")}
-            activity.commit(app.library, "Linked rescans", update, review=persist, subjects=wanted | originals,
-                            kind="link", focus=min(wanted), run_id=run["id"])
+            reply["activity_id"] = activity.commit(
+                app.library, "Linked rescans", update, review=persist, subjects=wanted | originals,
+                kind="link", focus=min(wanted), run_id=run["id"])
         elif update:
             activity.commit(app.library, "Measured scans", update, review=persist, kind="measure", run_id=run["id"])
         else:
             catalogue.commit_review(app.library, persist)
         if job:
             job.run_id = run["id"]
-        return centred, _summary(run)
+        return centred, reply
 
 
 def preview(app, options: dict) -> dict:

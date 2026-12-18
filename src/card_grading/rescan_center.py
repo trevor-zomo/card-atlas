@@ -225,8 +225,8 @@ def resolve(app, options: dict) -> dict:
                 remeasure_groups(app.library, rows, detached)
             if row.get("same_as"):
                 row["duplicate"] = duplicates.COPY
-            activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid)
-            return {"card_id": cid, "linked": False}
+            receipt = activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid)
+            return {"card_id": cid, "linked": False, "activity_id": receipt}
         if decision != "link":
             raise ApiError("Choose the same physical card or keep the scans separate.")
         target = _safe_card_id(options.get("target_id"))
@@ -238,7 +238,7 @@ def resolve(app, options: dict) -> dict:
         _link(row, target)
         row["rescan_suggestion"] = ""
         result = commit_links(app, columns, rows, {cid})
-        return {"card_id": target, "linked": True, "run_id": result["id"]}
+        return {"card_id": target, "linked": True, "run_id": result["id"], "activity_id": result["activity_id"]}
 
 
 def pull_record(library: Path, row: dict, pulled: bool) -> dict:

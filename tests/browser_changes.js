@@ -22,6 +22,25 @@ async function checkLibraryChanges(expectedLibrary) {
     check(button && !button.disabled && button.getClientRects().length, "Missing action " + text);
     button.click();
   };
+  // Lose only the read following a confirmed change. Recovery must keep its Undo
+  // action and must never submit a second write.
+  const loseRefresh = async (flow, endpoint, submit, recovered) => {
+    const savedFetch = window.fetch, note = flow.name + "-note";
+    let writes = 0;
+    try {
+      window.fetch = async (url, ...args) => {
+        if (url === endpoint) ++writes;
+        if (writes && url === "/api/state") throw new TypeError("Lost refresh");
+        return savedFetch(url, ...args);
+      };
+      submit();
+      await until(() => !flow.busy && $(note).innerText.includes("Saved."), "Lost receipt for " + endpoint);
+      check(disconnected() && !centerDialog.open && !document.getElementById("location-slot"), "Saved form was still active");
+    } finally { window.fetch = savedFetch; }
+    click("#" + note,"Reload");
+    await until(() => !disconnected() && recovered(), "Could not recover " + endpoint);
+    check(writes === 1 && $(note).innerText.includes("Undo"), "Missing Undo for " + endpoint);
+  };
   const step = async (title, completed) => {
     click("#cleanup-dialog", title);
     await until(() => !cleanupState.busy && completed(), "Cleanup failed at " + title);
@@ -133,8 +152,53 @@ async function checkLibraryChanges(expectedLibrary) {
   await until(() => !reviewFlow.busy && !card("demo-0004").card_code && load().identified === 3, "Undo failed");
   $("inbox-close").click();
 
-  // Move a real selection, then walk a filtered list. The neighboring scans never change.
+  // Give two demo entries the same checklist identity. Undo from the following
+  // screen must restore that particular comparison, including the import totals.
   const [id, neighbor] = ids;
+  await until(() => !inboxDialog.open, "Review did not close");
+  const setup = await api("/api/card/" + neighbor, {_version:card(neighbor).edit_version,
+    player:card(id).player,card_number:card(id).card_number});
+  await refresh();
+  openInbox("review",load().id,"duplicate");
+  const comparing = () => !reviewFlow.busy && reviewFlow.focus === neighbor && card(neighbor).same_as === id;
+  check(comparing(), "Expected a duplicate in this import");
+  const prior = versions(), value = load().value, added = load().added;
+  click("#inbox-body","Back");
+  check($("inbox-body").querySelector(".change-tabs button:last-child").getAttribute("aria-pressed") === "true",
+    "Unable to compare backs");
+  for (const link of [false,true]) {
+    click("#inbox-actions", link ? "Same card" : "Separate copy");
+    if (link) click("#inbox-actions","Confirm rescan");
+    await until(() => !reviewFlow.busy && card(neighbor).duplicate === (link ? "rescan" : "copy") &&
+      !reviewFlow.focus && load().added === added - Number(link), "Wrong copy decision or receipt");
+    click("#inbox-note", "Undo");
+    await until(() => comparing() && versions() === prior && load().value === value && load().added === added,
+      "Undo did not recover the comparison and value");
+  }
+  // A third possible original needs an explicit match. Keep the comparison
+  // recoverable if the connection drops immediately after the link is saved.
+  const third = await api("/api/card/demo-0003", {_version:card("demo-0003").edit_version,
+    player:card(id).player,card_number:card(id).card_number});
+  await refresh();
+  click("#inbox-actions","Same card");
+  click("#inbox-actions","Confirm rescan");
+  const held = () => load().matches === 1 && home().inbox.items.some(i => i.kind === "match" && i.card_id === neighbor);
+  await until(() => !reviewFlow.busy && held(), "Several originals were linked without review");
+  const pending = state.activity.items[0].id;
+  openInbox("review",load().id,"match");
+  click("#inbox-actions","Compare scans");
+  await loseRefresh(reviewFlow, "/api/rescans/match", () => click("#center-content","Confirm same copy"),
+    () => load().linked === 1 && !load().matches && card(neighbor).same_as === id);
+  click("#inbox-note","Undo");
+  await until(() => !reviewFlow.busy && held() && reviewFlow.focus === neighbor, "Lost the pending comparison");
+  inboxDialog.close();
+  await api("/api/activity/undo",{id:pending});
+  await api("/api/activity/undo",{id:third.activity_id});
+  await api("/api/activity/undo",{id:setup.activity_id});
+  await refresh();
+  check(!card(neighbor).same_as && card(neighbor).card_number === "2", "Could not restore the demo");
+
+  // Move a real selection, then walk a filtered list. The neighboring scans never change.
   const beforeMove = ids.map(id => [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision]);
   const pull = () => home().storage.pulls.find(p => p.card_id === id);
   openStorage("move",{ids});
@@ -153,22 +217,8 @@ async function checkLibraryChanges(expectedLibrary) {
   check($("location-divider").value === "Rookies" && $("location-slot").value === "9" &&
     card(neighbor).note === "Changed during move" && card(id).location.box !== "Case 2", "Stale move lost data");
 
-  // A successful write followed by a failed read must not invite a second write.
-  const fetchBeforeMove = window.fetch;
-  let writes = 0;
-  try {
-    window.fetch = async (url, ...args) => {
-      if (url === "/api/storage/move") ++writes;
-      if (url === "/api/state") throw new TypeError("Lost refresh");
-      return fetchBeforeMove(url, ...args);
-    };
-    click("#storage-actions", "Move selected cards");
-    await until(() => !storageFlow.busy && $("storage-note").innerText.includes("Saved."), "Write was reported lost");
-    check(!document.getElementById("location-slot") && disconnected(), "Saved form was still active");
-  } finally { window.fetch = fetchBeforeMove; }
-  click("#storage-note","Reload");
-  await until(() => !disconnected() && card(id).location.box === "Case 2", "Move failed");
-  check(writes === 1 && $("storage-note").innerText.includes("Undo"), "Lost move receipt");
+  await loseRefresh(storageFlow, "/api/storage/move", () => click("#storage-actions", "Move selected cards"),
+    () => card(id).location.box === "Case 2");
   check(card(neighbor).location.slot === "10" && ids.every((id,n) =>
     [card(id).batch,card(id).position,card(id).load_place,card(id).image_revision].join() === beforeMove[n].join()),
     "Move disturbed original order");
@@ -191,5 +241,5 @@ async function checkLibraryChanges(expectedLibrary) {
   await until(() => !storageFlow.busy && pull()?.state === "pulled", "Return undo failed");
   $("storage-close").click();
   showTab("cards");
-  return "Cleanup, recovery, conflicts, scoped review, quick confirmation, storage, pulls, returns and Undo passed";
+  return "Cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
 }

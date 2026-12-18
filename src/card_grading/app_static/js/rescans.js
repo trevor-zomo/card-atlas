@@ -319,22 +319,24 @@ function showPair(scan, otherCopies) {
 }
 async function resolveMatch(scan, original) {
   if (centerState.busy) return;
+  const submit = () => api("/api/rescans/match", {card_id:scan.card_id, stamp:scan.scanned_at,
+    decision:original ? "link" : "separate", target_id:original?.card_id, target_stamp:original?.scanned_at,
+    code:scan.card_code, ...(state.home?.inbox && {library_key:state.home.source.key,
+      _versions:Object.fromEntries([scan,original].filter(Boolean).map(c => [c.card_id,c.edit_version]))})});
+  if (inboxDialog.open && state.rescan_session?.current?.scan_id !== scan.card_id) {
+    centerDialog.close();
+    return saveFlow(reviewFlow, submit, () => original ?
+      "Linked rescan. Check measurement history for proposed changes." : "Kept as a separate copy.");
+  }
   const version = centerState.version;
   centerState.busy = true;
   centerMessage("Saving your decision…");
   try {
-    const answer = await api("/api/rescans/match", {card_id:scan.card_id, stamp:scan.scanned_at,
-      decision:original ? "link" : "separate", target_id:original?.card_id, target_stamp:original?.scanned_at,
-      code:scan.card_code, ...(state.home?.inbox && {library_key:state.home.source.key,
-        _versions:Object.fromEntries([scan,original].filter(Boolean).map(c => [c.card_id,c.edit_version]))})});
+    const answer = await submit();
     await refresh();
     if (!centerDialog.open || version !== centerState.version) return;
     if (state.rescan_session?.current?.scan_id === scan.card_id || state.rescan_session?.current?.phase === "separate")
       openCenter("session");
-    else if (inboxDialog.open) {
-      centerDialog.close();
-      flowNote(reviewFlow,original ? "Linked rescan. Check measurement history for proposed changes." : "Kept as a separate copy.");
-    }
     else if (answer.run_id) await openRun(answer.run_id);
     else { openCenter("matches"); centerMessage("Saved as a separate card."); }
   } catch (e) { if (version === centerState.version) centerMessage(e.message); }

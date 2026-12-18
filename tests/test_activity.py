@@ -303,6 +303,30 @@ def test_startup_finishes_interrupted_filesystem_rollback(library):
     assert not catalogue.review_data(api.library, "SELECT * FROM image_recovery")
 
 
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_inbox_rescan_receipt_undo_tracks_the_exact_comparison(library, ambiguous):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    code = rows[0]["card_code"]
+    rows[1].update(CARD, card_code=code, same_as=A, identify_note="")
+    if ambiguous:
+        rows[2].update(CARD, card_code=code)
+    app.write_catalogue(api.library, columns, rows)
+    before = read(api)
+    state = api.state()
+    versions = {card["card_id"]: card["edit_version"] for card in state["cards"]}
+    result = api.confirm_duplicates(dict(library_key=state["home"]["source"]["key"], card_ids=[B],
+                                         _versions={B: versions[B]}, comparison={A: versions[A]}, duplicate="rescan"))
+    assert result["changed"] == int(not ambiguous)
+    assert result.get("to_confirm", 0) == int(ambiguous)
+    event = activity.detail(api.library, result["activity_id"])
+    assert event["can_undo"] and event["id"] == latest(api)["id"]
+    # A later edit on another card must never become the target of the inbox Undo button.
+    api.update_card(C, {"note": "another device"})
+    undo(api, event)
+    assert read(api) == before | {C: before[C] | {"note": "another device"}}
+
+
 @pytest.mark.parametrize("decision", ["link", "separate"])
 def test_reversing_rescan_decisions_restores_pending_comparison(library, decision):
     api = library
@@ -313,7 +337,8 @@ def test_reversing_rescan_decisions_restores_pending_comparison(library, decisio
     before = read(api)
     result = rescan_center.resolve(api, dict(card_id=B, stamp="today", decision=decision, target_id=A,
                                              target_stamp="today", code=code))
-    edit = latest(api)
+    edit = activity.detail(api.library, result["activity_id"])
+    assert edit["can_undo"] and edit["id"] == latest(api)["id"]
     assert read(api)[B]["duplicate"] == ("rescan" if decision == "link" else "copy")
     undo(api, edit)
     assert read(api) == before

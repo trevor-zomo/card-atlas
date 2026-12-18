@@ -220,7 +220,7 @@ struct InboxCardView: View {
             if item.kind == "match" {
                 let result = try await client.resolveRescan(card, original: same ? other : nil)
                 return (result.linked ? "Scans linked. Check measurement history for proposed changes." :
-                            "Kept as a separate card.", nil)
+                            "Kept as a separate card.", result.activityID)
             }
             guard let other else { throw APIError.httpError(409, "Check the earlier card again.") }
             let reply = try await client.compareDuplicate(card, with: other, sameCopy: same)

@@ -78,12 +78,15 @@ def test_both_copies_are_checked_and_new_issue_surfaces_even_after_defer(api):
     with pytest.raises(app.ApiError, match="changed"):
         api.confirm_duplicates(req)
     updated = api.state()["cards"][0]
-    assert api.confirm_duplicates(req | {"comparison": {"a": updated["edit_version"]}}) == {"changed": 1}
+    result = api.confirm_duplicates(req | {"comparison": {"a": updated["edit_version"]}})
+    assert result["changed"] == 1
     new = next(i for i in api.state()["home"]["inbox"]["items"] if i["card_id"] == "d")
     assert new["kind"] == "rescan" and not new["later"]
     event = activity.recent(api.library)["items"][0]
-    activity.undo(api, {"id": event["id"]})
+    assert result["activity_id"] == event["id"]
+    activity.undo(api, {"id": result["activity_id"]})
     assert next(i for i in api.state()["home"]["inbox"]["items"] if i["card_id"] == "d")["later"]
+
 
 def test_resume_selected_group_and_card_and_expire_the_filter(api):
     home = api.state()["home"]

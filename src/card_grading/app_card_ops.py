@@ -407,7 +407,7 @@ class CardOpsMixin:
                 joined = rescan_center.request_links(rows, [row])
                 if joined:
                     run = rescan_center.commit_links(self, columns, rows, joined)
-                    return self._card_result(row, rows) | {"measurement_run": run}
+                    return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
             after = same_card(rows)
             recheck = set()
             if was_cut != capture.is_cut_off(row):
@@ -811,25 +811,31 @@ class CardOpsMixin:
             # a rescan is measured together with the card that it is a scan of, and no longer when it is not one
             if any(duplicates.pending(row) for row in rows if row["card_id"] in wanted):
                 raise ApiError("Review pending matches in Rescan Center first.", HTTPStatus.CONFLICT)
+            waiting = 0
             if decision == duplicates.RESCAN:
                 joined = rescan_center.request_links(rows, changed)
                 if joined:
-                    rescan_center.commit_links(self, columns, rows, joined)
+                    receipt = rescan_center.commit_links(self, columns, rows, joined)["activity_id"]
                 else:
-                    activity.commit(self.library, "Requested rescan match", (columns, rows))
+                    receipt = activity.commit(self.library, "Requested rescan match", (columns, rows))
                 waiting = sum(duplicates.pending(row) for row in changed)
-                return {"changed": len(changed) - waiting} | ({"to_confirm": waiting} if waiting else {})
-            together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
-            before = same_card(rows)
-            for row in changed:
-                row[duplicates.DUPLICATE_COLUMN] = decision
-            after = same_card(rows)
-            again = [row for row in rows if row["card_id"] in together
-                     and [other["card_id"] for other in before.get(row["card_id"], [])]
-                     != [other["card_id"] for other in after.get(row["card_id"], [])]]
-            measure_centering(self.library, again, rows)
-            activity.commit(self.library, "Changed copy decision", (columns, rows))
-        return {"changed": len(changed)}
+            else:
+                together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
+                before = same_card(rows)
+                for row in changed:
+                    row[duplicates.DUPLICATE_COLUMN] = decision
+                after = same_card(rows)
+                again = [row for row in rows if row["card_id"] in together
+                         and [other["card_id"] for other in before.get(row["card_id"], [])]
+                         != [other["card_id"] for other in after.get(row["card_id"], [])]]
+                measure_centering(self.library, again, rows)
+                receipt = activity.commit(self.library, "Changed copy decision", (columns, rows))
+        reply = {"changed": len(changed) - waiting}
+        if waiting:
+            reply["to_confirm"] = waiting
+        if "_versions" in options and receipt:
+            reply["activity_id"] = receipt
+        return reply
 
     def set_kept_apart(self, options: dict) -> dict:
         """Mark several cards at once as kept apart from their box (or clear that mark)."""

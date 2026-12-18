@@ -259,7 +259,7 @@ struct ImportProgress: View {
 
     private var explanation: String {
         var notes = ["\(load.captured) captured", "\(load.priced) priced"]
-        if load.linked > 0 { notes.append("\(load.linked) linked as rescans") }
+        if load.linked > 0 { notes.append(load.linked == 1 ? "1 linked rescan" : "\(load.linked) linked rescans") }
         if load.matches > 0 { notes.append("\(load.matches) to match") }
         if load.removed > 0 { notes.append("\(load.removed) removed") }
         let later = items.filter(\.later).count

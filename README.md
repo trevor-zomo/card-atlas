@@ -121,7 +121,7 @@ Choose **Continue reviewing** to resume a paused check or start with the highest
 
 1. After adding cards, open **Latest import**. **All imports** opens older stacks, including separate scans into the same box. The summary tracks measuring, identification, local prices and AI grading as they finish. You can review the cards while processing continues.
 2. Choose **Continue reviewing** in the summary to stay within that import. Check the printed details on both sides before confirming a suggested name. **Check details** lets you correct it. For conflicting scans, compare the images against the physical card and use **Verify identity** or repair the scans first.
-3. Compare possible duplicates side by side. Choose **Separate copy** if you have both physical cards. Choose **Same card** and confirm the rescan if you scanned one card twice. The next check opens automatically.
+3. Compare possible duplicates side by side. Choose **Separate copy** if you have both physical cards. Choose **Same card** and confirm the rescan if you scanned one card twice. If several originals match, compare them and choose the exact copy. The next check opens automatically. **Undo** brings the previous comparison back.
 4. Return to **Import summary** to see the cards added, value, set-aside count and remaining checks. Value uses current prices for the copies kept from this import. A linked rescan adds no second copy or value. **Review complete** means you have no open checks for that import. Automatic grading can still be running.
 
 #### Find and pull cards
@@ -803,8 +803,9 @@ A page error, a missing tab or horizontal page overflow fails the check. Inspect
 clipped text and whether the important action is obvious. On a temporary demo the check also
 pauses and revisits cleanup, confirms and undoes a fictional identity, opens a flagged pair from
 its grade explanation, resumes a filtered inbox and checks a storage move after a failed refresh.
-It also exercises a conflicting edit and group deletion with Undo. The mutating walkthrough runs
-only on disposable demo data.
+It also checks both copy decisions, recovery after losing the refresh for a rescan match, a
+conflicting edit and group deletion with Undo. The mutating walkthrough runs only on disposable
+demo data.
 
 ```bash
 python scripts/pretend_server.py --empty --check-ui logs/ui-first-launch

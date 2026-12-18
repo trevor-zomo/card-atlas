@@ -36,12 +36,14 @@ struct CardGradingKitTests {
         _ = try await client.toggleLater(item)
         #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
             "action":"later", "card_id":"B", "version":"work", "library_key":"abc"])
-        _ = try await client.compareDuplicate(scan, with: original, sameCopy: true)
+        let copy = try await client.compareDuplicate(scan, with: original, sameCopy: true)
+        #expect(copy.activityID == "event")
         let comparison = try #require(seen.last(path: "/api/duplicates/confirm")?.json)
         #expect(comparison["_versions"] as? [String: String] == ["B":"b2"])
         #expect(comparison["comparison"] as? [String: String] == ["A":"a1"])
         #expect(comparison["duplicate"] as? String == "rescan")
-        _ = try await client.resolveRescan(scan, original: original)
+        let matched = try await client.resolveRescan(scan, original: original)
+        #expect(matched.activityID == "event")
         #expect(seen.last(path: "/api/rescans/match")?.json["_versions"] as? [String: String] == ["B":"b2","A":"a1"])
         var draft = StorageDestination()
         draft.inBinder = true
