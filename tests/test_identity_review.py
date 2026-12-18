@@ -34,6 +34,24 @@ def workspace(tmp_path, monkeypatch):
     return api
 
 
+@pytest.mark.parametrize(("front", "back", "number", "quick"), [
+    ("Pete Rose", "Pete Rose", "320", True),
+    ("Pete Rose", "Hank Aaron", "320", False),
+    ("Pete Rose", "Pete Rose", "", False),
+    ("Pete Rose", "Pete Rose", "1", False),
+    ("", "", "320", False),
+])
+def test_quick_confirmation_requires_the_actual_printed_name_and_number(workspace, front, back, number, quick):
+    api = workspace
+    evidence = dict(front=front, back=back, number=number)
+    action(api, review.detail(api, "A"), "stage", reading=CARD | dict(evidence=evidence), suggestions=[CARD])
+    detail = review.detail(api, "A")
+    assert detail["quick"] == (CARD if quick else None)
+    assert review.detail(api, "A", "Rose")["quick"] is None
+    if quick:
+        assert action(api, detail, "confirm", fields=detail["quick"])["confirmed"]
+
+
 def wait(api):
     for _ in range(400):
         if api.job.state != "running":

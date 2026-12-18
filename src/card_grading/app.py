@@ -41,6 +41,7 @@ from card_grading import (
     identify,
     identity_drafts,
     identity_review,
+    inbox,
     load_history,
     measurement_review,
     offline,
@@ -328,6 +329,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
         waiting = self.waiting(rows)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
+        home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, records, home["loads"])
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
         return {

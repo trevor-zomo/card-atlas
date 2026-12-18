@@ -174,7 +174,7 @@ def checklist_conflict(guide, reading: dict) -> str:
 
 def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
     """A connected reader supplies text, not a ranked list. Require an exact local match."""
-    if _warning(reading) or not reading["read_front"] or not reading["read_number"]:
+    if _warning(reading) or not reading.get("read_front") or not reading.get("read_number"):
         return []
     year, brand, number, name = _key(reading)
     guide = _index(app.guide()[0]).by_key
@@ -335,7 +335,18 @@ def detail(app, card_id: str, query: str = "") -> dict:
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
-    return _item(app.library, row, record, size) | {
+    item = _item(app.library, row, record, size)
+    quick = None
+    if options and not query and not warning and item["status"] == "suggested" and not item["check_pair"]:
+        # Only expose a one-tap confirmation when the leading choice also fits unique
+        # printed evidence. Keep the normal editor available for all other readings.
+        matches = _reader_suggestions(app, reading, size)
+        if matches and _key(matches[0]) == _key(options[0]):
+            _, _, number, player = _key(matches[0])
+            printed = (reading.get("read_number") or "").strip().lstrip("#").lower()
+            if printed == number and player and _name(reading.get("read_front") or "") == player:
+                quick = matches[0]
+    return item | {"quick": quick,
         "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
         "warning": warning or "", "source": record.get("source", ""), "facts": match_evidence.facts(reading),
         "front_rotation": record.get("front_rotation", 0), "back_rotation": record.get("back_rotation", 0)}

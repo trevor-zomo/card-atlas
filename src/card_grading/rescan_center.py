@@ -214,6 +214,9 @@ def resolve(app, options: dict) -> dict:
         row = next((r for r in rows if r["card_id"] == cid and duplicates.pending(r)), None)
         if row is None or options.get("stamp") != (row.get("scanned_at") or ""):
             raise ApiError("This scan changed or was already reviewed. Refresh the list.", HTTPStatus.CONFLICT)
+        if "_versions" in options:
+            targets = [cid, _safe_card_id(options.get("target_id"))] if decision == "link" else [cid]
+            app._check_selection(rows, targets, options)
         if decision == "separate":
             row.update(second_look="", duplicate="", same_as="", rescan_target="", rescan_stamp="", rescan_code="",
                        rescan_reason="", rescan_suggestion="")

@@ -798,6 +798,13 @@ class CardOpsMixin:
             columns, rows = read_catalogue(self.library)
             if "_versions" in options:
                 self._check_selection(rows, wanted, options)
+            if "comparison" in options:
+                comparison = options["comparison"]
+                if (not isinstance(comparison, dict) or len(wanted) != 1 or "_versions" not in options
+                        or not (selected := next((r for r in rows if r["card_id"] == wanted[0]), None))
+                        or selected.get("duplicate") or not selected.get("same_as")):
+                    raise ApiError("This comparison changed. Open the two copies again.", HTTPStatus.CONFLICT)
+                self._check_selection(rows, [selected["same_as"]], options | {"_versions": comparison})
             wanted_ids = set(map(str, wanted))
             changed = [row for row in rows if row["card_id"] in wanted_ids
                        and row.get(duplicates.SAME_AS_COLUMN)]
