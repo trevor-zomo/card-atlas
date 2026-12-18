@@ -95,7 +95,7 @@ function repairQueue(kind) {
 function openRepairs(cardId = "", kind = "") {
   if (repairState.writing) return;
   repairState.kind = kind;
-  repairState.selection = (cleanupDialog.open || inboxDialog.open) && cardId ? [cardId] : repairQueue(kind).map(i => i.card_id);
+  repairState.selection = (cleanupDialog.open || inboxDialog.open || storageFlow.page === "hand" && storageDialog.open) && cardId ? [cardId] : repairQueue(kind).map(i => i.card_id);
   if (!repairDialog.open) repairDialog.showModal();
   if (cardId) return showRepair(cardId);
   repairList();
@@ -221,6 +221,7 @@ async function showRepair(cardId, around = "") {
     repairBody.replaceChildren(nav, repairHeadline(entry),
       h("div", {className:"repair-pair"}, repairFace(entry,"front"), repairFace(entry,"back")));
     if (issues.length) repairBody.append(captureIssues(issues));
+    if (data.suggestion) repairBody.append(repairSuggestion(entry,data.suggestion));
     if (data.can_dismiss) {
       repairBody.append(centerText("Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open."),
         centerButton("Dismiss quality reminder", () =>
@@ -252,6 +253,70 @@ async function showRepair(cardId, around = "") {
   } catch (error) {
     if (version === repairState.version)
       repairBody.replaceChildren(nav, centerText(error.message), centerButton("Reload", () => showRepair(cardId)));
+  }
+}
+function repairSuggestion(entry, plan) {
+  const area = h("section",{className:"repair-suggestion"}, h("h3",{},plan.title),centerText(plan.reason));
+  if (!plan.moves.length) return area;
+  const version = repairState.version;
+  const choose = camera => chooseRepairPhoto(async file => {
+    if (file.size > 37000000) return collectionNote("repair-note","Choose a photo under 37 MB.");
+    try {
+      const photo = await readPhoto(file);
+      if (version === repairState.version && repairDialog.open) previewShift(entry,plan,photo);
+    } catch (error) { collectionNote("repair-note",error.message); }
+  }, camera);
+  if (plan.missing_id) {
+    area.append(centerText("Photograph the back of " + plan.missing_id + " before previewing the change."),
+      h("div",{className:"repair-controls"},window.matchMedia?.("(pointer: coarse)")?.matches &&
+        centerButton("Retake back", () => choose(true),"primary"),centerButton("Choose back photo",() => choose(false))));
+  } else area.append(centerButton("Preview repair",() => previewShift(entry,plan),"primary"));
+  return area;
+}
+async function previewShift(entry, plan, photo) {
+  const version = repairPage("Compare scan pairs");
+  const change = {card_id:entry.card_id, version:entry.version, side:"back", plan:plan.key,
+    library_key:state.home.source.key,...(photo ? {photo} : {})};
+  const back = centerButton("Back to scans",() => showRepair(entry.card_id));
+  repairBody.replaceChildren(back,centerText("Checking all proposed pairs…"));
+  try {
+    const result = await api("/api/repairs/preview",change);
+    if (version !== repairState.version || !repairDialog.open) return;
+    const checked = new Set(), ids = plan.moves.map(m => m.target_id);
+    const save = centerButton("Save " + ids.length + " pairs",() => {
+      if (checked.size === ids.length) applyRepair({...change,checked_ids:ids}, result.preview);
+    },"primary");
+    save.disabled = true;
+    const progress = h("span",{role:"status"},"0 of " + ids.length + " checked");
+    const scans = new Map(plan.moves.map(m => [m.target_id,m.target]));
+    repairBody.replaceChildren(back,h("h3",{},plan.title),centerText(plan.reason));
+    if (plan.displaced_id) repairBody.append(h("div",{className:"grade-advice"},
+      "The current back at " + plan.displaced_id + " will leave this load. The original will be kept for Undo."));
+    for (const move of plan.moves) {
+      const target = move.target, source = scans.get(move.source_id);
+      const proposed = source ? {source} : {replacement:"data:image/jpeg;base64," + result.thumbnail};
+      const check = h("input",{type:"checkbox",onchange:() => {
+        if (check.checked) checked.add(move.target_id); else checked.delete(move.target_id);
+        progress.textContent = checked.size + " of " + ids.length + " checked";
+        save.disabled = checked.size !== ids.length;
+      }});
+      const side = (name,face) => h("div",{},h("strong",{},name),face);
+      const panel = h("section",{className:"repair-move"},
+        h("h3",{},nice(move.player) + " · " + move.target_id),
+        centerText([move.year + " " + nice(move.brand), move.reason,move.ungraded && money(move.ungraded) + " raw"].filter(Boolean).join(" · ")),
+        h("div",{className:"repair-trio"},
+          side("Front",repairFace(target,"front",{readOnly:true})),
+          side("Current back",repairFace(target,"back",{readOnly:true})),
+          side("Proposed back",repairFace(target,"back",{proposed:true,...proposed}))));
+      const issues = result.checks.find(i => i.card_id === move.target_id).issues;
+      if (issues.length) panel.append(captureIssues(issues));
+      panel.append(h("label",{className:"verify-repair"},check,"I checked both sides of " + move.target_id + " in hand."));
+      repairBody.append(panel);
+    }
+    repairBody.append(centerText("The originals are kept. New measurements and identity suggestions will be prepared together. Undo restores the entire group."),
+      h("div",{className:"flow-bar"},progress,save));
+  } catch (error) {
+    if (version === repairState.version) repairBody.replaceChildren(back,centerText(error.message));
   }
 }
 async function previewRepair(entry, side, other, photo) {
@@ -331,6 +396,9 @@ async function applyRepair(change, preview, dismiss = false) {
     repairBody.replaceChildren(h("div", {className:"collection-empty"}, collectionIcon("check"),
       h("h3", {}, dismiss ? "Quality reminder dismissed" : "Scans saved and remeasured"), centerText(receipt.card_ids.join(" · ")),
       !!receipt.manual.length && centerText("Manually entered identities were kept."),
+      !!Object.keys(receipt.quotes || {}).length && centerText("Local estimates · " +
+        Object.entries(receipt.quotes).map(([key, price]) => key + " " + money(price)).join(" · ") +
+        ". Confirm the identities to count them in the library."),
       !!receipt.needs_read.length && centerText("A fresh read is still needed. Open Identify cards to read the new scans."),
       h("div", {className:"repair-controls"},
         receipt.card_ids.map(cid => repairIdentityButton(cid, receipt.card_ids.length > 1)).filter(Boolean), again, undo),

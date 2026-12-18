@@ -340,7 +340,8 @@ function reviewHome(inbox, resume) {
       h("div", {className:"next-copy"}, h("h3", {}, title), h("p", {}, text)),
       h("button", {className:"primary", type:"button", onclick:primary},
         first ? "Continue reviewing" : "Add cards", collectionIcon("arrow"))),
-    bookmark && !current && h("small", {}, "Resuming " + bookmark));
+    bookmark && !current && h("small", {}, "Resuming " + bookmark),
+    !current && quickLink(null, inbox.items));
 }
 
 function collectionOverview(host, kept, priced, totals) {
@@ -372,7 +373,10 @@ function collectionOverview(host, kept, priced, totals) {
     homeLink("search","Find a card", "Search by player, #number or location", () => openStorage("find")),
     homeLink("library","Boxes & binders", "Browse storage, move cards or print labels", () => openStorage()),
     homeLink("compare","Pull list", [pulls ? pulls + " to pull" : "All pulls done", out && out + " out"].filter(Boolean).join(" · "),
-      () => openStorage("pulls")));
+      () => openStorage("pulls")),
+    state.home.grading_center && homeLink("check", "Grading center",
+      state.home.grading_center.count ? cardsOf(state.home.grading_center.count) + " in draft" : "Inspect cards, plan fees and check returns",
+      () => openGradingCenter()));
   const children = [homeSource(), h("div", {className:"home-work guide-home"}, reviewHome(inbox,active), estimated),
     h("div", {className:"home-work guide-home"}, latest, tools)];
   const ids = inbox.opportunities;
@@ -381,7 +385,7 @@ function collectionOverview(host, kept, priced, totals) {
     const gains = cards.filter(worthGrading).length;
     children.push(h("section", {className:"panel"},
       h("div", {className:"home-section-head"}, h("h2", {}, "Grading opportunities"),
-        centerButton("View " + ids.length, () => showCardGroup(ids, "Grading opportunities", "psa10"))),
+        centerButton("View " + ids.length, () => state.home.grading_center ? openGradingCenter() : showCardGroup(ids, "Grading opportunities", "psa10"))),
       h("p", {className:"optional-note"}, "Optional · " + (gains ? gains + " meet your gain target. " : "") +
         (cards.length > gains ? "The higher grades are possibilities. Check condition before submitting." : "")),
       h("div", {className:"top-cards-grid"}, cards.slice(0,6).map(c => tile(c,ids,false)))));

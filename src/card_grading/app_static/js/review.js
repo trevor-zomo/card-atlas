@@ -231,6 +231,9 @@ function prepareRescan(source, sessionCard, step) {
   if ($("rescan-dialog").open) $("rescan-dialog").close();
   if ($("scan-center").open) $("scan-center").close();
   if (cleanupDialog.open) cleanupDialog.close();
+  if (gradingDialog.open) gradingDialog.close();
+  if (inboxDialog.open) inboxDialog.close();
+  if (storageDialog.open) storageDialog.close();
   if (selected) closeDetail();
   showTab("scan");
   chooseSource(source);

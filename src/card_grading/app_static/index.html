@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="/static/workspace.css">
   <link rel="stylesheet" href="/static/collection.css">
   <link rel="stylesheet" href="/static/organize.css">
+  <link rel="stylesheet" href="/static/decisions.css">
 </head>
 <body>
 <dialog id="sign-in" aria-labelledby="sign-in-title">
@@ -371,6 +372,8 @@
     <div class="toolwrap">
       <div class="review-actions" id="tool-review" hidden>
         <button type="button" id="tool-inbox" hidden>Review inbox</button>
+        <button type="button" id="tool-quick" hidden>Quick Review</button>
+        <button type="button" id="tool-grading" hidden>Grading center</button>
         <button type="button" id="tool-loads" hidden>Import history</button>
         <button type="button" id="tool-storage" hidden>Boxes &amp; binders</button>
         <button type="button" id="tool-pulls" hidden>Pull list</button>
@@ -579,6 +582,7 @@
             </label>
           </div>
           <div class="triage-btns" id="triagebar"></div>
+          <button id="card-grading" type="button" class="small wide" hidden>Inspect &amp; compare grades</button>
           <div class="review-actions">
             <button type="button" id="compare-card" class="small">Compare cards</button>
             <button type="button" id="rescan-card" class="small">Prepare rescan</button>
@@ -721,6 +725,18 @@
   <header><h2 id="activity-title">Activity</h2><button type="button" id="activity-close">Done</button></header>
   <div class="collection-scroll" id="activity-body"></div>
   <div id="history-note" class="collection-note" role="status" hidden></div>
+</dialog>
+<dialog id="quick-dialog" class="collection-dialog" aria-labelledby="quick-title">
+  <header><h2 id="quick-title">Quick Review</h2><button type="button" id="quick-close">Pause</button></header>
+  <div class="collection-scroll" id="quick-body"></div>
+  <div id="quick-note" class="collection-note" role="status" hidden></div>
+  <footer id="quick-actions" hidden></footer>
+</dialog>
+<dialog id="grading-dialog" class="collection-dialog" aria-labelledby="grading-title">
+  <header><h2 id="grading-title">Grading center</h2><button type="button" id="grading-close">Done</button></header>
+  <div class="collection-scroll" id="grading-body"></div>
+  <div id="grading-note" class="collection-note" role="status" hidden></div>
+  <footer id="grading-actions" hidden></footer>
 </dialog>
 <dialog id="inbox-dialog" class="collection-dialog" aria-labelledby="inbox-title">
   <header><h2 id="inbox-title">Review inbox</h2><button type="button" id="inbox-close">Done</button></header>
@@ -933,6 +949,8 @@
 <script src="/static/js/cleanup.js"></script>
 <script src="/static/js/inbox.js"></script>
 <script src="/static/js/storage.js"></script>
+<script src="/static/js/quick.js"></script>
+<script src="/static/js/grading.js"></script>
 <script src="/static/js/jobs.js"></script>
 </body>
 </html>

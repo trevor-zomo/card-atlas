@@ -69,7 +69,8 @@ def _group(card, issue, check, gain, target, copies):
         return "inspect", "You flagged " + ", ".join(problems) + ". Review the wear before deciding."
     if left := len(CHECKS) - len(check["checks"]):
         return "inspect", f"{left} in-hand checks left. " + reason
-    return "ready", reason
+    basis = f"At your grade of {own}" if own else "Across the AI estimates"
+    return "ready", f"In-hand checks complete. {basis}, the gain over raw is ${gain / 100:,.2f} before postage."
 
 
 def decision(card, issue, check, copies, fee, target, opportunity):

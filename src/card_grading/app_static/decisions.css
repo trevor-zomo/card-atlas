@@ -1,0 +1,121 @@
+/* The scan is the reference. The overlay uses its actual fitted size, including rotated backs. */
+#quick-dialog, #grading-dialog { width:min(820px,96vw); }
+#quick-body > *, #grading-body > * { min-width:0; overflow-wrap:anywhere; }
+.inbox-overview .organize-link { margin-top:10px; padding-bottom:0; }
+.decision-title { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.decision-title > strong { font-size:16px; text-align:right; }
+.decision-title h3 { font-size:21px; }
+.decision-title .center-note { margin:4px 0 0; }
+.decision-list { padding:4px 10px; border-radius:14px; background:var(--panel-2); }
+.decision-list .organize-link + .organize-link { border-top:1px solid var(--line); }
+.decision-list small { font-variant-numeric:tabular-nums; }
+.quick-sizes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+.clue-pair {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; touch-action:pan-y pinch-zoom;
+  --cap:clamp(160px,calc(89dvh - 387px),462px);
+}
+.clue-pair > .center-note { grid-column:1/-1; min-height:var(--cap); text-align:center; align-content:center; }
+.clue-face { display:grid; align-content:start; gap:10px; padding:0; border-radius:14px; color:var(--ink); background:transparent; }
+.clue-face .scan-tray {
+  display:flex; justify-content:center; align-items:center; height:var(--cap); overflow:hidden;
+  border-radius:12px; background:var(--panel-2);
+}
+.printed-scan { position:relative; display:block; flex:none; width:min(100%,calc(var(--cap) * var(--ratio))); }
+.printed-scan img { display:block; width:100%; border-radius:4px; height:auto; user-select:none; }
+.printed-box { position:absolute; outline:3px solid var(--accent-solid); border-radius:3px; box-shadow:0 0 0 5px #fff9; }
+.clue-label { display:grid; gap:2px; font-size:16px; }
+.clue-label small, .decision-help { color:var(--muted); font-size:14px; font-weight:430; }
+.decision-help { text-align:center; display:block; }
+.swipe-hint { display:none; }
+@media (pointer: coarse), (max-width:540px) {
+  .key-hint { display:none; }
+  .swipe-hint { display:inline; } /* touch gestures */
+}
+@media (max-width:550px) {
+  .clue-pair { gap:9px; --cap:clamp(140px,calc(91dvh - 380px),65vw); }
+  .clue-label { font-size:15px; }
+  #quick-actions { display:grid; grid-template-columns:auto 1fr auto; gap:6px; }
+  #quick-actions button { font-size:14px; padding-inline:10px; min-height:44px; }
+  #quick-actions button:last-child:nth-child(2) { grid-column:2/-1; }
+  .quick-sizes { gap:6px; }
+  .quick-sizes .small, .quick-sizes button.primary { padding-inline:5px; }
+}
+
+/* Grading and review */
+.decision-tabs, .grade-checklist > div, .grade-filters, .grade-facts, .cost-inputs, .plan-row {
+  display:grid; gap:10px; align-items:center; grid-template-columns:repeat(3,minmax(0,1fr));
+}
+.decision-tabs { background:var(--panel-2); padding:4px; border-radius:14px; gap:4px; }
+.decision-tabs .small { color:var(--muted); background:transparent; }
+.decision-tabs .small[aria-pressed="true"] { color:var(--accent); background:var(--panel); }
+.grade-filters { grid-template-columns:minmax(0,1fr) minmax(0,1.5fr); }
+.grade-filters > *, .cost-inputs input { width:100%; min-width:0; }
+.grade-facts { grid-template-columns:repeat(4,minmax(0,1fr)); align-items:stretch; }
+.grade-facts > div, .grade-advice, .grade-fold {
+  padding:15px; border-radius:13px; background:var(--panel-2); line-height:1.45;
+}
+.grade-advice { background:var(--accent-soft); }
+.grade-facts > div { display:flex; flex-direction:column; justify-content:space-between; gap:5px; }
+.grade-facts small { color:var(--muted); font-weight:500; font-size:14px; }
+.grade-facts strong { font-variant-numeric:tabular-nums; font-size:19px; }
+.grade-row { display:grid; grid-template-columns:46px minmax(0,1fr) 18px; }
+.grade-row img { border-radius:5px; width:46px; max-height:68px; object-fit:contain; }
+.grade-row .change-copy small { line-height:1.4; font-size:14px; margin-top:2px; white-space:normal; }
+.grade-fold summary { font-weight:620; font-size:16px; cursor:pointer; }
+.grade-fold > * + * { margin-top:12px; }
+.grade-checklist { display:grid; gap:8px; }
+.grade-checklist > div { grid-template-columns:minmax(0,1fr) repeat(2,minmax(72px,15%)); }
+.grade-checklist strong { font-size:15px; font-weight:540; }
+.grade-checklist .small { background:var(--panel); }
+.grade-checklist button[aria-pressed="true"] { color:var(--accent-ink); background:var(--accent-solid); }
+.grade-fold textarea {
+  color:var(--ink); width:100%; display:block; resize:vertical; padding:12px; border:0; border-radius:10px;
+  font:inherit; background:var(--panel);
+}
+.grade-ladder { width:100%; table-layout:fixed; border-spacing:0; font-variant-numeric:tabular-nums; text-align:right; }
+.grade-ladder th, .grade-ladder td { border-bottom:1px solid var(--line); padding:10px 6px; text-align:right; }
+.grade-ladder th:first-child { width:12%; text-align:left; }
+.grade-ladder th { font-size:14px; }
+.grade-ladder .over-limit { color:var(--muted); background:var(--panel-2); }
+.plan-row { grid-template-columns:minmax(0,1fr) auto; }
+.cost-inputs label { font-size:15px; display:grid; gap:6px; }
+@media (max-width:580px) {
+  .grade-facts { grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+  .grade-facts > div { padding:10px 12px; display:block; }
+  .grade-facts strong { display:block; font-size:18px; }
+  .grade-filters { grid-template-columns:1fr; }
+  .decision-tabs .small { padding-inline:5px; }
+  .cost-inputs { gap:6px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .cost-inputs > :first-child { grid-column:1/-1; }
+  .grade-ladder th, .grade-ladder td { padding:10px 2px; font-size:14px; white-space:normal; overflow-wrap:anywhere; }
+  .grade-row { gap:9px; padding-inline:2px; }
+  .plan-row { display:block; }
+}
+
+.repair-suggestion, .repair-move { border-radius:14px; background:var(--panel-2); padding:16px; }
+.repair-suggestion { background:var(--accent-soft); }
+.repair-suggestion > * + *, .repair-move > * + * { margin-top:10px; }
+.repair-trio { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; text-align:center; }
+.repair-trio strong { display:block; font-size:14px; font-weight:580; }
+.repair-trio figure { margin:8px 0; }
+.repair-trio .repair-face { background:var(--panel); height:clamp(105px,25dvh,260px); }
+.repair-trio figcaption { display:grid; font-size:13px; gap:4px; color:var(--muted); }
+.repair-trio figcaption b { display:none; }
+.repair-trio .changed-face .repair-face { outline:3px solid var(--accent); }
+@media (max-width:550px) {
+  .repair-move { padding:12px 10px; }
+  .repair-trio { gap:7px; }
+  .repair-trio .repair-face { height:38vw; }
+  .repair-trio strong { font-size:13px; }
+}
+
+.hand-tools { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr)); gap:8px; }
+#storage-actions { justify-content:flex-start; }
+#storage-actions .primary { margin-left:auto; order:2; }
+@media (max-width:540px) {
+  .hand-tools .small { font-size:14px; padding-inline:6px; }
+}
+
+.clue-label canvas { width:auto; max-width:95%; height:34px; object-fit:contain; border-radius:5px; margin:0 auto 4px; }
+.clue-label { justify-items:center; align-content:end; min-height:81px; }
+.clue-face { min-width:0; }

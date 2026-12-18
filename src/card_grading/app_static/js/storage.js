@@ -48,11 +48,11 @@ function refreshStorage() {
   body.replaceChildren();
   actions.replaceChildren();
   $("storage-title").textContent = {boxes:"Boxes & binders",find:"Find a card",card:"Find this card",
-    move:"Move cards",pulls:"Pull list",walk:"Walk through box"}[flow.page];
+    move:"Move cards",pulls:"Pull list",hand:"Check in hand",walk:"Walk through box"}[flow.page];
   $("storage-close").textContent = flow.page === "walk" ? "Pause" : flow.page === "move" ? "Cancel" : "Done";
-  const renderers = {boxes:storageBoxes,find:storageFind,card:storageCard,move:storageMove,pulls:storagePulls,walk:storageWalk};
+  const renderers = {boxes:storageBoxes,find:storageFind,card:storageCard,move:storageMove,pulls:storagePulls,walk:storageWalk,hand:storageHand};
   renderers[flow.page](body,actions,data,flow.options);
-  if (flow.stack.length && flow.page !== "move") actions.append(centerButton("Back", storageBack));
+  if (flow.stack.length && !["move","hand"].includes(flow.page)) actions.append(centerButton("Back", storageBack));
   gateStorage();
   actions.hidden = !actions.children.length;
   body.scrollTop = fresh || flow.page === "walk" ? 0 : scroll;
@@ -154,6 +154,7 @@ function storageCard(body,actions,data,{cid}) {
       !card.location?.custom && h("small", {}, "Based on the original scan order.")),
     scanPair(card),
     h("div", {className:"continue-links"}, centerButton("Open card", () => showPhysicalCard(card)),
+      state.home.grading_center && centerButton("Inspect & compare grades", () => openGradingCenter(cid)),
       item && centerButton(reviewName(item.kind), () => {
         storageDialog.close();
         if (item.kind === "match") return showPair(card);
@@ -330,11 +331,51 @@ function storageWalk(body,actions,data,options) {
       pull.kinds.includes("rescan") && "Rescan",pull.kinds.includes("submit") && "PSA queue",
       pull.kinds.includes("personal") && "My pick"].filter(Boolean).join(" · ") || "Return to storage"),
     centerButton("Nearby cards & location", () => storagePage("card",{cid:card.card_id})));
+  actions.append(storageCommand(returning ? "Check in hand" : "Pull & review", async () => {
+    if (!returning) await changePull(card,pull,"pull",true);
+    if (storageDialog.open && data.pulls && state.home?.storage?.pulls.some(p => p.card_id === card.card_id && p.state === "pulled"))
+      storagePage("hand",{cid:card.card_id,returning});
+  },"primary"));
   actions.append(storageCommand(returning ? "Mark returned" : "Mark pulled",
-    () => changePull(card,pull,returning ? "return" : "pull",true),"primary"));
+    () => changePull(card,pull,returning ? "return" : "pull",true)));
   if (pending.length > 1) actions.append(centerButton("Skip for now", () => {
     options.offset = index+1; flowNote(storageFlow,""); storageFlow.displayed = ""; refreshStorage();
   }));
+}
+function storageHand(body,actions,data,{cid,returning}) {
+  const card = centerCards().get(cid), held = data.pulls.find(p => p.card_id === cid && p.state === "pulled");
+  const item = state.home.inbox.items.find(i => i.card_id === cid);
+  const next = centerButton(returning ? "Back to returns" : "Next card", storageBack, "primary");
+  if (!card || !held) {
+    body.append(centerText("This copy is no longer marked as pulled. Continue with the next card."));
+    actions.append(next); return;
+  }
+  const identity = identityQueue().items.find(i => i.card_id === cid);
+  body.append(h("div",{className:"shelf-label"},cardLocation(card)),physicalHeading(card));
+  if (item?.kind === "duplicate") {
+    const compare = h("div",{className:"repair-controls"});
+    compareDuplicate(body,compare,card,centerCards().get(item.target_id),storageFlow);
+    body.append(compare);
+  } else {
+    body.append(scanPair(card),centerText(item?.reason || "Compare the scans with the card you’re holding."));
+  }
+  const controls = h("div",{className:"hand-tools"});
+  if (item?.kind === "match") controls.append(centerButton("Compare scans", () => showPair(card)));
+  controls.append(centerButton("Compare & repair",() => openRepairs(cid,item?.kind)),
+    centerButton("Prepare rescan", () => showRescanSetup(card)));
+  if (identity) controls.append(centerButton("Verify identity",() => openIdentities(identity.status === "later" ? "later" : "active",cid)));
+  if (state.home.grading_center && card.card_code) controls.append(centerButton("Inspect for grading",() => openGradingCenter(cid)));
+  if (item && !item.later) controls.append(storageCommand("Review later",async () => {
+    let saved = false;
+    await saveFlow(storageFlow,() => api("/api/inbox",{library_key:state.home.source.key,card_id:cid,
+      action:"later",version:item.version}),() => {saved = true; return "Saved for later.";});
+    if (saved && storageDialog.open) storageBack();
+  }));
+  body.append(controls,centerText("This card stays on the return list until you put it back."));
+  actions.append(storageCommand("Return & continue",async () => {
+    await changePull(card,held,"return");
+    if (storageDialog.open && !state.home.storage.pulls.some(p => p.card_id === cid && p.state === "pulled")) storageBack();
+  }),next);
 }
 function printStorage(text, nodes, classes) {
   const paper = $("storage-paper");

@@ -49,6 +49,11 @@ def _store(db, session):
     db.execute("INSERT OR REPLACE INTO meta VALUES ('quick_review', ?)", (json.dumps(session),))
 
 
+def _item_version(library, row, saved):
+    key = identity_drafts.version(library, row, saved) + activity.version(row)
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
 def _candidate(app, rows, row, records):
     cid = row["card_id"]
     if (not records.get(cid, {}).get("suggestions") or not identity_review._eligible(row) or
@@ -68,7 +73,7 @@ def _candidate(app, rows, row, records):
     if not (fields := info["quick"]):
         return None
     reading = saved["reading"]
-    version = hashlib.sha256((info["version"] + activity.version(row)).encode()).hexdigest()
+    version = _item_version(app.library, row, saved)
     return fields | {"card_id": cid, "version": version, "choice": "",
                      "front_name": reading["read_front"], "printed_number": reading["read_number"],
                      "ungraded": info["candidates"][0]["ungraded"],
@@ -195,6 +200,11 @@ def scans(app, options):
         item = next((i for i in _load(app.library)["items"] if i["card_id"] == options.get("card_id")), None)
         if not item or item["version"] != options.get("version"):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+        row = catalogue.get_card(app.library, item["card_id"])
+        records = catalogue.review_data(app.library, "SELECT record FROM identity_reviews WHERE card_id=?",
+                                         (item["card_id"],))
+        if not row or not records or _item_version(app.library, row, json.loads(records[0][0])) != item["version"]:
+            raise ApiError(STALE, HTTPStatus.CONFLICT)
         paths = {side: activity._path(app.library, item[side + "_file"]) for side in ("front", "back")}
     series = (item["year"], item["brand"].upper())
     return {side: printed_clues.face(path, item["version"], side, item[side + "_rotation"],

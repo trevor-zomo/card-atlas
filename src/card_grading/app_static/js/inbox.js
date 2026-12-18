@@ -118,6 +118,8 @@ function pauseInbox() {
 
 function refreshInbox() {
   const inbox = state.home?.inbox;
+  $("tool-quick").hidden = !state.home?.quick_review;
+  $("tool-grading").hidden = !state.home?.grading_center;
   $("tool-inbox").hidden = $("tool-loads").hidden = !inbox;
   if (!inboxDialog.open || reviewFlow.busy) return;
   recoveredReceipt(reviewFlow);
@@ -179,6 +181,8 @@ function reviewGroups(body,actions,load,items) {
   const available = items.filter(i => !i.later);
   body.append(h("h3", {}, items.length ? cardsOf(items.length) + " to review" : "You’re caught up"),
     centerText(load ? loadName(load) : "Each card appears once. Resolving a check can reveal another step for the same copy."));
+  const quick = quickLink(load, items);
+  if (quick) body.append(quick);
   for (const [key,title] of Object.entries(groupNames)) {
     const entries = items.filter(i => key === "later" ? i.later : !i.later && i.kind === key);
     if (entries.length) body.append(homeLink(key === "duplicate" ? "compare" : "check", title,
@@ -219,6 +223,8 @@ function drawReceipt(body,actions,load,items) {
         pending && centerText("Still waiting · " + [load.waiting.measure && load.waiting.measure + " to measure",
           load.waiting.read && load.waiting.read + " to read", load.waiting.grade && load.waiting.grade + " to grade"].filter(Boolean).join(" · "))));
     }
+    const quick = quickLink(load, items);
+    if (quick) body.append(quick);
     const ids = cardsFor(load.card_ids).filter(c => !isRescan(c)).map(c => c.card_id);
     body.append(h("div", {className:"continue-links"}, centerButton("All imports", () => openInbox("history")),
       !!ids.length && centerButton("View cards", () => showCardGroup(ids,loadName(load))),
@@ -316,7 +322,7 @@ async function reviewEvidence({serial,card,pending,evidence,reason,full,kind}) {
   }
 }
 
-function compareDuplicate(body,actions,card,other) {
+function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   if (!other) return body.append(centerText("The earlier copy is no longer available. Reload to check this card."));
   const sideBySide = h("div", {className:"copy-pair"});
   const turns = {front:[0,0],back:[0,0]};
@@ -346,7 +352,7 @@ function compareDuplicate(body,actions,card,other) {
   const hint = centerText("Choose Separate copy to count both. Choose Same card to combine the scans.");
   body.append(h("div", {className:"issue-heading"},h("div", {}, h("h3", {}, "Compare copies"),centerText(cardTitle(card))),sides),sideBySide,hint);
   const selected = freezeCards([card.card_id]), comparison = freezeCards([other.card_id])._versions;
-  const save = choice => saveFlow(reviewFlow,
+  const save = choice => saveFlow(flow,
     () => confirmCards("/api/duplicates/confirm",selected,[card.card_id],{duplicate:choice,comparison}),
     result => result.to_confirm ? "Choose the matching original to finish." :
       choice === "copy" ? "Kept as a separate copy." : "Linked to " + other.card_id + ". Check measurement history for proposed changes.");

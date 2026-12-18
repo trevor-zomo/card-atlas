@@ -123,6 +123,9 @@ def test_highlights_require_an_exact_local_word_match_and_belong_to_the_group(ap
     result = quick_review.scans(api, options)
     assert result["front"]["box"]["width"] > 0 and result["back"]["box"] is None
     assert Image.open(io.BytesIO(base64.b64decode(result["back"]["jpeg"]))).size == (240, 320)
+    Image.new("RGB", (240, 320), "white").save(api.library / "images/0_front.jpg")
+    with pytest.raises(app.ApiError, match="changed"):
+        quick_review.scans(api, options)
     request(api, "discard", session)
     with pytest.raises(app.ApiError):
         quick_review.scans(api, options)

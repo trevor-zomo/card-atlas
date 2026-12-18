@@ -826,6 +826,8 @@ function fillDetail(fields) {
   const card = current();
   if (!card) return;
   $("dcode").textContent = nice(card.player) || "Unidentified card";
+  $("card-grading").hidden = !state.home?.grading_center || isRescan(card);
+  $("card-grading").onclick = () => openGradingCenter(card.card_id);
   $("find-card").hidden = !state.home?.storage || isRescan(card);
   $("find-card").onclick = () => openStorage("card", {cid:card.card_id});
   $("edit-card").textContent = card.card_code ? "Edit" : "Add details";

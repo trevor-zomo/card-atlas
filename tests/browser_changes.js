@@ -13,7 +13,6 @@ async function checkLibraryChanges(expectedLibrary) {
   check(location.hostname === "127.0.0.1" && state.library === expectedLibrary &&
     state.cards.length === 6 && ids.every(card), "Expected the temporary sample library");
 
-  // A pass can be paused and revisited without accepting an identity or changing any scans.
   const cleanup = () => state.home.cleanup;
   const versions = () => state.cards.map(c => [c.card_id, c.edit_version]).sort().join("|");
   const original = versions();
@@ -22,6 +21,54 @@ async function checkLibraryChanges(expectedLibrary) {
     check(button && !button.disabled && button.getClientRects().length, "Missing action " + text);
     button.click();
   };
+  // A batch is a resumable set of individual marks. Do not let a warning or pair conflict slip in.
+  await openQuick(state.home.loads[0].id);
+  click("#quick-dialog","Up to 25");
+  await until(() => quick.ready, "Could not load both quick scans");
+  check(quick.data.items.length === 1 && quick.data.items[0].card_id === "demo-0004" &&
+    $("quick-body").querySelectorAll(".clue-face img").length === 2, "Wrong group or missing previews");
+  quickDialog.dispatchEvent(new KeyboardEvent("keydown",{key:"m",bubbles:true}));
+  await until(() => quick.page === "summary" && !quick.busy, "Keyboard shortcut did not mark the card");
+  check(versions() === original, "A mark changed the inventory");
+  $("quick-close").click();
+  await refresh();
+  await openQuick(state.home.loads[0].id);
+  check(quick.page === "summary" && quickMarked().length === 1, "Quick Review did not resume");
+  click("#quick-actions","Back to scans");
+  await until(() => quick.ready, "Could not reopen the proposed identity");
+  click("#quick-body","Clear mark");
+  await until(() => !quick.busy && quick.ready && !quickMarked().length, "Could not edit the choice");
+  click("#quick-actions","Mark match");
+  await until(() => quick.page === "summary","Missing group review");
+  click("#quick-actions","Confirm 1 choice");
+  await until(() => quick.page === "receipt" && card("demo-0004").card_number === "4", "Quick confirmation failed");
+  click("#quick-body","Undo this group");
+  await until(() => quick.page === "start" && versions() === original, "Quick Review did not undo as one change");
+  $("quick-close").click();
+
+  // Keep an inspection with the exact physical copy. Costs stay separate from inventory.
+  await openGradingCenter(ids[0]);
+  check(document.querySelectorAll(".grade-ladder tbody tr").length === 5, "Missing grade scenarios");
+  $("grading-body").querySelector(".grade-checklist").parentElement.open = true;
+  click(".grade-checklist","Issue");
+  click("#grading-body","Save inspection");
+  await until(() => !grading.busy && gradingItem(ids[0]).inspection.checks.corners === "issue", "Lost inspection");
+  check(!gradingItem(ids[1]).inspection.checks.corners, "Inspection moved to another copy");
+  click("#grading-note","Undo");
+  await until(() => !grading.busy && !gradingItem(ids[0]).inspection.checks.corners,"Inspection undo failed");
+  gradeGo("plan");
+  const costs = document.querySelectorAll(".cost-inputs input");
+  ["40","12","3.01"].forEach((v,i) => {costs[i].value=v; costs[i].dispatchEvent(new Event("input"));});
+  click("#grading-body","Save budget");
+  await until(() => !grading.busy && grading.data.plan.budget === 4000, "Budget not saved");
+  gradeGo("card",ids[0]);
+  click("#grading-actions","Add to draft");
+  await until(() => !grading.busy && grading.data.plan.total === 4001, "Incorrect shipping or fees");
+  check(grading.data.plan.remaining === -1 && !grading.data.plan.can_queue, "Over-budget draft could be queued");
+  click("#grading-actions","Remove from draft");
+  await until(() => !grading.busy && !grading.data.plan.ids.length, "Could not empty the draft");
+  $("grading-close").click();
+  check(versions() === original, "Inspection or draft changed the catalogue");
   // Lose only the read following a confirmed change. Recovery must keep its Undo
   // action and must never submit a second write.
   const loseRefresh = async (flow, endpoint, submit, recovered) => {
@@ -235,8 +282,17 @@ async function checkLibraryChanges(expectedLibrary) {
   storagePage("pulls",{kind:"personal",container:"box:Case 2"});
   click("#storage-actions","Walk through box");
   check($("storage-body").innerText.includes("Slot 9"),"Walk lost location");
-  click("#storage-actions","Mark pulled");
-  await until(() => !storageFlow.busy && pull()?.state === "pulled", "Card not pulled");
+  click("#storage-actions","Pull & review");
+  await until(() => !storageFlow.busy && pull()?.state === "pulled" && storageFlow.page === "hand", "Card not pulled");
+  check(storageFlow.options.cid === id, "Opened the wrong physical copy");
+  click("#storage-body","Compare & repair");
+  await until(() => repairDialog.open && $("repair-body").innerText.includes(id),"Repair lost the pulled copy");
+  $("repair-close").click();
+  click("#storage-body","Inspect for grading");
+  await until(() => gradingDialog.open && !grading.busy && grading.id === id,"Inspection lost the pulled copy");
+  $("grading-close").click();
+  click("#storage-actions","Next card");
+  check(storageFlow.page === "walk" && pull().state === "pulled", "Next card lost the outstanding return");
   $("storage-close").click();
   await refresh();
   openStorage("pulls",{kind:"personal"});
@@ -247,5 +303,5 @@ async function checkLibraryChanges(expectedLibrary) {
   await until(() => !storageFlow.busy && pull()?.state === "pulled", "Return undo failed");
   $("storage-close").click();
   showTab("cards");
-  return "Cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
+  return "Quick Review, inspection, budget, cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
 }

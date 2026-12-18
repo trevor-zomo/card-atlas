@@ -1,0 +1,327 @@
+// Grading estimates use integer cents from the library. A draft is separate from the PSA queue and submission records.
+const gradingDialog = $("grading-dialog"), gradingBody = $("grading-body");
+const grading = {busy:false, dirty:false, data:null, page:"list", group:"focus", search:"", id:""};
+const gradeGroups = {focus:"Opportunities",ready:"Ready to consider",inspect:"Inspect in hand",rescan:"Rescan first",
+  price:"Price needed",raw:"Keep raw",hold:"Check details",recorded:"At PSA or returned",all:"All copies"};
+const gradeCash = value => value == null ? "—" : (value < 0 ? "−" : "") + money(Math.abs(value)/100);
+const gradeGain = value => (value > 0 ? "+" : "") + gradeCash(value);
+const gradingItem = id => grading.data.items.find(i => i.card_id === id);
+const gradeFacts = fields => h("div",{className:"grade-facts"},fields.map(([title,value]) =>
+  h("div",{},h("small",{},title),h("strong",{},value))));
+function gradeActions(...buttons) {
+  $("grading-actions").replaceChildren(...buttons.filter(Boolean));
+  $("grading-actions").hidden = !$("grading-actions").children.length;
+}
+function gradeWarning(error) {
+  collectionNote("grading-note",error.message);
+  $("grading-note").append(centerButton("Reload",async () => {
+    if (grading.busy) return;
+    try { await refresh(); await gradingRequest("open"); }
+    catch (err) { gradeWarning(err); }
+  }));
+}
+function gradeNavigate(fn) {
+  if (grading.busy) return;
+  if (!grading.dirty) return fn();
+  collectionNote("grading-note","Save your changes or discard them before leaving.");
+  $("grading-note").append(centerButton("Discard changes",() => {grading.dirty=false; fn();}));
+}
+async function gradingRequest(action, fields = {}, after, message = "") {
+  if (grading.busy) return;
+  grading.busy = true;
+  const controls = [...gradingDialog.querySelectorAll("button:not(:disabled),input,select,textarea")];
+  controls.forEach(c => c.disabled = true);
+  try {
+    const result = await api("/api/grading-center", {action, library_key:grading.library, version:grading.data?.version, ...fields});
+    grading.data = result;
+    grading.dirty = false;
+    if (action !== "open") await refreshAfterSave("Saved");
+    else {
+      const cards = centerCards();
+      if (result.items.some(i => cards.get(i.card_id)?.edit_version !== i.edit_version)) await refresh();
+    }
+    if (after) after(result);
+    drawGrading();
+    if (message) {
+      collectionNote("grading-note",message);
+      if (result.activity_id) $("grading-note").append(centerButton("Undo", async () => {
+        if (grading.busy || grading.dirty) return gradeNavigate(() => drawGrading());
+        grading.busy = true;
+        try {
+          await api("/api/activity/undo",{id:result.activity_id});
+          await refreshAfterSave("Undone");
+        } catch (error) { gradeWarning(error); return; }
+        finally { grading.busy = false; }
+        await gradingRequest("open",{},null,"Undone.");
+      }));
+    }
+  } catch (error) { gradeWarning(error); }
+  finally { grading.busy = false; controls.forEach(c => c.disabled = false); }
+}
+function openGradingCenter(id = "") {
+  if (grading.busy) return;
+  Object.assign(grading,{page:id ? "card" : "list",back:"list",library:state.home.source.key,id,dirty:false,
+    search:"",group:"focus",limit:24,data:null});
+  if (!gradingDialog.open) gradingDialog.showModal();
+  gradingBody.replaceChildren(centerText("Checking measurements, prices and copies…"));
+  collectionNote("grading-note");
+  gradeActions();
+  return gradingRequest("open",{},data => {
+    if (!data.items.some(i => i.opportunity)) grading.group = "all";
+  });
+}
+function gradeGo(page, id = "") {
+  gradeNavigate(() => {
+    if (page === "card" && grading.page !== "card") grading.back = grading.page;
+    Object.assign(grading,{page,id});
+    drawGrading();
+  });
+}
+function drawGrading() {
+  const view = grading.data, page = grading.page;
+  const bar = h("div",{className:"decision-tabs"});
+  for (const [key,label] of [["list","Cards"],["plan","Draft · " + view.plan.ids.length],["outcomes","Returns"]]) {
+    const tab = centerButton(label,() => gradeGo(key));
+    tab.setAttribute("aria-pressed",String(key === (page === "card" ? grading.back : page)));
+    bar.append(tab);
+  }
+  $("grading-title").textContent = "Grading center";
+  gradingBody.replaceChildren(bar);
+  gradingBody.scrollTop = 0;
+  collectionNote("grading-note");
+  gradeActions();
+  if (page === "card") gradeCard(grading.id);
+  else if (page === "plan") gradePlan();
+  else if (page === "outcomes") gradeOutcomes();
+  else gradeList();
+}
+function gradeQueueButton() {
+  return centerButton("PSA queue",() => gradeNavigate(() => {
+    gradingDialog.close();
+    if (storageDialog.open) storageDialog.close();
+    if (inboxDialog.open) inboxDialog.close();
+    if (selected) closeDetail();
+    showCards("submit");
+  }));
+}
+function gradeRow(item, cards = centerCards()) {
+  const id = item.card_id, card = cards.get(id);
+  const label = [card && cardTitle(card),card?.year,card && nice(card.brand)].filter(Boolean).join(" · ");
+  return h("button",{type:"button",className:"change-row grade-row",onclick:() => gradeGo("card",id)},
+    card?.front_file ? h("img",{src:imageUrl(card,"front",140),alt:"",loading:"lazy"}) : collectionIcon("library"),
+    h("span",{className:"change-copy"}, h("strong",{},label || id),
+      h("small",{},[id, gradeGroups[item.group], item.queued && "Queued",grading.data.plan.ids.includes(id) && "In draft"].filter(Boolean).join(" · ")),
+      h("small",{},item.reason)), collectionIcon("next"));
+}
+function gradeList() {
+  const items = grading.data.items, cards = centerCards();
+  const filter = h("select",{ariaLabel:"Decision group"});
+  const matches = (i,key) => key === "all" || (key === "focus" ? i.opportunity : i.group === key);
+  for (const [key,title] of Object.entries(gradeGroups)) {
+    const count = items.filter(i => matches(i,key)).length;
+    filter.append(h("option",{value:key,selected:key === grading.group},title + " · " + count));
+  }
+  const search = h("input",{type:"search",value:grading.search,placeholder:"Player, #number or box",ariaLabel:"Find a copy"});
+  const list = h("div",{className:"grade-results"});
+  function show() {
+    const terms = grading.search.toLowerCase().trim().split(/\s+/);
+    const visible = items.filter(i => {
+      if (!matches(i,grading.group)) return false;
+      const c = cards.get(i.card_id);
+      const text = [c?.player,c?.year,c?.brand,"#" + c?.card_number,i.card_id,c?.location?.title].join(" ").toLowerCase();
+      return terms.every(t => text.includes(t));
+    });
+    list.replaceChildren(...visible.slice(0,grading.limit).map(i => gradeRow(i,cards)));
+    if (!visible.length) list.append(centerText("No copies in this selection."));
+    if (visible.length > grading.limit) list.append(centerButton("Show more", () => {grading.limit += 24; show();}));
+  }
+  filter.onchange = search.oninput = () => {
+    Object.assign(grading,{group:filter.value,search:search.value,limit:24}); show();
+  };
+  show();
+  const ready = items.filter(i => i.group === "ready" && !i.queued).length;
+  gradingBody.append(h("h3",{},ready ? cardsOf(ready) + " ready to consider" : "Check the evidence first"),
+    centerText("A measured limit is the highest grade the scans allow. Look for surface wear in hand, then compare local prices."),
+    h("div",{className:"grade-filters"},filter,search),list);
+  gradeActions(gradeQueueButton(),centerButton("Plan a submission",() => gradeGo("plan"),"primary"));
+}
+function gradeLadder(item) {
+  const table = h("table",{className:"grade-ladder",ariaLabel:"Price and gain by PSA grade"});
+  table.append(h("thead",{},h("tr",{},["PSA","Price","After fees","vs. raw"].map(t => h("th",{scope:"col"},t)))),
+    h("tbody",{},item.ladder.map(s => h("tr",{className:s.above_limit ? "over-limit" : ""},
+      h("th",{scope:"row"},String(s.grade) + (s.above_limit ? "*" : "")),
+      h("td",{},gradeCash(s.price)),h("td",{},gradeCash(s.net)),h("td",{},gradeGain(s.gain))))));
+  return table;
+}
+function gradeChecklist(item) {
+  const values = {...item.inspection.checks}, grid = h("div",{className:"grade-checklist"});
+  for (const key of ["corners","edges","surface","scratches","creases","gloss"]) {
+    const row = h("div",{role:"group",ariaLabel:nice(key)},h("strong",{},nice(key)));
+    const buttons = {};
+    const sync = () => {
+      for (const keyValue of Object.keys(buttons)) buttons[keyValue].setAttribute("aria-pressed",String(values[key] === keyValue));
+    };
+    for (const [keyValue,label] of [["ok","Clear"],["issue","Issue"]]) {
+      buttons[keyValue] = centerButton(label,() => {
+        grading.dirty = true;
+        if (values[key] === keyValue) delete values[key]; else values[key] = keyValue;
+        sync();
+      });
+      row.append(buttons[keyValue]);
+    }
+    sync();
+    grid.append(row);
+  }
+  const note = h("textarea",{rows:2,maxLength:500,value:item.inspection.note,placeholder:"Where did you see wear?",
+    ariaLabel:"Inspection notes",oninput:() => {grading.dirty=true;}});
+  const section = h("details",{className:"grade-fold",open:item.group === "inspect" || item.inspection.stale},
+    h("summary",{},"In-hand inspection · " + Object.keys(values).length + " of 6"),
+    centerText("Tilt both sides under a light. Check the corners and edges, then look across the surface for marks and uneven shine."),
+    grid,note,centerButton("Save inspection",() => gradingRequest("inspect",{card_id:item.card_id,checks:values,note:note.value},
+      null,"Inspection saved for this copy."),"primary"));
+  return section;
+}
+
+function gradeCard(id) {
+  const item = gradingItem(id), card = centerCards().get(id);
+  const back = centerButton(grading.back === "plan" ? "Back to draft" : "All decisions", () => gradeGo(grading.back));
+  if (!item || !card || card.edit_version !== item.edit_version) {
+    gradingBody.append(back,centerText("These details changed. Reload before inspecting this copy."),
+      centerButton("Reload",() => gradingRequest("open")));
+    return;
+  }
+  const plan = grading.data.plan, review = card.grade_review, included = plan.ids.includes(id);
+  const tools = h("div",{className:"continue-links"});
+  const show = (label, action) => tools.append(centerButton(label,() => gradeNavigate(action)));
+  const reopen = dialog => dialog.addEventListener("close", () => {
+    if (gradingDialog.open && !grading.dirty && grading.id === id) gradingRequest("open");
+  }, {once:true});
+  if (review.action === "measure" && item.group !== "hold") show("Measure scans",() => {
+    reopen($("scan-center")); previewMeasurements("card",{card_id:id});
+  });
+  if (item.group === "rescan" || item.group === "hold") show("Check scans",() => {
+    reopen(repairDialog); openRepairs(id);
+  });
+  if (item.group === "rescan") show("Prepare rescan",() => showRescanSetup(card));
+  if (item.group === "hold") show("Review details",() => {reopen(inboxDialog); openInbox("review","","",id);});
+  show("PSA history",() => {reopen(activityDialog); openActivity(id);});
+  show(item.group === "price" ? "Edit prices" : "Open card",() => {
+    gradingDialog.close();
+    if (storageDialog.open) storageDialog.close();
+    if (inboxDialog.open) inboxDialog.close();
+    openDetail(id,[id]);
+    if (item.group === "price") { $("edit-details").open = true; $("f_price_ungraded").focus(); }
+  });
+  gradingBody.append(h("div",{className:"decision-title"},
+    h("div",{}, h("h3",{},cardTitle(card)), centerText([card.year,nice(card.brand),id].filter(Boolean).join(" · "))),
+    h("strong",{},gradeGroups[item.group])),
+    centerText(cardLocation(card)),h("div",{className:"grade-advice"},item.reason),
+    gradeFacts([["Your grade",card.own_grade || "—"],["AI estimate",review.prediction ?? "—"],
+      ["Scan limit",review.ceiling ?? "—"],["Raw price",gradeCash(item.raw)]]),
+    centerText(review.limiter),tools);
+  if (item.copies) {
+    const group = item.copies;
+    const title = group.leaders.length > 1 ? "Tied at " + group.limit :
+      group.leaders.length ? "Highest measured limit · " + group.limit : "Compare copies";
+    const note = group.leaders.length ? group.leaders.join(", ") + " · " + group.measured + " of " +
+      group.card_ids.length + " copies compared. The limit is based on visible wear and centering." :
+      "At least two measured copies without unresolved checks are needed to name a leader.";
+    const compare = h("details",{className:"grade-fold"},h("summary",{},title),centerText(note));
+    for (const c of cardsFor(group.card_ids)) compare.append(homeLink("compare", c.card_id + (id === c.card_id ? " · This copy" : ""),
+      [cardLocation(c),c.grade_review.limiter].filter(Boolean).join(" · "),() => gradeGo("card",c.card_id)));
+    gradingBody.append(compare);
+  }
+  const context = included ? " including its share of shipping and insurance" : " before shipping and insurance";
+  gradingBody.append(scanPair(card),h("h3",{},"Grading vs. raw"),
+    centerText(gradeCash(item.cost) + " in costs" + context + ". The table uses the local ungraded price."),
+    gradeLadder(item),
+    centerText(["First quoted break-even grade · " + (item.break_even || "None in range"),
+      gradeCash(grading.data.target) + " gain target · " + (item.target_grade || "None in range")].join("   /   ")),
+    centerText("— No quote available. " + (item.ladder.some(s => s.above_limit) ? "* Above the measured limit." : "")));
+  if (item.group !== "recorded") gradingBody.append(gradeChecklist(item));
+  const change = (title, action, message) => centerButton(title,() => gradeNavigate(() =>
+    gradingRequest(action,{card_id:id},null,message)), "primary");
+  gradeActions(back,plan.changed.includes(id) && !item.queued && !["hold","recorded"].includes(item.group) &&
+      change("Accept updated copy","recheck","Draft updated."),
+    included ? change("Remove from draft","remove","Removed from draft.") : item.queued ? gradeQueueButton() :
+      !["recorded","hold"].includes(item.group) && change("Add to draft","add","Added to draft. Review costs before queueing."));
+}
+function gradeCostForm(plan) {
+  const inputs = {};
+  const section = h("details",{className:"grade-fold",open:plan.budget == null},
+    h("summary",{},"Budget & shipping"),centerText("Use the total round-trip shipping and insurance for this draft. The per-card fee comes from Settings."));
+  const fields = h("div",{className:"cost-inputs"});
+  for (const [key,label] of [["budget","Budget"],["shipping","Shipping"],["insurance","Insurance"]]) {
+    const input = h("input",{inputMode:"decimal",type:"text",placeholder:"0.00",maxLength:10,
+      value:plan[key] == null ? "" : (plan[key]/100).toFixed(2),oninput:() => {grading.dirty=true;}});
+    inputs[key] = input;
+    fields.append(h("label",{},label + " ($)",input));
+  }
+  function recalculate() {
+    const costs = {};
+    for (const [key,input] of Object.entries(inputs)) {
+      const value = input.value.trim();
+      if (!/^(?:[0-9]{1,6}(?:\.[0-9]{0,2})?|\.[0-9]{1,2})$/.test(value)) {
+        input.focus(); return collectionNote("grading-note","Enter " + key + " in dollars, with up to two decimal places.");
+      }
+      costs[key] = Math.round(Number(value)*100);
+    }
+    gradingRequest("costs",costs,null,"Budget saved.");
+  }
+  section.append(fields,centerButton("Save budget",recalculate,"primary"));
+  return section;
+}
+function gradePlan() {
+  const data = grading.data, plan = data.plan, ids = plan.ids;
+  const cards = centerCards();
+  gradingBody.append(h("h3",{},"Submission draft"),
+    gradeFacts([["Budget",gradeCash(plan.budget)],["Total cost",gradeCash(plan.total)],
+      [plan.remaining < 0 ? "Over budget" : "Remaining",plan.remaining == null ? "—" : gradeCash(Math.abs(plan.remaining))],
+      ["Est. vs. raw",gradeGain(plan.gain)]]),
+    centerText(ids.length + " × " + gradeCash(data.fee) + " grading fee · " + gradeCash(plan.shipping) + " shipping · " +
+      gradeCash(plan.insurance) + " insurance"),gradeCostForm(plan));
+  if (!ids.length) {
+    if (plan.proposed.length) {
+      gradingBody.append(h("h3",{},"Suggested within budget"),centerText("Ranked by estimated gain over raw. Ties and copies with incomplete comparisons need your judgment."),
+        ...plan.proposed.map(id => gradeRow(gradingItem(id),cards)));
+    } else gradingBody.append(centerText("Select copies under Cards to estimate costs. Automatic suggestions require completed checks, supported prices and room in your budget."));
+    gradeActions(gradeQueueButton(),plan.proposed.length ? centerButton("Use " + cardsOf(plan.proposed.length),
+      () => gradeNavigate(() => gradingRequest("propose",{card_ids:plan.proposed})),"primary") :
+      centerButton("Choose cards",() => gradeGo("list"),"primary"));
+    return;
+  }
+  for (const warning of plan.blocked.slice(0,4)) gradingBody.append(h("div",{className:"grade-advice"},warning));
+  for (const id of ids) {
+    const item = gradingItem(id);
+    gradingBody.append(h("div",{className:"plan-row"},item ? gradeRow(item,cards) : h("strong",{},id + " · Unavailable"),
+      centerButton("Remove",() => gradeNavigate(() => gradingRequest("remove",{card_id:id})))));
+    if (plan.changed.includes(id) && item) gradingBody.append(centerText("This copy changed. Open it to check the new details."));
+  }
+  gradingBody.append(centerText("Only these cards will be added to your PSA queue. You’ll record submissions and returns separately."));
+  const queue = centerButton("Review queue changes",() => gradeNavigate(() => {
+    collectionNote("grading-note","Add " + cardsOf(ids.length) + " to the queue at an estimated cost of " + gradeCash(plan.total) + "?");
+    gradeActions(centerButton("Cancel",drawGrading), centerButton("Add to PSA queue", () =>
+      gradingRequest("queue",{card_ids:ids,confirmed:true},null,"Added to the PSA queue."),"primary"));
+  }),"primary");
+  queue.disabled = !plan.can_queue;
+  gradeActions(gradeQueueButton(),queue);
+}
+function gradeOutcomes() {
+  const results = grading.data.outcomes;
+  gradingBody.append(h("h3",{},"PSA returns"),gradeFacts([["Returned",results.comparisons.length],
+    ["AI exact",results.exact],["AI too high",results.high],["AI too low",results.low]]),
+    centerText("Each result uses the prediction saved when you recorded that physical copy as submitted."));
+  if (!results.comparisons.length) gradingBody.append(centerText("No recorded returns yet. Open a card’s PSA history to log a submission and its eventual grade."));
+  for (const trend of results.recurring) gradingBody.append(h("div",{className:"grade-advice"},
+    trend.model + " estimated " + (trend.direction === "over" ? "too high" : "too low") + " on " + cardsOf(trend.count) + "."));
+  for (const result of results.comparisons) {
+    const title = [nice(result.player),result.number && "#" + result.number,result.card_id].filter(Boolean).join(" · ");
+    const subtitle = [result.date,result.model,result.predicted ? "AI " + result.predicted : "No saved estimate",
+      "PSA " + result.actual,result.difference != null ? "Difference " + (result.difference > 0 ? "+" : "") + result.difference : ""].filter(Boolean).join(" · ");
+    gradingBody.append(homeLink("history",title,subtitle,() => openActivity(result.card_id)));
+  }
+  gradeActions(gradeQueueButton(),centerButton("Find a card",() => {grading.group="all"; gradeGo("list");}));
+}
+gradingDialog.oncancel = e => { e.preventDefault(); gradeNavigate(() => gradingDialog.close()); };
+$("grading-close").onclick = () => gradeNavigate(() => gradingDialog.close());
+$("tool-grading").onclick = () => openGradingCenter();
