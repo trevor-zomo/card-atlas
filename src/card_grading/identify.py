@@ -56,6 +56,7 @@ from card_grading.capture import (
     read_catalogue,
     write_catalogue,
 )
+from card_grading.loads import load_key
 
 DEFAULT_URL = "http://localhost:8001"
 DEFAULT_MODEL = "card-reader"
@@ -758,21 +759,18 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     def verified(result: dict) -> bool:
         return bool((result | sets.check_identity(result, checklist))["card_code"])
 
-    def load_of(row: dict) -> tuple[str, str]:
-        return row.get("batch") or "", row.get("scanned_at") or ""
-
     # the first cards of every feeder load, whose way up is found in full, and the others
     first: list[dict] = []
     later: list[dict] = []
     sampled: dict[tuple[str, str], int] = {}
     for row in todo:
-        sampled[load_of(row)] = sampled.get(load_of(row), 0) + 1
-        (first if sampled[load_of(row)] <= LOAD_SAMPLE else later).append(row)
+        sampled[load_key(row)] = sampled.get(load_key(row), 0) + 1
+        (first if sampled[load_key(row)] <= LOAD_SAMPLE else later).append(row)
     ways: dict[str, tuple[int, int | None]] = {}   # how the sides of the cards that were read had to be turned
 
     def likely(row: dict) -> tuple[int, int] | None:
         """How the fronts and the backs of a card's load mostly lie, from its first cards."""
-        found = [ways[other["card_id"]] for other in first if load_of(other) == load_of(row)
+        found = [ways[other["card_id"]] for other in first if load_key(other) == load_key(row)
                  and other["card_id"] in ways]
         backs = [back for _, back in found if back is not None]
         if not found:

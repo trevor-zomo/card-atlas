@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ from PIL import Image, ImageFilter
 
 from card_grading import boundary, card_driver, duplicates, sane_client, scans
 from card_grading import catalogue as catalogue_store
+from card_grading.loads import load_key
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
@@ -970,7 +972,7 @@ def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None
     loads: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         if not row.get(SIDES_COLUMN):
-            loads.setdefault((row.get("batch", ""), row.get("scanned_at", "")), []).append(row)
+            loads.setdefault(load_key(row), []).append(row)
     swapped = [] if swapped is None else swapped
     for load in loads.values():
         margins: list[float | None] = []
@@ -1176,12 +1178,13 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         image_dir = library / "images" / batch
         image_dir.mkdir(parents=True, exist_ok=True)
         scanned_at = datetime.datetime.now().isoformat(timespec="seconds")
+        load_id = uuid.uuid4().hex
 
         rows = []
         for index, (sides, swapped) in enumerate(zip(loaded, swaps, strict=True)):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
-                   "back_file": "", "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
+                   "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             notes, cut_off = [], False
             for side, scanned in zip(("front", "back"), reversed(sides) if swapped else sides, strict=True):
                 if scanned is None:
@@ -1237,7 +1240,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         catalogue = existing + rows
         duplicates.mark_look_alikes(library, catalogue)
         columns = columns or list(CATALOGUE_COLUMNS)
-        columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN,
+        columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN, "load_id",
                                           *duplicates.DUPLICATE_COLUMNS) if column not in columns]
         if rescan:
             columns += [k for k in (*rescan, "rescan_reason") if k not in columns]

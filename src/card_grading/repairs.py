@@ -28,6 +28,7 @@ from card_grading import (
 )
 from card_grading.app_cards import load_places, remeasure_groups
 from card_grading.app_settings import READER_MODEL, READER_URL, ApiError, _safe_card_id, read_catalogue
+from card_grading.loads import load_key
 
 SIDES = ("front", "back")
 CHANGED = "A scan or its review changed. Reopen Scan repair and check both sides again."
@@ -52,10 +53,6 @@ def queue(rows, identities):
             continue
         items.append({"card_id": cid, "kind": kind, "reason": reason})
     return sorted(items, key=lambda item: (item["kind"] != "pair", not conflicts.get(item["card_id"])))
-
-
-def _load(row) -> tuple:
-    return row.get("batch"), row.get("scanned_at")
 
 
 def _original(rows, cid) -> dict:
@@ -118,7 +115,7 @@ def detail(app, card_id, around="") -> dict:
         places = load_places(rows)
         records = identity_drafts.records(app.library)
         focus = describe(app, row, records, places)
-        load = [r for r in rows if _load(r) == _load(row) and duplicates.original(r)]
+        load = [r for r in rows if load_key(r) == load_key(row) and duplicates.original(r)]
         load.sort(key=lambda r: places[r["card_id"]][0])
         center = next((i for i, r in enumerate(load) if r["card_id"] == (around or row["card_id"])), None)
         if center is None:
@@ -184,7 +181,7 @@ def _selection(app, options, rows, records) -> list[dict]:
     selected = [_original(rows, _safe_card_id(options.get("card_id")))]
     if options.get("other_id"):
         other = _original(rows, _safe_card_id(options["other_id"]))
-        if (other is selected[0] or not all(_load(other)) or _load(other) != _load(selected[0])):
+        if (other is selected[0] or not all(load_key(other)) or load_key(other) != load_key(selected[0])):
             raise ApiError("Choose a different card from this same feeder load.")
         selected.append(other)
     for row, field in zip(selected, ("version", "other_version"), strict=False):

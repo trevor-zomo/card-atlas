@@ -188,7 +188,8 @@ def added(library: Path, rows: list[dict]) -> None:
     first = rows[0]
     catalogue.commit_review(library, lambda db: _event(db, uuid.uuid4().hex, "add",
                             f"Added to {first.get('batch') or 'library'}", ids, ids[0], first.get("player") or "",
-                            {"ids": ids}))
+                            {"ids": ids, "batch": first.get("batch") or "", "scanned_at": first.get("scanned_at") or "",
+                             "load_id": first.get("load_id") or ""}))
 
 
 def grading_event(db, row, title, values):

@@ -30,6 +30,7 @@ from card_grading.app_settings import (
 )
 from card_grading.centering import Centering, combined, scan_start
 from card_grading.centering import measure_centering as measure_centering_of
+from card_grading.loads import load_key
 
 GRADES = tuple(range(1, 11))
 TRIAGE_VALUES = ("", "evaluate", "submit", "pass")
@@ -53,7 +54,7 @@ def load_places(rows: list[dict]) -> dict[str, tuple[int, int]]:
     """For every card: which card of its feeder load it is (the first that was scanned is 1), and the load's size."""
     loads: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
-        loads.setdefault((row.get("batch") or "", row.get("scanned_at") or ""), []).append(row)
+        loads.setdefault(load_key(row), []).append(row)
     places = {}
     for load in loads.values():
         load.sort(key=lambda row: int(row["position"]) if str(row.get("position") or "").isdigit() else 0)

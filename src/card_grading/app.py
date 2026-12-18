@@ -41,6 +41,7 @@ from card_grading import (
     identify,
     identity_drafts,
     identity_review,
+    load_history,
     measurement_review,
     offline,
     pricedb,
@@ -325,6 +326,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 grade_explanation.require_pair(view)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
+        waiting = self.waiting(rows)
+        home["loads"] = load_history.history(self.library, cards, identities, waiting)
         stale = Counter(row.get("batch", "") for row in kept
                         if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
         return {
@@ -354,7 +357,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "guide_version": self.guide_version(),
             # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
             "jobs": self.jobs_view(revision),
-            "queue": self.queue_state(rows, settings),
+            "queue": self.queue_state(rows, settings, waiting=waiting),
             # (for an app that knows of one job only)
             "job": self.job.as_dict() if self.job else None,
             "scanner": capture.scanner_installed(),
@@ -392,7 +395,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                          and row["card_id"] not in gave_up_grading],
         }
 
-    def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None) -> dict:
+    def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None,
+                    *, waiting: dict | None = None) -> dict:
         """How the cards that wait stand: how many wait for which step, and what becomes of them.
 
         ``state`` says it in a word: "running" while they are worked through, "waiting" when a
@@ -404,7 +408,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if rows is None:
             _, rows = read_catalogue(self.library)
         settings = settings or self.settings()
-        waiting = self.waiting(rows)
+        if waiting is None:
+            waiting = self.waiting(rows)
         counts = {step: len(cards) for step, cards in waiting.items()}
         cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
         blocked = []

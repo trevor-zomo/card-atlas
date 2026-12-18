@@ -16,6 +16,7 @@ from PIL import Image, ImageOps
 
 from card_grading import capture, duplicates, identity_drafts, match_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
+from card_grading.loads import load_key
 
 PAIR = "The two sides may not belong together. Check the names and number on the physical card."
 GUIDANCE = {
@@ -189,11 +190,11 @@ def _back_conflict(library, known, match, fingerprint):
         return True
     if difference < 30:
         return False
-    load = (match.get("batch"), match.get("scanned_at"))
+    load = load_key(match)
     position = next(i for i, (_, r) in enumerate(known) if r is match)
     for _, candidate in known[max(0, position - 4):position + 5]:
         if (candidate is match or candidate.get("_suspect")
-                or (candidate.get("batch"), candidate.get("scanned_at")) != load):
+                or load_key(candidate) != load):
             continue
         other = _known_back(library, candidate)
         if other and duplicates.distance(fingerprint, other) <= min(16, difference // 3):

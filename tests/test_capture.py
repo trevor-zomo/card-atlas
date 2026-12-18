@@ -145,7 +145,10 @@ def test_folder_from_scanner_software_is_imported_and_a_batch_can_be_added_to(tm
 
     # the next feeder load of the same box continues the numbering
     capture.main(["--library", str(library), "--batch", "box01", "--from_folder", str(folder)])
-    assert [row["card_id"] for row in read_catalogue(library)][3:] == ["box01-0004", "box01-0005", "box01-0006"]
+    all_rows = read_catalogue(library)
+    assert [row["card_id"] for row in all_rows][3:] == ["box01-0004", "box01-0005", "box01-0006"]
+    assert all_rows[0]["load_id"] and all_rows[0]["load_id"] != all_rows[3]["load_id"]
+    assert len({r["load_id"] for r in all_rows}) == 2
 
 
 def test_card_in_front_of_the_feeder_backing_is_cropped():

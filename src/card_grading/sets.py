@@ -40,6 +40,7 @@ from pathlib import Path
 
 from card_grading import capture, duplicates, identify, identity_drafts, pricedb, prices, scans
 from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue, write_catalogue
+from card_grading.loads import load_key
 
 CHECKLIST_FILE = pricedb.CHECKLIST_FILE
 CHECKLIST_COLUMNS = pricedb.CHECKLIST_COLUMNS
@@ -394,17 +395,12 @@ LOAD_SET_SHARE = 0.8
 LOAD_SET_MIN_CARDS = 5
 
 
-def _load(row: dict) -> tuple[str, str]:
-    """The feeder load of a card: its box, and when it was scanned."""
-    return row.get("batch") or "", row.get("scanned_at") or ""
-
-
 def load_sets(rows: list[dict], checklist: Checklist) -> dict[tuple[str, str], tuple[str, str]]:
     """For every feeder load that is mostly of one set of the checklist: the year and the maker of that set."""
     counted: dict[tuple[str, str], dict[tuple[str, str], int]] = {}
     for row in rows:
         if row.get("card_code") and prices._key(row)[:2] in checklist.sets:
-            of_load = counted.setdefault(_load(row), {})
+            of_load = counted.setdefault(load_key(row), {})
             of_set = (row.get("year") or "", row.get("brand") or "")
             of_load[of_set] = of_load.get(of_set, 0) + 1
     found = {}
@@ -461,7 +457,7 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
         if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
                                                                          or row.get("identify_note")):
             continue
-        result = _as_of_its_load(row, check_identity(row, checklist), checklist, of_loads.get(_load(row)))
+        result = _as_of_its_load(row, check_identity(row, checklist), checklist, of_loads.get(load_key(row)))
         different = any((row.get(column) or "") != value for column, value in result.items())
         if different:
             if result.get("card_code") != (row.get("card_code") or ""):

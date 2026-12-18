@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from card_grading.loads import load_key
+
 FINGERPRINT_COLUMN = "fingerprint"
 SAME_AS_COLUMN = "same_as"
 DUPLICATE_COLUMN = "duplicate"
@@ -225,10 +227,10 @@ def join_second_looks(marked: list[dict], rows: list[dict], apart=None) -> dict[
             joined[row["card_id"]] = (earlier["card_id"], True)
             taken.add(earlier["card_id"])
             anchors.append((index, earlier))
-    loads = [(earlier.get("batch"), earlier.get("scanned_at")) for _, earlier in anchors]
+    loads = [load_key(earlier) for _, earlier in anchors]
     load = max(set(loads), key=loads.count) if loads else None
     ordered = [(index, place(earlier)) for index, earlier in anchors
-               if (earlier.get("batch"), earlier.get("scanned_at")) == load]
+               if load_key(earlier) == load]
     steps = [second[1] - first[1] for first, second in zip(ordered, ordered[1:], strict=False)]
     in_order = len(ordered) >= ORDERED_LOADS and (all(step > 0 for step in steps) or all(step < 0 for step in steps))
 
@@ -250,7 +252,7 @@ def join_second_looks(marked: list[dict], rows: list[dict], apart=None) -> dict[
                 near = (before or after)[0]
                 expected = near[1] + (index - near[0]) * (1 if steps[0] > 0 else -1)
             there = sorted((abs(place(earlier) - expected), earlier["card_id"], earlier) for earlier in candidates
-                           if (earlier.get("batch"), earlier.get("scanned_at")) == load)
+                           if load_key(earlier) == load)
             # (copies often lie next to each other in a box: the nearest is the one, when it is nearer than the next)
             if there and there[0][0] <= SAME_PLACE and (len(there) == 1 or there[1][0] >= there[0][0] + 1):
                 found, sure = there[0][2], True
