@@ -66,8 +66,12 @@ def _progress(app, rows, session, plan, places=None):
         step = plan[ready[0]][0]
         row = next(r for r in rows if r["card_id"] == step["card_id"])
         # Reuse the same version, labels and orientation as the repair comparison.
-        scan = repairs.describe(app, row, identity_drafts.records(library), places or load_places(rows))
+        records = identity_drafts.records(library)
+        scan = repairs.describe(app, row, records, places or load_places(rows))
         current = step | {"scan": scan}
+        if step["kind"] in ("pair", "identity"):
+            if clue := identity_review.cleanup_clue(app, rows, row, records):
+                current["clue"] = clue
         if step["kind"] == "pair" and scan["warning"]:
             current["reason"] = scan["warning"]
     # Include the library, pass revision and displayed evidence. A stale Skip must

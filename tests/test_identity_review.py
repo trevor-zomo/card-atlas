@@ -47,6 +47,45 @@ def action(api, item, name, **kw):
     return review.decide(api, dict(action=name, card_id=item["card_id"], version=item["version"], **kw))
 
 
+@pytest.mark.parametrize(("front", "back", "number", "size", "clue"), [
+    ("Pete Rose", "TOTAL BASES", "320", "mini", True),
+    ("Pete Rose", "CINCINNATI REDS", "", "mini", True),
+    ("Unknown print", "Team records", "320", "mini", True),
+    ("Pete Rose", "Hank Aaron", "1", "mini", False),
+    ("Pete Rose", "Hank Aaron", "", "mini", False),
+    ("Pete Rose", "TOTAL BASES", "320", "", False),
+    ("Pete Rose", "TOTAL BASES", "320", "conflict", False),
+    ("Unknown print", "Team records", "", "mini", False),
+])
+def test_cleanup_clue_requires_independent_evidence_without_dismissing_a_pair_check(
+        workspace, monkeypatch, front, back, number, size, clue):
+    api = workspace
+    monkeypatch.setattr(review.match_evidence, "scan_size", lambda *_: size)
+    before = (api.library / "cards.csv").read_bytes()
+    evidence = dict(front=front, back=back, number=number)
+    action(api, review.detail(api, "A"), "stage", reading=CARD | dict(evidence=evidence), suggestions=[CARD])
+    step = api.state()["home"]["cleanup"]["current"]
+    assert step["card_id"] == "A" and step["kind"] == "pair"
+    assert step.get("clue") == (CARD if clue else None)
+    with pytest.raises(app.ApiError, match="Check that"):
+        action(api, review.detail(api, "A"), "confirm", fields=CARD)
+    assert (api.library / "cards.csv").read_bytes() == before
+
+
+@pytest.mark.parametrize(("number", "shown"), [("121", True), ("", False), ("320", False)])
+def test_cleanup_repeated_rookie_title_needs_the_printed_number(workspace, monkeypatch, number, shown):
+    api = workspace
+    monkeypatch.setattr(review.match_evidence, "scan_size", lambda *_: "mini")
+    sets.add_set(api.library, "1975", "Topps Mini",
+                 ["Rookie Stars #121", "Rookie Stars #576", "Pete Rose #320"], "test")
+    candidate = CARD | dict(player="ROOKIE STARS", card_number="121")
+    evidence = dict(front="ROOKIE STARS", back="PRTD. IN U.S.A.", number=number)
+    action(api, review.detail(api, "A"), "stage", reading=candidate | dict(evidence=evidence), suggestions=[candidate])
+    step = api.state()["home"]["cleanup"]["current"]
+    assert step["kind"] == "pair"
+    assert step.get("clue") == (candidate if shown else None)
+
+
 def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace, monkeypatch):
     api = workspace
     original = (api.library / "cards.csv").read_bytes()

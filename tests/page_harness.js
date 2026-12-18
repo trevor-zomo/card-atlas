@@ -4,7 +4,7 @@
 //
 //   node tests/page_harness.js                  (temporary sample library, no server required)
 //   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -291,6 +291,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const [one,two] = state.cards;
     const current = (card,kind) => ({card_id:card.card_id,kind,reason:"Review",scan:{...card,back_rotation:90}});
     const pair = current(one,"pair"), identity = current(two,"identity");
+    identity.clue = {year:"1971",brand:"TOPPS",card_number:"54A",player:"N.L. RBI LEADERS"};
     const pass = state.home.cleanup = {active:false,version:"first",remaining:2,total:2,skipped:0,
       counts:{pair:1,identity:1,rescan:0},current:pair};
     const entry = (card,check_pair) => ({card_id:card.card_id,status:"review",version:"edit",check_pair,can_read:true});
@@ -328,6 +329,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run("identityDialog.close()");
     await click("Skip for now");
     run("cleanupDialog.close(); openCleanup()");
+    const clue = getElementById("cleanup-body").children.find(node => node.className === "cleanup-clue");
+    result.clue = clue?.children[1].children[0];
     await click("Check details");
     await run("identityDecision('confirm', idReview.data.fields)");
     result.returned = run("!identityDialog.open && cleanupDialog.open && !state.home.cleanup.current && !idReview.only");

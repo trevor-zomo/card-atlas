@@ -274,6 +274,54 @@ def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, q
     return [result for _, _, result in ranked[:(16 if query else 4)]]
 
 
+def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None:
+    """Preview the same first option as Identify, only with a unique printed clue in the box's set.
+
+    A misread statistic or team can trigger a pair check. Give the collector a number to look for,
+    without favoring one side of a real conflict or preselecting anything for confirmation.
+    """
+    draft = identity_drafts.current(app.library, row, records)
+    if not draft.get("reading") or capture_quality.pair_flagged(row):
+        return None
+    reading = _reading(row, draft)
+    hint = match_evidence.box_hint(rows, row)
+    if not hint or reading.get("read_warning") == SIZE_WARNING:
+        return None
+    size = match_evidence.scan_size(app.library, row)
+    if size == "conflict" or checklist_conflict(app.guide, reading):
+        return None
+    try:
+        index = _index(app.guide()[0])
+    except (ApiError, OSError):
+        return None
+    options = _candidates(index, row, draft, hint, size, "")
+    if not options:
+        return None
+    best = options[0]
+    key = _key(best)
+    year, maker, number, _ = key
+    if key[:2] != prices._key(hint)[:2] or not number:
+        return None
+    if maker.endswith(sets.MINI_SET) != (size == "mini"):
+        return None
+    if not size and (year, maker + sets.MINI_SET, number, key[3]) in index.by_key:
+        return None
+    printed = (reading.get("read_number") or "").strip().lstrip("#").lower()
+    names = [_name(reading.get("read_" + face) or "") for face in ("front", "back")]
+    # A team or rookie title can occur several times. A printed number can narrow
+    # those choices, but must never override a name that points to a different card.
+    faces = [{k for k in index.by_name.get(name, ()) if k[:2] == key[:2]} for name in names]
+    if printed:
+        if printed != number or any(face and key not in face for face in faces):
+            return None
+        matches = {k for k in index.by_number.get(printed, ()) if k[:2] == key[:2]}
+    else:
+        matches = set.union(*faces)
+    if matches != {key}:
+        return None
+    return {field: best[field] for field in CODE_FIELDS}
+
+
 def detail(app, card_id: str, query: str = "") -> dict:
     cid = _safe_card_id(card_id)
     _, rows = read_catalogue(app.library)

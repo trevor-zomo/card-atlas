@@ -16,6 +16,7 @@ function lastIdentity() {
   return legacy;
 }
 const identityFields = ["year", "brand", "card_number", "player"];
+const identitySet = c => [c.year, nice(c.brand), "#" + c.card_number].join(" ");
 
 function identityEntry() {
   const queue = identityQueue(), left = queue.items.length, unread = queue.items.filter(i => i.status === "waiting").length;
@@ -240,7 +241,7 @@ function renderIdentity(card, data) {
 function renderCandidates(host, candidates) {
   idReview.choices = candidates;
   const rows = candidates.map((c,i) => {
-    const name = nice(c.player), set = [c.year, nice(c.brand), "#" + c.card_number].join(" ");
+    const name = nice(c.player), set = identitySet(c);
     const pick = centerButton("Confirm", () => identityDecision("confirm", c), i === 0 ? "primary" : "");
     pick.dataset.decision = "confirm";
     pick.disabled = !!idReview.data.check_pair && !idReview.checkedPair;

@@ -84,12 +84,15 @@ function cleanupCard(pass, body, actions) {
     return;
   }
   const kind = {pair:"Check the scan pair", identity:"Check the identity", rescan:"Rescan this copy"}[step.kind];
-  const name = cardTitle(card);
+  const name = card.card_code ? cardTitle(card) : card.card_id;
   const scan = step.scan || {card_id:step.card_id};
   body.append(h("div", {className:"cleanup-card"},
     h("h3", {}, name === card.card_id ? kind : name),
-    centerText([name === card.card_id ? "" : kind, locateCard(card)].filter(Boolean).join(" · "))),
-    h("div", {className:"repair-pair"}, repairFace(scan,"front",{readOnly:true}), repairFace(scan,"back",{readOnly:true})),
+    centerText([name === card.card_id ? "" : kind, locateCard(card)].filter(Boolean).join(" · "))));
+  if (step.clue) body.append(h("div", {className:"cleanup-clue"},
+    h("span", {}, "Compare with the checklist"),
+    h("strong", {}, identitySet(step.clue) + " · " + nice(step.clue.player))));
+  body.append(h("div", {className:"repair-pair"}, repairFace(scan,"front",{readOnly:true}), repairFace(scan,"back",{readOnly:true})),
     h("p", {className:"cleanup-reason"}, step.reason));
   if (!pass.active) return;
   const id = step.card_id;
@@ -104,7 +107,7 @@ function cleanupCard(pass, body, actions) {
     }, "primary"));
   } else {
     if (step.kind === "pair") {
-      body.append(centerText("Check the physical card. Repair a mismatched scan, or verify the identity if both sides belong together."));
+      body.append(centerText("Compare both sides with the physical card."));
       actions.append(centerButton("Compare and repair", () => openRepairs(id, "pair"), "primary"));
     }
     if (identityQueue().items.some(item => item.card_id === id))

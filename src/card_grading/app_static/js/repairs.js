@@ -162,7 +162,7 @@ function repairFace(entry, side, options = {}) {
     h("img", {alt:title, className:angle % 180 ? "sideways" : "", style:"rotate:" + angle + "deg", src})) :
     h("div", {className:"repair-face"}, "No " + side);
   const figure = h("figure", {className:changed ? "changed-face" : ""}, face,
-    h("figcaption", {}, h("b", {}, label), name && h("span", {}, options.readOnly ? "Read as " + name : name),
+    h("figcaption", {}, h("b", {}, label), name && h("span", {}, !replacement && !compact ? "Read as " + name : name),
       proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
   if (!compact && !proposed && !options.readOnly) {
     const serial = repairState.version;

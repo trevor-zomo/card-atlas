@@ -29,6 +29,10 @@ public struct IdentityFields: Codable, Sendable, Equatable {
         self.player = player
     }
 
+    public var setAndNumber: String {
+        "\(SetInventory.title(year: year, brand: brand)) #\(number)"
+    }
+
     var payload: [String: String] { ["year": year, "brand": brand, "card_number": number, "player": player] }
 }
 

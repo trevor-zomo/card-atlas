@@ -68,6 +68,7 @@ struct CollectionTests {
         {"active":true,"total":5,"skipped":1,"remaining":3,"added":2,"version":"pass",
          "counts":{"pair":1,"identity":1,"rescan":1},
          "current":{"card_id":"C","kind":"pair","reason":"Check the pair",
+            "clue":{"year":"1971","brand":"TOPPS","card_number":"54A","player":"N.L. RBI LEADERS"},
             "scan":{"card_id":"C","front_file":"front.jpg","back_file":"back.jpg","front_name":"ONE",
                     "back_name":"TWO","number":"54","version":"revision","front_rotation":0,"back_rotation":90,
                     "manual":false,"place":3,"total":6,"warning":"Compare them"}}}
@@ -78,6 +79,9 @@ struct CollectionTests {
         let home = try #require(cached.home)
         let pass = try #require(home.cleanup)
         #expect(pass.current?.scan.backRotation == 90)
+        let clue = try #require(pass.current?.clue)
+        #expect(clue.setAndNumber == "1971 Topps #54A")
+        #expect(CardLogic.nice(clue.player) == "N.L. RBI Leaders")
         #expect(pass.summary == "1 flagged pair · 1 uncertain identity · 1 urgent rescan")
         #expect(pass.title == "3 cards left in cleanup" && pass.offList == 1)
         let actions = home.actions(resuming: "A", queue: cached.identityQueue)

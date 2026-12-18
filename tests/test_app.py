@@ -1150,6 +1150,7 @@ def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_p
     assert result["actions"] == [dict(action="start", version="first"), dict(action="skip", version="started"),
                                  dict(action="revisit", version="saved")]
     assert result["protected"] and result["returned"]
+    assert result["clue"] == "1971 Topps #54A · N.L. RBI Leaders"
     assert result["saved"] == "box01-0002" and result["revisited"] == "box01-0001"
 
 

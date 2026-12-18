@@ -91,11 +91,11 @@ def apply_device(library: Path, row: dict, proof: dict, note: str) -> str:
 def face_conflict(row: dict) -> str:
     front, back = (identify._words(row.get("read_" + face) or "") for face in ("front", "back"))
     if front and back and front != back:
-        return "The front and back give different names. Check that both images belong to this card."
+        return "The reader found different names. One may be a team name or print credit."
     if row.get("read_number") and row["read_number"] != (row.get("card_number") or ""):
-        return "The printed number differs from the identified card. Check both backs."
+        return "The number read from the back differs from the suggestion. Check the printed number."
     if front and front != identify._words(row.get("player") or ""):
-        return "The name on the front differs from the checklist. Compare both images."
+        return "The name read from the front differs from the suggestion. Check the spelling and number."
     return ""
 
 

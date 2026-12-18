@@ -343,7 +343,7 @@ struct IdentityReviewView: View {
         return HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(name).font(.item.weight(.semibold))
-                Text("\(SetInventory.title(year: fields.year, brand: fields.brand)) #\(fields.number)\(price)")
+                Text(fields.setAndNumber + price)
                     .font(.note.weight(.medium))
                 Text(reasons.joined(separator: " · ")).foregroundStyle(AppColors.muted).font(.note)
             }.fixedSize(horizontal: false, vertical: true)

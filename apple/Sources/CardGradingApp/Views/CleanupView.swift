@@ -108,13 +108,22 @@ struct CleanupView: View {
     private func card(_ step: CleanupPass.Step) -> some View {
         let scan = step.scan
         let record = store.card(withId: step.cardID)
-        let title = record.flatMap { $0.player.isEmpty ? nil : CardLogic.displayTitle($0) }
+        let title = record.flatMap { $0.cardCode.isEmpty || $0.player.isEmpty ? nil : CardLogic.displayTitle($0) }
         let facts = [title == nil ? "" : step.title, record?.batch ?? "", "Card \(scan.place) of \(scan.total)",
                      record?.copyLabel ?? "", step.cardID]
         return SectionCard(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title ?? step.title).font(.heading)
                 Text(facts.filter { !$0.isEmpty }.joined(separator: " · ")).font(.note).foregroundStyle(AppColors.muted)
+            }
+            if let clue = step.clue {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Compare with the checklist").font(.note).foregroundStyle(AppColors.muted)
+                    Text("\(clue.setAndNumber) · \(CardLogic.nice(clue.player))")
+                        .font(.item.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 12))
             }
             HStack(alignment: .top, spacing: 10) {
                 ForEach(RepairSide.allCases, id: \.self) { side in
@@ -123,7 +132,7 @@ struct CleanupView: View {
             }
             Text(step.reason).font(.reading).fixedSize(horizontal: false, vertical: true)
             if step.kind == .pair {
-                Text("Check the physical card. Repair a mismatched scan, or verify the identity if both sides belong together.")
+                Text("Compare both sides with the physical card.")
                     .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
             }
             if step.kind == .rescan, let current = store.state.rescanSession?.current, current.cardID != step.cardID {

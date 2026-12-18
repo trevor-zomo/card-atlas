@@ -209,11 +209,17 @@ button.repair-face { cursor:zoom-in; }
 .cleanup-progress progress { width:100%; height:7px; grid-column:1 / -1; accent-color:var(--accent); }
 .cleanup-card p { margin:4px 0 0; overflow-wrap:anywhere; }
 .cleanup-reason { margin-bottom:0; font-size:16px; line-height:1.4; }
+.cleanup-clue { display:grid; gap:4px; background:var(--panel-2); border-radius:12px; padding:12px; overflow-wrap:anywhere; }
+.cleanup-clue span { font-size:13px; color:var(--muted); }
+.cleanup-clue strong { font-size:15px; line-height:1.35; }
 #cleanup-body .repair-face { height:clamp(160px,30dvh,330px); }
 #cleanup-actions { justify-content:flex-start; }
 #cleanup-actions button { min-height:44px; }
 #cleanup-actions button:last-child:not(:first-child) { margin-left:auto; }
 @media (max-width:540px) {
+  #cleanup-body > * + * { margin-top:10px; }
+  #cleanup-body .cleanup-clue { padding:9px 11px; }
+  #cleanup-body .repair-face { height:clamp(160px,27dvh,275px); }
   #cleanup-actions button { flex:1 1 auto; }
   #cleanup-actions .primary { flex-basis:100%; }
 }

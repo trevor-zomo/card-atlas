@@ -11,9 +11,10 @@ public struct CleanupPass: Codable, Sendable, Equatable {
         public enum Kind: String, Codable, Sendable { case pair, identity, rescan }
         public let kind: Kind
         public let cardID, reason: String
+        public let clue: IdentityFields?
         public let scan: RepairScan
 
-        enum CodingKeys: String, CodingKey { case kind, cardID = "card_id", reason, scan }
+        enum CodingKeys: String, CodingKey { case kind, cardID = "card_id", reason, clue, scan }
 
         public var title: String {
             switch kind {

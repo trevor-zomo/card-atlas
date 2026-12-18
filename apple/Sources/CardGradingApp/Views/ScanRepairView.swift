@@ -155,7 +155,7 @@ struct ScanRepairView: View {
             HStack(alignment: .top, spacing: 10) {
                 ForEach(RepairSide.allCases, id: \.self) { side in
                     VStack(spacing: 9) {
-                        RepairFaceView(scan: current, side: side, height: 255)
+                        RepairFaceView(scan: current, side: side, height: 255, showReadAs: true)
                         ReplaceOneFace(side: side, hasPhoto: hasPhoto(current, side)) { data in
                             request(RepairRequest(card: current, side: side, source: .replacement(data)))
                         } failed: { error = $0 }
