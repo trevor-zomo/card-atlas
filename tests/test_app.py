@@ -88,7 +88,9 @@ def test_state_and_page(server, library):
     assert status == 200
     assert [card["card_id"] for card in state["cards"]] == ["box01-0001", "box01-0002", "box01-0003"]
     with urllib.request.urlopen(server + "/") as response:
-        assert b"<title>Card Grading</title>" in response.read()
+        page = response.read()
+        assert b"<title>CardAtlas</title>" in page
+        assert b"<h1>CardAtlas</h1>" in page
 
 
 def test_update_card_gives_it_a_code_and_an_alert(server, library):

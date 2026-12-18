@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Card Grading</title>
+<title>CardAtlas</title>
   <link rel="icon" href="/static/cards.svg">
   <link rel="stylesheet" href="/static/styles.css">
   <link rel="stylesheet" href="/static/intake.css">
@@ -21,7 +21,7 @@
 <dialog id="sign-in" aria-labelledby="sign-in-title">
   <form id="sign-in-form">
     <h2 id="sign-in-title">Open your card library</h2>
-    <p>Enter the token set on the computer running Card Grading.</p>
+    <p>Enter the token set on the computer running CardAtlas.</p>
     <label>Server token <input id="server-token" type="password" autocomplete="current-password" required></label>
     <p id="sign-in-error" role="alert"></p>
     <button type="submit" class="primary">Sign in</button>
@@ -34,7 +34,7 @@
       <svg viewBox="0 0 26 26" fill="none"><rect x="3" y="7.5" width="12" height="16" rx="2.6" transform="rotate(-9 9 15.5)" stroke="currentColor" stroke-width="1.8" opacity=".55"/><rect x="10.5" y="3.5" width="12" height="16" rx="2.6" transform="rotate(7 16.5 11.5)" fill="currentColor"/></svg>
     </div>
     <div class="brand-text">
-      <h1>Cards</h1>
+      <h1>CardAtlas</h1>
       <span id="summary"></span>
     </div>
   </div>
@@ -161,7 +161,7 @@
         </div>
 
         <div id="from-folder" hidden>
-          <label for="folder">Folder path on the computer running Card Grading</label>
+          <label for="folder">Folder path on the computer running CardAtlas</label>
           <input type="text" id="folder" placeholder="~/Pictures/FastFoto" aria-describedby="folder-help" autocomplete="off" spellcheck="false">
           <p id="folder-help">Use Photos for files on this device. For a folder, pair scans as card.jpg and card_b.jpg or alternate fronts and backs in filename order.</p>
         </div>

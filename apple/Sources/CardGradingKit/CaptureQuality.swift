@@ -129,7 +129,10 @@ enum LocalCaptureQuality {
                 let i = y * w + x
                 if bgra {
                     let b = bytes + row * stride + col * 4
-                    pixels[i] = UInt8((77 * Int(b[2]) + 150 * Int(b[1]) + 29 * Int(b[0])) >> 8)
+                    let red = 77 * Int(b[2])
+                    let green = 150 * Int(b[1])
+                    let blue = 29 * Int(b[0])
+                    pixels[i] = UInt8((red + green + blue) >> 8)
                     clipped[i] = min(b[0], b[1], b[2]) >= 252
                 } else {
                     let y = bytes[row * stride + col]

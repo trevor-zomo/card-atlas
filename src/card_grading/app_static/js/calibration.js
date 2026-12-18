@@ -343,6 +343,6 @@ $("cal-start").onclick = async () => {
 };
 if (location.search === "?calibration=1") {
   document.body.classList.add("cal-only");
-  document.title = "Scanner calibration · Cards";
+  document.title = "Scanner calibration · CardAtlas";
   $("calibration").open = true;
 }

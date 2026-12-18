@@ -12,7 +12,7 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Card Grading")
+                    Text("CardAtlas")
                         .font(.heading)
                     Text(store.libraryCountLabel
                          + (store.libraryValue.map { " \u{00b7} \(CardLogic.formatMoney($0))" } ?? ""))

@@ -20,7 +20,7 @@ public struct DiscoveredServer: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Discovers Mac Card Grading servers advertised over Bonjour (`_cardgrading._tcp.`) on local Wi-Fi.
+/// Discovers Mac CardAtlas servers advertised over Bonjour (`_cardgrading._tcp.`) on local Wi-Fi.
 @MainActor
 public final class BonjourDiscovery: NSObject, ObservableObject {
     @Published public private(set) var servers: [DiscoveredServer] = []

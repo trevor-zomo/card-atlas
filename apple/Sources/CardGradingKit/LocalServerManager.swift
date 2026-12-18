@@ -3,7 +3,7 @@ import AppKit
 import Darwin
 import Foundation
 
-/// Manages the Card Grading backend connection on macOS: defaults to the always-on NAS container,
+/// Manages the CardAtlas backend connection on macOS: defaults to the always-on NAS container,
 /// with an optional local Python `card-grading-app` engine mode for direct USB scanner use.
 @MainActor
 public final class LocalServerManager: NSObject, ObservableObject {
@@ -180,7 +180,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
         guard !Task.isCancelled, process?.isRunning != true else { return }
         if let ping, ping.ok {
             status = .running(external: true)
-            appendLog("Attached to existing Card Grading server at \(localURLString) (\(ping.libraryName))")
+            appendLog("Attached to existing CardAtlas server at \(localURLString) (\(ping.libraryName))")
             if shareOnLAN {
                 publishBonjour(libraryName: ping.libraryName)
             }

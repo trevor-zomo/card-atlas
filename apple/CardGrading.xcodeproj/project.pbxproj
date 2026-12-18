@@ -280,8 +280,8 @@
 		6146D74DC03B9D3871280608 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-macOS.plist"; sourceTree = "<group>"; };
 		178E4445619B2AF33D90F623 /* libCardGradingKit.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libCardGradingKit.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		3B748852252E66D4F591D6A6 /* libCardGradingKit.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libCardGradingKit.a; sourceTree = BUILT_PRODUCTS_DIR; };
-		73F54A8BE72FBDA9997FA0AD /* CardGrading.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardGrading.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		88C1FD1EFFC87B3F15B38796 /* CardGrading.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardGrading.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		73F54A8BE72FBDA9997FA0AD /* CardAtlas.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardAtlas.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		88C1FD1EFFC87B3F15B38796 /* CardAtlas.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardAtlas.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -526,7 +526,7 @@
 				42F032A0E200B5C4104FF734,
 			);
 			name = "CardGrading-iOS";
-			productName = CardGrading;
+			productName = CardAtlas;
 			productReference = 73F54A8BE72FBDA9997FA0AD;
 			productType = "com.apple.product-type.application";
 		};
@@ -544,7 +544,7 @@
 				12CC1BB5CEFBD387C02B13D2,
 			);
 			name = "CardGrading-macOS";
-			productName = CardGrading;
+			productName = CardAtlas;
 			productReference = 88C1FD1EFFC87B3F15B38796;
 			productType = "com.apple.product-type.application";
 		};
@@ -890,7 +890,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.ios";
-				PRODUCT_NAME = CardGrading;
+				PRODUCT_NAME = CardAtlas;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
@@ -909,7 +909,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.ios";
-				PRODUCT_NAME = CardGrading;
+				PRODUCT_NAME = CardAtlas;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
@@ -930,7 +930,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = "14.0";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.macos";
-				PRODUCT_NAME = CardGrading;
+				PRODUCT_NAME = CardAtlas;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
 			};
@@ -949,7 +949,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = "14.0";
 				PRODUCT_BUNDLE_IDENTIFIER = "com.trevormorgan.cardgrading.macos";
-				PRODUCT_NAME = CardGrading;
+				PRODUCT_NAME = CardAtlas;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
 			};

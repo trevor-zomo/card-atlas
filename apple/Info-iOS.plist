@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Card Grading</string>
+	<string>CardAtlas</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Card Grading</string>
+	<string>CardAtlas</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -34,11 +34,11 @@
 		<string>_cardgrading._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Card Grading uses your camera to scan trading cards and run offline Card Show matching.</string>
+	<string>CardAtlas uses your camera to scan trading cards and run offline Card Show matching.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Card Grading finds your NAS or Mac backend on local Wi-Fi to sync cards, prices, and set checklists.</string>
+	<string>CardAtlas finds your NAS or Mac backend on local Wi-Fi to sync cards, prices, and set checklists.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Card Grading lets you pick existing card photos for library upload and offline Card Show scanning.</string>
+	<string>CardAtlas lets you pick existing card photos for library upload and offline Card Show scanning.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

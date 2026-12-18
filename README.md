@@ -1,6 +1,8 @@
-# Card Grading & Library App
+# CardAtlas
 
-A local web application and CLI toolkit for scanning, cropping, identifying, condition-checking, pricing, and cataloguing trading card collections (built around sheet-fed duplex scanners such as the Epson FastFoto FF-680W).
+**Scan. Grade. Organize. Collect.**
+
+CardAtlas is a local-first sports card collection manager for the web, Mac, iPhone and iPad. Photograph a card or scan a stack with a duplex scanner such as the Epson FastFoto FF-680W. Identify cards, compare condition and prices, track each physical copy and plan grading submissions.
 
 ## Setup
 
@@ -36,10 +38,10 @@ Photos stay in the browser until you choose to add them. The connected library c
 
 A native multiplatform SwiftUI app for **macOS 14+** and **iOS / iPadOS 17+** lives under `apple/`:
 
-- **Mac App (`CardGrading.app`):**
+- **Mac App (`CardAtlas.app`):**
   ```bash
   ./apple/scripts/build_macos_app.sh
-  open apple/build/CardGrading.app
+  open apple/build/CardAtlas.app
   ```
   The Mac defaults to a network server. Open **Tools → Server** to enter its address or choose **This Mac** to run the local engine. **Add cards** offers a photo, a folder of scans and a connected feeder. For a single image, choose **Add from a card photo**, check the image in Card Show Mode and select **Add to Library**. For a folder, choose or drop one folder, check the path and pairing order and confirm the import. Dropping one image never selects the rest of its folder.
 

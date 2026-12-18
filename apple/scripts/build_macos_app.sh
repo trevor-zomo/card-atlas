@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APPLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$APPLE_DIR/.." && pwd)"
-APP_BUNDLE="$APPLE_DIR/build/CardGrading.app"
+APP_BUNDLE="$APPLE_DIR/build/CardAtlas.app"
 PYTHON="${REPO_DIR}/.venv/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
   PYTHON="python3"
@@ -26,15 +26,15 @@ BIN_PATH="$BIN_DIR/CardGradingApp"
 echo "==> Assembling $APP_BUNDLE ..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/CardGradingApp"
-chmod +x "$APP_BUNDLE/Contents/MacOS/CardGradingApp"
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/CardAtlas"
+chmod +x "$APP_BUNDLE/Contents/MacOS/CardAtlas"
 
 if [[ -f "$APPLE_DIR/Resources/AppIcon.icns" ]]; then
   cp "$APPLE_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
 cp "$APPLE_DIR/Info-macOS.plist" "$APP_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable CardGradingApp" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable CardAtlas" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.trevormorgan.cardgrading.macos" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CardGradingRepoPath string $REPO_DIR" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Set :CardGradingRepoPath $REPO_DIR" "$APP_BUNDLE/Contents/Info.plist"

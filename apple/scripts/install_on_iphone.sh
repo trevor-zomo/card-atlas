@@ -90,10 +90,10 @@ xcodebuild \
   -allowProvisioningUpdates \
   build
 
-APP_PATH="$DERIVED/Build/Products/Debug-iphoneos/CardGrading.app"
+APP_PATH="$DERIVED/Build/Products/Debug-iphoneos/CardAtlas.app"
 echo "==> Installing $APP_PATH onto $DEV_NAME..."
 xcrun devicectl device install app --device "$DEV_ID" "$APP_PATH"
 
-echo "==> Launching CardGrading on $DEV_NAME..."
+echo "==> Launching CardAtlas on $DEV_NAME..."
 xcrun devicectl device process launch --device "$DEV_ID" "$BUNDLE_ID" || true
 echo "==> Installed! On first launch, trust your Apple Account under iPhone Settings -> General -> VPN & Device Management."

@@ -1321,7 +1321,7 @@ struct ToolsView: View {
             .disabled(server.backendMode == .local && store.isScanLaneBusy)
 
             if server.backendMode == .remote {
-                Text("The library lives on a server that is always on, such as the Card Grading container on the NAS. It is reached on the home Wi-Fi, and away from home over Tailscale.")
+                Text("The library lives on a server that is always on, such as the CardAtlas container on the NAS. It is reached on the home Wi-Fi, and away from home over Tailscale.")
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
 

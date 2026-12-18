@@ -21,7 +21,7 @@ struct CardGradingApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Card Grading", id: "main") {
+        WindowGroup("CardAtlas", id: "main") {
             RootNavigationView()
                 .environmentObject(store)
                 #if os(macOS)
@@ -77,7 +77,7 @@ struct CardGradingApp: App {
                 .preferredColorScheme(store.appearance.colorScheme)
         } label: {
             Label {
-                Text(store.setAsideCards.isEmpty ? "Cards" : "Cards (\(store.setAsideCards.count))")
+                Text(store.setAsideCards.isEmpty ? "CardAtlas" : "CardAtlas (\(store.setAsideCards.count))")
             } icon: {
                 Image(systemName: store.setAsideCards.isEmpty ? "rectangle.stack" : "rectangle.stack.badge.exclamationmark")
             }

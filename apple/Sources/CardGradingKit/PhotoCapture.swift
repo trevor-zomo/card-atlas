@@ -81,11 +81,12 @@ public struct CardFrameGuide: Sendable, Equatable {
             let a = points[i], b = points[(i + 1) % 4]
             return hypot((a.x - b.x) * size.width, (a.y - b.y) * size.height)
         }
+        func uneven(_ edge: CGFloat, _ opposite: CGFloat) -> Bool {
+            min(edge, opposite) < 0.88 * max(edge, opposite)
+        }
         if (lengths.max() ?? 0) < min(size.width, size.height) * 0.65 {
             hint = .moveCloser
-        } else if (0...1).contains(where: {
-            min(lengths[$0], lengths[$0 + 2]) < 0.88 * max(lengths[$0], lengths[$0 + 2])
-        }) {
+        } else if uneven(lengths[0], lengths[2]) || uneven(lengths[1], lengths[3]) {
             hint = .level
         } else {
             stableFrames = min(3, previous + 1)

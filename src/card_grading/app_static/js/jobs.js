@@ -163,7 +163,7 @@ function renderConnection() {
   $("open-new-library").hidden = !libraryChanged;
   $("connection-status").textContent = signInPaused ? "Sign in to open your library."
     : libraryChanged ? "This address now serves a different library. Reconnect to the original library to finish your changes."
-    : awaitingState ? "Can’t reach your library. Check that Card Grading is running. We’ll keep trying."
+    : awaitingState ? "Can’t reach your library. Check that CardAtlas is running. We’ll keep trying."
     : "Connection lost. You’re seeing the last saved library. We’ll keep trying.";
   $("reconnect").textContent = signInPaused ? "Sign in" : "Retry";
   gateIntake();

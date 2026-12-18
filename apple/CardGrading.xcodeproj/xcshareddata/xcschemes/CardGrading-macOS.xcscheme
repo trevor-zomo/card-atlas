@@ -6,7 +6,7 @@
                            buildForProfiling = "YES" buildForArchiving = "YES"
                            buildForAnalyzing = "YES">
             <BuildableReference BuildableIdentifier = "primary"
-               BlueprintIdentifier = "3717218C6A3D621D898742D5" BuildableName = "CardGrading.app"
+               BlueprintIdentifier = "3717218C6A3D621D898742D5" BuildableName = "CardAtlas.app"
                BlueprintName = "CardGrading-macOS" ReferencedContainer = "container:CardGrading.xcodeproj"/>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -19,7 +19,7 @@
                  debugServiceExtension = "internal" allowLocationSimulation = "YES">
       <BuildableProductRunnable runnableDebuggingMode = "0">
          <BuildableReference BuildableIdentifier = "primary"
-            BlueprintIdentifier = "3717218C6A3D621D898742D5" BuildableName = "CardGrading.app"
+            BlueprintIdentifier = "3717218C6A3D621D898742D5" BuildableName = "CardAtlas.app"
             BlueprintName = "CardGrading-macOS" ReferencedContainer = "container:CardGrading.xcodeproj"/>
       </BuildableProductRunnable>
    </LaunchAction>

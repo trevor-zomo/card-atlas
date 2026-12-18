@@ -63,8 +63,8 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO \
   build
 
-APP_PATH="$DERIVED/Build/Products/Debug-iphonesimulator/CardGrading.app"
+APP_PATH="$DERIVED/Build/Products/Debug-iphonesimulator/CardAtlas.app"
 echo "==> Installing and launching $APP_PATH ..."
 xcrun simctl install "$UDID" "$APP_PATH"
 xcrun simctl launch "$UDID" "$BUNDLE_ID"
-echo "==> Launched CardGrading on iOS Simulator ($UDID)!"
+echo "==> Launched CardAtlas on iOS Simulator ($UDID)!"

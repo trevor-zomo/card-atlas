@@ -1,4 +1,4 @@
-# AGENTS.md — `trading_card_grading_capstone`
+# AGENTS.md — CardAtlas (`card-atlas`)
 
 ## Verification & Quality Bar
 

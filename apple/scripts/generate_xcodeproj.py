@@ -162,7 +162,7 @@ def main() -> None:
         "IPHONEOS_DEPLOYMENT_TARGET": "17.0",
         "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/Frameworks",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.trevormorgan.cardgrading.ios",
-        "PRODUCT_NAME": "CardGrading",
+        "PRODUCT_NAME": "CardAtlas",
         "SDKROOT": "iphoneos",
         "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",
         "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
@@ -179,7 +179,7 @@ def main() -> None:
         "LD_RUNPATH_SEARCH_PATHS": "$(inherited) @executable_path/../Frameworks",
         "MACOSX_DEPLOYMENT_TARGET": "14.0",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.trevormorgan.cardgrading.macos",
-        "PRODUCT_NAME": "CardGrading",
+        "PRODUCT_NAME": "CardAtlas",
         "SDKROOT": "macosx",
         "SUPPORTED_PLATFORMS": "macosx",
     }
@@ -236,8 +236,8 @@ def main() -> None:
     products = [
         (prod_kit_ios, "archive.ar", "libCardGradingKit.a"),
         (prod_kit_mac, "archive.ar", "libCardGradingKit.a"),
-        (prod_app_ios, "wrapper.application", "CardGrading.app"),
-        (prod_app_mac, "wrapper.application", "CardGrading.app"),
+        (prod_app_ios, "wrapper.application", "CardAtlas.app"),
+        (prod_app_mac, "wrapper.application", "CardAtlas.app"),
     ]
     for pref, ftype, pname in products:
         lines.append(
@@ -329,11 +329,11 @@ def main() -> None:
                      [ph_kit_mac_src], [])
     )
     lines.append(
-        target_block(t_app_ios, "CardGrading-iOS", "CardGrading", prod_app_ios, app_type, cl_app_ios,
+        target_block(t_app_ios, "CardGrading-iOS", "CardAtlas", prod_app_ios, app_type, cl_app_ios,
                      [ph_app_ios_src, ph_app_ios_fw, ph_app_ios_res], [dep_ios])
     )
     lines.append(
-        target_block(t_app_mac, "CardGrading-macOS", "CardGrading", prod_app_mac, app_type, cl_app_mac,
+        target_block(t_app_mac, "CardGrading-macOS", "CardAtlas", prod_app_mac, app_type, cl_app_mac,
                      [ph_app_mac_src, ph_app_mac_fw, ph_app_mac_res], [dep_mac])
     )
     lines.append("/* End PBXNativeTarget section */")
@@ -467,7 +467,7 @@ def main() -> None:
             '                           buildForProfiling = "YES" buildForArchiving = "YES"\n'
             '                           buildForAnalyzing = "YES">\n'
             '            <BuildableReference BuildableIdentifier = "primary"\n'
-            f'               BlueprintIdentifier = "{tid}" BuildableName = "CardGrading.app"\n'
+            f'               BlueprintIdentifier = "{tid}" BuildableName = "CardAtlas.app"\n'
             f'               BlueprintName = "{name}" ReferencedContainer = "container:CardGrading.xcodeproj"/>\n'
             "         </BuildActionEntry>\n"
             "      </BuildActionEntries>\n"
@@ -480,7 +480,7 @@ def main() -> None:
             '                 debugServiceExtension = "internal" allowLocationSimulation = "YES">\n'
             '      <BuildableProductRunnable runnableDebuggingMode = "0">\n'
             '         <BuildableReference BuildableIdentifier = "primary"\n'
-            f'            BlueprintIdentifier = "{tid}" BuildableName = "CardGrading.app"\n'
+            f'            BlueprintIdentifier = "{tid}" BuildableName = "CardAtlas.app"\n'
             f'            BlueprintName = "{name}" ReferencedContainer = "container:CardGrading.xcodeproj"/>\n'
             "      </BuildableProductRunnable>\n"
             "   </LaunchAction>\n"
