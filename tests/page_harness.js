@@ -137,6 +137,59 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
   }
+  if (flags.includes("--browse") && !errors.length) {
+    report.browse = vm.runInContext(`(() => {
+      const result = {};
+      const named = {year:"1975", brand:"O-PEE-CHEE", have:41, cards:300,
+        doubles:{"58A":2}, unknown:[], missing:[
+          {card_number:"58", player:"DAVE FROST"}, {card_number:"#58A", player:"NOLAN RYAN"}]};
+      const sets = [{year:"1968",brand:"TCG",have:1,cards:""}, named, {year:"1981",brand:"FLEER",have:38,cards:40}];
+      result.order = ["owned", "progress", "year"].map(order => browseSets(sets, "", order)[0].year);
+      result.filter = browseSets(sets, "o pee chee 75").map(setTitle);
+      showMissing(named);
+      $("missing-search").value = "#58a ryan";
+      $("missing-search").oninput();
+      result.missing = $("missinglist").textContent;
+      $("missing-search").value = "#58b";
+      $("missing-search").oninput();
+      result.noExport = $("missingcopy").disabled && $("missingsave").disabled;
+      state.cards = Array.from({length:52}, (_, i) => ({...state.cards[0], card_id:"item-" + i,
+        batch:"box", card_number:String(i), set_aside:"test", kept_apart:"", duplicate:"", same_as:"",
+        load_place:i+1, load_size:52}));
+      showCards("");
+      result.first = [$("grid").children.length, view.length, $("more").hidden];
+      $("more").onclick();
+      result.more = [$("grid").children.length, view.length, $("more").hidden];
+      showCards("", "#51");
+      result.last = view.map(card => card.card_id);
+      $("aside").open = false;
+      renderAside();
+      result.collapsed = [$("asidecount").textContent, $("asidelist").children.length];
+      $("aside").open = true;
+      $("aside").ontoggle();
+      result.preview = $("asidelist").children.filter(row => row.className === "asiderow").length;
+      queue = {state:"paused", cards:52, waiting:{grade:52}};
+      lanes = {work:null, scan:null};
+      renderActivity(true); renderPipeline();
+      result.idle = [$("activity").children.length, $("pipeline-status").textContent];
+      lanes.work = {state:"failed", number:54, name:"Price", log:[], message:"Try again"};
+      renderActivity();
+      result.failed = $("activity").children[0].className;
+      state.stale_by_batch = {box:9};
+      state.stale_measurements = 23;
+      $("tbatch").value = "box";
+      renderPipeline();
+      result.scoped = $("staletext").textContent;
+      const original = previewMeasurements;
+      previewMeasurements = (scope, opts) => { result.request = {scope,...opts}; };
+      $("remeasureall").onclick();
+      previewMeasurements = original;
+      $("tbatch").value = "other";
+      renderPipeline();
+      result.noOlder = $("stalenote").hidden;
+      return result;
+    })()`, page);
+  }
   if (flags.includes("--bulk") && !errors.length) {
     const run = script => vm.runInContext(script, page);
     const result = report.bulk = {calls:[], legacy:0};
@@ -343,6 +396,10 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     first.afterFailure = run("photos.length");
     await getElementById("upload").onclick();
     first.afterRetry = run("photos.length");
+    run('renderPipeline(); showTab("tools")');
+    first.emptyTools = getElementById("pipeline-steps").hidden && !getElementById("tool-add").hidden;
+    getElementById("tool-add").onclick();
+    first.addFromTools = shown();
   }
   if (flags.includes("--library") && !errors.length) {
     getElementById("filter").selectedOptions = [{textContent: "Needs attention"}];

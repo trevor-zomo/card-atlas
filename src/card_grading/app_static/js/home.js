@@ -113,17 +113,17 @@ function renderHome() {
   }
 
   // Sets & Boxes overview
-  const sets = (state.sets || []).slice(0, 5);
+  const sets = browseSets(state.sets || []).slice(0, 5);
   const batches = [...new Set(kept.map(c => c.batch).filter(Boolean))];
   if (sets.length || batches.length) {
     const setsCard = h("section", { className: "panel" },
       h("div", { className: "home-section-head" },
         h("h2", {}, "Top sets"),
-        h("button", { type: "button", className: "small", onclick: () => showTab("sets") }, "All sets")),
+        h("button", { type: "button", className: "small", onclick: () => { $("set-search").value = ""; renderSets(); showTab("sets"); } }, "All sets")),
       sets.length
         ? h("div", { className: "mini-set-list" }, ...sets.map(set => {
-            const name = `${set.year} ${nice(set.brand)}`;
-            const pct = set.cards > 0 ? Math.min(100, Math.round((100 * set.have) / set.cards)) : 0;
+            const name = setTitle(set);
+            const pct = setPercent(set);
             return h("button", {
               type: "button", className: "mini-set-row",
               onclick: () => showCards("", "", "", undefined, { year: set.year, brand: set.brand, name })
@@ -279,6 +279,12 @@ function continuation() {
   return section;
 }
 
+function recentPhotos(cards, ids) {
+  return cards.slice(0, 6).map(card => h("button", {type:"button",
+    title:cardTitle(card), ariaLabel:"Open " + cardTitle(card), onclick:() => openDetail(card.card_id,ids)},
+    card.front_file ? h("img", {alt:"", loading:"lazy", src:imageUrl(card,"front",200)}) : collectionIcon("scan")));
+}
+
 function recentWork(kept) {
   const byId = new Map(kept.map(c => [c.card_id,c]));
   const recent = state.home.recent.map(id => byId.get(id)).filter(Boolean), ids = recent.map(c => c.card_id);
@@ -286,9 +292,7 @@ function recentWork(kept) {
   return h("section", {className:"panel recent-work"},
     h("div", {className:"home-section-head"}, h("h2", {}, "Recently added"),
       centerButton("View all", () => showCards("", "", "", "newest"))),
-    h("div", {className:"recent-photos"}, recent.map(card => h("button", {type:"button",
-      title:cardTitle(card), ariaLabel:"Open " + cardTitle(card), onclick:() => openDetail(card.card_id,ids)},
-      card.front_file ? h("img", {alt:"", src:imageUrl(card,"front",200)}) : collectionIcon("scan")))),
+    h("div", {className:"recent-photos"}, recentPhotos(recent, ids)),
     h("div", {className:"home-section-head"}, h("h2", {}, "Recent changes"),
       centerButton("All activity", () => openActivity())),
     edits.length ? h("div", {className:"latest-edits"}, edits.map(item => activityRow(item, () => openActivity("", item.id))))

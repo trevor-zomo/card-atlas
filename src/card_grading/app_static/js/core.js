@@ -37,7 +37,7 @@ const CORNERS = [
   ["bl", "BL", "Bottom Left"],
   ["br", "BR", "Bottom Right"]
 ];
-const PAGE = 300;
+const PAGE = 48;
 
 let state = { cards: [], sets: [], failed_scans: [], defaults: {} };
 let view = [];
@@ -312,7 +312,7 @@ async function checkGrader(notifyUser) {
   try {
     state.grader = await api("/api/grader?refresh=1");
     graderAsked = Date.now();
-    if (notifyUser) toast(state.grader.reachable ? "The AI grader answers" : "The AI grader does not answer");
+    if (notifyUser) toast(state.grader.reachable ? "AI grader ready" : "AI grader offline. Check its address in Tools.");
   } catch (error) {
     if (notifyUser) toast(error.message);
   } finally {
@@ -320,20 +320,26 @@ async function checkGrader(notifyUser) {
     renderGrader();
   }
 }
-function renderGrader() {
-  const g = state.grader || {};
-  const down = g.reachable === false, unknown = graderAsking || g.reachable == null;
-  const text = unknown ? "Checking the AI grader \u2026"
-    : down ? "The AI grader does not answer. Cards wait for it, and are graded once it does. " + (g.detail || g.url || "")
-    : `The AI grader answers: ${g.model || "convnext-v2-large-v2"}` + (g.best_val_mae != null ? `, off by ${Number(g.best_val_mae).toFixed(2)} of a grade on average in its tests` : "");
-  $("graderline").className = "readerline" + (down && !unknown ? " down" : "");
-  $("graderdot").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
-  $("gradertext").textContent = text;
-  $("gradertext").title = [g.detail, g.checked_at && "checked " + g.checked_at.replace("T", " ")].filter(Boolean).join(" \u00b7 ");
-  $("gradercheck").disabled = graderAsking;
+function renderModelStatus(service, name, checking) {
+  const info = state[service] || {};
+  const unknown = checking || info.reachable == null, down = !unknown && !info.reachable;
+  const status = unknown ? "Checking " + (service === "reader" ? "card reader" : name) + "…" : name + (down ? " offline" : " ready");
+  $(service + "-line").className = "readerline" + (down ? " down" : "");
+  $(service + "-dot").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
+  $(service + "-text").textContent = status;
+  $(service + "-check").disabled = checking;
+  const detail = [
+    info.detail, info.model, info.checked_at && "Checked " + info.checked_at.replace("T", " "),
+    info.best_val_mae != null && "Average test error of " + Number(info.best_val_mae).toFixed(2) + " grades"
+  ].filter(Boolean).join(" · ");
+  $(service + "-info").hidden = !detail;
+  $(service + "-info-text").textContent = detail;
   renderProcessing();
   renderPipeline();
   if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
+}
+function renderGrader() {
+  renderModelStatus("grader", "AI grader", graderAsking);
 }
 // Ask the card reader whether it is there (the server asks; it takes a moment when the reader is gone)
 async function checkReader(notifyUser) {
@@ -343,7 +349,7 @@ async function checkReader(notifyUser) {
   try {
     state.reader = await api("/api/reader?refresh=1");
     readerAsked = Date.now();
-    if (notifyUser) toast(state.reader.reachable ? "The card reader answers" : "The card reader does not answer");
+    if (notifyUser) toast(state.reader.reachable ? "Card reader ready" : "Card reader offline. Check its address in Tools.");
   } catch (error) {
     if (notifyUser) toast(error.message);
   } finally {
@@ -352,28 +358,7 @@ async function checkReader(notifyUser) {
   }
 }
 function renderReader() {
-  const reader = state.reader || {};
-  const down = reader.reachable === false, unknown = readerAsking || reader.reachable == null;
-  const text = unknown ? "Checking the card reader \u2026"
-    : down ? "The card reader does not answer. Scanned cards wait for it, and are read once it does."
-    : "The card reader answers" + (reader.url ? ` (${reader.url})` : "");
-  $("readerline2").className = "readerline" + (down && !unknown ? " down" : "");
-  $("readerdot2").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
-  $("readertext2").textContent = text + (down && !unknown && reader.detail ? " " + reader.detail : "");
-  $("readertext2").title = [reader.detail, reader.model, reader.checked_at].filter(Boolean).join(" · ");
-  $("readercheck2").disabled = readerAsking;
-  renderProcessing();
-  renderPipeline();
-  if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
-}
-function renderStale() {
-  const stale = state.stale_measurements || 0;
-  const text = `${stale} ${stale === 1 ? "card needs" : "cards need"} updated measurements. `
-    + "Preview the changes from saved scans before choosing what to keep.";
-  $("stalenote").hidden = !stale || busy("work");
-  $("staletext").textContent = text;
-  $("stalenote2").hidden = !stale;
-  $("staletext2").textContent = text;
+  renderModelStatus("reader", "Card reader", readerAsking);
 }
 async function setting(name, value) {
   try { await api("/api/settings", { [name]: value }); await refresh(); return true; } catch (error) { toast(error.message); await refresh().catch(() => {}); return false; }

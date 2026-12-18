@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
@@ -314,6 +315,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         rescans = rescan_center.center(rows, cards, records)
         session = guided.view(self.library, rows)
         checks = repairs.queue(rows, identities)
+        stale = Counter(row.get("batch", "") for row in kept
+                        if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
@@ -332,8 +335,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
             "submission": submission(kept, settings["fee"]),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
-            "stale_measurements": sum(is_stale(r) and not measurement_review.active(r, records.get(r["card_id"], {}))
-                                      for r in kept),
+            "stale_measurements": sum(stale.values()),
+            "stale_by_batch": dict(stale),
             # what the library holds of every set that it has cards of, and what is missing
             "sets": held,
             "price_db": db_stats,

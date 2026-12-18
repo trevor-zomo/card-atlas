@@ -4,7 +4,7 @@ const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the 
   crop: "Cropping", check:"Checking scans", review:"Check scans before adding" };
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
-  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall", "remeasureall2"];
+  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];
 
 // how far a job is: counted by the server, else read off its last line ("12 of 40")
 function progressOf(job) {
@@ -38,14 +38,15 @@ function waitingNote() {
   const detail = steps.length === 1 && q.waiting[steps[0][0]] === q.cards ? " for " + steps[0][1]
     : steps.length ? " · " + steps.map(([step, label]) => q.waiting[step].toLocaleString() + " for " + label).join(", ") : "";
   const waiting = count + " waiting" + detail + ".";
-  if (q.state === "paused") return {tone: "warned", text: `Automatic identification and grading are off. ${waiting}`, action: "Run now"};
+  if (q.state === "paused") return {text: waiting};
   if (q.state === "queued") return {tone: "", text: waiting, action: "Run now"};
   return null;
 }
 
 function laneRow(lane) {
   const job = lanes[lane], running = busy(lane);
-  const note = lane === "work" ? waitingNote() : null;
+  // A deliberately paused queue belongs with its controls in Tools. Keep active jobs and problems visible.
+  const note = lane === "work" && queue?.state !== "paused" ? waitingNote() : null;
   // A go that ended by leaving cards unread has said no more than the line of the cards that wait says, and
   // what it said of the reader may no longer be so: that line stands for it
   const stoodFor = !!note && !!job && job.kind === "pipeline" && job.state === "done" && !!job.problem;
@@ -56,8 +57,7 @@ function laneRow(lane) {
   const pipeline = show && job.kind === "pipeline";
   const kicker = lane === "scan" ? ({upload: "Photo upload", import: "Folder import"}[job.kind] || "Scanner")
     : !show || pipeline ? "Label & score" : job.name;
-  const paused = !show && note && queue.state === "paused";
-  const row = h("div", { className: "lane " + tone + (paused ? " idle-queue" : "") },
+  const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
   const body = h("div", { className: "lane-body" }, h("div", { className: "lane-kicker" }, kicker));
   const actions = h("div", { className: "lane-actions" });
@@ -134,7 +134,6 @@ function gate() {
   for (const button of document.querySelectorAll("#failedlist button")) button.disabled = scanBusy;
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
   for (const id of ["auto", "auto2", "notify"]) $(id).disabled = disconnected();
-  renderStale();
   renderPipeline();
 }
 
@@ -246,6 +245,19 @@ function confirmed(button, action) {
 // ---- Tools: the steps that every card goes through, and how each stands ----
 function renderPipeline() {
   const scope = $("tbatch").value;
+  const empty = !state.cards?.length;
+  $("pipeline-actions").hidden = $("pipeline-steps").hidden = empty;
+  $("tool-add").hidden = !empty;
+  if (empty) {
+    $("stalenote").hidden = true;
+    $("pipeline-status").textContent = "Add a photo or scan to measure corners and centering. Then come back here to identify, price and grade cards.";
+    return;
+  }
+  const paused = !scope && queue?.state === "paused" && waitingNote();
+  $("pipeline-status").textContent = paused ? paused.text : "Run pending steps in the background or choose one below.";
+  const stale = scope ? state.stale_by_batch?.[scope] : state.stale_measurements;
+  $("stalenote").hidden = !stale;
+  $("staletext").textContent = stale ? cardsOf(stale) + (stale === 1 ? " has" : " have") + " older measurements." : "";
   const cards = (state.cards || []).filter(card => !scope || card.batch === scope);
   const kept = cards.filter(card => !isRescan(card));
   const count = number => number.toLocaleString();
@@ -265,8 +277,8 @@ function renderPipeline() {
   };
   const reader = state.reader || {}, graderNow = state.grader || {};
   const servers = {
-    read: reader.reachable == null ? null : reader.reachable ? ["emerald", "card reader answers"] : ["crimson", "card reader does not answer"],
-    grade: graderNow.reachable == null ? null : graderNow.reachable ? ["emerald", "AI grader answers"] : ["crimson", "AI grader does not answer"]
+    read: reader.reachable == null ? null : reader.reachable ? ["emerald", "card reader ready"] : ["crimson", "card reader offline"],
+    grade: graderNow.reachable == null ? null : graderNow.reachable ? ["emerald", "AI grader ready"] : ["crimson", "AI grader offline"]
   };
   const job = busy("work") ? lanes.work : null;
   for (const [step] of PIPE_STEPS) {
@@ -306,21 +318,22 @@ $("closerscan").onclick = () => {
 $("refreshscanners").onclick = () => loadScanners(true);
 for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"])
   $(id).addEventListener("change", () => { if (id === "device") store("device", $("device").value); updateScanMode(); });
+$("tool-add").onclick = () => showTab("scan");
 $("process").onclick = () => run("/api/process", { batch: $("tbatch").value });
 $("identify").onclick = () => run("/api/identify", { batch: $("tbatch").value });
 confirmed($("identifyall"), batch => run("/api/identify", { redo: true, batch }));
 $("tbatch").addEventListener("change", renderPipeline);
-$("readercheck2").onclick = () => checkReader(true);
+$("reader-check").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
 for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
-$("gradercheck").onclick = () => checkGrader(true);
+$("grader-check").onclick = () => checkGrader(true);
 $("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
 $("assess").onclick = () => previewMeasurements("waiting", {batch: $("tbatch").value});
 $("assessall").onclick = () => previewMeasurements("all", {batch: $("tbatch").value});
 $("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value });
 confirmed($("aigradeall"), batch => run("/api/ai_grade", { batch, redo: true }));
-$("remeasureall").onclick = $("remeasureall2").onclick = () => previewMeasurements("stale");
+$("remeasureall").onclick = () => previewMeasurements("stale", {batch: $("tbatch").value || undefined});
 function lookUpPrices(batch, redo) {
   return run(batch ? "/api/prices/box" : "/api/prices", { batch, redo });
 }
@@ -333,7 +346,11 @@ for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue",
   $(id).addEventListener("change", () => setting(name, Number($(id).value) || 0));
 for (const id of ["auto", "notify"]) $(id).addEventListener("change", () => setting(id, $(id).checked));
 $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked));
-$("asidedone").onclick = () => keptApart(state.cards.filter(toSetAside), "yes");
+$("aside").ontoggle = renderAside;
+$("closer").ontoggle = renderCloser;
+for (const [button, icon] of Object.entries({
+  identities:"search", center:"scan", repairs:"compare", activity:"history", history:"measure"
+})) $("tool-" + button).prepend(collectionIcon(icon));
 const tabButtons = Array.from(document.querySelectorAll("#tabs button"));
 tabButtons.forEach((button, index) => {
   const name = button.dataset.tab;
@@ -351,7 +368,6 @@ tabButtons.forEach((button, index) => {
     tabButtons[next].focus();
   };
 });
-$("missingclose").onclick = () => $("missing").close();
 $("lightboxclose").onclick = () => $("lightbox").close();
 $("lightbox").addEventListener("click", event => { if (event.target === $("lightbox")) $("lightbox").close(); });
 $("lb-in").onclick = () => setLightboxZoom(lbZoom + 0.5);

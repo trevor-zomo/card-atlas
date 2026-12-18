@@ -149,18 +149,15 @@ button.pill:hover { background: var(--chip-hover); border-color: transparent; }
 button.pill.alert:hover, button.pill.warn:hover, button.pill.good:hover, button.pill.gold:hover { filter: brightness(1.06) saturate(1.2); }
 
 @media (max-width: 920px) {
-  #top { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "brand stats" "tabs tabs"; padding: 9px 16px; gap: 8px 12px; }
-  #summary { display: none; }
+  #top { grid-template-columns: minmax(0, 1fr); grid-template-areas: "brand" "tabs"; padding: 9px 16px; gap: 8px; }
+  #stats { display: none; }
   #tabs button { flex: 1; padding: 7px 4px; font-size: 13px; }
-  /* (they begin at the left, so that the first of them is not the one that is cut off) */
-  #stats { flex-wrap: nowrap; overflow-x: auto; justify-content: flex-start; scrollbar-width: none; }
-  #stats::-webkit-scrollbar { display: none; }
 }
 /* on a phone the views are at the bottom, where the thumb is */
 @media (max-width: 640px) {
   /* (no blur behind the bar here: an element with one keeps what is fixed inside it to itself, and the
      views are to sit at the bottom of the screen, not of the bar) */
-  #top { grid-template-areas: "brand stats"; background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  #top { grid-template-areas: "brand"; background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }
   #tabs {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 7; gap: 4px;
     border-radius: 0; padding: 6px 10px calc(6px + env(safe-area-inset-bottom));
@@ -186,8 +183,15 @@ main { padding: 22px 24px 72px; }
 .toolgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 16px; align-items: start; }
 .pipehead { display: flex; gap: 12px 20px; align-items: flex-start; flex-wrap: wrap; }
 .pipehead .grow { flex: 1; min-width: min(100%, 300px); }
-.pipehead p { margin-bottom: 0; max-width: 70ch; }
-.pipeopts { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; margin-top: 12px; }
+#tool-add { margin-block: 12px 6px; min-height: 44px; }
+.panel .pipehead p { margin-bottom: 0; max-width: 70ch; }
+.older-scans {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; padding: 12px 14px;
+  background: var(--panel-2); border-radius: var(--radius-sm); color: var(--muted); font-size: 14px;
+}
+.older-scans span { flex: 1 1 220px; }
+.older-scans button { color: var(--accent); }
+.pipeopts { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; margin-top: 12px; }
 .pipeopts .scope { display: flex; align-items: center; gap: 8px; max-width: 100%; }
 .pipeopts label { margin: 0; }
 .pipeopts .scope label { font-size: 14px; color: var(--ink); font-weight: 600; white-space: nowrap; }
@@ -219,7 +223,8 @@ main { padding: 22px 24px 72px; }
   .pact button { white-space: normal; min-height: 40px; }
   .pipeopts .scope { width: 100%; }
   .toolwrap :is(input, select) { font-size: 16px; }
-  .pipehead button { width: 100%; }
+  .pipeopts button { width: 100%; }
+  .older-scans button { flex: 1 1 auto; }
 }
 .server + .server { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .server .readerline { margin-top: 0; }
@@ -351,7 +356,7 @@ a { color: var(--accent); }
 .failrow .grow b { display: block; font-size: 14px; }
 .failrow .grow small { color: var(--muted); font-size: 12px; }
 
-#aside { border-color: var(--alert-ring); background: color-mix(in srgb, var(--alert-solid) 4%, var(--panel)); }
+#lastgrid { margin: 12px 0 0; }
 .asideload { margin-top: 14px; padding: 6px 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }
 .asiderow { display: grid; grid-template-columns: 58px 46px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
 .asiderow .place { text-align: center; line-height: 1.12; }
@@ -395,10 +400,8 @@ a { color: var(--accent); }
 #count { color: var(--muted); font-size: 13px; margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .filter-chips {
-  display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px;
-  padding: 4px 0 12px; scrollbar-width: none;
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0 12px;
 }
-.filter-chips::-webkit-scrollbar { display: none; }
 .fchip {
   flex: none; display: inline-flex; align-items: center; gap: 6px;
   padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
@@ -414,13 +417,15 @@ a { color: var(--accent); }
 .fchip[aria-pressed=true].crimson { background: var(--alert-solid); color: #fff; }
 .fchip[aria-pressed=true].amber { background: var(--warn-solid); color: #fff; }
 
+@media (max-width: 760px) {
+  .filter-chips { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .fchip { padding: 7px 4px; min-height: 38px; gap: 4px; white-space: normal; line-height: 1.2; }
+  .toolbar:has(#filter-toggle[aria-expanded=false]) + .filter-chips .fchip:nth-child(n+4) { display: none; }
+  #count { white-space: normal; }
+}
 .chiprow { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; align-items: center; }
 #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(184px, 1fr)); gap: 16px; }
 @media (max-width: 480px) { #grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; } }
-#lastgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(126px, 1fr)); gap: 10px; margin-top: 12px; }
-#lastgrid .card .thumb-stage { padding: 7px; }
-#lastgrid .card .info { padding: 7px 8px 8px; }
-#lastgrid .card .badge { font-size: 10px; padding: 2px 6px; }
 
 .card {
   container-type: inline-size;
@@ -498,16 +503,46 @@ a { color: var(--accent); }
 }
 .library-prompt h2 { font-size: 23px; margin: 10px 0 5px; }
 .library-prompt p { margin: 0 auto 20px; max-width: 46ch; text-wrap: pretty; }
-#more { display: none; margin: 18px auto 0; }
+#more { display: flex; min-height: 44px; margin: 18px auto 0; }
 
 /* ---- Sets ---- */
-.setrow { font-size: 14px; }
-.setrow .name { display: flex; align-items: baseline; gap: 10px; }
+#view-sets .column, #sets { grid-template-columns: minmax(0, 1fr); }
+#sets { display: grid; gap: 14px; }
+#set-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; }
+#set-tools :is(input, select), #missing-search {
+  min-width: 0; min-height: 44px; font-size: 16px; background: var(--panel);
+}
+#set-count, #missing-count { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+@media (max-width: 620px) {
+  #set-tools { grid-template-columns: minmax(0, 1fr) auto; gap: 7px; }
+  #set-count { grid-column: 1 / -1; }
+  #set-tools select { max-width: 42vw; padding-inline: 8px; }
+}
+.setrow { font-size: 14px; overflow-wrap: anywhere; }
+.setrow .muted { margin-top: 6px; }
+.setrow .name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; }
 .setrow .name b { font-size: 17px; letter-spacing: -.02em; }
 .setrow .name .have { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 600; }
 .setrow .bar { height: 8px; border-radius: 99px; background: var(--chip); margin: 10px 0 8px; overflow: hidden; }
-.setrow .bar i { display: block; height: 100%; background: var(--accent-solid); min-width: 2px; border-radius: 99px; }
+.setrow .bar i { display: block; height: 100%; background: var(--accent-solid); border-radius: 99px; }
 .setrow .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.setrow .actions button { color: var(--accent); min-height: 44px; flex: 1 1 auto; padding: 9px 6px; white-space: normal; overflow-wrap: normal; }
+@media (min-width: 561px) { .setrow .actions button { flex: 0 1 auto; padding-inline: 15px; } }
+@media (max-width: 360px) {
+  .setrow .actions button { font-size: 13px; }
+  .toolbar:has(#filter-toggle[aria-expanded=true]) + .filter-chips {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.setrow .set-missing { background: var(--accent-soft); }
+#missing h2 { flex: 1; margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+#missing-search { background: var(--panel-2); margin: 14px 0 8px; }
+#missinglist {
+  max-height: 49dvh; font: 15px/1.85 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+.missing-actions { display: flex; gap: 8px; }
+.missing-actions button { flex: 1; min-height: 44px; white-space: normal; }
 #library { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 
 /* ---- the card drawer ---- */

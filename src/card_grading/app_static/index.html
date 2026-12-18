@@ -61,7 +61,6 @@
   <!-- SCAN TAB -->
   <div class="view" id="view-scan" hidden>
     <div class="column">
-      <div id="scan-center-entry" hidden></div>
       <section class="panel" id="intake" aria-labelledby="add-title">
         <div class="intake-head">
           <div>
@@ -238,33 +237,32 @@
         </div>
       </details>
 
-      <div class="notice warn row" id="stalenote" hidden>
-        <span class="grow" id="staletext"></span>
-        <button class="small primary" id="remeasureall" type="button">Preview older measurements</button>
-      </div>
-
       <section class="panel" id="failedscans" hidden>
         <div class="head"><h2>Saved scans waiting to retry</h2><span class="grow" id="failedcount"></span></div>
         <p>These pages were scanned earlier but could not be added at the time. Retry them here without feeding the cards again.</p>
         <div id="failedlist"></div>
       </section>
 
-      <section class="panel" id="aside" hidden>
-        <div class="head"><h2>Set aside</h2><span class="grow" id="asidecount"></span><button id="asidedone" class="small">All done</button></div>
-        <p>Take these out of the stack and keep them apart. The big number is the card's place in the stack, counted from the first card that went through.</p>
-        <div id="asidelist"></div>
-      </section>
-
-      <section class="panel" id="closer" hidden>
-        <div class="head"><h2>Closer look</h2><span class="grow" id="closercount"></span><button id="closerscan" class="small primary" type="button">Scan feeder at 600 dpi as a second look</button></div>
-        <p>These cards need a clearer view of their corners. The large number shows each card’s place in the stack. Turn each card 180° so the other long edge goes in first, then scan both sides. Check uncertain matches in Rescan Center. This scan uses 600 dpi and keeps your usual resolution for the next stack.</p>
-        <div id="closerlist"></div>
-      </section>
-
       <section class="panel" id="lastload" hidden>
-        <div class="head"><h2>Recently added</h2><span class="grow" id="lastinfo"></span><button id="lastall" class="small">Open in Cards</button></div>
-        <div id="lastgrid"></div>
+        <div class="head"><h2>Recently added</h2><span class="grow" id="lastinfo"></span><button id="lastall" class="small">View all</button></div>
+        <div class="recent-photos" id="lastgrid"></div>
       </section>
+
+      <div id="scan-center-entry" hidden></div>
+
+      <details class="panel scan-list" id="aside" hidden>
+        <summary>Set aside <span id="asidecount"></span></summary>
+        <p>Pull these cards from the stack. Count from the first card through the scanner.</p>
+        <div id="asidelist"></div>
+        <button id="asidedone" type="button">Mark as pulled</button>
+      </details>
+
+      <details class="panel scan-list" id="closer" hidden>
+        <summary>Closer look <span id="closercount"></span></summary>
+        <p>Turn each card 180° so the other long edge goes in first. Scan both sides for a clearer view of the corners. Your usual settings stay in place for the next stack.</p>
+        <button id="closerscan" class="primary" type="button">Rescan at 600 dpi</button>
+        <div id="closerlist"></div>
+      </details>
 
     </div>
   </div>
@@ -344,13 +342,25 @@
       <div id="grid"></div>
       <div id="tablewrap" class="table-wrap" hidden></div>
       <div id="empty" hidden></div>
-      <button id="more">Show more</button>
+      <button id="more" hidden>Show more</button>
     </div>
   </div>
 
   <!-- SETS TAB -->
   <div class="view" id="view-sets" hidden>
-    <div class="column" id="sets"></div>
+    <div class="column">
+      <div id="set-tools" hidden>
+        <input type="search" id="set-search" placeholder="Year or maker" aria-label="Find a set by year or maker">
+        <select id="set-order" aria-label="Sort sets by">
+          <option value="owned">Most owned</option>
+          <option value="progress">Most complete</option>
+          <option value="year">Year</option>
+          <option value="value">Highest value</option>
+        </select>
+        <span id="set-count" role="status"></span>
+      </div>
+      <div id="sets"></div>
+    </div>
   </div>
 
   <!-- TOOLS TAB -->
@@ -359,30 +369,31 @@
       <div class="review-actions" id="tool-review" hidden>
         <button type="button" id="tool-identities">Identify cards</button>
         <button type="button" id="tool-center">Rescan Center</button>
-        <button type="button" id="tool-history">Measurement history</button>
         <button type="button" id="tool-repairs" hidden>Scan repair</button>
         <button type="button" id="tool-activity" hidden>Activity</button>
+        <button type="button" id="tool-history">Measurement history</button>
       </div>
       <section class="panel" id="pipeline">
         <div class="pipehead">
           <div class="grow">
             <h2>Label &amp; score</h2>
-            <p>Process cards in the background while you keep adding more. Run all pending steps or choose one below.</p>
+            <p id="pipeline-status">Run pending steps in the background or choose one below.</p>
           </div>
-          <button class="primary" id="process" title="Measures, reads, prices and AI grades every card that waits, and lists the cards to set aside">Run everything now</button>
         </div>
-        <div class="pipeopts">
+        <button id="tool-add" type="button" class="primary" hidden>Add your first card</button>
+        <div class="pipeopts" id="pipeline-actions">
           <div class="scope">
             <label for="tbatch">Box</label>
             <select id="tbatch" aria-label="Box for tools"></select>
           </div>
-          <label class="check"><input type="checkbox" id="auto2"> Automatically identify and grade new cards</label>
+          <button class="primary" id="process">Run all steps</button>
         </div>
-        <div class="notice warn row" id="stalenote2" style="margin:12px 0 0" hidden>
-          <span class="grow" id="staletext2"></span>
-          <button class="small primary" id="remeasureall2" type="button">Preview older measurements</button>
+        <label class="check"><input type="checkbox" id="auto2"> Automatically identify and grade new cards in all boxes</label>
+        <div class="older-scans" id="stalenote" hidden>
+          <span id="staletext"></span>
+          <button id="remeasureall" type="button">Preview changes</button>
         </div>
-        <ol class="pipe">
+        <ol class="pipe" id="pipeline-steps">
           <li class="pstep" id="pstep-measure">
             <span class="pnum">1</span>
             <div class="pbody">
@@ -399,7 +410,7 @@
             <span class="pnum">2</span>
             <div class="pbody">
               <h3>Read</h3>
-              <p>The vision model turns each card upright and reads its player, year, maker and number off it.</p>
+              <p>Identify the player, year, maker and card number from the scans.</p>
               <div class="pstat" id="pstat-read"></div>
             </div>
             <div class="pact">
@@ -411,7 +422,7 @@
             <span class="pnum">3</span>
             <div class="pbody">
               <h3>Price</h3>
-              <p>Each card is held against the list of its set and looked up in the price guide: what it sells for as it is and graded, whether grading it pays, and whether to set it aside.</p>
+              <p>Match cards to the checklist and look up raw and graded prices in your guide.</p>
               <div class="pstat" id="pstat-price"></div>
             </div>
             <div class="pact">
@@ -423,7 +434,7 @@
             <span class="pnum">4</span>
             <div class="pbody">
               <h3>AI grade</h3>
-              <p>The grading model looks at the front, the back and the four corners, and gives each card its odds of every PSA grade from 1 to 10.</p>
+              <p>Estimate the likelihood of each PSA grade using both sides and the corners.</p>
               <div class="pstat" id="pstat-grade"></div>
             </div>
             <div class="pact">
@@ -439,25 +450,27 @@
           <h2>Model servers</h2>
           <p>These services identify cards and estimate grades. Changes apply to everyone using this library and save automatically.</p>
           <div class="server">
-            <div class="readerline" id="readerline2">
-              <span class="dot" id="readerdot2"></span>
-              <span class="text" id="readertext2"></span>
-              <button class="small" id="readercheck2" type="button">Check</button>
+            <div class="readerline" id="reader-line">
+              <span class="dot" id="reader-dot"></span>
+              <span class="text" id="reader-text"></span>
+              <button class="small" id="reader-check" type="button">Check</button>
             </div>
+            <details class="more" id="reader-info" hidden><summary>Connection details</summary><p id="reader-info-text" class="hint"></p></details>
             <label for="readerurl">Card reader address</label>
             <input type="text" id="readerurl" placeholder="http://localhost:8001" autocomplete="off" spellcheck="false">
-            <p class="hint">Several addresses, separated by commas, share the work.</p>
+            <p class="hint">Separate multiple addresses with commas.</p>
             <label for="readermodel">Model name</label>
             <input type="text" id="readermodel" placeholder="card-reader" autocomplete="off" spellcheck="false">
           </div>
           <div class="server">
-            <div class="readerline" id="graderline">
-              <span class="dot" id="graderdot"></span>
-              <span class="text" id="gradertext"></span>
-              <button class="small" id="gradercheck" type="button">Check</button>
+            <div class="readerline" id="grader-line">
+              <span class="dot" id="grader-dot"></span>
+              <span class="text" id="grader-text"></span>
+              <button class="small" id="grader-check" type="button">Check</button>
             </div>
+            <details class="more" id="grader-info" hidden><summary>Connection details</summary><p id="grader-info-text" class="hint"></p></details>
             <label for="graderurl">AI grader address</label>
-            <input type="text" id="graderurl" placeholder="http://192.168.4.213:8002" autocomplete="off" spellcheck="false">
+            <input type="text" id="graderurl" placeholder="http://localhost:8002" autocomplete="off" spellcheck="false">
           </div>
         </section>
 
@@ -749,12 +762,18 @@
   <p class="review-note" id="rescan-draft" hidden>Finish or clear the current upload in Add cards first. Your selection is still there.</p>
 </dialog>
 
-<dialog id="missing">
-  <h2 id="missingtitle" style="margin:0;font-size:15.5px"></h2>
-  <pre id="missinglist"></pre>
-  <button id="missingcopy">Copy the list</button>
-  <button id="missingsave">Save as a file</button>
-  <button id="missingclose" class="primary">Close</button>
+<dialog id="missing" aria-labelledby="missingtitle">
+  <div class="head">
+    <h2 id="missingtitle"></h2>
+    <button id="missingclose" class="small">Done</button>
+  </div>
+  <input type="search" id="missing-search" placeholder="Player or #number" aria-label="Find a missing card">
+  <span id="missing-count" role="status"></span>
+  <pre id="missinglist" tabindex="0"></pre>
+  <div class="missing-actions">
+    <button id="missingcopy">Copy list</button>
+    <button id="missingsave" class="primary">Save CSV</button>
+  </div>
 </dialog>
 
 <dialog id="boundary-workbench" aria-labelledby="wb-title">
@@ -866,6 +885,7 @@
 
 <script src="/static/js/core.js"></script>
 <script src="/static/js/home.js"></script>
+<script src="/static/js/sets.js"></script>
 <script src="/static/js/views.js"></script>
 <script src="/static/js/detail.js"></script>
 <script src="/static/js/review.js"></script>

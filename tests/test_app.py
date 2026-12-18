@@ -1054,6 +1054,22 @@ def test_the_page_loads_and_shows_the_cards(server, tmp_path):
     assert report["shown"] == ["home"]
 
 
+def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
+    report = _load_page(server, tmp_path, "--browse")
+    assert report["errors"] == []
+    result = report["browse"]
+    assert result["order"] == ["1975", "1981", "1968"]
+    assert result["filter"] == ["1975 O-Pee-Chee"]
+    assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
+    assert result["first"] == [48, 52, False] and result["more"] == [52, 52, True]
+    assert result["last"] == ["item-51"]
+    assert result["collapsed"] == ["52 cards", 0] and result["preview"] == 6
+    assert result["idle"] == [0, "52 cards waiting for AI grading."]
+    assert "failed" in result["failed"]
+    assert result["scoped"] == "9 cards have older measurements."
+    assert result["request"] == {"scope": "stale", "batch": "box"} and result["noOlder"]
+
+
 def test_bulk_actions_reject_wrong_library_incomplete_or_stale_selection_before_any_write(server, library):
     state = call(server + "/api/state")[1]
     versions = {card["card_id"]: card["edit_version"] for card in state["cards"]}
@@ -1222,6 +1238,7 @@ def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path
     assert (first["separate"], first["paired"]) == (2, 1)
     assert first["invalid"] and first["fixed"] == "1981-Fleer"
     assert first["afterFailure"] == 1 and first["afterRetry"] == 0
+    assert first["emptyTools"] and first["addFromTools"] == ["scan"]
     attempt, retry = first["posts"]
     assert attempt == retry and attempt["upload_id"] and attempt["preserve_sides"]
     assert attempt["batch"] == "1981-Fleer"
@@ -1854,6 +1871,7 @@ def test_legacy_assess_protects_measurements_when_evidence_disappears(server, li
     app.write_catalogue(library, [column for column in columns if column != "corners_seen"], rows)
     state = call(server + "/api/state")[1]
     assert state["stale_measurements"] == 3
+    assert state["stale_by_batch"] == {"box01": 3}
     assert [(card["scan_grade"], card["corners_seen"]) for card in state["cards"]] == [("9", "")] * 3
 
     # Blank new findings (or a missing front file) never erase an earlier limit, even on older clients.

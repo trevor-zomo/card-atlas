@@ -21,7 +21,6 @@ function render() {
 
   renderIntake();
   renderReader();
-  renderStale();
 
   const db = state.price_db || {};
   $("priceinfo").textContent = db.guide_rows
@@ -51,7 +50,7 @@ function renderSummary(kept) {
   $("summary").textContent = totals.cards ? cardsOf(totals.cards) + (priced ? " · " + money(totals.value) : "") : "No cards yet";
   $("summary").title = priced < totals.cards ? `${priced} of ${totals.cards} cards have a value` : "";
   const pills = [
-    [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").scrollIntoView({ block: "start" }); }],
+    [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").open = true; $("aside").scrollIntoView({ block: "start" }); }],
     [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "psa10")],
     [kept.filter(needsLook).length, count => count === 1 ? "needs review" : "need review", "warn", () => showCards("review")],
     [kept.filter(undecided).length, count => count === 1 ? "duplicate?" : "duplicates?", "warn", () => showCards("undecided")],
@@ -85,15 +84,31 @@ function renderFailedScans() {
       } }, "Discard"))));
 }
 
+const STACK_PREVIEW = 6;
+function stackList(key, cards, rows) {
+  if (cards.length > STACK_PREVIEW) rows.push(h("button", {type:"button", onclick:() => showCards(key)},
+    "View all " + cardsOf(cards.length)));
+  $(key + "list").replaceChildren(...rows);
+}
+
 function renderAside() {
   const cards = (state.cards || []).filter(toSetAside).sort((a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || a.load_place - b.load_place);
   if (asideBefore !== null && cards.length > asideBefore) beep();
   asideBefore = cards.length;
   $("aside").hidden = !cards.length;
-  $("asidecount").textContent = cards.length + (cards.length === 1 ? " card" : " cards");
+  $("asidecount").textContent = cardsOf(cards.length);
+  if (!$("aside").open || !cards.length) {
+    $("asidelist").replaceChildren();
+    $("asidedone").onclick = null;
+    return;
+  }
+  const preview = cards.slice(0, STACK_PREVIEW);
+  $("asidedone").textContent = "Mark " + cardsOf(preview.length) + " as pulled";
+  $("asidedone").hidden = preview.length < 2;
+  $("asidedone").onclick = () => keptApart(preview, "yes");
   const asideIds = cards.map(card => card.card_id);
   const rows = [];
-  cards.slice(0, 80).forEach((card, index) => {
+  preview.forEach((card, index) => {
     if (!index || loadOf(card) !== loadOf(cards[index - 1]))
       rows.push(h("div", { className: "asideload" }, `${card.batch} \u00b7 scanned ${scannedAt(card)} \u00b7 ${card.load_size} ${card.load_size === 1 ? "card" : "cards"}`));
     rows.push(h("div", { className: "asiderow" },
@@ -105,18 +120,18 @@ function renderAside() {
         h("small", {}, [[card.year, nice(card.brand)].filter(Boolean).join(" "), card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
       h("button", { className: "small", onclick: () => keptApart([card], "yes") }, "Done")));
   });
-  if (cards.length > 80) rows.push(h("div", { className: "asideload" }, `and ${cards.length - 80} more: see "To set aside" under Cards`));
-  $("asidelist").replaceChildren(...rows);
+  stackList("aside", cards, rows);
 }
 
 // The closer-look list: the cards that grading could pay for and whose scans have not shown enough, the one
 // that could earn most first, each with its box and its place in its stack so that it can be pulled
 function renderCloser() {
-  const cards = (state.cards || []).filter(closerLook).sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
+  const cards = (state.cards || []).filter(card => !isRescan(card) && closerLook(card)).sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
   $("closer").hidden = !cards.length;
-  $("closercount").textContent = cards.length + (cards.length === 1 ? " card" : " cards");
+  $("closercount").textContent = cardsOf(cards.length);
+  if (!$("closer").open || !cards.length) { $("closerlist").replaceChildren(); return; }
   const ids = cards.map(card => card.card_id);
-  const rows = cards.slice(0, 60).map(card => h("div", { className: "asiderow" },
+  const rows = cards.slice(0, STACK_PREVIEW).map(card => h("div", { className: "asiderow" },
     h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),
     h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
     h("div", {},
@@ -126,8 +141,7 @@ function renderCloser() {
         card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
     h("div", { className: "gain" }, "+" + moneyShort(couldEarn(card)),
       h("small", {}, worthGrading(card) ? `as a PSA ${card.judged_grade}` : `only as a PSA ${card.long_grade}`))));
-  if (cards.length > 60) rows.push(h("div", { className: "asideload" }, `and ${cards.length - 60} more: see "Closer look" under Cards`));
-  $("closerlist").replaceChildren(...rows);
+  stackList("closer", cards, rows);
 }
 
 // An upload can share a box (and even a timestamp) with other imports. Use its own receipt.
@@ -155,8 +169,7 @@ function renderLastLoad() {
   $("lastinfo").textContent = [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,
     unread ? `${unread} not read yet` : `${count(card => card.card_code)} identified`, look && `${look} to look at`].filter(Boolean).join(" \u00b7 ");
   const lastIds = cards.map(card => card.card_id);
-  $("lastgrid").replaceChildren(...cards.slice(0, 18).map(card => tile(card, lastIds, false)));
-  $("lastall").textContent = cards.length > 18 ? `See all ${cards.length} in Cards` : "Open in Cards";
+  $("lastgrid").replaceChildren(...recentPhotos(cards, lastIds));
   $("lastall").onclick = () => openAdded(lastIds, false);
 }
 
@@ -173,54 +186,6 @@ async function keptApart(cards, value) {
     }
   } catch (error) { toast(error.message); }
   finally { $("asidedone").disabled = false; }
-}
-
-// ---- Sets tab ----
-function renderSets() {
-  const title = set => `${set.year} ${set.brand.toLowerCase().replace(/(^|[\s-])[a-z]/g, letter => letter.toUpperCase())}`;
-  $("sets").replaceChildren(...(state.sets || []).map(set => {
-    const name = title(set);
-    const doubles = Object.entries(set.doubles || {});
-    const extraCopies = doubles.reduce((sum, [, count]) => sum + (count - 1), 0);
-    const show = h("button", { onclick: () => showCards("", "", "", undefined, { year: set.year, brand: set.brand, name }) }, "Show my cards of this set");
-    if (set.cards === "") return h("section", { className: "panel setrow" },
-      h("div", { className: "name" }, h("b", {}, name), h("span", { className: "have" }, `${set.have} different ${set.have === 1 ? "card" : "cards"}`)),
-      h("p", { style: "margin-top:8px" }, `${set.copies} ${set.copies === 1 ? "card" : "cards"} in all`
-        + (extraCopies ? ` (${extraCopies} extra ${extraCopies === 1 ? "copy" : "copies"})` : "")
-        + ". There is no checklist for this set yet, so what is missing is not known."),
-      h("div", { className: "actions" }, show));
-    const pct = set.cards > 0 ? 100 * set.have / set.cards : 0;
-    const actions = [h("button", { className: "primary", onclick: () => showMissing(set, name) }, "What is missing"), show];
-    if (set.unknown.length) actions.push(h("button", { onclick: () => showCards("", "", "", undefined, {
-      year: set.year, brand: set.brand, name, ids: new Set(set.unknown), label: `${name} \u2014 unknown numbers`
-    }) }, `Check ${set.unknown.length} unknown #`));
-    if (doubles.length) actions.push(h("button", { onclick: () => showCards("", "", "", undefined, {
-      year: set.year, brand: set.brand, name, numbers: new Set(doubles.map(([num]) => numberKey(num))), label: `${name} \u2014 extra copies`
-    }) }, `Show ${doubles.length} doubled #`));
-    return h("section", { className: "panel setrow" },
-      h("div", { className: "name" }, h("b", {}, name), h("span", { className: "have" }, `${set.have} of ${set.cards} \u00b7 ${set.have ? Math.max(1, Math.floor(pct)) : 0}%`)),
-      h("div", { className: "bar" }, h("i", { style: `width:${pct}%` })),
-      h("div", { className: "muted" }, [`${set.missing.length} missing`, extraCopies > 0 && `${extraCopies} extra ${extraCopies === 1 ? "copy" : "copies"}`, `worth about ${money(set.value)}`,
-        set.unknown.length && `${set.unknown.length} with a number not in the set`].filter(Boolean).join(" \u00b7 ")),
-      h("div", { className: "actions" }, actions));
-  }));
-  if (!(state.sets || []).length) $("sets").replaceChildren(state.cards.length
-    ? libraryPrompt("No sets identified yet", "Open a card and enter its year, maker and number. A checklist lets you see what’s missing.",
-      "Review cards", () => showCards(""))
-    : libraryPrompt("Track your sets", "Add and identify cards to see which sets you’ve started and what’s still missing."));
-}
-function showMissing(set, name) {
-  $("missingtitle").textContent = `${name}: ${set.missing.length} of ${set.cards} cards are missing`;
-  $("missinglist").textContent = set.missing.map(card => `#${card.card_number}  ${card.player}`).join("\n") || "Nothing: the set is complete.";
-  $("missingcopy").onclick = () => navigator.clipboard.writeText($("missinglist").textContent).then(() => toast("Copied"), () => toast("Could not copy"));
-  $("missingsave").onclick = () => {
-    const csvCell = text => '"' + String(text ?? "").replaceAll('"', '""') + '"';
-    const file = new Blob(["card_number,player\n" + set.missing.map(card => `${csvCell(card.card_number)},${csvCell(card.player)}`).join("\n") + "\n"], { type: "text/csv" });
-    const slug = `${set.year}-${set.brand}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");
-    const link = h("a", { href: URL.createObjectURL(file), download: `missing-${slug}.csv` });
-    link.click(); URL.revokeObjectURL(link.href);
-  };
-  $("missing").showModal();
 }
 
 // ---- Cards gallery, table view & multi-select ----
@@ -357,10 +322,6 @@ function renderFilterChips(pool) {
   FILTER_CHIPS.forEach((chip, i) => buttons[i] && buttons[i].setAttribute("aria-pressed", String(active === chip.key)));
 }
 
-// Keep these in sync with pricedb.card_key and GuideSet so set totals match their drill-downs.
-const makerKey = value => (value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-const numberKey = value => String(value || "").trim().replace(/^#+/, "").toUpperCase();
-
 function renderGrid() {
   const words = $("search").value.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
   const batch = $("fbatch").value, filter = $("filter").value;
@@ -443,7 +404,11 @@ function renderGrid() {
   const totalPool = (state.cards || []).filter(card => filter === "rescans" ? isRescan(card) : !isRescan(card)).length;
   const unit = filter === "rescans" ? (totalPool === 1 ? "rescan" : "rescans") : (totalPool === 1 ? "card" : "cards");
   const value = view.reduce((sum, card) => sum + worth(card), 0);
-  $("count").textContent = (view.length === totalPool ? `${totalPool} ${unit}` : `${view.length} of ${totalPool} ${unit}`) + (value ? ` \u00b7 ${money(value)}` : "");
+  const count = view.length.toLocaleString(), total = totalPool.toLocaleString();
+  const matches = view.length === totalPool ? count + " " + unit : count + " of " + total + " " + unit;
+  $("count").textContent = view.length > shown
+    ? "Showing " + shown.toLocaleString() + " of " + cardsOf(view.length) + (value ? " · " + money(value) : "")
+    : matches + (value ? " · " + money(value) : "");
 
   // the cards that are marked to be sent in, of every box: what they cost and what they come back as
   const sub = state.submission || { cards: 0 };
@@ -483,7 +448,9 @@ function renderGrid() {
     $("grid").replaceChildren(...slice.map(card => tile(card, viewIds, true)));
   }
 
-  $("more").style.display = view.length > shown ? "inline-flex" : "none";
+  const more = view.length - shown;
+  $("more").hidden = more <= 0;
+  if (more > 0) $("more").textContent = "Show " + Math.min(PAGE, more) + " more · " + more.toLocaleString() + " left";
   $("empty").hidden = view.length > 0;
   if (!view.length) {
     const hints = {

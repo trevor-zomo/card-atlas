@@ -1,14 +1,4 @@
 /* Home */
-/* The idle queue stays available below Home's main action. Active scans and failures stay on top. */
-body:has(#view-home:not([hidden]) .home-work) main { display:flex; flex-direction:column; }
-body:has(#view-home:not([hidden]) .home-work) #activity:has(> .idle-queue:only-child) {
-  order:2; width:100%; max-width:1160px; margin:20px auto 0;
-}
-body:has(#view-home:not([hidden]) .home-work) .idle-queue {
-  background:var(--panel); border-color:var(--line); box-shadow:var(--shadow-sm);
-}
-body:has(#view-home:not([hidden]) .home-work) .idle-queue .primary { background:var(--accent-soft); color:var(--accent); }
-body:has(#view-home:not([hidden]) .home-work) #activity { width:100%; }
 .library-strip, .library-name, .history-link, .history-link span, .box-progress > div,
 .task-row, .continue-links, .repair-controls, .change-top, .change-tabs, .repair-nav, .repair-heading {
   display:flex; align-items:center; gap:8px;
@@ -152,9 +142,6 @@ button.repair-face { cursor:zoom-in; }
   .proposed.exchange { grid-template-columns:minmax(0,1fr); }
 }
 @media (max-width:720px) {
-  body:has(#view-home:not([hidden]) .home-work) #stats { display:none; }
-  body:has(#view-home:not([hidden]) .home-work) #summary { display:inline; }
-  body:has(#view-home:not([hidden]) .home-work) #top { grid-template-columns:minmax(0,1fr) 0; }
   .neighbor-grid { grid-template-columns:minmax(0,1fr); }
   .library-strip { margin-bottom:0; gap:4px; }
   .history-link { margin-left:auto; }
