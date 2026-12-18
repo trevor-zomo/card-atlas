@@ -123,11 +123,20 @@ public struct RepairItem: Codable, Sendable, Equatable, Identifiable {
 public struct RepairScan: Decodable, Sendable, Identifiable {
     public var id: String { cardID }
     public let cardID, version, frontName, backName, number, warning: String
+    public let frontFile, backFile, imageRevision: String?
+
+    /// An explicit empty path means this face is missing. Only earlier servers omit the paths.
+    public func path(_ side: RepairSide, fallback: Card?) -> String {
+        if side == .front { return frontFile ?? fallback?.frontFile ?? "" }
+        return backFile ?? fallback?.backFile ?? ""
+    }
+
     public let place, total, frontRotation, backRotation: Int
     public let manual: Bool
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", version, number, manual, warning, place, total
         case frontName = "front_name", backName = "back_name"
+        case frontFile = "front_file", backFile = "back_file", imageRevision = "image_revision"
         case frontRotation = "front_rotation", backRotation = "back_rotation"
     }
 }

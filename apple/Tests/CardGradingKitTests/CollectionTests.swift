@@ -84,16 +84,47 @@ struct CollectionTests {
         #expect(legacy.cards.first?.editVersion == nil)
     }
 
+    @Test("Pair verification merges the typed identity with the reading and keeps unrelated edits")
+    func draftDuringReview() {
+        var initial = Card(cardId: "A")
+        initial.editVersion = "v1"
+        var draft = CardEditDraft(initial)
+        draft.values.note = "My binder"
+        #expect(!draft.needsPairReview)
+        draft.values.player = " ELLIS "
+        draft.values.pricePsa7 = "18"
+        let fields = IdentityFields(year: "1971", brand: "TOPPS", number: "12", player: "Typo")
+        #expect(draft.needsPairReview && draft.identity(over: fields)?.player == "ELLIS")
+        #expect(draft.identity(over: fields)?.number == "12")
+        var saved = initial
+        saved.player = "ELLIS"
+        saved.priceUngraded = "3.25"
+        saved.editVersion = "v2"
+        let needsComparison = draft.confirmed(saved)
+        #expect(!needsComparison)
+        #expect(draft.card.editVersion == "v2" && draft.values.priceUngraded == "3.25")
+        #expect(!draft.needsPairReview && draft.edits.map(\.id) == ["note", "price_psa7"])
+        saved.note = "Other device"
+        let changed = draft.confirmed(saved)
+        #expect(changed)
+        #expect(draft.values.note == "My binder" && draft.card.note == "Other device")
+    }
+
     @Test("Exchange and replacement use the same pairs in the preview and on-device read")
     func proposedScans() throws {
-        func scan(_ id: String) throws -> RepairScan {
+        func scan(_ id: String, paths: String = "") throws -> RepairScan {
             let json = """
-            {"card_id":"\(id)","version":"v","place":1,"total":3,"manual":false,"warning":"",
+            {"card_id":"\(id)",\(paths)"version":"v","place":1,"total":3,"manual":false,"warning":"",
              "front_name":"","back_name":"","number":"","front_rotation":0,"back_rotation":180}
             """
             return try JSONDecoder().decode(RepairScan.self, from: Data(json.utf8))
         }
-        let a = try scan("A"), b = try scan("B")
+        let a = try scan("A", paths: #""front_file":"","back_file":"new.jpg","image_revision":"r2","#)
+        let b = try scan("B")
+        let stale = Card(cardId: "A", frontFile: "old.jpg")
+        #expect(a.path(.back, fallback: stale) == "new.jpg" && a.imageRevision == "r2")
+        #expect(a.path(.front, fallback: stale).isEmpty)
+        #expect(b.path(.back, fallback: Card(cardId: "B", backFile: "legacy.jpg")) == "legacy.jpg")
         for side in RepairSide.allCases {
             let other: RepairSide = side == .front ? .back : .front
             let swap = RepairRequest(card: a, side: side, source: .exchange(b))

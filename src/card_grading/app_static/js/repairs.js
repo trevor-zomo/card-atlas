@@ -144,9 +144,15 @@ function repairList() {
   list();
 }
 
+// A current repair version must always be displayed with the faces that produced it.
+function repairImages(entry) {
+  if (entry.front_file === undefined) return centerCards().get(entry.card_id); // Older servers.
+  return {...entry, image_revision: entry.image_revision || entry.version};
+}
+
 function repairFace(entry, side, options = {}) {
   const {source = entry, replacement = "", compact = false, proposed = false} = options;
-  const card = centerCards().get(source.card_id), angle = replacement ? 0 : source[side + "_rotation"] || 0;
+  const card = repairImages(source), angle = replacement ? 0 : source[side + "_rotation"] || 0;
   const label = nice(side), title = label + " · " + entry.card_id;
   const name = replacement ? "New photo" : nice(source[side + "_name"]);
   const src = replacement || (card?.[side + "_file"] && imageUrl(card,side,compact ? 260 : 960));
@@ -227,12 +233,11 @@ async function showRepair(cardId, around = "") {
           data.next && centerButton("Later", () => showRepair(cardId, data.next))));
       repairBody.append(header, centerText("Compare names and numbers with both physical cards. Tap any image to enlarge it."));
       const grid = h("div", {className:"neighbor-grid"});
-      const cards = centerCards();
       for (const other of data.neighbors) {
         const actions = h("div", {className:"repair-controls"});
         for (const side of ["front","back"]) {
           const change = centerButton("Exchange " + side + "s", () => previewRepair(entry, side, other));
-          change.disabled = !cards.get(cardId)?.[side + "_file"] || !cards.get(other.card_id)?.[side + "_file"];
+          change.disabled = !repairImages(entry)?.[side + "_file"] || !repairImages(other)?.[side + "_file"];
           actions.append(change);
         }
         grid.append(h("section", {className:"neighbor"}, h("strong", {}, other.card_id + " · " + other.place),

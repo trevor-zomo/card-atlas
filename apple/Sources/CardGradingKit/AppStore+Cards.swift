@@ -195,7 +195,7 @@ extension AppStore {
             return true
         } catch {
             guard source == collectionSource else { return false }
-            if case APIError.httpError(409, _) = error {
+            if case let APIError.httpError(status, _) = error, status == 409 || status == 422 {
                 await refresh()
                 guard source == collectionSource else { return false }
             }

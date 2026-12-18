@@ -210,8 +210,7 @@ struct ScanRepairView: View {
     }
 
     private func hasPhoto(_ scan: RepairScan, _ side: RepairSide) -> Bool {
-        guard let card = store.card(withId: scan.id) else { return false }
-        return !(side == .front ? card.frontFile : card.backFile).isEmpty
+        !scan.path(side, fallback: store.card(withId: scan.id)).isEmpty
     }
 
     @ViewBuilder private func preview(_ proposal: Proposal) -> some View {
@@ -306,13 +305,15 @@ struct ScanRepairView: View {
     private func load(_ id: String, around: String? = nil) async {
         guard id == focus else { return }
         guard let client = store.client else { error = "Reconnect to load the scans."; return }
+        let source = store.collectionSource
         generation += 1
         let ticket = generation
         loading = true
         defer { if ticket == generation { loading = false } }
         do {
             let data = try await client.repairDetail(id, around: around)
-            guard !Task.isCancelled, ticket == generation else { return }
+            if data.card.frontFile == nil { await store.refresh() }
+            guard !Task.isCancelled, ticket == generation, source == store.collectionSource else { return }
             detail = data
             error = nil
         } catch {
@@ -395,8 +396,7 @@ private struct RepairFaceView: View {
     var highlighted = false
     @State private var zoom = false
     private var path: String {
-        guard let card = store.card(withId: scan.id) else { return "" }
-        return side == .front ? card.frontFile : card.backFile
+        scan.path(side, fallback: store.card(withId: scan.id))
     }
     private var angle: Int { photo == nil ? (side == .front ? scan.frontRotation : scan.backRotation) : 0 }
     private var label: String { side == .front ? "Front" : "Back" }
@@ -435,7 +435,7 @@ private struct RepairFaceView: View {
                 #endif
             } else {
                 ZoomableImageSheet(relativePath: path, title: "\(label) · \(scan.id)",
-                    version: store.imageVersions[scan.id] ?? 0, geometry: nil, initialShowOverlay: false, rotation: angle)
+                    version: 1, geometry: nil, initialShowOverlay: false, rotation: angle)
             }
         }
     }
@@ -450,7 +450,8 @@ private struct RepairFaceView: View {
         } else if path.isEmpty {
             Text("No \(side.rawValue)").font(.note).foregroundStyle(AppColors.muted)
         } else {
-            CachedCardImage(relativePath: path, width: height < 180 ? 360 : 960, version: store.imageVersions[scan.id] ?? 0)
+            CachedCardImage(relativePath: path, width: height < 180 ? 360 : 960, version: 1)
+                .id(scan.version)
         }
     }
 }

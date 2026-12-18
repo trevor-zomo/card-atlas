@@ -106,6 +106,7 @@ SIDE_CLEAR_MARGIN = 0.75
 # what the catalogue's ``sides`` column says: the sides were told apart from the images, or by you
 SIDES_COLUMN = "sides"
 SIDES_CHECKED, SIDES_BY_HAND = "checked", "by hand"
+MISSING_PAGE = "a page of this feeder load is missing"
 # what the catalogue's ``card_size`` column says: the name of the card's size ("standard", "mini": see
 # ``scans.CARD_SIZES_INCHES``), or nothing when its image does not tell. The same card in another
 # size is a card of another set
@@ -1199,13 +1200,16 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 elif note:
                     notes.append(f"{side}: {note}")
             if mispaired is not None and index >= mispaired:
-                notes.append("a page of this feeder load is missing: from this card on, the front and the back "
+                notes.append(f"{MISSING_PAGE}: from this card on, the front and the back "
                              "may be of different cards")
             # a card whose leading edge the scan may not show is no card to look at: it is read like any other
             row["status"] = STATUS_REVIEW if notes else STATUS_OK
             row["note"] = "; ".join([*notes, *([NOTE_CUT_OFF] if cut_off else [])])
             row[SIDES_COLUMN] = SIDES_CHECKED
-            if issues := checks.get(index + 1):
+            issues = checks.get(index + 1) or []
+            if mispaired is not None and index >= mispaired and not any(w["code"] == "pair" for w in issues):
+                issues = [*issues, {"code": "pair", "side": ""}]
+            if issues:
                 row["capture_checks"] = json.dumps([{"code": w["code"], "side": w["side"]} for w in issues])
                 if any(w["code"] == "pair" for w in issues):
                     row["identify_note"] = "Check that both scans belong to the same card before identifying it."

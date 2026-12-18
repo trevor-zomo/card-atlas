@@ -156,6 +156,7 @@ async function showIdentity(preferred = "") {
   try {
     const data = await api("/api/identities?card_id=" + encodeURIComponent(item.card_id));
     if (serial !== idReview.serial || !identityDialog.open) return;
+    if (data.version !== item.version) throw new Error("The card changed. Reload to see both current scans.");
     idReview.data = data;
     renderIdentity(card, data);
   } catch (error) {
@@ -316,6 +317,8 @@ async function identityDecision(action, fields) {
       checked_pair:action === "confirm" && data.check_pair && idReview.checkedPair || undefined,
       fields:fields && Object.fromEntries(identityFields.map(k => [k,fields[k]]))});
     saved = true;
+    if (action === "confirm") clearIdentityDraft(data.card_id);
+    refreshPending = true;
     await refresh();
     if (turn !== idReview.serial || !identityDialog.open) return;
     const message = action === "confirm" ? nice(fields.player) + " confirmed" +

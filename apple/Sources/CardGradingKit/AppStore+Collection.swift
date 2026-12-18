@@ -107,8 +107,7 @@ extension AppStore {
         for scan in request.scans where !scan.manual {
             func data(for side: RepairSide) async throws -> Data? {
                 if let original = request.original(for: scan, side: side) {
-                    guard let card = card(withId: original.id) else { throw URLError(.resourceUnavailable) }
-                    let path = side == .front ? card.frontFile : card.backFile
+                    let path = original.path(side, fallback: card(withId: original.id))
                     guard !path.isEmpty else { return nil }
                     let bytes = try await client.fetchImageData(relativePath: path, width: 1600).data
                     guard let bytes, !bytes.isEmpty else { throw URLError(.cannotDecodeContentData) }

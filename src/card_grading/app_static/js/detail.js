@@ -859,6 +859,9 @@ function fillDetail(fields) {
   $("facts").replaceChildren(...facts.filter(Boolean).map(text => h("span", { className: "badge" }, text)));
 
   $("notices").replaceChildren(
+    pairForCard(card.card_id) ? h("div", {className:"notice warn"},
+      "The front and back may belong to different cards. ",
+      h("button", {type:"button", className:"small", onclick:() => reviewDraft(card.card_id)}, "Review both scans")) : "",
     card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + card.set_aside + " ",
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
     (card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
@@ -997,6 +1000,33 @@ function editValue(card, field) {
   return edits?.pending.findLast(change => field in change)?.[field] ?? edits?.failed[field]?.value ??
     card[field] ?? (field === "status" ? "ok" : "");
 }
+const pairForCard = id => identityQueue().items.find(item => item.card_id === id && item.check_pair);
+const needsIdentityCheck = (id, changes) => [...identityFields, "team", "player_position"]
+  .some(field => field in changes) && pairForCard(id);
+
+async function reviewDraft(cardId) {
+  const item = pairForCard(cardId);
+  if (!item) return;
+  await openIdentities(item.status === "later" ? "later" : "pairs", cardId);
+  const data = idReview.data;
+  if (data?.card_id !== cardId || !identityDialog.open) return;
+  const drafts = cardEdits.get(cardId)?.failed || {};
+  const changes = identityFields.filter(key => drafts[key]);
+  if (changes.length) {
+    const fields = {...data.fields};
+    for (const key of changes) fields[key] = drafts[key].value;
+    editIdentity(fields);
+  }
+}
+
+function clearIdentityDraft(cardId) {
+  const edits = cardEdits.get(cardId);
+  if (!edits) return;
+  for (const key of identityFields) delete edits.failed[key];
+  if (!edits.pending.length && !Object.keys(edits.failed).length) cardEdits.delete(cardId);
+  showEditStatus(cardId, "Confirmed");
+}
+
 function showEditStatus(cardId, status = "") {
   if (selected !== cardId) return;
   const edits = cardEdits.get(cardId), failed = edits?.failed || {};
@@ -1016,11 +1046,13 @@ function showEditStatus(cardId, status = "") {
   $("edit-error").textContent = saved.length ?
     "This card changed while you were editing.\n" + saved.join("\n") :
     issue?.message || "";
-  $("retry-edits").textContent = saved.length ? "Apply my edits" : "Retry";
+  $("retry-edits").textContent = needsIdentityCheck(cardId, failed) ? "Review both scans" : saved.length ? "Apply my edits" : "Retry";
   $("discard-edits").textContent = saved.length ? "Keep saved values" : "Discard unsaved edits";
 }
 $("retry-edits").onclick = () => {
-  for (const [field, edit] of Object.entries(cardEdits.get(selected)?.failed || {})) save({[field]: edit.value});
+  const failed = cardEdits.get(selected)?.failed || {};
+  if (needsIdentityCheck(selected, failed)) return reviewDraft(selected);
+  for (const [field, edit] of Object.entries(failed)) save({[field]: edit.value});
 };
 $("discard-edits").onclick = () => {
   const edits = cardEdits.get(selected);
@@ -1036,6 +1068,12 @@ async function save(changes, version) {
   if (!edits.pending.length) edits.version = version ?? current()?.edit_version;
   cardEdits.set(cardId, edits);
   for (const field of Object.keys(changes)) delete edits.failed[field];
+  if (needsIdentityCheck(cardId, changes)) {
+    const message = "Your draft is here. Check the front and back before saving the identity.";
+    for (const [field, value] of Object.entries(changes)) edits.failed[field] = {value, message, version:edits.version};
+    showEditStatus(cardId);
+    return;
+  }
   edits.pending.push(changes);
   showEditStatus(cardId);
   if (edits.pending.length > 1) return;
@@ -1060,7 +1098,7 @@ async function save(changes, version) {
         if (!edits.pending.slice(1).some(later => field in later))
           edits.failed[field] = {value, message, version:edits.version};
       }
-      if (error.status === 409) updateLibrary = true;
+      if (error.status === 409 || error.status === 422) updateLibrary = true;
       if (error.status !== 409 || selected !== cardId) toast(message);
     }
     edits.pending.shift();

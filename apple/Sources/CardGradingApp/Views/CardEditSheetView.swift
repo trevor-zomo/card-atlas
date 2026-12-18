@@ -71,50 +71,19 @@ struct EditCardDetailsSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    // A refresh can replace the parent's Card while this editor is open. Compare and save
-    // against the exact version used to populate the form, including all price fields.
-    @State private var card: Card
+    @State private var draft: CardEditDraft
     @State private var saveProblem: String?
     @State private var conflict: Card?
-
-    @State private var player: String
-    @State private var year: String
-    @State private var cardNumber: String
-    @State private var brand: String
-    @State private var team: String
-    @State private var playerPosition: String
-    @State private var status: String
-    @State private var note: String
-    @State private var priceUngraded: String
-    @State private var pricePsa6: String
-    @State private var pricePsa7: String
-    @State private var pricePsa8: String
-    @State private var pricePsa9: String
-    @State private var pricePsa10: String
-    @State private var value: String
-    @State private var rarity: String
-    @State private var category: String
-    @State private var isSaving: Bool = false
+    @State private var review: IdentityItem?
+    @State private var isSaving = false
 
     init(card: Card) {
-        _card = State(initialValue: card)
-        _player = State(initialValue: card.player)
-        _year = State(initialValue: card.year)
-        _cardNumber = State(initialValue: card.cardNumber)
-        _brand = State(initialValue: card.brand)
-        _team = State(initialValue: card.team)
-        _playerPosition = State(initialValue: card.playerPosition)
-        _status = State(initialValue: card.status.isEmpty ? "ok" : card.status)
-        _note = State(initialValue: card.note)
-        _priceUngraded = State(initialValue: card.priceUngraded)
-        _pricePsa6 = State(initialValue: card.pricePsa6)
-        _pricePsa7 = State(initialValue: card.pricePsa7)
-        _pricePsa8 = State(initialValue: card.pricePsa8)
-        _pricePsa9 = State(initialValue: card.pricePsa9)
-        _pricePsa10 = State(initialValue: card.pricePsa10)
-        _value = State(initialValue: card.value)
-        _rarity = State(initialValue: card.rarity)
-        _category = State(initialValue: card.category)
+        _draft = State(initialValue: CardEditDraft(card))
+    }
+
+    private var card: Card { draft.card }
+    private var pair: IdentityItem? {
+        store.state.identityQueue?.items.first { $0.cardID == card.id && $0.checkPair == true }
     }
 
     var body: some View {
@@ -126,6 +95,21 @@ struct EditCardDetailsSheet: View {
             }
         }
         .interactiveDismissDisabled(isSaving)
+        .sheet(item: $review) { item in
+            IdentityReviewView(cardID: item.cardID, draft: draft) { fields in
+                var latest = store.card(withId: card.id) ?? card
+                if !store.connectionStatus.isOnline || pair != nil {
+                    // The write succeeded but the snapshot still needs to catch up.
+                    // Retain its old version so a further edit must pass conflict checking.
+                    latest.year = fields.year
+                    latest.brand = fields.brand
+                    latest.cardNumber = fields.number
+                    latest.player = fields.player
+                }
+                conflict = draft.confirmed(latest) ? latest : nil
+                saveProblem = nil
+            }
+        }
         .onChange(of: store.collectionSource) { _, _ in dismiss() }
         #if os(macOS)
         .frame(minWidth: 500, idealWidth: 560, minHeight: 560, idealHeight: 680)
@@ -134,35 +118,41 @@ struct EditCardDetailsSheet: View {
 
     private var editor: some View {
         Form {
+            if let pair {
+                Section {
+                    Text("The front and back may belong to different cards. Check both before saving the identity.")
+                    Button("Review both scans") { review = pair }.disabled(!store.connectionStatus.isOnline)
+                }
+            }
             Section("What the card is") {
-                TextField("Player", text: $player)
-                TextField("Year", text: $year)
-                TextField("Card number", text: $cardNumber)
-                TextField("Maker", text: $brand)
-                TextField("Team", text: $team)
-                TextField("Position", text: $playerPosition)
-                Picker("Scan", selection: $status) {
+                TextField("Player", text: $draft.values.player)
+                TextField("Year", text: $draft.values.year)
+                TextField("Card number", text: $draft.values.cardNumber)
+                TextField("Maker", text: $draft.values.brand)
+                TextField("Team", text: $draft.values.team)
+                TextField("Position", text: $draft.values.playerPosition)
+                Picker("Scan", selection: $draft.values.status) {
                     Text("OK").tag("ok")
                     Text("Needs a look").tag("needs_review")
                 }
             }
 
             Section("Prices ($)") {
-                priceRow("Ungraded", text: $priceUngraded)
-                priceRow("PSA 6", text: $pricePsa6)
-                priceRow("PSA 7", text: $pricePsa7)
-                priceRow("PSA 8", text: $pricePsa8)
-                priceRow("PSA 9", text: $pricePsa9)
-                priceRow("PSA 10", text: $pricePsa10)
-                priceRow("My own value", text: $value)
+                priceRow("Ungraded", text: $draft.values.priceUngraded)
+                priceRow("PSA 6", text: $draft.values.pricePsa6)
+                priceRow("PSA 7", text: $draft.values.pricePsa7)
+                priceRow("PSA 8", text: $draft.values.pricePsa8)
+                priceRow("PSA 9", text: $draft.values.pricePsa9)
+                priceRow("PSA 10", text: $draft.values.pricePsa10)
+                priceRow("My own value", text: $draft.values.value)
             }
 
             Section("Labels and notes") {
                 HStack {
-                    TextField("Rarity", text: $rarity)
+                    TextField("Rarity", text: $draft.values.rarity)
                     Menu {
                         ForEach(store.availableRarities, id: \.self) { option in
-                            Button(option) { rarity = option }
+                            Button(option) { draft.values.rarity = option }
                         }
                     } label: {
                         Image(systemName: "chevron.down.circle")
@@ -171,10 +161,10 @@ struct EditCardDetailsSheet: View {
                 }
 
                 HStack {
-                    TextField("Category", text: $category)
+                    TextField("Category", text: $draft.values.category)
                     Menu {
                         ForEach(store.availableCategories, id: \.self) { option in
-                            Button(option) { category = option }
+                            Button(option) { draft.values.category = option }
                         }
                     } label: {
                         Image(systemName: "chevron.down.circle")
@@ -182,7 +172,7 @@ struct EditCardDetailsSheet: View {
                     }
                 }
 
-                TextField("Notes", text: $note, axis: .vertical)
+                TextField("Notes", text: $draft.values.note, axis: .vertical)
                     .lineLimit(3 ... 6)
             }
         }
@@ -205,7 +195,7 @@ struct EditCardDetailsSheet: View {
                 Button("Cancel") { dismiss() }.disabled(isSaving)
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button(isSaving ? "Saving..." : "Save") {
+                Button(isSaving ? "Saving…" : pair != nil && draft.needsPairReview ? "Review scans" : "Save") {
                     Task { await saveChanges() }
                 }
                 .disabled(isSaving || !store.connectionStatus.isOnline)
@@ -226,47 +216,6 @@ struct EditCardDetailsSheet: View {
         }
     }
 
-    private struct Edit: Identifiable {
-        let id, label, draft: String
-        let path: KeyPath<Card, String>
-
-        func display(_ text: String) -> String {
-            if text.isEmpty { return "—" }
-            if id.hasPrefix("price_") || id == "value", let amount = Double(text) { return CardLogic.formatMoney(amount) }
-            if ["player", "team", "brand"].contains(id) { return CardLogic.nice(text) }
-            return text
-        }
-    }
-
-    // Always compute the patch relative to the card that populated the form. Retrying
-    // with a newer version must never write over fields the collector didn't touch.
-    private var edits: [Edit] {
-        let fields: [(String, String, String, KeyPath<Card, String>)] = [
-            ("player", "Player", player, \.player),
-            ("year", "Year", year, \.year),
-            ("card_number", "Card number", cardNumber, \.cardNumber),
-            ("brand", "Maker", brand, \.brand),
-            ("team", "Team", team, \.team),
-            ("player_position", "Position", playerPosition, \.playerPosition),
-            ("status", "Scan", status, \.status),
-            ("note", "Notes", note, \.note),
-            ("price_ungraded", "Ungraded", priceUngraded, \.priceUngraded),
-            ("price_psa6", "PSA 6", pricePsa6, \.pricePsa6),
-            ("price_psa7", "PSA 7", pricePsa7, \.pricePsa7),
-            ("price_psa8", "PSA 8", pricePsa8, \.pricePsa8),
-            ("price_psa9", "PSA 9", pricePsa9, \.pricePsa9),
-            ("price_psa10", "PSA 10", pricePsa10, \.pricePsa10),
-            ("value", "My own value", value, \.value),
-            ("rarity", "Rarity", rarity, \.rarity),
-            ("category", "Category", category, \.category),
-        ]
-        return fields.compactMap { key, label, text, path in
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let original = key == "status" && card.status.isEmpty ? "ok" : card[keyPath: path]
-            return trimmed == original ? nil : Edit(id: key, label: label, draft: trimmed, path: path)
-        }
-    }
-
     private func compareChanges(with current: Card) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -274,7 +223,7 @@ struct EditCardDetailsSheet: View {
                 Text(CardLogic.displayTitle(current) + " · " + current.cardId)
                     .font(.reading).foregroundStyle(AppColors.muted)
                 if let saveProblem { NoticeBanner(text: saveProblem, tone: .alert) }
-                ForEach(edits) { edit in
+                ForEach(draft.edits) { edit in
                     SectionCard(spacing: 8) {
                         Text(edit.label).font(.heading)
                         LabeledContent("Saved", value: edit.display(current[keyPath: edit.path]))
@@ -298,7 +247,11 @@ struct EditCardDetailsSheet: View {
 
     private func saveChanges(comparing latest: Card? = nil) async {
         guard !isSaving else { return }
-        let diff = Dictionary(uniqueKeysWithValues: edits.map { ($0.id, $0.draft) })
+        if let pair, draft.needsPairReview {
+            review = pair
+            return
+        }
+        let diff = Dictionary(uniqueKeysWithValues: draft.edits.map { ($0.id, $0.draft) })
         guard !diff.isEmpty else {
             dismiss()
             return

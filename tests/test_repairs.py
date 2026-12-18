@@ -437,6 +437,11 @@ def test_staging_does_not_remove_a_capture_pair_warning(library):
     detail = identity_review.detail(api, A)
     assert detail["check_pair"] and detail["status"] == "review"
     assert [i["code"] for i in repairs.detail(api, A)["issues"]].count("pair") == 1
+    before = rows(api)[A]
+    for draft in (ROSE, {"player": "PETE ROSE"}, {"team": "REDS"}):
+        with pytest.raises(app.ApiError, match="Check both scans"):
+            api.update_card(A, draft)
+        assert rows(api)[A] == before
     confirm = dict(action="confirm", card_id=A, version=detail["version"], fields=ROSE)
     with pytest.raises(app.ApiError, match="Check that"):
         identity_review.decide(api, confirm)
@@ -444,6 +449,45 @@ def test_staging_does_not_remove_a_capture_pair_warning(library):
     assert not rows(api)[A].get("capture_checks")
     activity.undo(api, {"id": res["activity_id"]})
     assert identity_review.detail(api, A)["check_pair"]
+
+
+def test_older_pair_warnings_survive_note_edits_and_remain_reviewable(library):
+    api = library
+    columns, records = app.read_catalogue(api.library)
+    records[2]["note"] = capture.MISSING_PAGE + ": verify both scans"
+    app.write_catalogue(api.library, columns, records)
+    api.update_card(C, {"note": "Top shelf"})
+    assert quality.pair_flagged(rows(api)[C])
+    assert any(i["card_id"] == C and i["check_pair"] for i in api.state()["identity_queue"]["items"])
+    before = rows(api)[C]
+    prices.price_library(api.library, redo=True)
+    assert rows(api)[C] == before
+    with pytest.raises(app.ApiError, match="Check both scans"):
+        api.update_card(C, {"year": "1976"})
+    identity_review.decide(api, dict(action="confirm", card_id=C, checked_pair=True, fields=ROSE,
+                                     version=identity_review.detail(api, C)["version"]))
+    updated = rows(api)[C]
+    assert updated["note"] == "Top shelf" and not quality.pair_flagged(updated)
+    assert updated["price_ungraded"] == "1.99" and updated["price_product"] == prices.BY_HAND
+    assert all(i["card_id"] != C for i in api.state()["identity_queue"]["items"])
+
+
+def test_repair_paths_and_revision_are_frozen_with_the_preview_version(library):
+    api = library
+    columns, records = app.read_catalogue(api.library)
+    path = records[0].pop("back_file")
+    app.write_catalogue(api.library, columns, records)
+    old = repairs.detail(api, A)["card"]
+    assert not old["back_file"]
+    records[0].update(back_file=path, image_revision="replacement")
+    app.write_catalogue(api.library, columns, records)
+    fresh = repairs.detail(api, A)
+    assert fresh["card"]["back_file"] == path
+    assert fresh["card"]["image_revision"] == "replacement"
+    assert fresh["card"]["version"] != old["version"]
+    assert next(c for c in fresh["neighbors"] if c["card_id"] == B)["front_file"] == records[1]["front_file"]
+    with pytest.raises(app.ApiError):
+        repairs.preview(api, options(api, other=None) | {"version": old["version"]})
 
 
 def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatch):

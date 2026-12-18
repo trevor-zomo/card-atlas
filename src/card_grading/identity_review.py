@@ -9,6 +9,7 @@ from http import HTTPStatus
 
 from card_grading import (
     activity,
+    capture,
     capture_quality,
     catalogue,
     duplicates,
@@ -38,14 +39,14 @@ READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_f
 
 
 def _eligible(row: dict) -> bool:
-    return not row.get("card_code") and duplicates.original(row)
+    return duplicates.original(row) and (not row.get("card_code") or capture_quality.pair_flagged(row))
 
 
 def _pair_problem(reading: dict, size: str = "") -> str:
     """A conflict needs an explicit check even if a checklist entry fits one of the scans."""
     if size == "conflict" or reading.get("read_warning") == SIZE_WARNING:
         return SIZE_WARNING
-    if any(i["code"] == "pair" for i in capture_quality.recorded(reading)):
+    if capture_quality.pair_flagged(reading):
         return capture_quality.PAIR
     return match_evidence.face_conflict(reading)
 
@@ -56,7 +57,16 @@ def _warning(reading: dict) -> str:
 
 def _reading(row: dict, record: dict) -> dict:
     # Staging a new text suggestion cannot silently dismiss an earlier pairing warning.
-    return (record.get("reading") or row) | {"capture_checks": row.get("capture_checks") or ""}
+    return (record.get("reading") or row) | {"capture_checks": row.get("capture_checks") or "",
+                                             "note": row.get("note") or ""}
+
+
+def needs_pair_check(library, row: dict) -> bool:
+    """Check before the first field edit, while staged evidence still matches the original row."""
+    if not _eligible(row):
+        return False
+    record = identity_drafts.current(library, row, identity_drafts.records(library))
+    return bool(_pair_problem(_reading(row, record), match_evidence.scan_size(library, row)))
 
 
 def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
@@ -91,7 +101,7 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
             if clue := checklist_conflict(guide, _reading(row, record)):
                 item["pair_hint"] = clue
         items.append(item)
-        if record:
+        if record or item["check_pair"]:
             view.update(unread=False, needs_look=True)
     return {"confirmed": confirmed, "items": items}
 
@@ -340,13 +350,19 @@ def decide(app, options: dict) -> dict:
             code = identify.card_code(*(cleaned[key] for key in CODE_FIELDS))
             if not code:
                 raise ApiError("Enter year, maker, number and player.")
+            keep_prices = row.get("price_product") == prices.BY_HAND and all(
+                row.get(key) == value for key, value in cleaned.items())
             row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
+            if capture.MISSING_PAGE in (row.get("note") or ""):
+                row["note"] = "; ".join(part for part in row["note"].split("; ")
+                                         if not part.startswith(capture.MISSING_PAGE))
             if row.get("capture_checks"):
                 checks = [{"code": i["code"], "side": i["side"]} for i in capture_quality.recorded(row)
                           if i["code"] != "pair"]
                 row["capture_checks"] = json.dumps(checks) if checks else ""
-            prices.forget_prices(row)
-            prices.price_row(row, app.library)
+            if not keep_prices:
+                prices.forget_prices(row)
+                prices.price_row(row, app.library)
             row["alert"] = identify.alert_for(row, identify.load_watchlist(app.library))
             detached = duplicates.mark_same_codes(rows)
             if detached:

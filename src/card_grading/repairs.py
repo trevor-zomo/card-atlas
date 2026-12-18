@@ -42,8 +42,7 @@ def queue(rows, identities):
             continue
         cid = row["card_id"]
         checks = [i for i in capture_quality.recorded(row) if i["code"] != "duplicate"]
-        if cid in conflicts or any(i["code"] == "pair" for i in checks) or "a page of this feeder load" in (
-                row.get("note") or ""):
+        if cid in conflicts or capture_quality.pair_flagged(row):
             kind, reason = "pair", conflicts.get(cid) or "Check both sides"
         elif not row.get("front_file") or not row.get("back_file"):
             kind, reason = "missing", "Missing " + ("front" if not row.get("front_file") else "back")
@@ -83,6 +82,8 @@ def _describe(app, row, records, places):
     if problem and problem != identity_review.SIZE_WARNING:
         problem = identity_review.checklist_conflict(app.guide, reading) or problem
     return {"card_id": row["card_id"], "place": place, "total": total,
+            "front_file": row.get("front_file") or "", "back_file": row.get("back_file") or "",
+            "image_revision": row.get("image_revision") or "",
             "version": _version(app.library, row, records), "manual": row.get("read_by") == identify.BY_HAND,
             "front_name": reading.get("read_front") or "", "back_name": reading.get("read_back") or "",
             "number": reading.get("read_number") or row.get("card_number") or "",
@@ -345,7 +346,7 @@ def _refresh(row, proposal, issues):
     notes = [s for s in (row.get("note") or "").split("; ") if s and not (
         s in (f"no {proposal.side} image", f"{proposal.side}: no card could be told apart from the background")
         or s.startswith(f"{proposal.side}: the scan could not be read (")
-        or s.startswith("a page of this feeder load is missing"))]
+        or s.startswith(capture.MISSING_PAGE))]
     if proposal.note and proposal.note not in notes:
         notes.append(proposal.note)
     if row.get("note") and not notes and row.get("status") == capture.STATUS_REVIEW:

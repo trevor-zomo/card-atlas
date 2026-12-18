@@ -1059,6 +1059,7 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
     assert not report["errors"]
     result = report["workspace"]
     assert result["matches"] == result["confirmed"] == 1 and result["typingSafe"]
+    assert result["draft"] and result["draftCleared"]
     assert result["conflictSafe"] and result["decision"]["checked_pair"] is True
     assert result["decision"]["version"] == "photo-revision"
     assert result["decision"]["action"] == "confirm"
@@ -1081,6 +1082,7 @@ def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
     assert result["resume"] == ["review", "box01-0002"]
     assert result["session"] == "session"
     assert result["filtered"] == [["box01-0002"], ["box01-0003"]]
+    assert result["currentFaces"]
     assert result["preview"] and result["manualCheck"] and result["undo"]
     assert result["dismissedQuality"] and result["reminderRestored"]
     assert result["paused"] and result["choices"] == [{"token": "one", "action": "keep"}]

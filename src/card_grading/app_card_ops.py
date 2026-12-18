@@ -17,6 +17,7 @@ from card_grading import (
     activity,
     boundary_reviews,
     capture,
+    capture_quality,
     card_evidence,
     condition,
     defects,
@@ -26,6 +27,7 @@ from card_grading import (
     grader,
     identify,
     identity_drafts,
+    identity_review,
     line_evidence,
     match_evidence,
     measurement_review,
@@ -429,6 +431,14 @@ class CardOpsMixin:
         def change(row: dict) -> None:
             if "duplicate" in changes and duplicates.pending(row):
                 raise ApiError("Confirm this scan in Rescan Center.", HTTPStatus.CONFLICT)
+            # Even a single identity edit changes the draft signature. Check the saved
+            # evidence first, before losing either the warning or the collector's draft.
+            if any(k in cleaned for k in (*CODE_FIELDS, "team", "player_position")) and (
+                    identity_review.needs_pair_check(self.library, row)):
+                raise ApiError("Check both scans in Identify cards before saving these details.",
+                               HTTPStatus.UNPROCESSABLE_ENTITY)
+            if "note" in cleaned:
+                capture_quality.retain_pair_warning(row)
             row.update(cleaned)
             if any(field in cleaned for field in prices.PRICE_FIELDS):
                 # prices of your own are kept when the prices are looked up again

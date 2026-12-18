@@ -18,6 +18,7 @@
 		A4648B5B63415CA2082B62C9 /* CardCalculations.swift */ = {isa = PBXBuildFile; fileRef = 881C964B762F6FA24723C985 /* CardCalculations.swift */; };
 		DE7D65B9C0054AC08A9B4486 /* RescanModels.swift */ = {isa = PBXBuildFile; fileRef = 177D493F2B0141908592FDE6 /* RescanModels.swift */; };
 		714F19F29725436281A2C166 /* IdentityModels.swift */ = {isa = PBXBuildFile; fileRef = 47DB5D01556944109D2804CB /* IdentityModels.swift */; };
+		F688882D522C423EA582DEF2 /* CardEditDraft.swift */ = {isa = PBXBuildFile; fileRef = 9AC73A76ADE44D97B03CE8E9 /* CardEditDraft.swift */; };
 		3AB662413A644A748FBA6C61 /* CaptureQuality.swift */ = {isa = PBXBuildFile; fileRef = B273FA9753884105B72DE156 /* CaptureQuality.swift */; };
 		708BC06577834D39839C66C2 /* CollectionModels.swift */ = {isa = PBXBuildFile; fileRef = A9022DB308D9499AA8A33E51 /* CollectionModels.swift */; };
 		68FD7ED94012F6C77856054B /* GuideMatcher.swift */ = {isa = PBXBuildFile; fileRef = 8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */; };
@@ -42,6 +43,7 @@
 		FE9F0761575636023BC342A6 /* CardCalculations.swift */ = {isa = PBXBuildFile; fileRef = 881C964B762F6FA24723C985 /* CardCalculations.swift */; };
 		31836572090E44978F6B1D09 /* RescanModels.swift */ = {isa = PBXBuildFile; fileRef = 177D493F2B0141908592FDE6 /* RescanModels.swift */; };
 		BC89888CEF0E46EF985A6DE9 /* IdentityModels.swift */ = {isa = PBXBuildFile; fileRef = 47DB5D01556944109D2804CB /* IdentityModels.swift */; };
+		354E30D0FF084262A5E8D290 /* CardEditDraft.swift */ = {isa = PBXBuildFile; fileRef = 9AC73A76ADE44D97B03CE8E9 /* CardEditDraft.swift */; };
 		0F2130387B1946D8A11E759A /* CaptureQuality.swift */ = {isa = PBXBuildFile; fileRef = B273FA9753884105B72DE156 /* CaptureQuality.swift */; };
 		2A401555CD294E709F5E30B3 /* CollectionModels.swift */ = {isa = PBXBuildFile; fileRef = A9022DB308D9499AA8A33E51 /* CollectionModels.swift */; };
 		1C8E346C5BA771CC6E9ED941 /* GuideMatcher.swift */ = {isa = PBXBuildFile; fileRef = 8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */; };
@@ -154,6 +156,7 @@
 		881C964B762F6FA24723C985 /* CardCalculations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardCalculations.swift"; path = "Sources/CardGradingKit/CardCalculations.swift"; sourceTree = "<group>"; };
 		177D493F2B0141908592FDE6 /* RescanModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RescanModels.swift"; path = "Sources/CardGradingKit/RescanModels.swift"; sourceTree = "<group>"; };
 		47DB5D01556944109D2804CB /* IdentityModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IdentityModels.swift"; path = "Sources/CardGradingKit/IdentityModels.swift"; sourceTree = "<group>"; };
+		9AC73A76ADE44D97B03CE8E9 /* CardEditDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CardEditDraft.swift"; path = "Sources/CardGradingKit/CardEditDraft.swift"; sourceTree = "<group>"; };
 		B273FA9753884105B72DE156 /* CaptureQuality.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CaptureQuality.swift"; path = "Sources/CardGradingKit/CaptureQuality.swift"; sourceTree = "<group>"; };
 		A9022DB308D9499AA8A33E51 /* CollectionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CollectionModels.swift"; path = "Sources/CardGradingKit/CollectionModels.swift"; sourceTree = "<group>"; };
 		8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GuideMatcher.swift"; path = "Sources/CardGradingKit/GuideMatcher.swift"; sourceTree = "<group>"; };
@@ -271,6 +274,7 @@
 				881C964B762F6FA24723C985,
 				177D493F2B0141908592FDE6,
 				47DB5D01556944109D2804CB,
+				9AC73A76ADE44D97B03CE8E9,
 				B273FA9753884105B72DE156,
 				A9022DB308D9499AA8A33E51,
 				8C5E4CBF04B046073E23A029,
@@ -522,6 +526,7 @@
 				A4648B5B63415CA2082B62C9,
 				DE7D65B9C0054AC08A9B4486,
 				714F19F29725436281A2C166,
+				F688882D522C423EA582DEF2,
 				3AB662413A644A748FBA6C61,
 				708BC06577834D39839C66C2,
 				68FD7ED94012F6C77856054B,
@@ -554,6 +559,7 @@
 				FE9F0761575636023BC342A6,
 				31836572090E44978F6B1D09,
 				BC89888CEF0E46EF985A6DE9,
+				354E30D0FF084262A5E8D290,
 				0F2130387B1946D8A11E759A,
 				2A401555CD294E709F5E30B3,
 				1C8E346C5BA771CC6E9ED941,

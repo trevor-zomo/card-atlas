@@ -52,10 +52,11 @@ def current(library: Path, row: dict, saved: dict) -> dict:
 
 def held_ids(library: Path, rows: list[dict]) -> set[str]:
     """Background work must not rewrite cards in the collector's review queue."""
+    from card_grading import capture_quality
+
     saved = records(library)
-    if not saved:
-        return set()
-    return {r["card_id"] for r in rows if not r.get("card_code") and current(library, r, saved)}
+    return {r["card_id"] for r in rows if capture_quality.pair_flagged(r)
+            or (not r.get("card_code") and current(library, r, saved))}
 
 
 def version(library: Path, row: dict, record: dict) -> str:

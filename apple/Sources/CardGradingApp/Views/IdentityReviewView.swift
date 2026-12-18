@@ -71,7 +71,13 @@ struct IdentityReviewView: View {
     @State private var page: CollectionPage?
     @State private var undoReceipt: String?
     @State private var undoCardID = ""
-    init(kind: String? = nil, cardID: String? = nil) {
+    private let draft: CardEditDraft?
+    private let onConfirm: ((IdentityFields) -> Void)?
+
+    init(kind: String? = nil, cardID: String? = nil, draft: CardEditDraft? = nil,
+         onConfirm: ((IdentityFields) -> Void)? = nil) {
+        self.draft = draft
+        self.onConfirm = onConfirm
         let view: ReviewList = switch kind {
         case "suggested": .suggested
         case "waiting": .waiting
@@ -91,7 +97,10 @@ struct IdentityReviewView: View {
         let lookup = boxesByID
         return queue.filter { lookup[$0.cardID] == box }
     }
-    private var items: [IdentityItem] { scoped.filter(filter.includes) }
+    private var items: [IdentityItem] {
+        if let draft { return queue.filter { $0.cardID == draft.card.id } }
+        return scoped.filter(filter.includes)
+    }
     private var current: IdentityItem? {
         let list = items
         return list.first { $0.cardID == selection } ?? list.first
@@ -112,7 +121,16 @@ struct IdentityReviewView: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 0) {
-                header
+                if draft == nil { header }
+                #if os(macOS)
+                if draft != nil {
+                    HStack {
+                        Text("Review both scans").font(.title2.bold())
+                        Spacer()
+                        Button("Back to draft") { dismiss() }.buttonStyle(.tonal).disabled(busy)
+                    }.padding()
+                }
+                #endif
                 if !notice.isEmpty {
                     HStack {
                         Text(notice).font(.note.weight(.medium))
@@ -133,7 +151,7 @@ struct IdentityReviewView: View {
                     }.padding(.horizontal).padding(.vertical, 8)
                 }
                 content
-                if let current { navigation(current) }
+                if draft == nil, let current { navigation(current) }
             }
             .background(AppColors.pageBackground)
             .task(id: lookup) { await load(lookup) }
@@ -157,7 +175,7 @@ struct IdentityReviewView: View {
                 if wasReading && !isReading { notice = store.toastMessage ?? "Reading complete." }
             }
             #if os(iOS)
-            .navigationTitle("Identify cards")
+            .navigationTitle(draft == nil ? "Identify cards" : "Review both scans")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             #endif
@@ -331,7 +349,7 @@ struct IdentityReviewView: View {
             LabeledContent("Number") { TextField("Card number", text: fields.number) }
             LabeledContent("Player or title") { TextField("Player or title", text: fields.player) }
             FlowLayout(spacing: 8) {
-                Button("Save & continue") { decide(.confirm(fields.wrappedValue)) }
+                Button(draft == nil ? "Save & continue" : "Confirm identity") { decide(.confirm(fields.wrappedValue)) }
                     .buttonStyle(.primary).disabled(!canConfirm)
                 Button("Cancel") { correction = nil }.buttonStyle(.tonal)
             }
@@ -403,6 +421,9 @@ struct IdentityReviewView: View {
                 return
             }
             store.rememberIdentity(requested.cardID)
+            if detail == nil, let draft, draft.card.id == result.item.cardID {
+                correction = draft.identity(over: result.fields)
+            }
             if requested.query.isEmpty || detail == nil { detail = result }
             choices = result.candidates
             problem = ""
@@ -444,6 +465,11 @@ struct IdentityReviewView: View {
                 undoReceipt = saved.activityID
                 switch decision {
                 case .confirm(let fields):
+                    if let onConfirm, draft?.card.id == item.cardID {
+                        onConfirm(fields)
+                        dismiss()
+                        return
+                    }
                     let money = Double(saved.price).map { " · " + CardLogic.formatMoney($0) } ?? " · No local price"
                     notice = CardLogic.nice(fields.player) + " confirmed" + money
                 case .later: notice = "Saved for later."

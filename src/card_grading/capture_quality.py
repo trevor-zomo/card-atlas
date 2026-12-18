@@ -144,7 +144,7 @@ def index(library, rows, exclude=(), *, drafts=None) -> list[tuple[int, dict]]:
             continue
         reading = (saved.get(cid) or {}).get("reading", {})
         suspect = (not row.get("back_file") or _unreliable(recorded(row))
-                   or "a page of this feeder load is missing" in (row.get("note") or "")
+                   or capture.MISSING_PAGE in (row.get("note") or "")
                    or match_evidence.face_conflict(row)
                    or (reading and match_evidence.face_conflict(reading)
                        and identity_drafts.current(library, row, saved)))
@@ -315,6 +315,22 @@ def decide(app, options: dict) -> dict:
         else:
             raise ApiError("Choose whether to keep or stop this load.")
     return {"accepted": True}
+
+
+def pair_flagged(row: dict) -> bool:
+    """Persisted intake evidence also survives edits made with an older client."""
+    return (capture.MISSING_PAGE in (row.get("note") or "")
+            or bool(row.get("capture_checks") and any(i["code"] == "pair" for i in recorded(row))))
+
+
+def retain_pair_warning(row: dict) -> None:
+    """Older intakes stored this evidence in the editable notes field alone."""
+    if capture.MISSING_PAGE not in (row.get("note") or ""):
+        return
+    checks = recorded(row)
+    if not any(i["code"] == "pair" for i in checks):
+        row["capture_checks"] = json.dumps([{"code": i["code"], "side": i["side"]}
+                                           for i in [*checks, issue("pair")]])
 
 
 def recorded(row: dict) -> list[dict]:
