@@ -136,7 +136,7 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
         action, advice = "optional", "A 600 dpi scan with all edges visible could clarify wear."
     else:
         action, advice = "inspect", "Check the card in hand. Another scan is unlikely to add detail."
-    limiter, factors = grade_explanation.limits(row, front, ceiling, dpi)
+    limiter, factors = grade_explanation.limits(row, front, back, ceiling, dpi)
     result = {"level": level, "prediction": predicted, "ceiling": ceiling, "within_one": within,
               "limiter": limiter, "warnings": warnings, "action": action, "advice": advice,
               "edge_status": edge, "edge_ceilings": options, "conflict": conflict,

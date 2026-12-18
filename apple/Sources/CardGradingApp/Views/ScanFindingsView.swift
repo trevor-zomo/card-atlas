@@ -176,6 +176,7 @@ struct ScanFindingsView: View {
     @ViewBuilder private func overview(_ face: ReviewedFace, items: [ScanFinding]) -> some View {
         let report = face.report
         let reviewed = report.findings.filter { report.decisions[$0.id] != nil }.count
+        let savedCorners = report.side == "front" ? card.gradeReview?.frontCorners : card.gradeReview?.backCorners
         if !card.frontFile.isEmpty && !card.backFile.isEmpty {
             Picker("Scan side", selection: Binding(get: { side }, set: { if side != $0 { switchSide() } })) {
                 Text("Front").tag("front")
@@ -199,7 +200,8 @@ struct ScanFindingsView: View {
             Text(items.isEmpty ? emptyMessage(report) : "Choose a number to magnify the original pixels.")
                 .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
             if let note = report.comparisonNote(savedLimit: Int(card.scanGrade),
-                                                needsMeasurement: card.gradeReview?.action == "measure") {
+                                                needsMeasurement: card.gradeReview?.action == "measure",
+                                                savedCorners: savedCorners) {
                 Text(note)
                     .font(.note).fixedSize(horizontal: false, vertical: true)
             }

@@ -165,6 +165,22 @@ def test_why_explains_each_source_and_evidence_independently():
     assert "unlikely" in review()["explanation"]["outlook"]
 
 
+def test_incomplete_corner_limit_opens_the_face_that_needs_inspection():
+    old = review(condition_grade="9", condition_note="only 2 of the front's 4 corners were seen",
+                 corners_seen="2", back_corners_seen="", feed_edge_ceilings="")
+    factor = old["explanation"]["factors"][1]
+    assert factor["detail"] == "Only 2 of 4 front corners measured."
+    assert factor["side"] == "front" and factor["binding"]
+    assert "back" in old["explanation"]["support"] and old["action"] == "measure"
+    reverse = review(condition_grade="9", condition_note=condition.NOTE_CUT_OFF, back_corners_seen="3")
+    factor = reverse["explanation"]["factors"][1]
+    assert factor["detail"] == "Only 3 of 4 back corners measured." and factor["side"] == "back"
+    uncertain = review(condition_grade="9", condition_note=condition.NOTE_CUT_OFF, back_corners_seen="")
+    assert uncertain["explanation"]["factors"][1]["side"] == ""
+    photo = review(capture_source="photo", feed_edge_ceilings="")
+    assert "scanner" not in photo["explanation"]["support"]
+
+
 def test_grade_provenance_follows_a_mixed_scan_group_and_points_to_the_measured_face():
     wear = "back top-right corner worn back 0.17 mm"
     rows = [measured(condition_note=wear), measured(card_id="other"),

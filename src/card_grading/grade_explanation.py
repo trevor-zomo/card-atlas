@@ -23,7 +23,7 @@ def _centering(row, cap):
     return f"The widest split is {split}. Grade {cap + 1} needs {threshold}/{100 - threshold} or closer to even."
 
 
-def _condition(row, cap, front, dpi, calibrated):
+def _condition(row, cap, front, back, dpi, calibrated):
     """Use the highest-priority saved finding. Raw wear alone cannot reconstruct
     a cap because assess_looks considers the other corners and missing edges too.
     """
@@ -47,16 +47,20 @@ def _condition(row, cap, front, dpi, calibrated):
         return first, "findings", "back"
     if cap == 9 and ("nothing found at " in first or (calibrated and dpi < condition.FINE_DPI)):
         return "limited image resolution", "findings", ""
-    if cap == 9 and (first == condition.NOTE_CUT_OFF or (front is not None and front < 4)):
+    if cap == 9 and front is not None and front < 4:
+        return f"only {front} of 4 front corners measured", "corners", "front"
+    if cap == 9 and first == condition.NOTE_CUT_OFF:
+        if back is not None and back < 4:
+            return f"only {back} of 4 back corners measured", "corners", "back"
         return "incomplete corner coverage", "corners", ""
     return "a saved condition limit without a recorded cause", "findings", ""
 
 
-def limits(row, front, ceiling, dpi):
+def limits(row, front, back, ceiling, dpi):
     """Explain the same minimum used by prices.scan_grade, including ties and partial evidence."""
     center, shape = prices.centring_grade(row), prices.condition_grade(row)
     calibrated = dpi > 0 and row.get("capture_source") != "photo"
-    why, area, side = _condition(row, shape, front, dpi, calibrated)
+    why, area, side = _condition(row, shape, front, back, dpi, calibrated)
     detail = why if shape is None or shape == 10 else why[0].upper() + why[1:] + "."
     factors = [
         {"name": "Front centering", "limit": center, "detail": _centering(row, center),
@@ -109,7 +113,11 @@ def _support(review):
     if front is None and review["action"] == "rescan":
         return "A front image is needed to measure this card."
     if edge == "pending" or front is None:
-        return "The saved measurements don’t show whether the scanner cut off any corners."
+        if front is None or dpi is None:
+            return "The saved measurements don’t establish how much of the card was visible."
+        if back is None:
+            return "The saved measurements don’t cover the back or check which edge entered the scanner first."
+        return "The saved measurements don’t check which edge entered the scanner first."
     if edge == "incomplete":
         return "There are too many possible feed edges to verify that the limit holds for all of them."
     if edge == "sensitive":

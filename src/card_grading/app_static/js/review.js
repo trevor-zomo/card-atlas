@@ -316,6 +316,24 @@ async function loadFindings(card, side, figure, category = "all") {
   }
 }
 
+// The on-demand inspection is for one image. A saved grade can use an older
+// measurement or several scans, even when the resulting limits are the same.
+function findingComparison(card, report) {
+  const savedLimit = Number(card.scan_grade) || null;
+  const savedCorners = card.grade_review?.[report.side + "_corners"];
+  const notes = [];
+  if (Number.isInteger(savedCorners) && Number.isInteger(report.corners_seen) && savedCorners !== report.corners_seen)
+    notes.push("This scan shows " + report.corners_seen + " of 4 " + report.side +
+      " corners. The saved result used " + savedCorners + " of 4.");
+  if (report.ceiling !== savedLimit)
+    notes.push((report.ceiling == null ? "This capture alone gives no limit." : "This capture supports up to " + report.ceiling + ".") +
+      (savedLimit ? " The saved limit is " + savedLimit + "." : " There is no saved limit."));
+  if (!notes.length) return "";
+  notes.push(card.grade_review?.action === "measure" ? "Use Measure scans to refresh the saved result." :
+    "Saved measurements can include other scans of this card.");
+  return notes.join(" ");
+}
+
 function drawFindings(session) {
   if (session !== activeEvidence) return;
   const {report, side, figure, category, card} = session;
@@ -342,14 +360,7 @@ function drawFindings(session) {
     ? reviewButton("View limiting " + other + " scan", () => setLoupeSide(other)) : null;
   const centering = report.centering_limited && side === "front"
     ? reviewButton("See limiting centering", () => inspectArea("centering")) : null;
-  const savedLimit = Number(card.scan_grade) || null;
-  const discrepancy = report.ceiling !== savedLimit;
-  const note = discrepancy
-    ? (report.ceiling == null ? "This capture alone gives no limit." : "This capture supports up to " + report.ceiling + ".") +
-      (savedLimit ? " The saved limit is " + savedLimit + "." : " There is no saved limit.") +
-      (card.grade_review?.action === "measure" ? " Use Measure scans to refresh the saved result." :
-        " Saved measurements can include other scans of this card.")
-    : "";
+  const note = findingComparison(card, report);
   const menu = h("div", {className: "finding-list"});
   session.layer?.remove();
   session.layer = h("div", {className: "marker-layer"});

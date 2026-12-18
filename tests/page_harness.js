@@ -519,6 +519,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.marks = run('borderShare({border_marks:"0.13"})');
     run('renderGradeReview(current())');
     result.evidence = words(getElementById("grade-review"));
+    result.coverage = run('findingComparison({scan_grade:"9",grade_review:{action:"measure",front_corners:2,back_corners:4}}, {side:"front",ceiling:9,corners_seen:3})');
+    result.sameBack = run('findingComparison({scan_grade:"9",grade_review:{front_corners:2,back_corners:4}}, {side:"back",ceiling:9,corners_seen:4})');
     const inspect = page.inspectArea;
     result.areas = [];
     page.inspectArea = (...args) => result.areas.push(args);

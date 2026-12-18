@@ -1205,6 +1205,9 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
     assert review["marks"] == "13%"
+    assert "3 of 4 front corners" in review["coverage"] and "used 2 of 4" in review["coverage"]
+    assert "Measure scans" in review["coverage"] and "saved limit" not in review["coverage"]
+    assert review["sameBack"] == ""
     assert "Front centering" in review["evidence"] and "Condition" in review["evidence"]
     assert "Would another scan help?" in review["evidence"] and "Legacy limit" in review["legacy"]
     assert review["areas"] == [["centering", "all", "front"], ["findings", "corners", "back"]]

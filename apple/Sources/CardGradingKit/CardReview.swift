@@ -205,14 +205,20 @@ public struct ScanEvidence: Decodable, Sendable, Equatable {
     }
 
     /// The saved limit can predate these checks or combine several captures of the same card.
-    public func comparisonNote(savedLimit: Int?, needsMeasurement: Bool) -> String? {
-        guard ceiling != savedLimit else { return nil }
-        let capture = ceiling.map { "This capture supports up to \($0)." } ?? "This capture alone gives no limit."
-        let saved = savedLimit.map { "The saved limit is \($0)." } ?? "There is no saved limit."
-        let advice = needsMeasurement
+    public func comparisonNote(savedLimit: Int?, needsMeasurement: Bool, savedCorners: Int? = nil) -> String? {
+        var notes: [String] = []
+        if let savedCorners, cornersSeen != savedCorners {
+            notes.append("This scan shows \(cornersSeen) of 4 \(side) corners. The saved result used \(savedCorners) of 4.")
+        }
+        if ceiling != savedLimit {
+            notes.append(ceiling.map { "This capture supports up to \($0)." } ?? "This capture alone gives no limit.")
+            notes.append(savedLimit.map { "The saved limit is \($0)." } ?? "There is no saved limit.")
+        }
+        guard !notes.isEmpty else { return nil }
+        notes.append(needsMeasurement
             ? "Use Measure scans on the card screen to refresh the saved result."
-            : "Saved measurements can include other scans of this card."
-        return "\(capture) \(saved) \(advice)"
+            : "Saved measurements can include other scans of this card.")
+        return notes.joined(separator: " ")
     }
 
     /// Numbered controls sit near each finding. The guide always ends at the source pixel.
