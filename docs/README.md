@@ -25,14 +25,17 @@ CardAtlas documentation is organized by audience and workflow so you can jump st
 
 | Guide | What you'll find |
 | --- | --- |
-| **[Development, Testing & Deployment](development.md)** | System architecture (Python backend, web UI, SwiftUI apps, SQLite + CSV storage), `scripts/check.py`, browser harness & UI screenshot checks, Swift contract verification, Docker/NAS deployment, auth cookies, and CI workflows |
-| **[Homelab Operations](../ops/README.md)** | Turn-on-and-forget auto-start for NAS (Proxmox CT 107), Spark #1, and Spark #2, systemd user services, model promotion, and router DHCP reservations |
+| **[Development, Testing & Deployment](development.md)** | System architecture (Python backend, web UI, SwiftUI apps, SQLite + CSV storage), `scripts/check.py`, browser harness & UI screenshot checks, Swift contract verification, Docker deployment, auth cookies, and CI workflows |
 | **[Agent & Contributor Policy](../AGENTS.md)** | Verification quality bar, real-scan proof rules, visual design tokens, pricing/dataset guardrails, and Apple build conventions |
 
-## ML Datasets, Training & Private Research
+## Author's Homelab & Private ML Research
+
+> [!NOTE]
+> The documents below cover the author's private homelab (Proxmox NAS + dual NVIDIA DGX Spark training nodes) and private sports-card grading datasets. You do **not** need any of this hardware or data to run CardAtlas.
 
 | Document | Scope |
 | --- | --- |
+| **[Homelab Operations](../ops/README.md)** | Turn-on-and-forget auto-start for NAS (Proxmox CT 107), Spark #1, and Spark #2, systemd user services, model promotion, and router DHCP reservations |
 | **[V7 Training Guide](training_v7.md)** | Two-Spark distributed training (`ConvNeXt V2 Large` and `DINOv2 Large`), run staging, throughput benchmarks, checkpoint recovery, finalization, and frozen-winner serving checks |
 | **[PSA Grading Dataset v7](dataset_v7.md)** | 75,354-certificate all-sports dataset splits, draw schedules, matched comparisons, acquisition gaps, and package validation |
 | **[PSA Grading Dataset v6](dataset_v6.md)** | 55,143-certificate v6 release splits, verification checks, scanner pilot coverage, and rebuild pipeline |

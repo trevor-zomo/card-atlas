@@ -15,10 +15,11 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
 - [Browser Script & Visual UI Checks](#browser-script--visual-ui-checks)
   - [Interactive Pretend Server](#interactive-pretend-server)
 - [Swift Tests & Python-Swift Contract Verification](#swift-tests--python-swift-contract-verification)
-- [Docker, LAN Access & NAS Deployment](#docker-lan-access--nas-deployment)
+- [Docker, LAN Access & Self-Hosting](#docker-lan-access--self-hosting)
+  - [Standard Docker Compose](#standard-docker-compose)
   - [Environment Variables](#environment-variables)
   - [Authentication & Session Cookies](#authentication--session-cookies)
-  - [Deploying to the NAS](#deploying-to-the-nas)
+  - [Author's Proxmox NAS Deployment (`deploy_nas.sh`)](#authors-proxmox-nas-deployment-deploy_nassh)
 - [PSA Dataset Builders & CI Pipeline](#psa-dataset-builders--ci-pipeline)
 
 ---
@@ -171,7 +172,7 @@ rm "$sample"
 
 ---
 
-## Docker, LAN Access & NAS Deployment
+## Docker, LAN Access & Self-Hosting
 
 Run directly on your local Wi-Fi for iPhone/iPad access:
 
@@ -179,7 +180,19 @@ Run directly on your local Wi-Fi for iPhone/iPad access:
 card-grading-app --library ./my_cards --lan --no_browser --token "your-secret-token"
 ```
 
-Or run as an always-on Docker container using [`Dockerfile`](../Dockerfile) and [`docker-compose.yml`](../docker-compose.yml). The container bundles `libsane1` / `sane-utils` and runs with `network_mode: host` so it can discover Wi-Fi duplex scanners (like the FF-680W) and trigger **Scan feeder** from any connected browser, Mac, or iPhone.
+### Standard Docker Compose
+
+Run as an always-on container on any Linux host using [`Dockerfile`](../Dockerfile) and [`docker-compose.yml`](../docker-compose.yml). The container bundles `libsane1` / `sane-utils` and runs with `network_mode: host` so it can discover Wi-Fi duplex scanners (like the FF-680W) and trigger **Scan feeder** from any connected browser, Mac, or iPhone.
+
+Override the homelab defaults (`192.168.4.*` model URLs and `/mnt/data/...` library path) via environment variables or a `.env` file:
+
+```bash
+CARD_LIBRARY_DIR="$PWD/my_cards" \
+CARD_LIBRARY_LABEL="Home Server" \
+CARD_READER_URL="" \
+CARD_GRADER_URL="" \
+docker compose up -d --build
+```
 
 ### Environment Variables
 
@@ -187,8 +200,8 @@ Or run as an always-on Docker container using [`Dockerfile`](../Dockerfile) and 
 | --- | --- | --- |
 | `CARD_LIBRARY_DIR` | `/data/my_cards` | Library directory inside the container (host mount defaults to `/mnt/data/card-grading/my_cards`) |
 | `CARD_LIBRARY_LABEL` | `NAS` | Human-readable label shown in Home / Discover to distinguish servers |
-| `CARD_READER_URL` | `http://192.168.4.59:8001` | Default VLM reader endpoint when `settings.json` has none |
-| `CARD_GRADER_URL` | `http://192.168.4.213:8002` | Default AI grader endpoint when `settings.json` has none |
+| `CARD_READER_URL` | `http://192.168.4.59:8001` *(homelab default)* | Default VLM reader endpoint when `settings.json` has none (leave empty if unused) |
+| `CARD_GRADER_URL` | `http://192.168.4.213:8002` *(homelab default)* | Default AI grader endpoint when `settings.json` has none (leave empty if unused) |
 | `CARD_GRADING_APP_TOKEN` | *(empty)* | Optional bearer token protecting API and web access |
 | `CARD_GRADING_SCANNER_IP` | *(empty)* | Explicit scanner IP(s), comma-separated, when broadcast discovery is unavailable |
 | `PRICECHARTING_TOKEN` | *(empty)* | Optional PriceCharting API token for `card-grading-prices --api` |
@@ -201,13 +214,15 @@ When `--token` or `CARD_GRADING_APP_TOKEN` is set:
 - Native Mac/iOS apps continue sending the bearer token directly.
 - Use a trusted network and HTTPS if exposing the server beyond your local machine.
 
-### Deploying to the NAS
+### Author's Proxmox NAS Deployment (`deploy_nas.sh`)
+
+[`scripts/deploy_nas.sh`](../scripts/deploy_nas.sh) is specific to the author's Proxmox LXC setup (`NAS_HOST=nas`, `CT_ID=107`):
 
 ```bash
 ./scripts/deploy_nas.sh
 ```
 
-By default, `deploy_nas.sh` uploads source code only and rebuilds the container inside Proxmox CT 107 on port `8765`, verifying `/api/ping`.
+By default, it uploads source code only, rebuilds the container inside CT 107 on port `8765`, and verifies `/api/ping`.
 
 > [!WARNING]
 > Only pass `--sync-library` when intentionally replacing the NAS library from a verified local backup. It builds and checks a staged snapshot, briefly stops the backend, verifies the destination against its last sync baseline, and performs an atomic directory switch on Linux (rolling back automatically if startup fails). Keep the printed previous-library staging path until you have verified the active copy. A non-empty destination without a matching baseline requires manual reconciliation.

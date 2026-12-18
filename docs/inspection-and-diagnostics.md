@@ -7,6 +7,28 @@ CardAtlas includes an interactive read-only computer-vision inspection suite ins
 > [!NOTE]
 > All inspection overlays, "what-if" previews, and offline reports described on this page are **diagnostic and read-only**—they never mutate saved scans, catalogue grades, AI scores, or training labels unless you explicitly trigger **Re-measure** or export a separate review file.
 
+## Quick Map: Interactive UI vs. Offline Audit CLIs
+
+Most collectors only need the **Web App UI** columns below. The **Offline CLI** modules are read-only batch studies for power users and researchers auditing measurement rules across frozen scan samples.
+
+| Goal | Web App UI (`Cards → Boundaries`) | Offline CLI Module (`PYTHONPATH=src .venv/bin/python -m ...`) |
+| --- | --- | --- |
+| Physical edges, feed-edge ties, solid frames | **Boundaries** (`B`) | — |
+| Manual corner placement & tilt straightening | **Boundary workbench** | — |
+| Corner wear, rounding/ding/chip/shadow overlays | **Inspect defects** | — |
+| Corner fit stability & borderline rescan list | **Corner wear by location** | `card_grading.precision_review` |
+| Unseen edge recovery & rescan ranking | **Edge recovery** | `card_grading.recovery_review` |
+| Missing print-frame centring | **Centring** / **Print frame** layer | `card_grading.frame_review` |
+| Binding limits, ±1 px check & blind physical pass | **What limits this grade?** | `card_grading.severity_review` (`prepare` / `score`) |
+| Cross-face / rescan corroboration & duplex hints | **Defect evidence** / **Compare faces** | `card_grading.duplex_index` |
+| Colored & black-border chipping / wear scale | **Ink & surface** | `card_grading.black_border_review` |
+| Creases, scratches & surface texture spots | **Creases & scratches** / **Surface texture** | `card_grading.line_review`, `card_grading.texture_review` |
+| Cross-load scanner rim shading profile | **Profile** / **Profile preview** | `card_grading.scanner_profile` |
+| Image-perturbation stability & self-calibration | — | `card_grading.consistency`, `card_grading.grade_calibration` |
+
+> [!TIP]
+> **Input format for `--sample scan-pairs.csv`:** Offline review CLIs take a frozen CSV of verified duplex pairs outside any reserved evaluation splits. `scanner_profile` and hash-checked studies expect columns `card_id,year,brand,number,dpi,front_sha256,back_sha256` (while `duplex_index` and `--exclude` lists require a `card_id` column). Always pass a fresh, empty `--out` directory and keep generated HTML reports private because they embed original scan crops.
+
 ## Contents
 
 - [Inspecting Physical Edges (`Boundaries`)](#inspecting-physical-edges-boundaries)

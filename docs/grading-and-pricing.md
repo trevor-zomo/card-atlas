@@ -6,8 +6,10 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
 
 ## Contents
 
+- [Populating Checklists & Prices on Day 1](#populating-checklists--prices-on-day-1)
 - [Vision Identification (VLM Reader)](#vision-identification-vlm-reader)
   - [Identify Cards Review Workspace](#identify-cards-review-workspace)
+- [AI Ordinal Grader (Optional)](#ai-ordinal-grader-optional)
 - [Condition & Centring Estimation](#condition--centring-estimation)
   - [Closer Look](#closer-look)
 - [Grade Evidence, Confidence & Measurement Reviews](#grade-evidence-confidence--measurement-reviews)
@@ -19,6 +21,36 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
 - [Pricing & Grading Decisions](#pricing--grading-decisions)
 - [Library Settings (`settings.json`)](#library-settings-settingsjson)
 - [Catalogue Schema (`cards.csv`)](#catalogue-schema-cardscsv)
+
+---
+
+## Populating Checklists & Prices on Day 1
+
+A brand-new library starts without set checklists or prices. You can still scan, crop, measure `scan_grade`, and enter card details by hand immediately; whenever you want automatic set matching, missing-card tracking, offline Card Show Mode lookups, and local valuations, populate your library's `checklist.csv` and `prices.db`:
+
+### Option A: Add a Set from a Plain-Text List (`card-grading-sets --add`)
+
+Create a UTF-8 text file with one card (or variation) per line using pipe-delimited prices (`ungraded|psa9|psa10`, leaving unknown prices blank):
+
+```text
+Reggie Jackson #650|1.86|31.00|166.71
+Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
+Fernando Valenzuela #140 [RC]|3.28|61.00|668.81
+```
+
+Import it into your library—this updates both `checklist.csv` and `price_guide.csv` for that set and re-checks existing cards:
+
+```bash
+card-grading-sets --library ./my_cards --add 1981 Fleer --list fleer81.txt --source "my-price-list"
+card-grading-prices --library ./my_cards
+```
+
+### Option B: Import a SportsCardsPro / PriceCharting CSV (`card-grading-prices --import_csv`)
+
+```bash
+card-grading-prices --library ./my_cards --import_csv ~/Downloads/price-guide.csv --sport baseball
+card-grading-prices --library ./my_cards --db_stats
+```
 
 ---
 
@@ -52,6 +84,24 @@ Open **Identify cards** from Home or Tools to review cards needing an identity (
 - Tabs separate **Suggestions** (clean matches), **Check details** (uncertain names, checklists, multi-player cards), and **Conflicts** (front/back disagreements, counted once per card—always compare against the physical card before confirming).
 - **Confirm** saves the identity, looks up local prices, and advances. Bulk price updates skip pending drafts and **Review later** items until confirmed.
 - **Keyboard shortcuts (Web & Mac, inactive while typing):** `←` / `→` navigate cards · `1`–`4` confirm candidate · `E` edit details · `L` defer/return.
+
+---
+
+## AI Ordinal Grader (Optional)
+
+In addition to deterministic scan measurements (`scan_grade`), CardAtlas can query an external AI grader endpoint (`grader_url` in **Tools → Model servers** or `--grader-url`) that returns PSA 1–10 probability distributions.
+
+> [!NOTE]
+> **Pretrained grader weights are not distributed in this repository** because the underlying auction/slab training datasets are private (see [Private Research & Source Permissions](research.md)). CardAtlas runs completely without an AI grader—using `scan_grade`, centring, corner wear, and **My own grade**.
+
+If you train your own model using the v7 pipeline (see [V7 Training Guide](training_v7.md)), serve it locally with:
+
+```bash
+HF_HUB_OFFLINE=1 python scripts/serve_convnext_grader.py \
+  --v7-run "$RUN_DIR" --validation-dir "$RELEASE_DIR" --host 127.0.0.1 --port 8002
+```
+
+Then pass `--grader-url http://127.0.0.1:8002` to `card-grading-app` (or set it under **Tools → Model servers**).
 
 ---
 
@@ -147,7 +197,7 @@ card-grading-prices --library ./my_cards --api          # uses PRICECHARTING_TOK
 card-grading-prices --library ./my_cards --db_stats
 ```
 
-- **Local SQLite store:** `my_cards/prices.db` stays synced with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro / PriceCharting records across CSV edits. (Free local pricing only—no paid pricing APIs.)
+- **Local SQLite store:** `my_cards/prices.db` stays synced with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro / PriceCharting CSV records across edits. Everyday pricing is completely free and offline via local CSV/list imports; `--api` is strictly optional for users who already hold a personal `PRICECHARTING_TOKEN`.
 - **Grades & hand overrides:** Tracks ungraded and **PSA 6–10** prices. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
 - **Outlier protection:** If a card's PSA 9 price exceeds **10×** the set's typical PSA 9-to-raw multiple, neither the PSA 9 nor PSA 10 quote is applied to the card (preventing one freak sale from distorting grading advice; the price note explains the exclusion).
 - **Expected gain & price coverage:** Expected gain and profit chance use identical prices per grade outcome; missing graded prices fall back to the nearest lower grade, then raw value (grades below 6 also use raw value). When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.

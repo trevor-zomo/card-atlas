@@ -28,7 +28,7 @@ open apple/build/CardAtlas.app
 ```
 
 > [!TIP]
-> After building, run `git status` and make sure no `xcuserdata/` files are staged or committed. Never run `apple/scripts/generate_xcodeproj.py`—add new Swift files directly to `apple/CardGrading.xcodeproj/project.pbxproj` to preserve signing and Xcode settings.
+> `build_macos_app.sh` ad-hoc signs the bundle locally (`codesign --sign -`). If macOS prompts on first launch, right-click `CardAtlas.app` → **Open**. After building, run `git status` and make sure no `xcuserdata/` files are staged or committed. Never run `apple/scripts/generate_xcodeproj.py`—add new Swift files directly to `apple/CardGrading.xcodeproj/project.pbxproj` to preserve signing and Xcode settings.
 
 ### Connecting & Adding Cards on Mac
 
@@ -108,7 +108,7 @@ cd apple && swift run -c release CardGradingSelfTest \
 
 ### Reference Results (1,047 Identified Cards)
 
-Measured across 1981 Fleer, 1975 Topps Mini, and 1971 Topps scans:
+Measured across a reference library of 1981 Fleer, 1975 Topps Mini, and 1971 Topps scans:
 
 | Input given to the matcher | Right card ranked #1 | Right card among candidates | Marked *sure* | *Sure*, but disagreed with catalogue |
 | --- | --- | --- | --- | --- |
