@@ -25,6 +25,7 @@ from card_grading import (
     duplex_index,
     duplicates,
     finding_reviews,
+    grade_explanation,
     grader,
     identify,
     identity_drafts,
@@ -54,6 +55,7 @@ from card_grading.app_cards import (
     finest_scans,
     load_places,
     measure_centering,
+    photo_groups,
     same_card,
     sides_changed,
 )
@@ -375,9 +377,12 @@ class CardOpsMixin:
 
     def _card_result(self, row: dict, rows: list[dict]) -> dict:
         """Keep the copy label and any protected findings when the UI replaces a single row."""
-        view = card_view(row, self.settings(), load_places(rows), finest_scans(rows))
+        view = card_view(row, self.settings(), load_places(rows), finest_scans(rows),
+                         has_photo=row["card_id"] in photo_groups(rows))
         specimens.enrich(self.library, rows, [view])
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows)
+        if duplicates.original(row) and identity_review.needs_pair_check(self.library, row):
+            grade_explanation.require_pair(view)
         return view
 
     def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,

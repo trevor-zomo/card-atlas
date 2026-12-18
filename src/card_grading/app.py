@@ -35,6 +35,7 @@ from card_grading import (
     condition,
     dashboard,
     duplicates,
+    grade_explanation,
     grader,
     guided,
     identify,
@@ -77,6 +78,7 @@ from card_grading.app_cards import (
     measured_row,
     money,
     needs_look,
+    photo_groups,
     same_card,
     set_aside,
     sides_changed,
@@ -309,13 +311,18 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        cards = [card_view(row, settings, places, finest) for row in rows]
+        photos = photo_groups(rows)
+        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
         specimens.enrich(self.library, rows, cards)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide)
         rescans = rescan_center.center(rows, cards, records)
         session = guided.view(self.library, rows)
         checks = repairs.queue(rows, identities)
+        flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
+        for view in cards:
+            if view["card_id"] in flagged:
+                grade_explanation.require_pair(view)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
         stale = Counter(row.get("batch", "") for row in kept

@@ -122,3 +122,62 @@ def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
     assert joined["feed_edge_ceilings"] == "[]"
     app_cards.sides_changed(row, read_again=False)
     assert not row["feed_edge_ceilings"] and not row["back_corners_seen"]
+
+
+@pytest.mark.parametrize(("worst", "shape", "limits", "binding"), [
+    ("76", "8", [6, 8], [True, False]),
+    ("70", "8", [8, 8], [True, True]),
+    ("60", "7", [10, 7], [False, True]),
+    ("54", "10", [10, 10], [False, False]),
+    ("", "8", [None, 8], [False, False]),
+    ("82", "", [5, None], [False, False]),
+    ("", "", [None, None], [False, False]),
+    ("nan", "13", [None, None], [False, False]),
+    ("inf", "0", [None, None], [False, False]),
+    ("75.1", "9", [6, 9], [True, False]),
+    ("36", "9", [None, 9], [False, False]),
+])
+def test_explanation_uses_both_actual_limits_including_ties_and_incomplete_scans(worst, shape, limits, binding):
+    result = review(centering_worst=worst, condition_grade=shape)
+    factors = result["explanation"]["factors"]
+    assert [factor["limit"] for factor in factors] == limits
+    assert [factor["binding"] for factor in factors] == binding
+    assert result["ceiling"] == (None if None in limits else min(limits))
+    assert result["prediction"] is None
+    if worst == "76":
+        assert "76/24" in factors[0]["detail"] and "Grade 7 needs 75/25" in factors[0]["detail"]
+    if None in limits:
+        assert "needs both" in result["explanation"]["basis"]
+
+
+def test_why_explains_each_source_and_evidence_independently():
+    probs = grader.format_probs({7: .10, 8: .25, 9: .60, 10: .05})
+    model = review(ai_grade="9", ai_probs=probs)
+    assert "60%" in model["explanation"]["basis"]
+    assert "exceeds" in model["explanation"]["support"]
+    owner = review(own_grade="10", ai_grade="9", ai_probs=probs)
+    assert "You set 10" in owner["explanation"]["basis"]
+    assert "exceeds the measured limit of 8" in owner["explanation"]["basis"]
+    assert owner["explanation"]["factors"] == model["explanation"]["factors"]
+    assert "saved measurements" in review(feed_edge_ceilings="")["explanation"]["support"]
+    assert "you already have" in review(feed_edge_ceilings="")["explanation"]["outlook"]
+    assert "limit stays at 6" in review(centering_worst="76", corners_seen="2")["explanation"]["outlook"]
+    assert "unlikely" in review()["explanation"]["outlook"]
+
+
+def test_grade_provenance_follows_a_mixed_scan_group_and_points_to_the_measured_face():
+    wear = "back top-right corner worn back 0.17 mm"
+    rows = [measured(condition_note=wear), measured(card_id="other"),
+            measured(card_id="camera", capture_source="photo", duplicate="rescan", same_as="one")]
+    photos = app_cards.photo_groups(rows)
+    assert photos == {"camera", "one"}
+    assert "0.17 mm" in review(condition_note=wear)["limiter"]
+    for result in (review(condition_note=wear, capture_source="photo"),
+                   app_cards.card_view(rows[0], has_photo=True)["grade_review"]):
+        assert result["dpi"] is None and result["level"] != "high"
+        assert " mm" not in str(result["explanation"]) + result["limiter"]
+        factor = result["explanation"]["factors"][1]
+        assert factor["side"] == "back" and factor["area"] == "corners"
+        assert "wear on the back top-right corner" in factor["detail"]
+    assert review(condition_note="front right border marked")["explanation"]["factors"][1]["area"] == "edges"
+    assert review(back_corners_seen="")["action"] == "measure"

@@ -6,7 +6,7 @@ import json
 from itertools import product
 from math import prod
 
-from card_grading import centering, condition, prices
+from card_grading import centering, condition, grade_explanation, prices
 
 # A single duplex scan has at most four plausible feed edges per face. Avoid exponential
 # work for repeated scans. Never label an incomplete search stable.
@@ -72,47 +72,15 @@ def _edge_results(raw: str | None, ceiling: int | None) -> tuple[str, list]:
     return ("sensitive" if len(set(options)) > 1 else "stable"), options
 
 
-def _limit(row: dict, front: int | None, ceiling: int | None, dpi: float) -> str:
-    centre = prices.centring_grade(row)
-    shape = prices.condition_grade(row)
-    if front is None:
-        return "The scan has not been fully measured."
-    if centre is None:
-        return "The front print border could not be measured, so centring cannot set a ceiling."
-    if shape is None:
-        return "Too little visible corner and border evidence to set a ceiling."
-    if ceiling == 10:
-        return "No measured defect ruled out a 10. Check gloss and fine scratches in hand."
-    limits = []
-    if centre == ceiling:
-        worst = round(float(row["centering_worst"]))
-        limits.append(f"centring at {worst}/{100 - worst}")
-    if shape == ceiling:
-        first = (row.get("condition_note") or "").split(";")[0]
-        if " worn back " in first:
-            corner, wear = first.split(" worn back ", 1)
-            limits.append(f"{wear} of wear on the {corner}")
-        elif first.endswith(" discoloured"):
-            limits.append("discolouration on the " + first.removesuffix(" discoloured"))
-        elif first.endswith("border marked"):
-            limits.append("marks on the " + first.removesuffix(" marked"))
-        elif "off centre" in first:
-            limits.append(first)
-        elif shape == 9 and front < 4:
-            limits.append("incomplete front corners")
-        elif shape == 9 and dpi < condition.FINE_DPI:
-            limits.append("scan resolution")
-        else:
-            limits.append("corner or border evidence")
-    return f"Limited to {ceiling} by " + " and ".join(limits) + "."
-
-
-def review(row: dict, dpi: float, probabilities: dict[int, float]) -> dict:
+def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo: bool = False) -> dict:
     """Qualitative evidence strength, not an empirical chance of receiving a particular grade.
 
     Only the AI supplies a prediction. Missing measurements, an unstable ceiling or a prediction
     above that ceiling outweigh model concentration. A lower prediction is consistent with a cap.
     """
+    # Phone images can contain a nominal export DPI unrelated to the physical card.
+    if has_photo or row.get("capture_source") == "photo":
+        dpi = 0
     predicted = prices.ai_grade(row)
     ceiling = prices.scan_grade(row)
     front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
@@ -137,7 +105,8 @@ def review(row: dict, dpi: float, probabilities: dict[int, float]) -> dict:
     if conflict:
         warnings.append(f"AI grade {predicted} exceeds the scan ceiling of {ceiling}.")
     if front is not None and not pending and back is None:
-        warnings.append("No back scan was available to measure.")
+        warnings.append("The back hasn’t been measured." if row.get("back_file")
+                        else "No back scan was available to measure.")
     if predicted is not None and within is None:
         warnings.append("Model probabilities are unavailable.")
     elif within is not None and within < 0.5:
@@ -159,14 +128,18 @@ def review(row: dict, dpi: float, probabilities: dict[int, float]) -> dict:
     elif unstable:
         action, advice = "rescan", "Rescan both sides at 600 dpi with backing visible around all four edges."
     elif back is None:
-        action, advice = "rescan", "Add a scan of the back so its wear can be checked."
+        action, advice = (("measure", "Measure both saved images to check the back.") if row.get("back_file")
+                          else ("rescan", "Add a scan of the back so its wear can be checked."))
     elif scarce or (ceiling is None and front < 4):
         action, advice = "rescan", "Scan both sides again at 600 dpi with the opposite long edge first."
     elif front < 4 or back < 4 or dpi < condition.FINE_DPI:
         action, advice = "optional", "A 600 dpi scan with all edges visible could clarify wear."
     else:
         action, advice = "inspect", "Check the card in hand. Another scan is unlikely to add detail."
-    return {"level": level, "prediction": predicted, "ceiling": ceiling, "within_one": within,
-            "limiter": _limit(row, front, ceiling, dpi), "warnings": warnings, "action": action, "advice": advice,
-            "edge_status": edge, "edge_ceilings": options, "conflict": conflict,
-            "front_corners": front, "back_corners": back, "dpi": dpi or None}
+    limiter, factors = grade_explanation.limits(row, front, ceiling, dpi)
+    result = {"level": level, "prediction": predicted, "ceiling": ceiling, "within_one": within,
+              "limiter": limiter, "warnings": warnings, "action": action, "advice": advice,
+              "edge_status": edge, "edge_ceilings": options, "conflict": conflict,
+              "front_corners": front, "back_corners": back, "dpi": dpi or None}
+    result["explanation"] = grade_explanation.explain(row, result, probabilities, factors)
+    return result

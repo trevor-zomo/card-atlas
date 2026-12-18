@@ -8,7 +8,15 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import activity, defect_evidence, duplicates, identify, match_evidence, measurement_review
+from card_grading import (
+    activity,
+    defect_evidence,
+    duplicates,
+    grade_explanation,
+    identify,
+    match_evidence,
+    measurement_review,
+)
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
@@ -293,7 +301,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),
                         requested=True)
-            review.update(action="rescan", advice=record["reason"])
+            grade_explanation.requested_rescan(review, record)
             view["review_summary"].update(recommendation="Rescan recommended", reason=record["reason"])
         elif review["action"] == "rescan" or (review["action"] == "optional" and view["closer_look"]):
             urgent = review["edge_status"] in ("sensitive", "incomplete") or not review["front_corners"]

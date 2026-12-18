@@ -71,7 +71,14 @@ def test_order_skip_resume_and_finish_only_save_progress(library):
 
 def test_fix_only_clears_the_actual_problem_and_undo_reopens_it(library):
     api = library
-    original = act(api, view(api), "start")
+    initial = act(api, view(api), "start")
+    card = next(c for c in api.state()["cards"] if c["card_id"] == "both")
+    assert card["grade_review"]["action"] == "verify"
+    assert "Verify the pair first" in card["grade_review"]["explanation"]["outlook"]
+    assert card["review_summary"]["recommendation"] == "Check the scan pair"
+    assert api.update_card("both", {"note": "Compare in person"})["grade_review"]["action"] == "verify"
+    original = view(api)
+    assert initial["version"] != original["version"]
     item = identity_review.detail(api, "both")
     options = dict(action="confirm", card_id="both", version=item["version"], fields=FIELDS)
     with pytest.raises(app.ApiError, match="Check that"):

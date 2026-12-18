@@ -116,6 +116,15 @@ def finest_scans(rows: list[dict]) -> dict[str, float]:
     return {row["card_id"]: max(_dpi(scan) for scan in groups.get(row["card_id"], [row])) for row in rows}
 
 
+def photo_groups(rows: list[dict]) -> set[str]:
+    """A phone image can supply any of a copy’s measured corners, even after a later scanner pass."""
+    photos = {r["card_id"] for r in rows if r.get("capture_source") == "photo"}
+    if not photos:
+        return set()
+    groups = same_card(rows)
+    return photos | {r["card_id"] for cid in photos for r in groups.get(cid, ())}
+
+
 def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
     """Why a card is to be scanned once more for a closer look, in a few words; empty when it is not.
 
@@ -146,7 +155,7 @@ def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
 
 
 def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
-              finest: dict[str, float] | None = None) -> dict:
+              finest: dict[str, float] | None = None, *, has_photo: bool = False) -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
@@ -199,7 +208,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view.setdefault("ai_model", "")
     view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
     view["ai_ev"] = grader.expected_grading_ev(ai_probs, row, fee)
-    view["grade_review"] = confidence.review(row, dpi, ai_probs)
+    view["grade_review"] = confidence.review(row, dpi, ai_probs, has_photo=has_photo)
     view["review_summary"] = card_review.summary(view, effective_settings, ai_probs)
     return view
 

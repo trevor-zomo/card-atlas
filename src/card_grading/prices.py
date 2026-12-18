@@ -249,7 +249,9 @@ def centring_grade(row: dict) -> int | None:
     """The highest grade that the centring of a card's front allows; ``None`` when it was not measured."""
     try:
         worst = float(row.get("centering_worst") or "")
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 50 <= worst <= 100:
         return None
     return next((grade for grade, limit in CENTRING_LIMITS.items() if worst <= limit), LOWEST_CENTRING_GRADE)
 
@@ -265,8 +267,8 @@ def condition_grade(row: dict) -> int | None:
 
     See ``condition.assess``. ``None`` when they were not looked at.
     """
-    grade = (row.get("condition_grade") or "").strip()
-    return int(grade) if grade.isdigit() else None
+    grade = str(row.get("condition_grade") or "").strip()
+    return int(grade) if grade.isdecimal() and len(grade) <= 2 and 1 <= int(grade) <= 10 else None
 
 
 # the catalogue's column for ``scan_grade``: filled in whenever a card's centring and condition are measured
