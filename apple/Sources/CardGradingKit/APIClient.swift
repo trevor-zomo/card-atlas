@@ -519,8 +519,12 @@ public struct APIClient: Sendable {
     }
 
     public func resolveRescan(_ scan: Card, original: Card?) async throws -> MatchResult {
-        var payload = ["card_id": scan.cardId, "stamp": scan.scannedAt, "code": scan.cardCode,
+        var payload: [String: Any] = ["card_id": scan.cardId, "stamp": scan.scannedAt, "code": scan.cardCode,
                        "decision": original == nil ? "separate" : "link"]
+        if let libraryKey, scan.editVersion != nil {
+            payload["library_key"] = libraryKey
+            payload["_versions"] = try versions([scan] + (original.map { [$0] } ?? []))
+        }
         if let original {
             payload["target_id"] = original.cardId
             payload["target_stamp"] = original.scannedAt
@@ -540,6 +544,69 @@ public struct APIClient: Sendable {
         let result: Result = try await sendJSON(path: "/api/rescans/session", method: "POST",
                                                 bodyDict: payload, timeout: 90)
         return result.session
+    }
+
+    // MARK: - Shared review and physical storage
+
+    private func versions(_ cards: [Card]) throws -> [String: String] {
+        var versions: [String: String] = [:]
+        for card in cards {
+            guard let version = card.editVersion, !version.isEmpty, versions[card.id] == nil else {
+                throw APIError.httpError(409, "Check the current cards before saving.")
+            }
+            versions[card.id] = version
+        }
+        return versions
+    }
+
+    private func checkedLibrary() throws -> String {
+        guard let libraryKey, !libraryKey.isEmpty else {
+            throw APIError.httpError(409, "Reconnect to this library before saving.")
+        }
+        return libraryKey
+    }
+
+    public func pauseReview(loadID: String, version: String) async throws {
+        let _: OrganizationResult = try await sendJSON(path: "/api/inbox", method: "POST",
+            bodyDict: ["library_key": try checkedLibrary(), "action": "pause", "load_id": loadID, "version": version])
+    }
+
+    public func toggleLater(_ item: ReviewItem) async throws -> OrganizationResult {
+        try await sendJSON(path: "/api/inbox", method: "POST",
+            bodyDict: ["library_key": try checkedLibrary(), "action": item.later ? "resume" : "later",
+                       "card_id": item.id, "version": item.version])
+    }
+
+    public func compareDuplicate(_ card: Card, with earlier: Card, sameCopy: Bool) async throws -> ChangedResponse {
+        guard card.sameAs == earlier.id, card.id != earlier.id else {
+            throw APIError.httpError(409, "Check the current comparison before saving.")
+        }
+        return try await sendJSON(path: "/api/duplicates/confirm", method: "POST",
+            bodyDict: ["library_key": try checkedLibrary(), "card_ids": [card.id],
+                       "_versions": try versions([card]), "comparison": try versions([earlier]),
+                       "duplicate": sameCopy ? "rescan" : "copy"], timeout: 90)
+    }
+
+    public func moveCards(_ cards: [Card], to destination: StorageDestination?) async throws -> ChangedResponse {
+        guard !cards.isEmpty else { throw APIError.httpError(400, "Choose at least one card.") }
+        var payload: [String: Any] = ["library_key": try checkedLibrary(), "card_ids": cards.map(\.id),
+                                      "_versions": try versions(cards)]
+        if let destination {
+            if let issue = destination.issue(count: cards.count) { throw APIError.httpError(400, issue) }
+            payload["location"] = destination.fields
+        } else {
+            payload["reset"] = true
+        }
+        return try await sendJSON(path: "/api/storage/move", method: "POST", bodyDict: payload)
+    }
+
+    public func changePull(_ action: PullAction, card: Card, entry: PullEntry?) async throws -> OrganizationResult {
+        guard entry?.id == card.id || (entry == nil && action == .add) else {
+            throw APIError.httpError(409, "Check the current pull list before saving.")
+        }
+        return try await sendJSON(path: "/api/storage/pull", method: "POST",
+            bodyDict: ["library_key": try checkedLibrary(), "card_id": card.id, "_versions": try versions([card]),
+                       "action": action.rawValue, "version": entry?.version ?? "", "kinds": entry?.kinds ?? []])
     }
 
     public func changeCleanup(_ action: CleanupAction, version: String) async throws -> CleanupPass {

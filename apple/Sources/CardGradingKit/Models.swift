@@ -400,6 +400,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
 
     public var cardId: String
     public var editVersion: String?
+    public var loadID: String?
+    public var location: StorageLocation?
     public var imageRevision: String?
     public var activityID: String?
     public var batch: String
@@ -514,6 +516,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case aiProbMap = "ai_prob_map"
         case aiEV = "ai_ev"
         case cardId = "card_id"
+        case location, loadID = "load_id"
         case editVersion = "edit_version", imageRevision = "image_revision", activityID = "activity_id"
         case frontFile = "front_file"
         case backFile = "back_file"
@@ -716,6 +719,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cardId = c.decodeFlexibleString(.cardId)
+        location = try c.decodeIfPresent(StorageLocation.self, forKey: .location)
+        loadID = try c.decodeIfPresent(String.self, forKey: .loadID)
         editVersion = try c.decodeIfPresent(String.self, forKey: .editVersion)
         imageRevision = try c.decodeIfPresent(String.self, forKey: .imageRevision)
         activityID = try c.decodeIfPresent(String.self, forKey: .activityID)

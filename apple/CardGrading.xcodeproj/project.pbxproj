@@ -24,6 +24,7 @@
 		3EC87F95065340B9B1EB49CE /* PhotoCapture.swift */ = {isa = PBXBuildFile; fileRef = 1E3C423EE546448689890374 /* PhotoCapture.swift */; };
 		708BC06577834D39839C66C2 /* CollectionModels.swift */ = {isa = PBXBuildFile; fileRef = A9022DB308D9499AA8A33E51 /* CollectionModels.swift */; };
 		322F7C7C39C249B58665E554 /* Cleanup.swift */ = {isa = PBXBuildFile; fileRef = D59BD443A6464F5689B32602 /* Cleanup.swift */; };
+		6F58AE402AC5F1CD8BC9B168 /* Organization.swift */ = {isa = PBXBuildFile; fileRef = 43513AEB04F8DCE6DA5E5674 /* Organization.swift */; };
 		68FD7ED94012F6C77856054B /* GuideMatcher.swift */ = {isa = PBXBuildFile; fileRef = 8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */; };
 		D3B6401B8792098EE86E7135 /* GuideModels.swift */ = {isa = PBXBuildFile; fileRef = 2C26EC3BF140A41EE95EFA14 /* GuideModels.swift */; };
 		E78E790F584191291059D80C /* InspectModels.swift */ = {isa = PBXBuildFile; fileRef = F82E5F378BF635233BC460E8 /* InspectModels.swift */; };
@@ -52,6 +53,7 @@
 		C84D2178F2404DF89EF42F5D /* PhotoCapture.swift */ = {isa = PBXBuildFile; fileRef = 1E3C423EE546448689890374 /* PhotoCapture.swift */; };
 		2A401555CD294E709F5E30B3 /* CollectionModels.swift */ = {isa = PBXBuildFile; fileRef = A9022DB308D9499AA8A33E51 /* CollectionModels.swift */; };
 		C67450D4A8754BBEA0C3FBCB /* Cleanup.swift */ = {isa = PBXBuildFile; fileRef = D59BD443A6464F5689B32602 /* Cleanup.swift */; };
+		264BEB51CA5D0D172F5A7410 /* Organization.swift */ = {isa = PBXBuildFile; fileRef = 43513AEB04F8DCE6DA5E5674 /* Organization.swift */; };
 		1C8E346C5BA771CC6E9ED941 /* GuideMatcher.swift */ = {isa = PBXBuildFile; fileRef = 8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */; };
 		C7D95CE69EA2032871CAAF48 /* GuideModels.swift */ = {isa = PBXBuildFile; fileRef = 2C26EC3BF140A41EE95EFA14 /* GuideModels.swift */; };
 		343F9238BC27CF91E588D5BF /* InspectModels.swift */ = {isa = PBXBuildFile; fileRef = F82E5F378BF635233BC460E8 /* InspectModels.swift */; };
@@ -173,6 +175,7 @@
 		1E3C423EE546448689890374 /* PhotoCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PhotoCapture.swift"; path = "Sources/CardGradingKit/PhotoCapture.swift"; sourceTree = "<group>"; };
 		A9022DB308D9499AA8A33E51 /* CollectionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CollectionModels.swift"; path = "Sources/CardGradingKit/CollectionModels.swift"; sourceTree = "<group>"; };
 		D59BD443A6464F5689B32602 /* Cleanup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Cleanup.swift"; path = "Sources/CardGradingKit/Cleanup.swift"; sourceTree = "<group>"; };
+		43513AEB04F8DCE6DA5E5674 /* Organization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Organization.swift"; path = "Sources/CardGradingKit/Organization.swift"; sourceTree = "<group>"; };
 		8C5E4CBF04B046073E23A029 /* GuideMatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GuideMatcher.swift"; path = "Sources/CardGradingKit/GuideMatcher.swift"; sourceTree = "<group>"; };
 		2C26EC3BF140A41EE95EFA14 /* GuideModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "GuideModels.swift"; path = "Sources/CardGradingKit/GuideModels.swift"; sourceTree = "<group>"; };
 		F82E5F378BF635233BC460E8 /* InspectModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InspectModels.swift"; path = "Sources/CardGradingKit/InspectModels.swift"; sourceTree = "<group>"; };
@@ -298,6 +301,7 @@
 				1E3C423EE546448689890374,
 				A9022DB308D9499AA8A33E51,
 				D59BD443A6464F5689B32602,
+				43513AEB04F8DCE6DA5E5674,
 				8C5E4CBF04B046073E23A029,
 				2C26EC3BF140A41EE95EFA14,
 				F82E5F378BF635233BC460E8,
@@ -556,6 +560,7 @@
 				3EC87F95065340B9B1EB49CE,
 				708BC06577834D39839C66C2,
 				322F7C7C39C249B58665E554,
+				6F58AE402AC5F1CD8BC9B168,
 				68FD7ED94012F6C77856054B,
 				D3B6401B8792098EE86E7135,
 				E78E790F584191291059D80C,
@@ -592,6 +597,7 @@
 				C84D2178F2404DF89EF42F5D,
 				2A401555CD294E709F5E30B3,
 				C67450D4A8754BBEA0C3FBCB,
+				264BEB51CA5D0D172F5A7410,
 				1C8E346C5BA771CC6E9ED941,
 				C7D95CE69EA2032871CAAF48,
 				343F9238BC27CF91E588D5BF,

@@ -39,7 +39,8 @@ extension AppStore {
             batch: selectedCardBatch,
             filter: selectedFilter,
             sort: selectedSort,
-            activeSet: activeSetFilter
+            activeSet: activeSetFilter,
+            storage: selectedSort == .storage ? state.home?.storage : nil
         )
     }
 
@@ -74,6 +75,10 @@ extension AppStore {
     }
 
     public var lastLoadCards: [Card] {
+        if let receipt = state.home?.loads?.first {
+            let cards = Dictionary(uniqueKeysWithValues: state.cards.map { ($0.id, $0) })
+            return receipt.cardIDs.compactMap { cards[$0] }
+        }
         guard let newest = state.cards.max(by: { $0.scannedAt < $1.scannedAt }), !newest.scannedAt.isEmpty else {
             return []
         }

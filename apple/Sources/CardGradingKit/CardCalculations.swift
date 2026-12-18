@@ -60,6 +60,7 @@ public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
 
 public enum CardSort: String, CaseIterable, Identifiable, Sendable {
     case scan = "scan"
+    case storage = "storage"
     case newest = "newest"
     case value = "value"
     case gradingGain = "psa10"
@@ -75,6 +76,7 @@ public enum CardSort: String, CaseIterable, Identifiable, Sendable {
     public var label: String {
         switch self {
         case .scan: "Scan order"
+        case .storage: "Physical order"
         case .newest: "Newest stack first"
         case .value: "Value, highest first"
         case .gradingGain: "Gain from grading, highest first"
@@ -229,7 +231,7 @@ public enum CardLogic {
     }
 
     public static func loadKey(_ card: Card) -> String {
-        "\(card.batch)|\(card.scannedAt)"
+        "\(card.batch)|\(card.loadID.flatMap { $0.isEmpty ? nil : $0 } ?? card.scannedAt)"
     }
 
     /// The card's single headline PSA grade (1 to 10): owner override first, then AI grade, then scan fallback.
@@ -377,7 +379,8 @@ public enum CardLogic {
         batch: String,
         filter: CardFilter,
         sort: CardSort,
-        activeSet: ActiveSetFilter?
+        activeSet: ActiveSetFilter?,
+        storage: CollectionStorage? = nil
     ) -> [Card] {
         let words = search
             .lowercased()
@@ -422,7 +425,7 @@ public enum CardLogic {
             let haystack = [
                 card.cardId, card.cardCode, card.cardNumber, card.player,
                 card.playerPosition, card.team, card.brand, card.year,
-                card.category, card.rarity, card.note,
+                card.category, card.rarity, card.note, card.location?.title ?? "",
             ].map { $0.lowercased() }
             return words.allSatisfy { word in
                 if word.hasPrefix("#") {
@@ -436,6 +439,11 @@ public enum CardLogic {
         switch sort {
         case .scan:
             break
+        case .storage:
+            if let storage {
+                let order = Dictionary(storage.orderedIDs.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+                result.sort { order[$0.id, default: .max] < order[$1.id, default: .max] }
+            }
         case .newest:
             result.sort { a, b in
                 if a.scannedAt != b.scannedAt { return a.scannedAt > b.scannedAt }

@@ -23,6 +23,9 @@ public struct LibraryHome: Codable, Sendable, Equatable {
     public let batch: String
     public let recent: [String]
     public var cleanup: CleanupPass?
+    public var inbox: ReviewInbox?
+    public var loads: [ImportReceipt]?
+    public var storage: CollectionStorage?
 
     public func actions(resuming cardID: String?, queue: IdentityQueue?) -> [Action] {
         var result = orderedActions(resuming: cardID, queue: queue)

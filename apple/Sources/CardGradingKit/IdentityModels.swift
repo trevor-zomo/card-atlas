@@ -58,6 +58,7 @@ public struct IdentityDetail: Decodable, Sendable {
     }
 
     public let item: IdentityItem
+    public let quick, clue: IdentityFields?
     public let fields: IdentityFields
     public let candidates: [IdentityCandidate]
     public let boxHint: BoxHint?
@@ -66,13 +67,15 @@ public struct IdentityDetail: Decodable, Sendable {
     public let frontRotation, backRotation: Int
 
     enum CodingKeys: String, CodingKey {
-        case fields, candidates, size, source, warning, facts
+        case fields, candidates, quick, clue, size, source, warning, facts
         case boxHint = "box_hint", frontRotation = "front_rotation", backRotation = "back_rotation"
     }
     public init(from decoder: Decoder) throws {
         item = try IdentityItem(from: decoder)
         let c = try decoder.container(keyedBy: CodingKeys.self)
         fields = try c.decode(IdentityFields.self, forKey: .fields)
+        quick = try c.decodeIfPresent(IdentityFields.self, forKey: .quick)
+        clue = try c.decodeIfPresent(IdentityFields.self, forKey: .clue)
         candidates = try c.decode([IdentityCandidate].self, forKey: .candidates)
         boxHint = try c.decodeIfPresent(BoxHint.self, forKey: .boxHint)
         size = c.decodeFlexibleString(.size)

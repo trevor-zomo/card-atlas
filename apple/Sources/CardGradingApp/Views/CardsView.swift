@@ -283,7 +283,7 @@ struct CardsView: View {
 
         // Sort pill menu
         Menu {
-            ForEach(CardSort.allCases) { s in
+            ForEach(CardSort.allCases.filter { $0 != .storage || store.state.home?.storage != nil }) { s in
                 Button {
                     store.selectedSort = s
                 } label: {
@@ -332,6 +332,7 @@ struct CardsView: View {
     private func shortSortLabel(_ sort: CardSort) -> String {
         switch sort {
         case .scan: "Scan order"
+        case .storage: "Physical order"
         case .newest: "Newest"
         case .value: "Highest value"
         case .gradingGain: "Grading gain"
