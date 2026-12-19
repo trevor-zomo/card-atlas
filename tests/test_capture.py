@@ -254,6 +254,40 @@ def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp
     assert len(commands) == 2
 
 
+def test_ten_card_calibration_is_explicit_and_capped_even_on_scanimage(tmp_path, monkeypatch):
+    run, commands = fake_scanimage([make_card((170, 60, 40))] * 2)
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    device = "epsonds:libusb:001:004"
+    for count in (0, 2, 11, 10.0, True, "10"):
+        with pytest.raises(capture.CaptureError, match="one or ten"):
+            capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=count)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, device=device, calibration_cards=10)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, calibration=True, calibration_cards=10)
+    capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=10)
+    command, = commands
+    assert "--batch-count=20" in command and "ADF Duplex" in command
+
+
+def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
+    from card_grading import sane_client
+
+    monkeypatch.setattr(capture, "_configured_epsonds_ips", lambda extra: ["192.0.2.1"])
+    monkeypatch.setattr(sane_client, "discover_epson_wifi_ips", lambda: ["192.0.2.2", "192.0.2.2"])
+    probes = []
+
+    def check(hosts, timeout):
+        probes.append((hosts, timeout))
+        return [ip for ip in hosts if ip.endswith(".2") and timeout >= 1]
+
+    monkeypatch.setattr(sane_client, "filter_reachable_tcp", check)
+    with capture._epsonds_sane_env(filter_reachable=True, discover_wifi=True) as env:
+        conf = (Path(env["SANE_CONFIG_DIR"]) / "epsonds.conf").read_text()
+        assert "192.0.2.1" not in conf and conf.count("net 192.0.2.2") == 1
+    assert probes == [(["192.0.2.1", "192.0.2.2"], 1.5)]
+
+
 def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)

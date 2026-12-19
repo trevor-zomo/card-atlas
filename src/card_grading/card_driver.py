@@ -1,4 +1,4 @@
-"""Private FF-680W driver for read-only inspection and single-card calibration."""
+"""Private FF-680W driver for read-only inspection and bounded duplex calibration."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from PIL import Image
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
 MODES = ("native", "overscan")
 SPEEDS = {"fast": 1, "slow": 2}
+CALIBRATION_COUNTS = (1, 10)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
@@ -131,7 +132,7 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default") -> d
         if speed not in SPEEDS or set_speed(handle, SPEEDS[speed]):
             raise RuntimeError("This scanner does not advertise the selected feed speed. No feed started.")
     return {"backend": "epsonds-card-v1", "mode": mode, "overscan_advertised": bool(supported),
-            "overscan_requested": overscan, "speed": speed, "settings": settings, "pages": [None, None]}
+            "overscan_requested": overscan, "speed": speed, "settings": settings, "pages": []}
 
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int) -> Image.Image:
@@ -164,20 +165,23 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
     first = [None, None]
     padding = [0, 0]
     pages = report["pages"]
-    while None in pages:
+    offset = len(pages)
+    pages.extend([None, None])
+    deadline = time.monotonic() + 90
+    while None in pages[offset:]:
         block = _Chunk()
         rc = lib.sane_epsonds_card_read_v1(handle, ctypes.byref(block))
         now = time.monotonic()
         if rc not in (SANE_STATUS_GOOD, SANE_STATUS_EOF):
             raise RuntimeError(f"FF-680W image transfer failed. {_strstatus(lib, rc)}")
-        if now - started > 90:
+        if now > deadline:
             raise RuntimeError("Timed out waiting for both faces of the test card")
         if rc == SANE_STATUS_GOOD and block.size == 0 and block.dummy < 0:
             # An empty IMG reply has no pixels or row metadata. Its side flag may
             # still refer to the face that just finished while the other is pending.
             continue
         side = block.back
-        if side not in (0, 1) or pages[side] is not None:
+        if side not in (0, 1) or pages[offset + side] is not None:
             raise RuntimeError("Unexpected page in the FF-680W duplex transfer")
         if block.dummy >= 0:
             padding[side] = block.dummy
@@ -191,11 +195,11 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         if rc != SANE_STATUS_EOF:
             continue
         image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side])
-        name = f"page_{side + 1:04d}"
+        name = f"page_{offset + side + 1:04d}"
         if block.jpeg:
             (folder / f"{name}.jpg").write_bytes(data)
         image.save(folder / f"{name}.tif", compression="raw", dpi=(dpi, dpi))
-        pages[side] = {
+        pages[offset + side] = {
             "transfer": "JPEG" if block.jpeg else "RGB", "bytes": len(data), "width": block.width,
             "expected_lines": block.height, "received_lines": image.height,
             "start_ms": round(1000 * (started - requested), 1),

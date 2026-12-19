@@ -1,5 +1,6 @@
 """A single local Epson ESC/I-2 conversation. Never discover or use a hardware device."""
 
+import ctypes
 import errno
 import io
 import json
@@ -10,11 +11,11 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from PIL import Image
 
-from card_grading import capture, card_driver
+from card_grading import capture, card_driver, sane_client
 
 
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
-              maintenance=True, limits=b"", current=b""):
+              maintenance=True, limits=b"", current=b"", pairs=1):
     info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
             b"#ADFOVSNd010d020#S/Nh008TESTONLY#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
@@ -36,7 +37,8 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
     # The back finishes first, with pixels and page-end in one reply. An empty poll can
     # retain that side's identity. The front then gets a separate page-end reply.
     last, pixels = sides[0][-1]
-    images = iter(sides[0][:-1] + sides[1] + [(b"", b""), (b"#typIM0A", pixels), (last, b"")])
+    pair = sides[0][:-1] + sides[1] + [(b"", b""), (b"#typIM0A", pixels), (last, b"")]
+    images = iter(pair * pairs + [(b"#errADF PE  ", b"")])
     channel, _ = listener.accept()
     with channel, channel.makefile("rb") as stream:
         channel.settimeout(8)
@@ -103,13 +105,13 @@ def loopback():
         listener.listen(1)
         commands = []
 
-        def run(folder=None, mode=None, *, card_speed="default", **options):
+        def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, **options):
             sim = pool.submit(_simulate, listener, commands, **options)
             try:
                 if mode is None:
                     return capture.inspect_scanner("epsonds:net:127.0.0.1")
                 return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True,
-                                          card_mode=mode, card_speed=card_speed)
+                                          calibration_cards=calibration_cards, card_mode=mode, card_speed=card_speed)
             finally:
                 sim.result()
 
@@ -203,6 +205,80 @@ def test_one_duplex_feed_uses_actual_page_sizes(loopback, tmp_path, mode, raw):
     assert report["mode"] == mode
     assert report["overscan_requested"] == (mode == "overscan")
     assert [p["received_lines"] for p in report["pages"]] == [782, 775]
+
+
+def test_overscan_calibration_stops_at_ten_pairs_in_one_transfer(loopback, tmp_path):
+    run, commands = loopback
+    pages = run(tmp_path, "overscan", pairs=11, calibration_cards=10)
+    assert commands.count(b"TRDTx0000000") == 1
+    assert commands.count(b"IMG x0000000") == 40  # four blocks per pair, no read of the extra card
+    assert [p.name for p in pages] == [f"page_{n:04d}.tif" for n in range(1, 21)]
+    report = json.loads((tmp_path / "sane.json").read_text())
+    assert [p["received_lines"] for p in report["pages"]] == [782, 775] * 10
+    for n, path in enumerate(pages):
+        with Image.open(path) as image:
+            assert image.getpixel((0, 0))[2 if n % 2 == 0 else 0] >= 250
+        assert path.with_suffix(".jpg").is_file()
+
+
+def test_private_short_load_keeps_completed_pages_without_restarting(loopback, tmp_path):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="transfer failed"):
+        run(tmp_path, "native", pairs=3, calibration_cards=10)
+    assert commands.count(b"TRDTx0000000") == 1
+    assert len(list(tmp_path.glob("page_*.tif"))) == 6
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeypatch, count):
+    class Reader:
+        starts = 0
+        cancelled = False
+
+        def sane_init(self, *args):
+            return 0
+
+        def sane_open(self, device, handle):
+            handle._obj.value = 1
+            return 0
+
+        def sane_start(self, handle):
+            self.starts += 1
+            assert self.starts <= 2 * count
+            return 0
+
+        def sane_get_parameters(self, handle, params):
+            params._obj.format, params._obj.depth = sane_client.SANE_FRAME_RGB, 8
+            params._obj.lines, params._obj.pixels_per_line, params._obj.bytes_per_line = 1, 1, 3
+            return 0
+
+        def sane_read(self, handle, buf, size, length):
+            ctypes.memmove(buf, bytes([self.starts, 10, 20]), 3)
+            length._obj.value = 3
+            return sane_client.SANE_STATUS_EOF
+
+        def sane_cancel(self, handle):
+            self.cancelled = True
+
+        def sane_close(self, handle):
+            assert self.cancelled
+
+        def sane_exit(self):
+            pass
+
+    reader = Reader()
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda: reader)
+    monkeypatch.setattr(sane_client, "_read_options", lambda *a: {})
+    monkeypatch.setattr(sane_client, "_set_option", lambda *a, **kw: {})
+    args = ["scan", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path)]
+    if count == 10:
+        args += ["--calibration-cards", "10"]
+        assert sane_client.main(args) == 1 and reader.starts == 0
+    assert sane_client.main([*args, "--calibration"]) == 0
+    assert reader.starts == 2 * count and reader.cancelled
+    assert len(json.loads((tmp_path / "sane.json").read_text())["pages"]) == 2 * count
+    with Image.open(tmp_path / f"page_{2 * count:04d}.tif") as page:
+        assert page.getpixel((0, 0)) == (2 * count, 10, 20)
 
 
 @pytest.mark.parametrize("options,error", [

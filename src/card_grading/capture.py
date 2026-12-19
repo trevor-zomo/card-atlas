@@ -465,7 +465,9 @@ def _epsonds_sane_env(
             if ip not in ips:
                 ips.append(ip)
     if filter_reachable and ips:
-        ips = sane_client.filter_reachable_tcp(ips)
+        # On the fallback path a newly woken Wi-Fi feeder can take longer
+        # than the quick check of known addresses. Keep the first probe fast.
+        ips = sane_client.filter_reachable_tcp(ips, timeout=1.5 if discover_wifi else 0.35)
     with tempfile.TemporaryDirectory(prefix="card_grading_sane_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         (tmp_path / "dll.conf").write_text("epsonds\n", encoding="utf-8")
@@ -606,14 +608,18 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                on_process: Callable[[subprocess.Popen | None], None] | None = None,
                stop_event: threading.Event | None = None,
                on_pages: Callable[[int], None] | None = None, *, calibration: bool = False,
+               calibration_cards: int = 1,
                card_mode: str | None = None, card_speed: str = "default") -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
     height that is scanned; None scans the scanner's whole area. ``on_process`` and ``stop_event``
     enable cooperative cancellation (used by the web app), and ``on_pages`` is told how many
-    pages the feeder has given so far, as they come. A calibration requests exactly one duplex pair.
+    pages the feeder has given so far, as they come. Calibration is bounded to one or ten duplex pairs.
     """
+    if (type(calibration_cards) is not int or calibration_cards not in card_driver.CALIBRATION_COUNTS
+            or (calibration_cards != 1 and (not calibration or not card_driver.selected_device(device)))):
+        raise CaptureError("Choose one or ten test cards and select an Epson for stack calibration")
     if calibration and (not duplex or driver_crop or extra_options):
         raise CaptureError("Calibration needs a duplex scan with no driver crop or extra options")
     if card_speed != "default" and (card_mode is None or card_speed not in card_driver.SPEEDS):
@@ -648,6 +654,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command.append("--driver-crop")
         if calibration:
             command.append("--calibration")
+            if calibration_cards != 1:
+                command += ["--calibration-cards", str(calibration_cards)]
         if card_mode:
             command += ["--card-driver", card_mode]
             if card_speed != "default":
@@ -661,7 +669,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         if device:
             command[1:1] = ["--device-name", device]
         if calibration:
-            command.append("--batch-count=2")
+            command.append(f"--batch-count={2 * calibration_cards}")
         if scan_area_mm:
             command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
         if driver_crop:
