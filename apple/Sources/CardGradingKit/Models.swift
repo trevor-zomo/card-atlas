@@ -444,6 +444,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
 
     // Pricing
     public var priceUngraded: String
+    public var pricePsa1: String
+    public var pricePsa2: String
+    public var pricePsa3: String
+    public var pricePsa4: String
+    public var pricePsa5: String
     public var pricePsa6: String
     public var pricePsa7: String
     public var pricePsa8: String
@@ -541,6 +546,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case borderMarks = "border_marks"
         case scanGrade = "scan_grade"
         case priceUngraded = "price_ungraded"
+        case pricePsa1 = "price_psa1"
+        case pricePsa2 = "price_psa2"
+        case pricePsa3 = "price_psa3"
+        case pricePsa4 = "price_psa4"
+        case pricePsa5 = "price_psa5"
         case pricePsa6 = "price_psa6"
         case pricePsa7 = "price_psa7"
         case pricePsa8 = "price_psa8"
@@ -604,6 +614,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         borderMarks: String = "",
         scanGrade: String = "",
         priceUngraded: String = "",
+        pricePsa1: String = "",
+        pricePsa2: String = "",
+        pricePsa3: String = "",
+        pricePsa4: String = "",
+        pricePsa5: String = "",
         pricePsa6: String = "",
         pricePsa7: String = "",
         pricePsa8: String = "",
@@ -683,6 +698,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         self.borderMarks = borderMarks
         self.scanGrade = scanGrade
         self.priceUngraded = priceUngraded
+        self.pricePsa1 = pricePsa1
+        self.pricePsa2 = pricePsa2
+        self.pricePsa3 = pricePsa3
+        self.pricePsa4 = pricePsa4
+        self.pricePsa5 = pricePsa5
         self.pricePsa6 = pricePsa6
         self.pricePsa7 = pricePsa7
         self.pricePsa8 = pricePsa8
@@ -762,6 +782,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         borderMarks = c.decodeFlexibleString(.borderMarks)
         scanGrade = c.decodeFlexibleString(.scanGrade)
         priceUngraded = c.decodeFlexibleString(.priceUngraded)
+        pricePsa1 = c.decodeFlexibleString(.pricePsa1)
+        pricePsa2 = c.decodeFlexibleString(.pricePsa2)
+        pricePsa3 = c.decodeFlexibleString(.pricePsa3)
+        pricePsa4 = c.decodeFlexibleString(.pricePsa4)
+        pricePsa5 = c.decodeFlexibleString(.pricePsa5)
         pricePsa6 = c.decodeFlexibleString(.pricePsa6)
         pricePsa7 = c.decodeFlexibleString(.pricePsa7)
         pricePsa8 = c.decodeFlexibleString(.pricePsa8)

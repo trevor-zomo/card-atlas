@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("cv2")
 
-from card_grading import capture, identify, prices, sets  # noqa: E402
+from card_grading import capture, identify, offline, prices, sets  # noqa: E402
 
 LIST = """Reggie Jackson #650|1.86|31.00|166.71
 Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
@@ -64,7 +64,7 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
     baseball, first, second = guide
     assert baseball["brand"] == "TOPPS" and baseball["price_ungraded"] == "4.50"
     assert first["brand"] == second["brand"] == "TOPPS FOOTBALL"
-    assert [first[k] for k in prices.PRICE_FIELDS] == ["2.00", "6.00", "10.00", "15.00", "40.00", "80.00"]
+    assert [first[k] for k in prices.PRICE_FIELDS] == ["2.00", *([""] * 5), "6.00", "10.00", "15.00", "40.00", "80.00"]
     assert first["source"] == "Raw and graded guides"
     assert second["price_psa8"] == "7.00" and not second["price_ungraded"]
     assert sets.load_checklist(library).cards[("1976", "toppsfootball", "1")]["source"] == "football"
@@ -75,6 +75,46 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
     _, first, second = read(library / prices.GUIDE_FILE)
     assert first["price_psa6"] == "6.00" and first["price_psa8"] == "15.00" and "graded guides" in first["source"]
     assert not second["price_psa8"] and second["source"] == "new"
+
+
+def test_vintage_prices_round_trip_through_free_lists_sqlite_catalogue_and_offline_guide(tmp_path):
+    library = make_library(tmp_path, [card("1", "TEST PLAYER", ai_grade="3")])
+    sets.add_set(library, "1981", "Fleer", ["Test Player #1|2|90|100|80|70|60|Sales|50|40|30|20|10"])
+    assert prices.price_library(library) == (1, 1)
+    row, = read(library / "cards.csv")
+    assert prices.judged_grade(row) == (3, 30)
+    assert [row[f"price_psa{n}"] for n in range(1, 11)] == [f"{n}0.00" for n in range(1, 11)]
+    exported = offline.guide_export(library)["sets"][0]["cards"][0]
+    assert exported["psa1"] == "10.00" and exported["psa5"] == "50.00"
+    sets.add_set(library, "1981", "Fleer", ["Test Player #1|3|99|111"], source="Refresh")
+    kept, = read(library / prices.GUIDE_FILE)
+    assert kept["price_psa3"] == "30.00" and "Sales" in kept["source"]
+    sets.add_set(library, "1981", "Fleer", ["Other Player #1|4"])
+    assert not read(library / prices.GUIDE_FILE)[0]["price_psa3"]
+
+
+def test_partial_list_only_fills_missing_prices_and_rejects_changed_printings_atomically(tmp_path):
+    library = tmp_path / "library"
+    sets.add_set(library, "1971", "Topps", ["Test Player #1|4|30|95", "Different Player #2|10"], "Original")
+    checklist = (library / sets.CHECKLIST_FILE).read_bytes()
+    listing = tmp_path / "prices.txt"
+    args = ["--library", str(library), "--add", "1971", "Topps", "--list", str(listing), "--source", "New",
+            "--fill-prices"]
+    listing.write_text("Test Player #1|5|200||||9||7|6|5")
+    sets.main(args)
+    guide = library / prices.GUIDE_FILE
+    kept, other = read(guide)
+    assert (kept["price_ungraded"], kept["price_psa9"], kept["price_psa10"]) == ("4.00", "30.00", "95.00")
+    assert (kept["price_psa3"], kept["price_psa4"], kept["price_psa6"]) == ("5.00", "6.00", "9.00")
+    assert "New" in kept["source"] and "Original" in kept["source"]
+    assert other["price_ungraded"] == "10.00" and not other["price_psa3"]
+    first = guide.read_bytes()
+    sets.main(args)
+    assert guide.read_bytes() == first
+    listing.write_text("Test Player #1||||25\nDifferent Player [Blue] #2||||50")
+    with pytest.raises(SystemExit, match="No exact guide entry"):
+        sets.main(args)
+    assert guide.read_bytes() == first and (library / sets.CHECKLIST_FILE).read_bytes() == checklist
 
 
 def test_several_lists_are_merged_once_with_separate_prices_and_sources(tmp_path, monkeypatch):

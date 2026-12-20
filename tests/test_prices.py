@@ -169,9 +169,8 @@ def test_backup_bears_a_disk_that_keeps_times_less_precisely(tmp_path):
 
 
 def test_mid_grade_psa6_and_psa7_judging_and_legacy_guide_compat():
-    assert prices.GRADED_FIELDS == {
-        10: "price_psa10", 9: "price_psa9", 8: "price_psa8", 7: "price_psa7", 6: "price_psa6",
-    }
+    assert list(prices.GRADED_FIELDS) == list(range(10, 0, -1))
+    assert prices.GRADED_FIELDS == {n: f"price_psa{n}" for n in range(1, 11)}
     # Pre-1980 card with no PSA 8 price falls back to PSA 7 when available
     vintage = {
         "year": "1975", "price_ungraded": "17.27",

@@ -300,6 +300,22 @@ struct CardGradingKitTests {
         }
     }
 
+    @Test("Prices for grades 1–5 survive the offline guide, edits and older library snapshots")
+    func lowerGradePrices() throws {
+        let json = #"{"card_id":"c","price_psa2":"4.25","price_psa4":"8.00","price_psa5":"0.00"}"#
+        let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        #expect(card.pricePsa2 == "4.25" && card.pricePsa3.isEmpty)
+        #expect(CardLogic.bestPricedGrade(card) == 4)
+        var draft = CardEditDraft(card)
+        draft.values.pricePsa3 = "6.50"
+        #expect(draft.edits.map(\.id) == ["price_psa3"])
+        let guide = try JSONDecoder().decode(GuideCard.self, from: Data(#"{"number":"1","psa3":"6.50"}"#.utf8))
+        #expect(guide.hasPrice && guide.price(at: 3) == "6.50")
+        #expect(guide.price(at: 2).isEmpty && guide.price(at: 0).isEmpty)
+        let cached = try JSONDecoder().decode(GuideCard.self, from: JSONEncoder().encode(guide))
+        #expect(cached == guide)
+    }
+
     @Test("A saved grade keeps its source and range, and older offline snapshots stay usable")
     func cardReviewSummary() throws {
         let json = """

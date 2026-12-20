@@ -98,7 +98,7 @@ def ladder(row: dict, fee: float) -> list[dict]:
     has_direct_grade = prices.own_grade(row) is not None or prices.ai_grade(row) is not None
     ungraded = prices._price(row, "price_ungraded")
     rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
-    for grade in sorted(prices.GRADED_FIELDS):
+    for grade in prices.display_grades(row):
         price = prices._price(row, prices.GRADED_FIELDS[grade])
         mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
         rungs.append({"grade": str(grade), "price": money(price or None),

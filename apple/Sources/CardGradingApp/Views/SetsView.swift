@@ -392,7 +392,7 @@ private struct ChecklistResults: View {
             if !index {
                 Picker("Guide price", selection: $grade) {
                     Text("Raw").tag(0)
-                    ForEach(6...10, id: \.self) { Text("PSA \($0)").tag($0) }
+                    ForEach(1...10, id: \.self) { Text("PSA \($0)").tag($0) }
                 }
                 .labelsHidden().pickerStyle(.menu).fixedSize()
             }
@@ -401,14 +401,7 @@ private struct ChecklistResults: View {
     }
 
     private func price(_ card: GuideCard) -> String {
-        let value = switch grade {
-        case 6: card.psa6
-        case 7: card.psa7
-        case 8: card.psa8
-        case 9: card.psa9
-        case 10: card.psa10
-        default: card.ungraded
-        }
+        let value = card.price(at: grade)
         return CardLogic.amount(value).map(CardLogic.formatMoney) ?? "—"
     }
 }

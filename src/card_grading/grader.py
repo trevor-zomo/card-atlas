@@ -273,11 +273,10 @@ def clear_grade_from_row(row: dict) -> None:
 
 
 def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -> dict | None:
-    """Compute probability-weighted grading expected value and net gain from PSA 6-10 prices.
+    """Estimate the weighted result across grades 1–10, recording the exact quoted probability.
 
-    For grades 1-5 where `cards.csv` has no separate PSA price column, fall back conservatively
-    to ungraded value (0 upside over raw minus fee) when ungraded exists, or 0 otherwise.
-    Returns ``None`` when the card has no graded prices (PSA 6-10) on file.
+    A missing lower grade falls back to raw for this projection only. Recommendations
+    check coverage separately and individual grade comparisons never use fallbacks.
     """
     if not probs:
         return None
@@ -296,7 +295,7 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
         p = float(probs.get(g, 0.0))
         if p <= 0:
             continue
-        if g in graded_prices and graded_prices[g] > 0:
+        if graded_prices[g] > 0:
             val_g = graded_prices[g]
             p_covered += p
         elif g < 6:

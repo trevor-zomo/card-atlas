@@ -86,7 +86,7 @@ def scenarios(card, raw, cost):
     """Never substitute a neighboring grade for a missing quote, even below the limit."""
     limit = card["grade_review"]["ceiling"]
     ladder = []
-    for grade in range(6, 11):
+    for grade in prices.display_grades(card):
         price = quote(card, prices.GRADED_FIELDS[grade])
         net = price - cost if price is not None else None
         gain = net - raw if raw is not None and net is not None else None

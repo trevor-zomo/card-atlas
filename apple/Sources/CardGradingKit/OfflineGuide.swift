@@ -14,6 +14,11 @@ public struct GuideCard: Codable, Sendable, Equatable {
     public var ungraded: String
     /// Nonempty only when the raw quote is a seller's asking price at this condition.
     public var askCondition: String
+    public var psa1: String
+    public var psa2: String
+    public var psa3: String
+    public var psa4: String
+    public var psa5: String
     public var psa6: String
     public var psa7: String
     public var psa8: String
@@ -24,7 +29,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
     public var dearestName: String
 
     enum CodingKeys: String, CodingKey {
-        case number, player, ungraded, psa6, psa7, psa8, psa9, psa10, dearest
+        case number, player, ungraded, psa1, psa2, psa3, psa4, psa5, psa6, psa7, psa8, psa9, psa10, dearest
         case askCondition = "ask_condition"
         case dearestName = "dearest_name"
     }
@@ -34,6 +39,11 @@ public struct GuideCard: Codable, Sendable, Equatable {
         player: String,
         ungraded: String = "",
         askCondition: String = "",
+        psa1: String = "",
+        psa2: String = "",
+        psa3: String = "",
+        psa4: String = "",
+        psa5: String = "",
         psa6: String = "",
         psa7: String = "",
         psa8: String = "",
@@ -46,6 +56,11 @@ public struct GuideCard: Codable, Sendable, Equatable {
         self.player = player
         self.ungraded = ungraded
         self.askCondition = askCondition
+        self.psa1 = psa1
+        self.psa2 = psa2
+        self.psa3 = psa3
+        self.psa4 = psa4
+        self.psa5 = psa5
         self.psa6 = psa6
         self.psa7 = psa7
         self.psa8 = psa8
@@ -61,6 +76,11 @@ public struct GuideCard: Codable, Sendable, Equatable {
         player = GuideDecoding.text(c, .player)
         ungraded = GuideDecoding.text(c, .ungraded)
         askCondition = GuideDecoding.text(c, .askCondition)
+        psa1 = GuideDecoding.text(c, .psa1)
+        psa2 = GuideDecoding.text(c, .psa2)
+        psa3 = GuideDecoding.text(c, .psa3)
+        psa4 = GuideDecoding.text(c, .psa4)
+        psa5 = GuideDecoding.text(c, .psa5)
         psa6 = GuideDecoding.text(c, .psa6)
         psa7 = GuideDecoding.text(c, .psa7)
         psa8 = GuideDecoding.text(c, .psa8)
@@ -75,8 +95,25 @@ public struct GuideCard: Codable, Sendable, Equatable {
         player.components(separatedBy: " | ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    public func price(at grade: Int) -> String {
+        switch grade {
+        case 0: ungraded
+        case 1: psa1
+        case 2: psa2
+        case 3: psa3
+        case 4: psa4
+        case 5: psa5
+        case 6: psa6
+        case 7: psa7
+        case 8: psa8
+        case 9: psa9
+        case 10: psa10
+        default: ""
+        }
+    }
+
     public var hasPrice: Bool {
-        !(ungraded.isEmpty && psa6.isEmpty && psa7.isEmpty && psa8.isEmpty && psa9.isEmpty && psa10.isEmpty)
+        (0...10).contains { !price(at: $0).isEmpty }
     }
 }
 

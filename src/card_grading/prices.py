@@ -22,7 +22,7 @@ number that was misread would otherwise get the prices of another card.
 
 The catalogue gets, per card:
 
-- ``price_ungraded``, ``price_psa8``, ``price_psa9``, ``price_psa10``: prices in dollars
+- ``price_ungraded`` and ``price_psa1`` through ``price_psa10``: prices in dollars
 - ``price_product``: where the prices are from, so that a wrong match can be seen
 - ``price_note``: why a card has no prices
 - ``priced_at``: the day the guide was applied
@@ -48,7 +48,7 @@ from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _word
 
 PRICE_FIELDS = pricedb.PRICE_FIELDS
 # the graded prices, the highest grade first
-GRADED_FIELDS = {10: "price_psa10", 9: "price_psa9", 8: "price_psa8", 7: "price_psa7", 6: "price_psa6"}
+GRADED_FIELDS = pricedb.GRADED_FIELDS
 # ``price_dearest``: what the dearest variation of the card sells for ungraded, when the card has variations
 PRICE_COLUMNS = pricedb.PRICE_COLUMNS
 
@@ -266,6 +266,12 @@ def _price(row: dict, column: str) -> float:
     if column != "value" and miscut.held(row) and row.get("price_product") != BY_HAND:
         return 0
     return float(_amount(row.get(column) or "") or 0)
+
+
+def display_grades(row: dict) -> list[int]:
+    """Keep the usual 6–10 ladder compact. Include lower quotes and the collector's or AI's exact grade."""
+    selected = {own_grade(row), ai_grade(row)}
+    return [g for g in reversed(GRADED_FIELDS) if g >= 6 or g in selected or _price(row, GRADED_FIELDS[g]) > 0]
 
 
 def best_grade(row: dict) -> tuple[int, float] | None:
@@ -551,9 +557,7 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
             if result["price_product"]:
                 if key not in found:
                     say(f"{row.get('card_code') or ' '.join(key)}: " + " / ".join(
-                        f"{name} ${result[column]}" for name, column in zip(
-                            ("ungraded", "PSA 6", "PSA 7", "PSA 8", "PSA 9", "PSA 10"),
-                            PRICE_FIELDS, strict=True) if result[column]))
+                        f"{pricedb.PRICE_LABELS[col]} ${result[col]}" for col in PRICE_FIELDS if result[col]))
                 found.add(key)
             elif result["price_note"] == NOTE_NO_GUIDE:
                 uncovered.add(f"{row.get('year')} {(row.get('brand') or '').title()}")

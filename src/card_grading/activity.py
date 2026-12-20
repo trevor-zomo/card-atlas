@@ -33,7 +33,7 @@ LABELS = {"brand": "Maker", "card_number": "Number", "price_ungraded": "Ungraded
           "own_grade": "My grade", "same_as": "Linked card", "duplicate": "Copy decision", "read_by": "Read by",
           "identify_note": "Identification note", "kept_apart": "Set aside", "price_product": "Price source",
           "scan_grade": "Scan limit", "ai_grade": "AI estimate", "second_look": "Rescan review"}
-for _grade in range(6, 11):
+for _grade in range(1, 11):
     LABELS["price_psa" + str(_grade)] = f"PSA {_grade} price"
 
 

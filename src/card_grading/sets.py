@@ -26,6 +26,9 @@ that is: the name, in square brackets what tells a variation apart, the card num
 a rookie card, and the prices ungraded, as a grade 9 and as a PSA 10 (empty when not known). The
 same list replaces the set's lines in the price guide (see ``card-grading-prices``). To include
 lower grades and per-card sources, append ``|psa8|psa7|psa6|price source`` after the PSA 10.
+Optional grades 5 through 1 follow the source in descending order. Leave unknown prices blank.
+With ``--fill-prices``, a partial list fills empty prices on existing, uniquely matched printings.
+The original checklist, prices, source and date stay in place. Added quotes carry their own source and date.
 Use ``--sport football``, ``--sport basketball`` or ``--sport hockey`` to keep each sport under its own maker label.
 Repeat ``--add YEAR MAKER --list FILE`` for multiple sets of one sport. Give one shared ``--source`` or one per list.
 
@@ -112,7 +115,7 @@ def _number_order(number: str) -> tuple:
 
 
 def parse_list(lines: list[str]) -> list[dict]:
-    """Parse the original raw, 9 and 10 columns plus optional 8, 7, 6 and price source.
+    """Parse raw, 9, 10, then optional 8, 7, 6, source and grades 5 down to 1.
 
     Lines without a card number (a complete set, a box) are left out.
     """
@@ -122,7 +125,9 @@ def parse_list(lines: list[str]) -> list[dict]:
         match = LIST_LINE.match(title)
         if not match:
             continue
-        ungraded, grade9, psa10, psa8, psa7, psa6 = [prices._amount(a) for a in (amounts + [""] * 6)[:6]]
+        fields = amounts + [""] * 12
+        ungraded, grade9, psa10, psa8, psa7, psa6 = map(prices._amount, fields[:6])
+        lower = {prices.GRADED_FIELDS[g]: prices._amount(fields[12 - g]) for g in range(1, 6)}
         if psa10 and (not grade9 or float(psa10) > MAX_PSA10_FACTOR * float(grade9)):
             psa10 = ""
         remarks = [" ".join(remark.upper().split()) for remark in re.findall(r"\[([^\]]*)\]",
@@ -131,7 +136,7 @@ def parse_list(lines: list[str]) -> list[dict]:
                       "variation": ", ".join(remark for remark in remarks if remark and remark != ROOKIE_REMARK),
                       "rookie": ROOKIE_REMARK in remarks, "price_ungraded": ungraded, "price_psa9": grade9,
                       "price_psa10": psa10, "price_psa8": psa8, "price_psa7": psa7, "price_psa6": psa6,
-                      "source": amounts[6] if len(amounts) > 6 else ""})
+                      "source": fields[6], **lower})
     return cards
 
 
@@ -217,15 +222,7 @@ def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
                         earlier = previous.get((prices._key(row), row["player"]))
                         if not earlier:
                             continue
-                        kept_grades = []
-                        for grade in (8, 7, 6):
-                            field = f"price_psa{grade}"
-                            if not row[field] and (amount := prices._amount(earlier.get(field) or "")):
-                                row[field] = amount
-                                kept_grades.append(str(grade))
-                        if kept_grades and earlier.get("source") and earlier["source"] not in row["source"]:
-                            label = f"PSA {'/'.join(kept_grades)}: {earlier['source']}"
-                            row["source"] = f"{row['source']}; {label}".strip("; ")
+                        pricedb.keep_lower_prices(row, earlier)
             rows = sorted(kept + new, key=lambda row: (row.get("year") or "", (row.get("brand") or "").upper(),
                                                        _number_order(row.get("card_number") or "")))
             staged = staging / file
@@ -238,6 +235,64 @@ def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
                 staged.chmod(staged.stat().st_mode & path.stat().st_mode & 0o777)
         _replace_lists(library, staging)
     return counts
+
+
+def fill_prices(library: Path, listings: Iterable[tuple[str, str, list[str], str]]) -> int:
+    """Apply a partial price list without replacing a checklist, a quote or a different printing."""
+    today = datetime.date.today().isoformat()
+    path = library / prices.GUIDE_FILE
+    if not path.is_file():
+        raise SetError("Import the complete set before filling prices from a partial list.")
+
+    def printing(row):
+        return prices._key(row), row["player"].strip().upper()
+
+    additions = {}
+    for year, brand, lines, source in listings:
+        _, entries = _set_rows(year, brand, lines, source, today)
+        if not entries or any(line.strip() for line in left_out(lines)):
+            raise SetError(f"Check the card numbers and prices in the partial list for {year} {brand}.")
+        for entry in entries:
+            key = printing(entry)
+            if not entry["source"] or key in additions:
+                raise SetError("Give each printing once with its price source.")
+            additions[key] = entry
+
+    with catalogue_lock(library), tempfile.TemporaryDirectory(dir=library) as folder:
+        staged = Path(folder) / path.name
+        seen = set()
+        count = 0
+        with (path.open(newline="", encoding="utf-8-sig") as original,
+              staged.open("w", newline="", encoding="utf-8") as out):
+            rows = csv.DictReader(original)
+            fields = rows.fieldnames or []
+            if not set(prices.GUIDE_KEY_COLUMNS + ["player"]) <= set(fields):
+                raise SetError("The price guide needs a year, maker, number and player for every printing.")
+            writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys([*fields, *prices.GUIDE_COLUMNS])))
+            writer.writeheader()
+            for row in rows:
+                key = printing(row)
+                if addition := additions.get(key):
+                    if key in seen:
+                        raise SetError(f"More than one printing matches {row['player']} #{row['card_number']}.")
+                    seen.add(key)
+                    labels = []
+                    for field in prices.PRICE_FIELDS:
+                        if addition[field] and not (row.get(field) or "").strip():
+                            row[field] = addition[field]
+                            labels.append(pricedb.PRICE_LABELS[field])
+                    if labels:
+                        detail = f"{', '.join(labels)} ({addition['source']}, {today})"
+                        row["source"] = " · ".join(filter(None, [row.get("source"), detail]))
+                        count += len(labels)
+                writer.writerow(row)
+        if missing := additions.keys() - seen:
+            (_, _, number), name = min(missing)
+            raise SetError(f"No exact guide entry for {name} #{number}. Check the sport, set and printing.")
+        if count:
+            staged.chmod(staged.stat().st_mode & path.stat().st_mode & 0o777)
+            staged.replace(path)
+        return count
 
 
 def _replace_lists(library: Path, staging: Path) -> None:
@@ -646,6 +701,9 @@ def _import_lists(args: argparse.Namespace) -> None:
             skipped.append(left_out(lines))
             yield year, brand, lines, source
 
+    if args.fill_prices:
+        print(f"Filled {fill_prices(args.library, listings())} missing prices.")
+        return
     counts = add_sets(args.library, listings())
     for (year, brand), (cards, priced), omitted in zip(args.add, counts, skipped, strict=True):
         label = _brand_label(brand)
@@ -664,9 +722,13 @@ def main(argv: list[str] | None = None) -> None:
                         help="Add a set to the checklist and price guide. Repeat with --list for more sets.")
     parser.add_argument("--list", type=Path, action="append", default=[], help="One file for each --add, in order")
     parser.add_argument("--source", action="append", default=[], help="One shared source or one for each --list")
+    parser.add_argument("--fill-prices", action="store_true",
+                        help="Use a partial --add list to fill only blank prices for exact printings.")
     parser.add_argument("--sport", choices=pricedb.SPORTS,
                         help="Keep sets separate by sport for --add and --missing. Use 1979 or 1979-80 for a season.")
     args = parser.parse_args(argv)
+    if args.fill_prices and (not args.add or args.missing):
+        parser.error("--fill-prices needs --add and --list")
 
     try:
         for selection in (*args.add, args.missing):
@@ -682,6 +744,8 @@ def main(argv: list[str] | None = None) -> None:
                     raise SetError(f"Give the maker of the {args.sport} set, for example Topps")
         if args.add:
             _import_lists(args)
+            if args.fill_prices:
+                return
             with catalogue_lock(args.library):
                 columns, rows = read_catalogue(args.library / CATALOGUE_FILE)
                 changed = check_rows(rows, load_checklist(args.library), identify.load_watchlist(args.library),

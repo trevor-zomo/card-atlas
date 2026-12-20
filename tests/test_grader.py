@@ -135,7 +135,7 @@ def test_parse_format_and_ev_math():
     assert ev["p_8_plus"] == pytest.approx(0.93, abs=1e-4)
     assert ev["p_9_plus"] == pytest.approx(0.73, abs=1e-4)
 
-    # Without any graded PSA 6-10 prices on file, EV cannot be estimated
+    # Without any graded prices on file, EV cannot be estimated
     assert grader.expected_grading_ev(parsed, {"price_ungraded": "5.00"}, fee=25.0) is None
 
     # Conservative fallback when PSA 7 & 9 exist without PSA 6 or 10
@@ -143,6 +143,14 @@ def test_parse_format_and_ev_math():
     ev_partial = grader.expected_grading_ev(parsed, partial_row, fee=25.0)
     assert ev_partial is not None
     assert ev_partial["expected_net"] > 0
+
+
+def test_expected_value_distinguishes_lower_grade_sales_from_fallbacks():
+    row = {"price_ungraded": "4", "price_psa3": "10", "price_psa4": "14"}
+    ev = grader.expected_grading_ev({3: .75, 4: .25}, row, fee=5)
+    assert (ev["expected_value"], ev["expected_net"], ev["p_covered"]) == (11, 2, 1)
+    ev = grader.expected_grading_ev({2: .25, 3: .75}, row, fee=5)
+    assert ev["expected_value"] == 8.50 and ev["p_covered"] == .75
 
 
 def test_grader_client_transport_downscaling_and_errors(tmp_path):

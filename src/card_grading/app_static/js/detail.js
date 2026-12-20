@@ -1011,7 +1011,7 @@ async function decideAll(proposal, duplicate) {
 }
 
 const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut",
-  "price_ungraded", "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10"];
+  "price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
 const cardEdits = new Map();

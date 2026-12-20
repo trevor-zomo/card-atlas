@@ -26,6 +26,19 @@ def catalogue(library):
         return list(csv.DictReader(f))
 
 
+def test_csv_grade_quotes_below_six_are_preserved_only_on_the_same_printing(tmp_path):
+    source = tmp_path / "guide.csv"
+    source.write_text("product-name,grade-3-price,psa-5-price,price_psa1\nTest Player #10,3.25,7.50,1\n")
+    pricedb.import_pricecharting_csv(tmp_path, source, year="1971", brand="Topps")
+    row, = pricedb.all_lines(tmp_path)[1]
+    assert (row["price_psa1"], row["price_psa3"], row["price_psa5"]) == ("1.00", "3.25", "7.50")
+    assert not row["price_ungraded"] and not row["price_psa4"]
+    source.write_text("product-name,loose-price\nTest Player #10,4\nTest Player [Other] #10,5\n")
+    pricedb.import_pricecharting_csv(tmp_path, source, year="1971", brand="Topps")
+    same, variant = pricedb.all_lines(tmp_path)[1]
+    assert same["price_psa3"] == "3.25" and not variant["price_psa3"]
+
+
 def test_parse_console_name_and_product_name():
     assert pricedb.parse_console_name("Baseball Cards 1981 Fleer") == ("1981", "FLEER")
     assert pricedb.parse_console_name("Baseball Cards 1975 Topps Mini") == ("1975", "TOPPS MINI")
@@ -437,7 +450,7 @@ def test_legacy_db_schema_migrates_idempotently_and_maps_mid_grades(tmp_path):
     conn = sqlite3.connect(str(db_path))
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(guide)")}
-        assert {"price_psa6", "price_psa7"} <= cols
+        assert set(pricedb.PRICE_FIELDS) <= cols
         preserved = conn.execute("SELECT player, price_psa9, price_psa6, price_psa7 FROM guide").fetchall()
         assert preserved == [("HANK AARON", "3125.01", "", "")]
     finally:

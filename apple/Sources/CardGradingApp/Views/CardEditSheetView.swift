@@ -139,6 +139,11 @@ struct EditCardDetailsSheet: View {
 
             Section("Prices ($)") {
                 priceRow("Ungraded", text: $draft.values.priceUngraded)
+                priceRow("PSA 1", text: $draft.values.pricePsa1)
+                priceRow("PSA 2", text: $draft.values.pricePsa2)
+                priceRow("PSA 3", text: $draft.values.pricePsa3)
+                priceRow("PSA 4", text: $draft.values.pricePsa4)
+                priceRow("PSA 5", text: $draft.values.pricePsa5)
                 priceRow("PSA 6", text: $draft.values.pricePsa6)
                 priceRow("PSA 7", text: $draft.values.pricePsa7)
                 priceRow("PSA 8", text: $draft.values.pricePsa8)
