@@ -35,6 +35,14 @@ def test_parse_console_name_and_product_name():
     assert pricedb.parse_console_name("Pokemon Base Set 1999") is None
     assert pricedb.parse_console_name("NES") is None
     assert pricedb.parse_console_name("Basketball Cards 1986 Fleer", sport="all") == ("1986", "BASKETBALL CARDS FLEER")
+    football = ("1976", "TOPPS FOOTBALL")
+    assert pricedb.parse_console_name("Football Cards 1976 Topps", sport="football") == football
+    assert pricedb.parse_console_name("1976 Topps Football", sport="all") == football
+    assert pricedb.parse_console_name("1976 Topps", "Football Cards", sport="all") == football
+    assert pricedb.parse_console_name("1976 Topps Football") is None
+    assert pricedb.parse_console_name("1976 Topps Baseball", sport="football") is None
+    assert pricedb.parse_console_name("1976 Fleer Team Action", sport="football") == (
+        "1976", "FLEER TEAM ACTION FOOTBALL")
 
     parsed = pricedb.parse_product_name("Graig Nettles [Craig on Back] #87")
     assert parsed == {"card_number": "87", "name": "GRAIG NETTLES", "variation": "CRAIG ON BACK", "rookie": False}
@@ -42,6 +50,20 @@ def test_parse_console_name_and_product_name():
     assert rookie == {"card_number": "140", "name": "FERNANDO VALENZUELA", "variation": "", "rookie": True}
     assert pricedb.parse_product_name("Complete Set #1-660") is None
     assert pricedb.parse_product_name("Wax Box") is None
+
+
+@pytest.mark.parametrize("console", [True, False])
+def test_football_export_never_replaces_baseball_in_the_same_year(tmp_path, console):
+    sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #500|5||"], "original")
+    source = tmp_path / "football.csv"
+    source.write_text(("console-name," if console else "") + "genre,product-name,loose-price\n"
+                      + ("Football Cards 1976 Topps," if console else "") + "Football,Football Player #500,3\n"
+                      + ("Baseball Cards 1976 Topps," if console else "") + "Baseball,Baseball Player #500,8\n")
+    result = pricedb.import_pricecharting_csv(tmp_path, source, year="1976", brand="Topps", sport="football")
+    assert result["guide_rows"] == result["checklist_rows"] == 1
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        assert guide.cards[("1976", "topps", "500")][0]["price_ungraded"] == "5.00"
+        assert guide.cards[("1976", "toppsfootball", "500")][0]["price_ungraded"] == "3.00"
 
 
 def test_import_sportscardspro_csv_fills_psa8_checklist_and_preserves_across_csv_edits(tmp_path):

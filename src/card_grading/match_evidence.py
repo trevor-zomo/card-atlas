@@ -67,12 +67,14 @@ def _listed_twins(row: dict, checklist) -> dict:
 
 
 def apply_device(library: Path, row: dict, proof: dict, note: str) -> str:
-    """Only break a genuine size tie, never a number, name, year or maker conflict."""
+    """Resolve a corroborated sport or physical size before the card gets a code and price."""
     if not proof:
         return note
     row.update(read_front=proof["front"], read_back=proof["back"], read_number=proof["number"],
                read_warning=proof["warning"], read_size="")
     if not proof["twin"]:
+        if identify.paired_name(row) and (brand := sets.football_match(row, sets.load_checklist(library))):
+            row["brand"] = brand
         return note
     row["read_warning"] = row["read_warning"] or "The same checklist comes in two sizes. Check the card size."
     if (not proof["sure"] or proof["warning"] or face_conflict(row)

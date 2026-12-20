@@ -184,8 +184,14 @@ struct GuideResultCard: View {
     }
 
     private func priceStrip(_ card: GuideCard) -> some View {
-        HStack(spacing: 6) {
+        let lowerGrades = !card.psa6.isEmpty || !card.psa7.isEmpty
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: lowerGrades ? 3 : 4)
+        return LazyVGrid(columns: columns, spacing: 6) {
             priceCell("Raw", card.ungraded)
+            if lowerGrades {
+                priceCell("PSA 6", card.psa6)
+                priceCell("PSA 7", card.psa7)
+            }
             priceCell("PSA 8", card.psa8)
             priceCell("PSA 9", card.psa9)
             priceCell("PSA 10", card.psa10)
@@ -214,6 +220,8 @@ struct GuideResultCard: View {
     private func priceLine(_ card: GuideCard) -> String {
         let parts: [String] = [
             CardLogic.amount(card.ungraded).map { "\(CollectorStyle.compactMoney($0)) raw" },
+            CardLogic.amount(card.psa6).map { "PSA 6 \(CollectorStyle.compactMoney($0))" },
+            CardLogic.amount(card.psa7).map { "PSA 7 \(CollectorStyle.compactMoney($0))" },
             CardLogic.amount(card.psa8).map { "PSA 8 \(CollectorStyle.compactMoney($0))" },
             CardLogic.amount(card.psa9).map { "PSA 9 \(CollectorStyle.compactMoney($0))" },
             CardLogic.amount(card.psa10).map { "PSA 10 \(CollectorStyle.compactMoney($0))" },

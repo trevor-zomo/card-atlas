@@ -273,10 +273,12 @@ public enum OnDeviceCardReader {
             deviceName: deviceName
         )
         if reading.confidence == .ocrOnly, let image = backOut.uprightImage {
+            let initialYear = reading.year
             checkSmallPrint(&reading, front: frontOut.result, back: backOut.result) { isFront, region, scale, gray in
                 guard let source = isFront ? frontOut.uprightImage : image else { return [] }
                 return readDetail(source, region: region, scale: scale, gray: gray)
             }
+            confirmFootballHeading(&reading, back: backOut.result, matcher: matcher, imprintYear: initialYear)
         }
         return reading
     }
@@ -351,6 +353,27 @@ public enum OnDeviceCardReader {
         }
     }
 
+    /// A crop can restore a missing digit or correct the imprint. Only trust the
+    /// corrected fields after the two face names and the numbered heading agree.
+    private static func confirmFootballHeading(_ reading: inout DeviceCardReading, back: SideOCRResult,
+                                               matcher: GuideMatcher?, imprintYear: String) {
+        guard let matcher, reading.confidence == .ocrOnly, let proof = reading.evidence,
+              let heading = playerHeading(back: back.lines, frontName: proof.front),
+              heading.name == reading.player, proof.back == heading.name, proof.number == reading.cardNumber,
+              GuideMatcher.words(proof.front) == GuideMatcher.words(proof.back),
+              back.lines.contains(where: {
+                  $0.text.contains(imprintYear) && GuideMatcher.words($0.text).contains(reading.brand.uppercased())
+              }),
+              let candidate = matcher.footballPlayer(year: reading.year, maker: reading.brand,
+                                                    number: reading.cardNumber, player: reading.player) else { return }
+        reading.brand = candidate.brand
+        reading.confidence = .sure
+        reading.identifyNote = ""
+        reading.evidence?.sure = true
+        reading.evidence?.warning = ""
+        reading.suggestions = [candidate]
+    }
+
     /// Pure deterministic interpretation of OCR lines + set-likeness into a `DeviceCardReading`.
     public static func interpret(
         front: SideOCRResult,
@@ -413,9 +436,15 @@ public enum OnDeviceCardReader {
             // Baseball and football issues can share maker, year and number.
             // When both sides name a player, a team or checklist at that
             // number in another set is not evidence of the player's identity.
-            if let heading, let top = matched.candidates.first,
-               !([top.card.player] + top.card.names).contains(where: { sameName($0, heading.name) }) {
-                guideMatch = nil
+            let proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
+            if let heading, let top = matched.candidates.first {
+                let verifyPrint = top.brand.uppercased().hasSuffix(" FOOTBALL")
+                    && (frontParsed.player != heading.name || proof.number.isEmpty || proof.front.isEmpty || proof.back.isEmpty)
+                if verifyPrint || top.card.number != heading.number
+                    || !top.card.names.contains(where: { sameName($0, heading.name) }) {
+                    // Use the explicit player heading below, then recheck tiny digits.
+                    guideMatch = nil
+                }
             }
             if let top = guideMatch?.candidates.first, matched.confidence == .sure || matched.confidence == .likely {
                 let isTwin = matched.answer.count > 1
@@ -446,7 +475,7 @@ public enum OnDeviceCardReader {
                     frontRotationCW: front.rotationDegreesCW,
                     backRotationCW: back.rotationDegreesCW
                 )
-                reading.evidence = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
+                reading.evidence = proof
                 reading.suggestions = Array(matched.candidates.prefix(5))
                 return reading
             }
@@ -480,6 +509,7 @@ public enum OnDeviceCardReader {
         if let heading {
             reading.evidence = FaceEvidence(front: frontParsed.player, back: heading.name,
                                             number: heading.number, warning: reading.identifyNote)
+            confirmFootballHeading(&reading, back: back, matcher: matcher, imprintYear: year)
         } else if let matcher, let match = guideMatch, !match.candidates.isEmpty {
             var proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: match)
             if proof.front.isEmpty { proof.front = frontParsed.player }
@@ -564,9 +594,8 @@ public enum OnDeviceCardReader {
         "ATHLETICS", "ROYALS", "TWINS", "BREWERS", "ANGELS", "PADRES", "MARINERS", "RANGERS",
         "EXPOS", "INDIANS", "GUARDIANS", "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
         "SENATORS", "PILOTS", "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT",
-        "PISTONS", "COWBOYS", "49ERS", "PACKERS", "STEELERS", "PATRIOTS", "CHIEFS", "BEARS", "BILLS",
-        "COLTS", "VIKINGS",
-    ]
+        "PISTONS",
+    ] + GuideMatcher.footballClubs
 
     private static let positionLabels: [(token: String, label: String)] = [
         ("DESIGNATED HITTER", "Designated Hitter"),

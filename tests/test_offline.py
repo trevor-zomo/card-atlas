@@ -61,6 +61,17 @@ def test_the_export_names_and_prices_every_card_of_the_lists(tmp_path):
     assert by_set["1981", "FLEER"]["twin"] == ""
 
 
+def test_offline_prices_include_lower_grades_and_separate_sports(tmp_path):
+    sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #500|5||"])
+    sets.add_set(tmp_path, "1976", "Topps Football", ["Football Player #500|3|80|500|15|10|6"])
+    _, _, cards = exported(tmp_path)
+    assert cards["1976", "TOPPS"]["500"] == {"number": "500", "player": "BASEBALL PLAYER", "ungraded": "5.00"}
+    assert cards["1976", "TOPPS FOOTBALL"]["500"] == {
+        "number": "500", "player": "FOOTBALL PLAYER", "ungraded": "3.00",
+        "psa6": "6.00", "psa7": "10.00", "psa8": "15.00", "psa9": "80.00", "psa10": "500.00",
+    }
+
+
 def test_a_freak_grade_9_price_is_left_out_of_the_export_as_it_is_of_the_library(tmp_path):
     # thirty cards whose 9 sells for 30 times ungraded, and one common at 628 times (see test_prices.py)
     lines = [f"Player {number} #{number}|2.00|60.00|" for number in range(1, 31)]

@@ -224,6 +224,13 @@ def parse_product_name(title: str) -> dict | None:
     }
 
 
+def football_brand(brand: str) -> str:
+    """Keep the maker first for OCR and keep the bare maker key for existing baseball sets."""
+    name = re.sub(r"\bfootball(?:\s+cards?)?\b", " ", brand, flags=re.IGNORECASE)
+    name = " ".join(name.split()).strip(" -/").upper()
+    return f"{name} FOOTBALL" if name else ""
+
+
 def parse_console_name(console_name: str, genre: str = "", sport: str = "baseball") -> tuple[str, str] | None:
     """Parse a PriceCharting/SportsCardsPro ``console-name`` into ``(year, BRAND)``, or None to skip.
 
@@ -232,6 +239,7 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
         ``"Baseball Cards 1975 Topps Mini"`` -> ``("1975", "TOPPS MINI")``
         ``"1989 Upper Deck Baseball"`` -> ``("1989", "UPPER DECK")``
         ``"1981 Fleer"`` -> ``("1981", "FLEER")``
+        ``"Football Cards 1976 Topps"`` with sport="football" -> ``("1976", "TOPPS FOOTBALL")``
     """
     raw = " ".join(console_name.split())
     if not raw:
@@ -246,8 +254,8 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
                 "sports" in genre_lower and sport_lower in lower
             ):
                 return None
-        for other in _OTHER_CATEGORIES:
-            if other != sport_lower and (lower.startswith(other) or f" {other} " in f" {lower} "):
+        for other in ("baseball", *_OTHER_CATEGORIES):
+            if other != sport_lower and re.search(rf"\b{re.escape(other)}\b", lower):
                 return None
 
     # Strip leading/trailing sport label ("Baseball Cards 1981 Fleer", "1981 Fleer Baseball")
@@ -262,6 +270,8 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
     before = cleaned[:year_match.start()].strip(" -/")
     after = cleaned[year_match.end():].strip(" -/")
     brand = " ".join(part for part in (before, after) if part).upper()
+    if sport_lower == "football" or re.search(r"\bfootball\b", f"{lower} {genre_lower}"):
+        brand = football_brand(brand)
     if not brand:
         return None
     return year, brand
@@ -888,6 +898,9 @@ def import_pricecharting_csv(
     label = source_label.strip() or f"SportsCardsPro CSV ({default_label})"
     override_year = (year or "").strip()
     override_brand = (brand or "").strip().upper()
+    if override_brand and ((sport or "").strip().lower() == "football"
+                           or re.search(r"\bFOOTBALL\b", override_brand)):
+        override_brand = football_brand(override_brand)
 
     sets_guide: dict[tuple[str, str], list[dict]] = {}
     sets_names: dict[tuple[str, str], dict[str, list[str]]] = {}
@@ -925,24 +938,19 @@ def import_pricecharting_csv(
 
             for raw_row in reader:
                 total_rows += 1
-                if not console_col:
-                    row_year, row_brand = override_year, override_brand
-                else:
-                    parsed_set = parse_console_name(
-                        raw_row.get(console_col) or "",
-                        raw_row.get(genre_col or "") or "",
-                        sport=sport,
-                    )
-                    if parsed_set is None:
-                        skipped_category += 1
-                        continue
-                    row_year, row_brand = parsed_set
-                    if override_year and row_year != override_year:
-                        skipped_category += 1
-                        continue
-                    if override_brand and card_key({"brand": row_brand})[1] != card_key({"brand": override_brand})[1]:
-                        skipped_category += 1
-                        continue
+                # A single-set export can still carry a conflicting sport in its genre column.
+                console = raw_row.get(console_col) if console_col else f"{override_year} {override_brand}"
+                parsed_set = parse_console_name(console or "", raw_row.get(genre_col or "") or "", sport=sport)
+                if parsed_set is None:
+                    skipped_category += 1
+                    continue
+                row_year, row_brand = parsed_set
+                if override_year and row_year != override_year:
+                    skipped_category += 1
+                    continue
+                if override_brand and card_key({"brand": row_brand})[1] != card_key({"brand": override_brand})[1]:
+                    skipped_category += 1
+                    continue
 
                 parsed_card = parse_product_name(raw_row.get(product_col) or "")
                 if parsed_card is None:

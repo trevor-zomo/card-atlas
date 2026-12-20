@@ -46,6 +46,20 @@ card-grading-sets --library ./my_cards --add 1981 Fleer --list fleer81.txt --sou
 card-grading-prices --library ./my_cards
 ```
 
+#### Football sets
+
+Add `--sport football` when importing football or listing missing football cards. CardAtlas keeps the existing baseball set under `TOPPS` and stores football under `TOPPS FOOTBALL`. For a named set like Fleer Team Action, include the series in the maker argument.
+
+```bash
+card-grading-sets --library ./my_cards --sport football --add 1976 Topps --list football76.txt --source "My football guide"
+card-grading-sets --library ./my_cards --sport football --add 1981 "Fleer Team Action" --list team81.txt --source "My Team Action guide"
+card-grading-sets --library ./my_cards --sport football --missing 1976 Topps
+```
+
+The three original price columns still work. The full order is `name #number|raw|9|10|8|7|6|price source`. Leave any missing grades blank. A line's optional price source identifies where those quotes came from. The checklist keeps the set source passed to `--source`. An updated short list can retain older grades 6 through 8 for the same player and variation. The offline guide carries all available grades from 6 through 10.
+
+For manual identification, choose the full set label. When a reader reports only the maker, CardAtlas can match the football set if both faces agree on the full name, the printed number agrees, and the baseball checklist has no matching player at that number. A card held for physical cut review keeps its identity and stays out of standard pricing until the review is cleared.
+
 ### Option B: Import a SportsCardsPro / PriceCharting CSV (`card-grading-prices --import_csv`)
 
 ```bash

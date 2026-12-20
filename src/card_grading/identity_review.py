@@ -374,6 +374,9 @@ def _record(app, row: dict, reading: dict, source: str, suggestions: list | None
     size = match_evidence.scan_size(app.library, row)
     if size == "conflict":
         fields["read_warning"] = SIZE_WARNING
+    elif identify.paired_name(fields):
+        if brand := sets.football_match(row | fields, sets.load_checklist(app.library)):
+            fields["brand"] = brand
     if suggestions is None:
         suggestions = _reader_suggestions(app, fields, size)
     return {"signature": identity_drafts.signature(app.library, row), "reading": fields, "source": source,

@@ -4,6 +4,7 @@ USAGE:
     card-grading-sets --library ./my_cards
     card-grading-sets --library ./my_cards --missing 1981 Fleer
     card-grading-sets --library ./my_cards --add 1981 Fleer --list fleer81.txt --source "sportscardspro.com"
+    card-grading-sets --library ./my_cards --sport football --add 1976 Topps --list football76.txt --source "My list"
 
 The first lists every set that the library has cards of: how many of its cards are there, how
 many are missing and how many are there more than once. ``--missing`` lists the cards of one set
@@ -23,7 +24,9 @@ variation of a card) per line, as a price list of the set gives them:
 
 that is: the name, in square brackets what tells a variation apart, the card number, ``[RC]`` for
 a rookie card, and the prices ungraded, as a grade 9 and as a PSA 10 (empty when not known). The
-same list replaces the set's lines in the price guide (see ``card-grading-prices``).
+same list replaces the set's lines in the price guide (see ``card-grading-prices``). To include
+lower grades and per-card sources, append ``|psa8|psa7|psa6|price source`` after the PSA 10.
+Use ``--sport football`` for both importing and listing a football set under its own maker label.
 
 The checklist is also what the cards that were read are held against: a card number that the set
 gives to another player was misread, and a name that was read a letter off is put right.
@@ -105,7 +108,7 @@ def _number_order(number: str) -> tuple:
 
 
 def parse_list(lines: list[str]) -> list[dict]:
-    """The cards of a set's list (see the module's text): number, name, variation, rookie and the three prices.
+    """Parse the original raw, 9 and 10 columns plus optional 8, 7, 6 and price source.
 
     Lines without a card number (a complete set, a box) are left out.
     """
@@ -115,7 +118,7 @@ def parse_list(lines: list[str]) -> list[dict]:
         match = LIST_LINE.match(title)
         if not match:
             continue
-        ungraded, grade9, psa10 = [prices._amount(amount) for amount in (amounts + ["", "", ""])[:3]]
+        ungraded, grade9, psa10, psa8, psa7, psa6 = [prices._amount(a) for a in (amounts + [""] * 6)[:6]]
         if psa10 and (not grade9 or float(psa10) > MAX_PSA10_FACTOR * float(grade9)):
             psa10 = ""
         remarks = [" ".join(remark.upper().split()) for remark in re.findall(r"\[([^\]]*)\]",
@@ -123,7 +126,8 @@ def parse_list(lines: list[str]) -> list[dict]:
         cards.append({"card_number": match["number"].upper(), "name": " ".join(match["name"].upper().split()),
                       "variation": ", ".join(remark for remark in remarks if remark and remark != ROOKIE_REMARK),
                       "rookie": ROOKIE_REMARK in remarks, "price_ungraded": ungraded, "price_psa9": grade9,
-                      "price_psa10": psa10})
+                      "price_psa10": psa10, "price_psa8": psa8, "price_psa7": psa7, "price_psa6": psa6,
+                      "source": amounts[6] if len(amounts) > 6 else ""})
     return cards
 
 
@@ -158,9 +162,8 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
     priced = [{"year": year, "brand": brand, "card_number": card["card_number"],
                "player": card["name"] + (f" ({card['variation']})" if card["variation"] else "")
                + (" (ROOKIE CARD)" if card["rookie"] else ""),
-               "price_ungraded": card["price_ungraded"], "price_psa8": "", "price_psa9": card["price_psa9"],
-               "price_psa10": card["price_psa10"], "source": source, "as_of": as_of}
-              for card in cards if card["price_ungraded"] or card["price_psa9"] or card["price_psa10"]]
+               **{key: card[key] for key in prices.PRICE_FIELDS}, "source": card["source"] or source, "as_of": as_of}
+              for card in cards if any(card[key] for key in prices.PRICE_FIELDS)]
 
     library.mkdir(parents=True, exist_ok=True)
     with catalogue_lock(library):
@@ -172,16 +175,24 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
                 with open(path, newline="", encoding="utf-8-sig") as f:
                     before = list(csv.DictReader(f))
                 kept = [row for row in before if prices._key(row)[:2] != of_this_set]
-                # The list has no PSA 8 prices, and older cards are judged by those: the ones that the
-                # guide had for a card of the set (from a list of its most valuable cards) are kept
-                psa8 = {prices._key(row): row for row in before
-                        if prices._key(row)[:2] == of_this_set and prices._amount(row.get("price_psa8") or "")}
-                for row in new if file == prices.GUIDE_FILE else []:
-                    earlier = psa8.get(prices._key(row))
-                    if earlier:
-                        row["price_psa8"] = prices._amount(earlier["price_psa8"])
-                        if earlier.get("source") and earlier["source"] not in row["source"]:
-                            row["source"] = f"{row['source']}; PSA 8: {earlier['source']}".strip("; ")
+                if file == prices.GUIDE_FILE:
+                    # A short list can coexist with previously collected lower grades.
+                    # A different player or variation at the same number must never inherit them.
+                    previous = {(prices._key(row), (row.get("player") or "").strip().upper()): row for row in before
+                                if prices._key(row)[:2] == of_this_set}
+                    for row in new:
+                        earlier = previous.get((prices._key(row), row["player"]))
+                        if not earlier:
+                            continue
+                        kept_grades = []
+                        for grade in (8, 7, 6):
+                            field = f"price_psa{grade}"
+                            if not row[field] and (amount := prices._amount(earlier.get(field) or "")):
+                                row[field] = amount
+                                kept_grades.append(str(grade))
+                        if kept_grades and earlier.get("source") and earlier["source"] not in row["source"]:
+                            label = f"PSA {'/'.join(kept_grades)}: {earlier['source']}"
+                            row["source"] = f"{row['source']}; {label}".strip("; ")
             rows = sorted(kept + new, key=lambda row: (row.get("year") or "", (row.get("brand") or "").upper(),
                                                        _number_order(row.get("card_number") or "")))
             temporary = path.with_name(path.name + ".tmp")
@@ -309,6 +320,19 @@ def _unlisted_read(row: dict, checklist: Checklist) -> bool:
     return not entry or all(identify._words(title) != name for title in entry["player"].split(NAMES_SEPARATOR))
 
 
+def football_match(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> str:
+    """Qualify a bare maker only when both faces and the printed number select its football set."""
+    year, maker, number = prices._key(row)
+    if (not year or not maker or not number or maker.endswith(("football", MINI_SET)) or _is_mini(row)
+            or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not _unlisted_read(row, checklist)):
+        return ""
+    entry = checklist.cards.get((year, maker + "football", number))
+    printed = identify.paired_name(row)
+    if entry and any(identify._words(name) == printed for name in entry["player"].split(NAMES_SEPARATOR)):
+        return entry["brand"]
+    return ""
+
+
 def check_identity(row: dict, checklist: Checklist) -> dict:
     """What the list of its set says of a card that was read: the columns of the row that it changes.
 
@@ -329,10 +353,13 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
     """
     # Keep a corroborated reading as a suggestion. A different set's
     # checklist, even a team card at this number, cannot settle it.
-    if _unlisted_read(row, checklist):
+    found = {}
+    if brand := football_match(row, checklist):
+        found["brand"] = brand
+        row = row | found
+    elif _unlisted_read(row, checklist):
         return {"identify_note": row.get("identify_note") or
                 "Both faces agree on the player. Check the sport and set against the printed number."}
-    found = {}
     if _is_mini(row) and not prices._key(row)[1].endswith(MINI_SET):
         # the size says more than a year that was read: few sets have minis. The card is of the mini set of
         # the set that was read or, when that has none, of the one mini set that has its player under its number
@@ -543,9 +570,17 @@ def main(argv: list[str] | None = None) -> None:
                         help="Add the list of this set to the library's checklist and price guide (needs --list)")
     parser.add_argument("--list", type=Path, default=None, help="File with the cards of the set that --add names")
     parser.add_argument("--source", default="", help="Where the list is from, for --add")
+    parser.add_argument("--sport", choices=("baseball", "football"), default="baseball",
+                        help="Use the football set label for --add or --missing without replacing baseball")
     args = parser.parse_args(argv)
 
     try:
+        if args.sport == "football":
+            for selection in (args.add, args.missing):
+                if selection:
+                    selection[1] = pricedb.football_brand(selection[1])
+                    if not selection[1]:
+                        raise SetError("Give the maker of the football set, for example Topps")
         if args.add:
             if args.list is None or not args.list.is_file():
                 raise SetError("--add needs --list, a file with the cards of the set")
@@ -570,13 +605,19 @@ def main(argv: list[str] | None = None) -> None:
                   "up again (card-grading-prices)")
             return
         _, rows = read_catalogue(args.library / CATALOGUE_FILE)
-        sets = inventory(rows, load_checklist(args.library))
+        checklist = load_checklist(args.library)
+        sets = inventory(rows, checklist)
     except SetError as error:
         raise SystemExit(str(error)) from error
 
     if args.missing:
         wanted = prices._key({"year": args.missing[0], "brand": args.missing[1]})[:2]
         of_set = next((held for held in sets if prices._key(held)[:2] == wanted), None)
+        # A collector can take a want list to a show before owning the first card.
+        if of_set is None and (listed := checklist.sets.get(wanted)):
+            missing = [{"card_number": entry["card_number"], "player": entry["player"]}
+                       for entry in sorted(listed, key=lambda entry: _number_order(entry["card_number"]))]
+            of_set = {"cards": len(missing), "missing": missing}
         if of_set is None or of_set["cards"] == "":
             raise SystemExit(f"The library has no cards of {' '.join(args.missing)}, or no list of that set "
                              f"({args.library / CHECKLIST_FILE})")

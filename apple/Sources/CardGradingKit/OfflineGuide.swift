@@ -12,6 +12,8 @@ public struct GuideCard: Codable, Sendable, Equatable {
     /// all their names, with " | " between them.
     public var player: String
     public var ungraded: String
+    public var psa6: String
+    public var psa7: String
     public var psa8: String
     public var psa9: String
     public var psa10: String
@@ -20,7 +22,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
     public var dearestName: String
 
     enum CodingKeys: String, CodingKey {
-        case number, player, ungraded, psa8, psa9, psa10, dearest
+        case number, player, ungraded, psa6, psa7, psa8, psa9, psa10, dearest
         case dearestName = "dearest_name"
     }
 
@@ -28,6 +30,8 @@ public struct GuideCard: Codable, Sendable, Equatable {
         number: String,
         player: String,
         ungraded: String = "",
+        psa6: String = "",
+        psa7: String = "",
         psa8: String = "",
         psa9: String = "",
         psa10: String = "",
@@ -37,6 +41,8 @@ public struct GuideCard: Codable, Sendable, Equatable {
         self.number = number
         self.player = player
         self.ungraded = ungraded
+        self.psa6 = psa6
+        self.psa7 = psa7
         self.psa8 = psa8
         self.psa9 = psa9
         self.psa10 = psa10
@@ -49,6 +55,8 @@ public struct GuideCard: Codable, Sendable, Equatable {
         number = GuideDecoding.text(c, .number)
         player = GuideDecoding.text(c, .player)
         ungraded = GuideDecoding.text(c, .ungraded)
+        psa6 = GuideDecoding.text(c, .psa6)
+        psa7 = GuideDecoding.text(c, .psa7)
         psa8 = GuideDecoding.text(c, .psa8)
         psa9 = GuideDecoding.text(c, .psa9)
         psa10 = GuideDecoding.text(c, .psa10)
@@ -62,7 +70,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
     }
 
     public var hasPrice: Bool {
-        !(ungraded.isEmpty && psa8.isEmpty && psa9.isEmpty && psa10.isEmpty)
+        !(ungraded.isEmpty && psa6.isEmpty && psa7.isEmpty && psa8.isEmpty && psa9.isEmpty && psa10.isEmpty)
     }
 }
 

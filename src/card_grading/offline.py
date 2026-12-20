@@ -40,7 +40,7 @@ from card_grading import pricedb, prices, sets
 # the shape of the export: a phone that knows another one asks again
 FORMAT = 1
 # the prices of a card, as the export names them
-PRICES = {"ungraded": "price_ungraded", "psa8": "price_psa8", "psa9": "price_psa9", "psa10": "price_psa10"}
+PRICES = {field.removeprefix("price_"): field for field in prices.PRICE_FIELDS}
 # what the guide says of a variation behind a name, in brackets: "GRAIG NETTLES (CRAIG ON BACK)"
 REMARKS = re.compile(r"\s*\([^)]*\)")
 

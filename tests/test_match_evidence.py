@@ -43,6 +43,38 @@ def test_price_refresh_respects_both_faces_when_two_sports_share_numbers(tmp_pat
     assert not cleared["price_ungraded"] and "sport" in cleared["price_note"]
 
 
+def test_corroborated_readings_select_the_right_sport_and_respect_miscuts(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    sets.add_set(tmp_path, "1976", "Topps", ["Reggie Jackson #500|5||"], "baseball")
+    sets.add_set(tmp_path, "1976", "Topps Football", ["Fran Tarkenton #500|2.75|44|210|12.50|4.25|"], "football")
+    app.write_catalogue(tmp_path, [], [dict(card_id=cid, batch="test", status="ok",
+                                            miscut="review" if cid == "cut" else "")
+                                       for cid in ("cut", "baseball")])
+    service = app.CardApp(tmp_path)
+    for cid, player in (("cut", "FRAN TARKENTON"), ("baseball", "REGGIE JACKSON")):
+        proof = dict(front=player.title(), back=player, number="500", sure=False, twin=False, warning="")
+        service.device_read_card(cid, dict(year="1976", brand="TOPPS", card_number="500", player=player,
+                                           evidence=proof))
+    _, (cut, baseball) = app.read_catalogue(tmp_path)
+    assert cut["brand"] == "TOPPS FOOTBALL" and cut["card_code"] == "1976-TOPPSFOOTBALL-500-TARKENTON"
+    assert cut["price_note"] == miscut.PRICE_NOTE and not cut["price_ungraded"]
+    assert baseball["brand"] == "TOPPS" and baseball["price_ungraded"] == "5.00"
+    assert prices.price_library(tmp_path, redo=True) == (1, 1)
+    cleared = service.update_card("cut", {"miscut": ""})
+    assert cleared["price_ungraded"] == "2.75" and cleared["price_psa8"] == "12.50"
+    assert prices.price_library(tmp_path, redo=True) == (2, 2)
+    _, rows = app.read_catalogue(tmp_path)
+    listed = sets.load_checklist(tmp_path)
+    assert [(s["brand"], s["have"]) for s in sets.inventory(rows, listed)] == [
+        ("TOPPS", 1), ("TOPPS FOOTBALL", 1)]
+    # Reconcile a reading made before the football guide arrived.
+    bare = cut | {"brand": "TOPPS"}
+    assert sets.check_identity(bare, listed)["brand"] == "TOPPS FOOTBALL"
+    for change in ({"read_number": "501"}, {"read_back": ""}, {"read_front": "OTHER TARKENTON"},
+                   {"card_size": "mini"}, {"year": "1975"}, {"read_by": "hand"}, {"brand": "FLEER"}):
+        assert not sets.football_match(bare | change, listed)
+
+
 @pytest.fixture
 def twins(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))

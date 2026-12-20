@@ -290,11 +290,19 @@ public struct GuideMatcher: Sendable {
         "CHAMPIONSHIP", "CHAMPIONSHIPS", "GAME", "ALL", "PITCHERS", "CATCHERS", "INFIELDERS", "OUTFIELDERS",
         "SHORTSTOPS", "MANAGERS", "LEAGUE", "FIELD", "CARD", "THE", "MVP", "MVPS", "LDRS",
     ]
-    private static let clubs: Set<String> = [
+    // A team heading can be an exact match to another year's team card.
+    // Keep it out of the independent player names used to detect a swapped back.
+    static let footballClubs = [
+        "BEARS", "BENGALS", "BILLS", "BRONCOS", "BROWNS", "BUCCANEERS", "CARDINALS", "CHARGERS",
+        "CHIEFS", "COLTS", "COWBOYS", "DOLPHINS", "EAGLES", "FALCONS", "49ERS", "GIANTS", "JETS",
+        "LIONS", "OILERS", "PACKERS", "PATRIOTS", "RAIDERS", "RAMS", "REDSKINS", "SAINTS", "SEAHAWKS",
+        "STEELERS", "VIKINGS",
+    ]
+    private static let clubs = Set(footballClubs + [
         "ANGELS", "ASTROS", "ATHLETICS", "AS", "BLUE", "JAYS", "BRAVES", "BREWERS", "CARDINALS", "CUBS", "DODGERS",
         "EXPOS", "GIANTS", "INDIANS", "MARINERS", "METS", "ORIOLES", "PADRES", "PHILLIES", "PILOTS", "PIRATES",
         "RANGERS", "REDS", "ROYALS", "SENATORS", "SOX", "TIGERS", "TWINS", "YANKEES",
-    ]
+    ])
     /// Words in the title of a card that shows several players, or none: a name read on such a
     /// card is of a player who is on it, not the name of the card.
     private static let titlesOfOtherCards: Set<String> = [
@@ -349,7 +357,7 @@ public struct GuideMatcher: Sendable {
     }
 
     static func isPersonName(_ words: [String]) -> Bool {
-        guard (2 ... 4).contains(words.count) else { return false }
+        guard (2 ... 4).contains(words.count), !footballClubs.contains(words.last ?? "") else { return false }
         return !words.contains(where: notAPerson.contains)
     }
 
@@ -710,6 +718,25 @@ public struct GuideMatcher: Sendable {
     }
 
     // MARK: - Matching
+
+    /// An independent front name, numbered player heading and publisher imprint
+    /// all agree. Reject ties across sports, sizes or subsets of the same maker.
+    func footballPlayer(year: String, maker: String, number: String, player: String) -> GuideCandidate? {
+        let name = Self.words(player)
+        guard Self.isPersonName(name), let printedYear = Int(year) else { return nil }
+        let matches = (byNumber[GuideSet.numberKey(number)] ?? []).compactMap { index -> Entry? in
+            let entry = entries[index]
+            guard entry.year == printedYear, entry.maker == maker.uppercased(), entry.isPerson else { return nil }
+            let card = guide.sets[entry.set].cards[entry.card]
+            return card.names.contains { Self.words($0) == name } ? entry : nil
+        }
+        guard matches.count == 1, let entry = matches.first, entry.twinId == nil else { return nil }
+        let set = guide.sets[entry.set]
+        guard GuideSet.makerKey(set.brand) == GuideSet.makerKey(maker) + "football" else { return nil }
+        let evidence = GuideEvidence(name: .exact, number: .printed, year: .printed, maker: .agrees)
+        return GuideCandidate(setId: set.id, year: set.year, brand: set.brand, card: set.cards[entry.card],
+                              evidence: evidence, score: Self.score(evidence), sizeTwin: false)
+    }
 
     private func singlePlayer(on side: Side) -> String? {
         let names = Set(side.names.compactMap { index, level -> String? in

@@ -563,7 +563,7 @@ struct OfflineGuideTests {
        {"year": "1981", "brand": "FLEER", "twin": "",
         "cards": [{"number": "87", "player": "GRAIG NETTLES", "ungraded": "2.73", "psa9": "31.00", "psa10": "72.49",
                    "dearest": "11.42", "dearest_name": "GRAIG NETTLES (CRAIG ON BACK)"},
-                  {"number": 547, "player": "DON HOOD | PETE VUCKOVICH", "ungraded": 1.06}]},
+                  {"number": 547, "player": "DON HOOD | PETE VUCKOVICH", "ungraded": 1.06, "psa6": 4, "psa7": "9.00"}]},
        {"year": 1975, "brand": "TOPPS MINI", "twin": "TOPPS", "cards": [{"number": "590", "player": "CESAR CEDENO"}],
         "something_new": true}
      ]}
@@ -578,6 +578,9 @@ struct OfflineGuideTests {
         #expect(nettles.hasPrice && !guide.sets[1].cards[0].hasPrice)
         // a number where a text is expected is taken as its text
         let hood = guide.sets[0].cards[1]
+        #expect(nettles.psa6.isEmpty && nettles.psa7.isEmpty)
+        #expect(hood.psa6 == "4" && hood.psa7 == "9.00")
+        #expect(GuideCard(number: "2", player: "Player", psa7: "9.00").hasPrice)
         #expect(hood.number == "547" && hood.ungraded == "1.06" && hood.names == ["DON HOOD", "PETE VUCKOVICH"])
         #expect(guide.sets[1].year == "1975" && guide.sets[1].title == "1975 Topps Mini")
         #expect(guide.sets[1].id == "1975|toppsmini" && guide.sets[1].twinId == "1975|topps")

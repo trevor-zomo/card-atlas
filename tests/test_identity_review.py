@@ -274,6 +274,23 @@ def test_matching_faces_exclude_another_player_and_pause_prices_in_cut_review(wo
     assert "sport" in cleared["price_note"]
 
 
+def test_both_faces_can_qualify_a_football_draft_before_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    sets.add_set(tmp_path, "1976", "Topps", ["Dodgers Team #46|5||"], "baseball")
+    sets.add_set(tmp_path, "1976", "Topps Football", ["Neil Clabo #46|1||"], "football")
+    app.write_catalogue(tmp_path, [], [dict(card_id="A", status="ok", batch="test")])
+    api = app.CardApp(tmp_path)
+    proof = dict(front="Neil Clabo", back="NEIL CLABO", number="46", warning="")
+    reading = dict(year="1976", brand="TOPPS", card_number="46", player="NEIL CLABO", evidence=proof)
+    action(api, review.detail(api, "A"), "stage", reading=reading, suggestions=[])
+    item = review.detail(api, "A")
+    assert item["fields"]["brand"] == "TOPPS FOOTBALL"
+    assert [c["player"] for c in item["candidates"]] == ["NEIL CLABO"]
+    action(api, item, "confirm", fields=item["fields"])
+    _, (row,) = app.read_catalogue(tmp_path)
+    assert row["price_ungraded"] == "1.00" and row["card_code"] == "1976-TOPPSFOOTBALL-46-CLABO"
+
+
 def test_device_draft_and_defer_across_restart(workspace):
     api = workspace
     draft = dict(reading=CARD | {"evidence": dict(front="PETE ROSE", number="320", warning="Compare the back.")},

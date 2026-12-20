@@ -304,6 +304,54 @@ struct OnDeviceCardReaderTests {
         }
     }
 
+    @Test("A football player and printed number outweigh a club heading and other sports")
+    func footballSetReading() {
+        let football = GuideSet(year: "1976", brand: "TOPPS FOOTBALL", cards: [
+            GuideCard(number: "53", player: "MIKE BARNES"), GuideCard(number: "303", player: "DICK HIMES"),
+            GuideCard(number: "441", player: "MICK TINGELHOFF"), GuideCard(number: "500", player: "FRAN TARKENTON")
+        ])
+        let baseball = GuideSet(year: "1976", brand: "TOPPS", cards: [
+            GuideCard(number: "303", player: "OTHER PLAYER"), GuideCard(number: "500", player: "REGGIE JACKSON")
+        ])
+        let teams = GuideSet(year: "1980", brand: "TOPPS FOOTBALL", cards: [
+            GuideCard(number: "303", player: "GREEN BAY PACKERS"), GuideCard(number: "101", player: "BALTIMORE COLTS"),
+            GuideCard(number: "110", player: "MINNESOTA VIKINGS")
+        ])
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "football", sets: [baseball, football, teams]))
+        func scan(_ name: String, _ number: String, _ club: String, _ line: String) -> DeviceCardReading {
+            let front = SideOCRResult(lines: [ReadLine("TACKLE"), ReadLine(name)])
+            let back = SideOCRResult(lines: [
+                ReadLine(number, x: 0.06, y: 0.1, width: 0.05, height: 0.05),
+                ReadLine(club, x: 0.21, y: 0.09, width: 0.32, height: 0.04),
+                ReadLine(line, x: 0.18, y: 0.15, width: 0.32, height: 0.05),
+                ReadLine("Height: 6'4 Weight: 255"), ReadLine("Drafted: #3-1968"), ReadLine("O 1976, TOPPS")
+            ])
+            return OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+        }
+        for (number, name, club, position) in [
+            ("303", "DICK HIMES", "GREEN BAY PACKERS", "T"),
+            ("441", "MICK TINGELHOFF", "MINNESOTA VIKINGS", "C"),
+            ("500", "FRAN TARKENTON", "MINNESOTA VIKINGS", "QB")
+        ] {
+            let result = scan(name, number, club, "\(name) • \(position)")
+            #expect(result.confidence == .sure && result.isIdentifiable)
+            #expect(result.year == "1976" && result.brand == "TOPPS FOOTBALL")
+            #expect(result.cardNumber == number && result.player == name)
+            #expect(result.evidence?.front == name && result.evidence?.back == name)
+            #expect(result.evidence?.number == number && result.evidence?.warning == "")
+        }
+        let short = scan("MIKE BARNES", "5", "BALTIMORE COLTS", "MIKE BARNES - DT")
+        #expect(short.confidence == .ocrOnly && short.cardNumber == "5")
+        #expect(short.evidence?.sure == false)
+        let conflict = scan("DICK HIMES", "500", "MINNESOTA VIKINGS", "FRAN TARKENTON • QB")
+        #expect(!conflict.isIdentifiable && conflict.identifyNote.contains("pair"))
+
+        let tie = GuideSet(year: "1976", brand: "TOPPS", cards: [GuideCard(number: "303", player: "DICK HIMES")])
+        let ambiguous = GuideMatcher(guide: OfflineGuide(version: "tie", sets: [football, tie]))
+        #expect(ambiguous.footballPlayer(year: "1976", maker: "TOPPS", number: "303", player: "DICK HIMES") == nil)
+        #expect(matcher.footballPlayer(year: "1976", maker: "TOPPS", number: "303", player: "OTHER HIMES") == nil)
+    }
+
     @Test("An unrelated numbered back outside the cached checklists needs pair review")
     func unrelatedPlayerHeading() {
         let front = SideOCRResult(lines: [ReadLine("QUARTERBACK"), ReadLine("BERT JONES")])

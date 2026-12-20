@@ -179,7 +179,7 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
     if not listed:
         return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}, None
 
-    # Guide keys omit sport. When both faces and the printed number agree,
+    # A reader may still report only the maker. When both faces and the printed number agree,
     # neither a shared surname nor a missing code permits a number-only match.
     certain = bool(row.get("card_code"))
     printed = paired_name(row)

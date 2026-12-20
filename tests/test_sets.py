@@ -43,6 +43,44 @@ def read(path):
         return list(csv.DictReader(f))
 
 
+def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path):
+    library = make_library(tmp_path, [card("1", "TEST PLAYER", year="1976", brand="TOPPS FOOTBALL")])
+    sets.add_set(library, "1976", "Topps", ["Baseball Player #1|4.50||"], "baseball")
+    listing = tmp_path / "football.txt"
+    listing.write_text("Test Player #1|2|40|80|15|10|6|Raw and graded guides\n"
+                       "Second Player #2||||7|||Grade 8 guide\n")
+    args = ["--library", str(library), "--sport", "football"]
+    sets.main([*args, "--add", "1976", "Topps", "--list", str(listing), "--source", "football"])
+    guide = read(library / prices.GUIDE_FILE)
+    assert len(guide) == 3
+    baseball, first, second = guide
+    assert baseball["brand"] == "TOPPS" and baseball["price_ungraded"] == "4.50"
+    assert first["brand"] == second["brand"] == "TOPPS FOOTBALL"
+    assert [first[k] for k in prices.PRICE_FIELDS] == ["2.00", "6.00", "10.00", "15.00", "40.00", "80.00"]
+    assert first["source"] == "Raw and graded guides"
+    assert second["price_psa8"] == "7.00" and not second["price_ungraded"]
+    assert sets.load_checklist(library).cards[("1976", "toppsfootball", "1")]["source"] == "football"
+    sets.main([*args, "--missing", "1976", "Topps Football", "--output", str(tmp_path / "missing.csv")])
+    assert [entry["card_number"] for entry in read(tmp_path / "missing.csv")] == ["2"]
+    listing.write_text("Test Player #1|3|44|88\nOther Player #2|2||\n")
+    sets.main([*args, "--add", "1976", "Topps Football", "--list", str(listing), "--source", "new"])
+    _, first, second = read(library / prices.GUIDE_FILE)
+    assert first["price_psa6"] == "6.00" and first["price_psa8"] == "15.00" and "graded guides" in first["source"]
+    assert not second["price_psa8"] and second["source"] == "new"
+
+
+def test_missing_football_can_be_exported_before_the_first_scan(tmp_path):
+    sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #2|2||"])
+    sets.add_set(tmp_path, "1976", "Topps Football", ["Football Player #10|3||", "Another Player #2|1||"])
+    assert not (tmp_path / "cards.csv").exists()
+    out = tmp_path / "want.csv"
+    sets.main(["--library", str(tmp_path), "--sport", "football", "--missing", "1976", "Topps",
+               "--output", str(out)])
+    assert read(out) == [{"card_number": "2", "player": "ANOTHER PLAYER"},
+                         {"card_number": "10", "player": "FOOTBALL PLAYER"}]
+    assert not (tmp_path / "cards.csv").exists()
+
+
 def test_a_list_of_a_set_fills_the_checklist_and_the_price_guide(tmp_path):
     library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
     (library / prices.GUIDE_FILE).write_text(
