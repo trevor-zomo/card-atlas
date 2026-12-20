@@ -27,7 +27,9 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
 
 ## Populating Checklists & Prices on Day 1
 
-A brand-new library starts without set checklists or prices. You can still scan, crop, measure `scan_grade`, and enter card details by hand immediately; whenever you want automatic set matching, missing-card tracking, offline Card Show Mode lookups, and local valuations, populate your library's `checklist.csv` and `prices.db`:
+Open **Sets → Browse checklists and prices** to see the guides already in the library, even before scanning a card. Search for a season or sport to narrow the list, then choose a set to see its checklist. Search for `1979 Gretzky #18` to compare matching cards across sets. The `#` asks for the exact number, including any regional letter. Switch **Raw** to a PSA grade to see its reference prices in US dollars. A dash means there is no usable price at that grade. Browsing leaves your collection and its totals unchanged.
+
+A brand-new library starts without set checklists or prices. You can still scan, crop, measure `scan_grade`, and enter card details by hand. Adding checklists and prices enables automatic set matching, missing-card tracking, offline Card Show Mode lookups and local valuations.
 
 ### Option A: Add a Set from a Plain-Text List (`card-grading-sets --add`)
 

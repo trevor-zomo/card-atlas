@@ -557,6 +557,32 @@ struct GuideMatcherTests {
 
 @Suite("OfflineGuide")
 struct OfflineGuideTests {
+    @Test("All checklists are searchable before collecting a card, with prices kept by issue")
+    func browse() {
+        let baseball = GuideSet(year: "1979", brand: "TOPPS", cards: [card("18", "OTHER PLAYER")])
+        let opc = GuideSet(year: "1979", brand: "O-PEE-CHEE HOCKEY", cards: [card("18", "SAME PLAYER", "1.99")])
+        let topps = GuideSet(year: "1979", brand: "TOPPS HOCKEY",
+                             cards: [card("18", "SAME PLAYER", "3.25"), card("180", "SAME PLAYER")])
+        let panel = GuideSet(year: "1980", brand: "TOPPS BASKETBALL", cards: [card("34-174-139", "THREE PLAYERS")])
+        let region = GuideSet(year: "1981", brand: "TOPPS BASKETBALL", cards: [card("M67", "MIDWEST PLAYER")])
+        let lists = OfflineGuide(version: "sample", sets: [baseball, opc, topps, panel, region])
+        #expect(lists.browse("") == .index(lists.sets))
+        #expect(lists.browse("baseball") == .index([baseball]))
+        #expect(lists.browse("1979-80 hockey") == .index([opc, topps]))
+        #expect(opc.checklistTitle == "1979–80 O-Pee-Chee Hockey")
+        var just18 = topps
+        just18.cards.removeLast()
+        #expect(lists.browse("same #18") == .cards([opc, just18]))
+        #expect(lists.browse("#18", inSet: topps.id) == .cards([just18]))
+        #expect(lists.browse("OPC #18") == .cards([opc]))
+        #expect(lists.browse("basketball #34-174-139") == .cards([panel]))
+        #expect(lists.browse("#m67") == .cards([region]))
+        #expect(lists.browse("#67") == .cards([]))
+        #expect(lists.browse("#34") == .cards([]))
+        #expect(lists.browse("79", inSet: opc.id) == .cards([]))
+        #expect(lists.browse("", inSet: "unavailable") == .cards([]))
+    }
+
     private static let export = """
     {"format": 1, "version": "4a45d76947174363", "made_at": "2026-11-21T10:15:00", "cards": 3,
      "sets": [

@@ -158,6 +158,23 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       $("missing-search").value = "#58b";
       $("missing-search").oninput();
       result.noExport = $("missingcopy").disabled && $("missingsave").disabled;
+      const lists = [
+        {year:"1979", brand:"TOPPS", cards:[{number:"18", player:"BASEBALL PLAYER"}]},
+        {year:"1979", brand:"O-PEE-CHEE HOCKEY", cards:[{number:"18", player:"SAME PLAYER", ungraded:"1.99"}]},
+        {year:"1979", brand:"TOPPS HOCKEY", cards:[{number:"18", player:"SAME PLAYER", ungraded:"3.25"},
+          {number:"180", player:"SAME PLAYER"}]},
+        {year:"1980", brand:"TOPPS BASKETBALL", cards:[{number:"34-174-139", player:"THREE PLAYERS"}]},
+        {year:"1981", brand:"TOPPS BASKETBALL", cards:[{number:"M67", player:"MIDWEST PLAYER"}]},
+      ];
+      const prices = (term, selected) => browseGuide(lists, term, selected).rows.map(r => r.card.ungraded);
+      result.guide = {
+        titles:browseGuide(lists, "1979-80 hockey").rows.map(guideTitle),
+        baseball:browseGuide(lists, "baseball").rows.map(guideTitle),
+        both:prices("same #18"), issuer:prices("OPC same #18"), one:prices("#18", lists[2]),
+        panel:browseGuide(lists, "basketball #34-174-139").rows[0].card.number,
+        region:browseGuide(lists, "#m67").rows[0].card.number,
+        ambiguous:prices("#67").length, partial:prices("#34").length,
+      };
       state.cards = Array.from({length:52}, (_, i) => ({...state.cards[0], card_id:"item-" + i,
         batch:"box", card_number:String(i), set_aside:"test", kept_apart:"", duplicate:"", same_as:"",
         load_place:i+1, load_size:52}));

@@ -75,6 +75,120 @@ function missingCards(set, search) {
     : (card.card_number + " " + card.player).toLowerCase().includes(word)));
 }
 
+// The guide includes sets with no holdings. Never add these to the collection totals.
+function guideTitle(set) {
+  const season = / (BASKETBALL|HOCKEY)$/i.test(set.brand) && /^\d{4}$/.test(set.year);
+  const year = season ? set.year + "–" + String(Number(set.year) + 1).slice(-2) : set.year;
+  const sport = / (BASEBALL|BASKETBALL|FOOTBALL|HOCKEY)$/i.test(set.brand) ? "" : " Baseball";
+  return setTitle({...set, year}) + sport;
+}
+
+function browseGuide(sets, search, selected = null) {
+  const words = search.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
+  const groups = (selected ? [selected] : sets).map(set => {
+    const key = makerKey(guideTitle(set)) + (makerKey(set.brand).startsWith("opeechee") ? "opc" : "");
+    const terms = words.filter(word => selected || word.startsWith("#") || !key.includes(makerKey(word)));
+    return {set, terms};
+  });
+  // A year, sport or maker opens the set index. A player or printed number searches across it.
+  const index = groups.filter(group => !group.terms.length);
+  if (!selected && index.length) return {index:true, rows:index.map(group => group.set)};
+  const rows = [];
+  for (const {set, terms} of groups) {
+    for (const card of set.cards) {
+      if (terms.every(word => word.startsWith("#") ? numberKey(card.number) === numberKey(word)
+        : (card.number + " " + card.player).toLowerCase().includes(word))) rows.push({set, card});
+    }
+  }
+  return {index:false, rows};
+}
+
+let guideRequest = 0;
+async function openGuide() {
+  const dialog = $("guide"), search = $("guide-search"), grade = $("guide-grade");
+  const list = $("guide-list"), count = $("guide-count"), request = ++guideRequest;
+  search.value = "";
+  search.placeholder = "Player, #number, year or sport";
+  search.disabled = true;
+  grade.value = "ungraded";
+  grade.hidden = $("guide-scope").hidden = true;
+  count.textContent = "Loading checklists…";
+  list.replaceChildren();
+  if (!dialog.open) dialog.showModal();
+  let sets;
+  try {
+    const guide = await api("/api/guide");
+    if (!dialog.open || request !== guideRequest) return;
+    sets = guide.sets;
+    if (!sets.length) {
+      count.textContent = "This library has no checklists yet.";
+      return;
+    }
+  } catch (error) {
+    if (!dialog.open || request !== guideRequest) return;
+    count.textContent = error.message;
+    list.replaceChildren(h("button", {onclick:openGuide}, "Try again"));
+    return;
+  }
+  let selected = null, previous = "", previousTop = 0;
+  function choose(set) {
+    if (set) { previous = search.value; previousTop = list.scrollTop; }
+    selected = set;
+    $("guide-scope").hidden = !set;
+    $("guide-set").textContent = set ? guideTitle(set) : "";
+    search.value = set ? "" : previous;
+    search.placeholder = set ? "Player or #number" : "Player, #number, year or sport";
+    render();
+    if (!set) list.scrollTop = previousTop;
+  }
+  function render() {
+    const {index, rows} = browseGuide(sets, search.value, selected);
+    grade.hidden = index || !rows.length;
+    count.textContent = index ? rows.length + (rows.length === 1 ? " set" : " sets") + " · " +
+      cardsOf(rows.reduce((sum, set) => sum + set.cards.length, 0)) : cardsOf(rows.length) + " · USD";
+    list.replaceChildren();
+    list.scrollTop = 0;
+    if (!rows.length) list.append(h("p", {className:"muted"}, "No matches. Try a name or an exact number like #18."));
+    if (index) {
+      for (const set of rows) list.append(h("button", {className:"guide-row", onclick:() => choose(set)},
+        h("span", {}, guideTitle(set)), h("span", {className:"muted"}, cardsOf(set.cards.length) + " ›")));
+      return;
+    }
+    let shown = 0;
+    const more = h("button", {className:"wide", onclick:appendRows}, "Show more");
+    function appendRows() {
+      more.remove();
+      for (const {set, card} of rows.slice(shown, shown + 80)) {
+        list.append(h("div", {className:"guide-row"},
+          h("div", {}, h("b", {}, "#" + card.number + "  " + nice(card.player)),
+            !selected && h("div", {className:"muted"}, guideTitle(set))),
+          h("span", {className:"guide-price"}, card[grade.value] ? money(card[grade.value]) : "—")));
+        shown++;
+      }
+      if (shown < rows.length) list.append(more);
+    }
+    appendRows();
+    grade.onchange = () => {
+      list.querySelectorAll(".guide-price").forEach((node, i) => {
+        const value = rows[i].card[grade.value];
+        node.textContent = value ? money(value) : "—";
+      });
+    };
+  }
+  $("guide-back").onclick = () => choose(null);
+  search.disabled = false;
+  search.oninput = render;
+  render();
+}
+
+$("guide-open").onclick = openGuide;
+$("guide-close").onclick = () => $("guide").close();
+$("guide").onclose = () => {
+  guideRequest++;
+  $("guide-search").oninput = $("guide-grade").onchange = $("guide-back").onclick = null;
+  $("guide-list").replaceChildren();
+};
+
 function showMissing(set) {
   $("missingtitle").textContent = setTitle(set);
   const search = $("missing-search");

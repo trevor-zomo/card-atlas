@@ -369,6 +369,7 @@
   <!-- SETS TAB -->
   <div class="view" id="view-sets" hidden>
     <div class="column">
+      <button type="button" id="guide-open" aria-haspopup="dialog">Browse checklists and prices</button>
       <div id="set-tools" hidden>
         <input type="search" id="set-search" placeholder="Year or maker" aria-label="Find a set by year or maker">
         <select id="set-order" aria-label="Sort sets by">
@@ -824,6 +825,30 @@
     <button type="button" id="rescan-folder">Import folder</button>
   </div>
   <p class="review-note" id="rescan-draft" hidden>Finish or clear the current upload in Add cards first. Your selection is still there.</p>
+</dialog>
+
+<dialog id="guide" aria-labelledby="guide-title">
+  <div class="head">
+    <h2 id="guide-title">Checklists and prices</h2>
+    <button id="guide-close" class="small">Done</button>
+  </div>
+  <div id="guide-scope" hidden>
+    <button id="guide-back" class="small">All sets</button>
+    <strong id="guide-set"></strong>
+  </div>
+  <input type="search" id="guide-search" aria-label="Search checklists" placeholder="Player, #number, year or sport">
+  <div id="guide-tools">
+    <span id="guide-count" role="status"></span>
+    <select id="guide-grade" aria-label="Guide price" hidden>
+      <option value="ungraded">Raw</option>
+      <option value="psa6">PSA 6</option>
+      <option value="psa7">PSA 7</option>
+      <option value="psa8">PSA 8</option>
+      <option value="psa9">PSA 9</option>
+      <option value="psa10">PSA 10</option>
+    </select>
+  </div>
+  <div id="guide-list" role="region" aria-label="Guide results" tabindex="0"></div>
 </dialog>
 
 <dialog id="missing" aria-labelledby="missingtitle">

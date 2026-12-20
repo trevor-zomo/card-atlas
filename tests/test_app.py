@@ -1085,6 +1085,12 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
     assert result["order"] == ["1975", "1981", "1968"]
     assert result["filter"] == ["1975 O-Pee-Chee"]
     assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
+    assert result["guide"] == {
+        "titles": ["1979–80 O-Pee-Chee Hockey", "1979–80 Topps Hockey"],
+        "baseball": ["1979 Topps Baseball"],
+        "both": ["1.99", "3.25"], "issuer": ["1.99"], "one": ["3.25"],
+        "panel": "34-174-139", "region": "M67", "ambiguous": 0, "partial": 0,
+    }
     assert result["first"] == [48, 52, False] and result["more"] == [52, 52, True]
     assert result["last"] == ["item-51"]
     assert result["collapsed"] == ["52 cards", 0] and result["preview"] == 6

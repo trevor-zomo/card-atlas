@@ -85,6 +85,15 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     public var id: String { GuideSet.id(year: year, brand: brand) }
     public var title: String { SetInventory.title(year: year, brand: brand) }
+    /// Distinguish the original baseball lists from other sports by the same maker.
+    public var checklistTitle: String {
+        let label = brand.uppercased()
+        if (label.hasSuffix(" BASKETBALL") || label.hasSuffix(" HOCKEY")), year.count == 4, let start = Int(year) {
+            return SetInventory.title(year: year + "–" + String(start + 1).suffix(2), brand: brand)
+        }
+        return GuideMatcher.sports.contains(where: { label.hasSuffix(" " + $0) }) || label.hasSuffix(" BASEBALL")
+            ? title : title + " Baseball"
+    }
     /// The other size of this set, as the id of that set; `nil` when it has none.
     public var twinId: String? { twin.isEmpty ? nil : GuideSet.id(year: year, brand: twin) }
 
@@ -130,6 +139,38 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
     public var sets: [GuideSet]
 
     public var cardCount: Int { sets.reduce(0) { $0 + $1.cards.count } }
+
+    public enum Results: Sendable, Equatable {
+        case index([GuideSet])
+        case cards([GuideSet])
+    }
+
+    /// A sport, season or maker narrows the index. Search player names and exact printed
+    /// numbers across sets, or just inside the chosen checklist. Preserve the original prices.
+    public func browse(_ search: String, inSet selected: String? = nil) -> Results {
+        let words = search.lowercased().split(whereSeparator: \.isWhitespace).filter { $0 != "#" }.map(String.init)
+        let groups = sets.filter { selected == nil || $0.id == selected }.map { set in
+            let alias = GuideSet.makerKey(set.brand).hasPrefix("opeechee") ? "opc" : ""
+            let key = GuideSet.makerKey(set.checklistTitle) + alias
+            let terms = words.filter { selected != nil || $0.hasPrefix("#") || !key.contains(GuideSet.makerKey($0)) }
+            return (set, terms)
+        }
+        if selected == nil {
+            let index = groups.compactMap { set, terms in terms.isEmpty ? set : nil }
+            if !index.isEmpty || groups.isEmpty { return .index(index) }
+        }
+        return .cards(groups.compactMap { set, terms in
+            if terms.isEmpty { return set }
+            var result = set
+            result.cards = set.cards.filter { card in
+                terms.allSatisfy { term in
+                    if term.hasPrefix("#") { return GuideSet.numberKey(term) == GuideSet.numberKey(card.number) }
+                    return (card.number + " " + card.player).lowercased().contains(term)
+                }
+            }
+            return result.cards.isEmpty ? nil : result
+        })
+    }
 
     enum CodingKeys: String, CodingKey {
         case format, version, sets
