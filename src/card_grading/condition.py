@@ -894,6 +894,15 @@ def assess(front: Image.Image, back: Image.Image | None = None, dpi: float = 300
     return assess_scans([(front, back, cut_off, centring)], dpi)
 
 
+def _look_pair(scan: tuple, resolution: float, edges: tuple[str, str] | None):
+    def measure(side: str, image: Image.Image):
+        front = side == "front"
+        edge = edges[0 if front else 1] if edges is not None else None
+        return _look(image, resolution, side, scan[3] if front else None, scan[2], start=edge)
+
+    return rgb.process_sides(scan[0], scan[1], measure)
+
+
 def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                  feed_edges: list[tuple[str, str]] | None = None) -> Condition:
     """What several scans of one card say of its condition together (see ``assess``, which is this for one scan).
@@ -911,27 +920,21 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     measured there is no grade (see ``MAX_GRADE_FRONT_UNSEEN``), unless something that was
     measured limits the card to an 8 or lower: such a limit stands, whatever was not seen.
     """
-    looked: dict[str, Look | None] = {}
     resolutions = [scan[4] if len(scan) > 4 and scan[4] else dpi for scan in scans]
-    fronts: list[Centering | None] = [None] * len(scans)
-    for side, place in (("front", 0), ("back", 1)):
-        indices = [i for i, scan in enumerate(scans) if scan[place] is not None]
-        if not indices:
-            continue
-        looks = []
-        base_resolution = resolutions[indices[0]]
-        for i in indices:
-            scan = scans[i]
-            edge = feed_edges[i][place] if feed_edges is not None else None
-            centring, look = _look(scan[place], resolutions[i], side, scan[3] if place == 0 else None,
-                                   scan[2], start=edge)
-            if place == 0:
-                fronts[i] = centring
+    fronts: list[Centering | None] = []
+    looks: dict[str, list[Look]] = {"front": [], "back": []}
+    bases: dict[str, float] = {}
+    for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
+        pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None)
+        fronts.append(pair["front"][0] if "front" in pair else None)
+        for side, (centring, look) in pair.items():
+            base = bases.setdefault(side, resolution)
             if look is not None:
-                if centring is not None and resolutions[i] != base_resolution:
-                    look = replace(look, centring=centring.scaled(base_resolution / resolutions[i]))
-                looks.append(look)
-        looked[side] = _together(looks) if looks else None
+                if centring is not None and resolution != base:
+                    look = replace(look, centring=centring.scaled(base / resolution))
+                looks[side].append(look)
+    # Preserve the distinction between an absent face and an image with no measurable outline.
+    looked = {side: _together(found) if found else None for side, found in looks.items() if side in bases}
     result = assess_looks(looked, resolutions, any(scan[2] for scan in scans))
     return replace(result, front_centrings=tuple(fronts))
 

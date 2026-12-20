@@ -1,4 +1,5 @@
 import math
+import threading
 
 import numpy as np
 import pytest
@@ -6,7 +7,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, condition, defects, prices  # noqa: E402
+from card_grading import app, condition, defects, prices, rgb  # noqa: E402
 
 BACKING = (198, 207, 215)
 BORDER = (245, 245, 238)
@@ -23,6 +24,33 @@ def make_card(border=BORDER, size=(750, 1050)):
     card = Image.new("RGB", size, border)
     card.paste((150, 40, 40), (40, 40, size[0] - 40, size[1] - 40))
     return card
+
+
+def test_duplex_work_stays_serial_for_large_or_shared_images(monkeypatch):
+    front, back = make_card(), make_card()
+    owner = threading.get_ident()
+
+    def identify_thread(side, image):
+        return threading.get_ident()
+
+    assert rgb.process_sides(front, None, identify_thread) == {"front": owner}
+    assert rgb.process_sides(front, front, identify_thread) == {"front": owner, "back": owner}
+    result = rgb.process_sides(front, back, identify_thread)
+    assert list(result) == ["front", "back"] and result["front"] == owner and result["back"] != owner
+    monkeypatch.setattr(rgb, "MAX_PARALLEL_PIXELS", front.width * front.height - 1)
+    assert rgb.process_sides(front, back, identify_thread) == {"front": owner, "back": owner}
+
+
+def test_duplex_assessment_preserves_mixed_resolution_evidence_and_order(monkeypatch):
+    front, back = scan_of(make_card()), scan_of(make_card(border=(180, 135, 85)))
+    scans = [(front, None, True, None, 300), (front.resize((1556, 2156)), back.resize((1556, 2156)), True, None, 600),
+             (front, back, True, None, 300)]
+    edges = [("top", ""), ("bottom", "top"), ("top", "bottom")]
+    parallel = condition.assess_scans(scans, feed_edges=edges)
+    monkeypatch.setattr(rgb, "MAX_PARALLEL_PIXELS", 0)
+    serial = condition.assess_scans(scans, feed_edges=edges)
+    assert parallel == serial and parallel.front_centrings == serial.front_centrings
+    assert len(parallel.front_centrings) == 3 and parallel.back_corners_seen is not None
 
 
 def rounded(scan, corners, radius, margin=14):
@@ -262,8 +290,9 @@ def test_measure_each_face_once_even_when_the_front_has_no_measurable_border(mon
     monkeypatch.setattr(boundary, "measurement_plan", count_plan)
     monkeypatch.setattr(centering.BorderAnalysis, "measure", count_border)
     row = app_cards.measure_images([(front, back, False, 300)], 300)
-    assert aligned == [front, back]
-    assert measured == [(700, 500, 3), (728, 528, 3)]
+    # The two faces can start in either order, but each must be processed exactly once.
+    assert sorted(map(id, aligned)) == sorted((id(front), id(back)))
+    assert sorted(measured) == [(700, 500, 3), (728, 528, 3)]
     assert "centering_worst" not in row and row["corners_seen"] == "0"
 
 

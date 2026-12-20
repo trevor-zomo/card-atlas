@@ -1,8 +1,30 @@
 """Small pixel operations shared by the scanner and grader."""
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import TypeVar
+
 import cv2
 import numpy as np
 from PIL import Image
+
+# A standard card including its surround at 600 dpi is about 3.2 MP. Avoid holding
+# two working sets of full-page scans or high-resolution phone photos at once.
+MAX_PARALLEL_PIXELS = 4_000_000
+T = TypeVar("T")
+
+
+def process_sides(front: Image.Image | None, back: Image.Image | None,
+                  process: Callable[[str, Image.Image], T]) -> dict[str, T]:
+    """Overlap independent face work on one card. Always return front before back."""
+    if (front is None or back is None or front is back
+            or max(front.width * front.height, back.width * back.height) > MAX_PARALLEL_PIXELS):
+        return {side: process(side, image) for side, image in (("front", front), ("back", back))
+                if image is not None}
+    # The caller keeps the images open until both tasks finish, including on error.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(process, "back", back)
+        return {"front": process("front", front), "back": pending.result()}
 
 
 def pixels(image: Image.Image) -> np.ndarray:

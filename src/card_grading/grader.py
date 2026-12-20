@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import cv2
@@ -58,25 +58,21 @@ def _endpoint_url(base_url: str, suffix: str) -> str:
 
 
 @contextmanager
-def _aligned_scan(path: Path) -> Iterator[Image.Image]:
-    """Decode one side, respect orientation and align before either renderer downsizes it."""
+def _preparing(path: Path) -> Iterator[None]:
+    """Identify the failed scan for errors reading the header or rendering pixels."""
     try:
-        with Image.open(path) as raw:
-            raw.load()  # Some formats expose orientation only after decoding.
-            image = ImageOps.exif_transpose(raw) if raw.getexif().get(274, 1) != 1 else raw
-            yield grading_view(image if image.mode == "RGB" else image.convert("RGB"))
+        yield
     except (OSError, ValueError, Image.DecompressionBombError, cv2.error) as exc:
         raise ScanPreparationError(f"Could not prepare scan image {path.name}: {exc}") from exc
 
 
-def _encode_side(path: Path, max_side: int = MAX_SEND_SIDE) -> str:
-    """Render a standard full view without rewriting the source file."""
-    with _aligned_scan(path) as image:
-        if max(image.size) > max_side:
-            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        image.save(buf, format="JPEG", quality=92, subsampling=0)
-        return base64.b64encode(buf.getbuffer()).decode("ascii")
+def _encode_side(image: Image.Image) -> str:
+    """Encode an aligned standard full view."""
+    if max(image.size) > MAX_SEND_SIDE:
+        image.thumbnail((MAX_SEND_SIDE, MAX_SEND_SIDE), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", quality=92, subsampling=0)
+    return base64.b64encode(buf.getbuffer()).decode("ascii")
 
 
 def fetch_health(url: str = DEFAULT_GRADER_URL, timeout: float = 2.0) -> dict:
@@ -147,20 +143,16 @@ def _release_corners(pixels: np.ndarray) -> dict[str, str]:
     return corners
 
 
-def _release_views(front: Path, back: Path | None) -> dict:
+def _release_side(side: str, image: Image.Image) -> dict:
     """Match the v7 renderer's BGR, resizing and JPEG settings."""
     payload = {}
-    for side, path in (("front", front), ("back", back)):
-        if path is None:
-            continue
-        with _aligned_scan(path) as image:
-            pixels = cv2.cvtColor(rgb.pixels(image), cv2.COLOR_RGB2BGR)
-            if side == "front":
-                payload["corners_b64"] = _release_corners(pixels)
-            scale = MAX_SEND_SIDE / max(image.size)
-            if scale < 1:
-                pixels = cv2.resize(pixels, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-            payload[side + "_b64"] = _release_jpeg(pixels)
+    pixels = cv2.cvtColor(rgb.pixels(image), cv2.COLOR_RGB2BGR)
+    if side == "front":
+        payload["corners_b64"] = _release_corners(pixels)
+    scale = MAX_SEND_SIDE / max(image.size)
+    if scale < 1:
+        pixels = cv2.resize(pixels, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    payload[side + "_b64"] = _release_jpeg(pixels)
     return payload
 
 
@@ -190,13 +182,25 @@ def prepare_grade_images(front_path: Path, back_path: Path | None = None, *, rel
     """Build the exact grader request locally, without contacting a service or modifying either scan."""
     if not front_path.is_file():
         raise ScanPreparationError(f"Front scan missing: {front_path}")
-    back = back_path if back_path is not None and back_path.is_file() else None
-    if release_views:
-        return _release_views(front_path, back)
-    payload = {"front_b64": _encode_side(front_path)}
-    if back is not None:
-        payload["back_b64"] = _encode_side(back)
-    return payload
+    paths = {"front": front_path}
+    if back_path is not None and back_path.is_file():
+        paths["back"] = back_path
+
+    def render(side: str, raw: Image.Image) -> dict:
+        # Release decoded pixels immediately, even when a large pair runs sequentially.
+        with _preparing(paths[side]), closing(raw):
+            raw.load()  # Some formats expose orientation only after decoding.
+            image = ImageOps.exif_transpose(raw) if raw.getexif().get(274, 1) != 1 else raw
+            aligned = grading_view(image if image.mode == "RGB" else image.convert("RGB"))
+            return _release_side(side, aligned) if release_views else {side + "_b64": _encode_side(aligned)}
+
+    with ExitStack() as stack:
+        images = {}
+        for side, path in paths.items():
+            with _preparing(path):
+                images[side] = stack.enter_context(Image.open(path))
+        parts = rgb.process_sides(images["front"], images.get("back"), render)
+    return parts["front"] | parts.get("back", {})
 
 
 def _request_grade(url: str, payload: dict, timeout: float) -> object:

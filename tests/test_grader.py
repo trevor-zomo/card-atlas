@@ -13,7 +13,7 @@ from PIL import Image
 
 cv2 = pytest.importorskip("cv2")
 
-from card_grading import app, capture, grader  # noqa: E402
+from card_grading import app, capture, grader, rgb  # noqa: E402
 
 
 def _make_scan(path, size=(2100, 1500), color=(35, 90, 155)):
@@ -286,7 +286,7 @@ def test_invalid_probability_mass_is_rejected(value):
 def test_release_views_use_native_corners_and_reject_changed_model(tmp_path, monkeypatch):
     front = tmp_path / "front.jpg"
     _make_scan(front, size=(2400, 1800))
-    views = grader._release_views(front, None)
+    views = grader.prepare_grade_images(front, release_views=True)
     assert set(views["corners_b64"]) == {"tl", "tr", "bl", "br"}
     assert "back_b64" not in views
     for encoded in views["corners_b64"].values():
@@ -331,10 +331,24 @@ def test_release_corner_pixels_come_from_original_scan_before_downscaling(tmp_pa
 
 
 @pytest.mark.parametrize("release", [False, True])
-def test_corrupt_back_stops_before_upload(tmp_path, monkeypatch, release):
+def test_duplex_payload_is_identical_in_both_processing_modes(tmp_path, monkeypatch, release):
+    front, back = tmp_path / "front.jpg", tmp_path / "back.jpg"
+    _make_scan(front, size=(1500, 2100), color=(35, 180, 15))
+    _make_scan(back, size=(2100, 1500), color=(220, 30, 150))
+    together = grader.prepare_grade_images(front, back, release_views=release)
+    monkeypatch.setattr(rgb, "MAX_PARALLEL_PIXELS", 0)
+    separate = grader.prepare_grade_images(front, back, release_views=release)
+    assert list(together) == (["corners_b64"] if release else []) + ["front_b64", "back_b64"]
+    assert together == separate
+    assert together["front_b64"] != together["back_b64"]
+
+
+@pytest.mark.parametrize("release", [False, True])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_corrupt_back_stops_before_upload(tmp_path, monkeypatch, release, truncated):
     front, back = tmp_path / "front.jpg", tmp_path / "back.jpg"
     _make_scan(front, size=(250, 350))
-    back.write_bytes(b"bad jpeg")
+    back.write_bytes(front.read_bytes()[:-100] if truncated else b"bad jpeg")
     monkeypatch.setattr(grader, "_request_grade", lambda *args: pytest.fail("submitted an incomplete scan"))
     with pytest.raises(grader.GraderError, match="back.jpg"):
         grader.grade_card_images(front, back, release_views=release)
