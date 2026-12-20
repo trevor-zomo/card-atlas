@@ -3,6 +3,7 @@
 import hashlib
 import json
 import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -43,6 +44,55 @@ def test_raw_contacts_are_per_face_and_jpeg_counts_follow_grading(tmp_path):
     assert 0.15 < right["saved"]["mm"] < right["raw"]["mm"]
     assert right["corners"] == 2 and right["excluded_edge"]
     assert all((tmp_path / name).is_file() for name in ("crop_1.jpg", "raw_2.png", "saved_2.png"))
+
+
+@pytest.fixture
+def replay(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from scripts import benchmark_scans
+
+    def blocked(*args, **kwargs):
+        pytest.fail("offline benchmark attempted to use a device or service")
+
+    monkeypatch.setattr(capture, "scan_pages", blocked)
+    monkeypatch.setattr(capture, "find_scanner", blocked)
+    monkeypatch.setattr(benchmark_scans.grader, "_request_grade", blocked)
+    return benchmark_scans
+
+
+def test_offline_replay_is_repeatable_and_leaves_only_original_pages(tmp_path, monkeypatch, replay):
+    pages = [page(tmp_path / f"page_{i:04d}.tif", seed=i) for i in (1, 2)]
+    before = [p.read_bytes() for p in pages]
+    report = replay.benchmark(tmp_path, repeats=2)
+    assert report["pairs"] == report["prepared_pairs"] == 1 and report["dpi"] == 300
+    assert report["repeats"] == 2 and all(ms >= 0 for ms in report["milliseconds"].values())
+    assert report["sha256"].keys() == {"crops", "assess", "standard", "v7"}
+    assert report["sha256"]["standard"] != report["sha256"]["v7"]
+    assert str(tmp_path) not in json.dumps(report) and "front_b64" not in json.dumps(report)
+    monkeypatch.setattr(capture, "possible_miscut", lambda pair: True)
+    held = replay.benchmark(tmp_path, repeats=1)
+    assert held["prepared_pairs"] == 0 and held["milliseconds"]["v7"] == 0
+    assert held["source_sha256"] == report["source_sha256"] and held["sha256"]["crops"] != report["sha256"]["crops"]
+    assert sorted(tmp_path.iterdir()) == pages and [p.read_bytes() for p in pages] == before
+
+
+def test_replay_rejects_incomplete_or_mixed_runs_and_unstable_output(tmp_path, replay, monkeypatch):
+    with pytest.raises(ValueError, match="at least one"):
+        replay.benchmark(tmp_path, repeats=0)
+    page(tmp_path / "page_0001.tif")
+    with pytest.raises(ValueError, match="complete duplex"):
+        replay.benchmark(tmp_path)
+    other = page(tmp_path / "page_0003.tif", dpi=600)
+    with pytest.raises(ValueError, match="consecutive"):
+        replay.benchmark(tmp_path)
+    second = other.rename(tmp_path / "page_0002.tif")
+    with pytest.raises(ValueError, match="same resolution"):
+        replay.benchmark(tmp_path)
+    page(second, seed=11)
+    calls = iter(range(4))
+    monkeypatch.setattr(replay.grader, "prepare_grade_images", lambda *a, **kw: {"front_b64": str(next(calls))})
+    with pytest.raises(ValueError, match="different results"):
+        replay.benchmark(tmp_path, repeats=2)
 
 
 def test_sloping_edge_and_tight_crop_are_distinguished(tmp_path, monkeypatch):

@@ -101,6 +101,24 @@ python -m pytest
 swift test --package-path apple   # on macOS
 ```
 
+### Timing Epson processing and grade preparation
+
+Run this on one finished calibration folder containing consecutive duplex pages from `page_0001.tif` onward. Use the same folder, machine and dependency versions for both revisions.
+
+```bash
+python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3
+```
+
+Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats.
+
+The JSON reports median milliseconds per batch. Compare `source_sha256`, pair counts and the four output fingerprints before comparing speed. Hashing and the initial file checks are outside the timings.
+
+- `import` includes pairing, crop selection, JPEG encoding and catalogue writes. The `crops` fingerprint covers both saved images and capture flags.
+- `assess` measures the saved pairs. Its fingerprint covers the centering, wear, coverage and edge-confidence columns.
+- `standard` and `v7` render alternative requests for the same eligible pairs. The v7 renderer takes native front corners before resizing. Add just the renderer advertised by the grader when estimating local processing time. Network transfer, inference, identification and pricing are separate.
+
+Replay uses the automatic flags produced by a fresh import. It cannot recover a manual review decision from a different library. A matching fingerprint confirms repeatability of the inputs to grading. It does not verify the model's accuracy.
+
 ### Timing the library and checklist
 
 Run the first command for a self-contained smoke test. Use the second on the same idle library before and after a change to measure a realistic workload.
