@@ -246,7 +246,7 @@ def _frames(images, end):
             yield b"#typIM0" + face + marker, piece
 
 
-def _card(seed, gap):
+def _card(seed, gap, angle=0):
     source = np.random.default_rng(seed)
     image = Image.new("RGB", (2592, 2362), (198, 207, 215))
     texture = source.integers(-4, 5, (32, 2592, 1))
@@ -254,7 +254,12 @@ def _card(seed, gap):
     card = Image.new("RGB", (1500, 2100), (245, 245, 238))
     art = Image.fromarray(source.integers(0, 256, (30, 21, 3), dtype=np.uint8))
     card.paste(art.resize((1380, 1980)), (60, 60))
-    image.paste(card, (546, gap))
+    # Hold the center of the leading edge fixed while tilting the two faces in opposite directions.
+    if angle:
+        tilted = card.convert("RGBA").rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+        image.paste(tilted, ((image.width - tilted.width) // 2, gap + (card.height - tilted.height) // 2), tilted)
+    else:
+        image.paste(card, (546, gap))
     data = io.BytesIO()
     image.save(data, format="JPEG", quality=100, subsampling=1)
     return data.getvalue()
@@ -284,7 +289,8 @@ def test_lost_second_face_keeps_first_and_restores_without_another_feed(tmp_path
     assert original.read_bytes() == image and not (original.parent / "comparison.json").exists()
 
 
-def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path):
+@pytest.mark.parametrize("tilt,clear", [(0, True), (0.87, True), (1.0, False)])
+def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path, tilt, clear):
     if not trial.PLUGIN.is_file():
         pytest.skip("Build the standalone lead trial first")
     original = tmp_path / "earlier"
@@ -293,12 +299,17 @@ def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path):
         with Image.open(io.BytesIO(_card(number, 4))) as image:
             image.save(original / f"page_{number:04d}.tif")
     pages = trial.calibration.analyse_pair(original, 600)
-    images = [_card(seed, 28) for seed in (1, 2)]
+    images = [_card(1, 24, tilt), _card(2, 24, -tilt)]
     scanner = Epson(tmp_path, pages=pages, frames=list(_frames(images, 2362)))
     result = scanner.run()
     assert result.returncode == 0, result.stderr
     summary = json.loads(result.stdout)
-    assert summary["all_edges_clear"] and summary["verified_top_codes"] == [0, 0], summary
+    assert not summary["issues"] and summary["verified_top_codes"] == [0, 0], summary
+    assert summary["all_edges_clear"] is clear
+    for side in summary["captured"]:
+        # The tilted card can show all four corners and still fall short of the 0.5 mm target.
+        assert side["corners"] == 4 and (side["leading_rows"] >= 12) is clear
+        assert side["status"] == ("clear" if clear else "thin")
     assert scanner.writes == APPLY + RESTORE and scanner.commands.count(FEED) == 1
     assert scanner.values == [0, 0] and scanner.connections == 4 and not scanner.pending.exists()
     folder = Path(summary["report"]).parent
