@@ -374,6 +374,29 @@ struct OnDeviceCardReaderTests {
         }
     }
 
+    @Test("A late nineties copyright distinguishes the same player and number in multiple years")
+    func lateNinetiesYears() {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "late", sets: ["1987", "1996", "1997", "1998", "1999"].map {
+            GuideSet(year: $0, brand: "TOPPS", cards: [GuideCard(number: "1", player: "ROGER CLEMENS")])
+        }))
+        for year in 1996 ... 1999 {
+            let match = matcher.match(sides: [[ReadLine("ROGER CLEMENS")], [
+                ReadLine("#1"), ReadLine("ROGER CLEMENS"), ReadLine("HEIGHT 6-4"), ReadLine("© \(year) TOPPS"),
+            ]])
+            #expect(match.confidence == .sure)
+            #expect(match.readYear == String(year))
+            #expect(match.answer.first?.year == String(year))
+            #expect(match.answer.first?.evidence.year == .printed)
+        }
+        for season in ["1999–00", "1999-2000", "1999 / 2000", "1999–2000"] {
+            let line = "© \(season) UPPER DECK"
+            #expect(GuideMatcher.years(in: line) == [1999])
+            #expect(OnDeviceVisionEngine.parseCardText(lines: [line]).year == "1999")
+        }
+        #expect(GuideMatcher.years(in: "1998, 1999") == [1998, 1999])
+        #expect(GuideMatcher.years(in: "19990 61996 1949 2031") == [])
+    }
+
     @Test("A shared name, maker and number require a series imprint to distinguish premium cards")
     func printedSeries() {
         let names = ["TOPPS BASKETBALL", "TOPPS CHROME BASKETBALL", "TOPPS FINEST BASKETBALL"]

@@ -379,18 +379,22 @@ public struct GuideMatcher: Sendable {
         words.last(where: { !nameSuffixes.contains($0) })
     }
 
-    /// The years (1950 to 1995) that a text names.
+    static let cardYears = 1950 ... 2030
+
+    /// A season such as 1999–2000 is filed under 1999. Independent dates on
+    /// the same line still count separately, as do years in a statistics table.
     static func years(in text: String) -> [Int] {
         var found: [Int] = []
-        var digits = ""
-        func close() {
-            if digits.count == 4, let year = Int(digits), (1950 ... 1995).contains(year) { found.append(year) }
-            digits = ""
+        var previousEnd: String.Index?
+        for digits in text.split(whereSeparator: { !$0.isASCII || !$0.isNumber }) where digits.count == 4 {
+            guard let year = Int(digits), cardYears.contains(year) else { continue }
+            if let end = previousEnd, found.last == year - 1 {
+                let separator = text[end ..< digits.startIndex].trimmingCharacters(in: .whitespaces)
+                if ["-", "–", "—", "/"].contains(separator) { continue }
+            }
+            found.append(year)
+            previousEnd = digits.endIndex
         }
-        for character in text {
-            if character.isASCII, character.isNumber { digits.append(character) } else { close() }
-        }
-        close()
         return found
     }
 

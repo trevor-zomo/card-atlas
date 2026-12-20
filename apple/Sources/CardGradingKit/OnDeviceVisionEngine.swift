@@ -1200,19 +1200,12 @@ public actor OnDeviceVisionEngine {
     }
 
     private static func extractYears(from upper: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)(19[5-9]\d|20[0-2]\d|2030)(?!\d)"#) else {
-            return []
-        }
-        let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)
-        return regex.matches(in: upper, range: range).compactMap { match in
-            guard let r = Range(match.range(at: 1), in: upper) else { return nil }
-            return String(upper[r])
-        }
+        GuideMatcher.years(in: upper).map(String.init)
     }
 
     private static func isValidCardYear(_ text: String) -> Bool {
         guard text.count == 4, let year = Int(text) else { return false }
-        return (1950 ... 2030).contains(year)
+        return GuideMatcher.cardYears.contains(year)
     }
 
     private static func extractExplicitCardNumber(from upper: String) -> String? {
