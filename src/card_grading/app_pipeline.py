@@ -868,25 +868,24 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
-            state = self.grader_state(refresh=True)
-            if not state["reachable"]:
-                raise grader.GraderError(f"The AI grader does not answer ({state['detail']})")
             _, rows = read_catalogue(self.library)
             scoped = [row for row in rows
                       if (batch is None or row["batch"] == batch)
-                      and (wanted_ids is None or row["card_id"] in wanted_ids)
-                      and grader.batch_eligible(row) and (self.library / row["front_file"]).is_file()]
-            todo = (
-                scoped
-                if (redo or wanted_ids is not None)
-                else [row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))]
-            )
+                      and (wanted_ids is None or row["card_id"] in wanted_ids)]
+            # An explicit selection requests a fresh grade. Skip file and network checks
+            # for completed cards when only outstanding work was requested.
+            todo = [row for row in scoped if grader.batch_eligible(row)
+                    and (redo or wanted_ids is not None or not (row.get("ai_grade") and row.get("ai_probs")))
+                    and (self.library / row["front_file"]).is_file()]
             if not todo:
-                # (of a selection every card is graded, graded already or not: none left means none can be)
+                if any(miscut.held(row) for row in scoped):
+                    return "No cards are ready for AI grading. Standard grades are paused for possible miscuts."
                 if wanted_ids is not None:
-                    return ("None of the selected cards can be graded: "
-                            "a card needs the scan of its front, and a rescan is left out")
-                return "Every scanned card has an AI grade already"
+                    return "None of the selected cards can be graded. Choose an original card with a front scan."
+                return "No eligible cards with a front scan need an AI grade."
+            state = self.grader_state(refresh=True)
+            if not state["reachable"]:
+                raise grader.GraderError(f"The AI grader does not answer ({state['detail']})")
             job.say(f"AI grading {cards_of(len(todo))} ...")
             graded, problems = self._grade_cards(job, todo, state)
             job.at("")

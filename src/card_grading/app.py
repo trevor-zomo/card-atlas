@@ -431,10 +431,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         counts = {step: len(cards) for step, cards in waiting.items()}
         cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
         blocked = []
-        reader, grader_now = self.reader_state(), self.grader_state()
-        if counts[STEP_READ] and reader["reachable"] is False:
+        # Polling /api/jobs only needs the services with work waiting for them.
+        if counts[STEP_READ] and self.reader_state()["reachable"] is False:
             blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
-        if counts[STEP_GRADE] and grader_now["reachable"] is False:
+        if counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
             blocked.append({"step": STEP_GRADE, "reason": "the AI grader does not answer"})
         job = self.running(WORK_LANE)
         at_work = job is not None and job.kind == "pipeline"

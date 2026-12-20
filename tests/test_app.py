@@ -2381,6 +2381,27 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
             "To set aside: card 2 of 3 Dave Frost #275, card 3 of 3 Dave Frost #275"]
 
 
+def test_empty_and_held_batches_skip_the_grader_health_check(server, library, monkeypatch):
+    calls = []
+
+    def offline(*args, **kwargs):
+        calls.append(args)
+        raise grader.GraderError("unreachable grader")
+
+    monkeypatch.setattr(grader, "fetch_health", offline)
+    columns, rows = app.read_catalogue(library)
+    rows[0]["miscut"] = "review"
+    rows[1]["miscut"] = "marked"
+    rows[2].update(ai_grade="7", ai_probs=grader.format_probs({7: 1.0}))
+    app.write_catalogue(library, columns, rows)
+    for options in ({"batch": "empty"}, {"card_ids": [rows[0]["card_id"], rows[1]["card_id"]]}, {}):
+        assert call(server + "/api/ai_grade", options)[0] == 200
+        job = wait_for_job(server, "work")
+        assert job["state"] == "done" and not job["problem"]
+        assert ("possible miscuts" in job["message"]) == ("batch" not in options)
+    assert calls == []
+
+
 def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
     sent = []
 
