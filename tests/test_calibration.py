@@ -50,13 +50,13 @@ def test_sloping_edge_and_tight_crop_are_distinguished(tmp_path, monkeypatch):
     result, _ = calibration._page(source, 1, 300)
     assert abs(result["raw"]["left_mm"] - result["raw"]["right_mm"]) > 1.5
     source = page(source)
-    extract = capture.isolate_card
+    extract = capture.PageAnalysis.isolate
 
-    def overcrop(image):
-        card, note = extract(image)
+    def overcrop(analysis):
+        card, note = extract(analysis)
         return card.crop((0, 0, card.width - 9, card.height)), note
 
-    monkeypatch.setattr(capture, "isolate_card", overcrop)
+    monkeypatch.setattr(capture.PageAnalysis, "isolate", overcrop)
     result, _ = calibration._page(source, 1, 300)
     assert not result["flagged"] and result["raw"]["clear"]
     assert result["status"] == "crop" and result["saved"]["mm"] == 0
@@ -274,6 +274,30 @@ def test_feeder_mask_and_clipping_share_one_page_specific_backing(tmp_path, monk
             _, note = capture.isolate_card(scan)
             assert note == warning
     assert len(observed) == 2
+
+
+def test_calibration_reuses_full_page_fit_but_rechecks_a_long_scan(tmp_path, monkeypatch):
+    original = capture.feeder_card_mask
+    heights = []
+
+    def measure(scan, found):
+        heights.append(len(scan))
+        return original(scan, found)
+
+    monkeypatch.setattr(capture, "feeder_card_mask", measure)
+    source = page(tmp_path / "page_0001.tif")
+    result, _ = calibration._page(source, 1, 300)
+    assert result["status"] == "clear" and heights == [1182]
+
+    # Keep the same first card but add a second one below the 120 mm calibration window.
+    with Image.open(source) as scan:
+        long = Image.new("RGB", (scan.width, 2 * scan.height), "white")
+        long.paste(scan, (0, 0))
+        long.paste(scan, (0, scan.height))
+    long.save(source, dpi=(300, 300))
+    result, score = calibration._page(source, 1, 300)
+    assert result["status"] == "unknown" and score is None
+    assert "2 cards" in result["detail"]
 
 
 def test_padding_threshold_requires_all_channels_and_allows_two_percent_noise():

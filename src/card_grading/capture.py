@@ -38,6 +38,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import NamedTuple
 
@@ -405,65 +406,93 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
     otherwise the note says what needs a look, and the image is returned whole, or cropped to
     what it shows of a card that is cut off.
     """
-    dpi = scans.stated_dpi(image)
-    if _is_one_card(image.width, image.height, dpi):
-        # An already card-sized input can still be crooked. Preserve the
-        # source and require a credible physical size after deskewing.
-        image = image.convert("RGB")
-        margin = max(3, round(TRIMMED_SURROUND_MM * (dpi or DEFAULT_RESOLUTION) / 25.4))
-        plan = boundary.alignment(image, margin)
-        if plan and _is_one_card(*plan.size, dpi):
-            image = plan.apply(image)
-        return (image.rotate(-90, expand=True) if portrait and image.width > image.height else image), ""
+    return PageAnalysis(image).isolate(portrait=portrait)
 
-    scan = rgb.pixels(image)
-    backing_info = _backing(scan)
-    light_feeder = backing_info is not None and float(backing_info.colour.min()) >= FEEDER_BACKING_MIN
-    surround_margin = max(3, round(EXTRACT_SURROUND_MM / 25.4 * dpi)) if (light_feeder and dpi) else 0
 
-    rectangles, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE)
-    fed_mask = None
-    if backing_info is not None and len(rectangles) <= 1:
-        # the way a sheet-fed scanner shows a card
-        fed_mask = feeder_card_mask(scan, backing_info)
-        fed, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE, mask=fed_mask)
+class PageAnalysis:
+    """Share measurements only within one unmodified scanner page and its original axes."""
 
+    def __init__(self, image: Image.Image):
+        self.image = image
+        self.dpi = scans.stated_dpi(image)
+
+    @cached_property
+    def pixels(self) -> np.ndarray:
+        return rgb.pixels(self.image)
+
+    @cached_property
+    def backing(self) -> FeederBacking | None:
+        return _backing(self.pixels)
+
+    @cached_property
+    def feeder_mask(self) -> np.ndarray:
+        return feeder_card_mask(self.pixels, self.backing)
+
+    @cached_property
+    def feeder_rectangles(self) -> list[tuple]:
+        """Feeder candidates used by both the raw margin report and production crop."""
+        rectangles, _ = scans.find_cards(self.pixels, self.dpi, size_tolerance=CARD_SIZE_TOLERANCE,
+                                          mask=self.feeder_mask)
+        return rectangles
+
+    def _candidates(self, light_feeder: bool) -> tuple[list[tuple], np.ndarray | None]:
+        """Select the card outlines and retain clipping evidence only for a single feeder scan."""
         def area(rectangle: tuple) -> float:
             return rectangle[1][0] * rectangle[1][1]
-        # On a light feeder even a small gap between the two fits matters.
-        # The generic threshold can stop at the print, leaving no clear
-        # backing at either side of a dark-bordered card after straightening.
+
+        scan, dpi = self.pixels, self.dpi
+        rectangles, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE)
+        if self.backing is None or len(rectangles) > 1:
+            return rectangles, None
+        # On a light feeder the generic threshold can stop at the print,
+        # leaving no clear backing beside a dark border after straightening.
+        fed = self.feeder_rectangles
         factor = 1.0 if light_feeder else LARGER_CARD_FACTOR
         if not rectangles or (len(fed) == 1 and area(fed[0]) >= factor * area(rectangles[0])):
             rectangles = fed
 
-    # Sleeve-aware fallback: if a penny sleeve fused with the card (0 matches or oversized crop),
-    # try isolating the card inside the sleeve by suppressing bright cool/neutral sleeve glare.
-    if light_feeder and (not rectangles or (len(rectangles) == 1 and _is_oversized_for_card(rectangles[0], dpi))):
-        sleeve_mask = _sleeve_card_mask(scan, backing_info)
-        sleeved, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE, mask=sleeve_mask)
-        if len(sleeved) == 1 and (
-            not rectangles
-            or sleeved[0][1][0] * sleeved[0][1][1] < rectangles[0][1][0] * rectangles[0][1][1]
-        ):
-            rectangles = sleeved
+        # Sleeve-aware fallback: if a penny sleeve fused with the card (0 matches or oversized crop),
+        # try isolating the card inside the sleeve by suppressing bright cool/neutral sleeve glare.
+        if light_feeder and (not rectangles or (len(rectangles) == 1 and _is_oversized_for_card(rectangles[0], dpi))):
+            sleeve_mask = _sleeve_card_mask(scan, self.backing)
+            sleeved, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE, mask=sleeve_mask)
+            if len(sleeved) == 1 and (not rectangles or area(sleeved[0]) < area(rectangles[0])):
+                rectangles = sleeved
+        return rectangles, self.feeder_mask
 
-    cut_off = fed_mask is not None and _cut_off(scan, fed_mask, dpi, backing_info)
-    if light_feeder and surround_margin and backing_info.colour.min() < PADDING_MIN_VALUE:
-        # epsonds can append pure white rows after the physical scan. Never
-        # enlarge a crop into those artificial rows, even on a full-area pass.
-        stop = int(np.flatnonzero(~backing_info.padding_rows)[-1]) + 1
-        scan = scan[:stop]
-    if len(rectangles) == 1:
-        return (_page_crop(scan, rectangles[0], surround_margin, portrait),
-                NOTE_CUT_OFF if cut_off else "")
-    if not rectangles:
-        if cut_off:
-            visible = _visible_part(scan, fed_mask, dpi=dpi, margin=surround_margin, portrait=portrait)
-            if visible is not None:
-                return visible, NOTE_CUT_OFF
-        return image.convert("RGB"), "no card could be told apart from the background"
-    return image.convert("RGB"), f"{len(rectangles)} cards in one image"
+    def isolate(self, *, portrait: bool = True) -> tuple[Image.Image, str]:
+        """Apply the normal crop rules, retaining only backing physically present on the page."""
+        image, dpi = self.image, self.dpi
+        if _is_one_card(image.width, image.height, dpi):
+            # An already card-sized input can still be crooked. Preserve the
+            # source and require a credible physical size after deskewing.
+            image = image.convert("RGB")
+            margin = max(3, round(TRIMMED_SURROUND_MM * (dpi or DEFAULT_RESOLUTION) / 25.4))
+            plan = boundary.alignment(image, margin)
+            if plan and _is_one_card(*plan.size, dpi):
+                image = plan.apply(image)
+            return (image.rotate(-90, expand=True) if portrait and image.width > image.height else image), ""
+
+        scan, backing_info = self.pixels, self.backing
+        light_feeder = backing_info is not None and float(backing_info.colour.min()) >= FEEDER_BACKING_MIN
+        surround_margin = max(3, round(EXTRACT_SURROUND_MM / 25.4 * dpi)) if (light_feeder and dpi) else 0
+        rectangles, fed_mask = self._candidates(light_feeder)
+        cut_off = fed_mask is not None and _cut_off(scan, fed_mask, dpi, backing_info)
+        if light_feeder and surround_margin and backing_info.colour.min() < PADDING_MIN_VALUE:
+            # epsonds can append pure white rows after the physical scan. Never
+            # enlarge a crop into those artificial rows, even on a full-area pass.
+            stop = int(np.flatnonzero(~backing_info.padding_rows)[-1]) + 1
+            scan = scan[:stop]
+        if len(rectangles) == 1:
+            return (_page_crop(scan, rectangles[0], surround_margin, portrait),
+                    NOTE_CUT_OFF if cut_off else "")
+        if not rectangles:
+            if cut_off:
+                visible = _visible_part(scan, fed_mask, dpi=dpi, margin=surround_margin, portrait=portrait)
+                if visible is not None:
+                    return visible, NOTE_CUT_OFF
+            return image.convert("RGB"), "no card could be told apart from the background"
+        return image.convert("RGB"), f"{len(rectangles)} cards in one image"
 
 
 EPSONDS_CONF_CANDIDATES = (

@@ -141,13 +141,13 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             return result | {"detail": "The driver returned a card-sized page. Check automatic cropping."}, None
         page.info["dpi"] = (dpi, dpi)
         # Include a short-edge-first card and the real backing behind it, even in a full-area scan.
-        head = np.asarray(page.crop((0, 0, page.width, min(page.height, round(120 * dpi / 25.4)))).convert("RGB"))
-        found = capture._backing(head)
+        depth = round(120 * dpi / 25.4)
+        analysis = capture.PageAnalysis(page if page.height <= depth else page.crop((0, 0, page.width, depth)))
+        head, found = analysis.pixels, analysis.backing
         if found is None or found.padding_rows[0] or found.colour.min() < capture.FEEDER_BACKING_MIN:
             return result | {"detail": "No reliable feeder backing at the page start."}, None
         backing = found.colour
-        mask = capture.feeder_card_mask(head, found)
-        rects, _ = scans.find_cards(head, dpi, size_tolerance=capture.CARD_SIZE_TOLERANCE, mask=mask)
+        rects = analysis.feeder_rectangles
         if len(rects) != 1:
             return result | {"detail": "Could not isolate one card against the backing."}, None
         corners = scans.ordered_corners(rects[0])
@@ -171,9 +171,14 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             region = head[top:min(stop, y + height + margin), left:x + width + margin]
             raw_bands = scanner_bands.measure(Image.fromarray(region), dpi, False, page_origin=(left, top))
             result["bands"] = raw_bands["edges"]
+            del region
         _strip(raw, end, dpi, folder / f"raw_{number}.png")
-        del raw, head, mask
-        card, note = capture.isolate_card(page)
+        del raw, head
+        # A partial calibration window cannot tell us whether another card is farther down the page.
+        if analysis.image is not page:
+            analysis = capture.PageAnalysis(page)
+        card, note = analysis.isolate()
+        del analysis
     if note and note != capture.NOTE_CUT_OFF:
         return result | {"detail": note}, None
     if band := miscut.edge_band(card, dpi):
