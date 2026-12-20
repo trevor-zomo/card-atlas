@@ -40,6 +40,9 @@ public struct GuideEvidence: Sendable, Equatable {
         /// The card's number stands on the back as a card number does: beside the card's name,
         /// or large in a corner.
         case printed
+        /// The printed number belongs to several players. The suffix in the
+        /// checklist distinguishes the cards but does not appear on the scan.
+        case shared(String)
         /// The card's number is among the figures on the back: it may be one of the statistics.
         case seen
         /// A back was read, with figures, and the card's number is not among them.
@@ -105,6 +108,7 @@ public struct GuideCandidate: Identifiable, Sendable, Equatable {
         }
         switch evidence.number {
         case .printed: said.append("number \(card.number) read")
+        case .shared(let number): said.append("printed #\(number) is shared by several cards")
         case .seen: said.append("\(card.number) is among the figures on the back")
         case .absent: said.append("number \(card.number) not found on the back")
         case .unknown: break
@@ -887,6 +891,8 @@ public struct GuideMatcher: Sendable {
         if reverse.isBack && (reverse.printedNumbers.contains(number)
             || indices.contains(where: { reverse.numberBesideName.contains($0) })) {
             evidence.number = top.card.number
+        } else if case .shared(let printed) = top.evidence.number, reverse.printedNumbers.contains(printed) {
+            evidence.number = printed
         }
         if evidence.front.isEmpty { evidence.front = singlePlayer(on: face) ?? "" }
         if evidence.back.isEmpty && !title { evidence.back = singlePlayer(on: reverse) ?? "" }
@@ -1028,8 +1034,16 @@ public struct GuideMatcher: Sendable {
         }
         func numberEvidence(_ index: Int) -> GuideEvidence.Number {
             guard backRead else { return .unknown }
-            let number = entries[index].numberKey
+            let entry = entries[index]
+            let number = entry.numberKey
             if beside.contains(index) || printed.contains(number) { return .printed }
+            // Only suggest a suffix for an exact name in a set that really
+            // shares this number. Keep the literal reading for review.
+            if names[index] == .exact, printed.count == 1, let plain = printed.first,
+               number.dropLast() == plain, let suffix = number.last, "abc".contains(suffix),
+               guide.sets[entry.set].numbered(plain).contains(where: { GuideSet.numberKey($0.number) == number }) {
+                return .shared(plain)
+            }
             if seen.contains(number) { return .seen }
             return seen.isEmpty ? .unknown : .absent
         }
@@ -1131,10 +1145,12 @@ public struct GuideMatcher: Sendable {
         // Sure is a card whose name and number were both read, with nothing printed on it that
         // speaks against its set, when no other card can say the same. The same card in the other
         // size is no other card.
-        func settled(_ candidate: GuideCandidate) -> Bool {
+        func settled(_ candidate: GuideCandidate, rival: Bool = false) -> Bool {
             let evidence = candidate.evidence
-            return evidence.name != GuideEvidence.Name.none && evidence.number == .printed
-                && evidence.year != .conflict && evidence.maker != .conflict
+            guard evidence.name != GuideEvidence.Name.none,
+                  evidence.year != .conflict, evidence.maker != .conflict else { return false }
+            if case .shared = evidence.number { return rival }
+            return evidence.number == .printed
         }
         // (a card that is known by its whole name is not rivalled by one of which only the surname
         // was read: the back of a team's card lists its players by surname and number)
@@ -1144,7 +1160,7 @@ public struct GuideMatcher: Sendable {
         let unopposed = top.evidence.year != .conflict && top.evidence.maker != .conflict
         let lead = top.score - (rivals.first?.score ?? 0)
 
-        if settled(top), !rivals.contains(where: { settled($0) && (byWholeName($0) || !byWholeName(top)) }) {
+        if settled(top), !rivals.contains(where: { settled($0, rival: true) && (byWholeName($0) || !byWholeName(top)) }) {
             match.confidence = .sure
         } else if unopposed, lead >= Self.leadOfALikelyCard,
                   // more than the name has to speak for it: its number on a back that was read; and
@@ -1167,6 +1183,8 @@ public struct GuideMatcher: Sendable {
                 match.note = rivals.isEmpty
                     ? "The only card of this name in your lists. A photo of the back makes it sure."
                     : "The name is in \(sets) sets. A photo of the back says which."
+            } else if case .shared(let number) = top.evidence.number {
+                match.note = "Several cards share #\(number). Confirm the player and checklist entry."
             } else if top.evidence.number != .printed {
                 match.note = "The card number could not be read on the back."
             } else if top.evidence.name == GuideEvidence.Name.none {
@@ -1201,6 +1219,7 @@ public struct GuideMatcher: Sendable {
         }
         switch evidence.number {
         case .printed: score += 4.0
+        case .shared: score += 3.5
         case .seen: score += 1.0
         case .absent: score -= 1.5
         case .unknown: break

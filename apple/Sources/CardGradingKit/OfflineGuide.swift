@@ -112,7 +112,7 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     /// When a printed number is shared, the checklist may distinguish the cards as 57A and 57B.
     /// Prefer an exact match and never infer a series or a region from a plain number.
-    fileprivate func numbered(_ number: String) -> [GuideCard] {
+    func numbered(_ number: String) -> [GuideCard] {
         let numeric = number.allSatisfy(\.isNumber)
         let a = number + "a", b = number + "b", c = number + "c"
         var exact: [GuideCard] = [], shared: [GuideCard] = []

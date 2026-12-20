@@ -397,6 +397,41 @@ struct OnDeviceCardReaderTests {
         #expect(GuideMatcher.years(in: "19990 61996 1949 2031") == [])
     }
 
+    @Test("Rank the matching player at a shared number and preserve the digits that were actually read")
+    func sharedPrintedNumber() {
+        let set = GuideSet(year: "1996", brand: "TOPPS FINEST BASKETBALL", cards: [
+            GuideCard(number: "44", player: "PATRICK EWING"),
+            GuideCard(number: "136A", player: "JEFF HORNACEK"),
+            GuideCard(number: "136B", player: "CHRISTIAN LAETTNER"),
+            GuideCard(number: "136C", player: "PATRICK EWING"),
+        ])
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "numbers", sets: [set]))
+        let front = [ReadLine("PATRICK EWING"), ReadLine("TOPPS FINEST")]
+        for title in ["PATRICK EWING", "PATRICK EWING • C"] {
+            let back = [
+                ReadLine("#136", x: 0.06, y: 0.1, width: 0.09, height: 0.06),
+                ReadLine(title, x: 0.18, y: 0.1, width: 0.5, height: 0.05),
+                ReadLine("HEIGHT 7-0"), ReadLine("© 1996 TOPPS"),
+            ]
+            let match = matcher.match(sides: [front, back])
+            #expect(match.answer.first?.card.number == "136C")
+            #expect(match.answer.first?.evidence.number == .shared("136"))
+            #expect(match.confidence == .unsure && match.readNumber == "136")
+            let reading = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: front), back: SideOCRResult(lines: back), matcher: matcher
+            )
+            #expect(reading.confidence == .ocrOnly && reading.cardNumber == "136")
+            #expect(reading.evidence?.number == "136" && reading.evidence?.sure == false)
+            #expect(reading.suggestions.first?.card.number == "136C")
+            #expect(reading.identifyNote.contains("share #136"))
+        }
+        var regular = set
+        regular.cards.append(GuideCard(number: "136", player: "ANOTHER PLAYER"))
+        let other = GuideMatcher(guide: OfflineGuide(version: "regular", sets: [regular]))
+        let match = other.match(sides: [front, [ReadLine("#136"), ReadLine("PATRICK EWING"), ReadLine("© 1996 TOPPS")]])
+        #expect(!match.candidates.contains { $0.evidence.number == .shared("136") })
+    }
+
     @Test("A shared name, maker and number require a series imprint to distinguish premium cards")
     func printedSeries() {
         let names = ["TOPPS BASKETBALL", "TOPPS CHROME BASKETBALL", "TOPPS FINEST BASKETBALL"]

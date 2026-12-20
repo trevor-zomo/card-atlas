@@ -438,6 +438,21 @@ public enum OnDeviceCardReader {
             // When both sides name a player, a team or checklist at that
             // number in another set is not evidence of the player's identity.
             let proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
+            if let top = matched.candidates.first, case .shared(let printed) = top.evidence.number,
+               top.evidence.year == .printed, top.evidence.maker == .agrees,
+               proof.number == printed, heading == nil || heading?.number == printed,
+               top.card.names.contains(where: { sameName($0, proof.front) && sameName($0, heading?.name ?? proof.back) }) {
+                // The checklist suffix is a suggestion. Save only the digits
+                // that were read, so a standard price waits for confirmation.
+                var reading = DeviceCardReading(
+                    confidence: .ocrOnly, year: top.year, brand: top.brand, cardNumber: printed,
+                    player: proof.front, team: team, playerPosition: position, identifyNote: matched.note,
+                    readBy: deviceName, frontRotationCW: front.rotationDegreesCW, backRotationCW: back.rotationDegreesCW
+                )
+                reading.evidence = proof
+                reading.suggestions = Array(matched.candidates.prefix(5))
+                return reading
+            }
             if let heading, let top = matched.candidates.first {
                 let verifyPrint = GuideMatcher.sports.contains(where: { top.brand.uppercased().hasSuffix(" " + $0) })
                     && (frontParsed.player != heading.name || proof.number.isEmpty || proof.front.isEmpty || proof.back.isEmpty)
