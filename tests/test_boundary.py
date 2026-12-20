@@ -37,6 +37,20 @@ def test_tight_printed_border_is_not_a_matte(colour):
     assert boundary.grading_view(card) is card
 
 
+def test_grading_samples_the_same_canvas_only_once(monkeypatch):
+    samples = []
+    sample = boundary._strips
+
+    def count(pixels, depth):
+        samples.append(pixels.shape)
+        return sample(pixels, depth)
+
+    monkeypatch.setattr(boundary, "_strips", count)
+    card = _card((224, 52, 40))
+    assert boundary.grading_view(card) is card
+    assert samples == [(630, 450, 3)]
+
+
 def test_slight_skew_is_straightened_and_corner_marks_survive():
     card = _card((242, 238, 225))
     tilted = ImageOps.expand(card, 16, fill=BACKING).rotate(

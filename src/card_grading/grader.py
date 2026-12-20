@@ -12,11 +12,15 @@ import math
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
+import cv2
+import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import prices
+from card_grading import prices, rgb
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
@@ -27,7 +31,7 @@ DEFAULT_TIMEOUT = 15.0
 
 
 class GraderError(Exception):
-    """Raised when the remote AI grader cannot be reached or returns an invalid answer."""
+    """A scan could not be prepared, the grader was unreachable or its answer was invalid."""
 
 
 def _endpoint_url(base_url: str, suffix: str) -> str:
@@ -44,18 +48,26 @@ def _endpoint_url(base_url: str, suffix: str) -> str:
     return f"{cleaned}{suffix}"
 
 
-def _encode_side(path: Path, max_side: int = MAX_SEND_SIDE) -> str:
-    """Align one scan before downscaling and encoding. Never rewrite the source file."""
+@contextmanager
+def _aligned_scan(path: Path) -> Iterator[Image.Image]:
+    """Decode one side, respect orientation and align before either renderer downsizes it."""
     try:
         with Image.open(path) as raw:
-            im = grading_view(ImageOps.exif_transpose(raw).convert("RGB"))
-            if max(im.size) > max_side:
-                im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=92, subsampling=0)
-            return base64.b64encode(buf.getvalue()).decode("ascii")
-    except OSError as exc:
-        raise GraderError(f"Could not read scan image {path.name}: {exc}") from exc
+            raw.load()  # Some formats expose orientation only after decoding.
+            image = ImageOps.exif_transpose(raw) if raw.getexif().get(274, 1) != 1 else raw
+            yield grading_view(image if image.mode == "RGB" else image.convert("RGB"))
+    except (OSError, ValueError, Image.DecompressionBombError, cv2.error) as exc:
+        raise GraderError(f"Could not prepare scan image {path.name}: {exc}") from exc
+
+
+def _encode_side(path: Path, max_side: int = MAX_SEND_SIDE) -> str:
+    """Render a standard full view without rewriting the source file."""
+    with _aligned_scan(path) as image:
+        if max(image.size) > max_side:
+            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=92, subsampling=0)
+        return base64.b64encode(buf.getbuffer()).decode("ascii")
 
 
 def fetch_health(url: str = DEFAULT_GRADER_URL, timeout: float = 2.0) -> dict:
@@ -107,39 +119,39 @@ def image_revision(library: Path, row: dict) -> tuple:
     return row.get("scanned_at"), version("front_file"), version("back_file")
 
 
+def _release_jpeg(pixels: np.ndarray) -> str:
+    ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 93])
+    if not ok:
+        raise GraderError("Could not encode a grade view")
+    return base64.b64encode(image).decode("ascii")
+
+
+def _release_corners(pixels: np.ndarray) -> dict[str, str]:
+    """Cut the four front corners from native pixels, before limiting the full view."""
+    h, w = pixels.shape[:2]
+    edge = max(1, round(min(h, w) * 0.22))
+    corners = {}
+    for key in ("tl", "tr", "bl", "br"):
+        x, y = (0 if key[1] == "l" else w - edge), (0 if key[0] == "t" else h - edge)
+        crop = pixels[y:y + edge, x:x + edge]
+        corners[key] = _release_jpeg(cv2.resize(crop, (320, 320), interpolation=cv2.INTER_LANCZOS4))
+    return corners
+
+
 def _release_views(front: Path, back: Path | None) -> dict:
-    """Match the release renderer. Extract four native-resolution corners before limiting full views."""
-    import cv2
-    import numpy as np
-
-    def encode(pixels):
-        ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 93])
-        if not ok:
-            raise GraderError("Could not encode a grade view")
-        return base64.b64encode(image).decode("ascii")
-
+    """Match the v7 renderer's BGR, resizing and JPEG settings."""
     payload = {}
-    try:
-        for side, path in (("front", front), ("back", back)):
-            if path is None:
-                continue
-            with Image.open(path) as im:
-                pixels = np.asarray(grading_view(ImageOps.exif_transpose(im).convert("RGB")))[:, :, ::-1]
-            h, w = pixels.shape[:2]
+    for side, path in (("front", front), ("back", back)):
+        if path is None:
+            continue
+        with _aligned_scan(path) as image:
+            pixels = cv2.cvtColor(rgb.pixels(image), cv2.COLOR_RGB2BGR)
             if side == "front":
-                edge = max(1, round(min(h, w) * 0.22))
-                corners = {}
-                for key in ("tl", "tr", "bl", "br"):
-                    x, y = (0 if key[1] == "l" else w - edge), (0 if key[0] == "t" else h - edge)
-                    crop = pixels[y:y + edge, x:x + edge]
-                    corners[key] = encode(cv2.resize(crop, (320, 320), interpolation=cv2.INTER_LANCZOS4))
-                payload["corners_b64"] = corners
-            scale = MAX_SEND_SIDE / max(w, h)
+                payload["corners_b64"] = _release_corners(pixels)
+            scale = MAX_SEND_SIDE / max(image.size)
             if scale < 1:
                 pixels = cv2.resize(pixels, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-            payload[side + "_b64"] = encode(pixels)
-    except (OSError, cv2.error, ValueError) as error:
-        raise GraderError(f"Could not prepare v7 grade views: {error}") from error
+            payload[side + "_b64"] = _release_jpeg(pixels)
     return payload
 
 
@@ -160,16 +172,26 @@ def grade_card_images(
     release_views: bool = False,
 ) -> dict:
     """Send front (and optional back) images to `/grade` and return calibrated PSA 1-10 predictions."""
+    payload = prepare_grade_images(front_path, back_path, release_views=release_views)
+    data = _request_grade(url, payload, timeout)
+    return _validated_prediction(data, has_back="back_b64" in payload)
+
+
+def prepare_grade_images(front_path: Path, back_path: Path | None = None, *, release_views: bool = False) -> dict:
+    """Build the exact grader request locally, without contacting a service or modifying either scan."""
     if not front_path.is_file():
         raise GraderError(f"Front scan missing: {front_path}")
-    has_back = back_path is not None and back_path.is_file()
+    back = back_path if back_path is not None and back_path.is_file() else None
     if release_views:
-        payload = _release_views(front_path, back_path if has_back else None)
-    else:
-        payload = {"front_b64": _encode_side(front_path)}
-        if has_back:
-            payload["back_b64"] = _encode_side(back_path)
+        return _release_views(front_path, back)
+    payload = {"front_b64": _encode_side(front_path)}
+    if back is not None:
+        payload["back_b64"] = _encode_side(back)
+    return payload
 
+
+def _request_grade(url: str, payload: dict, timeout: float) -> object:
+    """Send a prepared request once and preserve service errors for the batch log."""
     grade_url = _endpoint_url(url, "/grade")
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
@@ -180,7 +202,7 @@ def grade_card_images(
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = json.load(response)
+            return json.load(response)
     except urllib.error.HTTPError as exc:
         detail = f"HTTP {exc.code}"
         try:
@@ -193,14 +215,21 @@ def grade_card_images(
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise GraderError(f"Could not reach AI grader at {url}: {exc}") from exc
 
+
+def _validated_prediction(data: object, *, has_back: bool) -> dict:
+    """Check the prediction against the sides sent, even if a scan changed during inference."""
     if not isinstance(data, dict) or "grade" not in data or "expected_grade" not in data or "probs" not in data:
         raise GraderError("AI grader returned an incomplete response")
+    if data.get("has_back", has_back) is not has_back:
+        raise GraderError("AI grader reported different scan sides than were sent")
 
     values = parse_probs(data["probs"])
     if not values:
         raise GraderError("AI grader returned an invalid probability distribution")
     probs = {str(g): p for g, p in values.items()}
     try:
+        if any(isinstance(data.get(key), bool) for key in ("grade", "expected_grade", "confidence", "within1_prob")):
+            raise ValueError
         expected_grade = float(data["expected_grade"])
         grade = int(data["grade"])
         confidence = float(data.get("confidence", values.get(grade, 0)))
@@ -223,7 +252,7 @@ def grade_card_images(
         "model": str(data.get("model") or DEFAULT_GRADER_MODEL),
         "temperature": data.get("temperature"),
         "latency_ms": data.get("latency_ms"),
-        "has_back": bool(data.get("has_back", back_path is not None and back_path.is_file())),
+        "has_back": has_back,
     }
 
 
