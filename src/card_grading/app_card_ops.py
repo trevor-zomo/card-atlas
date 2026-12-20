@@ -87,15 +87,22 @@ class CardOpsMixin:
         path = (self.library / relative).resolve()
         if not path.is_relative_to(images) or path.suffix.lower() != ".jpg" or not path.is_file():
             raise ApiError("No such image", HTTPStatus.NOT_FOUND)
-        tag = f'"{path.stat().st_mtime_ns}-{width or 0}"'
+        modified = path.stat().st_mtime_ns
+        source_tag = f'"{modified}-0"'
         if not width:
-            return path.read_bytes(), tag
+            return path.read_bytes(), source_tag
+        tag = f'"{modified}-{width}"'
         key = (str(path), tag)
         with self._thumbnails_lock:
             cached = self._thumbnails.get(key)
         if cached is not None:
             return cached, tag
-        with Image.open(path) as image:
+        with path.open("rb") as source, Image.open(source) as image:
+            # The reader asks for at most 1600 px. A second JPEG encoding of
+            # a scan that already fits can erase digits in the small print.
+            if image.format == "JPEG" and image.width <= width and image.height <= width * 3:
+                source.seek(0)
+                return source.read(), source_tag
             image = image.convert("RGB")
             image.thumbnail((width, width * 3))
             buffer = io.BytesIO()

@@ -945,6 +945,26 @@ def test_update_card_looks_up_local_price_db(server, library):
     assert (card["price_ungraded"], card["price_psa9"], card["price_psa10"]) == ("12.00", "50.00", "363.64")
 
 
+def test_reader_receives_the_original_jpeg_when_the_scan_fits(server, library):
+    relative = "images/box01/box01-0001_front.jpg"
+    url = server + "/image/" + relative
+    original = (library / relative).read_bytes()
+    with urllib.request.urlopen(url) as response:
+        source_tag = response.headers["ETag"]
+        assert response.read() == original
+    for width in (750, 1600):
+        with urllib.request.urlopen(f"{url}?w={width}") as response:
+            assert response.headers["ETag"] == source_tag
+            assert response.read() == original
+    with urllib.request.urlopen(url + "?w=360") as response:
+        assert response.headers["ETag"] != source_tag
+        assert Image.open(response).size == (360, 504)
+    # A tall scan must still respect the maximum height.
+    Image.new("RGB", (100, 600)).save(library / relative)
+    with urllib.request.urlopen(url + "?w=100") as response:
+        assert Image.open(response).size == (50, 300)
+
+
 def test_image_etag_304_not_modified(server):
     url = server + "/image/images/box01/box01-0001_front.jpg?w=120"
     with urllib.request.urlopen(url) as response:
