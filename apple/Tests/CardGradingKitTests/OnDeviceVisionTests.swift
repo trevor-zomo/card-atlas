@@ -94,6 +94,15 @@ struct OnDeviceVisionTests {
         #expect(empty.brand.isEmpty)
     }
 
+    @Test("A player surname and game score are not maker imprints")
+    func ambiguousBrandWords() {
+        let player = OnDeviceVisionEngine.parseCardText(lines: ["RYAN LEAF", "QB", "#1", "FINAL SCORE"])
+        #expect(player.player == "RYAN LEAF")
+        #expect(player.brand.isEmpty)
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["1998 FLEER ULTRA", "RYAN LEAF"]).brand == "FLEER ULTRA")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["© 1998 UPPER DECK", "SP AUTHENTIC"]).brand == "SP AUTHENTIC")
+    }
+
     // MARK: - Library Matching & Ownership Tests
 
     @Test("Matches owned copies, excludes rescans from copy count, and picks best graded copy")

@@ -200,8 +200,9 @@ public struct GuideMatcher: Sendable {
     private let nameKeys: [[UInt8]]
     private let nameKeyTexts: [String]
     private let makers: Set<String>
+    private let seriesBySet: [String?]
 
-    /// How many candidates an answer holds at most: a player is in up to thirteen of the sets.
+    /// Bound the number of suggestions even for players in hundreds of sets.
     public static let mostCandidates = 16
     /// From this likeness on, a photo is said to look like the owner's cards of a set.
     public static let likenessThatCounts = 0.6
@@ -266,6 +267,7 @@ public struct GuideMatcher: Sendable {
         self.byNumber = byNumber
         self.teamCards = teamCards
         self.makers = makers
+        self.seriesBySet = guide.sets.map { Self.printedSeries(in: Self.words($0.brand)) }
         let keys = byName.keys.filter { $0.count >= Self.shortestCloseName }.sorted()
         self.nameKeyTexts = keys
         self.nameKeys = keys.map { Array($0.utf8) }
@@ -508,6 +510,7 @@ public struct GuideMatcher: Sendable {
         var latestSeason: Int?
         var years: Set<Int> = []
         var maker = ""
+        var series: Set<String> = []
         var otherMaker = ""
         var nameLine = ""
         /// The side has a title of a card of several players ("'74 VICTORY LEADERS", "MOST VALUABLE PLAYERS").
@@ -585,13 +588,14 @@ public struct GuideMatcher: Sendable {
             if words.count <= 2, let last = words.last, Self.clubs.contains(last) { clubWords.append(last) }
 
             // the maker, and the years
+            if let series = Self.printedSeries(in: words) { side.series.insert(series) }
             if let imprint = Self.compoundMaker(words) {
                 if makers.contains(imprint) { side.maker = imprint }
                 else { side.otherMaker = Self.otherMakers[imprint] ?? imprint }
             }
             for word in words where side.maker != "OPEECHEE" {
                 // "All-Star", a player's surname (Ryan Leaf), and game scores are common on other cards.
-                if ["STAR", "LEAF", "SCORE"].contains(word),
+                if ["STAR", "LEAF", "SCORE", "SP", "METAL"].contains(word),
                    !isCopyright || words.contains("ALL") || words.contains("PLAYERS") { continue }
                 if word == "TCG" || word == "TOPPS" {
                     if makers.contains("TOPPS") || side.maker.isEmpty { side.maker = "TOPPS" }
@@ -776,6 +780,22 @@ public struct GuideMatcher: Sendable {
             (words.contains("PEE") && (" " + words.joined(separator: " ") + " ").contains(" O PEE CHEE "))
     }
 
+    /// A series logo can distinguish two cards with the same player, number and
+    /// copyright. Keep the publisher alone ambiguous when the logo is unreadable.
+    private static let seriesNames: Set<String> = [
+        "TOPPS CHROME", "BOWMAN CHROME", "TOPPS FINEST", "FLEER ULTRA", "STADIUM CLUB",
+        "SP AUTHENTIC", "METAL UNIVERSE", "SKYBOX PREMIUM", "FLEER TRADITION", "TOPPS PREMIER",
+        "TOPPS TRADED", "FLEER UPDATE", "SCORE SUPPLEMENTAL", "PARKHURST INTERNATIONAL",
+    ]
+
+    static func printedSeries(in words: [String]) -> String? {
+        for (first, second) in zip(words, words.dropFirst()) {
+            let pair = first + " " + second
+            if seriesNames.contains(pair) { return pair }
+        }
+        return nil
+    }
+
     /// Shared by the guide index and OCR. "NBA", "PRO" and "UPPER" alone identify no publisher.
     private static func compoundMaker(_ words: [String]) -> String? {
         if isOPC(words) { return "OPEECHEE" }
@@ -787,6 +807,7 @@ public struct GuideMatcher: Sendable {
     }
 
     static func hasImprint(_ brand: String, in words: [String]) -> Bool {
+        if let series = printedSeries(in: Self.words(brand)) { return printedSeries(in: words) == series }
         if let maker = compoundMaker(Self.words(brand)) { return compoundMaker(words) == maker }
         return words.contains(brand.uppercased())
     }
@@ -801,17 +822,20 @@ public struct GuideMatcher: Sendable {
     func sportPlayer(year: String, maker: String, number: String, player: String) -> GuideCandidate? {
         let name = Self.words(player)
         let publisher = Self.publisher(maker)
+        let series = Self.printedSeries(in: Self.words(maker))
+        let imprint = series.map(GuideSet.makerKey) ?? publisher.lowercased()
         guard Self.isPersonName(name), let printedYear = Int(year), !publisher.isEmpty,
-              [publisher.lowercased(), "opc", "hoops"].contains(GuideSet.makerKey(maker)) else { return nil }
+              [imprint, "opc", "hoops"].contains(GuideSet.makerKey(maker)) else { return nil }
         let matches = (byNumber[GuideSet.numberKey(number)] ?? []).compactMap { index -> Entry? in
             let entry = entries[index]
             guard entry.year == printedYear, entry.maker == publisher, entry.isPerson else { return nil }
+            if let series, seriesBySet[entry.set] != series { return nil }
             let card = guide.sets[entry.set].cards[entry.card]
             return card.names.contains { Self.words($0) == name } ? entry : nil
         }
         guard matches.count == 1, let entry = matches.first, entry.twinId == nil else { return nil }
         let set = guide.sets[entry.set]
-        guard Self.sports.contains(where: { GuideSet.makerKey(set.brand) == (publisher + $0).lowercased() }) else {
+        guard Self.sports.contains(where: { GuideSet.makerKey(set.brand) == imprint + $0.lowercased() }) else {
             return nil
         }
         let evidence = GuideEvidence(name: .exact, number: .printed, year: .printed, maker: .agrees)
@@ -960,6 +984,7 @@ public struct GuideMatcher: Sendable {
         let latestSeason = backs.compactMap(\.latestSeason).max()
         let frontYears = read.filter { !$0.isBack }.reduce(into: Set<Int>()) { $0.formUnion($1.years) }
         let maker = read.map(\.maker).first { !$0.isEmpty } ?? ""
+        let series = read.reduce(into: Set<String>()) { $0.formUnion($1.series) }
         let otherMaker = maker.isEmpty ? (read.map(\.otherMaker).first { !$0.isEmpty } ?? "") : ""
         // a front that is titled as a card of several players: a player's name on it is not the card's
         let listsPlayers = read.contains { !$0.isBack && $0.hasOtherTitle }
@@ -982,6 +1007,9 @@ public struct GuideMatcher: Sendable {
             return .unknown
         }
         func makerEvidence(_ entry: Entry) -> GuideEvidence.Maker {
+            if !series.isEmpty {
+                return series.count == 1 && series.first == seriesBySet[entry.set] ? .agrees : .conflict
+            }
             if !otherMaker.isEmpty { return .conflict }
             if maker.isEmpty { return .unknown }
             return maker == entry.maker ? .agrees : .conflict
@@ -1062,12 +1090,14 @@ public struct GuideMatcher: Sendable {
         }
         candidates = Self.withTwins(Array(candidates.prefix(Self.mostCandidates)), in: self)
 
+        let readMaker = maker.isEmpty ? otherMaker : Self.otherMakers[maker] ?? maker.capitalized
         var match = GuideMatch(
             confidence: .none, candidates: candidates,
             readName: read.map(\.nameLine).first { !$0.isEmpty } ?? "",
             readNumber: printed.count == 1 ? printed.first! : "",
             readYear: (copyrightYear ?? latestSeason.map { $0 + 1 }).map(String.init) ?? "",
-            readMaker: maker.isEmpty ? otherMaker : Self.otherMakers[maker] ?? maker.capitalized, note: ""
+            readMaker: series.count == 1 ? series.first ?? readMaker : readMaker,
+            note: ""
         )
         guard let top = candidates.first else {
             match.note = !otherMaker.isEmpty

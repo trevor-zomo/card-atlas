@@ -623,10 +623,16 @@ public actor OnDeviceVisionEngine {
         var brandPriority = 0
         for line in cleanedLines {
             let upper = line.uppercased()
+            if let series = GuideMatcher.printedSeries(in: GuideMatcher.words(upper)) {
+                detectedBrand = series
+                break
+            }
+            if brandPriority == 3 { continue }
             for (pattern, canonical) in knownBrands {
                 if containsWholePhrase(pattern, in: upper) {
                     let imprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("CHEWING GUM")
                     let title = upper == pattern || (upper.count <= 28 && !extractYears(from: upper).isEmpty)
+                    if (pattern == "LEAF" || pattern == "SCORE") && !imprint && !title { continue }
                     let priority = imprint ? 3 : title ? 2 : 1
                     if priority > brandPriority && !detectedBrand.hasPrefix(canonical + " ") {
                         detectedBrand = canonical
@@ -635,7 +641,6 @@ public actor OnDeviceVisionEngine {
                     break
                 }
             }
-            if brandPriority == 3 { break }
         }
 
         // 2. Year extraction (1950...2030), prioritizing copyright / brand-adjacent lines over stat rows or birthdates
@@ -1252,7 +1257,7 @@ public actor OnDeviceVisionEngine {
                 options: .regularExpression
             )
         }
-        if !detectedBrand.isEmpty {
+        if !detectedBrand.isEmpty && !(detectedBrand == "LEAF" && line.uppercased().hasSuffix(" LEAF")) {
             text = text.replacingOccurrences(
                 of: "(?i)(?<![A-Z0-9])\(NSRegularExpression.escapedPattern(for: detectedBrand))(?![A-Z0-9])",
                 with: " ",
@@ -1288,7 +1293,10 @@ public actor OnDeviceVisionEngine {
         if boilerplateKeywords.contains(where: { containsWholePhrase($0, in: upper) }) {
             return 0
         }
-        if knownBrands.contains(where: { containsWholePhrase($0.pattern, in: upper) }) {
+        if knownBrands.contains(where: {
+            if $0.pattern == "LEAF" && upper.hasSuffix(" LEAF") { return false }
+            return containsWholePhrase($0.pattern, in: upper)
+        }) {
             return 0
         }
 

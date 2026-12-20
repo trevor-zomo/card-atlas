@@ -374,6 +374,39 @@ struct OnDeviceCardReaderTests {
         }
     }
 
+    @Test("A shared name, maker and number require a series imprint to distinguish premium cards")
+    func printedSeries() {
+        let names = ["TOPPS BASKETBALL", "TOPPS CHROME BASKETBALL", "TOPPS FINEST BASKETBALL"]
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "series", sets: names.map {
+            GuideSet(year: "1996", brand: $0, cards: [GuideCard(number: "138", player: "KOBE BRYANT")])
+        }))
+        let back = [ReadLine("#138"), ReadLine("KOBE BRYANT"), ReadLine("HEIGHT 6-6"), ReadLine("© 1996 TOPPS")]
+        let front = [ReadLine("KOBE BRYANT")]
+        let plain = matcher.match(sides: [front, back])
+        #expect(plain.confidence == .unsure)
+        #expect(matcher.sportPlayer(year: "1996", maker: "TOPPS", number: "138", player: "KOBE BRYANT") == nil)
+        for (i, series) in [(1, "TOPPS CHROME"), (2, "TOPPS FINEST")] {
+            for sides in [[front + [ReadLine(series)], back], [front, back + [ReadLine(series)]]] {
+                let match = matcher.match(sides: sides)
+                #expect(match.confidence == .sure)
+                #expect(match.candidates.first?.brand == names[i])
+                #expect(match.candidates.dropFirst().allSatisfy { $0.evidence.maker == .conflict })
+            }
+            let parsed = OnDeviceVisionEngine.parseCardText(lines: ["© 1996 TOPPS", series])
+            #expect(parsed.brand == series)
+            #expect(GuideMatcher.hasImprint(series, in: GuideMatcher.words("© 1996 " + series)))
+            #expect(!GuideMatcher.hasImprint(series, in: GuideMatcher.words("© 1996 TOPPS")))
+            let match = matcher.sportPlayer(year: "1996", maker: series, number: "138", player: "KOBE BRYANT")
+            #expect(match?.brand == names[i])
+        }
+        let conflict = matcher.match(sides: [front + [ReadLine("BOWMAN CHROME")], back])
+        #expect(conflict.confidence == .unsure)
+        #expect(conflict.candidates.allSatisfy { $0.evidence.maker == .conflict })
+        let twoSeries = matcher.match(sides: [front + [ReadLine("TOPPS CHROME")], back + [ReadLine("TOPPS FINEST")]])
+        #expect(twoSeries.confidence == .unsure)
+        #expect(twoSeries.candidates.allSatisfy { $0.evidence.maker == .conflict })
+    }
+
     @Test("A numbered basketball heading can follow a cartoon above a short statistics table")
     func allStarReading() {
         let matcher = GuideMatcher(guide: OfflineGuide(version: "all-stars", sets: [
