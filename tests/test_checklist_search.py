@@ -74,3 +74,28 @@ def test_search_suggestions_cannot_grow_the_index_or_change_cached_prices():
     assert find(index, "#E77")[0]["ungraded"] == "3.25"
     changed = search.index(data.replace(b"3.25", b"4.00"))
     assert find(changed, "#E77")[0]["ungraded"] == "4.00"
+
+
+def test_matching_faces_restrict_automatic_suggestions_but_leave_manual_search_open():
+    index = search.Index(guide(
+        ("1976", "TOPPS FOOTBALL", [("130", "JOHN DUTTON"), ("83", "JOHN DUTTON")]),
+        ("1976", "TOPPS", [("130", "ANOTHER DUTTON")]),
+    ))
+    row = dict(read_front="John Dutton", read_back="JOHN DUTTON", player="John Dutton",
+               read_number="#130", card_number="130")
+    matches = find(index, "", **row)
+    assert [(card["brand"], card["card_number"]) for card in matches] == [("TOPPS FOOTBALL", "130")]
+    assert matches[0]["reasons"] == ["Name on front", "Name on back", "Number on back"]
+    assert [card["player"] for card in find(index, "#130", **row)] == ["JOHN DUTTON", "ANOTHER DUTTON"]
+    assert find(index, "#83", **row)[0]["card_number"] == "83"
+
+
+def test_checklist_series_ignores_stale_suggestions_and_the_saved_athlete():
+    index = search.Index(guide(("1971", "TOPPS", [("1", "FIRST ATHLETE"), ("2", "CHECKLIST SERIES TWO"),
+                                                ("3", "CHECKLIST SERIES THREE")])))
+    listed = {"year": "1971", "brand": "TOPPS", "card_number": "2", "player": "CHECKLIST SERIES TWO"}
+    record = {"reading": {"player": "CHECKLIST", "read_number": "3"},
+              "suggestions": [listed | {"year": "1970"}, listed]}
+    matches = search.candidates(index, {"player": "FIRST ATHLETE"}, record, {}, "", "")
+    assert [card["player"] for card in matches] == ["CHECKLIST SERIES TWO"]
+    assert matches[0]["reasons"] == ["Checklist series"]

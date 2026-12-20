@@ -181,6 +181,24 @@ def _named(listed: list[dict], player: str) -> list[dict]:
     return [entry for entry in listed if _same_player(player, entry["player"])]
 
 
+def _match_printing(row: dict, listed: list[dict]) -> tuple[list[dict], str]:
+    """Return eligible variations and any identity warning for this card number."""
+    if printed := paired_name(row):
+        # A different sport can have the same number and surname. Trust two agreeing faces.
+        matches = [entry for entry in listed
+                   if _words(entry["player"].partition("(")[0].partition("[")[0]) == printed]
+        if not matches:
+            return [], "The guide lists a different player at this number. Check the sport and set before pricing."
+        return matches, ""
+    if not row.get("card_code"):
+        return listed, NOTE_BY_NUMBER
+    if matches := _named(listed, row.get("player") or ""):
+        return matches, ""
+    others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
+    return [], (f"the price guide has {others} as #{listed[0]['card_number']} of this set, not {row.get('player')}: "
+                "the card number or the name was misread, so no prices were filled in")
+
+
 def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], listed: list[dict]) -> GuideQuote:
     """Use one printing and the same outlier rule for the catalogue and the phone."""
     entry = _cheapest(listed)
@@ -229,24 +247,9 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
     if not listed:
         return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}, None
 
-    # A reader may still report only the maker. When both faces and the printed number agree,
-    # neither a shared surname nor a missing code permits a number-only match.
-    certain = bool(row.get("card_code"))
-    printed = paired_name(row)
-    if printed:
-        listed = [entry for entry in listed
-                  if _words(entry["player"].partition("(")[0].partition("[")[0]) == printed]
-        if not listed:
-            return result | {"price_note": "The guide lists a different player at this number. "
-                                           "Check the sport and set before pricing."}, None
-    elif certain:
-        named = _named(listed, row.get("player") or "")
-        if not named:
-            others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
-            return result | {"price_note": f"the price guide has {others} as #{listed[0]['card_number']} of this "
-                                           f"set, not {row.get('player')}: the card number or the name was "
-                                           "misread, so no prices were filled in"}, None
-        listed = named
+    listed, identity_note = _match_printing(row, listed)
+    if not listed:
+        return result | {"price_note": identity_note}, None
 
     entry, amounts, dearest, omitted = _quote(guide, key[:2], listed)
     result.update(amounts)
@@ -263,8 +266,8 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
             notes.append(f"the dearest is {dearest['player']}, ${result['price_dearest']} ungraded")
     elif not amounts:
         notes.append(NOTE_NO_PRICES)
-    if not certain and not printed:
-        notes.append(NOTE_BY_NUMBER)
+    if identity_note:
+        notes.append(identity_note)
     if omitted:
         notes.append(omitted)
     result["price_note"] = "; ".join(notes)

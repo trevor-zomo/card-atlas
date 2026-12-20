@@ -87,17 +87,6 @@ class Index:
             if first in listing.text and (not rest or all(term in listing.text for term in rest)):
                 yield key
 
-    def suggested(self, numbers: set[str], names: set[str], listed: dict) -> set[Key]:
-        """Unrecognized OCR text must not add empty buckets to a shared index."""
-        keys = set(listed)
-        for value in numbers:
-            keys.update(self.by_number.get(value, ()))
-        for name in names:
-            keys.update(self.by_name.get(name, ()))
-            if " " in name:
-                keys.update(self.by_last.get(name.rsplit(" ", 1)[-1], ()))
-        return keys
-
 
 # Concurrent identity requests can arrive together when the guide first loads.
 # Keep just the current guide and avoid building two copies on a cache miss.
@@ -114,73 +103,96 @@ def index(data: bytes) -> Index:
         return _cached_index(data)
 
 
+class _Reading:
+    """Normalize the evidence once per request, keeping the two faces distinct."""
+
+    def __init__(self, row: dict, record: dict, *, automatic: bool):
+        reading = record.get("reading") or row
+        self.front = name_key(reading.get("read_front") or "")
+        self.back = name_key(reading.get("read_back") or "")
+        self.number = (reading.get("read_number") or "").strip().lstrip("#").lower()
+        player = name_key(reading.get("player") or "")
+        self.names = {self.front, self.back, *(name_key(s) for s in sets._names_read(row)), player} - {""}
+        self.year, maker, read_number = pricedb.card_key(reading)
+        self.maker = maker.removesuffix(sets.MINI_SET) if maker else None
+        self.numbers = {self.number, pricedb.card_key(row)[2], read_number} - {""}
+        self.listed = {checklist_key(s): i for i, s in enumerate(record.get("suggestions") or [])}
+        self.is_list = automatic and player == "CHECKLIST"
+        self.printed = " ".join(identify.paired_name(reading)) if automatic else ""
+
+    def suggestions(self, index: Index) -> set[Key]:
+        """Only automatic matches must agree with corroborated text on both scans."""
+        if self.printed:
+            # A different sport can share the year, maker and number.
+            return {key for key in index.by_name.get(self.printed, ()) if key[2] == self.number}
+
+        # A saved suggestion may belong to a set that has since been removed.
+        keys = {key for key in self.listed if key in index}
+        for value in self.numbers:
+            keys.update(index.by_number.get(value, ()))
+        for name in self.names:
+            keys.update(index.by_name.get(name, ()))
+            if " " in name:
+                keys.update(index.by_last.get(name.rsplit(" ", 1)[-1], ()))
+        if self.is_list:
+            # A previously saved name may be the first athlete printed in the list.
+            return {key for key in keys if "CHECKLIST" in key[3].split() and (not self.listed or key in self.listed)}
+        return keys
+
+    def score(self, key: Key) -> tuple[int, list[str]]:
+        """Score the card itself before considering the set, box or size."""
+        _, _, number, player = key
+        points, reasons = 0, []
+        if player == self.front:
+            points += 52
+            reasons.append("Name on front")
+        if player == self.back:
+            points += 17
+            reasons.append("Name on back")
+        if player in self.names and player not in (self.front, self.back) and not self.is_list:
+            points += 38
+            reasons.append("Name matches")
+        if number == self.number:
+            points += 52
+            reasons.append("Number on back")
+        elif number in self.numbers:
+            points += 29
+            reasons.append("Number matches")
+        if key in self.listed:
+            points += (29, 13, 9, 5, 3)[min(self.listed[key], 4)]
+            reasons.append("Checklist series" if self.is_list else "Reader suggestion")
+        return points, reasons
+
+
 def _ranked(index: Index, row: dict, record: dict, hint: dict, size: str,
             query: str) -> Iterator[tuple[int, Key, list[str]]]:
     """A name and a printed number outweigh box context. Break equal scores by checklist key."""
-    reading = record.get("reading") or row
-    front = name_key(reading.get("read_front") or "")
-    back = name_key(reading.get("read_back") or "")
-    number = (reading.get("read_number") or "").strip().lstrip("#").lower()
-    player = name_key(reading.get("player") or "")
-    names = {front, back, *(name_key(s) for s in sets._names_read(row)), player} - {""}
-    year, maker, read_number = pricedb.card_key(reading)
-    numbers = {number, pricedb.card_key(row)[2], read_number} - {""}
+    reading = _Reading(row, record, automatic=not query)
     context = pricedb.card_key(hint)[:2]
-    listed = {checklist_key(s): i for i, s in enumerate(record.get("suggestions") or [])}
-    is_list = player == "CHECKLIST" and not query
-    printed = " ".join(identify.paired_name(reading)) if not query else ""
     query_name, query_number = name_key(query), query.lower().lstrip("#")
-    possible = index.search(query, query_name) if query else index.suggested(numbers, names, listed)
+    possible = index.search(query, query_name) if query else reading.suggestions(index)
     for key in possible:
         other_year, other_maker, other_number, other_player = key
-        # A different sport can share the year, maker and number. Restrict
-        # automatic suggestions when the two scans corroborate a full name.
-        if printed and (other_player != printed or other_number != number):
-            continue
-        if not query and key not in index:
-            continue
-        if is_list and ("CHECKLIST" not in other_player.split() or (listed and key not in listed)):
-            # A previously saved name may be the first athlete printed in the list.
-            continue
-        points, reasons = 0, []
-        if other_player == front:
-            points += 52
-            reasons.append("Name on front")
-        if other_player == back:
-            points += 17
-            reasons.append("Name on back")
-        if other_player in names and other_player not in (front, back) and not is_list:
-            points += 38
-            reasons.append("Name matches")
-        if other_number == number:
-            points += 52
-            reasons.append("Number on back")
-        elif other_number in numbers:
-            points += 29
-            reasons.append("Number matches")
-        if key in listed:
-            points += [29, 13, 9, 5, 3][min(listed[key], 4)]
-            reasons.append("Checklist series" if is_list else "Reader suggestion")
+        points, reasons = reading.score(key)
         if not query and not points:
-            if any(sets._same_card_name(name, other_player) for name in names):
-                points += 15
-                reasons.append("Similar name")
-            else:
+            if not any(sets._same_card_name(name, other_player) for name in reading.names):
                 continue
-        if year == other_year:
+            points += 15
+            reasons.append("Similar name")
+        if reading.year == other_year:
             points += 12
             reasons.append("Year matches")
-        if maker and maker.removesuffix("mini") == other_maker.removesuffix("mini"):
+        if reading.maker is not None and reading.maker == other_maker.removesuffix(sets.MINI_SET):
             points += 6
             reasons.append("Maker matches")
         if key[:2] == context:
             points += 10
             reasons.append("Common set in this box")
         if size in ("mini", "standard"):
-            if other_maker.endswith("mini") != (size == "mini"):
+            if other_maker.endswith(sets.MINI_SET) != (size == "mini"):
                 points -= 40
                 reasons.append("Size differs")
-            elif size == "mini" or (other_year, other_maker + "mini", other_number, other_player) in index:
+            elif size == "mini" or (other_year, other_maker + sets.MINI_SET, other_number, other_player) in index:
                 points += 16 if size == "mini" else 0
                 reasons.append("Measured size matches")
         if query:

@@ -474,6 +474,26 @@ def guide_rows(path: Path) -> Iterator[dict]:
         yield dict(zip(GUIDE_COLUMNS, values, strict=True))
 
 
+_SetKey = tuple[str, str]
+_CsvEntry = tuple[_SetKey, list[str]]
+
+
+def _csv_digests(entries: Iterator[_CsvEntry]) -> tuple[dict[_SetKey, str], bool]:
+    """Hash rows in file order and detect sets split across multiple groups."""
+    hashes = {}
+    interleaved = False
+    last = None
+    for key, row in entries:
+        if key not in hashes:
+            hashes[key] = hashlib.sha256()
+        elif key != last:
+            interleaved = True
+        last = key
+        hashes[key].update("\x1f".join(row).encode("utf-8"))
+        hashes[key].update(b"\x1e")
+    return {key: h.hexdigest() for key, h in hashes.items()}, interleaved
+
+
 def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
     """Hash each set in file order, then stream only changed sets into the same transaction.
 
@@ -488,32 +508,21 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
     if signature == _get_meta(conn, signature_key):
         return
 
-    def entries():
+    def entries() -> Iterator[_CsvEntry]:
+        if not signature:
+            return  # Removing the CSV removes the sets it supplied.
         for row in _csv_rows(path, columns):
             year, brand, number = row[:3]
             maker = _brand_key(brand)
             if year and maker and (guide or number.lstrip("#")):
                 yield (year, maker), row
 
-    hashes = {}
-    interleaved = False
-    last = None
-    if signature:
-        for key, row in entries():
-            if key not in hashes:
-                hashes[key] = hashlib.sha256()
-            elif key != last:
-                interleaved = True
-            last = key
-            hashes[key].update("\x1f".join(row).encode("utf-8"))
-            hashes[key].update(b"\x1e")
-
+    current, interleaved = _csv_digests(entries())
     previous = {(r["year"], r["brand_key"]): r["content_hash"] for r in conn.execute(
         "SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = ?", (kind,)
     )}
-    current = {key: h.hexdigest() for key, h in hashes.items()}
     changed = {key: digest for key, digest in current.items() if previous.get(key) != digest}
-    removed = previous.keys() - hashes.keys()
+    removed = previous.keys() - current.keys()
     conn.executemany(f"DELETE FROM {kind} WHERE year = ? AND brand_key = ? AND origin = 'csv'",
                      removed | changed.keys())
     conn.executemany("DELETE FROM csv_sets WHERE kind = ? AND year = ? AND brand_key = ?",
