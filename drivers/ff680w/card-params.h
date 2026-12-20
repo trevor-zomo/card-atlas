@@ -2,7 +2,7 @@
  * Included before capa_cb in epsonds-cmd.c. CAPA advertises options. Only
  * a control-mode RESA after PARA can confirm the settings for this pass. */
 static SANE_Int
-card_adf_flags(const char *value, int len, SANE_Bool applied)
+card_adf_flag(const char *value)
 {
 	static const struct { char code[4]; SANE_Int flag; } codes[] = {
 		{"DPLX", CARD_DPLX}, {"OVSN", CARD_OVSN}, {"OVTN", CARD_OVTN},
@@ -10,23 +10,10 @@ card_adf_flags(const char *value, int len, SANE_Bool applied)
 		{"DFL1", CARD_DFL1}, {"DFL2", CARD_DFL2}, {"DFL3", CARD_DFL3},
 		{"SKEW", CARD_EDIT}, {"CRP ", CARD_EDIT}, {"CRPI", CARD_EDIT}
 	};
-	SANE_Int flags = 0;
-	SANE_Bool detection = SANE_FALSE;
-	if (len % 4)
-		return 0;
-	for (int i = 0; i < len; i += 4) {
-		/* CAPA lists alternatives together. RESA can select just one,
-		 * including DFL0 (disabled), even when two codes are identical. */
-		if (applied && !memcmp(value + i, "DFL", 3)) {
-			if (detection || value[i + 3] < '0' || value[i + 3] > '3')
-				return 0;
-			detection = SANE_TRUE;
-		}
-		for (size_t j = 0; j < sizeof(codes) / sizeof(codes[0]); ++j)
-			if (!memcmp(value + i, codes[j].code, 4))
-				flags |= codes[j].flag;
-	}
-	return flags;
+	for (size_t j = 0; j < sizeof(codes) / sizeof(codes[0]); ++j)
+		if (!memcmp(value, codes[j].code, 4))
+			return codes[j].flag;
+	return 0;
 }
 
 /* Nonnegative ESC/I-2 decimals only. A truncated field is never zero. */
@@ -56,8 +43,9 @@ static void
 card_capability(epsonds_scanner *s, const char *token, int len)
 {
 	const char *value = token + 3;
-	if (!memcmp(token, "ADF", 3)) {
-		s->hw->card_caps |= card_adf_flags(value, len, SANE_FALSE);
+	if (!memcmp(token, "ADF", 3) && !(len % 4)) {
+		for (int i = 0; i < len; i += 4)
+			s->hw->card_caps |= card_adf_flag(value + i);
 		if (s->hw->card_caps & CARD_DPLX)
 			s->hw->adf_is_duplex = SANE_TRUE;
 	} else if (len >= 8 && !(len % 4) && !memcmp(token, "FMTLIST", 7)) {
@@ -102,9 +90,50 @@ enum {
 
 struct card_parameters {
 	const epsonds_scanner *scanner;
-	SANE_Bool accepted;
+	SANE_Bool accepted, detection;
+	SANE_Int adf;
 	int required, seen;
 };
+
+/* A full FF-680W result starts with a bare #ADF source selector.
+ * #ADFDPLX and the other flags can follow as separate records. Require
+ * explicit duplex, and reject repeats/conflicts even across records. */
+static SANE_Status
+card_applied_adf(struct card_parameters *p, const char *value, int len)
+{
+	if (!p->required || len % 4 || (!len && (p->seen & CHECK_ADF)))
+		return SANE_STATUS_INVAL;
+	p->seen |= CHECK_ADF;
+	for (int i = 0; i < len; i += 4) {
+		const char *code = value + i;
+		if (!memcmp(code, "DFL", 3)) {
+			if (p->detection)
+				return SANE_STATUS_INVAL;
+			p->detection = SANE_TRUE;
+			if (code[3] == '0')
+				continue;
+		}
+		SANE_Int flag = card_adf_flag(code);
+		if (!flag || (p->adf & flag))
+			return SANE_STATUS_INVAL;
+		p->adf |= flag;
+	}
+	return SANE_STATUS_GOOD;
+}
+
+static SANE_Bool
+card_matching_adf(const struct card_parameters *p)
+{
+	const epsonds_scanner *s = p->scanner;
+	SANE_Int expected = CARD_DPLX | s->card_flags | s->card_dfd;
+	if (s->card_speed == 1)
+		expected |= CARD_FAST;
+	else if (s->card_speed == 2)
+		expected |= CARD_SLOW;
+	else if ((p->adf & (CARD_FAST | CARD_SLOW)) != (CARD_FAST | CARD_SLOW))
+		expected |= p->adf & (CARD_FAST | CARD_SLOW);
+	return p->adf == expected;
+}
 
 /* STAT uses upper-case ERR. Other command headers use lower-case err.
  * A non-stop double-feed notification can accompany the last pixels. */
@@ -148,17 +177,7 @@ card_parameter_cb(void *opaque, char *token, int len)
 			return SANE_STATUS_INVAL;
 		p->accepted = SANE_TRUE;
 	} else if (!memcmp(token, "ADF", 3)) {
-		SANE_Int actual = card_adf_flags(value, len, SANE_TRUE);
-		SANE_Int expected = CARD_DPLX | s->card_flags | s->card_dfd;
-		if (s->card_speed == 1)
-			expected |= CARD_FAST;
-		else if (s->card_speed == 2)
-			expected |= CARD_SLOW;
-		else
-			actual &= ~(CARD_FAST | CARD_SLOW);
-		if (actual != expected)
-			return SANE_STATUS_INVAL;
-		field = CHECK_ADF;
+		return card_applied_adf(p, value, len);
 	} else if (!memcmp(token, "ACQ", 3)) {
 		if (!card_same_area(s, value, len))
 			return SANE_STATUS_INVAL;
@@ -175,7 +194,7 @@ card_parameter_cb(void *opaque, char *token, int len)
 		if (card_number(&value, &len) != s->val[OPT_RESOLUTION].w || len)
 			return SANE_STATUS_INVAL;
 		field = token[2] == 'M' ? CHECK_RSM : CHECK_RSS;
-	} else if (!memcmp(token, "JPG", 3)) {
+	} else if (s->mode_jpeg && !memcmp(token, "JPG", 3)) {
 		if (card_number(&value, &len) != (s->card_detail ? 100 : 90) || len)
 			return SANE_STATUS_INVAL;
 		field = CHECK_JPG;
@@ -202,22 +221,16 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 	if (!s->card_flags && !s->card_detail && !s->card_dfd)
 		return SANE_STATUS_GOOD;
 
-	/* One filtered control-mode query before TRDT. Never use idle settings
-	 * or an earlier hardware inspection as proof of the applied parameters. */
-	char query[] = "#ADF#ACQ#COL#RSM#RSS#FMT#JPG";
-	int size = 8;
-	p.required = CHECK_ADF | CHECK_ACQ;
-	if (s->card_detail || s->card_dfd) {
-		size = sizeof(query) - 1 - (s->mode_jpeg ? 0 : 4);
-		p.required |= CHECK_COL | CHECK_RSM | CHECK_RSS | CHECK_FMT;
-		if (s->mode_jpeg)
-			p.required |= CHECK_JPG;
-	}
+	/* The unit answers a filtered request with just #ADF and #ACQ.
+	 * Read the full active settings once, after PARA and before TRDT. */
+	p.required = CHECK_ADF | CHECK_ACQ | CHECK_COL | CHECK_RSM | CHECK_RSS | CHECK_FMT;
+	if (s->mode_jpeg)
+		p.required |= CHECK_JPG;
 	s->card_check = -2;
-	status = esci2_cmd(s, "RESAx0000000", 12, query, size, &p, card_parameter_cb);
+	status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &p, card_parameter_cb);
 	if (status != SANE_STATUS_GOOD)
 		return status;
-	if (p.seen != p.required)
+	if (p.seen != p.required || !card_matching_adf(&p))
 		return SANE_STATUS_INVAL;
 	s->card_check = 1;
 	return SANE_STATUS_GOOD;

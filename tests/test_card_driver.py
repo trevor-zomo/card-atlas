@@ -17,7 +17,9 @@ from card_grading import capture, card_driver, sane_client
 # FF-680W Wi-Fi control-mode responses. The idle format is not a supported color transfer.
 CAPTURE_FLAGS = b"#ADFPEDT#ADFDFL1DFL3#ADFLDF #ADFEJCT#ADFRSMSLISTd300d600#JPGRANGd001d100"
 IDLE = b"#ADF#COLM008#FMTRAW #JPGd090#GMMUG10#RSMd050#RSSd050#PAGd000#BSZi0065536#ACQd000d000d424d775#---"
-VERIFY_CAPTURE = b"#ADF#ACQ#COL#RSM#RSS#FMT#JPG"
+RESULT = b"RESAx0000000"
+COLOR_300 = b"#COLC024#FMTJPG #JPGd090#RSMd300#RSSd300"
+WINDOW_300 = b"#ACQd625d000i0001296i0001181"
 
 
 def _frames(raw, pairs, quality=90):
@@ -82,14 +84,13 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             commands.append(request)
             cmd = request[:4]
             tokens = b""
-            if cmd == b"PARA" or (cmd == b"RESA" and request != b"RESAx0000000"):
+            if cmd == b"PARA" or (cmd == b"RESA" and request != RESULT):
                 send(b"")
                 continue
             if request.startswith(b"#ADF#ACQ"):
+                # Actual filtered result lacks the flags, color, resolution and JPEG setting.
                 cmd = b"RESA"
-                tokens = readback_header
-                selected = b"".join(applied.get(k, b"") for k in request.split(b"#")[1:])
-                pending = (selected if readback is None else readback) + b"#---"
+                pending = b"#ADF" + applied[b"ACQ"] + b"#---"
             elif cmd == b"#ADF":
                 cmd = b"PARA"
                 tokens = b"#parFAIL" if reject else ack
@@ -102,7 +103,13 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
                 pending = info
             elif cmd == b"CAPA":
                 pending = capa
-            elif request == b"RESAx0000000":
+            elif request == RESULT and applied:
+                tokens = readback_header
+                flags = applied[b"ADF"][4:]
+                source = b"#ADF" + b"".join(b"#ADF" + flags[i:i+4] for i in range(0, len(flags), 4))
+                fields = b"".join(v for k, v in applied.items() if k != b"ADF")
+                pending = (source + fields if readback is None else readback) + b"#---"
+            elif request == RESULT:
                 pending = idle
             elif cmd == b"STAT":
                 pending = status
@@ -230,7 +237,8 @@ def test_capture_options_are_checked_together_before_feed(loopback, tmp_path, mo
     assert len(pages) == 2 and commands.count(b"TRDTx0000000") == 1
     params, = [c for c in commands if c.startswith(b"#ADFDPLX")]
     assert params.startswith(b"#ADF" + adf + b"#COLC024#FMTJPG #JPGd%03d" % quality)
-    assert commands.index(params) < commands.index(VERIFY_CAPTURE) < commands.index(b"TRDTx0000000")
+    assert commands.count(RESULT) == 2  # idle on open, then active after PARA
+    assert commands[commands.index(params) + 1:][:2] == [RESULT, b"TRDTx0000000"]
     assert commands.count(b"STATx0000000") == 1
     report = json.loads((tmp_path / "sane.json").read_text())
     assert report["capture_options"] == {"detail": detail, "double_feed": detection}
@@ -305,7 +313,7 @@ def test_coerced_or_missing_settings_abort_before_native_feed(loopback, tmp_path
     with pytest.raises(capture.CaptureError, match="did not confirm"):
         run(tmp_path, "native", card_options=card_driver.Options(True, "low"),
             speed=CAPTURE_FLAGS, readback=applied.replace(field, replacement))
-    assert commands.count(VERIFY_CAPTURE) == 1
+    assert commands.count(RESULT) == 2
     assert not any(c.startswith((b"IMG ", b"TRDT")) for c in commands)
 
 
@@ -358,7 +366,7 @@ def test_one_duplex_feed_uses_actual_page_sizes(loopback, tmp_path, mode, raw):
     assert report["mode"] == mode
     assert report["overscan_requested"] == (mode == "overscan")
     assert ("verified_window_px" in report) == (mode == "overscan")
-    assert commands.count(b"#ADF#ACQ") == (mode == "overscan")
+    assert commands.count(RESULT) == 1 + (mode == "overscan")
     assert [p["received_lines"] for p in report["pages"]] == [782, 775]
 
 
@@ -374,7 +382,7 @@ def test_border_modes_read_back_the_window_before_one_feed(loopback, tmp_path, m
     assert params.startswith(prefix) and b"CRP " not in params and b"SKEW" not in params
     assert b"\x1cZ" not in commands and commands.count(b"TRDTx0000000") == 1
     start = commands.index(params)
-    assert commands[start + 1:start + 4] == [b"RESAx0000008", b"#ADF#ACQ", b"TRDTx0000000"]
+    assert commands[start + 1:start + 3] == [RESULT, b"TRDTx0000000"]
     report = json.loads((tmp_path / "sane.json").read_text())
     assert report["mode"] == mode and report["overscan_requested"]
     assert mode in report["advertised_modes"]
@@ -405,7 +413,7 @@ def test_invalid_or_lost_parameter_ack_aborts_before_readback(loopback, tmp_path
     run, commands = loopback
     with pytest.raises(capture.CaptureError, match="did not accept"):
         run(tmp_path, "overscan", ack=ack)
-    assert b"#ADF#ACQ" not in commands and b"TRDTx0000000" not in commands
+    assert commands.count(RESULT) == 1 and b"TRDTx0000000" not in commands
     assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
 
 
@@ -421,9 +429,11 @@ def test_invalid_or_lost_parameter_ack_aborts_before_readback(loopback, tmp_path
 ])
 def test_unconfirmed_overscan_never_transfers_or_retries(loopback, tmp_path, options):
     run, commands = loopback
+    if "readback" in options and options["readback"]:
+        options = {**options, "readback": options["readback"] + COLOR_300}
     with pytest.raises(capture.CaptureError, match="did not confirm"):
         run(tmp_path, "overscan", **options)
-    assert commands.count(b"#ADF#ACQ") == 1 and not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
+    assert commands.count(RESULT) == 2 and not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
     assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
 
 
@@ -433,15 +443,44 @@ def test_changed_mode_or_device_edits_block_software_overscan(loopback, tmp_path
     run, commands = loopback
     with pytest.raises(capture.CaptureError, match="did not confirm"):
         run(tmp_path, "software-overscan", speed=b"#ADFOVTN",
-            readback=b"#ADF" + applied + b"#ACQd625d000i0001296i0001181")
+            readback=b"#ADF" + applied + WINDOW_300 + COLOR_300)
     assert b"TRDTx0000000" not in commands
 
 
 def test_readback_accepts_reordered_flags_and_decimal_coordinates(loopback, tmp_path):
     run, commands = loopback
     pages = run(tmp_path, "overscan-end", speed=b"#ADFPEDT",
-                readback=b"#ACQd625d000i0001296i0001181#ADFPEDTOVSNDPLX")
+                readback=WINDOW_300 + b"#ADFPEDTOVSNDPLX" + COLOR_300)
     assert len(pages) == 2 and commands.count(b"TRDTx0000000") == 1
+
+
+def test_wifi_full_result_keeps_binary_color_data_separate_from_the_settings(loopback, tmp_path):
+    run, commands = loopback
+    # Measured FF-680W field order with synthetic binary tables. The final
+    # bytes of a gamma table and the matrix must never be parsed as flags.
+    tables = (b"#GMTRED h100" + b"\x00" * 249 + b"#ADFERR" +
+              b"#CMXUM08h009#JPGd001\x00\x00\x00\x00")
+    reply = (b"#ADF#ADFDPLX#COLC024#FMTJPG #JPGd100#GMMUG18" + tables
+             + b"#RSMd300#RSSd300#CRPd000#LAMOFF #PAGd000#BSZi1048576" + WINDOW_300)
+    run(tmp_path, "native", card_options=card_driver.Options(True), speed=CAPTURE_FLAGS,
+        idle=IDLE, readback=reply, quality=100)
+    assert commands.count(RESULT) == 2 and commands.count(b"TRDTx0000000") == 1
+    assert commands[commands.index(b"TRDTx0000000") - 1] == RESULT
+
+
+@pytest.mark.parametrize("source", [
+    b"#ADF", b"#ADF#ADF#ADFDPLX", b"#ADF#ADFDPLX#ADFDPLX", b"#ADFDPLX#ADF",
+    b"#ADFDPLX#ADFCRP ", b"#ADFDPLX#ADFSKEW", b"#ADFDPLX#ADFOVSN",
+    b"#ADFDPLX#ADFDFL0#ADFDFL1", b"#ADFDPLX#ADFFAST#ADFSLOW", b"#ADFDPLX#ADFXXXX",
+    b"#ADFDPLX#CMXUM08h0x9", b"#ADFDPLX#GMTRED h100",
+])
+def test_incomplete_or_conflicting_result_never_feeds(loopback, tmp_path, source):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="did not confirm"):
+        run(tmp_path, "native", card_options=card_driver.Options(True), speed=CAPTURE_FLAGS,
+            readback=source + COLOR_300.replace(b"d090", b"d100") + WINDOW_300)
+    assert commands.count(RESULT) == 2 and commands[-1] == b"FIN x0000000"
+    assert not any(cmd.startswith((b"TRDT", b"IMG ")) for cmd in commands)
 
 
 def test_overscan_calibration_stops_at_ten_pairs_in_one_transfer(loopback, tmp_path):
