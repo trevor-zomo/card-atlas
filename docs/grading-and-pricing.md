@@ -75,7 +75,13 @@ For an intact 1980–81 Topps basketball panel, enter all three numbers in left-
 
 In the guide, `1986 Topps baseball #57` finds both `57A` and `57B` when the checklist has that pair and no plain `57`. Include a player name or a suffix to narrow it down. Keep the letter on a Traded or Update card. For example, search `#11T` or `#U-27`. Fleer Update also accepts `#U27`. A single letter such as `#A` is valid for lettered cards.
 
-The three original price columns still work. The full order is `name #number|raw|9|10|8|7|6|price source`. Leave any missing grades blank. A line's optional price source identifies where those quotes came from. The checklist keeps the set source passed to `--source`. An updated short list can retain older grades 6 through 8 for the same player and variation. The offline guide carries all available grades from 6 through 10.
+The original three price columns still work. The full order is `name #number|raw|9|10|8|7|6|price source|5|4|3|2|1`. Leave missing quotes blank. A line's optional price source overrides the list source for that printing. When a full set is replaced, earlier prices for grades 1 through 8 can carry forward for the same player and variation. The offline guide carries all quoted grades.
+
+For a partial list, add `--fill-prices` to the usual `--add` command. This fills only empty cells in existing guide rows. Each printing must match the year, maker, number and full player or variation label exactly. An unknown or ambiguous printing stops the import before it writes. The original checklist and quotes stay in place. Each addition carries its own date and source. Run **Prices** again to refresh scanned cards.
+
+```sh
+card-grading-sets --library my_cards --add 1971 Topps --list missing-grades.txt --source "Sold listings" --fill-prices
+```
 
 For manual identification, choose the full set label. When a reader reports only the maker, CardAtlas can qualify the sport if both faces agree on the full name and the printed number selects a single matching sport for that maker and year. If the publisher is unclear, check the imprint on the back before choosing a set. A card held for physical cut review keeps its identity and stays out of standard pricing until the review is cleared.
 
@@ -208,12 +214,20 @@ Open **Rescan Center** from Home, Add cards, or Tools:
 
 ---
 
+## Reading the card summary
+
+Open a card to compare its raw guide price with the price at your saved grade or, if you have no grade recorded, the AI estimate. The scan limit is the highest grade the measurements support. It cannot select a price by itself. A quote above the limit is hypothetical and triggers a grade check. A possible miscut pauses the standard comparison so you can look for copies with a similar cut.
+
+**After fee** subtracts the library's grading fee from the quoted sale price. **Gain vs. raw** also subtracts the ungraded price. **Break-even sale** adds the fee to the raw price. For example, a $12 quote, $25 fee and $4.25 raw value give −$13 after the fee, −$17.25 vs. raw and a $29.25 break-even sale. Shipping, insurance and selling expenses are excluded. A dash means an input is missing. An exact-grade quote never uses a neighboring grade.
+
+The recommendation also considers evidence quality and the range of likely grades. With gaps in the model's price coverage, CardAtlas can recommend **Keep raw** if every grade from the low end of the model range through the scan limit has a quote below break-even. It requires complete coverage to recommend paying for grading based on the model. Recording an owner grade selects the matching quote. Neither the estimate nor the recommendation queues the card.
+
 ## Grading Center & PSA Submissions
 
 Open **Grading center** from Home, Tools, or any card (**Cards** opens on grading opportunities; switch to **All copies** to search everything):
 
 1. **Inspect in hand:** Fix mismatched scans or uncertain identities first, and measure existing scans before rescanning. Under **In-hand inspection**, tilt both sides under light and log corners, edges, surface, scratches, creases, and gloss (partial checks and notes save as drafts).
-2. **Evaluate economics:** Compare raw value against PSA 6–10. **Net** deducts grading costs; **Vs. raw** also deducts raw value. Break-even and target-gain grades use available quotes within the measured ceiling (`—` means unknown).
+2. **Compare prices** across grades 1–10. **Net** deducts grading costs. **Vs. raw** also deducts raw value. Break-even and target-gain grades use available quotes within the measured ceiling (`—` means unknown).
 3. **Build a Draft:** Open **Draft**, enter total budget, round-trip shipping, and insurance (per-card fee and gain target come from library settings). Add copies manually or review budget-fitting suggestions. Shipping and insurance split across the exact selected copies down to the cent. Incomplete checks, modified copies, insufficient gain, or budget overruns block confirmation.
 4. **Shortlist to PSA queue:** Confirming updates your local **PSA queue** shortlist (reversible with **Undo**) without contacting PSA.
 5. **Track Returns:** **Returns** compares recorded PSA results against the prediction frozen at submission, flagging systematic high/low bias per model and keeping unscored returns separate from exact matches.
@@ -241,9 +255,9 @@ card-grading-prices --library ./my_cards --db_stats
 ```
 
 - **Local SQLite store:** `my_cards/prices.db` stays synced with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro / PriceCharting CSV records across edits. Everyday pricing is completely free and offline via local CSV/list imports; `--api` is strictly optional for users who already hold a personal `PRICECHARTING_TOKEN`.
-- **Grades & hand overrides:** Tracks ungraded and **PSA 6–10** prices. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
+- **Price overrides** work for raw and graded prices from 1 through 10. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
 - **Outlier protection:** If a card's PSA 9 price exceeds **10×** the set's typical PSA 9-to-raw multiple, neither the PSA 9 nor PSA 10 quote is applied to the card (preventing one freak sale from distorting grading advice; the price note explains the exclusion).
-- **Expected gain & price coverage:** Expected gain and profit chance use identical prices per grade outcome; missing graded prices fall back to the nearest lower grade, then raw value (grades below 6 also use raw value). When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.
+- **Expected gain** weights all outcomes by model probability. For this projection only, a missing price at grade 6 or higher uses the nearest quoted grade from 6 through the preceding grade, or raw if none exists. A missing grade below 6 uses raw. When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.
 - **Grading verdict (`prices.py` & `condition.py`):**
   - **Worth grading:** Price at the judged grade (at most PSA 9, or PSA 8 for pre-1980 cards, lowered by `scan_grade`), minus ungraded value and `fee`, is at least `min_gain`.
   - **Long shot (*Pays only in a top grade*):** Only clears `min_gain` at a grade higher than the judged grade.
@@ -289,7 +303,7 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | Condition ceiling, limiting notes, worst corner wear (mm), and border marks |
 | `corners_seen`, `back_corners_seen`, `scan_grade` | Measurable front/back corner counts (`0`–`4` or blank) and combined scan ceiling |
 | `feed_edge_ceilings` | JSON list of distinct ceilings across tied feed edges (primary first; `null` element = missing; `[]` = no tie; standalone `null` = too many combinations; blank = unchecked) |
-| `price_ungraded`, `price_psa6` … `price_psa10`, `price_dearest` | Applied local prices and dearest variation ungraded quote |
+| `price_ungraded`, `price_psa1` … `price_psa10`, `price_dearest` | Applied local prices and dearest variation ungraded quote |
 | `price_product`, `price_note`, `priced_at` | Price source product name, exclusion/missing-price note, and pricing date |
 | `own_grade`, `value`, `rarity`, `category` | Owner's personal grade, custom value, and collector tags |
 | `kept_apart`, `triage` | `yes` once pulled to set aside; triage decision (`evaluate`, `submit`, `pass`) |

@@ -75,6 +75,13 @@ struct GradingRow: View {
     let card: Card?
     let open: (String) -> Void
 
+    private var reason: String {
+        guard let card, card.editVersion == item.editVersion, item.group == "inspect",
+              card.review.comparison?.aboveLimit == true, let detail = card.gradeReview?.limiter,
+              !detail.isEmpty else { return item.reason }
+        return detail
+    }
+
     var body: some View {
         Button { open(item.id) } label: {
             HStack(spacing: 12) {
@@ -91,9 +98,18 @@ struct GradingRow: View {
                     Text(GradeDecision.title(item.group) + (item.queued ? " · Queued" : ""))
                         .font(.note.bold()).foregroundStyle(AppColors.accent)
                     if item.group != "ready" {
-                        Text(item.reason).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
+                        Text(reason).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
                     }
-                    if let gain = item.gain {
+                    if let card, card.editVersion == item.editVersion,
+                       !["hold", "rescan", "recorded"].contains(item.group),
+                       let quote = card.review.comparison, let grade = quote.grade {
+                        let label = card.review.source.title + " \(grade)"
+                        let price = quote.aboveLimit ? "Scan limit " + card.scanGrade :
+                            (quote.price == nil ? "No quote" : gradeCash(quote.price))
+                        let gain = !quote.aboveLimit && quote.gain != nil ?
+                            " · \(gradeCash(quote.gain, signed: true)) vs. raw after fee" : ""
+                        Text(label + " · " + price + gain).font(.note.monospacedDigit())
+                    } else if let gain = item.gain {
                         Text("\(gradeCash(gain, signed: true)) vs. raw before shipping").font(.note.monospacedDigit())
                     }
                 }

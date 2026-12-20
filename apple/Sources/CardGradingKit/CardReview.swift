@@ -24,6 +24,20 @@ public struct CardReviewSummary: Codable, Sendable, Equatable {
         }
     }
 
+    /// All amounts are in cents. A missing quote has no proceeds or gain.
+    /// A nil grade allows a raw break-even calculation without pricing a scan limit.
+    public struct Comparison: Codable, Sendable, Equatable {
+        public let grade, raw, price, net, gain, breakEven: Int?
+        public let fee: Int
+        public let aboveLimit: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case grade, raw, price, net, gain, fee
+            case breakEven = "break_even", aboveLimit = "above_limit"
+        }
+    }
+
+    public var comparison: Comparison?
     public let source: Source
     public let grade: Int?
     public let interval: Interval?

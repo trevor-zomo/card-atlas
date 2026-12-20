@@ -566,6 +566,12 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.limit = words(getElementById("review-summary"));
     run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
     result.estimate = words(getElementById("review-summary"));
+    run(`renderCardReview({...current(), review_summary: {source:"ai",grade:4, recommendation:"Keep raw",
+        comparison:{grade:4,raw:425,price:1200,fee:2500,net:-1300,gain:-1725,break_even:2925}}})`);
+    result.comparison = words(getElementById("review-summary"));
+    run(`renderCardReview({...current(), review_summary: {source:"scan",grade:8,
+        comparison:{grade:null,raw:425,fee:2500,break_even:2925}}})`);
+    result.unpriced = words(getElementById("review-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
     run('renderGradeReview(current())');
     result.evidence = words(getElementById("grade-review"));

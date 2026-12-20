@@ -81,6 +81,17 @@ function gradeFactor(card, factor) {
   return row;
 }
 
+// Quotes are in cents. The scan limit alone can never select a sale price.
+function gradingComparison(c) {
+  const facts = [["Raw", gradeCash(c.raw)]];
+  if (c.grade != null) facts.push(["If grade " + c.grade, gradeCash(c.price)]);
+  facts.push(["Grading fee", gradeCash(c.fee)]);
+  if (c.grade != null) facts.push(["After fee", gradeCash(c.net)], ["Gain vs. raw", gradeGain(c.gain)]);
+  facts.push(["Break-even sale", gradeCash(c.break_even)]);
+  return h("dl", {className: "review-comparison", ariaLabel: "Grade and price comparison"},
+    ...facts.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, value))));
+}
+
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
   const {grade, source, interval} = summary;
@@ -94,6 +105,8 @@ function renderCardReview(card) {
   ].filter(Boolean).join(" · ");
   const canInspect = !!(card.front_file || card.back_file);
   const needsPair = r.action === "verify";
+  const comparison = !needsPair && !card.miscut && summary.comparison;
+  const personal = amount(card.value) > 0 ? "Your value " + money(card.value) : "";
   const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
   const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
   const largePrices = quotes.some(([, value]) => reviewPrice(value).length > 7);
@@ -111,10 +124,12 @@ function renderCardReview(card) {
       card.miscut && !needsPair && h("div", {className: "review-actions"},
         card.miscut === "review" && reviewButton("Mark as miscut", () => save({miscut: "marked"}), "primary small"),
         reviewButton("Clear flag", () => save({miscut: ""})))),
-    h("dl", {hidden: !!card.miscut && !hasQuotes, className: "review-quotes" + (largePrices ? " large" : "")},
+    comparison ? gradingComparison(comparison) :
+    h("dl", {hidden: needsPair || (!!card.miscut && !hasQuotes), className: "review-quotes" + (largePrices ? " large" : "")},
       ...quotes.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, reviewPrice(value))))),
     h("div", {className: "review-quote-links"},
-      h("span", {className: "muted"}, amount(card.value) > 0 ? "Your value " + money(card.value) :
+      h("span", {className: "muted"}, comparison ? [personal, "Before shipping and selling fees"].filter(Boolean).join(" · ") :
+        needsPair ? "Confirm both faces before pricing" : personal ? personal :
         card.miscut ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
         quotes.some(([, value]) => !(amount(value) > 0))
         ? "— Price unavailable" : "Guide prices"),

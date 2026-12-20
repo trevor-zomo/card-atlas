@@ -1240,6 +1240,9 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     review = report["review"]
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
+    assert "If grade 4 $12.00" in review["comparison"] and "Grading fee $25.00" in review["comparison"]
+    assert "After fee −$13.00" in review["comparison"] and "Gain vs. raw −$17.25" in review["comparison"]
+    assert "Break-even sale $29.25" in review["unpriced"] and "If grade" not in review["unpriced"]
     assert review["marks"] == "13%"
     assert "3 of 4 front corners" in review["coverage"] and "used 2 of 4" in review["coverage"]
     assert "Measure scans" in review["coverage"] and "saved limit" not in review["coverage"]

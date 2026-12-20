@@ -190,4 +190,4 @@ def require_pair(view):
                   advice="Compare both scans with the physical card before relying on these measurements.")
     review["explanation"].update(support="The images may show different cards. Treat this result as provisional.",
                                  outlook="Verify the pair first. Replacing just the incorrect side may be enough.")
-    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"])
+    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None)

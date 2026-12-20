@@ -23,6 +23,34 @@ struct CardReviewOverview: View {
         }
     }
 
+    private var comparison: CardReviewSummary.Comparison? {
+        guard !card.hasCutFlag, card.gradeReview?.action != "verify" else { return nil }
+        return card.review.comparison
+    }
+
+    private func amounts(_ quote: CardReviewSummary.Comparison) -> [(String, String)] {
+        var facts = [("Raw", gradeCash(quote.raw))]
+        if let grade = quote.grade { facts.append(("If grade \(grade)", gradeCash(quote.price))) }
+        facts.append(("Grading fee", gradeCash(quote.fee)))
+        if quote.grade != nil {
+            facts.append(("After fee", gradeCash(quote.net)))
+            facts.append(("Gain vs. raw", gradeCash(quote.gain, signed: true)))
+        }
+        facts.append(("Break-even sale", gradeCash(quote.breakEven)))
+        return facts
+    }
+
+    private func priceNote(hasQuotes: Bool, missing: Bool) -> String {
+        let personal = (CardLogic.amount(card.value) ?? 0) > 0 ? "Your value \(quote(card.value))" : ""
+        if comparison != nil {
+            return [personal, "Before shipping and selling fees"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        if card.gradeReview?.action == "verify" { return "Confirm both faces before pricing" }
+        if !personal.isEmpty { return personal }
+        if card.hasCutFlag { return hasQuotes ? "Your prices" : "Check sales of similar miscuts" }
+        return missing ? "— Price unavailable" : "Guide prices"
+    }
+
     private var reference: String {
         let source = card.review.source
         return [
@@ -82,7 +110,9 @@ struct CardReviewOverview: View {
             let labels = ["Raw", "PSA 8", "PSA 9", "PSA 10"]
             let columns = values.contains(where: { $0.count > 7 }) ? 2 : 4
             let hasQuotes = values.contains { $0 != "—" }
-            if !card.hasCutFlag || hasQuotes {
+            if let comparison {
+                GradeFacts(amounts(comparison))
+            } else if card.gradeReview?.action != "verify" && (!card.hasCutFlag || hasQuotes) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {
                     ForEach(values.indices, id: \.self) { i in
                         VStack(alignment: .leading, spacing: 3) {
@@ -96,9 +126,7 @@ struct CardReviewOverview: View {
                 }
             }
             HStack {
-                Text((CardLogic.amount(card.value) ?? 0) > 0 ? "Your value \(quote(card.value))" :
-                        card.hasCutFlag ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
-                        values.contains("—") ? "— Price unavailable" : "Guide prices")
+                Text(priceNote(hasQuotes: hasQuotes, missing: values.contains("—")))
                     .font(.fine).foregroundStyle(AppColors.muted)
                 Spacer()
                 Button("All prices", action: showPrices)

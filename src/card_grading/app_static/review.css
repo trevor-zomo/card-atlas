@@ -78,6 +78,16 @@
 .review-quotes > div:last-child { padding-right: 0; }
 .review-quotes dt { color: var(--muted); font-size: 13px; font-weight: 520; }
 .review-quotes dd { font-size: 19px; font-weight: 650; margin: 2px 0 0; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+#detail .review-comparison {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px 10px;
+  margin: 16px 0 8px; font-variant-numeric: tabular-nums;
+}
+.review-comparison dt { font-size: 13px; font-weight: 520; color: var(--muted); }
+.review-comparison dd { margin: 3px 0 0; font-size: 18px; font-weight: 650; letter-spacing: -.02em; }
+#review-summary { container-type: inline-size; }
+@container (max-width: 315px) {
+  #detail .review-comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .review-quote-links { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; font-size: 13px; }
 #detail #review-summary { padding-bottom: 9px; }
 #condition-overview .icard-head { margin-bottom: 4px; }
@@ -210,6 +220,8 @@
   #review-summary .ghost { font-size: 13px; }
   #review-summary .review-advice { margin-top: 12px; padding: 11px 12px; }
   #review-summary .review-advice h3 { font-size: 15px; }
+  .review-comparison dd { font-size: 16px; }
+  .review-comparison dt { font-size: 12px; }
   .review-quotes dd { font-size: 15px; }
   .review-quotes dt { font-size: 12px; }
   #detail .review-quotes { margin-top: 12px; }

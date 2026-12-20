@@ -316,6 +316,24 @@ struct CardGradingKitTests {
         #expect(cached == guide)
     }
 
+    @Test("The exact grade comparison preserves cents, losses, missing prices and scan warnings")
+    func reviewComparison() throws {
+        let json = """
+        {"card_id":"c","review_summary":{"source":"ai","grade":4,"recommendation":"Check the grade","reason":"",
+          "comparison":{"grade":4,"raw":425,"price":1200,"fee":2500,"net":-1300,
+          "gain":-1725,"break_even":2925,"above_limit":true}}}
+        """
+        let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        let quote = try #require(card.review.comparison)
+        #expect(quote.grade == 4 && quote.price == 1200 && quote.aboveLimit)
+        #expect(quote.net == -1300 && quote.gain == -1725 && quote.breakEven == 2925)
+        let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        #expect(cached.review == card.review)
+        let unknown = #"{"raw":425,"fee":2500,"break_even":2925,"above_limit":false}"#
+        let scan = try JSONDecoder().decode(CardReviewSummary.Comparison.self, from: Data(unknown.utf8))
+        #expect(scan.grade == nil && scan.price == nil && scan.net == nil && scan.gain == nil)
+    }
+
     @Test("A saved grade keeps its source and range, and older offline snapshots stay usable")
     func cardReviewSummary() throws {
         let json = """
