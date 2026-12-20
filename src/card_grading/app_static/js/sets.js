@@ -1,7 +1,12 @@
 // Use the inventory's canonical maker and number rules in Home, Sets and Cards.
 const makerKey = value => (value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const numberKey = value => String(value || "").trim().replace(/^#+/, "").toUpperCase();
-const setTitle = set => (set.year + " " + nice(set.brand)).trim();
+function setTitle(set) {
+  const label = nice(set.brand)
+    .replace(/\b(Nba|Nhl|Nfl|Mlb|Usfl|Ud|Sp|Spx\d+)\b/g, word => word.toUpperCase())
+    .replace(/\bSpx\b/g, "SPx").replace(/\bSkybox\b/g, "SkyBox").replace("Be A Player", "Be a Player");
+  return (set.year + " " + label).trim();
+}
 const setProgress = set => set.cards > 0 ? set.have / set.cards : -1;
 const setPercent = set => set.cards && set.have ? Math.min(100, Math.max(1, Math.floor(setProgress(set) * 100))) : 0;
 

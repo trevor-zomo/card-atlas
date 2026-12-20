@@ -1086,6 +1086,7 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
     assert result["filter"] == ["1975 O-Pee-Chee"]
     assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
     assert result["guide"] == {
+        "makers": ["Topps USFL", "SPx (SPX1-SPX50)", "Be a Player", "Bowman's Best", "NBA Hoops"],
         "titles": ["1979–80 O-Pee-Chee Hockey", "1979–80 Topps Hockey"],
         "baseball": ["1979 Topps Baseball", "1981 Topps Baseball"],
         "both": ["1.99", "3.25"], "issuer": ["1.99"], "one": ["3.25"],

@@ -377,7 +377,9 @@ struct OnDeviceCardReaderTests {
     @Test("Compound imprints distinguish the nineties sets without borrowing words from game captions")
     func ninetiesPublishers() {
         let brands = ["PRO LINE", "ACTION PACKED", "COLLECTOR'S CHOICE", "COLLECTOR'S EDGE", "SPX FINITE",
-                      "UD CHOICE", "SKYBOX IMPACT", "WILD CARD", "PLAYOFF", "PACIFIC", "STUDIO", "FLAIR"]
+                      "UD CHOICE", "SKYBOX IMPACT", "WILD CARD", "PLAYOFF", "PACIFIC", "STUDIO", "FLAIR",
+                      "SCORE TRADED", "BOWMAN'S BEST", "TOPPS USFL", "BE A PLAYER",
+                      "O-PEE-CHEE PREMIER", "KELLOGG'S"]
         let matcher = GuideMatcher(guide: OfflineGuide(version: "logos", sets: brands.map {
             GuideSet(year: "1997", brand: $0 + " FOOTBALL", cards: [GuideCard(number: "12", player: "TEST PLAYER")])
         }))
@@ -389,12 +391,33 @@ struct OnDeviceCardReaderTests {
                 ReadLine("#12"), ReadLine("TEST PLAYER"), ReadLine("HEIGHT 6-0"), ReadLine(line),
             ]])
             #expect(match.answer.first?.brand == brand + " FOOTBALL")
-            #expect(match.confidence == .sure)
+            #expect(match.confidence == .sure, "Imprint \(brand), read as \(match.readMaker)")
         }
-        for caption in ["PRO", "COLLECTOR'S", "WILD CARD GAME", "PACIFIC DIVISION", "PLAYOFF HIGHLIGHTS"] {
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["OPC PREMIER"]).brand == "O-PEE-CHEE PREMIER")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["SCORE ROOKIE & TRADED"]).brand == "SCORE TRADED")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["#R23", "© 1996 BOWMAN’S BEST"]).cardNumber == "R23")
+        for caption in ["PRO", "COLLECTOR'S", "WILD CARD GAME", "PACIFIC DIVISION", "PLAYOFF HIGHLIGHTS",
+                        "THEY WERE PLAYOFF CONTENDERS", "HE WOULD BE A PLAYER TO WATCH"] {
             let result = matcher.match(sides: [[ReadLine("TEST PLAYER"), ReadLine(caption)]])
             #expect(result.readMaker.isEmpty)
             #expect(OnDeviceVisionEngine.parseCardText(lines: [caption]).brand.isEmpty)
+        }
+    }
+
+    @Test("Playoff alone leaves a shared Contenders number for review")
+    func playoffContenders() {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "series", sets: ["PLAYOFF", "PLAYOFF CONTENDERS"].map {
+            GuideSet(year: "1997", brand: $0 + " FOOTBALL", cards: [GuideCard(number: "12", player: "TEST PLAYER")])
+        }))
+        for logo in ["PLAYOFF", "PLAYOFF CONTENDERS"] {
+            let imprint = "© 1997 " + logo
+            #expect(OnDeviceVisionEngine.parseCardText(lines: [imprint]).brand == logo)
+            let read = matcher.match(sides: [[ReadLine("TEST PLAYER")], [
+                ReadLine("#12"), ReadLine("TEST PLAYER"), ReadLine("HEIGHT 6-0"), ReadLine(imprint),
+            ]])
+            #expect(read.answer.first?.brand == logo + " FOOTBALL")
+            #expect(read.needsSeriesReview == (logo == "PLAYOFF"))
+            #expect(read.confidence == (logo == "PLAYOFF" ? .unsure : .sure))
         }
     }
 

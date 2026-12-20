@@ -594,6 +594,12 @@ def inventory(rows: list[dict], checklist: Checklist) -> list[dict]:
     return result
 
 
+def _brand_label(brand: str) -> str:
+    label = brand.title().replace("'S", "'s").replace("Skybox", "SkyBox").replace("Be A Player", "Be a Player")
+    label = re.sub(r"\b(Nba|Nhl|Nfl|Mlb|Usfl|Ud|Sp|Spx\d+)\b", lambda m: m[0].upper(), label)
+    return re.sub(r"\bSpx\b", "SPx", label)
+
+
 def _import_lists(args: argparse.Namespace) -> None:
     """Read lists in command-line order. A missing or malformed later list must leave the earlier sets alone."""
     if len(args.list) != len(args.add):
@@ -616,7 +622,8 @@ def _import_lists(args: argparse.Namespace) -> None:
 
     counts = add_sets(args.library, listings())
     for (year, brand), (cards, priced), omitted in zip(args.add, counts, skipped, strict=True):
-        print(f"{year} {brand.title()}: {cards} cards in the checklist, {priced} lines with a price in the price guide")
+        label = _brand_label(brand)
+        print(f"{year} {label}: {cards} cards in the checklist, {priced} lines with a price in the price guide")
         if omitted:
             print(f"{len(omitted)} line(s) without a card number were left out, for example: " + "; ".join(omitted[:3]))
 
@@ -689,7 +696,7 @@ def main(argv: list[str] | None = None) -> None:
     if not sets:
         print("No identified cards yet")
     for held in sets:
-        name = f"{held['year']} {held['brand'].title()}"
+        name = f"{held['year']} {_brand_label(held['brand'])}"
         if held["cards"] == "":
             print(f"{name}: {held['have']} different cards ({held['copies']} in all); no list of this set yet")
         else:

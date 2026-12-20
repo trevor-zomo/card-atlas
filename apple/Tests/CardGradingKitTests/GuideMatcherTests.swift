@@ -617,8 +617,12 @@ struct OfflineGuideTests {
         #expect(GuideMatcher.loneNumber("U27") == "u-27")
         #expect(GuideMatcher.loneNumber("#11T") == "11t")
         #expect(GuideMatcher.loneNumber("No. T33") == "t33")
-        for printed in ["#331S", "#261R", "#X181", "#XT443", "#D211", "#F-32", "#S-110", "#ER200", "#EC165"] {
+        for printed in ["#331S", "#261R", "#X181", "#XT443", "#D211", "#F-32", "#S-110", "#ER200", "#EC165",
+                        "#RT1", "#RT267", "#R1", "#R23", "#R25", "#TB1", "#TB20"] {
             #expect(GuideMatcher.loneNumber(printed) == String(printed.dropFirst()).lowercased())
+        }
+        for invalid in ["R0", "R26", "TB21", "RT1998"] {
+            #expect(GuideMatcher.loneNumber(invalid) == nil)
         }
         #expect(GuideMatcher.loneNumber("1R") == nil)
         #expect(GuideMatcher.loneNumber("D1") == nil)
@@ -628,6 +632,10 @@ struct OfflineGuideTests {
 
     @Test("All checklists are searchable before collecting a card, with prices kept by issue")
     func browse() {
+        #expect(SetInventory.title(year: "1984", brand: "TOPPS USFL FOOTBALL") == "1984 Topps USFL Football")
+        #expect(SetInventory.title(year: "", brand: "SPX (SPX1-SPX50)") == "SPx (SPX1-SPX50)")
+        #expect(SetInventory.title(year: "", brand: "NBA HOOPS BASKETBALL") == "NBA Hoops Basketball")
+        #expect(SetInventory.title(year: "", brand: "BOWMAN'S BEST HOCKEY") == "Bowman's Best Hockey")
         let baseball = GuideSet(year: "1979", brand: "TOPPS", cards: [card("18", "OTHER PLAYER")])
         let opc = GuideSet(year: "1979", brand: "O-PEE-CHEE HOCKEY", cards: [card("18", "SAME PLAYER", "1.99")])
         let topps = GuideSet(year: "1979", brand: "TOPPS HOCKEY",

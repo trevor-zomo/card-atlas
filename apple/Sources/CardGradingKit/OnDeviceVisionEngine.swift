@@ -547,6 +547,9 @@ public actor OnDeviceVisionEngine {
         ("ACTION PACKED", "ACTION PACKED"),
         ("UD CHOICE", "UD CHOICE"),
         ("WILD CARD", "WILD CARD"),
+        ("BE A PLAYER", "BE A PLAYER"),
+        ("KELLOGG'S", "KELLOGG'S"),
+        ("KELLOGGS", "KELLOGG'S"),
         ("SPX", "SPX"),
         ("SPORTFLICS", "SPORTFLICS"),
         ("STUDIO", "STUDIO"),
@@ -644,7 +647,7 @@ public actor OnDeviceVisionEngine {
                     let imprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("CHEWING GUM")
                     let title = upper == pattern || (upper.count <= 28 && !extractYears(from: upper).isEmpty)
                     if (pattern == "LEAF" || pattern == "SCORE") && !imprint && !title { continue }
-                    if ["STUDIO", "FLAIR", "PACIFIC", "PLAYOFF", "WILD CARD"].contains(pattern),
+                    if ["STUDIO", "FLAIR", "PACIFIC", "PLAYOFF", "WILD CARD", "BE A PLAYER"].contains(pattern),
                        !imprint && upper != pattern { continue }
                     let priority = imprint ? 3 : title ? 2 : 1
                     if priority > brandPriority && !detectedBrand.hasPrefix(canonical + " ") {

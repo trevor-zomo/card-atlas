@@ -183,6 +183,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       ];
       const ask = {ungraded:"0.20", ask_condition:"NM", psa9:"8.00"};
       result.guide = {
+        makers:["TOPPS USFL", "SPX (SPX1-SPX50)", "BE A PLAYER", "BOWMAN'S BEST", "NBA HOOPS"]
+          .map(brand => setTitle({year:"", brand})),
         quotes:["ungraded", "psa9", "psa8"].map(grade =>
           guidePrice(ask, grade).children.map(child => typeof child === "string" ? child : child.children[0])),
         decimals:["#305.3", "#305"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),

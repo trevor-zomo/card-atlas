@@ -335,7 +335,7 @@ public struct GuideMatcher: Sendable {
         "HOSTESS": "Hostess", "OPEECHEE": "O-Pee-Chee", "UPPERDECK": "Upper Deck",
         "PROSET": "Pro Set", "NBAHOOPS": "NBA Hoops", "PARKHURST": "Parkhurst",
         "PROLINE": "Pro Line", "ACTIONPACKED": "Action Packed", "WILDCARD": "Wild Card",
-        "UDCHOICE": "UD Choice", "SPX": "SPx",
+        "UDCHOICE": "UD Choice", "SPX": "SPx", "BEAPLAYER": "Be a Player",
     ]
     /// Letters of other alphabets that look like ours: the reader hands them out now and then
     /// ("ВОВ АРODAСА" in Cyrillic letters for BOB APODACA).
@@ -423,10 +423,15 @@ public struct GuideMatcher: Sendable {
     /// A series mark is part of the identity. Never infer T or U from an unmarked number.
     static func seriesNumber(_ text: String) -> String? {
         let value = text.lowercased()
-        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d", "ec", "er", "spx"] where value.hasPrefix(prefix) {
+        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d", "ec", "er", "spx", "rt", "r", "tb"]
+            where value.hasPrefix(prefix) {
             let digits = value.dropFirst(prefix.count)
             if ["xt", "x", "d", "ec", "er"].contains(prefix), digits.count != 3 { continue }
             if (1...3).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                // The 1996–97 Bowman's Best rookies and throwbacks have their own numbering.
+                if prefix == "r" || prefix == "tb" {
+                    guard let index = Int(digits), (1 ... (prefix == "r" ? 25 : 20)).contains(index) else { continue }
+                }
                 return (prefix == "u" ? "u-" : prefix) + digits
             }
         }
@@ -614,7 +619,7 @@ public struct GuideMatcher: Sendable {
             }
             for word in words where side.maker != "OPEECHEE" {
                 // "All-Star", a player's surname (Ryan Leaf), and game scores are common on other cards.
-                if ["COLLECTORS", "ACTION", "PRO", "WILD", "UD"].contains(word) { continue }
+                if ["COLLECTORS", "ACTION", "PRO", "WILD", "UD", "BE"].contains(word) { continue }
                 if ["PLAYOFF", "PACIFIC", "FLAIR", "STUDIO"].contains(word), !isCopyright, words.count != 1 { continue }
                 if ["STAR", "LEAF", "SCORE", "SP", "METAL"].contains(word),
                    !isCopyright || words.contains("ALL") || words.contains("PLAYERS") { continue }
@@ -807,12 +812,19 @@ public struct GuideMatcher: Sendable {
         "TOPPS CHROME", "BOWMAN CHROME", "TOPPS FINEST", "FLEER ULTRA", "STADIUM CLUB",
         "SP AUTHENTIC", "METAL UNIVERSE", "SKYBOX PREMIUM", "FLEER TRADITION", "TOPPS PREMIER",
         "TOPPS TRADED", "FLEER UPDATE", "SCORE SUPPLEMENTAL", "PARKHURST INTERNATIONAL",
-        "SPX FINITE", "SKYBOX IMPACT", "FLEER STICKERS",
+        "SPX FINITE", "SKYBOX IMPACT", "FLEER STICKERS", "TOPPS USFL", "SCORE TRADED",
     ]
 
     static func printedSeries(in words: [String]) -> String? {
+        if words.contains("PREMIER"), isOPC(words) { return "O-PEE-CHEE PREMIER" }
+        if words.contains("SCORE"), words.joined(separator: " ").contains("SCORE ROOKIE TRADED") {
+            return "SCORE TRADED"
+        }
+        if words.starts(with: ["PLAYOFF", "CONTENDERS"]),
+           words.count == 2 || sports.contains(words[2]) { return "PLAYOFF CONTENDERS" }
         for (first, second) in zip(words, words.dropFirst()) {
             if first == "COLLECTORS", second == "CHOICE" || second == "EDGE" { return "COLLECTOR'S " + second }
+            if first == "BOWMANS", second == "BEST" { return "BOWMAN'S BEST" }
             let pair = first + " " + second
             if seriesNames.contains(pair) { return pair }
         }
@@ -828,6 +840,9 @@ public struct GuideMatcher: Sendable {
         if words.contains("PROLINE") || line.contains(" PRO LINE ") { return "PROLINE" }
         if line.contains(" ACTION PACKED ") { return "ACTIONPACKED" }
         if line.contains(" UD CHOICE ") { return "UDCHOICE" }
+        if words.starts(with: ["BE", "A", "PLAYER"]),
+           words.count == 3 || sports.contains(words[3]) { return "BEAPLAYER" }
+        if words.contains("KELLOGGS") { return "KELLOGGS" }
         if words.starts(with: ["WILD", "CARD"]),
            words.count == 2 || words[2] == "INC" || sports.contains(words[2]) { return "WILDCARD" }
         if words.contains("NBAHOOPS") || line.contains(" NBA HOOPS ") || words == ["HOOPS"] { return "NBAHOOPS" }

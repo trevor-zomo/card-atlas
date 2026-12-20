@@ -25,6 +25,13 @@ Complete Set|29.98||
 RETAIL BOX #n/a|||""".splitlines()
 
 
+def test_set_names_keep_league_initials_and_possessives():
+    assert sets._brand_label("BOWMAN'S BEST FOOTBALL") == "Bowman's Best Football"
+    assert sets._brand_label("TOPPS USFL FOOTBALL") == "Topps USFL Football"
+    assert sets._brand_label("SPX (SPX1-SPX50) BASKETBALL") == "SPx (SPX1-SPX50) Basketball"
+    assert sets._brand_label("BE A PLAYER HOCKEY") == "Be a Player Hockey"
+
+
 def card(number, player, card_id="box01-0001", **more):
     code = identify.card_code("1981", "FLEER", number, player)
     return {"card_id": card_id, "batch": "box01", "position": card_id[-1], "year": "1981", "brand": "FLEER",
