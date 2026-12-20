@@ -12,6 +12,7 @@ for backwards compatibility.
 from __future__ import annotations
 
 # ruff: noqa: F401 - re-exports public symbols from split app_* modules for compatibility
+import gzip
 import hashlib
 import json
 import shutil
@@ -188,6 +189,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # the set lists and prices as the phone keeps them (see ``guide``): what they were made from, the
         # answer and its version
         self._guide: tuple[tuple, bytes, str] | None = None
+        self._guide_gzip: bytes | None = None
         self._guide_lock = threading.Lock()
         self._price_stats = pricedb.StatsCache()
 
@@ -268,7 +270,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     # ---- what the phone keeps for when the Mac is out of reach
 
-    def guide(self) -> tuple[bytes, str]:
+    def guide(self, *, compressed: bool = False) -> tuple[bytes, str]:
         """The set lists with their prices as the phone keeps them (see ``offline.guide_export``), and their version.
 
         They are made again only when a file that they come from has changed: the app's state
@@ -286,6 +288,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 except (pricedb.PriceDbError, prices.PriceError) as error:
                     raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
                 self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
+                self._guide_gzip = None
+            if compressed:
+                # Only a download needs gzip. Version checks and local searches use the original JSON.
+                if self._guide_gzip is None:
+                    self._guide_gzip = gzip.compress(self._guide[1], compresslevel=1, mtime=0)
+                return self._guide_gzip, self._guide[2]
             return self._guide[1], self._guide[2]
 
     def guide_version(self) -> str:

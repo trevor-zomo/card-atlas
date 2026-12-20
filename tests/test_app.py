@@ -1,4 +1,5 @@
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -2147,6 +2148,71 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert "rescan_600" not in html and 'id="closerscan"' in html and "closer_look" in html
     assert "resolution: 600," in html and "second_look: true" in html
     assert "the other long edge goes in first" in html
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip;q=0, *;q=1", "br, gzip; q=0.000", "xgzip", "gzip;q=bad"])
+def test_clients_can_decline_compression(server, encoding):
+    for path in ("/api/state", "/api/guide"):
+        request = urllib.request.Request(server + path, headers={"Accept-Encoding": encoding})
+        with urllib.request.urlopen(request) as response:
+            assert response.headers["Vary"] == "Accept-Encoding"
+            assert "Content-Encoding" not in response.headers
+            assert json.load(response)
+
+
+def test_compressed_downloads_follow_guide_edits_and_live_state(server, library, monkeypatch):
+    from card_grading import sets
+
+    def download(path):
+        request = urllib.request.Request(server + path, headers={"Accept-Encoding": "br, GZip; q=0.8"})
+        with urllib.request.urlopen(request) as response:
+            assert response.headers["Content-Encoding"] == "gzip"
+            assert response.headers["Vary"] == "Accept-Encoding"
+            body = response.read()
+            assert int(response.headers["Content-Length"]) == len(body)
+            return json.loads(gzip.decompress(body))
+
+    compressed = []
+    original = gzip.compress
+
+    def track(data, **kwargs):
+        compressed.append(len(data))
+        return original(data, **kwargs)
+
+    monkeypatch.setattr(gzip, "compress", track)
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|1"])
+    plain = call(server + "/api/guide")[1]
+    assert not compressed
+    assert download("/api/guide") == download("/api/guide") == plain
+    assert len(compressed) == 1
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|2"])
+    guide = download("/api/guide")
+    assert len(compressed) == 2
+    assert guide == call(server + "/api/guide")[1] and guide["version"] != plain["version"]
+    assert guide["sets"][0]["cards"][0]["ungraded"] == "2.00"
+    state = download("/api/state")
+    assert state["guide_version"] == guide["version"]
+    assert call(server + "/api/card/box01-0001", {"note": "edited"})[0] == 200
+    assert download("/api/state")["cards"][0]["note"] == "edited"
+
+
+def test_reopening_the_same_guide_skips_the_body_and_still_checks_the_library(server, library):
+    from card_grading import sets
+
+    with urllib.request.urlopen(server + "/api/guide") as response:
+        tag = response.headers["ETag"]
+        assert tag and "private" in response.headers["Cache-Control"]
+    headers = {"If-None-Match": f'"earlier", {tag}', "Accept-Encoding": "gzip"}
+    request = urllib.request.Request(server + "/api/guide", headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as unchanged:
+        urllib.request.urlopen(request)
+    assert unchanged.value.code == 304 and unchanged.value.headers["ETag"] == tag
+    assert unchanged.value.read() == b""
+    assert call(server + "/api/guide", headers=headers | {"X-Card-Library": "other"})[0] == 409
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|1"])
+    with urllib.request.urlopen(request) as changed:
+        assert changed.status == 200 and changed.headers["ETag"] != tag
+        assert json.loads(gzip.decompress(changed.read()))["cards"] == 1
 
 
 def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, library):

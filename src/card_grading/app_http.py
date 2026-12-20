@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -62,6 +63,15 @@ STATIC_MIME_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".png": "image/png",
 }
+
+
+def _accepts_gzip(header: str) -> bool:
+    """Use gzip only when the client explicitly accepts it with a positive weight."""
+    for item in header.split(","):
+        match = re.fullmatch(r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I)
+        if match:
+            return float(match[1] or "1") > 0
+    return False
 
 
 def _read_static_asset(relative: str) -> tuple[bytes, str]:
@@ -147,14 +157,37 @@ def make_handler(app: CardApp, check_host: bool = True,
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-cache")
-            for name, value in (headers or {}).items():
+            for name, value in ({"Cache-Control": "no-cache"} | (headers or {})).items():
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
         def _json(self, data: object, status: HTTPStatus = HTTPStatus.OK) -> None:
-            self._send(json.dumps(data).encode(), "application/json", status)
+            self._send(json.dumps(data, separators=(",", ":")).encode(), "application/json", status)
+
+        def _snapshot(self, *, guide: bool) -> None:
+            """Compress large library responses for the phone without caching mutable card state."""
+            compressed = _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", [])))
+            headers = {"Vary": "Accept-Encoding", "Cache-Control": "private, no-cache"}
+            if guide:
+                body, version = app.guide(compressed=compressed)
+                # The same guide may be re-exported with a different timestamp or encoding.
+                tag = f'"guide-{version}"'
+                headers["ETag"] = "W/" + tag
+                offered = self.headers.get("If-None-Match", "").split(",")
+                if any(item.strip().removeprefix("W/") in (tag, "*") for item in offered):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    return
+            else:
+                body = json.dumps(app.state(), separators=(",", ":")).encode()
+                if compressed:
+                    body = gzip.compress(body, compresslevel=1, mtime=0)
+            if compressed:
+                headers["Content-Encoding"] = "gzip"
+            self._send(body, "application/json", headers=headers)
 
         def _calibration_file(self, session: str, run: str, name: str) -> None:
             if name == "edges.json":
@@ -256,7 +289,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif url.path == "/api/ping":
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
-                    self._json(app.state())
+                    self._snapshot(guide=False)
                 elif url.path == "/api/grading":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(specimens.detail(app, args.get("card_id", [""])[0]))
@@ -288,7 +321,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.jobs_view() | {"queue": app.queue_state()})
                 elif url.path == "/api/guide":
                     # the set lists and prices for the phone to keep (see ``offline``)
-                    self._send(app.guide()[0], "application/json")
+                    self._snapshot(guide=True)
                 elif url.path == "/api/reader":
                     # with ?refresh=1 the card reader is asked now; without, this is what was found last
                     asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
