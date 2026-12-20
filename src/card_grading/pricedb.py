@@ -178,7 +178,7 @@ _REGIONAL_TOPPS = {"toppsbasketball": 110, "toppshockey": 132}
 
 def set_number(year: str, brand_key: str, number: str, variation: str = "") -> str:
     """Keep series and region letters, even when two guides punctuate them differently."""
-    if brand_key == "fleerupdate" and (match := re.fullmatch(r"[Uu][- ]?(\d+)", number)):
+    if brand_key in {"fleerupdate", "collectorschoiceupdate"} and (match := re.fullmatch(r"[Uu][- ]?(\d+)", number)):
         return "U-" + match[1]
     if year == "1981" and brand_key in _REGIONAL_TOPPS:
         printed = number.upper().replace("MW", "M")

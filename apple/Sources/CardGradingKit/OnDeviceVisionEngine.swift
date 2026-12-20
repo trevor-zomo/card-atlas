@@ -542,6 +542,17 @@ public actor OnDeviceVisionEngine {
         ("UPPERDECK", "UPPER DECK"),
         ("PRO SET", "PRO SET"),
         ("PROSET", "PRO SET"),
+        ("PRO LINE", "PRO LINE"),
+        ("PROLINE", "PRO LINE"),
+        ("ACTION PACKED", "ACTION PACKED"),
+        ("UD CHOICE", "UD CHOICE"),
+        ("WILD CARD", "WILD CARD"),
+        ("SPX", "SPX"),
+        ("SPORTFLICS", "SPORTFLICS"),
+        ("STUDIO", "STUDIO"),
+        ("FLAIR", "FLAIR"),
+        ("PACIFIC", "PACIFIC"),
+        ("PLAYOFF", "PLAYOFF"),
         ("NBA HOOPS", "NBA HOOPS"),
         ("NBAHOOPS", "NBA HOOPS"),
         ("PARKHURST", "PARKHURST"),
@@ -633,6 +644,8 @@ public actor OnDeviceVisionEngine {
                     let imprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("CHEWING GUM")
                     let title = upper == pattern || (upper.count <= 28 && !extractYears(from: upper).isEmpty)
                     if (pattern == "LEAF" || pattern == "SCORE") && !imprint && !title { continue }
+                    if ["STUDIO", "FLAIR", "PACIFIC", "PLAYOFF", "WILD CARD"].contains(pattern),
+                       !imprint && upper != pattern { continue }
                     let priority = imprint ? 3 : title ? 2 : 1
                     if priority > brandPriority && !detectedBrand.hasPrefix(canonical + " ") {
                         detectedBrand = canonical
@@ -1227,7 +1240,7 @@ public actor OnDeviceVisionEngine {
         guard !upper.trimmingCharacters(in: .whitespaces).hasPrefix(".") else { return nil }
         let trimmed = upper.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !positionTokens.contains(trimmed) else { return nil }
-        let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?)$"#
+        let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?|SPX\d{1,3})$"#
         guard trimmed.range(of: pattern, options: .regularExpression) != nil else {
             return nil
         }

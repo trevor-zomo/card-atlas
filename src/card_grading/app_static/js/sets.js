@@ -84,7 +84,7 @@ function guideTitle(set) {
 }
 
 function guideTerm(set, word) {
-  if (makerKey(set.brand) === "fleerupdate" && /^#?u-?\d{1,3}$/.test(word))
+  if (["fleerupdate", "collectorschoiceupdate"].includes(makerKey(set.brand)) && /^#?u-?\d{1,3}$/.test(word))
     return word.replace(/^#?u-?/, "#u-");
   if (set.year !== "1981" || !["toppsbasketball", "toppshockey"].includes(makerKey(set.brand))) return word;
   const match = word.replaceAll("-", "").replace("mw", "m").match(/^#?(?:([emw])(\d{2,3})|(\d{2,3})([emw]))$/);

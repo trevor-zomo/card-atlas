@@ -103,7 +103,8 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     /// A printed 67W or MW67 is a specific regional card. Never infer a region from 67 alone.
     fileprivate func searchTerm(_ word: String) -> String {
-        if Self.makerKey(brand) == "fleerupdate", let number = GuideMatcher.seriesNumber(Self.numberKey(word)),
+        if ["fleerupdate", "collectorschoiceupdate"].contains(Self.makerKey(brand)),
+           let number = GuideMatcher.seriesNumber(Self.numberKey(word)),
            number.hasPrefix("u-") { return "#" + number }
         guard year == "1981", ["toppsbasketball", "toppshockey"].contains(Self.makerKey(brand)),
               let number = GuideMatcher.regionalNumber(Self.numberKey(word)) else { return word }

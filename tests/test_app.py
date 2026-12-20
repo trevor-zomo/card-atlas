@@ -1092,7 +1092,7 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
         "panel": "34-174-139", "region": "M67", "ambiguous": 0, "partial": 0,
         "aliases": [["M67"], ["M67"], ["W67"], ["W67", "67W"], ["W67"]],
         "plain": ["O-PEE-CHEE HOCKEY"],
-        "updates": [["27"], ["U-27"], ["U-27"]],
+        "updates": [["27"], ["U-27"], ["U-27"], ["U-1"], ["SPX1"], []],
         "decimals": [["305.3"], []],
         "triples": [["136A", "136B", "136C"], ["136C"], ["136C"]],
         "quotes": [["$0.20", "NM ask"], ["$8.00"], ["—"]],

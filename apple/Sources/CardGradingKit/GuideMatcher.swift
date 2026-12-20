@@ -334,6 +334,8 @@ public struct GuideMatcher: Sendable {
         "DONRUSS": "Donruss", "BOWMAN": "Bowman", "KELLOGG": "Kellogg's", "KELLOGGS": "Kellogg's",
         "HOSTESS": "Hostess", "OPEECHEE": "O-Pee-Chee", "UPPERDECK": "Upper Deck",
         "PROSET": "Pro Set", "NBAHOOPS": "NBA Hoops", "PARKHURST": "Parkhurst",
+        "PROLINE": "Pro Line", "ACTIONPACKED": "Action Packed", "WILDCARD": "Wild Card",
+        "UDCHOICE": "UD Choice", "SPX": "SPx",
     ]
     /// Letters of other alphabets that look like ours: the reader hands them out now and then
     /// ("ВОВ АРODAСА" in Cyrillic letters for BOB APODACA).
@@ -421,7 +423,7 @@ public struct GuideMatcher: Sendable {
     /// A series mark is part of the identity. Never infer T or U from an unmarked number.
     static func seriesNumber(_ text: String) -> String? {
         let value = text.lowercased()
-        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d", "ec", "er"] where value.hasPrefix(prefix) {
+        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d", "ec", "er", "spx"] where value.hasPrefix(prefix) {
             let digits = value.dropFirst(prefix.count)
             if ["xt", "x", "d", "ec", "er"].contains(prefix), digits.count != 3 { continue }
             if (1...3).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
@@ -612,6 +614,8 @@ public struct GuideMatcher: Sendable {
             }
             for word in words where side.maker != "OPEECHEE" {
                 // "All-Star", a player's surname (Ryan Leaf), and game scores are common on other cards.
+                if ["COLLECTORS", "ACTION", "PRO", "WILD", "UD"].contains(word) { continue }
+                if ["PLAYOFF", "PACIFIC", "FLAIR", "STUDIO"].contains(word), !isCopyright, words.count != 1 { continue }
                 if ["STAR", "LEAF", "SCORE", "SP", "METAL"].contains(word),
                    !isCopyright || words.contains("ALL") || words.contains("PLAYERS") { continue }
                 if word == "TCG" || word == "TOPPS" {
@@ -803,10 +807,12 @@ public struct GuideMatcher: Sendable {
         "TOPPS CHROME", "BOWMAN CHROME", "TOPPS FINEST", "FLEER ULTRA", "STADIUM CLUB",
         "SP AUTHENTIC", "METAL UNIVERSE", "SKYBOX PREMIUM", "FLEER TRADITION", "TOPPS PREMIER",
         "TOPPS TRADED", "FLEER UPDATE", "SCORE SUPPLEMENTAL", "PARKHURST INTERNATIONAL",
+        "SPX FINITE", "SKYBOX IMPACT", "FLEER STICKERS",
     ]
 
     static func printedSeries(in words: [String]) -> String? {
         for (first, second) in zip(words, words.dropFirst()) {
+            if first == "COLLECTORS", second == "CHOICE" || second == "EDGE" { return "COLLECTOR'S " + second }
             let pair = first + " " + second
             if seriesNames.contains(pair) { return pair }
         }
@@ -819,6 +825,11 @@ public struct GuideMatcher: Sendable {
         let line = " " + words.joined(separator: " ") + " "
         if words.contains("UPPERDECK") || line.contains(" UPPER DECK ") { return "UPPERDECK" }
         if words.contains("PROSET") || line.contains(" PRO SET ") { return "PROSET" }
+        if words.contains("PROLINE") || line.contains(" PRO LINE ") { return "PROLINE" }
+        if line.contains(" ACTION PACKED ") { return "ACTIONPACKED" }
+        if line.contains(" UD CHOICE ") { return "UDCHOICE" }
+        if words.starts(with: ["WILD", "CARD"]),
+           words.count == 2 || words[2] == "INC" || sports.contains(words[2]) { return "WILDCARD" }
         if words.contains("NBAHOOPS") || line.contains(" NBA HOOPS ") || words == ["HOOPS"] { return "NBAHOOPS" }
         return nil
     }

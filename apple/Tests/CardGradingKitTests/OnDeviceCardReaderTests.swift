@@ -374,6 +374,30 @@ struct OnDeviceCardReaderTests {
         }
     }
 
+    @Test("Compound imprints distinguish the nineties sets without borrowing words from game captions")
+    func ninetiesPublishers() {
+        let brands = ["PRO LINE", "ACTION PACKED", "COLLECTOR'S CHOICE", "COLLECTOR'S EDGE", "SPX FINITE",
+                      "UD CHOICE", "SKYBOX IMPACT", "WILD CARD", "PLAYOFF", "PACIFIC", "STUDIO", "FLAIR"]
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "logos", sets: brands.map {
+            GuideSet(year: "1997", brand: $0 + " FOOTBALL", cards: [GuideCard(number: "12", player: "TEST PLAYER")])
+        }))
+        for brand in brands {
+            let line = "© 1997 " + brand
+            #expect(OnDeviceVisionEngine.parseCardText(lines: [line]).brand == brand)
+            #expect(GuideMatcher.hasImprint(brand, in: GuideMatcher.words(line)))
+            let match = matcher.match(sides: [[ReadLine("TEST PLAYER")], [
+                ReadLine("#12"), ReadLine("TEST PLAYER"), ReadLine("HEIGHT 6-0"), ReadLine(line),
+            ]])
+            #expect(match.answer.first?.brand == brand + " FOOTBALL")
+            #expect(match.confidence == .sure)
+        }
+        for caption in ["PRO", "COLLECTOR'S", "WILD CARD GAME", "PACIFIC DIVISION", "PLAYOFF HIGHLIGHTS"] {
+            let result = matcher.match(sides: [[ReadLine("TEST PLAYER"), ReadLine(caption)]])
+            #expect(result.readMaker.isEmpty)
+            #expect(OnDeviceVisionEngine.parseCardText(lines: [caption]).brand.isEmpty)
+        }
+    }
+
     @Test("A late nineties copyright distinguishes the same player and number in multiple years")
     func lateNinetiesYears() {
         let matcher = GuideMatcher(guide: OfflineGuide(version: "late", sets: ["1987", "1996", "1997", "1998", "1999"].map {

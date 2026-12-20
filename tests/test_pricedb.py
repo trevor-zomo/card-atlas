@@ -62,6 +62,7 @@ def test_lettered_donruss_and_update_numbers_stay_distinct(tmp_path):
         ("1984", "Fleer", ["Base Player #27|4"], "base"),
         ("1984", "Fleer Update", ["Update Player #U27|5", "Other Player #U-3|1"], "update"),
         ("1986", "Topps Traded", ["Traded Player #11T|6"], "traded"),
+        ("1997", "Collector's Choice Update", ["Update Player #U1|7"], "update"),
     ])
     with pricedb.SqliteGuide(tmp_path) as guide:
         def price(year, maker, number):
@@ -74,6 +75,9 @@ def test_lettered_donruss_and_update_numbers_stay_distinct(tmp_path):
         assert price("1984", "Fleer Update", "27") == price("1984", "Fleer", "U27") == ""
         assert price("1986", "Topps Traded", "11T") == "6.00"
         assert price("1986", "Topps Traded", "11") == ""
+        assert price("1997", "Collector's Choice Update", "u1") == "7.00"
+        assert price("1997", "Collectors Choice Update", "U-1") == "7.00"
+        assert price("1997", "Collectors Choice Update", "1") == ""
 
 
 @pytest.mark.parametrize(("season", "maker", "sport", "brand"), [
