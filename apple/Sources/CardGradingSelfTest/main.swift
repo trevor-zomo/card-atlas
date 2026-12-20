@@ -300,7 +300,7 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         ("grading_note", \.gradingNote), ("corners_seen", \.cornersSeen), ("closer_look", \.closerLook),
         ("judged_grade", \.judgedGrade), ("judged_price", \.judgedPrice), ("long_grade", \.longGrade),
         ("long_price", \.longPrice), ("centring_grade", \.centringGrade), ("scan_grade", \.scanGrade),
-        ("condition_grade", \.conditionGrade), ("set_aside", \.setAside), ("triage", \.triage),
+        ("condition_grade", \.conditionGrade), ("set_aside", \.setAside), ("triage", \.triage), ("miscut", \.miscut),
         ("ai_grade", \.aiGrade), ("ai_expected", \.aiExpected), ("ai_model", \.aiModel),
     ]
     let flagFields: [(String, KeyPath<Card, Bool>)] = [

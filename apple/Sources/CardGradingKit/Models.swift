@@ -459,6 +459,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var value: String
     public var rarity: String
     public var category: String
+    public var miscut: String
+    public var hasCutFlag: Bool { miscut == "review" || miscut == "marked" }
     public var keptApart: String
     public var triage: String
     public var specimenID: String?
@@ -506,7 +508,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
-        case value, rarity, category, triage, unread, worth, ladder
+        case value, rarity, category, miscut, triage, unread, worth, ladder
         case aiGrade = "ai_grade"
         case specimenID = "specimen_id", captureID = "capture_id", gradingStatus = "grading_status"
         case gradeReview = "grade_review"
@@ -615,6 +617,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         value: String = "",
         rarity: String = "",
         category: String = "",
+        miscut: String = "",
         keptApart: String = "",
         triage: String = "",
         judgedGrade: String = "",
@@ -693,6 +696,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         self.value = value
         self.rarity = rarity
         self.category = category
+        self.miscut = miscut
         self.keptApart = keptApart
         self.triage = triage
         self.judgedGrade = judgedGrade
@@ -771,6 +775,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         value = c.decodeFlexibleString(.value)
         rarity = c.decodeFlexibleString(.rarity)
         category = c.decodeFlexibleString(.category)
+        miscut = c.decodeFlexibleString(.miscut)
         keptApart = c.decodeFlexibleString(.keptApart)
         triage = c.decodeFlexibleString(.triage)
         specimenID = try? c.decode(String.self, forKey: .specimenID)

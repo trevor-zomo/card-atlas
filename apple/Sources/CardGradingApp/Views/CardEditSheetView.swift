@@ -172,6 +172,12 @@ struct EditCardDetailsSheet: View {
                     }
                 }
 
+                Picker("Physical cut", selection: $draft.values.miscut) {
+                    Text("No miscut flagged").tag("")
+                    Text("Possible miscut").tag("review")
+                    Text("Miscut · error card").tag("marked")
+                }
+
                 TextField("Notes", text: $draft.values.note, axis: .vertical)
                     .lineLimit(3 ... 6)
             }

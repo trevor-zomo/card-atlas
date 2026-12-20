@@ -154,6 +154,25 @@ struct CollectionTests {
         #expect(legacy.cards.first?.editVersion == nil)
     }
 
+    @Test("Cut review survives caching and keeps a personal grade distinct from automated grades")
+    func physicalCutReview() throws {
+        let data = Data(#"{"card_id":"A","miscut":"review","ai_grade":"9","scan_grade":"8","front_file":"a.jpg"}"#.utf8)
+        let decoded = try JSONDecoder().decode(Card.self, from: data)
+        var card = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(decoded))
+        #expect(card.hasCutFlag && card.miscut == "review")
+        #expect(card.review.grade == nil && CardLogic.primaryGrade(of: card) == nil)
+        #expect(card.gradeAction(expanded: false) == nil)
+        #expect(card.gradeAction(expanded: true) == .inspect)
+        var draft = CardEditDraft(card)
+        draft.values.miscut = "marked"
+        #expect(draft.edits.map(\.id) == ["miscut"])
+        #expect(!draft.needsPairReview)
+        card.ownGrade = "4"
+        #expect(card.review.source == .owner && CardLogic.primaryGrade(of: card) == 4)
+        let old = try JSONDecoder().decode(Card.self, from: Data(#"{"card_id":"legacy","category":"Error card"}"#.utf8))
+        #expect(!old.hasCutFlag && old.miscut.isEmpty)
+    }
+
     @Test("Pair verification merges the typed identity with the reading and keeps unrelated edits")
     func draftDuringReview() {
         var initial = Card(cardId: "A")

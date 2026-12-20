@@ -10,9 +10,12 @@ struct CardReviewOverview: View {
     let card: Card
     let explain: () -> Void
     let showPrices: () -> Void
+    let setCut: (String) -> Void
+    let savingCut: Bool
 
     private var explanation: String {
-        switch card.review.source {
+        if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
+        return switch card.review.source {
         case .owner: "Used for the price comparison."
         case .ai: card.review.interval?.label ?? "Grade probabilities unavailable."
         case .scan: "Highest grade the scan supports."
@@ -44,7 +47,7 @@ struct CardReviewOverview: View {
                 .background(summary.grade == nil ? AppColors.raisedBackground : AppColors.accentSoft,
                             in: RoundedRectangle(cornerRadius: 14))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(summary.source.title).font(.heading)
+                    Text(card.hasCutFlag && summary.grade == nil ? "Cut review" : summary.source.title).font(.heading)
                     Text(explanation).font(.note).foregroundStyle(AppColors.muted)
                     if !reference.isEmpty {
                         Text(reference).font(.note.weight(.medium))
@@ -61,6 +64,16 @@ struct CardReviewOverview: View {
                 Text(summary.recommendation).font(.item.weight(.semibold))
                 Text(summary.reason).font(.note).foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
+                if card.hasCutFlag && card.gradeReview?.action != "verify" {
+                    FlowLayout(spacing: 8) {
+                        if card.miscut == "review" {
+                            Button("Mark as miscut") { setCut("marked") }.buttonStyle(.primary)
+                        }
+                        Button("Clear flag") { setCut("") }.buttonStyle(.tonal)
+                    }
+                    .disabled(savingCut)
+                    .padding(.top, 6)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -68,19 +81,23 @@ struct CardReviewOverview: View {
             let values = [card.priceUngraded, card.pricePsa8, card.pricePsa9, card.pricePsa10].map(quote)
             let labels = ["Raw", "PSA 8", "PSA 9", "PSA 10"]
             let columns = values.contains(where: { $0.count > 7 }) ? 2 : 4
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {
-                ForEach(values.indices, id: \.self) { i in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(labels[i]).font(.fine.weight(.medium)).foregroundStyle(AppColors.muted)
-                        Text(values[i]).font(.item.weight(.semibold)).monospacedDigit()
-                            .lineLimit(1).minimumScaleFactor(0.75)
+            let hasQuotes = values.contains { $0 != "—" }
+            if !card.hasCutFlag || hasQuotes {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {
+                    ForEach(values.indices, id: \.self) { i in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(labels[i]).font(.fine.weight(.medium)).foregroundStyle(AppColors.muted)
+                            Text(values[i]).font(.item.weight(.semibold)).monospacedDigit()
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(labels[i] + ", " + (values[i] == "—" ? "price unavailable" : values[i]))
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(labels[i] + ", " + (values[i] == "—" ? "price unavailable" : values[i]))
                 }
             }
             HStack {
                 Text((CardLogic.amount(card.value) ?? 0) > 0 ? "Your value \(quote(card.value))" :
+                        card.hasCutFlag ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
                         values.contains("—") ? "— Price unavailable" : "Guide prices")
                     .font(.fine).foregroundStyle(AppColors.muted)
                 Spacer()
@@ -105,7 +122,7 @@ struct ConditionOverview: View {
     private var hasScan: Bool { !card.frontFile.isEmpty || !card.backFile.isEmpty }
     private var tips: String {
         guard !card.cornersSeen.isEmpty else { return "Check tips" }
-        let canSize = card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil
+        let canSize = !card.hasCutFlag && (card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil)
         return "\(card.cornersSeen)/4 front" + (card.cornerWear.isEmpty || !canSize ? "" : " · \(card.cornerWear) mm max")
     }
     private var reason: String {
@@ -133,7 +150,8 @@ struct ConditionOverview: View {
                 Text("The AI estimate exceeds the scan limit.").font(.note).foregroundStyle(AppColors.warn)
             }
             VStack(spacing: 0) {
-                area("Centering", ratios, action: centering).disabled(card.frontFile.isEmpty)
+                area("Centering", card.hasCutFlag ? "Paused" : ratios, action: centering)
+                    .disabled(card.frontFile.isEmpty || card.hasCutFlag)
                 area("Corners", tips) { inspect(.corners) }
                 area("Edges", card.borderShare.map { "\($0) max border marks" } ?? "Check edges") { inspect(.edges) }
                 area("Surface", "Check under light") { inspect(.surface) }
@@ -158,7 +176,8 @@ struct ConditionOverview: View {
         let canMeasure = !card.frontFile.isEmpty && store.connectionStatus.isOnline
         if let action = card.gradeAction(expanded: false) {
             GradeActionButton(action: action, isMeasuring: isMeasuring, perform: perform)
-        } else if canMeasure && card.aiGrade.isEmpty && store.state.grader != nil && store.state.grader?.reachable != false {
+        } else if canMeasure && !card.hasCutFlag && card.aiGrade.isEmpty &&
+                    store.state.grader != nil && store.state.grader?.reachable != false {
             let grading = store.aiGradingCardIds.contains(card.cardId)
             Button { Task { await store.aiGradeCard(card.cardId) } } label: {
                 Text(grading ? "Grading…" : "Get AI grade").frame(maxWidth: .infinity)

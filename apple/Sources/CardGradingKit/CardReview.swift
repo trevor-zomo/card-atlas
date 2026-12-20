@@ -60,6 +60,7 @@ public extension Card {
     func gradeAction(expanded: Bool) -> GradeAction? {
         let action = gradeReview?.action
         if action == "verify" { return .verify }
+        if hasCutFlag { return expanded ? .inspect : nil }
         if !frontFile.isEmpty && (action == "measure" || (action == nil && scanGrade.isEmpty && conditionNote.isEmpty)) {
             return .measure
         }
@@ -73,6 +74,11 @@ public extension Card {
     var review: CardReviewSummary {
         if let reviewSummary { return reviewSummary }
         let owner = Int(ownGrade), model = Int(aiGrade), limit = Int(scanGrade)
+        if hasCutFlag {
+            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
+                                     recommendation: miscut == "review" ? "Check for a miscut" : "Marked as a miscut",
+                                     reason: "Inspect both faces for a strip of a neighboring design.")
+        }
         return CardReviewSummary(
             source: owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none,
             grade: owner ?? model ?? limit, interval: nil, recommendation: "Review before grading",

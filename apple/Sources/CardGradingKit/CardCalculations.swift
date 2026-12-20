@@ -239,6 +239,7 @@ public enum CardLogic {
         if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
             return own
         }
+        guard !card.hasCutFlag else { return nil }
         if let ai = card.aiGradeNumber, (1 ... 10).contains(ai) {
             return ai
         }
@@ -249,7 +250,7 @@ public enum CardLogic {
     }
 
     public static func scanEstimateLabel(_ card: Card) -> String? {
-        guard let n = Int(card.scanGrade) else { return nil }
+        guard !card.hasCutFlag, let n = Int(card.scanGrade) else { return nil }
         return "ceiling \(n)"
     }
 
