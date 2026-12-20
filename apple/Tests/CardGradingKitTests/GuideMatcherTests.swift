@@ -318,6 +318,45 @@ struct GuideMatcherTests {
         #expect(match.candidates.first?.evidence.number == .printed)
     }
 
+    @Test("Team records date the achievements, even when the card has no copyright year")
+    func historicalTeamRecords() {
+        let set = GuideSet(year: "1971", brand: "TOPPS", cards: [
+            card("652", "BRAVES TEAM"), card("543", "NEW YORK YANKEES")
+        ])
+        let other = GuideSet(year: "1968", brand: "TOPPS", cards: [card("652", "HANK AARON")])
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "records", sets: [set, other]))
+        let front = [line("BRAVES", 0.25, 0.11, 0.50, 0.095)]
+        let back = [
+            line("652", 0.10, 0.065, 0.087, 0.037), line("BRAVES", 0.40, 0.037, 0.32, 0.05),
+            line("TEAM RECORDS", 0.23, 0.095, 0.64, 0.054), line("BATTING"), line("At- Bats"),
+            line("Hank Aaron"), line("1967"), line("PENNANT WINNERS"), line("YEAR"), line("MGR."),
+            line("1957"), line("1958"), line("Yankees"), line("©T.C.G. PRTD. IN U.S.A.")
+        ]
+        let result = matcher.match(sides: [front, back])
+        #expect(result.confidence == .sure)
+        #expect(result.candidates.map(\.id) == ["1971|topps|652"])
+        #expect(result.readYear.isEmpty && result.candidates.first?.evidence.year == .unknown)
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: front), back: SideOCRResult(lines: back), matcher: matcher
+        )
+        #expect(reading.player == "BRAVES TEAM" && reading.year == "1971")
+        #expect(reading.evidence?.number == "652" && reading.evidence?.back != "HANK AARON")
+
+        let conflict = matcher.match(sides: [front, back + [line("© 1972 TOPPS")]])
+        #expect(conflict.confidence == .unsure && conflict.candidates.first?.evidence.year == .conflict)
+        let duplicate = GuideSet(year: "1968", brand: "TOPPS", cards: [card("652", "ATLANTA BRAVES")])
+        let ambiguous = GuideMatcher(guide: OfflineGuide(version: "two", sets: [set, duplicate]))
+        #expect(ambiguous.match(sides: [front, back]).confidence == .unsure)
+        for (face, panel) in [([line("YANKEES")], back), (front, Array(back.dropFirst())),
+                              (front + [line("HANK AARON")], back)] {
+            let uncertain = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: face), back: SideOCRResult(lines: panel), matcher: matcher
+            )
+            #expect(!uncertain.isIdentifiable && uncertain.year.isEmpty)
+            #expect(uncertain.player == "TEAM RECORDS" && uncertain.suggestions.isEmpty)
+        }
+    }
+
     @Test("A figure of the statistics is not taken for the card number")
     func statisticsAreNotCardNumbers() {
         // the number was not read; "287" among the statistics is Sakata's number in 1981 Topps

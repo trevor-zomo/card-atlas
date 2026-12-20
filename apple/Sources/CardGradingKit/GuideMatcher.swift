@@ -146,6 +146,7 @@ public struct GuideMatch: Sendable, Equatable {
     /// What would make the answer sure, or why nothing was found; "" when it is sure.
     public var note: String
     public var isChecklist: Bool = false
+    var isTeamRecords = false
     public var conflictingFaces: Bool = false
     public var needsSeriesReview: Bool = false
 
@@ -528,6 +529,8 @@ public struct GuideMatcher: Sendable {
         /// The figures that are printed as a card number is: large, and in a corner.
         var printedNumbers: Set<String> = []
         var headingNumbers: Set<String> = []
+        var isTeamRecords = false
+        var headingClubs: Set<String> = []
         var listNumbers: Set<Int> = []
         var seenNumbers: Set<String> = []
         var copyrightYear: Int?
@@ -581,9 +584,16 @@ public struct GuideMatcher: Sendable {
                 && Self.lettersApart(Array(words[1].utf8), Array("SERIES".utf8), limit: 1) != nil
             // Vision can put the number and the heading in a single line, for example
             // "309 74 STOLEN BASE LDRS". A statistic in the rows below is not a card number.
-            if line.y <= 0.2, line.height >= 0.03, words.count >= 2,
-               datedSeries || words.contains("LDRS") || words.contains("LEADERS") || words.contains("VALUABLE")
-                || (words.contains("TEAM") && words.contains("RECORDS")) {
+            let prominent = line.y <= 0.2 && line.height >= 0.03
+            let teamRecords = words.contains("TEAM") && words.contains("RECORDS")
+            if prominent {
+                // The club and TEAM RECORDS can be two separate lines. Opponents
+                // in a pennant table farther down do not identify the card.
+                side.headingClubs.formUnion(words.filter(Self.clubs.contains))
+                if teamRecords { side.isTeamRecords = true }
+            }
+            if prominent, words.count >= 2,
+               datedSeries || words.contains("LDRS") || words.contains("LEADERS") || words.contains("VALUABLE") || teamRecords {
                 headings.append(line)
                 if line.x <= 0.32, let number = Self.leadingNumber(text), number.count <= 3 {
                     side.headingNumbers.insert(number)
@@ -732,7 +742,14 @@ public struct GuideMatcher: Sendable {
                 side.headingNumbers.insert(number)
             }
         }
-        side.isBack = figures >= Self.figuresOfABack || marks >= 2 || !side.headingNumbers.isEmpty
+        side.isBack = figures >= Self.figuresOfABack || marks >= 2 || !side.headingNumbers.isEmpty || side.isTeamRecords
+
+        // All-time records have historical dates and an MGR column. Only the
+        // number beside the title and an explicit imprint belong to the issue.
+        if side.isTeamRecords {
+            side.printedNumbers = side.headingNumbers
+            return side
+        }
 
         // a team's own card names its manager and the team: "Earl Weaver, Mgr." above ORIOLES
         if hasManager {
@@ -922,11 +939,13 @@ public struct GuideMatcher: Sendable {
             evidence.number = printed
         }
         if evidence.front.isEmpty { evidence.front = singlePlayer(on: face) ?? "" }
-        if evidence.back.isEmpty && !title { evidence.back = singlePlayer(on: reverse) ?? "" }
+        if evidence.back.isEmpty && !title && !reverse.isTeamRecords { evidence.back = singlePlayer(on: reverse) ?? "" }
         if !evidence.front.isEmpty && !evidence.back.isEmpty && Self.words(evidence.front) != Self.words(evidence.back) {
             evidence.warning = "The names on the front and back differ. Check both images."
         } else if top.evidence.year == .conflict || top.evidence.maker == .conflict {
             evidence.warning = "The maker or year conflicts with the checklist."
+        } else if reverse.isTeamRecords && evidence.front.isEmpty {
+            evidence.warning = "Check the club heading and printed number before linking team cards."
         } else if evidence.front.isEmpty || evidence.number.isEmpty {
             evidence.warning = "Check the name on the front and the printed number on the back."
         } else if title {
@@ -1003,16 +1022,16 @@ public struct GuideMatcher: Sendable {
         var names: [Int: GuideEvidence.Name] = [:]
         // A team records panel names many athletes. Its club heading and number
         // belong to the team card, not to the first record holder in the table.
-        for back in backs where back.titleWords.isSuperset(of: ["TEAM", "RECORDS"]) {
-            for club in Self.clubs.intersection(back.titleWords)
-                where read.contains(where: { !$0.isBack && $0.titleWords.contains(club) }) {
-                for hit in teamCards[club] ?? [] where back.headingNumbers.contains(entries[hit].numberKey) {
-                    names[hit] = .team
-                }
+        let records = backs.first(where: \.isTeamRecords)
+        if let records, records.headingClubs.count == 1, let club = records.headingClubs.first,
+           records.headingNumbers.count == 1,
+           read.contains(where: { !$0.isBack && $0.titleWords.contains(club) && singlePlayer(on: $0) == nil }) {
+            for hit in teamCards[club] ?? [] where records.headingNumbers.contains(entries[hit].numberKey) {
+                names[hit] = .team
             }
         }
         var surnames: Set<Int> = []
-        for side in read {
+        for side in read where records == nil {
             for (entry, level) in side.names where names[entry] != .exact { names[entry] = level }
             for (entry, parts) in side.listed {
                 if let before = names[entry] {
@@ -1087,7 +1106,7 @@ public struct GuideMatcher: Sendable {
                 chosen[index] = GuideEvidence(name: .surname)
             }
         }
-        for number in printed {
+        for number in printed where records == nil {
             for index in byNumber[number] ?? [] where !entries[index].isPerson {
                 let entry = entries[index]
                 let year = yearEvidence(entry)
@@ -1158,16 +1177,20 @@ public struct GuideMatcher: Sendable {
         let readMaker = maker.isEmpty ? otherMaker : Self.otherMakers[maker] ?? maker.capitalized
         var match = GuideMatch(
             confidence: .none, candidates: candidates,
-            readName: read.map(\.nameLine).first { !$0.isEmpty } ?? "",
+            readName: records == nil ? read.map(\.nameLine).first { !$0.isEmpty } ?? "" : "TEAM RECORDS",
             readNumber: printed.count == 1 ? printed.first! : "",
             readYear: (copyrightYear ?? latestSeason.map { $0 + 1 }).map(String.init) ?? "",
             readMaker: series.count == 1 ? series.first ?? readMaker : readMaker,
-            note: ""
+            note: "", isTeamRecords: records != nil
         )
         guard let top = candidates.first else {
-            match.note = !otherMaker.isEmpty
-                ? "This reads as a \(otherMaker) card: no set of your lists."
-                : (read.isEmpty ? "No text could be read on the photo." : "No card of your lists has this name or number.")
+            if match.isTeamRecords {
+                match.note = "Check the club on both faces and the number beside Team Records."
+            } else if !otherMaker.isEmpty {
+                match.note = "This reads as a \(otherMaker) card: no set of your lists."
+            } else {
+                match.note = read.isEmpty ? "No text could be read on the photo." : "No card of your lists has this name or number."
+            }
             return match
         }
 

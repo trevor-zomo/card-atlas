@@ -412,14 +412,17 @@ public enum OnDeviceCardReader {
             let hints = GuideHints(likeness: likeness, ownedSets: ownedSets)
             let matched = matcher.match(sides: sides, hints: hints)
             guideMatch = matched
-            if matched.isChecklist {
+            // A records table can supply a plausible year and player even
+            // when we could not verify the club. Keep it out of OCR fallback.
+            if matched.isChecklist || (matched.isTeamRecords && matched.confidence != .sure) {
                 var reading = DeviceCardReading(
-                    confidence: .unreadable, brand: matched.readMaker, player: matched.readName,
+                    confidence: .unreadable, year: matched.readYear, brand: matched.readMaker,
+                    cardNumber: matched.readNumber, player: matched.readName,
                     identifyNote: matched.note, readBy: deviceName, frontRotationCW: front.rotationDegreesCW,
                     backRotationCW: back.rotationDegreesCW
                 )
                 reading.suggestions = Array(matched.candidates.prefix(5))
-                reading.evidence = FaceEvidence(warning: matched.note)
+                reading.evidence = FaceEvidence(number: matched.readNumber, warning: matched.note)
                 return reading
             }
 
