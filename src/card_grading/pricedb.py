@@ -226,6 +226,8 @@ def _brand_key(brand: str) -> str:
 
 def number_key(year: str, brand_key: str, number: str) -> str:
     """Normalize a printed number using its set's regional and series rules."""
+    if number.isdecimal():  # Plain digits carry no region or series marker. Preserve leading zeros.
+        return number
     return set_number(year, brand_key, number.strip().lstrip("#")).lower()
 
 
@@ -792,13 +794,13 @@ def set_lines(library: Path) -> Iterator[tuple[list[dict], list[dict]]]:
         conn.execute("BEGIN")
         # The column order is explicit. Avoid a name lookup per field on each SQLite row.
         conn.row_factory = None
-        fields = ("year", "brand", "card_number", "player")
         keys = conn.execute("""SELECT year, brand_key FROM checklist UNION
                                SELECT year, brand_key FROM guide ORDER BY year, brand_key""")
         for key in keys:
-            checklist = [dict(zip(fields, row, strict=True)) for row in conn.execute(
-                f"""SELECT {', '.join(fields)} FROM checklist
-                   WHERE year = ? AND brand_key = ? ORDER BY rowid""", key)]
+            checklist = [{"year": year, "brand": brand, "card_number": number, "player": player}
+                         for year, brand, number, player in conn.execute(
+                             """SELECT year, brand, card_number, player FROM checklist
+                                WHERE year = ? AND brand_key = ? ORDER BY rowid""", key)]
             guide = [dict(zip(GUIDE_COLUMNS, row, strict=True)) for row in conn.execute(
                 f"""SELECT {_GUIDE_FIELDS}
                    FROM guide WHERE year = ? AND brand_key = ? ORDER BY id""", key)]

@@ -46,6 +46,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterable
+from functools import lru_cache
 from pathlib import Path
 
 from card_grading import capture, duplicates, identify, identity_drafts, pricedb, prices, scans
@@ -108,6 +109,7 @@ def load_checklist(library: Path) -> Checklist | pricedb.SqliteChecklist:
         raise SetError(str(error)) from error
 
 
+@lru_cache(maxsize=4096)
 def _number_order(number: str) -> tuple:
     """Sort key that puts card 9 before card 10, and 98T after 98."""
     digits = re.search(r"\d+", number)

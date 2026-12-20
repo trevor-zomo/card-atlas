@@ -13,6 +13,7 @@ from typing import NamedTuple
 from card_grading import identify, miscut, pricedb, sets
 
 Key = tuple[str, str, str, str]  # normalized year, maker, number, full name
+_MAX_RESULTS = 16
 
 
 def name_key(value: str) -> str:
@@ -44,6 +45,8 @@ class Index:
         self.by_number: dict[str, list[Key]] = defaultdict(list)
         self.by_name: dict[str, list[Key]] = defaultdict(list)
         self.by_last: dict[str, list[Key]] = defaultdict(list)
+        # Numbers and players recur across sets. Drop the cache when this build finishes.
+        normalize = lru_cache(maxsize=8192)(name_key)
         for entry in json.loads(data)["sets"]:
             year, brand = entry["year"], entry["brand"]
             year_key, maker, _ = pricedb.card_key(entry)
@@ -51,16 +54,27 @@ class Index:
             for card in entry["cards"]:
                 number = card["number"]
                 number_key = pricedb.number_key(year_key, maker, number)
+                printed = normalize(number)
                 for name in card["player"].split(sets.NAMES_SEPARATOR):
-                    player = name_key(name)
+                    player = normalize(name)
                     if not player:
                         continue
                     key = (year_key, maker, number_key, player)
-                    text = f"{player} {label} {name_key(number)}"
+                    text = f"{player} {label} {printed}"
                     self.by_key[key] = _Listing(year, brand, number, name, card.get("ungraded") or "", text)
                     self.by_name[player].append(key)
                     self.by_last[player.rsplit(" ", 1)[-1]].append(key)
                     self.by_number[number_key].append(key)
+
+        # Sort once in the same order that breaks ties in _ranked. Keep just
+        # references to keys and text so searching needn't look up every card.
+        grouped: dict[tuple[str, str], list[Key]] = defaultdict(list)
+        for key in self.by_key:
+            grouped[key[:2]].append(key)
+        self._per_set = []
+        for keys in grouped.values():
+            keys.sort()
+            self._per_set.append((keys, [self.by_key[key].text for key in keys]))
 
     def __contains__(self, key: Key) -> bool:
         return key in self.by_key
@@ -69,8 +83,8 @@ class Index:
         listing = self.by_key.get(key) if key is not None else None
         return listing.card() if listing else None
 
-    def search(self, query: str, normalized: str) -> Iterator[Key]:
-        """A #number narrows the search, but the remaining words still have to match."""
+    def search(self, query: str, normalized: str, *, reading: _Reading | None = None) -> Iterator[Key]:
+        """Match all terms. With a reading, skip ties that cannot reach the top results."""
         terms = sorted(set(normalized.split()), key=len, reverse=True)
         if not terms:
             return
@@ -82,10 +96,22 @@ class Index:
                     yield key
             return
 
-        first, *rest = terms
-        for key, listing in self.by_key.items():
-            if first in listing.text and (not rest or all(term in listing.text for term in rest)):
+        # Check every card with individual evidence, even at the end of a set.
+        # Year, maker, box and size contribute equal points to the remaining
+        # cards within a set, so only the earliest matching ties can win.
+        promoted = reading.promoted(self, normalized, query.lower().lstrip("#")) if reading else set()
+        for key in promoted:
+            if all(term in self.by_key[key].text for term in terms):
                 yield key
+        first, *rest = terms
+        for keys, texts in self._per_set:
+            count = 0
+            for key, text in zip(keys, texts, strict=True):
+                if first in text and (not rest or all(term in text for term in rest)) and key not in promoted:
+                    yield key
+                    count += 1
+                    if reading and count == _MAX_RESULTS:
+                        break
 
 
 # Concurrent identity requests can arrive together when the guide first loads.
@@ -139,6 +165,15 @@ class _Reading:
             return {key for key in keys if "CHECKLIST" in key[3].split() and (not self.listed or key in self.listed)}
         return keys
 
+    def promoted(self, index: Index, query_name: str, query_number: str) -> set[Key]:
+        """All keys eligible for a card-specific bonus from score or an exact manual match."""
+        keys = {key for key in self.listed if key in index}
+        for name in self.names | {query_name}:
+            keys.update(index.by_name.get(name, ()))
+        for number in self.numbers | {self.number, query_number}:
+            keys.update(index.by_number.get(number, ()))
+        return keys
+
     def score(self, key: Key) -> tuple[int, list[str]]:
         """Score the card itself before considering the set, box or size."""
         _, _, number, player = key
@@ -170,7 +205,7 @@ def _ranked(index: Index, row: dict, record: dict, hint: dict, size: str,
     reading = _Reading(row, record, automatic=not query)
     context = pricedb.card_key(hint)[:2]
     query_name, query_number = name_key(query), query.lower().lstrip("#")
-    possible = index.search(query, query_name) if query else reading.suggestions(index)
+    possible = index.search(query, query_name, reading=reading) if query else reading.suggestions(index)
     for key in possible:
         other_year, other_maker, other_number, other_player = key
         points, reasons = reading.score(key)
@@ -205,7 +240,7 @@ def _ranked(index: Index, row: dict, record: dict, hint: dict, size: str,
 
 def candidates(index: Index, row: dict, record: dict, hint: dict, size: str, query: str) -> list[dict]:
     """Keep a bounded number of results, even for a search that matches the entire checklist."""
-    best = heapq.nsmallest(16 if query else 4, _ranked(index, row, record, hint, size, query))
+    best = heapq.nsmallest(_MAX_RESULTS if query else 4, _ranked(index, row, record, hint, size, query))
     matches = []
     for _, key, reasons in best:
         card = index.by_key[key].card()

@@ -55,6 +55,31 @@ def test_broad_search_ranks_before_truncation_and_only_copies_the_winners(monkey
     assert find(index, "#99")[0]["ungraded"] == "3.25"
 
 
+def test_broad_search_keeps_late_evidence_and_matches_exhaustive_ranking(monkeypatch):
+    cards = [(str(n), f"PLAYER {n}") for n in reversed(range(1, 121))]
+    cards += [("999", "PLAYER"), ("998", "FIRST PLAYER | OTHER PLAYER"), ("9A", "NINE PLAYER")]
+    index = search.Index(guide(("1980", "TOPPS", cards), ("1981", "TOPPS", cards),
+                               ("1981", "TOPPS MINI", cards)))
+    hint = {"year": "1981", "brand": "TOPPS"}
+    row = {"read_front": "PLAYER 88", "read_back": "OTHER PLAYER", "read_number": "87",
+           "player": "PLAYER 86", "card_number": "85"}
+    record = {"suggestions": [hint | {"card_number": "84", "player": "PLAYER 84"}]}
+    queries = ["player", "9", "1981 player", "topps", "player 9", "0"]
+
+    def results():
+        return [search.candidates(index, row, record, hint, size, term)
+                for term in queries for size in ("", "mini", "standard")]
+
+    ranked = results()
+    assert ranked[0][0]["card_number"] == "999"  # exact name
+    assert ranked[3][0]["card_number"] == "9"    # exact number
+    assert "84" in {card["card_number"] for card in ranked[0]}
+    # Disable pruning without changing scoring, including the set and size bonuses.
+    unbounded = index.search
+    monkeypatch.setattr(index, "search", lambda query, normalized, **kw: unbounded(query, normalized))
+    assert ranked == results()
+
+
 def test_search_suggestions_cannot_grow_the_index_or_change_cached_prices():
     data = guide(("1981", "TOPPS BASKETBALL", [("E77", "EAST NAME"), ("W77", "WEST NAME")]))
     with ThreadPoolExecutor(max_workers=4) as pool:

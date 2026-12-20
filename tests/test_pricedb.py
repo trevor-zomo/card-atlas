@@ -70,6 +70,15 @@ def test_parse_console_name_and_product_name():
     assert pricedb.parse_product_name("Wax Box #NNO") is None
 
 
+def test_plain_numbers_preserve_padding_without_losing_set_specific_prefixes():
+    assert pricedb.number_key("1981", "toppsbasketball", "067") == "067"
+    assert pricedb.number_key("1981", "toppsbasketball", " #067 ") == "067"
+    assert pricedb.number_key("1981", "toppsbasketball", "67-MW") == "m67"
+    assert pricedb.number_key("1984", "fleerupdate", "27") == "27"
+    assert pricedb.number_key("1984", "fleerupdate", "U27") == "u-27"
+    assert pricedb.number_key("1984", "fleer", "U27") == "u27"
+
+
 def test_lettered_donruss_and_update_numbers_stay_distinct(tmp_path):
     sets.add_sets(tmp_path, [
         ("1984", "Donruss", ["A Player #A|2", "B Player #B|3"], "lettered"),
