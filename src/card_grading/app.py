@@ -189,6 +189,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # answer and its version
         self._guide: tuple[tuple, bytes, str] | None = None
         self._guide_lock = threading.Lock()
+        self._price_stats = pricedb.StatsCache()
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
@@ -332,7 +333,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except sets.SetError:
             held = []
         try:
-            db_stats = pricedb.stats(self.library)
+            db_stats = pricedb.stats(self.library, cache=self._price_stats)
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}

@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import json
 import sqlite3
@@ -531,3 +532,80 @@ def test_many_threads_can_look_cards_up_at_once(tmp_path):
     checklist.close()
     guide.close()
     assert not failures, failures[:3]
+
+
+def test_csv_sync_preserves_variation_order_and_legacy_fields_across_interleaved_sets(tmp_path):
+    guide = tmp_path / pricedb.GUIDE_FILE
+    guide.write_text(
+        "\ufeff player , brand , year , card_number , price_psa3 ,source\n"
+        'FIRST PLAYER (RED),Topps,1971,5, 4.00 ,"Line one,\nline two"\n'
+        "SECOND PLAYER,Fleer Update,1984,U15,1.00\n"
+        "\n"
+        "FIRST PLAYER (BLUE),TOPPS,1971,5,5.00,other,extra\n"
+    )
+    direct = prices.load_guide(tmp_path)
+    assert direct[0]["source"] == "Line one,\nline two"
+    assert direct[1]["source"] == "" and direct[0]["price_psa3"] == "4.00"
+    with pricedb.SqliteGuide(tmp_path) as database:
+        assert database.cards["1984", "fleerupdate", "u-15"][0] == direct[1] | {"brand": "FLEER UPDATE"}
+        assert database.cards["1971", "topps", "5"] == [direct[0] | {"brand": "TOPPS"}, direct[2]]
+    with contextlib.closing(sqlite3.connect(tmp_path / pricedb.DB_FILE)) as db:
+        ordered = db.execute("SELECT player FROM guide ORDER BY id").fetchall()
+    assert [name for name, in ordered] == [direct[i]["player"] for i in (0, 2, 1)]
+
+
+def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatch):
+    sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
+    original = pricedb.all_lines(tmp_path)
+    revision = pricedb.revision(tmp_path)
+    sets.add_set(tmp_path, "1971", "Topps", ["Second Player #20|25", "Third Player #30|35"])
+    reader = pricedb._csv_rows
+
+    def editing(path, columns):
+        yield from reader(path, columns)
+        if path.name == pricedb.CHECKLIST_FILE:
+            with path.open("a") as out:
+                out.write("\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pricedb, "_csv_rows", editing)
+        with pytest.raises(pricedb.PriceDbError, match="changed during import"):
+            pricedb.ensure_synced(tmp_path)
+        assert pricedb.revision(tmp_path) == revision
+        patch.setattr(pricedb, "ensure_synced", lambda *args, **kw: True)
+        assert pricedb.all_lines(tmp_path) == original
+    check, lines = pricedb.all_lines(tmp_path)
+    assert [row["card_number"] for row in check] == [row["card_number"] for row in lines] == ["20", "30"]
+
+
+def test_database_counts_refresh_on_commits_and_do_not_cache_token_or_mutable_result(tmp_path, monkeypatch):
+    cache = pricedb.StatsCache()
+    count = pricedb._counts
+    reads = []
+
+    def counted(conn):
+        reads.append(1)
+        return count(conn)
+
+    monkeypatch.setattr(pricedb, "_counts", counted)
+    monkeypatch.delenv(pricedb.TOKEN_VARIABLE, raising=False)
+    assert pricedb.stats(tmp_path, cache=cache)["sets"] == 0
+    sets.add_set(tmp_path, "1971", "Topps", ["Player #1|2"])
+    first = pricedb.stats(tmp_path, cache=cache)
+    assert first["guide_rows"] == 1 and not first["has_token"]
+    first["guide_rows"] = 999
+    monkeypatch.setenv(pricedb.TOKEN_VARIABLE, "test")
+    second = pricedb.stats(tmp_path, cache=cache)
+    assert second["guide_rows"] == 1 and second["has_token"]
+    assert len(reads) == 1
+
+    imported = tmp_path / "import.csv"
+    imported.write_text("product-name,loose-price,new-price\nNew Player #2,3,5\n")
+    pricedb.import_pricecharting_csv(tmp_path, imported, year="1972", brand="Topps")
+    updated = pricedb.stats(tmp_path, cache=cache)
+    assert updated["sets"] == 2 and updated["psa8_rows"] == 1 and updated["last_import"]
+    assert len(reads) == 2
+
+    (tmp_path / pricedb.GUIDE_FILE).unlink()
+    assert pricedb.stats(tmp_path, cache=cache)["guide_rows"] == 1
+    assert len(reads) == 3

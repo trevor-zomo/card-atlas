@@ -95,17 +95,9 @@ def load_guide(library: Path) -> list[dict]:
                     csv.DictWriter(f, fieldnames=GUIDE_COLUMNS).writeheader()
                 temporary.replace(path)
     try:
-        # "utf-8-sig": a spreadsheet may save the guide with a mark before its first column's name
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
-            missing = [column for column in GUIDE_KEY_COLUMNS if column not in reader.fieldnames]
-            if missing:   # every card would be taken for a card of a set that the guide does not cover
-                raise PriceError(f"{path} has no column {', '.join(missing)}: its first line has to be "
-                                 f"{','.join(GUIDE_COLUMNS)}")
-            return [{column: (row.get(column) or "").strip() for column in GUIDE_COLUMNS} for row in reader]
-    except UnicodeDecodeError as error:
-        raise PriceError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
+        return list(pricedb.guide_rows(path))
+    except pricedb.PriceDbError as error:
+        raise PriceError(str(error)) from error
 
 
 class _Guide:

@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 
 from card_grading import miscut
@@ -49,18 +50,18 @@ GRADED_FIELDS = {n: f"price_psa{n}" for n in range(10, 0, -1)}
 PRICE_FIELDS = ("price_ungraded", *reversed(GRADED_FIELDS.values()))
 PRICE_LABELS = {"price_ungraded": "ungraded", **{col: f"PSA {n}" for n, col in GRADED_FIELDS.items()}}
 PRICE_COLUMNS = [*PRICE_FIELDS, "price_dearest", "price_product", "price_note", "priced_at"]
+GUIDE_KEY_COLUMNS = ["year", "brand", "card_number"]
 # Keep all legacy CSV fields in place. Older exports simply omit the final five columns.
-GUIDE_COLUMNS = ["year", "brand", "card_number", "player", "price_ungraded",
+GUIDE_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "price_ungraded",
                  *(GRADED_FIELDS[g] for g in range(6, 11)), "source", "as_of",
                  *(GRADED_FIELDS[g] for g in range(1, 6))]
-GUIDE_KEY_COLUMNS = ["year", "brand", "card_number"]
 # Use the same ordered fields for every import and query, including migrated databases
 # whose physical columns may be in a different order.
 _GUIDE_FIELDS = ", ".join(GUIDE_COLUMNS)
 _INSERT_COLUMNS = [*GUIDE_COLUMNS, "brand_key", "number_key", "origin"]
 _INSERT_GUIDE = (f"INSERT INTO guide ({', '.join(_INSERT_COLUMNS)}) "
                  f"VALUES ({', '.join(':' + name for name in _INSERT_COLUMNS)})")
-CHECKLIST_COLUMNS = ["year", "brand", "card_number", "player", "source", "as_of"]
+CHECKLIST_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "source", "as_of"]
 BY_HAND = "entered by hand"
 
 NAMES_SEPARATOR = " | "
@@ -218,6 +219,11 @@ def import_number(year: str, brand_key: str, card: dict) -> str:
     return number
 
 
+@lru_cache(maxsize=1024)
+def _brand_key(brand: str) -> str:
+    return "".join(re.findall(r"[a-z0-9]+", brand.lower()))
+
+
 def number_key(year: str, brand_key: str, number: str) -> str:
     """Normalize a printed number using its set's regional and series rules."""
     return set_number(year, brand_key, number.strip().lstrip("#")).lower()
@@ -226,7 +232,7 @@ def number_key(year: str, brand_key: str, number: str) -> str:
 def card_key(row: dict) -> tuple[str, str, str]:
     """Normalized ``(year, brand_key, number_key)`` lookup key for a card."""
     year = (row.get("year") or "").strip()
-    maker = "".join(re.findall(r"[a-z0-9]+", (row.get("brand") or "").lower()))
+    maker = _brand_key(row.get("brand") or "")
     return year, maker, number_key(year, maker, row.get("card_number") or "")
 
 
@@ -363,14 +369,6 @@ def _file_sig(path: Path) -> str:
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
-def _set_hash(rows: list[dict], columns: list[str]) -> str:
-    hasher = hashlib.sha256()
-    for row in rows:
-        hasher.update("\x1f".join((row.get(col) or "").strip() for col in columns).encode("utf-8"))
-        hasher.update(b"\x1e")
-    return hasher.hexdigest()
-
-
 def _init_db(conn: sqlite3.Connection) -> None:
     """Create schema tables and idempotently migrate legacy ``guide`` tables."""
     conn.executescript(_SCHEMA)
@@ -442,138 +440,98 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
 
-def _read_guide_csv(path: Path) -> list[dict]:
+def _csv_rows(path: Path, columns: list[str]) -> Iterator[list[str]]:
+    """Stream stripped fields in schema order, including legacy and reordered exports."""
     try:
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
-            missing = [column for column in GUIDE_KEY_COLUMNS if column not in reader.fieldnames]
-            if missing:
-                raise PriceDbError(
-                    f"{path} has no column {', '.join(missing)}: its first line has to be "
-                    f"{','.join(GUIDE_COLUMNS)}"
-                )
-            return [{column: (row.get(column) or "").strip() for column in GUIDE_COLUMNS} for row in reader]
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            reader = csv.reader(stream)
+            header = [field.strip() for field in next(reader, [])]
+            positions = {name: i for i, name in enumerate(header)}
+            if columns == GUIDE_COLUMNS:
+                missing = [name for name in GUIDE_KEY_COLUMNS if name not in positions]
+                if missing:
+                    raise PriceDbError(f"{path} has no column {', '.join(missing)}: its first line has to be "
+                                       f"{','.join(GUIDE_COLUMNS)}")
+            order = [positions.get(name) for name in columns]
+            direct = header == columns
+            for row in reader:
+                if not row:
+                    continue
+                if direct and len(row) == len(columns):
+                    yield list(map(str.strip, row))
+                else:
+                    yield [row[i].strip() if i is not None and i < len(row) else "" for i in order]
     except UnicodeDecodeError as error:
         raise PriceDbError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
 
 
-def _read_checklist_csv(path: Path) -> list[dict]:
-    try:
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
-            return [{column: (row.get(column) or "").strip() for column in CHECKLIST_COLUMNS} for row in reader]
-    except UnicodeDecodeError as error:
-        raise PriceDbError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
+def guide_rows(path: Path) -> Iterator[dict]:
+    """Read the same guide fields for direct CSV lookups and SQLite imports."""
+    for values in _csv_rows(path, GUIDE_COLUMNS):
+        yield dict(zip(GUIDE_COLUMNS, values, strict=True))
 
 
-def _sync_guide_csv(conn: sqlite3.Connection, library: Path) -> None:
-    path = library / GUIDE_FILE
-    sig = _file_sig(path)
-    if sig == _get_meta(conn, "guide_csv_sig"):
+def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
+    """Hash each set in file order, then stream only changed sets into the same transaction.
+
+    Standard exports group rows by set, so only a digest per set is kept in memory.
+    For interleaved input, retain the historical first-seen order of sets and variations.
+    """
+    kind = "guide" if guide else "checklist"
+    path = library / (GUIDE_FILE if guide else CHECKLIST_FILE)
+    columns = GUIDE_COLUMNS if guide else CHECKLIST_COLUMNS
+    signature = _file_sig(path)
+    signature_key = f"{kind}_csv_sig"
+    if signature == _get_meta(conn, signature_key):
         return
 
-    grouped: dict[tuple[str, str], list[dict]] = {}
-    if path.is_file():
-        for row in _read_guide_csv(path):
-            key = card_key(row)
-            if not key[0] or not key[1]:
-                continue
-            grouped.setdefault(key[:2], []).append(row)
+    def entries():
+        for row in _csv_rows(path, columns):
+            year, brand, number = row[:3]
+            maker = _brand_key(brand)
+            if year and maker and (guide or number.lstrip("#")):
+                yield (year, maker), row
 
-    prev = {
-        (row["year"], row["brand_key"]): row["content_hash"]
-        for row in conn.execute("SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = 'guide'")
-    }
-    curr = {set_key: _set_hash(rows, GUIDE_COLUMNS) for set_key, rows in grouped.items()}
+    hashes = {}
+    interleaved = False
+    last = None
+    if signature:
+        for key, row in entries():
+            if key not in hashes:
+                hashes[key] = hashlib.sha256()
+            elif key != last:
+                interleaved = True
+            last = key
+            hashes[key].update("\x1f".join(row).encode("utf-8"))
+            hashes[key].update(b"\x1e")
 
-    # Sets removed from the CSV (only remove rows that originated from CSV)
-    for year, brand_key in set(prev) - set(curr):
-        conn.execute(
-            "DELETE FROM guide WHERE year = ? AND brand_key = ? AND origin = 'csv'",
-            (year, brand_key),
-        )
-        conn.execute(
-            "DELETE FROM csv_sets WHERE kind = 'guide' AND year = ? AND brand_key = ?",
-            (year, brand_key),
-        )
+    previous = {(r["year"], r["brand_key"]): r["content_hash"] for r in conn.execute(
+        "SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = ?", (kind,)
+    )}
+    current = {key: h.hexdigest() for key, h in hashes.items()}
+    changed = {key: digest for key, digest in current.items() if previous.get(key) != digest}
+    removed = previous.keys() - hashes.keys()
+    conn.executemany(f"DELETE FROM {kind} WHERE year = ? AND brand_key = ? AND origin = 'csv'",
+                     removed | changed.keys())
+    conn.executemany("DELETE FROM csv_sets WHERE kind = ? AND year = ? AND brand_key = ?",
+                     ((kind, year, maker) for year, maker in removed))
 
-    # New or changed sets in the CSV replace only CSV-origin rows for that set (preserving API / SportsCardsPro imports)
-    for set_key, digest in curr.items():
-        if prev.get(set_key) == digest:
-            continue
-        year, brand_key = set_key
-        conn.execute("DELETE FROM guide WHERE year = ? AND brand_key = ? AND origin = 'csv'", (year, brand_key))
-        conn.executemany(_INSERT_GUIDE, (
-            dict(row, brand=row["brand"].upper(), brand_key=brand_key, number_key=card_key(row)[2], origin="csv")
-            for row in grouped[set_key]
-        ))
-        conn.execute(
-            "INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES ('guide', ?, ?, ?)",
-            (year, brand_key, digest),
-        )
-    _set_meta(conn, "guide_csv_sig", sig)
+    if changed:
+        rows = ((key, row) for key, row in entries() if key in changed)
+        if interleaved:
+            order = {key: i for i, key in enumerate(changed)}
+            rows = sorted(rows, key=lambda item: order[item[0]])
+        fields = [*columns, "brand_key", "number_key", "origin"]
+        conn.executemany(f"INSERT OR REPLACE INTO {kind} ({', '.join(fields)}) "
+                         f"VALUES ({', '.join('?' for _ in fields)})",
+                         ((year, row[1].upper(), *row[2:], maker, number_key(year, maker, row[2]), "csv")
+                          for (year, maker), row in rows))
+        conn.executemany("INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES (?, ?, ?, ?)",
+                         ((kind, *key, digest) for key, digest in changed.items()))
 
-
-def _sync_checklist_csv(conn: sqlite3.Connection, library: Path) -> None:
-    path = library / CHECKLIST_FILE
-    sig = _file_sig(path)
-    if sig == _get_meta(conn, "checklist_csv_sig"):
-        return
-
-    grouped: dict[tuple[str, str], list[dict]] = {}
-    if path.is_file():
-        for row in _read_checklist_csv(path):
-            key = card_key(row)
-            if not all(key):
-                continue
-            grouped.setdefault(key[:2], []).append(row)
-
-    prev = {
-        (row["year"], row["brand_key"]): row["content_hash"]
-        for row in conn.execute("SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = 'checklist'")
-    }
-    curr = {set_key: _set_hash(rows, CHECKLIST_COLUMNS) for set_key, rows in grouped.items()}
-
-    for year, brand_key in set(prev) - set(curr):
-        conn.execute(
-            "DELETE FROM checklist WHERE year = ? AND brand_key = ? AND origin = 'csv'",
-            (year, brand_key),
-        )
-        conn.execute(
-            "DELETE FROM csv_sets WHERE kind = 'checklist' AND year = ? AND brand_key = ?",
-            (year, brand_key),
-        )
-
-    for set_key, digest in curr.items():
-        if prev.get(set_key) == digest:
-            continue
-        year, brand_key = set_key
-        conn.execute("DELETE FROM checklist WHERE year = ? AND brand_key = ? AND origin = 'csv'", (year, brand_key))
-        conn.executemany(
-            """INSERT OR REPLACE INTO checklist
-               (year, brand_key, number_key, brand, card_number, player, source, as_of, origin)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'csv')""",
-            [
-                (
-                    row["year"],
-                    brand_key,
-                    card_key(row)[2],
-                    row["brand"].upper(),
-                    row["card_number"],
-                    row["player"],
-                    row["source"],
-                    row["as_of"],
-                )
-                for row in grouped[set_key]
-            ],
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES ('checklist', ?, ?, ?)",
-            (year, brand_key, digest),
-        )
-    _set_meta(conn, "checklist_csv_sig", sig)
+    if _file_sig(path) != signature:
+        raise PriceDbError(f"{path} changed during import. Try again when the file is saved.")
+    _set_meta(conn, signature_key, signature)
 
 
 def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool = True) -> bool:
@@ -598,9 +556,9 @@ def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool =
         with contextlib.closing(_connect(library)) as conn:
             with _price_transaction(conn):
                 if sync_guide:
-                    _sync_guide_csv(conn, library)
+                    _sync_csv(conn, library, guide=True)
                 if sync_checklist:
-                    _sync_checklist_csv(conn, library)
+                    _sync_csv(conn, library, guide=False)
     return True
 
 
@@ -841,30 +799,44 @@ def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
     return checklist, guide
 
 
-def stats(library: Path) -> dict:
+def _counts(conn: sqlite3.Connection) -> dict:
+    guide_rows = conn.execute("SELECT COUNT(*) FROM guide").fetchone()[0]
+    psa8_rows = conn.execute("SELECT COUNT(*) FROM guide WHERE price_psa8 != ''").fetchone()[0]
+    guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
+    checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
+    checklist_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM checklist)").fetchone()[0]
+    return {"sets": max(guide_sets, checklist_sets), "guide_rows": guide_rows, "checklist_rows": checklist_rows,
+            "psa8_rows": psa8_rows, "last_import": _get_meta(conn, "last_import")}
+
+
+class StatsCache:
+    """Keep one app's counts until the next committed guide or checklist change."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._revision = ""
+        self._counts: dict = {}
+
+    def read(self, conn: sqlite3.Connection) -> dict:
+        with self._lock:
+            # The revision and counts must come from the same SQLite snapshot.
+            revision = _get_meta(conn, "revision")
+            if not revision or revision != self._revision:
+                self._counts = _counts(conn)
+                self._revision = revision
+            return self._counts.copy()
+
+
+def stats(library: Path, *, cache: StatsCache | None = None) -> dict:
     """Summary of the library's SQLite price & checklist database."""
-    has_db = ensure_synced(library, sync_guide=True, sync_checklist=True)
-    has_token = bool(os.environ.get(TOKEN_VARIABLE))
-    if not has_db:
-        return {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": has_token,
-                "last_import": ""}
-    with contextlib.closing(_connect(library)) as conn:
-        guide_rows = conn.execute("SELECT COUNT(*) FROM guide").fetchone()[0]
-        psa8_rows = conn.execute("SELECT COUNT(*) FROM guide WHERE price_psa8 != ''").fetchone()[0]
-        guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
-        checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
-        checklist_sets = conn.execute(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM checklist)"
-        ).fetchone()[0]
-        last_import = _get_meta(conn, "last_import")
-    return {
-        "sets": max(guide_sets, checklist_sets),
-        "guide_rows": guide_rows,
-        "checklist_rows": checklist_rows,
-        "psa8_rows": psa8_rows,
-        "has_token": has_token,
-        "last_import": last_import,
-    }
+    if ensure_synced(library):
+        with contextlib.closing(_connect(library)) as conn:
+            conn.execute("BEGIN")
+            summary = cache.read(conn) if cache else _counts(conn)
+    else:
+        summary = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "last_import": ""}
+    summary["has_token"] = bool(os.environ.get(TOKEN_VARIABLE))
+    return summary
 
 
 def set_breakdown(library: Path) -> list[dict]:
