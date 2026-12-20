@@ -969,6 +969,17 @@ def _next_position(library: Path, batch: str, rows: list[dict]) -> int:
     return max(taken) + 1
 
 
+def _colour_count(small: Image.Image) -> int:
+    """Count common colours after removing fine print with a per-channel median."""
+    # medianBlur extends the nearest edge pixel, as Pillow's median filter does.
+    smooth = cv2.medianBlur(np.asarray(small), SIDE_TYPE_SIZE)
+    steps = SIDE_COLOUR_STEPS
+    red, green, blue = (smooth.astype(np.int16) * steps // 256).transpose(2, 0, 1)
+    box = (red * steps + green) * steps + blue
+    boxes = np.bincount(box.ravel(), minlength=steps ** 3)
+    return int((boxes >= SIDE_COLOUR_SHARE * boxes.sum()).sum())
+
+
 def picture_score(image: Image.Image) -> float:
     """How much an image looks like the front of a card rather than its back.
 
@@ -982,10 +993,7 @@ def picture_score(image: Image.Image) -> float:
         image = image.convert("RGB")
     small = image.copy()
     small.thumbnail((SIDE_COLOUR_SIZE, SIDE_COLOUR_SIZE))
-    steps = np.asarray(small.filter(ImageFilter.MedianFilter(SIDE_TYPE_SIZE)), dtype=int) * SIDE_COLOUR_STEPS // 256
-    boxes = np.bincount((steps * (SIDE_COLOUR_STEPS ** 2, SIDE_COLOUR_STEPS, 1)).sum(axis=2).ravel(),
-                        minlength=SIDE_COLOUR_STEPS ** 3)
-    colours = int((boxes >= SIDE_COLOUR_SHARE * boxes.sum()).sum())
+    colours = _colour_count(small)
     hue, saturation, value = (np.asarray(band, dtype=int) for band in small.convert("HSV").split())
     coloured = (saturation > SIDE_MIN_COLOUR) & (value > SIDE_MIN_COLOUR)
     counts = np.bincount(hue[coloured] * SIDE_HUES // 256, minlength=SIDE_HUES)
@@ -1244,6 +1252,36 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card), miscut.edge_band(card, dpi))
 
 
+def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[str, ...],
+                  stop_event: threading.Event | None) -> dict[Path, tuple[Path, str]]:
+    """Finish the reviewed crops in temporary storage before reserving catalogue positions."""
+    def prepare(item: tuple[str, CroppedPage]):
+        side, page = item
+        if stop_event is not None and stop_event.is_set():
+            raise CaptureError("Import was stopped")
+        jpeg = page.path.with_suffix(".jpg")
+        dpi = page.dpi_or_source
+        with Image.open(page.path) as card:
+            if page.feed_edge:
+                scans.mark_edge(card, page.feed_edge)
+            if side in turned_sides and page.note in ("", NOTE_CUT_OFF):
+                card = scans.rotated_card(card, 180)
+            card.save(jpeg, quality=95, comment=card.info.get("comment", b""),
+                      **({"dpi": (dpi, dpi)} if dpi else {}))
+        page.path.unlink()  # Release the temporary TIFF as soon as the JPEG is ready.
+        fingerprint = ""
+        if side == "front":
+            # Compression can change the fingerprint. Use the exact bytes going into the library.
+            with Image.open(jpeg) as saved:
+                fingerprint = duplicates.fingerprint(saved)
+        return page.path, (jpeg, fingerprint)
+
+    pages = ((side, page) for pair in ordered for side, page in zip(("front", "back"), pair, strict=True)
+             if page and page.path)
+    with ThreadPoolExecutor(max_workers=CROP_WORKERS) as pool:
+        return dict(pool.map(prepare, pages))
+
+
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
@@ -1280,8 +1318,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         mispaired = 0
     swaps = [False] * len(loaded) if preserve_sides else backs_first(margins)
     checks = on_check(loaded, swaps, mispaired) if on_check else {}
+    ordered = [sides[::-1] if swapped else sides for sides, swapped in zip(loaded, swaps, strict=True)]
+    staged = _stage_images(ordered, turned_sides, stop_event)
 
     with catalogue_lock(library):
+        if stop_event is not None and stop_event.is_set():
+            raise CaptureError("Import was stopped")
         catalogue_path = library / CATALOGUE_FILE
         columns, existing = read_catalogue(catalogue_path)
         if upload_id and catalogue_store.upload_receipt(library, upload_id):
@@ -1301,29 +1343,26 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         scanned_at = datetime.datetime.now().isoformat(timespec="seconds")
         load_id = uuid.uuid4().hex
 
-        rows = []
-        for index, (sides, swapped) in enumerate(zip(loaded, swaps, strict=True)):
+        rows, fingerprints = [], {}
+        for index, sides in enumerate(ordered):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
                    "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             notes, cut_off = [], False
-            for side, scanned in zip(("front", "back"), reversed(sides) if swapped else sides, strict=True):
+            for side, scanned in zip(("front", "back"), sides, strict=True):
                 if scanned is None:
                     notes.append(f"no {side} image")
                     continue
-                kept, note, dpi, _, size, edge, _ = scanned
+                kept, note, dpi, _, size, _, _ = scanned
                 if kept is None:   # ``dpi`` is the page here
                     notes.append(f"{side}: {note}")
                     _keep_page(library, dpi, f"{card_id}_{side}")
                     continue
                 file_name = f"{card_id}_{side}.jpg"
-                with Image.open(kept) as card:
-                    if edge:
-                        scans.mark_edge(card, edge)
-                    if side in turned_sides and (not note or note == NOTE_CUT_OFF):
-                        card = scans.rotated_card(card, 180)
-                    card.save(image_dir / file_name, quality=95, comment=card.info.get("comment", b""),
-                              **({"dpi": (dpi, dpi)} if dpi else {}))
+                jpeg, fingerprint = staged[kept]
+                shutil.move(jpeg, image_dir / file_name)
+                if side == "front":
+                    fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 if dpi and not row["dpi"]:
                     row["dpi"] = round(dpi)
@@ -1370,7 +1409,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         # the whole catalogue is written again: the look-alikes may add columns to it, and a catalogue
         # that other commands have added columns to keeps those
         catalogue = existing + rows
-        duplicates.mark_look_alikes(library, catalogue)
+        duplicates.mark_look_alikes(library, catalogue, prepared=fingerprints)
         columns = columns or list(CATALOGUE_COLUMNS)
         columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN, "load_id",
                                           *duplicates.DUPLICATE_COLUMNS) if column not in columns]

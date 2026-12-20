@@ -101,13 +101,15 @@ def _is_fingerprint(text: str | None) -> bool:
     return bool(text) and len(text) == FINGERPRINT_BITS // 4 and all(c in "0123456789abcdef" for c in text)
 
 
-def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> int:
+def mark_look_alikes(library: Path, rows: list[dict], again: bool = False, *,
+                     prepared: dict[str, str] | None = None) -> int:
     """Give every row that has none a fingerprint, and note which earlier card it looks like.
 
     The rows are those of the whole catalogue, in its order. Rows that have a fingerprint already
     are left as they are, unless ``again`` says that fingerprints have changed: then every row
     that you have not decided about is compared once more. Returns the number of rows that were
-    found to look like an earlier one.
+    found to look like an earlier one. An importer can provide new front fingerprints by card
+    ID, including empty ones for blank scans. Those cards still need their first comparison.
     """
     # the fingerprints of the rows so far, as bytes: a library of thousands of cards is compared at once
     known = np.zeros((len(rows), FINGERPRINT_BITS // 8), dtype=np.uint8)
@@ -116,7 +118,9 @@ def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> in
     for row in rows:
         print_ = row.get(FINGERPRINT_COLUMN)
         new = not _is_fingerprint(print_)
-        if new and row.get("front_file") and (library / row["front_file"]).is_file():
+        if new and prepared is not None and row["card_id"] in prepared:
+            print_ = row[FINGERPRINT_COLUMN] = prepared[row["card_id"]]
+        elif new and row.get("front_file") and (library / row["front_file"]).is_file():
             try:
                 with Image.open(library / row["front_file"]) as image:
                     print_ = row[FINGERPRINT_COLUMN] = fingerprint(image)

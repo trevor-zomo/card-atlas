@@ -607,6 +607,17 @@ def test_bands_keep_raw_tiff_coordinates_and_track_a_half_turn(tmp_path):
     assert calibration._band_checks(a, moved) == uncertain  # A previous format
 
 
+def test_clearance_preserves_half_step_contrast_across_strips_and_reversed_edges():
+    gap = scans.STRIP_ROWS - 2
+    pixels = np.empty((gap + 22, 120, 3), np.uint8)
+    pixels[:gap] = (164, 242, 181)  # At most 35 away on every channel.
+    pixels[gap:] = (163, 242, 181)  # 35.5 away in red, starting across the block boundary.
+    backing = np.array([198.5, 207, 215.5])
+    for view in (pixels, pixels[::-1].copy()[::-1], pixels.transpose(1, 0, 2).copy().transpose(1, 0, 2)):
+        result = calibration._clearance(view, backing, 600, depth=len(view))
+        assert result["tight_px"] == result["px"] == gap
+
+
 def test_projected_tip_requires_sustained_contact_without_counting_a_speck():
     pixels = np.full((60, 750, 3), BACKING, np.uint8)
     pixels[14:] = 20

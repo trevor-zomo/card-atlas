@@ -4,8 +4,9 @@ import os
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 pytest.importorskip("cv2")
 
@@ -350,6 +351,17 @@ def test_batch_name_is_checked_before_the_scanner_runs(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="batch name"):
         capture.main(["--library", str(tmp_path), "--batch", "my box"])
     assert calls == []
+
+
+@pytest.mark.parametrize("shape", [(1, 3), (21, 37), (160, 117)])
+def test_front_colour_count_agrees_with_the_original_filter_at_the_edges(shape):
+    pixels = np.random.default_rng(5).integers(0, 256, (*shape, 3), dtype=np.uint8)
+    small = Image.fromarray(pixels)
+    steps = capture.SIDE_COLOUR_STEPS
+    reference = small.filter(ImageFilter.MedianFilter(capture.SIDE_TYPE_SIZE))
+    levels = np.asarray(reference, dtype=int) * steps // 256
+    counts = np.bincount((levels * (steps ** 2, steps, 1)).sum(axis=2).ravel())
+    assert capture._colour_count(small) == (counts >= capture.SIDE_COLOUR_SHARE * counts.sum()).sum()
 
 
 def photo_card(seed):

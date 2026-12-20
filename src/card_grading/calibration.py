@@ -14,7 +14,17 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, card_driver, condition, duplicates, feeder_diagnostics, miscut, scanner_bands, scans
+from card_grading import (
+    capture,
+    card_driver,
+    condition,
+    duplicates,
+    feeder_diagnostics,
+    miscut,
+    rgb,
+    scanner_bands,
+    scans,
+)
 
 PROFILES = {"300-card": (300, capture.DEFAULT_SCAN_AREA_MM), "600-card": (600, capture.DEFAULT_SCAN_AREA_MM),
             "300-full": (300, None), "600-full": (600, None)}
@@ -33,23 +43,23 @@ def available(profile: str) -> bool:
     return profile in PROFILES and (profile not in CARD_MODES or card_driver.PLUGIN.is_file())
 
 
-def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int, *, depth: int | None = None) -> dict | None:
+def _clearance(pixels: np.ndarray, backing: np.ndarray, dpi: int, *, depth: int | None = None) -> dict | None:
     """Scan from row zero to the first sustained change from feeder backing in each column.
 
     Keep the 5th percentile for historical comparisons. Also find the tightest
     continuous half millimetre, including the tips. Ignoring the ends can hide
     a clipped, skewed corner. Black fill is never counted as backing.
     """
-    width = rgb.shape[1]
-    strip = rgb[:depth if depth is not None else round(dpi * 0.6)]
+    width = pixels.shape[1]
+    strip = pixels[:depth if depth is not None else round(dpi * 0.6)]
     step = max(2, round(capture.TIP_DEPTH_MM * dpi / 25.4))
     if len(strip) < step or not strip.shape[1]:
         return None
     # A full-width 600 dpi scan can have over 1,500 columns of backing on each side.
     contrast = np.empty(strip.shape[:2], dtype=bool)
-    for start in range(0, len(strip), 128):
-        block = strip[start:start + 128].astype(np.int16)
-        contrast[start:start + 128] = np.abs(block - backing).max(axis=2) > capture.BACKING_MIN_CONTRAST
+    for start in range(0, len(strip), scans.STRIP_ROWS):
+        block = strip[start:start + scans.STRIP_ROWS]
+        contrast[start:start + len(block)] = rgb.outside_mask(block, backing, capture.BACKING_MIN_CONTRAST)
     # Start a run only where the next quarter millimetre is different from the backing.
     runs = np.lib.stride_tricks.sliding_window_view(contrast, step, axis=0).all(axis=-1)
     valid = runs.any(axis=0)
