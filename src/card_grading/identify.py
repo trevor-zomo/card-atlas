@@ -384,6 +384,17 @@ def _words(text: str) -> list[str]:
     return re.findall(r"[A-Z0-9']+", text.upper().replace(".", ""))
 
 
+def paired_name(row: dict) -> list[str]:
+    """The full name on both faces while a draft or saved identity agrees with the printed number."""
+    number = (row.get("read_number") or "").strip().lstrip("#").lower()
+    if not number or number != (row.get("card_number") or "").strip().lstrip("#").lower():
+        return []
+    name = _words(row.get("player") or "")
+    if len(name) < 2 or any(_words(row.get(face) or "") != name for face in ("read_front", "read_back")):
+        return []
+    return name
+
+
 def _title(text: str) -> str:
     """Title case, except for abbreviations such as DH."""
     return " ".join(word.upper() if len(word) <= 2 else word.capitalize() for word in text.split())
@@ -418,6 +429,11 @@ POSITION_PATTERNS = (
 # says that the text is none ("Home Run King", "Pitcher of the Year")
 POSITION_FILLERS = {"ROOKIE", "ROOKIES", "AND"}
 POSITIONS_SEPARATOR = " / "
+# Full labels emitted by the device reader. Single letters like P and C
+# are ambiguous across sports, so keep those abbreviations baseball-only.
+OTHER_POSITIONS = {"Quarterback", "Running Back", "Wide Receiver", "Tight End", "Linebacker",
+                   "Defensive End", "Defensive Tackle", "Cornerback", "Safety", "Punter", "Tackle", "Center",
+                   "Point Guard", "Shooting Guard", "Small Forward", "Power Forward"}
 
 
 def team_name(text: str) -> str:
@@ -458,6 +474,9 @@ def is_team_card(title: str) -> bool:
 def position_name(text: str) -> str:
     """The name that a card's position is kept under: every position in full, with " / " between several
     ("Second Base / Third Base" for "2B-3B"). Empty for a text that is no position ("Home Run King")."""
+    label = _title(" ".join(text.split()))
+    if label in OTHER_POSITIONS:
+        return label
     found = text.upper().replace(".", "")
     for pattern, short in POSITION_PATTERNS:
         found = re.sub(pattern, short, found)

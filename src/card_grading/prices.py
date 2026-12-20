@@ -44,7 +44,7 @@ from pathlib import Path
 
 from card_grading import identity_drafts, miscut, pricedb
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
-from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words
+from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
 
 PRICE_FIELDS = pricedb.PRICE_FIELDS
 # the graded prices, the highest grade first
@@ -179,9 +179,17 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
     if not listed:
         return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}, None
 
-    # a card without a code was not read with certainty: its name is not held against the guide's
+    # Guide keys omit sport. When both faces and the printed number agree,
+    # neither a shared surname nor a missing code permits a number-only match.
     certain = bool(row.get("card_code"))
-    if certain:
+    printed = paired_name(row)
+    if printed:
+        listed = [entry for entry in listed
+                  if _words(entry["player"].partition("(")[0].partition("[")[0]) == printed]
+        if not listed:
+            return result | {"price_note": "The guide lists a different player at this number. "
+                                           "Check the sport and set before pricing."}, None
+    elif certain:
         named = [entry for entry in listed if _same_player(row.get("player") or "", entry["player"])]
         if not named:
             others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
@@ -209,7 +217,7 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
             dearest = None
     elif not any(result[column] for column in PRICE_FIELDS):
         notes.append(NOTE_NO_PRICES)
-    if not certain:
+    if not certain and not printed:
         notes.append(NOTE_BY_NUMBER)
     # A grade 9 price far beyond what a 9 sells for in this set is one freak sale, not what the card is worth:
     # it is not applied (see ``pricedb.MAX_GRADE9_FACTOR``). The guide keeps its line, and the note the figures

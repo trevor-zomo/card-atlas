@@ -3,11 +3,44 @@
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, duplicates, match_evidence, rescan_center, sets
+from card_grading import app, capture, duplicates, match_evidence, miscut, prices, rescan_center, sets
 
 EVIDENCE = dict(front="PETE ROSE", back="PETE ROSE", number="320", sure=True, twin=True, warning="")
 READING = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE", evidence=EVIDENCE,
                identify_note="The card comes in two sizes.", read_by="Mac")
+
+
+def test_price_refresh_respects_both_faces_when_two_sports_share_numbers(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    sets.add_set(tmp_path, "1976", "Topps", ["Reggie Jackson #500|5.00||", "Dodgers Team #46|2.25||",
+                                            "Checklist 265-396 #392|2.26||"], "baseball")
+    cards = [("500", "FRAN TARKENTON", "Quarterback"), ("46", "NEIL CLABO", "Punter"),
+             ("392", "LLOYD MUMPHORD", "Cornerback")]
+    app.write_catalogue(tmp_path, [], [dict(card_id=n, batch="box", status="ok", miscut="review" if n == "500" else "")
+                                       for n, _, _ in cards])
+    service = app.CardApp(tmp_path)
+    warning = "Check the set before grading."
+    for number, name, position in cards:
+        proof = dict(front=name.title(), back=name, number=number, sure=False, twin=False, warning=warning)
+        service.device_read_card(number, dict(year="1976", brand="TOPPS", card_number=number, player=name,
+                                              player_position=position, identify_note=warning, evidence=proof))
+    service._check_sets()
+    assert prices.price_library(tmp_path, redo=True) == (2, 0)
+    _, rows = app.read_catalogue(tmp_path)
+    for row, (number, name, position) in zip(rows, cards, strict=True):
+        assert (row["card_number"], row["player"], row["player_position"]) == (number, name, position)
+        assert row["card_code"] == f"1976-TOPPS-{number}-{name.split()[-1]}"
+        assert row["identify_note"] == warning and not row["price_ungraded"]
+        if number == "500":
+            assert row["price_note"] == miscut.PRICE_NOTE
+        else:
+            assert "sport" in row["price_note"]
+    checklist = sets.load_checklist(tmp_path)
+    assert not sets.load_sets(rows * 2, checklist)
+    inventory, = sets.inventory(rows, checklist)
+    assert inventory["have"] == 0 and inventory["unknown"] == ["500", "46", "392"]
+    cleared = service.update_card("500", {"miscut": ""})
+    assert not cleared["price_ungraded"] and "sport" in cleared["price_note"]
 
 
 @pytest.fixture

@@ -17,6 +17,7 @@ from card_grading import (
     identify,
     identity_drafts,
     match_evidence,
+    miscut,
     prices,
     rescan_center,
     sets,
@@ -201,6 +202,7 @@ def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, q
     context = prices._key(hint)[:2]
     listed = {_key(s): i for i, s in enumerate(record.get("suggestions") or [])}
     is_list = _name(reading.get("player") or "") == "CHECKLIST" and not query
+    printed = " ".join(identify.paired_name(reading)) if not query else ""
     possible = set()
     if query:
         terms = _name(query).split()
@@ -217,6 +219,10 @@ def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, q
                 possible.update(index.by_last[name.split()[-1]])
     ranked = []
     for key in possible:
+        # A different sport can share the year, maker and number. Restrict
+        # automatic suggestions when the two scans corroborate a full name.
+        if printed and (key[3] != printed or key[2] != number):
+            continue
         candidate = index.by_key.get(key)
         if not candidate:
             continue
@@ -269,6 +275,8 @@ def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, q
                 points += 100
             if key[2] == query.lower().lstrip("#"):
                 points += 60
+        if miscut.held(row):
+            candidate = candidate | {"ungraded": ""}
         ranked.append((-points, key, candidate | {"reasons": reasons or ["Checklist search"]}))
     ranked.sort(key=lambda item: (item[0], item[1]))
     return [result for _, _, result in ranked[:(16 if query else 4)]]
@@ -408,6 +416,10 @@ def apply_identity(app, row, record, fields, *, checked_pair=False):
         raise ApiError("Enter year, maker, number and player.")
     keep_prices = row.get("price_product") == prices.BY_HAND and all(
         row.get(key) == value for key, value in cleaned.items())
+    # A confirmed draft must retain its matching evidence for price refreshes.
+    reading = record.get("reading") or {}
+    if identify.paired_name(reading | cleaned):
+        row.update({field: reading[field] for field in ("read_front", "read_back", "read_number")})
     row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
     if capture.MISSING_PAGE in (row.get("note") or ""):
         row["note"] = "; ".join(part for part in row["note"].split("; ")

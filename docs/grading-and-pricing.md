@@ -11,6 +11,7 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
   - [Identify Cards Review Workspace](#identify-cards-review-workspace)
 - [AI Ordinal Grader (Optional)](#ai-ordinal-grader-optional)
 - [Condition & Centring Estimation](#condition--centring-estimation)
+  - [Reviewing a possible miscut](#reviewing-a-possible-miscut)
   - [Closer Look](#closer-look)
 - [Grade Evidence, Confidence & Measurement Reviews](#grade-evidence-confidence--measurement-reviews)
   - [Confidence Levels](#confidence-levels)
@@ -71,6 +72,7 @@ card-grading-identify --library ./my_cards --url http://localhost:8001,http://lo
 
 - **Auto-orientation & extraction:** Detects upright fronts and backs (learning stack orientation from the first cards of a feeder load to cut VLM calls), extracts player, team, position, year, maker, and card number, and generates a canonical `card_code` (e.g., `1981-FLEER-371-NICOSIA`).
 - **Checklist cross-checking:** Reconciles OCR spellings against `checklist.csv` / `prices.db`, separates team/checklist cards, and routes `mini`-sized scans to `<MAKER> MINI` sets.
+- Two sports can share a year, maker and number. When both faces agree on a full name and the printed number matches the reading, CardAtlas keeps that identity for review. Automatic suggestions require the matching name and number. An unrelated listing cannot supply a price or count toward that checklist. You can still search the full checklist by hand.
 - **Stack-context disambiguation:** Older cards often omit the year or abbreviate the maker (e.g., `T.C.G.`), and team/rookie/leader/checklist cards lack a single player name. When at least 4 in 5 identified cards in the same feeder load belong to one set, CardAtlas checks that set's checklist for the matching card number if it agrees with what was read.
 - **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections.
 - **Resilient server health checks:** Configure reader URL(s) and model name in **Tools → Model servers**. Before sending requests, CardAtlas probes `/v1/models` (2 s timeout). If offline, measuring and pricing still run, unread cards stay queued, and they are processed automatically when the server returns.
@@ -107,7 +109,7 @@ Then pass `--grader-url http://127.0.0.1:8002` to `card-grading-app` (or set it 
 
 ## Condition & Centring Estimation
 
-Every measured card receives a **`scan_grade`**—the highest PSA grade that nothing measured on its scans rules out:
+When the scan supports an estimate, **`scan_grade`** gives the highest grade the measurements allow. A physical cut flag pauses this estimate.
 
 - **Centring:** Measures front and back borders across plain white/cream borders, two-tone **1975 Topps / 1975 Topps Mini** borders (calibrated to the asymmetric white inner frame), and dark **1971 Topps** black borders against PSA limits:
   - PSA 10: `60/40` · PSA 9: `65/35` · PSA 8: `70/30` · PSA 7: `75/25`
@@ -118,6 +120,14 @@ Every measured card receives a **`scan_grade`**—the highest PSA grade that not
   - **1–3 corners** seen, or a scan **< 500 dpi**, caps `scan_grade` at **9** at most.
   - **0 front corners** leaves `scan_grade` unmeasured unless another measured defect (such as a worn back corner) already caps it at 8 or lower.
 - **Physical limits of scanning:** Flat scans cannot reliably detect surface gloss loss or hairline scratches. Use `scan_grade` to shortlist sharp candidates, then inspect them under angled light in hand.
+
+### Reviewing a possible miscut
+
+Keep the printed player and number as the identity. A manufacturing error can affect just one physical copy. If another design appears beyond the paper border, inspect the same edge on the back and check where the physical card ends. An image that simply ends at the first scan row provides too little evidence. The [PSA FAQ](https://www.psacard.com/support/faq) describes the distinction between a miscut and ordinary off-centering.
+
+CardAtlas can flag a **Possible miscut** when it sees a narrow band of extra print on both faces with scanner backing beyond it. This check can miss a cut, particularly at the leading edge. You can also flag it under **Edit → Physical cut**. Choose **Mark as miscut** after inspecting the card, or **Clear flag** to resume standard estimates. The flag follows linked rescans of that copy. Other copies with the same number keep their own status.
+
+While flagged, the card retains its scans, identity, personal grade, value and manual prices. Standard centering, automatic grades and ordinary guide quotes stay off the review screen. Compare similar miscuts individually. A scan alone cannot authenticate a factory cut or establish an error premium.
 
 ### Closer Look
 
@@ -234,6 +244,7 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `card_id`, `batch`, `position` | Unique scan ID (`box01-0042`), box/batch name, and stack sequence position |
 | `front_file`, `back_file`, `dpi`, `scanned_at`, `card_size` | Relative image paths, scan DPI, timestamp, and `standard` / `mini` classification |
 | `sides`, `status`, `note` | Front/back verification (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
+| `miscut` | Physical cut review for a copy. Blank means unflagged, `review` means possible miscut, and `marked` records the collector's assessment. |
 | `fingerprint`, `same_as`, `duplicate`, `second_look` | Perceptual duplicate detection, copy/rescan link, and second-look pairing state |
 | `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason` | Targeted original ID, capture timestamp, identity, suggested match, and rescan reason |
 | `rescan_step`, `rescan_sites`, `rescan_run` | Guided rescan step, requested inspection areas, and measurement review run ID |

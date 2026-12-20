@@ -300,6 +300,15 @@ def _set_of(row: dict, checklist: Checklist) -> dict | None:
     return cards[0] if len(cards) == 1 else None
 
 
+def _unlisted_read(row: dict, checklist: Checklist) -> bool:
+    """The same year, maker and number can belong to a card in another sport."""
+    name = identify.paired_name(row)
+    if not name or not all(key := prices._key(row)):
+        return False
+    entry = checklist.cards.get(key)
+    return not entry or all(identify._words(title) != name for title in entry["player"].split(NAMES_SEPARATOR))
+
+
 def check_identity(row: dict, checklist: Checklist) -> dict:
     """What the list of its set says of a card that was read: the columns of the row that it changes.
 
@@ -311,13 +320,18 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
     - What was read are lines of a list that is printed on the card (a checklist, the back of a
       team's card): the card is the set's card that lists them (see ``_listing``), not the player
       of the line. When no such card is found, it gets no code.
-    - The set has another player under that number, or no such number: the number or the name was
-      misread, and the card gets no code.
+    - The set has another player under that number, or no such number: keep a complete reading
+      confirmed by both faces for review across sports. Otherwise the card gets no code.
 
     A card whose year or maker was not read is of the one set that has its player under its
     number (see ``_set_of``). Nothing changes for a card of a set that the checklist does not
     hold, or without a number.
     """
+    # Keep a corroborated reading as a suggestion. A different set's
+    # checklist, even a team card at this number, cannot settle it.
+    if _unlisted_read(row, checklist):
+        return {"identify_note": row.get("identify_note") or
+                "Both faces agree on the player. Check the sport and set against the printed number."}
     found = {}
     if _is_mini(row) and not prices._key(row)[1].endswith(MINI_SET):
         # the size says more than a year that was read: few sets have minis. The card is of the mini set of
@@ -399,7 +413,7 @@ def load_sets(rows: list[dict], checklist: Checklist) -> dict[tuple[str, str], t
     """For every feeder load that is mostly of one set of the checklist: the year and the maker of that set."""
     counted: dict[tuple[str, str], dict[tuple[str, str], int]] = {}
     for row in rows:
-        if row.get("card_code") and prices._key(row)[:2] in checklist.sets:
+        if row.get("card_code") and prices._key(row)[:2] in checklist.sets and not _unlisted_read(row, checklist):
             of_load = counted.setdefault(load_key(row), {})
             of_set = (row.get("year") or "", row.get("brand") or "")
             of_load[of_set] = of_load.get(of_set, 0) + 1
@@ -422,8 +436,8 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
     into the stack keeps what was read of it.
     """
     now = row | result
-    if of_load is None or not now.get("card_number") or (now.get("card_code")
-                                                         and prices._key(now)[:2] in checklist.sets):
+    if (of_load is None or not now.get("card_number") or identify.paired_name(now)
+            or (now.get("card_code") and prices._key(now)[:2] in checklist.sets)):
         return result
     year, brand = of_load
     placed = check_identity(row | {"year": year, "brand": brand}, checklist)
@@ -499,7 +513,7 @@ def inventory(rows: list[dict], checklist: Checklist) -> list[dict]:
                                             "copies": 0, "value": 0.0, "unknown": []})
         of_set["copies"] += 1
         of_set["value"] += prices._price(row, "value") or prices._price(row, "price_ungraded")
-        if key[:2] in checklist.sets and key not in checklist.cards:
+        if key[:2] in checklist.sets and (key not in checklist.cards or _unlisted_read(row, checklist)):
             of_set["unknown"].append(row["card_id"])
         else:
             of_set["numbers"][key[2]] = of_set["numbers"].get(key[2], 0) + 1
