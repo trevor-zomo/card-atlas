@@ -539,6 +539,14 @@ public actor OnDeviceVisionEngine {
 
     private static let knownBrands: [(pattern: String, canonical: String)] = [
         ("UPPER DECK", "UPPER DECK"),
+        ("UPPERDECK", "UPPER DECK"),
+        ("PRO SET", "PRO SET"),
+        ("PROSET", "PRO SET"),
+        ("NBA HOOPS", "NBA HOOPS"),
+        ("NBAHOOPS", "NBA HOOPS"),
+        ("PARKHURST", "PARKHURST"),
+        ("STAR COMPANY", "STAR"),
+        ("STAR CO", "STAR"),
         ("TOPPS CHROME", "TOPPS CHROME"),
         ("TOPPS HERITAGE", "TOPPS HERITAGE"),
         ("TOPPS TRADED", "TOPPS TRADED"),
@@ -559,7 +567,7 @@ public actor OnDeviceVisionEngine {
         ("SCORE", "SCORE"),
         ("LEAF", "LEAF"),
         ("SKYBOX", "SKYBOX"),
-        ("HOOPS", "HOOPS"),
+        ("HOOPS", "NBA HOOPS"),
         ("PINNACLE", "PINNACLE"),
         ("FINEST", "FINEST"),
         ("ULTRA", "ULTRA"),

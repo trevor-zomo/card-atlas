@@ -84,11 +84,26 @@ function guideTitle(set) {
 }
 
 function guideTerm(set, word) {
+  if (makerKey(set.brand) === "fleerupdate" && /^#?u-?\d{1,3}$/.test(word))
+    return word.replace(/^#?u-?/, "#u-");
   if (set.year !== "1981" || !["toppsbasketball", "toppshockey"].includes(makerKey(set.brand))) return word;
   const match = word.replaceAll("-", "").replace("mw", "m").match(/^#?(?:([emw])(\d{2,3})|(\d{2,3})([emw]))$/);
   if (!match) return word;
   const region = match[1] || match[4], number = Number(match[2] || match[3]);
   return number >= 67 && number <= (region === "m" ? 110 : 132) ? "#" + region + number : word;
+}
+
+function guideNumbers(cards, number) {
+  // A checklist can file two printed #57s as 57A and 57B.
+  // Never make an exact number expand into an unrelated parallel or region.
+  const exact = [], pair = [];
+  const numeric = /^\d+$/.test(number);
+  for (const card of cards) {
+    const key = numberKey(card.number);
+    if (key === number) exact.push(card);
+    else if (numeric && (key === number + "A" || key === number + "B")) pair.push(card);
+  }
+  return !exact.length && new Set(pair.map(card => numberKey(card.number))).size === 2 ? pair : exact;
 }
 
 function browseGuide(sets, search, selected = null) {
@@ -104,9 +119,13 @@ function browseGuide(sets, search, selected = null) {
   if (!selected && index.length) return {index:true, rows:index.map(group => group.set)};
   const rows = [];
   for (const {set, terms} of groups) {
-    for (const card of set.cards) {
-      if (terms.every(word => word.startsWith("#") ? numberKey(card.number) === numberKey(word)
-        : (card.number + " " + card.player).toLowerCase().includes(word))) rows.push({set, card});
+    const numbers = new Set(terms.filter(word => word.startsWith("#")).map(numberKey));
+    if (numbers.size > 1) continue;
+    const names = terms.filter(word => !word.startsWith("#"));
+    const cards = numbers.size ? guideNumbers(set.cards, [...numbers][0]) : set.cards;
+    for (const card of cards) {
+      const title = names.length ? (card.number + " " + card.player).toLowerCase() : "";
+      if (names.every(word => title.includes(word))) rows.push({set, card});
     }
   }
   return {index:false, rows};

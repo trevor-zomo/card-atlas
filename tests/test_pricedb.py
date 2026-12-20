@@ -30,6 +30,9 @@ def test_parse_console_name_and_product_name():
     assert pricedb.parse_console_name("Baseball Cards 1981 Fleer") == ("1981", "FLEER")
     assert pricedb.parse_console_name("Baseball Cards 1975 Topps Mini") == ("1975", "TOPPS MINI")
     assert pricedb.parse_console_name("1989 Upper Deck Baseball") == ("1989", "UPPER DECK")
+    assert pricedb.parse_console_name("1989-90 Hoops Basketball", sport="basketball") == (
+        "1989", "NBA HOOPS BASKETBALL")
+    assert pricedb.parse_console_name("1989 OPC Baseball") == ("1989", "O-PEE-CHEE")
     assert pricedb.parse_console_name("1975 Topps") == ("1975", "TOPPS")
     assert pricedb.parse_console_name("Basketball Cards 1986 Fleer") is None
     assert pricedb.parse_console_name("Pokemon Base Set 1999") is None
@@ -50,6 +53,27 @@ def test_parse_console_name_and_product_name():
     assert rookie == {"card_number": "140", "name": "FERNANDO VALENZUELA", "variation": "", "rookie": True}
     assert pricedb.parse_product_name("Complete Set #1-660") is None
     assert pricedb.parse_product_name("Wax Box") is None
+    assert pricedb.parse_product_name("Wax Box #NNO") is None
+
+
+def test_lettered_donruss_and_update_numbers_stay_distinct(tmp_path):
+    sets.add_sets(tmp_path, [
+        ("1984", "Donruss", ["A Player #A|2", "B Player #B|3"], "lettered"),
+        ("1984", "Fleer", ["Base Player #27|4"], "base"),
+        ("1984", "Fleer Update", ["Update Player #U27|5", "Other Player #U-3|1"], "update"),
+        ("1986", "Topps Traded", ["Traded Player #11T|6"], "traded"),
+    ])
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        def price(year, maker, number):
+            return prices.guide_prices({"year": year, "brand": maker, "card_number": number}, guide)["price_ungraded"]
+
+        assert price("1984", "Donruss", "#A") == "2.00"
+        assert price("1984", "Donruss", "B") == "3.00"
+        assert price("1984", "Fleer", "27") == "4.00"
+        assert price("1984", "Fleer Update", "U-27") == price("1984", "Fleer Update", "u27") == "5.00"
+        assert price("1984", "Fleer Update", "27") == price("1984", "Fleer", "U27") == ""
+        assert price("1986", "Topps Traded", "11T") == "6.00"
+        assert price("1986", "Topps Traded", "11") == ""
 
 
 @pytest.mark.parametrize(("season", "maker", "sport", "brand"), [

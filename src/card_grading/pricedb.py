@@ -79,9 +79,10 @@ GRADE9_MIN_LINES = 30
 #   Fernando Valenzuela #140 [RC]
 #   1978 Rookie Pitchers #703 /8 [RC]
 #   Three players #34-174-139 (intact 1980 Topps basketball panel, in printed order)
+#   Fingers / Perry #A (lettered 1984 Donruss card)
 LIST_LINE = re.compile(
     r"(?P<name>[^\[]+?)\s*(?P<before>(?:\[[^\]]*\]\s*)*)#"
-    r"(?P<number>[A-Za-z]{0,3}-?\d+(?:[A-Za-z]|[Mm][Ww])?|\d{1,3}-\d{1,3}-\d{1,3})"
+    r"(?P<number>[A-Za-z]{0,3}-?\d+(?:[A-Za-z]|[Mm][Ww])?|\d{1,3}-\d{1,3}-\d{1,3}|[A-Za-z])"
     r"(?:\s*/\d+)?\s*(?P<after>(?:\[[^\]]*\]\s*)*)$"
 )
 
@@ -175,7 +176,9 @@ _REGIONAL_TOPPS = {"toppsbasketball": 110, "toppshockey": 132}
 
 
 def set_number(year: str, brand_key: str, number: str, variation: str = "") -> str:
-    """Keep regional letters even when a 1981 Topps guide prints them after the number."""
+    """Keep series and region letters, even when two guides punctuate them differently."""
+    if brand_key == "fleerupdate" and (match := re.fullmatch(r"[Uu][- ]?(\d+)", number)):
+        return "U-" + match[1]
     if year == "1981" and brand_key in _REGIONAL_TOPPS:
         printed = number.upper().replace("MW", "M")
         if printed.isdigit() and variation in {"EAST", "WEST", "MIDWEST", "MID-WEST"}:
@@ -273,8 +276,11 @@ def sport_brand(brand: str, sport: str) -> str:
     if any(label.lower() != sport for label in _SPORT_LABEL.findall(brand)):
         return ""
     name = " ".join(_SPORT_LABEL.sub(" ", brand).split()).strip(" -/").upper()
-    if sport == "hockey" and re.sub(r"[^A-Z]", "", name) in {"OPC", "OPEECHEE"}:
+    key = re.sub(r"[^A-Z]", "", name)
+    if sport in {"baseball", "hockey"} and key in {"OPC", "OPEECHEE"}:
         name = "O-PEE-CHEE"
+    elif sport == "basketball" and key in {"HOOPS", "NBAHOOPS"}:
+        name = "NBA HOOPS"
     return f"{name} {sport.upper()}" if name and sport != "baseball" else name
 
 

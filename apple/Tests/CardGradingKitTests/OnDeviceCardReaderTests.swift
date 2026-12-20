@@ -347,6 +347,33 @@ struct OnDeviceCardReaderTests {
         #expect(GuideMatcher.isPersonName(["BERNARD", "KING"]))
     }
 
+    @Test("Multiword publishers distinguish 1990s guides without treating league or player words as imprints")
+    func multiwordPublishers() {
+        let labels = ["UPPER DECK HOCKEY", "PRO SET FOOTBALL", "NBA HOOPS BASKETBALL", "STAR BASKETBALL",
+                      "LEAF", "SCORE HOCKEY"]
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "publishers", sets: labels.map { label in
+            GuideSet(year: "1991", brand: label, cards: [GuideCard(number: "10", player: "SAME PLAYER")])
+        }))
+        for (imprint, label) in [("UPPER DECK", labels[0]), ("PRO SET", labels[1]), ("NBA HOOPS", labels[2]),
+                                 ("HOOPS", labels[2]), ("STAR COMPANY", labels[3]), ("SCORE", labels[5])] {
+            let text = "© 1991 " + imprint
+            let parsed = OnDeviceVisionEngine.parseCardText(lines: [text])
+            #expect(GuideMatcher.hasImprint(parsed.brand, in: GuideMatcher.words(text)))
+            let candidate = matcher.sportPlayer(year: "1991", maker: parsed.brand, number: "10", player: "SAME PLAYER")
+            #expect(candidate?.brand == label)
+            let result = matcher.match(sides: [[ReadLine("SAME PLAYER")], [
+                ReadLine("#10"), ReadLine("SAME PLAYER"), ReadLine("HEIGHT 6-0"), ReadLine(text)
+            ]])
+            #expect(result.candidates.first?.brand == label)
+            #expect(result.candidates.first?.evidence.maker == .agrees)
+        }
+        for line in ["NBA", "PRO", "UPPER", "ALL-STAR", "RYAN LEAF", "FINAL SCORE"] {
+            let result = matcher.match(sides: [[ReadLine("SAME PLAYER"), ReadLine(line)]])
+            #expect(result.candidates.first?.evidence.maker == .unknown)
+            #expect(result.readMaker.isEmpty)
+        }
+    }
+
     @Test("A numbered basketball heading can follow a cartoon above a short statistics table")
     func allStarReading() {
         let matcher = GuideMatcher(guide: OfflineGuide(version: "all-stars", sets: [

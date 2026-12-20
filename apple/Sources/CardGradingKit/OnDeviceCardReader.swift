@@ -363,8 +363,7 @@ public enum OnDeviceCardReader {
               GuideMatcher.words(proof.front) == GuideMatcher.words(proof.back),
               back.lines.contains(where: {
                   let words = GuideMatcher.words($0.text)
-                  return $0.text.contains(imprintYear) && (GuideMatcher.isOPC(GuideMatcher.words(reading.brand))
-                      ? GuideMatcher.isOPC(words) : words.contains(reading.brand.uppercased()))
+                  return $0.text.contains(imprintYear) && GuideMatcher.hasImprint(reading.brand, in: words)
               }),
               let candidate = matcher.sportPlayer(year: reading.year, maker: reading.brand,
                                                  number: reading.cardNumber, player: reading.player) else { return }

@@ -218,22 +218,23 @@ public struct GuideMatcher: Sendable {
 
         for (setIndex, set) in guide.sets.enumerated() {
             let maker = Self.publisher(set.brand)
+            let setId = set.id, twinId = set.twinId
+            let year = Int(set.year.trimmingCharacters(in: .whitespaces))
             if !maker.isEmpty { makers.insert(maker) }
             for (cardIndex, card) in set.cards.enumerated() {
                 let index = entries.count
                 let numberKey = GuideSet.numberKey(card.number)
                 let names = card.names
-                entries.append(Entry(
-                    set: setIndex, card: cardIndex, setId: set.id, twinId: set.twinId,
-                    year: Int(set.year.trimmingCharacters(in: .whitespaces)), maker: maker, numberKey: numberKey,
-                    isPerson: names.contains { Self.isPersonName(Self.words($0)) && !$0.contains(where: \.isNumber) }
-                ))
+                var isPerson = false
                 if !numberKey.isEmpty { byNumber[numberKey, default: []].append(index) }
                 for name in names {
                     let words = Self.words(name)
+                    let person = Self.isPersonName(words)
+                    let numbered = name.contains(where: \.isNumber)
+                    if person && !numbered { isPerson = true }
                     let key = words.joined()
                     if key.count >= 3, byName[key]?.last != index { byName[key, default: []].append(index) }
-                    if Self.isPersonName(words), let surname = Self.surname(of: words), surname.count >= 3,
+                    if person, let surname = Self.surname(of: words), surname.count >= 3,
                        bySurname[surname]?.last != index {
                         bySurname[surname, default: []].append(index)
                     }
@@ -246,7 +247,7 @@ public struct GuideMatcher: Sendable {
                         }
                     }
                     // a team's own card: "BALTIMORE ORIOLES", "ORIOLES TEAM"
-                    if !name.contains(":"), !name.contains(where: \.isNumber) {
+                    if !name.contains(":"), !numbered {
                         let club = words.filter { $0 != "TEAM" && $0 != "CARD" }
                         if let last = club.last, Self.clubs.contains(last), club.count <= 3,
                            teamCards[last]?.last != index {
@@ -254,6 +255,8 @@ public struct GuideMatcher: Sendable {
                         }
                     }
                 }
+                entries.append(Entry(set: setIndex, card: cardIndex, setId: setId, twinId: twinId,
+                                     year: year, maker: maker, numberKey: numberKey, isPerson: isPerson))
             }
         }
         self.entries = entries
@@ -322,7 +325,8 @@ public struct GuideMatcher: Sendable {
     ]
     private static let otherMakers: [String: String] = [
         "DONRUSS": "Donruss", "BOWMAN": "Bowman", "KELLOGG": "Kellogg's", "KELLOGGS": "Kellogg's",
-        "HOSTESS": "Hostess", "OPEECHEE": "O-Pee-Chee",
+        "HOSTESS": "Hostess", "OPEECHEE": "O-Pee-Chee", "UPPERDECK": "Upper Deck",
+        "PROSET": "Pro Set", "NBAHOOPS": "NBA Hoops", "PARKHURST": "Parkhurst",
     ]
     /// Letters of other alphabets that look like ours: the reader hands them out now and then
     /// ("ВОВ АРODAСА" in Cyrillic letters for BOB APODACA).
@@ -403,6 +407,20 @@ public struct GuideMatcher: Sendable {
         return nil
     }
 
+    /// A series mark is part of the identity. Never infer T or U from an unmarked number.
+    static func seriesNumber(_ text: String) -> String? {
+        let value = text.lowercased()
+        for prefix in ["u-", "u", "t", "cl"] where value.hasPrefix(prefix) {
+            let digits = value.dropFirst(prefix.count)
+            if (1...3).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                return (prefix == "u" ? "u-" : prefix) + digits
+            }
+        }
+        if let last = value.last, last == "t" || last == "u", (2...4).contains(value.count),
+           value.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }) { return value }
+        return nil
+    }
+
     /// A text that is nothing but a card number, such as "194", "#194" or "No. 12": the number. Else `nil`.
     /// (".191" is an average, not a card number.)
     static func loneNumber(_ text: String) -> String? {
@@ -412,7 +430,9 @@ public struct GuideMatcher: Sendable {
         if trimmed.uppercased().hasPrefix("NO") {
             trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: " .#"))
         }
-        if trimmed.count <= 6, trimmed.contains(where: \.isLetter) { return regionalNumber(trimmed) }
+        if trimmed.count <= 6, trimmed.contains(where: \.isLetter) {
+            return regionalNumber(trimmed) ?? seriesNumber(trimmed)
+        }
         guard (1 ... 3).contains(trimmed.count), trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
               let value = Int(trimmed), value > 0 else {
             return nil
@@ -565,11 +585,14 @@ public struct GuideMatcher: Sendable {
             if words.count <= 2, let last = words.last, Self.clubs.contains(last) { clubWords.append(last) }
 
             // the maker, and the years
-            if Self.isOPC(words) {
-                if makers.contains("OPEECHEE") { side.maker = "OPEECHEE" }
-                else { side.otherMaker = "O-Pee-Chee" }
+            if let imprint = Self.compoundMaker(words) {
+                if makers.contains(imprint) { side.maker = imprint }
+                else { side.otherMaker = Self.otherMakers[imprint] ?? imprint }
             }
             for word in words where side.maker != "OPEECHEE" {
+                // "All-Star", a player's surname (Ryan Leaf), and game scores are common on other cards.
+                if ["STAR", "LEAF", "SCORE"].contains(word),
+                   !isCopyright || words.contains("ALL") || words.contains("PLAYERS") { continue }
                 if word == "TCG" || word == "TOPPS" {
                     if makers.contains("TOPPS") || side.maker.isEmpty { side.maker = "TOPPS" }
                 } else if makers.contains(word), isCopyright || words.count <= 3 {
@@ -578,7 +601,6 @@ public struct GuideMatcher: Sendable {
                     side.otherMaker = other
                 }
             }
-            if words.joined(separator: " ").contains("UPPER DECK") { side.otherMaker = "Upper Deck" }
             let years = Self.years(in: text)
             if let latest = years.max() {
                 if isCopyright {
@@ -754,9 +776,24 @@ public struct GuideMatcher: Sendable {
             (words.contains("PEE") && (" " + words.joined(separator: " ") + " ").contains(" O PEE CHEE "))
     }
 
+    /// Shared by the guide index and OCR. "NBA", "PRO" and "UPPER" alone identify no publisher.
+    private static func compoundMaker(_ words: [String]) -> String? {
+        if isOPC(words) { return "OPEECHEE" }
+        let line = " " + words.joined(separator: " ") + " "
+        if words.contains("UPPERDECK") || line.contains(" UPPER DECK ") { return "UPPERDECK" }
+        if words.contains("PROSET") || line.contains(" PRO SET ") { return "PROSET" }
+        if words.contains("NBAHOOPS") || line.contains(" NBA HOOPS ") || words == ["HOOPS"] { return "NBAHOOPS" }
+        return nil
+    }
+
+    static func hasImprint(_ brand: String, in words: [String]) -> Bool {
+        if let maker = compoundMaker(Self.words(brand)) { return compoundMaker(words) == maker }
+        return words.contains(brand.uppercased())
+    }
+
     private static func publisher(_ brand: String) -> String {
         let tokens = words(brand)
-        return isOPC(tokens) ? "OPEECHEE" : tokens.first ?? ""
+        return compoundMaker(tokens) ?? tokens.first ?? ""
     }
 
     /// An independent front name, numbered player heading and publisher imprint
@@ -765,7 +802,7 @@ public struct GuideMatcher: Sendable {
         let name = Self.words(player)
         let publisher = Self.publisher(maker)
         guard Self.isPersonName(name), let printedYear = Int(year), !publisher.isEmpty,
-              [publisher.lowercased(), "opc"].contains(GuideSet.makerKey(maker)) else { return nil }
+              [publisher.lowercased(), "opc", "hoops"].contains(GuideSet.makerKey(maker)) else { return nil }
         let matches = (byNumber[GuideSet.numberKey(number)] ?? []).compactMap { index -> Entry? in
             let entry = entries[index]
             guard entry.year == printedYear, entry.maker == publisher, entry.isPerson else { return nil }
@@ -1030,7 +1067,7 @@ public struct GuideMatcher: Sendable {
             readName: read.map(\.nameLine).first { !$0.isEmpty } ?? "",
             readNumber: printed.count == 1 ? printed.first! : "",
             readYear: (copyrightYear ?? latestSeason.map { $0 + 1 }).map(String.init) ?? "",
-            readMaker: maker.isEmpty ? otherMaker : maker.capitalized, note: ""
+            readMaker: maker.isEmpty ? otherMaker : Self.otherMakers[maker] ?? maker.capitalized, note: ""
         )
         guard let top = candidates.first else {
             match.note = !otherMaker.isEmpty

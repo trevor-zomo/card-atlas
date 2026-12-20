@@ -170,7 +170,16 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         {year:"1981", brand:"O-PEE-CHEE HOCKEY", cards:[{number:"67", player:"HOCKEY PLAYER"}]},
       ];
       const prices = (term, selected) => browseGuide(lists, term, selected).rows.map(r => r.card.ungraded);
+      const updates = [
+        {year:"1984", brand:"FLEER", cards:[{number:"27", player:"BASE PLAYER"}]},
+        {year:"1984", brand:"FLEER UPDATE", cards:[{number:"U-27", player:"UPDATE PLAYER"}]},
+        {year:"1986", brand:"TOPPS", cards:[{number:"57A", player:"FIRST"}, {number:"57B", player:"SECOND"}]},
+        {year:"1986", brand:"FLEER", cards:[{number:"57", player:"BASE"}, {number:"57A", player:"OTHER"}]},
+      ];
       result.guide = {
+        updates:["#27", "#u27", "U-27"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
+        pairs:["#57", "second #57", "#57b", "#57 #58"].map(term =>
+          browseGuide(updates, term).rows.map(row => row.card.number)),
         titles:browseGuide(lists, "1979-80 hockey").rows.map(guideTitle),
         baseball:browseGuide(lists, "baseball").rows.map(guideTitle),
         both:prices("same #18"), issuer:prices("OPC same #18"), one:prices("#18", lists[2]),

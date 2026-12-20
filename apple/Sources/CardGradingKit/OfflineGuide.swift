@@ -97,9 +97,25 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     /// A printed 67W or MW67 is a specific regional card. Never infer a region from 67 alone.
     fileprivate func searchTerm(_ word: String) -> String {
+        if Self.makerKey(brand) == "fleerupdate", let number = GuideMatcher.seriesNumber(Self.numberKey(word)),
+           number.hasPrefix("u-") { return "#" + number }
         guard year == "1981", ["toppsbasketball", "toppshockey"].contains(Self.makerKey(brand)),
               let number = GuideMatcher.regionalNumber(Self.numberKey(word)) else { return word }
         return "#" + number
+    }
+
+    /// When a printed number is shared, the checklist may distinguish the cards as 57A and 57B.
+    /// Prefer an exact match and never infer a series or a region from a plain number.
+    fileprivate func numbered(_ number: String) -> [GuideCard] {
+        let numeric = number.allSatisfy(\.isNumber)
+        let a = number + "a", b = number + "b"
+        var exact: [GuideCard] = [], pair: [GuideCard] = []
+        for card in cards {
+            let key = Self.numberKey(card.number)
+            if key == number { exact.append(card) }
+            else if numeric && (key == a || key == b) { pair.append(card) }
+        }
+        return exact.isEmpty && Set(pair.map { Self.numberKey($0.number) }).count == 2 ? pair : exact
     }
     /// The other size of this set, as the id of that set; `nil` when it has none.
     public var twinId: String? { twin.isEmpty ? nil : GuideSet.id(year: year, brand: twin) }
@@ -170,10 +186,14 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
         return .cards(groups.compactMap { set, terms in
             if terms.isEmpty { return set }
             var result = set
-            result.cards = set.cards.filter { card in
-                terms.allSatisfy { term in
-                    if term.hasPrefix("#") { return GuideSet.numberKey(term) == GuideSet.numberKey(card.number) }
-                    return (card.number + " " + card.player).lowercased().contains(term)
+            let numbers = Set(terms.filter { $0.hasPrefix("#") }.map(GuideSet.numberKey))
+            guard numbers.count <= 1 else { return nil }
+            let names = terms.filter { !$0.hasPrefix("#") }
+            if let number = numbers.first { result.cards = set.numbered(number) }
+            if !names.isEmpty {
+                result.cards = result.cards.filter { card in
+                    let title = (card.number + " " + card.player).lowercased()
+                    return names.allSatisfy { title.contains($0) }
                 }
             }
             return result.cards.isEmpty ? nil : result

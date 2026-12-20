@@ -557,6 +557,37 @@ struct GuideMatcherTests {
 
 @Suite("OfflineGuide")
 struct OfflineGuideTests {
+    @Test("Search a duplicated printed number together or by its exact checklist suffix")
+    func sharedNumbers() {
+        let pair = GuideSet(year: "1986", brand: "TOPPS", cards: [card("57A", "FIRST PLAYER"), card("57B", "SECOND PLAYER")])
+        let normal = GuideSet(year: "1986", brand: "FLEER", cards: [card("57", "BASE"), card("57A", "OTHER")])
+        let guide = OfflineGuide(version: "paired", sets: [pair, normal])
+        #expect(guide.browse("#57", inSet: pair.id) == .cards([pair]))
+        var one = pair
+        one.cards = [pair.cards[1]]
+        #expect(guide.browse("second #57") == .cards([one]))
+        #expect(guide.browse("#57b") == .cards([one]))
+        var base = normal
+        base.cards = [normal.cards[0]]
+        #expect(guide.browse("#57", inSet: normal.id) == .cards([base]))
+        #expect(guide.browse("#57 #58") == .cards([]))
+    }
+
+    @Test("Traded and Update numbers keep their series mark")
+    func updateNumbers() {
+        let base = GuideSet(year: "1984", brand: "FLEER", cards: [card("27", "BASE PLAYER")])
+        let update = GuideSet(year: "1984", brand: "FLEER UPDATE", cards: [card("U-27", "UPDATE PLAYER")])
+        let guide = OfflineGuide(version: "updates", sets: [base, update])
+        #expect(guide.browse("#27") == .cards([base]))
+        #expect(guide.browse("#U27") == .cards([update]))
+        #expect(guide.browse("U-27", inSet: update.id) == .cards([update]))
+        #expect(GuideMatcher.loneNumber("U27") == "u-27")
+        #expect(GuideMatcher.loneNumber("#11T") == "11t")
+        #expect(GuideMatcher.loneNumber("No. T33") == "t33")
+        #expect(GuideMatcher.loneNumber("1B") == nil)
+        #expect(GuideMatcher.loneNumber("T1999") == nil)
+    }
+
     @Test("All checklists are searchable before collecting a card, with prices kept by issue")
     func browse() {
         let baseball = GuideSet(year: "1979", brand: "TOPPS", cards: [card("18", "OTHER PLAYER")])
