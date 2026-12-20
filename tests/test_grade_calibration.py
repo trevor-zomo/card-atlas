@@ -22,7 +22,8 @@ def card(i, **changes):
 def test_eligibility_is_deterministic_and_excludes_ambiguous_and_exposed_cards():
     rows = [card(1), card(2), card(3, card_number="02"), card(4, dpi="300"), card(5, brand="OTHER"),
             card(6, duplicate="rescan"), card(7, same_as="id6"), card(8, own_grade="8"), card(9, ai_grade="6"),
-            card(10, back_file=""), card(11, player="Checklist 15-57"), card(12), card(13), card(14, psa_grade="6")]
+            card(10, back_file=""), card(11, player="Checklist 15-57"), card(12), card(13), card(14, psa_grade="6"),
+            card(15, miscut="review"), card(16, miscut="marked"), card(17, second_look="review")]
     result = gc.candidates(rows, MATCH, {"id12"}, "pilot")
     assert {r["card_id"] for r in result} == {"id1", "id13"}
     assert result == gc.candidates(rows[::-1], MATCH, {"id12"}, "pilot")
@@ -54,6 +55,12 @@ def sample(tmp_path, monkeypatch):
 def freeze(tmp_path, rows, predict=None):
     return gc.freeze(tmp_path, rows, seed="test", per_level=1, limit=4, model="example",
                      predict=predict or (lambda f, b: answer(9 if f.stem == "f2" else 7)))
+
+
+def test_freeze_rejects_a_review_hold_before_any_prediction(sample, tmp_path):
+    sample[-1]["miscut"] = "review"
+    with pytest.raises(ValueError, match="ineligible"):
+        freeze(tmp_path, sample, predict=lambda *args: pytest.fail("submitted a held sample"))
 
 
 def test_selection_uses_combined_confidence_and_only_first_in_group(sample, tmp_path):

@@ -17,6 +17,7 @@ from card_grading import (
     capture,
     capture_quality,
     card_driver,
+    catalogue,
     duplicates,
     grader,
     identify,
@@ -341,8 +342,14 @@ class PipelineMixin:
         ``give_way`` is asked before every card whether to leave the rest for later.
         """
         total, graded, in_a_row = len(todo), 0, 0
-        pending: dict[str, tuple] = {}
+        # Rotating an image or swapping sides can replace a file without changing its name.
+        revisions = {row["card_id"]: grader.image_revision(self.library, row) for row in todo}
+        pending: dict[str, dict] = {}
         problems: list[str] = []
+
+        def still_current(row: dict | None) -> bool:
+            return (row is not None and grader.batch_eligible(row)
+                    and grader.image_revision(self.library, row) == revisions[row["card_id"]])
 
         def save() -> None:
             nonlocal graded
@@ -353,11 +360,10 @@ class PipelineMixin:
                 current = {row["card_id"]: row for row in rows}
                 same_grader = self.settings()[GRADER_URL] == state["url"]
                 accepted = 0
-                for key, (revision, result) in pending.items():
+                for key, result in pending.items():
                     row = current.get(key)
-                    if (not row or miscut.held(row) or not same_grader
-                            or grader.image_revision(self.library, row) != revision):
-                        problems.append(f"{key}: images or grader changed, discarded stale grade")
+                    if not same_grader or not still_current(row):
+                        problems.append(f"{key}: card, review status or grader changed, discarded stale grade")
                         continue
                     grader.apply_grade_to_row(row, result)
                     accepted += 1
@@ -368,22 +374,35 @@ class PipelineMixin:
 
         job.at(STEP_GRADE, 0, total)
         try:
-            for index, row in enumerate(todo, start=1):
+            for index, key in enumerate(revisions, start=1):
                 if job.stop.is_set() or give_way():
                     break
-                front = self.library / row["front_file"]
-                back = self.library / row["back_file"] if row.get("back_file") else None
+                # A scan or review can arrive during the previous prediction. Recheck just the
+                # queued card, then release the library lock before processing pixels or sending.
+                with self.lock:
+                    if self.settings()[GRADER_URL] != state["url"]:
+                        problems.append("The grader changed. Further requests were stopped.")
+                        break
+                    current = catalogue.get_card(self.library, key)
+                    if not still_current(current):
+                        problems.append(f"{key}: card or review status changed, skipped before grading")
+                        job.at(STEP_GRADE, index, total)
+                        continue
+                    front = self.library / current["front_file"]
+                    back = self.library / current["back_file"] if current.get("back_file") else None
                 try:
-                    revision = grader.image_revision(self.library, row)
                     result = grader.grade_for_model(
                         front, back if back is not None and back.is_file() else None, state)
-                    pending[row["card_id"]] = revision, result
+                    pending[key] = result
                     in_a_row = 0
+                except grader.ScanPreparationError as error:
+                    # A damaged file is a local failure. Leave it for a manual retry and
+                    # keep processing the other cards even after several bad scans.
+                    problems.append(f"{key}: {error}")
+                    self._gave_up[STEP_GRADE].add(key)
                 except grader.GraderError as error:
-                    problems.append(f"{row['card_id']}: {error}")
+                    problems.append(f"{key}: {error}")
                     in_a_row += 1
-                    if not front.is_file():   # nothing to grade it on: it does not wait for the grader again
-                        self._gave_up[STEP_GRADE].add(row["card_id"])
                 job.at(STEP_GRADE, index, total)
                 if len(pending) >= GRADE_SAVE_EVERY:
                     save()
@@ -856,8 +875,7 @@ class PipelineMixin:
             scoped = [row for row in rows
                       if (batch is None or row["batch"] == batch)
                       and (wanted_ids is None or row["card_id"] in wanted_ids)
-                      and duplicates.original(row) and not miscut.held(row)
-                      and row.get("front_file") and (self.library / row["front_file"]).is_file()]
+                      and grader.batch_eligible(row) and (self.library / row["front_file"]).is_file()]
             todo = (
                 scoped
                 if (redo or wanted_ids is not None)

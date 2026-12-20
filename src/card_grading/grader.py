@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import prices, rgb
+from card_grading import duplicates, miscut, prices, rgb
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
@@ -32,6 +32,15 @@ DEFAULT_TIMEOUT = 15.0
 
 class GraderError(Exception):
     """A scan could not be prepared, the grader was unreachable or its answer was invalid."""
+
+
+class ScanPreparationError(GraderError):
+    """A local image failed before a request could reach the model."""
+
+
+def batch_eligible(row: dict) -> bool:
+    """Keep miscuts, unresolved second looks and repeat scans out of standard grading batches."""
+    return bool(row.get("front_file")) and duplicates.original(row) and not miscut.held(row)
 
 
 def _endpoint_url(base_url: str, suffix: str) -> str:
@@ -57,7 +66,7 @@ def _aligned_scan(path: Path) -> Iterator[Image.Image]:
             image = ImageOps.exif_transpose(raw) if raw.getexif().get(274, 1) != 1 else raw
             yield grading_view(image if image.mode == "RGB" else image.convert("RGB"))
     except (OSError, ValueError, Image.DecompressionBombError, cv2.error) as exc:
-        raise GraderError(f"Could not prepare scan image {path.name}: {exc}") from exc
+        raise ScanPreparationError(f"Could not prepare scan image {path.name}: {exc}") from exc
 
 
 def _encode_side(path: Path, max_side: int = MAX_SEND_SIDE) -> str:
@@ -122,7 +131,7 @@ def image_revision(library: Path, row: dict) -> tuple:
 def _release_jpeg(pixels: np.ndarray) -> str:
     ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 93])
     if not ok:
-        raise GraderError("Could not encode a grade view")
+        raise ScanPreparationError("Could not encode a grade view")
     return base64.b64encode(image).decode("ascii")
 
 
@@ -180,7 +189,7 @@ def grade_card_images(
 def prepare_grade_images(front_path: Path, back_path: Path | None = None, *, release_views: bool = False) -> dict:
     """Build the exact grader request locally, without contacting a service or modifying either scan."""
     if not front_path.is_file():
-        raise GraderError(f"Front scan missing: {front_path}")
+        raise ScanPreparationError(f"Front scan missing: {front_path}")
     back = back_path if back_path is not None and back_path.is_file() else None
     if release_views:
         return _release_views(front_path, back)

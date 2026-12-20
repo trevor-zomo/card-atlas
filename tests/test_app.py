@@ -2595,7 +2595,7 @@ def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
         state.close()
 
 
-@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader"])
+@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader", "miscut", "rescan"])
 def test_background_grader_discards_late_changes(library, monkeypatch, change):
     state = app.CardApp(library)
     key = "box01-0002"
@@ -2609,6 +2609,11 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
             make_card((1, 2, 3)).save(library / row["back_file"])
         elif change == "delete":
             state.delete_card(key)
+        elif change in ("miscut", "rescan"):
+            columns, rows = app.read_catalogue(library)
+            edited = next(r for r in rows if r["card_id"] == key)
+            edited.update({"miscut": "marked"} if change == "miscut" else {"duplicate": "rescan"})
+            app.write_catalogue(library, columns, rows)
         else:
             monkeypatch.setattr(state, "settings", lambda: {app.GRADER_URL: "http://127.0.0.1:1"})
         return {"grade": 9, "expected_grade": 9.0, "probs": {str(i): float(i == 9) for i in range(1, 11)}}
@@ -2618,6 +2623,66 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
         count, problems = state._grade_cards(app.Job("grade", False), [row], requested)
         assert count == 0 and len(problems) == 1 and "discarded stale grade" in problems[0]
         assert not any(r.get("ai_grade") for r in app.read_catalogue(library)[1])
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("change", ["miscut", "second_look", "swap", "grader"])
+def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, change):
+    state = app.CardApp(library)
+    _, rows = app.read_catalogue(library)
+    requested = {"url": state.settings()[app.GRADER_URL]}
+    sent = []
+
+    def grade(front, *args, **kwargs):
+        sent.append(front)
+        if len(sent) == 1:
+            if change == "swap":
+                state.swap_card(rows[1]["card_id"])
+            elif change == "grader":
+                app.save_settings(library, {app.GRADER_URL: "http://127.0.0.1:1"})
+            else:
+                columns, edited = app.read_catalogue(library)
+                edited[1][change] = "review"
+                app.write_catalogue(library, columns, edited)
+        return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "grade_card_images", grade)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), rows, requested)
+        expected = [rows[0]] if change == "grader" else [rows[0], rows[2]]
+        assert sent == [library / row["front_file"] for row in expected]
+        assert count == (0 if change == "grader" else 2) and problems
+        assert not app.read_catalogue(library)[1][1].get("ai_grade")
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_only_model_failures_stop_a_grading_batch(library, monkeypatch, damaged):
+    capture.import_folder(library.parent / "scans", library, "box02")
+    _, rows = app.read_catalogue(library)
+    state = app.CardApp(library)
+    requested = {"url": state.settings()[app.GRADER_URL]}
+    sent = []
+    if damaged:
+        for row in rows[:3]:
+            (library / row["back_file"]).write_bytes(b"corrupt image")
+
+    def request(url, payload, timeout):
+        sent.append(set(payload))
+        if not damaged:
+            raise grader.GraderError("inference failed")
+        return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "_request_grade", request)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), rows, requested)
+        assert sent == [{"front_b64", "back_b64"}] * 3
+        assert count == (3 if damaged else 0)
+        assert ("left for later" in problems[-1]) is not damaged
+        waiting = state.waiting(app.read_catalogue(library)[1])[app.STEP_GRADE]
+        assert len(waiting) == (0 if damaged else 6)
     finally:
         state.close()
 

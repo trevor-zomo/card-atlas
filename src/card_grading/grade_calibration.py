@@ -53,7 +53,7 @@ def candidates(rows: list[dict], match: dict, excluded: set[str], seed: str) -> 
     pool = [
         r for r in rows if all(r[k] == v for k, v in match.items())
         and r["status"] == "ok" and r["card_id"] and r["card_id"] not in excluded
-        and r["front_file"] and r["back_file"] and r["position"].isdigit() and r["player"].strip()
+        and grader.batch_eligible(r) and r["back_file"] and r["position"].isdigit() and r["player"].strip()
         and not r["player"].strip().upper().startswith("CHECKLIST")
         and r["card_number"].isdigit() and copies[design(r)] == 1
         and not any(r.get(k) for k in ("duplicate", "same_as", "own_grade", "psa_grade", "ai_grade"))
@@ -77,6 +77,8 @@ def freeze(library: Path, pool: list[dict], *, seed: str, per_level: int, limit:
     """Take the first N in each *combined* confidence group. Never fall back to a scan ceiling."""
     if not model or per_level < 1 or min(limit, len(pool)) < per_level * len(LEVELS):
         raise ValueError("Need a named model and enough candidates for all three groups")
+    if any(not grader.batch_eligible(row) for row in pool[:limit]):
+        raise ValueError("Calibration includes a card that is ineligible for standard grading")
     selected, counts, seen = [], Counter(), set()
     for n, row in enumerate(pool[:limit], 1):
         front, back = (_image(library, row[f"{side}_file"]) for side in ("front", "back"))

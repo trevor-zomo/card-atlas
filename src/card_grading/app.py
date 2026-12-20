@@ -408,8 +408,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
-            STEP_GRADE: [row for row in rows if row.get("front_file")
-                         and duplicates.original(row) and not miscut.held(row)
+            STEP_GRADE: [row for row in rows if grader.batch_eligible(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }
