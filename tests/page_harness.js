@@ -165,6 +165,9 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
           {number:"180", player:"SAME PLAYER"}]},
         {year:"1980", brand:"TOPPS BASKETBALL", cards:[{number:"34-174-139", player:"THREE PLAYERS"}]},
         {year:"1981", brand:"TOPPS BASKETBALL", cards:[{number:"M67", player:"MIDWEST PLAYER"}]},
+        {year:"1981", brand:"TOPPS HOCKEY", cards:[{number:"W67", player:"WEST PLAYER"}]},
+        {year:"1981", brand:"TOPPS", cards:[{number:"67W", player:"BASEBALL PLAYER"}]},
+        {year:"1981", brand:"O-PEE-CHEE HOCKEY", cards:[{number:"67", player:"HOCKEY PLAYER"}]},
       ];
       const prices = (term, selected) => browseGuide(lists, term, selected).rows.map(r => r.card.ungraded);
       result.guide = {
@@ -173,7 +176,10 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         both:prices("same #18"), issuer:prices("OPC same #18"), one:prices("#18", lists[2]),
         panel:browseGuide(lists, "basketball #34-174-139").rows[0].card.number,
         region:browseGuide(lists, "#m67").rows[0].card.number,
-        ambiguous:prices("#67").length, partial:prices("#34").length,
+        aliases:["MW67", "#67MW", "hockey #67-W", "#67W", "#W67"].map(term =>
+          browseGuide(lists, term).rows.map(row => row.card.number)),
+        ambiguous:prices("1981 Topps #67").length, partial:prices("#34").length,
+        plain:browseGuide(lists, "1981 hockey #67").rows.map(r => r.set.brand),
       };
       state.cards = Array.from({length:52}, (_, i) => ({...state.cards[0], card_id:"item-" + i,
         batch:"box", card_number:String(i), set_aside:"test", kept_apart:"", duplicate:"", same_as:"",

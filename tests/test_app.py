@@ -1087,9 +1087,11 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
     assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
     assert result["guide"] == {
         "titles": ["1979–80 O-Pee-Chee Hockey", "1979–80 Topps Hockey"],
-        "baseball": ["1979 Topps Baseball"],
+        "baseball": ["1979 Topps Baseball", "1981 Topps Baseball"],
         "both": ["1.99", "3.25"], "issuer": ["1.99"], "one": ["3.25"],
         "panel": "34-174-139", "region": "M67", "ambiguous": 0, "partial": 0,
+        "aliases": [["M67"], ["M67"], ["W67"], ["W67", "67W"], ["W67"]],
+        "plain": ["O-PEE-CHEE HOCKEY"],
     }
     assert result["first"] == [48, 52, False] and result["more"] == [52, 52, True]
     assert result["last"] == ["item-51"]

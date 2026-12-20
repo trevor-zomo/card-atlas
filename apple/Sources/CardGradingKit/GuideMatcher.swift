@@ -389,7 +389,7 @@ public struct GuideMatcher: Sendable {
     }
 
     /// Keep the region on 1981 Topps numbers. E67, M67 and W67 name different cards.
-    private static func regionalNumber(_ text: String) -> String? {
+    static func regionalNumber(_ text: String) -> String? {
         let tag = text.lowercased().filter { $0 != " " && $0 != "-" }.replacingOccurrences(of: "mw", with: "m")
         for region in ["e", "m", "w"] {
             let digits: Substring

@@ -83,11 +83,20 @@ function guideTitle(set) {
   return setTitle({...set, year}) + sport;
 }
 
+function guideTerm(set, word) {
+  if (set.year !== "1981" || !["toppsbasketball", "toppshockey"].includes(makerKey(set.brand))) return word;
+  const match = word.replaceAll("-", "").replace("mw", "m").match(/^#?(?:([emw])(\d{2,3})|(\d{2,3})([emw]))$/);
+  if (!match) return word;
+  const region = match[1] || match[4], number = Number(match[2] || match[3]);
+  return number >= 67 && number <= (region === "m" ? 110 : 132) ? "#" + region + number : word;
+}
+
 function browseGuide(sets, search, selected = null) {
   const words = search.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
   const groups = (selected ? [selected] : sets).map(set => {
     const key = makerKey(guideTitle(set)) + (makerKey(set.brand).startsWith("opeechee") ? "opc" : "");
-    const terms = words.filter(word => selected || word.startsWith("#") || !key.includes(makerKey(word)));
+    const terms = words.filter(word => selected || word.startsWith("#") || !key.includes(makerKey(word)))
+      .map(word => guideTerm(set, word));
     return {set, terms};
   });
   // A year, sport or maker opens the set index. A player or printed number searches across it.

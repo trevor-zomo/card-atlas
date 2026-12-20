@@ -94,6 +94,13 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
         return GuideMatcher.sports.contains(where: { label.hasSuffix(" " + $0) }) || label.hasSuffix(" BASEBALL")
             ? title : title + " Baseball"
     }
+
+    /// A printed 67W or MW67 is a specific regional card. Never infer a region from 67 alone.
+    fileprivate func searchTerm(_ word: String) -> String {
+        guard year == "1981", ["toppsbasketball", "toppshockey"].contains(Self.makerKey(brand)),
+              let number = GuideMatcher.regionalNumber(Self.numberKey(word)) else { return word }
+        return "#" + number
+    }
     /// The other size of this set, as the id of that set; `nil` when it has none.
     public var twinId: String? { twin.isEmpty ? nil : GuideSet.id(year: year, brand: twin) }
 
@@ -153,6 +160,7 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
             let alias = GuideSet.makerKey(set.brand).hasPrefix("opeechee") ? "opc" : ""
             let key = GuideSet.makerKey(set.checklistTitle) + alias
             let terms = words.filter { selected != nil || $0.hasPrefix("#") || !key.contains(GuideSet.makerKey($0)) }
+                .map(set.searchTerm)
             return (set, terms)
         }
         if selected == nil {
