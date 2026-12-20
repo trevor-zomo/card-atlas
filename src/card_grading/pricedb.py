@@ -77,8 +77,10 @@ GRADE9_MIN_LINES = 30
 #   Graig Nettles [Craig on Back] #87
 #   Fernando Valenzuela #140 [RC]
 #   1978 Rookie Pitchers #703 /8 [RC]
+#   Three players #34-174-139 (intact 1980 Topps basketball panel, in printed order)
 LIST_LINE = re.compile(
-    r"(?P<name>[^\[]+?)\s*(?P<before>(?:\[[^\]]*\]\s*)*)#(?P<number>[A-Za-z]{0,3}-?\d+[A-Za-z]?)"
+    r"(?P<name>[^\[]+?)\s*(?P<before>(?:\[[^\]]*\]\s*)*)#"
+    r"(?P<number>[A-Za-z]{0,3}-?\d+(?:[A-Za-z]|[Mm][Ww])?|\d{1,3}-\d{1,3}-\d{1,3})"
     r"(?:\s*/\d+)?\s*(?P<after>(?:\[[^\]]*\]\s*)*)$"
 )
 
@@ -100,9 +102,14 @@ CSV_PRICE_ALIASES: dict[str, tuple[str, ...]] = {
     "price_psa10": ("manual-only-price", "psa-10-price", "grade-10-price", "psa 10", "price_psa10"),
 }
 
-# Non-baseball categories to skip when importing a full multi-category PriceCharting CSV dump
+QUALIFIED_SPORTS = ("football", "basketball", "hockey")
+SPORTS = ("baseball", *QUALIFIED_SPORTS)
+_SPORT_LABEL = re.compile(r"\b(" + "|".join(SPORTS) + r")\b(?:\s+cards?\b)?", re.I)
+_SEASON = re.compile(r"\b((?:18|19|20)\d\d)(?:[-–/](\d\d(?:\d\d)?))?\b")
+
+# Other categories to skip when importing a full multi-category PriceCharting CSV dump
 _OTHER_CATEGORIES = (
-    "basketball", "football", "hockey", "soccer", "racing", "golf", "wrestling", "ufc", "mma",
+    "soccer", "racing", "golf", "wrestling", "ufc", "mma",
     "pokemon", "magic", "yugioh", "yu-gi-oh", "lorcana", "one piece", "digimon", "flesh and blood",
     "comic", "funko", "video game", "nintendo", "playstation", "xbox", "sega", "atari", "gameboy",
 )
@@ -163,13 +170,38 @@ class PriceDbError(Exception):
     """The price database could not be read, synced, or updated."""
 
 
+_REGIONAL_TOPPS = {"toppsbasketball": 110, "toppshockey": 132}
+
+
+def set_number(year: str, brand_key: str, number: str, variation: str = "") -> str:
+    """Keep regional letters even when a 1981 Topps guide prints them after the number."""
+    if year == "1981" and brand_key in _REGIONAL_TOPPS:
+        printed = number.upper().replace("MW", "M")
+        if printed.isdigit() and variation in {"EAST", "WEST", "MIDWEST", "MID-WEST"}:
+            printed = variation[0] + printed
+        match = re.fullmatch(r"([EMW])[- ]?(\d{2,3})|(\d{2,3})[- ]?([EMW])", printed)
+        if match:
+            region, digits = match[1] or match[4], match[2] or match[3]
+            if (brand_key == "toppsbasketball" or region != "M") and 67 <= int(digits) <= _REGIONAL_TOPPS[brand_key]:
+                return region + digits
+    return number
+
+
+def import_number(year: str, brand_key: str, card: dict) -> str:
+    """Stop before replacing a guide if regional cards would collapse onto one number."""
+    number = set_number(year, brand_key, card["card_number"], card["variation"])
+    if (year == "1981" and brand_key in _REGIONAL_TOPPS and number.isdigit()
+            and 67 <= int(number) <= _REGIONAL_TOPPS[brand_key]):
+        raise PriceDbError(f"1981 Topps #{number} needs its region, for example E{number} or W{number}")
+    return number
+
+
 def card_key(row: dict) -> tuple[str, str, str]:
     """Normalized ``(year, brand_key, number_key)`` lookup key for a card."""
-    return (
-        (row.get("year") or "").strip(),
-        "".join(re.findall(r"[a-z0-9]+", (row.get("brand") or "").lower())),
-        (row.get("card_number") or "").strip().lstrip("#").lower(),
-    )
+    year = (row.get("year") or "").strip()
+    maker = "".join(re.findall(r"[a-z0-9]+", (row.get("brand") or "").lower()))
+    number = (row.get("card_number") or "").strip().lstrip("#")
+    return year, maker, set_number(year, maker, number).lower()
 
 
 def parse_amount(text: str, allow_zero: bool = True) -> str:
@@ -224,11 +256,23 @@ def parse_product_name(title: str) -> dict | None:
     }
 
 
-def football_brand(brand: str) -> str:
-    """Keep the maker first for OCR and keep the bare maker key for existing baseball sets."""
-    name = re.sub(r"\bfootball(?:\s+cards?)?\b", " ", brand, flags=re.IGNORECASE)
-    name = " ".join(name.split()).strip(" -/").upper()
-    return f"{name} FOOTBALL" if name else ""
+def season_year(season: str) -> str:
+    """Index a split season by its start year. Refuse unrelated year ranges."""
+    match = _SEASON.fullmatch(season.strip())
+    if not match:
+        return ""
+    start, end = match.groups()
+    return start if not end or str(int(start) + 1).endswith(end) else ""
+
+
+def sport_brand(brand: str, sport: str) -> str:
+    """Keep the maker first for OCR and the bare maker for existing baseball sets."""
+    if any(label.lower() != sport for label in _SPORT_LABEL.findall(brand)):
+        return ""
+    name = " ".join(_SPORT_LABEL.sub(" ", brand).split()).strip(" -/").upper()
+    if sport == "hockey" and re.sub(r"[^A-Z]", "", name) in {"OPC", "OPEECHEE"}:
+        name = "O-PEE-CHEE"
+    return f"{name} {sport.upper()}" if name and sport != "baseball" else name
 
 
 def parse_console_name(console_name: str, genre: str = "", sport: str = "baseball") -> tuple[str, str] | None:
@@ -248,13 +292,18 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
     genre_lower = genre.strip().lower()
     sport_lower = (sport or "").strip().lower()
 
+    labels = {s.lower() for s in _SPORT_LABEL.findall(f"{raw} {genre}")}
+    if len(labels) > 1:
+        return None
     if sport_lower and sport_lower != "all":
+        if labels and sport_lower not in labels:
+            return None
         if genre_lower:
             if sport_lower not in genre_lower and not (
                 "sports" in genre_lower and sport_lower in lower
             ):
                 return None
-        for other in ("baseball", *_OTHER_CATEGORIES):
+        for other in _OTHER_CATEGORIES:
             if other != sport_lower and re.search(rf"\b{re.escape(other)}\b", lower):
                 return None
 
@@ -262,16 +311,15 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
     cleaned = re.sub(r"^(?:baseball|sports)\s+cards?\s+", "", raw, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+(?:baseball|sports)(?:\s+cards?)?$", "", cleaned, flags=re.IGNORECASE).strip()
 
-    year_match = re.search(r"\b((?:18|19|20)\d\d)\b", cleaned)
-    if not year_match:
+    year_match = _SEASON.search(cleaned)
+    if not year_match or not (year := season_year(year_match[0])):
         return None
-    year = year_match.group(1)
-    # Remove the matched year (and any trailing "-YY" range like "1981-82" only if not a standalone year)
     before = cleaned[:year_match.start()].strip(" -/")
     after = cleaned[year_match.end():].strip(" -/")
     brand = " ".join(part for part in (before, after) if part).upper()
-    if sport_lower == "football" or re.search(r"\bfootball\b", f"{lower} {genre_lower}"):
-        brand = football_brand(brand)
+    category = next(iter(labels), sport_lower)
+    if category in SPORTS:
+        brand = sport_brand(brand, category)
     if not brand:
         return None
     return year, brand
@@ -893,14 +941,20 @@ def import_pricecharting_csv(
     table for every imported set, replacing existing entries for those sets while keeping
     other sets untouched.
     """
+    override_year = season_year(year) if year else ""
+    if year and not override_year:
+        raise PriceDbError("Supply a year or consecutive season, for example 1979 or 1979-80")
+    override_brand = (brand or "").strip().upper()
+    category = (sport or "").strip().lower()
+    if category in ("", "all") and (label := _SPORT_LABEL.search(override_brand)):
+        category = label[1].lower()
+    if override_brand and category in SPORTS:
+        override_brand = sport_brand(override_brand, category)
+        if not override_brand:
+            raise PriceDbError("Supply a maker that matches the selected sport")
     stream, default_label = _open_csv_source(source)
     as_of = as_of or datetime.date.today().isoformat()
     label = source_label.strip() or f"SportsCardsPro CSV ({default_label})"
-    override_year = (year or "").strip()
-    override_brand = (brand or "").strip().upper()
-    if override_brand and ((sport or "").strip().lower() == "football"
-                           or re.search(r"\bFOOTBALL\b", override_brand)):
-        override_brand = football_brand(override_brand)
 
     sets_guide: dict[tuple[str, str], list[dict]] = {}
     sets_names: dict[tuple[str, str], dict[str, list[str]]] = {}
@@ -967,6 +1021,7 @@ def import_pricecharting_csv(
                     psa10 = ""
 
                 set_key = (row_year, card_key({"brand": row_brand})[1])
+                parsed_card["card_number"] = import_number(*set_key, parsed_card)
                 sets_display_brand[set_key] = row_brand
 
                 known = sets_names.setdefault(set_key, {}).setdefault(parsed_card["card_number"], [])
@@ -1163,16 +1218,18 @@ def is_api_match(row: dict, product: dict) -> bool:
     set_words = [w.lower() for w in _words(set_name)]
     year = (row.get("year") or "").strip()
     brand_words = [w.lower() for w in _words(row.get("brand") or "")]
+    if any(s in set_words and s not in brand_words for s in QUALIFIED_SPORTS):
+        return False
     if not year or year not in set_words or not brand_words or not all(w in set_words for w in brand_words):
         return False
     # Prevent standard cards from matching Mini sets (and vice versa)
     wants_mini = "mini" in brand_words or (row.get("card_size") or "").strip().lower() == "mini"
     if wants_mini != ("mini" in set_words):
         return False
-    number = (row.get("card_number") or "").strip().lstrip("#").lower()
+    _, maker, number = card_key(row)
     if number:
-        found_numbers = [n.lower() for n in re.findall(r"#\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?)", name)]
-        if number not in found_numbers:
+        parsed = parse_product_name(name)
+        if not parsed or number != set_number(year, maker, parsed["card_number"], parsed["variation"]).lower():
             return False
     player = (row.get("player") or "").strip()
     if player:

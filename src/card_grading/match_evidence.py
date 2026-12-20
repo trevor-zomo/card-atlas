@@ -73,7 +73,7 @@ def apply_device(library: Path, row: dict, proof: dict, note: str) -> str:
     row.update(read_front=proof["front"], read_back=proof["back"], read_number=proof["number"],
                read_warning=proof["warning"], read_size="")
     if not proof["twin"]:
-        if identify.paired_name(row) and (brand := sets.football_match(row, sets.load_checklist(library))):
+        if identify.paired_name(row) and (brand := sets.sport_match(row, sets.load_checklist(library))):
             row["brand"] = brand
         return note
     row["read_warning"] = row["read_warning"] or "The same checklist comes in two sizes. Check the card size."

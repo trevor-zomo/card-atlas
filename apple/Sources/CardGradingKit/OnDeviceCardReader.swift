@@ -278,7 +278,7 @@ public enum OnDeviceCardReader {
                 guard let source = isFront ? frontOut.uprightImage : image else { return [] }
                 return readDetail(source, region: region, scale: scale, gray: gray)
             }
-            confirmFootballHeading(&reading, back: backOut.result, matcher: matcher, imprintYear: initialYear)
+            confirmSportHeading(&reading, back: backOut.result, matcher: matcher, imprintYear: initialYear)
         }
         return reading
     }
@@ -355,17 +355,19 @@ public enum OnDeviceCardReader {
 
     /// A crop can restore a missing digit or correct the imprint. Only trust the
     /// corrected fields after the two face names and the numbered heading agree.
-    private static func confirmFootballHeading(_ reading: inout DeviceCardReading, back: SideOCRResult,
-                                               matcher: GuideMatcher?, imprintYear: String) {
+    private static func confirmSportHeading(_ reading: inout DeviceCardReading, back: SideOCRResult,
+                                            matcher: GuideMatcher?, imprintYear: String) {
         guard let matcher, reading.confidence == .ocrOnly, let proof = reading.evidence,
               let heading = playerHeading(back: back.lines, frontName: proof.front),
               heading.name == reading.player, proof.back == heading.name, proof.number == reading.cardNumber,
               GuideMatcher.words(proof.front) == GuideMatcher.words(proof.back),
               back.lines.contains(where: {
-                  $0.text.contains(imprintYear) && GuideMatcher.words($0.text).contains(reading.brand.uppercased())
+                  let words = GuideMatcher.words($0.text)
+                  return $0.text.contains(imprintYear) && (GuideMatcher.isOPC(GuideMatcher.words(reading.brand))
+                      ? GuideMatcher.isOPC(words) : words.contains(reading.brand.uppercased()))
               }),
-              let candidate = matcher.footballPlayer(year: reading.year, maker: reading.brand,
-                                                    number: reading.cardNumber, player: reading.player) else { return }
+              let candidate = matcher.sportPlayer(year: reading.year, maker: reading.brand,
+                                                 number: reading.cardNumber, player: reading.player) else { return }
         reading.brand = candidate.brand
         reading.confidence = .sure
         reading.identifyNote = ""
@@ -433,12 +435,12 @@ public enum OnDeviceCardReader {
                 reading.evidence = proof
                 return reading
             }
-            // Baseball and football issues can share maker, year and number.
+            // Several sports can share maker, year and number.
             // When both sides name a player, a team or checklist at that
             // number in another set is not evidence of the player's identity.
             let proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
             if let heading, let top = matched.candidates.first {
-                let verifyPrint = top.brand.uppercased().hasSuffix(" FOOTBALL")
+                let verifyPrint = GuideMatcher.sports.contains(where: { top.brand.uppercased().hasSuffix(" " + $0) })
                     && (frontParsed.player != heading.name || proof.number.isEmpty || proof.front.isEmpty || proof.back.isEmpty)
                 if verifyPrint || top.card.number != heading.number
                     || !top.card.names.contains(where: { sameName($0, heading.name) }) {
@@ -509,7 +511,7 @@ public enum OnDeviceCardReader {
         if let heading {
             reading.evidence = FaceEvidence(front: frontParsed.player, back: heading.name,
                                             number: heading.number, warning: reading.identifyNote)
-            confirmFootballHeading(&reading, back: back, matcher: matcher, imprintYear: year)
+            confirmSportHeading(&reading, back: back, matcher: matcher, imprintYear: year)
         } else if let matcher, let match = guideMatch, !match.candidates.isEmpty {
             var proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: match)
             if proof.front.isEmpty { proof.front = frontParsed.player }
@@ -542,11 +544,11 @@ public enum OnDeviceCardReader {
         guard numbers.count == 1, let number = numbers.first else { return nil }
         for line in header {
             let text = line.text.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            let suffix = #"(?:\s*[•·–—-]\s*[A-Z]{1,3}|\s+(?:QB|RB|FB|WR|TE|OT|OG|C|DE|DT|LB|CB|S|K|P))$"#
+            let suffix = #"(?:\s*[•·–—-]\s*[A-Z]{1,3}|\s+(?:QB|RB|FB|WR|TE|OT|OG|C|DE|DT|LB|CB|S|K|P|PG|SG|SF|PF|F|G|D|LW|RW))$"#
             guard let range = text.range(of: suffix, options: .regularExpression) else { continue }
             let name = String(text[..<range.lowerBound])
             if !name.contains(where: \.isNumber), GuideMatcher.isPersonName(GuideMatcher.words(name)) {
-                return (name, number)
+                return (name, number.uppercased())
             }
         }
         return nil
@@ -593,9 +595,8 @@ public enum OnDeviceCardReader {
         "CARDINALS", "BRAVES", "PHILLIES", "ASTROS", "PIRATES", "REDS", "TIGERS", "ORIOLES",
         "ATHLETICS", "ROYALS", "TWINS", "BREWERS", "ANGELS", "PADRES", "MARINERS", "RANGERS",
         "EXPOS", "INDIANS", "GUARDIANS", "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
-        "SENATORS", "PILOTS", "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT",
-        "PISTONS",
-    ] + GuideMatcher.footballClubs
+        "SENATORS", "PILOTS",
+    ] + GuideMatcher.otherClubs
 
     private static let positionLabels: [(token: String, label: String)] = [
         ("DESIGNATED HITTER", "Designated Hitter"),
@@ -614,6 +615,9 @@ public enum OnDeviceCardReader {
         ("TACKLE", "Tackle"), ("CENTER", "Center"),
         ("POINT GUARD", "Point Guard"), ("SHOOTING GUARD", "Shooting Guard"),
         ("SMALL FORWARD", "Small Forward"), ("POWER FORWARD", "Power Forward"),
+        ("FORWARD", "Forward"), ("GUARD", "Guard"),
+        ("LEFT WING", "Left Wing"), ("RIGHT WING", "Right Wing"), ("DEFENSEMAN", "Defenseman"),
+        ("DEFENCEMAN", "Defenseman"), ("GOALIE", "Goalie"), ("GOALTENDER", "Goaltender"),
     ]
 
     private static func extractTeam(from frontLines: [String], backLines: [String]) -> String {

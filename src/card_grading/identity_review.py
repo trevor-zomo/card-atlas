@@ -375,7 +375,7 @@ def _record(app, row: dict, reading: dict, source: str, suggestions: list | None
     if size == "conflict":
         fields["read_warning"] = SIZE_WARNING
     elif identify.paired_name(fields):
-        if brand := sets.football_match(row | fields, sets.load_checklist(app.library)):
+        if brand := sets.sport_match(row | fields, sets.load_checklist(app.library)):
             fields["brand"] = brand
     if suggestions is None:
         suggestions = _reader_suggestions(app, fields, size)

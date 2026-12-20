@@ -217,7 +217,7 @@ public struct GuideMatcher: Sendable {
         var makers: Set<String> = []
 
         for (setIndex, set) in guide.sets.enumerated() {
-            let maker = Self.words(set.brand).first ?? ""
+            let maker = Self.publisher(set.brand)
             if !maker.isEmpty { makers.insert(maker) }
             for (cardIndex, card) in set.cards.enumerated() {
                 let index = entries.count
@@ -292,13 +292,20 @@ public struct GuideMatcher: Sendable {
     ]
     // A team heading can be an exact match to another year's team card.
     // Keep it out of the independent player names used to detect a swapped back.
-    static let footballClubs = [
+    static let otherClubs = [
         "BEARS", "BENGALS", "BILLS", "BRONCOS", "BROWNS", "BUCCANEERS", "CARDINALS", "CHARGERS",
         "CHIEFS", "COLTS", "COWBOYS", "DOLPHINS", "EAGLES", "FALCONS", "49ERS", "GIANTS", "JETS",
         "LIONS", "OILERS", "PACKERS", "PATRIOTS", "RAIDERS", "RAMS", "REDSKINS", "SAINTS", "SEAHAWKS",
         "STEELERS", "VIKINGS",
+        "76ERS", "BRAVES", "BUCKS", "BULLS", "BULLETS", "CAVALIERS", "CELTICS", "CLIPPERS", "COLONELS",
+        "HAWKS", "HEAT", "JAZZ", "KINGS", "KNICKS", "LAKERS", "NETS", "NUGGETS", "PACERS", "PISTONS",
+        "ROCKETS", "SPURS", "SUNS", "SUPERSONICS", "TRAIL BLAZERS", "WARRIORS",
+        "BLACKHAWKS", "BLACK HAWKS", "BLUES", "BRUINS", "CANADIENS", "CANUCKS", "CAPITALS", "FLAMES",
+        "FLYERS", "ISLANDERS", "MAPLE LEAFS", "NORDIQUES", "NORTH STARS", "PENGUINS", "RED WINGS",
+        "ROCKIES", "SABRES", "SEALS", "WHALERS",
     ]
-    private static let clubs = Set(footballClubs + [
+    private static let otherClubEndings = Set(otherClubs.compactMap { $0.split(separator: " ").last.map(String.init) })
+    private static let clubs = otherClubEndings.union([
         "ANGELS", "ASTROS", "ATHLETICS", "AS", "BLUE", "JAYS", "BRAVES", "BREWERS", "CARDINALS", "CUBS", "DODGERS",
         "EXPOS", "GIANTS", "INDIANS", "MARINERS", "METS", "ORIOLES", "PADRES", "PHILLIES", "PILOTS", "PIRATES",
         "RANGERS", "REDS", "ROYALS", "SENATORS", "SOX", "TIGERS", "TWINS", "YANKEES",
@@ -311,6 +318,7 @@ public struct GuideMatcher: Sendable {
     ]
     private static let backWords: Set<String> = [
         "BORN", "BATS", "THROWS", "HEIGHT", "WEIGHT", "HT", "WT", "TOTALS", "PRTD", "PRINTED", "LIFE", "AVG", "PCT",
+        "DRAFTED", "STATISTICS",
     ]
     private static let otherMakers: [String: String] = [
         "DONRUSS": "Donruss", "BOWMAN": "Bowman", "KELLOGG": "Kellogg's", "KELLOGGS": "Kellogg's",
@@ -357,7 +365,7 @@ public struct GuideMatcher: Sendable {
     }
 
     static func isPersonName(_ words: [String]) -> Bool {
-        guard (2 ... 4).contains(words.count), !footballClubs.contains(words.last ?? "") else { return false }
+        guard (2 ... 4).contains(words.count), !otherClubEndings.contains(words.last ?? "") else { return false }
         return !words.contains(where: notAPerson.contains)
     }
 
@@ -380,6 +388,21 @@ public struct GuideMatcher: Sendable {
         return found
     }
 
+    /// Keep the region on 1981 Topps numbers. E67, M67 and W67 name different cards.
+    private static func regionalNumber(_ text: String) -> String? {
+        let tag = text.lowercased().filter { $0 != " " && $0 != "-" }.replacingOccurrences(of: "mw", with: "m")
+        for region in ["e", "m", "w"] {
+            let digits: Substring
+            if tag.hasPrefix(region) { digits = tag.dropFirst() }
+            else if tag.hasSuffix(region) { digits = tag.dropLast() }
+            else { continue }
+            if digits.allSatisfy(\.isNumber), let n = Int(digits), (67 ... (region == "m" ? 110 : 132)).contains(n) {
+                return region + String(n)
+            }
+        }
+        return nil
+    }
+
     /// A text that is nothing but a card number, such as "194", "#194" or "No. 12": the number. Else `nil`.
     /// (".191" is an average, not a card number.)
     static func loneNumber(_ text: String) -> String? {
@@ -389,6 +412,7 @@ public struct GuideMatcher: Sendable {
         if trimmed.uppercased().hasPrefix("NO") {
             trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: " .#"))
         }
+        if trimmed.count <= 6, trimmed.contains(where: \.isLetter) { return regionalNumber(trimmed) }
         guard (1 ... 3).contains(trimmed.count), trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
               let value = Int(trimmed), value > 0 else {
             return nil
@@ -541,7 +565,11 @@ public struct GuideMatcher: Sendable {
             if words.count <= 2, let last = words.last, Self.clubs.contains(last) { clubWords.append(last) }
 
             // the maker, and the years
-            for word in words {
+            if Self.isOPC(words) {
+                if makers.contains("OPEECHEE") { side.maker = "OPEECHEE" }
+                else { side.otherMaker = "O-Pee-Chee" }
+            }
+            for word in words where side.maker != "OPEECHEE" {
                 if word == "TCG" || word == "TOPPS" {
                     if makers.contains("TOPPS") || side.maker.isEmpty { side.maker = "TOPPS" }
                 } else if makers.contains(word), isCopyright || words.count <= 3 {
@@ -719,20 +747,36 @@ public struct GuideMatcher: Sendable {
 
     // MARK: - Matching
 
+    static let sports = ["FOOTBALL", "BASKETBALL", "HOCKEY"]
+
+    static func isOPC(_ words: [String]) -> Bool {
+        words.contains("OPC") || words.contains("OPEECHEE") ||
+            (words.contains("PEE") && (" " + words.joined(separator: " ") + " ").contains(" O PEE CHEE "))
+    }
+
+    private static func publisher(_ brand: String) -> String {
+        let tokens = words(brand)
+        return isOPC(tokens) ? "OPEECHEE" : tokens.first ?? ""
+    }
+
     /// An independent front name, numbered player heading and publisher imprint
     /// all agree. Reject ties across sports, sizes or subsets of the same maker.
-    func footballPlayer(year: String, maker: String, number: String, player: String) -> GuideCandidate? {
+    func sportPlayer(year: String, maker: String, number: String, player: String) -> GuideCandidate? {
         let name = Self.words(player)
-        guard Self.isPersonName(name), let printedYear = Int(year) else { return nil }
+        let publisher = Self.publisher(maker)
+        guard Self.isPersonName(name), let printedYear = Int(year), !publisher.isEmpty,
+              [publisher.lowercased(), "opc"].contains(GuideSet.makerKey(maker)) else { return nil }
         let matches = (byNumber[GuideSet.numberKey(number)] ?? []).compactMap { index -> Entry? in
             let entry = entries[index]
-            guard entry.year == printedYear, entry.maker == maker.uppercased(), entry.isPerson else { return nil }
+            guard entry.year == printedYear, entry.maker == publisher, entry.isPerson else { return nil }
             let card = guide.sets[entry.set].cards[entry.card]
             return card.names.contains { Self.words($0) == name } ? entry : nil
         }
         guard matches.count == 1, let entry = matches.first, entry.twinId == nil else { return nil }
         let set = guide.sets[entry.set]
-        guard GuideSet.makerKey(set.brand) == GuideSet.makerKey(maker) + "football" else { return nil }
+        guard Self.sports.contains(where: { GuideSet.makerKey(set.brand) == (publisher + $0).lowercased() }) else {
+            return nil
+        }
         let evidence = GuideEvidence(name: .exact, number: .printed, year: .printed, maker: .agrees)
         return GuideCandidate(setId: set.id, year: set.year, brand: set.brand, card: set.cards[entry.card],
                               evidence: evidence, score: Self.score(evidence), sizeTwin: false)

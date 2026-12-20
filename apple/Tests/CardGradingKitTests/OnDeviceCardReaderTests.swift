@@ -304,6 +304,69 @@ struct OnDeviceCardReaderTests {
         }
     }
 
+    @Test("A sport and publisher need independent evidence when two guides share a number")
+    func courtAndIce() {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "sports", sets: [
+            GuideSet(year: "1979", brand: "TOPPS", cards: [GuideCard(number: "18", player: "BASEBALL PLAYER")]),
+            GuideSet(year: "1979", brand: "TOPPS HOCKEY", cards: [GuideCard(number: "18", player: "WAYNE GRETZKY")]),
+            GuideSet(year: "1979", brand: "O-PEE-CHEE HOCKEY", cards: [GuideCard(number: "18", player: "WAYNE GRETZKY")]),
+            GuideSet(year: "1981", brand: "TOPPS BASKETBALL", cards: [
+                GuideCard(number: "E67", player: "CHARLIE CRISS"), GuideCard(number: "W67", player: "ANOTHER PLAYER")
+            ]),
+            GuideSet(year: "1981", brand: "TOPPS HOCKEY", cards: [GuideCard(number: "E67", player: "DWIGHT FOSTER")])
+        ]))
+        func scan(_ year: String, _ maker: String, _ number: String, _ player: String, _ position: String) -> DeviceCardReading {
+            let front = SideOCRResult(lines: [ReadLine(player)])
+            let back = SideOCRResult(lines: [
+                ReadLine(number, x: 0.06, y: 0.1, width: 0.07, height: 0.05),
+                ReadLine("\(player) \(position)", x: 0.18, y: 0.13, width: 0.45, height: 0.05),
+                ReadLine("HEIGHT 6-0"), ReadLine("© \(year) \(maker)")
+            ])
+            return OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+        }
+        for maker in ["TOPPS", "O-PEE-CHEE", "O PEE CHEE", "OPC"] {
+            let reading = scan("1979", maker, "18", "WAYNE GRETZKY", "C")
+            #expect(reading.confidence == .sure)
+            #expect(reading.brand == (maker == "TOPPS" ? "TOPPS HOCKEY" : "O-PEE-CHEE HOCKEY"))
+            #expect(reading.player == "WAYNE GRETZKY" && reading.cardNumber == "18")
+        }
+        #expect(scan("1979", "", "18", "WAYNE GRETZKY", "C").confidence != .sure)
+        for number in ["E67", "67E", "E-67"] {
+            let reading = scan("1981", "TOPPS", number, "CHARLIE CRISS", "PG")
+            #expect(reading.confidence == .sure && reading.brand == "TOPPS BASKETBALL")
+            #expect(reading.cardNumber == "E67" && reading.evidence?.number == "E67")
+        }
+        #expect(scan("1981", "TOPPS", "E67", "DWIGHT FOSTER", "RW").brand == "TOPPS HOCKEY")
+        #expect(scan("1981", "TOPPS", "W67", "CHARLIE CRISS", "PG").confidence != .sure)
+        #expect(scan("1981", "TOPPS", "67", "CHARLIE CRISS", "PG").confidence != .sure)
+        #expect(GuideMatcher.loneNumber("MW-110") == "m110")
+        #expect(GuideMatcher.loneNumber("M111") == nil)
+        #expect(GuideMatcher.loneNumber("12W") == nil)
+        #expect(!GuideMatcher.isPersonName(["LOS", "ANGELES", "KINGS"]))
+        #expect(!GuideMatcher.isPersonName(["NEW", "JERSEY", "NETS"]))
+        #expect(GuideMatcher.isPersonName(["BERNARD", "KING"]))
+    }
+
+    @Test("A numbered basketball heading can follow a cartoon above a short statistics table")
+    func allStarReading() {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "all-stars", sets: [
+            GuideSet(year: "1972", brand: "TOPPS BASKETBALL", cards: [GuideCard(number: "195", player: "JULIUS ERVING")]),
+            GuideSet(year: "1973", brand: "TOPPS BASKETBALL", cards: [GuideCard(number: "240", player: "JULIUS ERVING")])
+        ]))
+        let front = SideOCRResult(lines: [ReadLine("ABA All-Stars"), ReadLine("1972-1973 / SECOND TEAM"),
+                                          ReadLine("Julius Erving"), ReadLine("Forward")])
+        let back = SideOCRResult(lines: [
+            ReadLine("They"), ReadLine("call him"), ReadLine("Dr. J."),
+            ReadLine("240", x: 0.05, y: 0.28, width: 0.08, height: 0.04),
+            ReadLine("JULIUS ERVING • Fwd", x: 0.18, y: 0.28, width: 0.72, height: 0.05),
+            ReadLine("Drafted: Virginia FA--1971"), ReadLine("CAREER PRO STATISTICS")
+        ])
+        let r = OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+        #expect(r.confidence == .sure && r.brand == "TOPPS BASKETBALL")
+        #expect(r.year == "1973" && r.cardNumber == "240" && r.player == "JULIUS ERVING")
+        #expect(r.evidence?.front == r.player && r.evidence?.back == r.player && r.evidence?.number == "240")
+    }
+
     @Test("A football player and printed number outweigh a club heading and other sports")
     func footballSetReading() {
         let football = GuideSet(year: "1976", brand: "TOPPS FOOTBALL", cards: [
@@ -348,8 +411,8 @@ struct OnDeviceCardReaderTests {
 
         let tie = GuideSet(year: "1976", brand: "TOPPS", cards: [GuideCard(number: "303", player: "DICK HIMES")])
         let ambiguous = GuideMatcher(guide: OfflineGuide(version: "tie", sets: [football, tie]))
-        #expect(ambiguous.footballPlayer(year: "1976", maker: "TOPPS", number: "303", player: "DICK HIMES") == nil)
-        #expect(matcher.footballPlayer(year: "1976", maker: "TOPPS", number: "303", player: "OTHER HIMES") == nil)
+        #expect(ambiguous.sportPlayer(year: "1976", maker: "TOPPS", number: "303", player: "DICK HIMES") == nil)
+        #expect(matcher.sportPlayer(year: "1976", maker: "TOPPS", number: "303", player: "OTHER HIMES") == nil)
     }
 
     @Test("An unrelated numbered back outside the cached checklists needs pair review")

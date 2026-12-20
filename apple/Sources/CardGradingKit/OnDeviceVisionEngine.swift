@@ -546,6 +546,9 @@ public actor OnDeviceVisionEngine {
         ("BOWMAN CHROME", "BOWMAN CHROME"),
         ("STADIUM CLUB", "STADIUM CLUB"),
         ("O-PEE-CHEE", "O-PEE-CHEE"),
+        ("O PEE CHEE", "O-PEE-CHEE"),
+        ("OPEECHEE", "O-PEE-CHEE"),
+        ("OPC", "O-PEE-CHEE"),
         ("PANINI PRIZM", "PRIZM"),
         ("PRIZM", "PRIZM"),
         ("TOPPS", "TOPPS"),
@@ -571,25 +574,23 @@ public actor OnDeviceVisionEngine {
         "DEFENSIVE END", "DEFENSIVE TACKLE", "CORNERBACK", "SAFETY", "PUNTER", "TACKLE",
         "OFFENSIVE TACKLE", "OFFENSIVE GUARD", "KICKER", "PLACEKICKER", "FULLBACK",
         "POINT GUARD", "SHOOTING GUARD", "SMALL FORWARD", "POWER FORWARD",
+        "LEFT WING", "RIGHT WING", "DEFENSEMAN", "DEFENCEMAN", "GOALTENDER", "GOALIE", "LW", "RW",
         "P", "C", "1B", "2B", "3B", "SS", "OF", "LF", "CF", "RF", "DH", "IF",
         "QB", "RB", "WR", "TE", "PG", "SG", "SF", "PF",
     ]
 
-    private static let teamKeywords: Set<String> = [
+    private static let teamKeywords = Set(GuideMatcher.otherClubs + [
         "YANKEES", "RED SOX", "DODGERS", "CUBS", "WHITE SOX", "METS", "GIANTS",
         "CARDINALS", "BRAVES", "PHILLIES", "ASTROS", "PIRATES", "REDS", "TIGERS",
         "ORIOLES", "ATHLETICS", "ROYALS", "TWINS", "BREWERS", "ANGELS", "PADRES",
         "MARINERS", "RANGERS", "BLUE JAYS", "EXPOS", "INDIANS", "GUARDIANS",
         "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
-        "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT", "PISTONS",
-        "COWBOYS", "49ERS", "PACKERS", "STEELERS", "PATRIOTS", "CHIEFS", "BEARS", "BILLS",
-        "COLTS", "VIKINGS",
-    ]
+    ])
 
     private static let boilerplateKeywords: Set<String> = [
         "COPYRIGHT", "PRINTED", "CORP", "INC", "LLC", "CO", "COMPANY", "CHEWING",
         "GUM", "MLB", "MLBPA", "NBA", "NFL", "NHL", "ROOKIE CARD", "ALL-STAR",
-        "ALL STAR", "CHECKLIST", "RECORD BREAKER", "HIGHLIGHTS", "LEAGUE LEADERS",
+        "ALL STAR", "ALL STARS", "ALL-STARS", "CHECKLIST", "RECORD BREAKER", "HIGHLIGHTS", "LEAGUE LEADERS",
         "WORLD SERIES", "HALL OF FAME", "CAREER", "TOTALS", "BATTING", "PITCHING",
         "MAJOR LEAGUE", "TRADING CARDS", "SERIES", "EDITION", "OFFICIAL", "LICENSED",
     ]

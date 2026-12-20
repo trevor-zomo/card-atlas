@@ -26,7 +26,7 @@ that is: the name, in square brackets what tells a variation apart, the card num
 a rookie card, and the prices ungraded, as a grade 9 and as a PSA 10 (empty when not known). The
 same list replaces the set's lines in the price guide (see ``card-grading-prices``). To include
 lower grades and per-card sources, append ``|psa8|psa7|psa6|price source`` after the PSA 10.
-Use ``--sport football`` for both importing and listing a football set under its own maker label.
+Use ``--sport football``, ``--sport basketball`` or ``--sport hockey`` to keep each sport under its own maker label.
 
 The checklist is also what the cards that were read are held against: a card number that the set
 gives to another player was misread, and a name that was read a letter off is put right.
@@ -153,6 +153,10 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
     # one line per card number; the names of a number that shows different players are all kept
     names: dict[str, list[str]] = {}
     for card in cards:
+        try:
+            card["card_number"] = pricedb.import_number(*of_this_set, card)
+        except pricedb.PriceDbError as error:
+            raise SetError(str(error)) from error
         known = names.setdefault(card["card_number"], [])
         if not any(card["name"] == name or name.startswith(card["name"]) for name in known):
             known[:] = [name for name in known if not card["name"].startswith(name)] + [card["name"]]
@@ -320,17 +324,20 @@ def _unlisted_read(row: dict, checklist: Checklist) -> bool:
     return not entry or all(identify._words(title) != name for title in entry["player"].split(NAMES_SEPARATOR))
 
 
-def football_match(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> str:
-    """Qualify a bare maker only when both faces and the printed number select its football set."""
+def sport_match(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> str:
+    """Qualify a bare maker only if both faces and the number select one sport."""
     year, maker, number = prices._key(row)
-    if (not year or not maker or not number or maker.endswith(("football", MINI_SET)) or _is_mini(row)
+    if (not year or not maker or not number or maker.endswith((*pricedb.SPORTS, MINI_SET)) or _is_mini(row)
             or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not _unlisted_read(row, checklist)):
         return ""
-    entry = checklist.cards.get((year, maker + "football", number))
     printed = identify.paired_name(row)
-    if entry and any(identify._words(name) == printed for name in entry["player"].split(NAMES_SEPARATOR)):
-        return entry["brand"]
-    return ""
+    matches = []
+    for sport in pricedb.QUALIFIED_SPORTS:
+        brand = pricedb.sport_brand(maker, sport)
+        entry = checklist.cards.get(prices._key({"year": year, "brand": brand, "card_number": number}))
+        if entry and any(identify._words(name) == printed for name in entry["player"].split(NAMES_SEPARATOR)):
+            matches.append(entry["brand"])
+    return matches[0] if len(matches) == 1 else ""
 
 
 def check_identity(row: dict, checklist: Checklist) -> dict:
@@ -354,7 +361,7 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
     # Keep a corroborated reading as a suggestion. A different set's
     # checklist, even a team card at this number, cannot settle it.
     found = {}
-    if brand := football_match(row, checklist):
+    if brand := sport_match(row, checklist):
         found["brand"] = brand
         row = row | found
     elif _unlisted_read(row, checklist):
@@ -570,17 +577,22 @@ def main(argv: list[str] | None = None) -> None:
                         help="Add the list of this set to the library's checklist and price guide (needs --list)")
     parser.add_argument("--list", type=Path, default=None, help="File with the cards of the set that --add names")
     parser.add_argument("--source", default="", help="Where the list is from, for --add")
-    parser.add_argument("--sport", choices=("baseball", "football"), default="baseball",
-                        help="Use the football set label for --add or --missing without replacing baseball")
+    parser.add_argument("--sport", choices=pricedb.SPORTS,
+                        help="Keep sets separate by sport for --add and --missing. Use 1979 or 1979-80 for a season.")
     args = parser.parse_args(argv)
 
     try:
-        if args.sport == "football":
-            for selection in (args.add, args.missing):
-                if selection:
-                    selection[1] = pricedb.football_brand(selection[1])
-                    if not selection[1]:
-                        raise SetError("Give the maker of the football set, for example Topps")
+        for selection in (args.add, args.missing):
+            if not selection:
+                continue
+            if args.sport or re.fullmatch(r"\d{4}[-–/]\d+", selection[0]):
+                selection[0] = pricedb.season_year(selection[0])
+                if not selection[0]:
+                    raise SetError("Give a year or consecutive season, for example 1979 or 1979-80")
+            if args.sport:
+                selection[1] = pricedb.sport_brand(selection[1], args.sport)
+                if not selection[1]:
+                    raise SetError(f"Give the maker of the {args.sport} set, for example Topps")
         if args.add:
             if args.list is None or not args.list.is_file():
                 raise SetError("--add needs --list, a file with the cards of the set")

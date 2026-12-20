@@ -46,19 +46,26 @@ card-grading-sets --library ./my_cards --add 1981 Fleer --list fleer81.txt --sou
 card-grading-prices --library ./my_cards
 ```
 
-#### Football sets
+#### Baseball, football, basketball and hockey
 
-Add `--sport football` when importing football or listing missing football cards. CardAtlas keeps the existing baseball set under `TOPPS` and stores football under `TOPPS FOOTBALL`. For a named set like Fleer Team Action, include the series in the maker argument.
+Use the same `--sport` for importing a set and listing its missing cards. CardAtlas keeps baseball under `TOPPS` and stores the other sports under `TOPPS FOOTBALL`, `TOPPS BASKETBALL` and `TOPPS HOCKEY`. A split season such as 1979–80 uses its starting year. O-Pee-Chee hockey has its own checklist and prices, even when the Topps card has the same year, number and player.
 
 ```bash
 card-grading-sets --library ./my_cards --sport football --add 1976 Topps --list football76.txt --source "My football guide"
 card-grading-sets --library ./my_cards --sport football --add 1981 "Fleer Team Action" --list team81.txt --source "My Team Action guide"
 card-grading-sets --library ./my_cards --sport football --missing 1976 Topps
+card-grading-sets --library ./my_cards --sport basketball --add 1981-82 Topps --list basketball81.txt --source "My basketball guide"
+card-grading-sets --library ./my_cards --sport hockey --add 1979-80 O-Pee-Chee --list hockey79.txt --source "My hockey guide"
+card-grading-sets --library ./my_cards --sport hockey --missing 1979 O-Pee-Chee --output missing.csv
 ```
+
+For 1981–82 Topps, use `E67` or `W67` for the East and West cards and `M67` for a Midwest basketball card. The importer also understands `67E`, `MW67` and `#67 [West]`. A number alone cannot identify the region.
+
+For an intact 1980–81 Topps basketball panel, enter all three numbers in left-to-right order, such as `#34-174-139`. A separated player card has a different value. Keep separated cards in their own list under a distinct series name. When two different checklist cards share a printed number, use their checklist identifiers, such as `267A` and `267B` in 1975–76 O-Pee-Chee hockey.
 
 The three original price columns still work. The full order is `name #number|raw|9|10|8|7|6|price source`. Leave any missing grades blank. A line's optional price source identifies where those quotes came from. The checklist keeps the set source passed to `--source`. An updated short list can retain older grades 6 through 8 for the same player and variation. The offline guide carries all available grades from 6 through 10.
 
-For manual identification, choose the full set label. When a reader reports only the maker, CardAtlas can match the football set if both faces agree on the full name, the printed number agrees, and the baseball checklist has no matching player at that number. A card held for physical cut review keeps its identity and stays out of standard pricing until the review is cleared.
+For manual identification, choose the full set label. When a reader reports only the maker, CardAtlas can qualify the sport if both faces agree on the full name and the printed number selects a single matching sport for that maker and year. If the publisher is unclear, check the imprint on the back before choosing a set. A card held for physical cut review keeps its identity and stays out of standard pricing until the review is cleared.
 
 ### Option B: Import a SportsCardsPro / PriceCharting CSV (`card-grading-prices --import_csv`)
 

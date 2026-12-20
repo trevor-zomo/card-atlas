@@ -69,6 +69,29 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
     assert not second["price_psa8"] and second["source"] == "new"
 
 
+def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
+    listing = tmp_path / "guide.txt"
+    missing = tmp_path / "missing.csv"
+    args = ["--library", str(tmp_path), "--sport", "basketball"]
+    listing.write_text("East Player #67E|1\nWest Player #67 [West]|2\nMidwest Player #MW67|3\n")
+    sets.main([*args, "--add", "1981-82", "Topps Basketball", "--list", str(listing)])
+    sets.main([*args, "--missing", "1981", "Topps", "--output", str(missing)])
+    assert [r["card_number"] for r in read(missing)] == ["E67", "M67", "W67"]
+    with pytest.raises(sets.SetError, match="region"):
+        sets.add_set(tmp_path, "1981", "Topps Basketball", ["East Player #67|4", "West Player #67|5"])
+    listing.write_text("One Player / Two Player / Three Player #34-174-139|25\n")
+    sets.main([*args, "--add", "1980", "Topps", "--list", str(listing)])
+    guide = read(tmp_path / prices.GUIDE_FILE)
+    for year, number, expected in [("1981", "E67", "1.00"), ("1981", "67W", "2.00"), ("1981", "67", ""),
+                                   ("1980", "34-174-139", "25.00"), ("1980", "34", ""), ("1980", "139-174-34", "")]:
+        card = {"year": year, "brand": "TOPPS BASKETBALL", "card_number": number}
+        assert prices.guide_prices(card, guide)["price_ungraded"] == expected
+    with pytest.raises(SystemExit, match="year"):
+        sets.main([*args, "--add", "1981-85", "Topps", "--list", str(listing)])
+    with pytest.raises(SystemExit, match="maker"):
+        sets.main([*args, "--add", "1981", "Topps Hockey", "--list", str(listing)])
+
+
 def test_missing_football_can_be_exported_before_the_first_scan(tmp_path):
     sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #2|2||"])
     sets.add_set(tmp_path, "1976", "Topps Football", ["Football Player #10|3||", "Another Player #2|1||"])

@@ -34,7 +34,7 @@ def test_parse_console_name_and_product_name():
     assert pricedb.parse_console_name("Basketball Cards 1986 Fleer") is None
     assert pricedb.parse_console_name("Pokemon Base Set 1999") is None
     assert pricedb.parse_console_name("NES") is None
-    assert pricedb.parse_console_name("Basketball Cards 1986 Fleer", sport="all") == ("1986", "BASKETBALL CARDS FLEER")
+    assert pricedb.parse_console_name("Basketball Cards 1986 Fleer", sport="all") == ("1986", "FLEER BASKETBALL")
     football = ("1976", "TOPPS FOOTBALL")
     assert pricedb.parse_console_name("Football Cards 1976 Topps", sport="football") == football
     assert pricedb.parse_console_name("1976 Topps Football", sport="all") == football
@@ -50,6 +50,53 @@ def test_parse_console_name_and_product_name():
     assert rookie == {"card_number": "140", "name": "FERNANDO VALENZUELA", "variation": "", "rookie": True}
     assert pricedb.parse_product_name("Complete Set #1-660") is None
     assert pricedb.parse_product_name("Wax Box") is None
+
+
+@pytest.mark.parametrize(("season", "maker", "sport", "brand"), [
+    ("1979-80", "Topps", "basketball", "TOPPS BASKETBALL"),
+    ("1979/80", "Topps Hockey", "hockey", "TOPPS HOCKEY"),
+    ("1979–1980", "O-Pee-Chee", "hockey", "O-PEE-CHEE HOCKEY"),
+    ("1979", "OPC", "hockey", "O-PEE-CHEE HOCKEY"),
+])
+def test_seasons_keep_the_start_year_and_sport(tmp_path, season, maker, sport, brand):
+    assert pricedb.parse_console_name(f"{season} {maker}", sport=sport) == ("1979", brand)
+    assert pricedb.parse_console_name(f"{sport} Cards {season} {maker}", sport="all") == ("1979", brand)
+    assert pricedb.parse_console_name(f"{season} {maker}", f"{sport} cards", sport="all") == ("1979", brand)
+    assert pricedb.parse_console_name(f"{season} {maker}", "baseball", sport=sport) is None
+    assert pricedb.parse_console_name("1979-81 Topps", sport=sport) is None
+    assert pricedb.parse_console_name("1979 Topps Hockey", "Basketball", sport="all") is None
+    source = tmp_path / "prices.csv"
+    source.write_text("genre,product-name,loose-price\n"
+                      f"{sport},Test Player #18,21\nBaseball,Baseball Player #18,8\n")
+    imported = pricedb.import_pricecharting_csv(tmp_path, source, year=season, brand=maker, sport=sport)
+    assert imported["guide_rows"] == imported["checklist_rows"] == 1
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        key = pricedb.card_key(dict(year="1979", brand=brand, card_number="18"))
+        assert guide.cards[key][0]["price_ungraded"] == "21.00"
+    with pytest.raises(pricedb.PriceDbError):
+        pricedb.import_pricecharting_csv(tmp_path, source, year="1979-80", brand="Topps Football", sport=sport)
+
+
+def test_import_and_product_match_keep_sport_number_and_region(tmp_path):
+    source = tmp_path / "sports.csv"
+    source.write_text("console-name,product-name,loose-price\n"
+                      "Baseball Cards 1981 Topps,First Player #67,1\n"
+                      "1981-82 Topps Basketball,Second Player #67E,2\n"
+                      "Hockey Cards 1981 Topps,Third Player #W67,3\n"
+                      "Football Cards 1981 Topps,Fourth Player #67,4\n")
+    imported = pricedb.import_pricecharting_csv(tmp_path, source, sport="all")
+    assert imported["guide_rows"] == imported["checklist_rows"] == 4
+    source.write_text("console-name,product-name,loose-price\nHockey Cards 1981 Topps,Third Player #67,55\n")
+    with pytest.raises(pricedb.PriceDbError, match="region"):
+        pricedb.import_pricecharting_csv(tmp_path, source, sport="hockey")
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        for i, (brand, n) in enumerate([("topps", "67"), ("toppsbasketball", "e67"),
+                                        ("toppshockey", "w67"), ("toppsfootball", "67")], 1):
+            row, = guide.cards[("1981", brand, n)]
+            assert row["card_number"] == n.upper() and row["price_ungraded"] == f"{i}.00"
+    other = {"console-name": "1981 Topps Hockey", "product-name": "Third Player #67"}
+    assert not pricedb.is_api_match(dict(year="1981", brand="TOPPS", card_number="67"), other)
+    assert not pricedb.is_api_match(dict(year="1981", brand="TOPPS HOCKEY", card_number="E67"), other)
 
 
 @pytest.mark.parametrize("console", [True, False])

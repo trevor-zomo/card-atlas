@@ -72,7 +72,34 @@ def test_corroborated_readings_select_the_right_sport_and_respect_miscuts(tmp_pa
     assert sets.check_identity(bare, listed)["brand"] == "TOPPS FOOTBALL"
     for change in ({"read_number": "501"}, {"read_back": ""}, {"read_front": "OTHER TARKENTON"},
                    {"card_size": "mini"}, {"year": "1975"}, {"read_by": "hand"}, {"brand": "FLEER"}):
-        assert not sets.football_match(bare | change, listed)
+        assert not sets.sport_match(bare | change, listed)
+
+
+def test_qualified_prices_require_a_unique_number_player_and_publisher(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    cards = [("TOPPS", "Baseball Player", "1"), ("TOPPS FOOTBALL", "Football Player", "2"),
+             ("TOPPS BASKETBALL", "Basketball Player", "3"), ("TOPPS HOCKEY", "Hockey Player", "4"),
+             ("O-PEE-CHEE HOCKEY", "Hockey Player", "5")]
+    for brand, name, price in cards:
+        sets.add_set(tmp_path, "1979", brand, [f"{name} #18|{price}"])
+    app.write_catalogue(tmp_path, [], [dict(card_id=str(i), batch="test", status="ok") for i in range(5)])
+    service = app.CardApp(tmp_path)
+    for i, (brand, player, _) in enumerate(cards):
+        proof = dict(front=player.upper(), back=player, number="18", sure=False, twin=False, warning="")
+        maker = "OPC" if brand.startswith("O-PEE-CHEE") else "TOPPS"
+        service.device_read_card(str(i), dict(year="1979", brand=maker, card_number="18", player=player,
+                                              evidence=proof))
+    service._check_sets()
+    assert prices.price_library(tmp_path, redo=True) == (5, 5)
+    _, rows = app.read_catalogue(tmp_path)
+    assert [(r["brand"], r["price_ungraded"]) for r in rows] == [(b, p + ".00") for b, _, p in cards]
+    # A corroborated name found in two sports cannot choose between their two prices.
+    sets.add_set(tmp_path, "1979", "TOPPS BASKETBALL", ["Hockey Player #18|10"])
+    bare = rows[3] | {"brand": "TOPPS"}
+    listed = sets.load_checklist(tmp_path)
+    assert not sets.sport_match(bare, listed)
+    assert "sport" in sets.check_identity(bare, listed)["identify_note"]
+    assert not prices.guide_prices(bare, prices.load_guide(tmp_path))["price_ungraded"]
 
 
 @pytest.fixture
