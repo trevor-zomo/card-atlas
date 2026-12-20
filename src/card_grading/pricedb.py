@@ -236,6 +236,7 @@ def card_key(row: dict) -> tuple[str, str, str]:
     return year, maker, number_key(year, maker, row.get("card_number") or "")
 
 
+@lru_cache(maxsize=2048)
 def parse_amount(text: str, allow_zero: bool = True) -> str:
     """Format a dollar amount as ``12.50``, or empty when blank/invalid."""
     if not text:
@@ -262,8 +263,10 @@ def grade9_multiple(entries: list[dict]) -> float | None:
     """
     multiples = []
     for entry in entries:
-        ungraded, grade9 = (float(parse_amount(entry.get(column) or "") or 0)
-                            for column in ("price_ungraded", "price_psa9"))
+        if not entry.get("price_psa9") or not entry.get("price_ungraded"):
+            continue
+        ungraded = float(parse_amount(entry["price_ungraded"]) or 0)
+        grade9 = float(parse_amount(entry["price_psa9"]) or 0)
         if ungraded > 0 and grade9 > 0:
             multiples.append(grade9 / ungraded)
     if len(multiples) < GRADE9_MIN_LINES:
@@ -647,7 +650,7 @@ class _SqliteView:
 
 
 class SqliteGuide(_SqliteView):
-    """SQLite-backed price guide with the same ``.cards`` and ``.sets`` interface as ``prices._Guide``."""
+    """SQLite-backed price guide with the same ``.cards`` and ``.sets`` interface as ``prices.PriceGuide``."""
 
     def __init__(self, library: Path):
         super().__init__(library)
@@ -778,15 +781,18 @@ def set_lines(library: Path) -> Iterator[tuple[list[dict], list[dict]]]:
         return
     with contextlib.closing(_connect(library)) as conn:
         conn.execute("BEGIN")
+        # The column order is explicit. Avoid a name lookup per field on each SQLite row.
+        conn.row_factory = None
+        fields = ("year", "brand", "card_number", "player")
         keys = conn.execute("""SELECT year, brand_key FROM checklist UNION
                                SELECT year, brand_key FROM guide ORDER BY year, brand_key""")
         for key in keys:
-            checklist = [dict(row) for row in conn.execute(
-                """SELECT year, brand, card_number, player FROM checklist
-                   WHERE year = ? AND brand_key = ? ORDER BY rowid""", tuple(key))]
-            guide = [dict(row) for row in conn.execute(
+            checklist = [dict(zip(fields, row, strict=True)) for row in conn.execute(
+                f"""SELECT {', '.join(fields)} FROM checklist
+                   WHERE year = ? AND brand_key = ? ORDER BY rowid""", key)]
+            guide = [dict(zip(GUIDE_COLUMNS, row, strict=True)) for row in conn.execute(
                 f"""SELECT {_GUIDE_FIELDS}
-                   FROM guide WHERE year = ? AND brand_key = ? ORDER BY id""", tuple(key))]
+                   FROM guide WHERE year = ? AND brand_key = ? ORDER BY id""", key)]
             yield checklist, guide
 
 

@@ -41,6 +41,7 @@ import csv
 import datetime
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from card_grading import identity_drafts, miscut, pricedb
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
@@ -100,7 +101,16 @@ def load_guide(library: Path) -> list[dict]:
         raise PriceError(str(error)) from error
 
 
-class _Guide:
+class GuideQuote(NamedTuple):
+    """Only known prices for one matched printing, before catalogue-specific annotations."""
+
+    entry: dict
+    amounts: dict[str, str]
+    dearest: dict | None
+    omitted: str
+
+
+class PriceGuide:
     """A price guide, with its cards by their key and the sets (year and maker) that it covers."""
 
     def __init__(self, entries: list[dict]):
@@ -109,6 +119,16 @@ class _Guide:
             self.cards.setdefault(_key(entry), []).append(entry)
         self.sets = {key[:2] for key in self.cards}
         self._multiples: dict[tuple[str, str], float | None] = {}
+
+    def checklist_quote(self, set_key: tuple[str, str], number: str, player: str) -> GuideQuote | None:
+        """Use the first printed name with a price-guide match, as for a confirmed identity."""
+        key = (*set_key, pricedb.number_key(*set_key, number))
+        listed = self.cards.get(key)
+        if listed:
+            for name in player.split(pricedb.NAMES_SEPARATOR):
+                if matches := _named(listed, name):
+                    return _quote(self, set_key, matches)
+        return None
 
     def grade9_multiple(self, set_key: tuple[str, str]) -> float | None:
         """What a card of a set usually sells for in grade 9, as a multiple of ungraded (as the database has it)."""
@@ -152,26 +172,58 @@ def _cheapest(listed: list[dict]) -> dict:
     for column in (*GRADED_FIELDS.values(), "price_ungraded"):
         if all(_amount(entry.get(column) or "") for entry in listed):
             return min(listed, key=lambda entry: float(_amount(entry.get(column) or "")))
-    return min(listed, key=lambda entry: max([float(_amount(entry.get(column) or "") or 0) for column in PRICE_FIELDS]))
+    return min(listed, key=lambda entry: max(float(_amount(entry.get(column) or "") or 0) for column in PRICE_FIELDS))
 
 
-def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) -> dict:
+def _named(listed: list[dict], player: str) -> list[dict]:
+    if len(listed) == 1 and player == listed[0]["player"]:
+        return listed
+    return [entry for entry in listed if _same_player(player, entry["player"])]
+
+
+def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], listed: list[dict]) -> GuideQuote:
+    """Use one printing and the same outlier rule for the catalogue and the phone."""
+    entry = _cheapest(listed)
+    amounts = {column: amount for column in PRICE_FIELDS
+               if (value := entry.get(column)) and (amount := _amount(value))}
+    dearest = None
+    if len(listed) > 1:
+        other = max(listed, key=lambda row: _price(row, "price_ungraded"))
+        if _price(other, "price_ungraded") > _price(entry, "price_ungraded"):
+            dearest = other
+
+    omitted = ""
+    if "price_psa9" in amounts and "price_ungraded" in amounts:
+        ungraded, grade9 = _price(amounts, "price_ungraded"), _price(amounts, "price_psa9")
+        usual = guide.grade9_multiple(set_key) if ungraded > 0 and grade9 > 0 else None
+        if usual and grade9 / ungraded > pricedb.MAX_GRADE9_FACTOR * usual:
+            omitted = (f"the guide's grade 9 price of ${grade9:,.2f} is left out"
+                       + (f", and its PSA 10 price of ${_price(amounts, 'price_psa10'):,.2f} with it"
+                          if "price_psa10" in amounts else "")
+                       + f": it is {grade9 / ungraded:,.0f} times the ungraded price (${ungraded:,.2f}), where a card "
+                         f"of this set sells for {usual:,.0f} times in the middle")
+            del amounts["price_psa9"]
+            amounts.pop("price_psa10", None)
+    return GuideQuote(entry, amounts, dearest, omitted)
+
+
+def guide_prices(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide) -> dict:
     """The price columns of a card, from a price guide."""
     return guide_lookup(row, guide)[0]
 
 
-def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide, *,
+def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide, *,
                  priced_at: str | None = None, include_source: bool = False) -> tuple[dict, dict | None]:
     """The price columns of a card from a price guide, and the guide's line of its dearest variation.
 
     The line is ``None`` unless the card has variations of which one sells for more ungraded than
-    the one whose prices are taken (see ``price_dearest``): it says which variation that is. The offline
-    exporter can also request the source of the chosen price without parsing the display description.
+    the one whose prices are taken (see ``price_dearest``): it says which variation that is. Callers
+    may also request the source of the chosen price without parsing the display description.
     """
     result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": priced_at or datetime.date.today().isoformat()}
     if miscut.held(row):
         return result | {"price_note": miscut.PRICE_NOTE}, None
-    guide = guide if isinstance(guide, (_Guide, pricedb.SqliteGuide)) else _Guide(guide)
+    guide = guide if isinstance(guide, (PriceGuide, pricedb.SqliteGuide)) else PriceGuide(guide)
     key = _key(row)
     listed = guide.cards.get(key, [])
     if not listed:
@@ -188,7 +240,7 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide, *,
             return result | {"price_note": "The guide lists a different player at this number. "
                                            "Check the sport and set before pricing."}, None
     elif certain:
-        named = [entry for entry in listed if _same_player(row.get("player") or "", entry["player"])]
+        named = _named(listed, row.get("player") or "")
         if not named:
             others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
             return result | {"price_note": f"the price guide has {others} as #{listed[0]['card_number']} of this "
@@ -196,40 +248,25 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide, *,
                                            "misread, so no prices were filled in"}, None
         listed = named
 
-    # a card number that is listed more than once has variations that a scan is not told apart by:
-    # the one that sells for the least is taken
-    entry = _cheapest(listed)
-    result |= {column: _amount(entry.get(column) or "") for column in PRICE_FIELDS}
+    entry, amounts, dearest, omitted = _quote(guide, key[:2], listed)
+    result.update(amounts)
     if include_source:
         result["source"] = entry["source"]
     source = ", ".join(part for part in (entry["source"], entry["as_of"]) if part)
     result["price_product"] = f"price guide: {entry['player'] or row.get('player', '')} #{entry['card_number']}" + (
         f" ({source})" if source else "")
     notes = []
-    dearest = None
     if len(listed) > 1:
         notes.append(f"{len(listed)} variations of this card are listed: the prices are of the cheapest")
-        dearest = max(listed, key=lambda other: _price(other, "price_ungraded"))
-        if _price(dearest, "price_ungraded") > _price(entry, "price_ungraded"):
+        if dearest is not None:
             result["price_dearest"] = _amount(dearest["price_ungraded"])
             notes.append(f"the dearest is {dearest['player']}, ${result['price_dearest']} ungraded")
-        else:
-            dearest = None
-    elif not any(result[column] for column in PRICE_FIELDS):
+    elif not amounts:
         notes.append(NOTE_NO_PRICES)
     if not certain and not printed:
         notes.append(NOTE_BY_NUMBER)
-    # A grade 9 price far beyond what a 9 sells for in this set is one freak sale, not what the card is worth:
-    # it is not applied (see ``pricedb.MAX_GRADE9_FACTOR``). The guide keeps its line, and the note the figures
-    ungraded, grade9 = _price(result, "price_ungraded"), _price(result, "price_psa9")
-    usual = guide.grade9_multiple(key[:2]) if ungraded > 0 and grade9 > 0 else None
-    if usual and grade9 / ungraded > pricedb.MAX_GRADE9_FACTOR * usual:
-        notes.append(f"the guide's grade 9 price of ${grade9:,.2f} is left out"
-                     + (f", and its PSA 10 price of ${_price(result, 'price_psa10'):,.2f} with it"
-                        if result["price_psa10"] else "")
-                     + f": it is {grade9 / ungraded:,.0f} times the ungraded price (${ungraded:,.2f}), where a card "
-                       f"of this set sells for {usual:,.0f} times in the middle")
-        result["price_psa9"] = result["price_psa10"] = ""
+    if omitted:
+        notes.append(omitted)
     result["price_note"] = "; ".join(notes)
     return result, dearest
 

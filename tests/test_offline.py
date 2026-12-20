@@ -165,3 +165,30 @@ def test_a_library_without_lists_exports_none_and_the_command_writes_the_file(tm
     written = json.loads((tmp_path / "guide.json").read_text())
     assert written["cards"] == 6 and written["version"] == offline.guide_export(library)["version"]
     assert "6 cards of 1 set(s)" in capsys.readouterr().out
+
+
+def test_offline_and_confirmed_quotes_agree_on_the_first_matching_name_and_printing(tmp_path):
+    sets.add_set(tmp_path, "1984", "Fleer Update", [
+        "Test Player [Red] #U-15|9|25|||||Raw Sportlots NM",
+        "Test Player [Blue] #U-15|3|12|||||Raw Sportlots VG private note",
+        "Another Player #U-16|1|7",
+    ])
+    # A manually edited checklist can use another spelling of the number,
+    # list multiple names, or disagree with the price file altogether.
+    path = tmp_path / pricedb.CHECKLIST_FILE
+    path.write_text("year,brand,card_number,player\n"
+                    "1984,Fleer Update,U15,SOMEONE ELSE | TEST PLAYER\n"
+                    "1984,Fleer Update,U16,SOMEONE ELSE\n")
+    _, _, cards = exported(tmp_path)
+    first = cards["1984", "FLEER UPDATE"]["U15"]
+    confirmed = {"year": "1984", "brand": "Fleer Update", "card_number": "U15", "player": "TEST PLAYER",
+                 "card_code": "confirmed"}
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        quote, dearest = prices.guide_lookup(confirmed, guide, include_source=True)
+    assert first["ungraded"] == quote["price_ungraded"] == "3.00"
+    assert first["psa9"] == quote["price_psa9"] == "12.00"
+    assert first["dearest"] == quote["price_dearest"] == "9.00"
+    assert first["dearest_name"] == dearest["player"]
+    assert first["ask_condition"] == "VG" and "private note" in quote["source"]
+    assert "private note" not in json.dumps(cards["1984", "FLEER UPDATE"])
+    assert cards["1984", "FLEER UPDATE"]["U16"] == {"number": "U16", "player": "SOMEONE ELSE"}

@@ -13,7 +13,7 @@ by set and in the order of the card numbers:
                           "psa10": "920.68", "dearest": "23.00", "dearest_name": "GRAIG NETTLES (CRAIG ON BACK)"}]}]}
 
 - The prices are the ones that the library gives a card of that number and name (see
-  ``prices.guide_lookup``): of the cheapest variation, without a grade 9 price that is one freak
+  ``prices.PriceGuide.checklist_quote``): of the cheapest variation, without a grade 9 price that is one freak
   sale. A price that is not known is left out. ``dearest`` and ``dearest_name`` say what the
   dearest variation of the card sells for ungraded, and which one that is.
 - ``twin`` names the maker under which the same year has the set in its other size ("TOPPS MINI"
@@ -40,7 +40,7 @@ from card_grading import pricedb, prices, sets
 # the shape of the export: a phone that knows another one asks again
 FORMAT = 1
 # the prices of a card, as the export names them
-PRICES = {field.removeprefix("price_"): field for field in prices.PRICE_FIELDS}
+PRICES = {field: field.removeprefix("price_") for field in prices.PRICE_FIELDS}
 # what the guide says of a variation behind a name, in brackets: "GRAIG NETTLES (CRAIG ON BACK)"
 REMARKS = re.compile(r"\s*\([^)]*\)")
 # Only publish a known asking condition. The source field itself can contain private notes.
@@ -55,47 +55,43 @@ def signature(library: Path) -> tuple:
             pricedb._file_sig(library / pricedb.GUIDE_FILE), pricedb.revision(library))
 
 
-def _card(year: str, brand: str, number: str, player: str, guide: prices._Guide, priced_at: str) -> dict:
-    """A card of a set as the export has it: its number, its name and what it sells for."""
-    found: dict = {}
-    dearest = None
-    for name in player.split(sets.NAMES_SEPARATOR):
-        # as a card that was read with certainty is priced: the name has to be the one that the guide has
-        found, dearest = prices.guide_lookup(
-            {"year": year, "brand": brand, "card_number": number, "player": name, "card_code": "listed"},
-            guide, priced_at=priced_at, include_source=True)
-        if found["price_product"]:
-            break
+def _card(set_key: tuple[str, str], number: str, player: str, guide: prices.PriceGuide) -> dict:
+    """Export only the fields the phone needs. Keep source notes private."""
     card = {"number": number, "player": player}
-    card |= {name: found[column] for name, column in PRICES.items() if found.get(column)}
-    if "ungraded" in card and (ask := SPORTLOTS_ASK.match(found.get("source") or "")):
+    quote = guide.checklist_quote(set_key, number, player)
+    if quote is None:
+        return card
+    for column, amount in quote.amounts.items():
+        card[PRICES[column]] = amount
+    if "ungraded" in card and (ask := SPORTLOTS_ASK.match(quote.entry.get("source") or "")):
         card["ask_condition"] = ask[1]
-    if dearest is not None and found.get("price_dearest"):
-        card |= {"dearest": found["price_dearest"], "dearest_name": dearest["player"]}
+    if quote.dearest is not None:
+        card["dearest"] = pricedb.parse_amount(quote.dearest["price_ungraded"])
+        card["dearest_name"] = quote.dearest["player"]
     return card
 
 
 def guide_export(library: Path) -> dict:
     """The lists of the library's sets with their prices, as the phone keeps them (see the module's text)."""
     made_at = datetime.datetime.now()
-    priced_at = made_at.date().isoformat()
     held: dict[tuple[str, str], dict] = {}
     for checklist, lines in pricedb.set_lines(library):
-        guide = prices._Guide(lines)
+        guide = prices.PriceGuide(lines)
         if not checklist:   # a set without a list: the first variation at each number names the card
             checklist = [entries[0] | {"player": REMARKS.sub("", entries[0]["player"]).strip()}
                          for key, entries in guide.cards.items() if all(key)]
         if not checklist:
             continue
         year, brand = checklist[0]["year"], checklist[0]["brand"].upper()
-        cards = [_card(year, brand, entry["card_number"], entry["player"], guide, priced_at)
+        set_key = pricedb.card_key(checklist[0])[:2]
+        cards = [_card(set_key, entry["card_number"], entry["player"], guide)
                  for entry in sorted(checklist, key=lambda row: sets._number_order(row["card_number"]))]
-        held[prices._key(checklist[0])[:2]] = {"year": year, "brand": brand, "twin": "", "cards": cards}
+        held[set_key] = {"year": year, "brand": brand, "twin": "", "cards": cards}
 
     for set_key, of_set in held.items():
         brand = of_set["brand"]
         other = brand[:-len(sets.MINI_BRAND)] if brand.endswith(sets.MINI_BRAND) else brand + sets.MINI_BRAND
-        if (set_key[0], prices._key({"brand": other})[1]) in held:
+        if (set_key[0], pricedb.card_key({"brand": other})[1]) in held:
             of_set["twin"] = other
     exported = list(held.values())
     content = json.dumps({"format": FORMAT, "sets": exported}, sort_keys=True, separators=(",", ":"))
