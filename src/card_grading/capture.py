@@ -45,7 +45,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-from card_grading import boundary, card_driver, duplicates, miscut, sane_client, scans
+from card_grading import boundary, card_driver, duplicates, miscut, rgb, sane_client, scans
 from card_grading import catalogue as catalogue_store
 from card_grading.loads import load_key
 
@@ -248,9 +248,17 @@ def size_of(card: Image.Image, dpi: float | None) -> str:
     return nearest if off[nearest] <= CROPPED_SIZE_TOLERANCE else ""
 
 
-def _backing(scan: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+class FeederBacking(NamedTuple):
+    """One estimate for the unmodified page, shared by all feeder checks."""
+
+    colour: np.ndarray
+    padding_rows: np.ndarray
+
+
+def _backing(scan: np.ndarray) -> FeederBacking | None:
     """The colour of the scanner's backing on a feeder page, and which rows are padding. None for an empty page."""
-    padding_rows = (scan.min(axis=2) >= PADDING_MIN_VALUE).mean(axis=1) >= PADDING_ROW_FRACTION
+    white_pixels = cv2.inRange(scan, (PADDING_MIN_VALUE,) * 3, (255,) * 3)
+    padding_rows = np.count_nonzero(white_pixels, axis=1) / scan.shape[1] >= PADDING_ROW_FRACTION
     if padding_rows.all():
         return None
     strip = max(2, int(scan.shape[1] * BACKING_STRIP_FRACTION))
@@ -263,10 +271,10 @@ def _backing(scan: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
         white = (scan[:, :strip].mean(axis=1).min(axis=1) >= PADDING_MIN_VALUE - 5) & (
             scan[:, -strip:].mean(axis=1).min(axis=1) >= PADDING_MIN_VALUE - 5)
         padding_rows |= np.logical_and.accumulate(white[::-1])[::-1]
-    return backing, padding_rows
+    return FeederBacking(backing, padding_rows)
 
 
-def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
+def feeder_card_mask(scan: np.ndarray, found: FeederBacking | None = None) -> np.ndarray:
     """A mask (0/255) of the card on an RGB scan from a sheet-fed scanner.
 
     ``scans.card_mask`` expects a background that contrasts with the cards. Here the background is
@@ -275,7 +283,8 @@ def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
     where no card is, and a fixed, low contrast to it counts as card.
     """
     height, width = scan.shape[:2]
-    found = _backing(scan)
+    if found is None:
+        found = _backing(scan)
     if found is None:
         return np.zeros((height, width), np.uint8)
     backing, padding_rows = found
@@ -294,19 +303,22 @@ def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
     return cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel)[radius:-radius, radius:-radius]
 
 
-def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None) -> bool:
+def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None, found: FeederBacking | None = None) -> bool:
     """Whether the card of a feeder page (see ``feeder_card_mask``) is cut off at the start of the page.
 
     The page itself is looked at, not the mask, which is smoothed: a card that begins a few rows
     into the page is whole.
     """
     columns = np.flatnonzero(mask.any(axis=0))
-    found = _backing(scan)
-    if not dpi or not columns.size or found is None:
+    if not dpi or not columns.size:
+        return False
+    if found is None:
+        found = _backing(scan)
+    if found is None:
         return False
     depth = max(2, round(CUT_OFF_DEPTH_MM / 25.4 * dpi))
     region = slice(columns[0], columns[-1] + 1)
-    start = np.abs(scan[:depth, region].astype(np.int16) - found[0]).max(axis=2) > BACKING_MIN_CONTRAST
+    start = np.abs(scan[:depth, region].astype(np.int16) - found.colour).max(axis=2) > BACKING_MIN_CONTRAST
     card = start.all(axis=0)
     if card.sum() >= CUT_OFF_MIN_SHARE * card.size:
         return True
@@ -320,7 +332,7 @@ def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None) -> bool:
     return bool(len(contact) >= span and np.lib.stride_tricks.sliding_window_view(contact, span).all(axis=1).any())
 
 
-def _sleeve_card_mask(scan: np.ndarray) -> np.ndarray:
+def _sleeve_card_mask(scan: np.ndarray, found: FeederBacking) -> np.ndarray:
     """A stricter mask for a card inside a clear penny sleeve on a light feeder backing.
 
     Plastic sleeves produce bright cool/neutral glare and pale rims that fuse into the card under
@@ -328,18 +340,21 @@ def _sleeve_card_mask(scan: np.ndarray) -> np.ndarray:
     (dark borders, coloured print, and warm paper stock) inside the sleeve.
     """
     height, width = scan.shape[:2]
-    found = _backing(scan)
-    if found is None:
-        return np.zeros((height, width), np.uint8)
     backing, padding_rows = found
-    scan_i = scan.astype(np.int16)
-    brightest, darkest = scan_i.max(axis=2), scan_i.min(axis=2)
-    colour = brightest - darkest
-    warmth = scan_i[:, :, 0] - scan_i[:, :, 2]
-    distance = np.abs(scan_i - backing).max(axis=2)
-    # Keep dark card ink, saturated colours, or clearly warm card stock; reject bright cool/neutral sleeve glare
-    glare = (darkest >= max(110, int(backing.min()) - 25)) & (colour < 35) & (warmth <= 6)
-    mask = ((distance > BACKING_MIN_CONTRAST) & ~glare).astype(np.uint8) * 255
+    # The sleeve test uses the unrounded distance. Keep the inclusive range
+    # of byte values within tolerance, even for a half-step backing median.
+    low = tuple(np.ceil(backing - BACKING_MIN_CONTRAST))
+    high = tuple(np.floor(backing + BACKING_MIN_CONTRAST))
+    mask = cv2.inRange(scan, low, high)
+    cv2.bitwise_not(mask, dst=mask)
+    glare_floor = max(110, int(backing.min()) - 25)
+    for first in range(0, height, scans.STRIP_ROWS):
+        block = scan[first:first + scans.STRIP_ROWS]
+        darkest = rgb.minimum(block)
+        colour = rgb.maximum(block) - darkest
+        warmth = np.subtract(block[:, :, 0], block[:, :, 2], dtype=np.int16)
+        glare = (darkest >= glare_floor) & (colour < 35) & (warmth <= 6)
+        mask[first:first + scans.STRIP_ROWS][glare] = 0
     mask[padding_rows] = 0
     size = max(3, int(min(height, width) * 0.004)) | 1
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
@@ -396,26 +411,26 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
     what it shows of a card that is cut off.
     """
     dpi = scans.stated_dpi(image)
-    image = image.convert("RGB")
     if _is_one_card(image.width, image.height, dpi):
         # An already card-sized input can still be crooked. Preserve the
         # source and require a credible physical size after deskewing.
+        image = image.convert("RGB")
         margin = max(3, round(TRIMMED_SURROUND_MM * (dpi or DEFAULT_RESOLUTION) / 25.4))
         plan = boundary.alignment(image, margin)
         if plan and _is_one_card(*plan.size, dpi):
             image = plan.apply(image)
         return (image.rotate(-90, expand=True) if portrait and image.width > image.height else image), ""
 
-    scan = np.asarray(image)
+    scan = rgb.pixels(image)
     backing_info = _backing(scan)
-    light_feeder = backing_info is not None and float(backing_info[0].min()) >= FEEDER_BACKING_MIN
+    light_feeder = backing_info is not None and float(backing_info.colour.min()) >= FEEDER_BACKING_MIN
     surround_margin = max(3, round(EXTRACT_SURROUND_MM / 25.4 * dpi)) if (light_feeder and dpi) else 0
 
     rectangles, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE)
     fed_mask = None
-    if len(rectangles) <= 1:
+    if backing_info is not None and len(rectangles) <= 1:
         # the way a sheet-fed scanner shows a card
-        fed_mask = feeder_card_mask(scan)
+        fed_mask = feeder_card_mask(scan, backing_info)
         fed, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE, mask=fed_mask)
 
         def area(rectangle: tuple) -> float:
@@ -430,7 +445,7 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
     # Sleeve-aware fallback: if a penny sleeve fused with the card (0 matches or oversized crop),
     # try isolating the card inside the sleeve by suppressing bright cool/neutral sleeve glare.
     if light_feeder and (not rectangles or (len(rectangles) == 1 and _is_oversized_for_card(rectangles[0], dpi))):
-        sleeve_mask = _sleeve_card_mask(scan)
+        sleeve_mask = _sleeve_card_mask(scan, backing_info)
         sleeved, _ = scans.find_cards(scan, dpi, size_tolerance=CARD_SIZE_TOLERANCE, mask=sleeve_mask)
         if len(sleeved) == 1 and (
             not rectangles
@@ -438,11 +453,11 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
         ):
             rectangles = sleeved
 
-    cut_off = fed_mask is not None and _cut_off(scan, fed_mask, dpi)
-    if light_feeder and surround_margin and backing_info[0].min() < PADDING_MIN_VALUE:
+    cut_off = fed_mask is not None and _cut_off(scan, fed_mask, dpi, backing_info)
+    if light_feeder and surround_margin and backing_info.colour.min() < PADDING_MIN_VALUE:
         # epsonds can append pure white rows after the physical scan. Never
         # enlarge a crop into those artificial rows, even on a full-area pass.
-        stop = int(np.flatnonzero(~backing_info[1])[-1]) + 1
+        stop = int(np.flatnonzero(~backing_info.padding_rows)[-1]) + 1
         scan = scan[:stop]
     if len(rectangles) == 1:
         return (_page_crop(scan, rectangles[0], surround_margin, portrait),
@@ -452,8 +467,8 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
             visible = _visible_part(scan, fed_mask, dpi=dpi, margin=surround_margin, portrait=portrait)
             if visible is not None:
                 return visible, NOTE_CUT_OFF
-        return image, "no card could be told apart from the background"
-    return image, f"{len(rectangles)} cards in one image"
+        return image.convert("RGB"), "no card could be told apart from the background"
+    return image.convert("RGB"), f"{len(rectangles)} cards in one image"
 
 
 EPSONDS_CONF_CANDIDATES = (
@@ -932,7 +947,8 @@ def picture_score(image: Image.Image) -> float:
     most common hues, plus the number of colours (as its logarithm), less the amount of fine
     detail. Only the difference between the two sides of a card says something.
     """
-    image = image.convert("RGB")
+    if image.mode != "RGB":
+        image = image.convert("RGB")
     small = image.copy()
     small.thumbnail((SIDE_COLOUR_SIZE, SIDE_COLOUR_SIZE))
     steps = np.asarray(small.filter(ImageFilter.MedianFilter(SIDE_TYPE_SIZE)), dtype=int) * SIDE_COLOUR_STEPS // 256

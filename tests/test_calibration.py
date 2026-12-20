@@ -239,11 +239,52 @@ def test_comparison_requires_both_directions_and_does_not_break_ties():
     assert not calibration._comparison(runs)["leaders"]
 
 
-def test_large_scan_blocks_preserve_original_contrast_thresholds():
-    pixels = np.random.default_rng(2).integers(0, 256, (520, 90, 3), dtype=np.uint8)
-    backing = np.array([198.5, 207.0, 215.5])
+@pytest.mark.parametrize("colour", [(198.5, 207.0, 215.5), (0, 127, 255), (1.5, 254.5, 0.5)])
+def test_large_scan_blocks_preserve_original_contrast_thresholds(colour):
+    pixels = np.random.default_rng(2).integers(0, 256, (513, 90, 3), dtype=np.uint8)[:, ::-1]
+    backing = np.array(colour)
     expected = np.abs(pixels.astype(np.int16) - backing).max(axis=2).astype(np.uint8)
     assert np.array_equal(scans.background_distance(pixels, backing), expected)
+    assert np.array_equal(scans.background_distance(pixels.astype(np.int16), backing), expected)
+
+
+def test_sleeve_mask_preserves_half_step_distance_and_signed_warmth_across_strips():
+    # The first stripe is 35.5 levels away, the next 34.5. The last is cool glare.
+    pixels = np.empty((2 * scans.STRIP_ROWS + 1, 90, 3), np.uint8)
+    pixels[:, :30] = (163, 195, 172)
+    pixels[:, 30:60] = (164, 195, 172)
+    pixels[:, 60:] = (224, 225, 239)
+    backing = capture.FeederBacking(np.array([198.5, 199.0, 200.5]), np.zeros(len(pixels), bool))
+    mask = capture._sleeve_card_mask(pixels, backing)
+    assert np.all(mask[:, :30] == 255)
+    assert np.all(mask[:, 30:] == 0)
+
+
+def test_feeder_mask_and_clipping_share_one_page_specific_backing(tmp_path, monkeypatch):
+    original = capture._backing
+    observed = []
+
+    def measure(scan):
+        observed.append(scan.shape)
+        return original(scan)
+
+    monkeypatch.setattr(capture, "_backing", measure)
+    for gap, warning in ((12, ""), (-10, capture.NOTE_CUT_OFF)):
+        with Image.open(page(tmp_path / "card.tif", gap=gap)) as scan:
+            _, note = capture.isolate_card(scan)
+            assert note == warning
+    assert len(observed) == 2
+
+
+def test_padding_threshold_requires_all_channels_and_allows_two_percent_noise():
+    scan = np.full((5, 100, 3), BACKING, dtype=np.uint8)
+    scan[1:4] = capture.PADDING_MIN_VALUE
+    scan[2, :2, 1] -= 1
+    scan[3, :3, 2] -= 1
+    found = capture._backing(scan)
+    assert found.padding_rows.tolist() == [False, True, True, False, False]
+    assert np.array_equal(capture.feeder_card_mask(scan, found), capture.feeder_card_mask(scan))
+    assert capture._backing(np.full_like(scan, 255)) is None
 
 
 def test_bands_keep_raw_tiff_coordinates_and_track_a_half_turn(tmp_path):

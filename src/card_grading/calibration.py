@@ -143,10 +143,10 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         # Include a short-edge-first card and the real backing behind it, even in a full-area scan.
         head = np.asarray(page.crop((0, 0, page.width, min(page.height, round(120 * dpi / 25.4)))).convert("RGB"))
         found = capture._backing(head)
-        if found is None or found[1][0] or found[0].min() < capture.FEEDER_BACKING_MIN:
+        if found is None or found.padding_rows[0] or found.colour.min() < capture.FEEDER_BACKING_MIN:
             return result | {"detail": "No reliable feeder backing at the page start."}, None
-        backing = found[0]
-        mask = capture.feeder_card_mask(head)
+        backing = found.colour
+        mask = capture.feeder_card_mask(head, found)
         rects, _ = scans.find_cards(head, dpi, size_tolerance=capture.CARD_SIZE_TOLERANCE, mask=mask)
         if len(rects) != 1:
             return result | {"detail": "Could not isolate one card against the backing."}, None
@@ -155,7 +155,7 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         along, down = corners[1] - corners[0], corners[3] - corners[0]
         result.update(feed="long" if np.linalg.norm(along) > np.linalg.norm(down) else "short",
                       skew_deg=round(float(np.degrees(np.arctan2(along[1], along[0]))), 2))
-        stop = int(np.flatnonzero(~found[1])[-1]) + 1
+        stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
         incoming = _edges(head[:stop], backing, dpi, corners, complete=stop == page.height or stop < len(head))
         raw = head[:stop, max(0, x):x + width]
         gap = incoming["leading"]

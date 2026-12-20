@@ -586,7 +586,7 @@ def test_a_card_with_narrow_borders_keeps_them(monkeypatch):
         assert abs(width - 750) <= 12 and abs(height - 1050) <= 12
     # Reproduce the generic crop, without a second candidate from the feeder mask.
     mask = capture.feeder_card_mask
-    monkeypatch.setattr(capture, "feeder_card_mask", lambda scan: mask(scan) * 0)
+    monkeypatch.setattr(capture, "feeder_card_mask", lambda scan, found: mask(scan, found) * 0)
     assert min(cropped(border)[0] for border in (22, 24, 26)) < 730
 
 

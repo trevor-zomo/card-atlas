@@ -64,6 +64,8 @@ MAX_AREA_RATIO = 1.6
 BACKGROUND_FRAME_FRACTION = 0.02
 # How different from the background (0-255) a pixel must be to count as part of a card
 MIN_CONTRAST = 25
+# Limit temporary colour arrays when several high-resolution pages are cropped at once.
+STRIP_ROWS = 256
 
 
 def card_size(short: float, long: float, dpi: float, tolerance: float, sides: int = 2) -> str | None:
@@ -86,11 +88,23 @@ def card_size(short: float, long: float, dpi: float, tolerance: float, sides: in
 
 
 def background_distance(scan: np.ndarray, background: np.ndarray) -> np.ndarray:
-    """Max channel difference without allocating a full RGB float image for a 600 dpi feeder page."""
+    """Max channel distance from a measured RGB background, one strip at a time.
+
+    A median can fall halfway between two bytes. Truncate the absolute difference,
+    just as for the final mask, rather than rounding the background colour.
+    """
+    levels = np.arange(256, dtype=np.int16)[:, None]
+    table = np.abs(levels - background).astype(np.uint8).reshape(256, 1, 3)
     distance = np.empty(scan.shape[:2], dtype=np.uint8)
-    for first in range(0, len(scan), 256):
-        block = scan[first:first + 256]
-        distance[first:first + 256] = np.abs(block.astype(np.int16) - background).max(axis=2)
+    for first in range(0, len(scan), STRIP_ROWS):
+        block = scan[first:first + STRIP_ROWS]
+        target = distance[first:first + STRIP_ROWS]
+        if block.dtype != np.uint8 or not block.size:
+            target[:] = np.abs(block.astype(np.int16) - background).max(axis=2)
+            continue
+        red, green, blue = cv2.split(cv2.LUT(block, table))
+        cv2.max(red, green, dst=red)
+        cv2.max(red, blue, dst=target)
     return distance
 
 
