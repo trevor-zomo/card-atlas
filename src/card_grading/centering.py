@@ -30,8 +30,8 @@ MAX_BORDER_FRACTION = 0.25
 COLOR_TOLERANCE = 28
 # A line of pixels belongs to the picture when this share of it differs from the border colour
 PICTURE_FRACTION = 0.5
-# A stretch of border colour that is narrower than this share of the card's width or height (and
-# than this many lines) is not a border, but the backing that shows beside a card
+# Minimum width for colour alone to establish a border. A narrow white strip
+# needs a separately detected paper edge and at least MIN_BORDER_LINES.
 MIN_BORDER_FRACTION = 0.012
 MIN_BORDER_LINES = 3
 # If more than this share of the sampled ring differs from its own colour, the card has no plain border
@@ -80,16 +80,16 @@ class Centering:
     its width is what the design leaves for it beside the other three.
     """
 
-    left: int
-    right: int
-    top: int
-    bottom: int
+    left: float
+    right: float
+    top: float
+    bottom: float
     top_share: float = 0.5
     made_up: str = ""
 
     def scaled(self, factor: float) -> Centering:
-        """The same borders at another resolution: ``factor`` times as many pixels."""
-        return Centering(*(round(getattr(self, side) * factor) for side in ("left", "right", "top", "bottom")),
+        """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
+        return Centering(*(getattr(self, side) * factor for side in ("left", "right", "top", "bottom")),
                          top_share=self.top_share, made_up=self.made_up)
 
     @staticmethod
@@ -140,11 +140,11 @@ def combined(centrings: list[Centering]) -> Centering | None:
         seen = [getattr(centring, side) for centring in centrings if centring.made_up != side]
         if not seen:
             made_up = side
-        borders[side] = round(float(np.mean(seen or [getattr(centring, side) for centring in centrings])))
+        borders[side] = float(np.mean(seen or [getattr(centring, side) for centring in centrings]))
     return Centering(**borders, top_share=centrings[0].top_share, made_up=made_up)
 
 
-def _border_width(profile: np.ndarray) -> int | None:
+def _border_width(profile: np.ndarray, inset: float | None = None) -> int | None:
     """The width of the border in a profile of 'share of pixels that differ from the border colour'.
 
     The profile starts at the edge of the image. A scan shows shadow and backing around a card,
@@ -158,6 +158,14 @@ def _border_width(profile: np.ndarray) -> int | None:
         if profile[position] >= PICTURE_FRACTION:
             if position - start >= narrowest:
                 return position - start
+            if inset is not None:
+                # Within the edge fit's pixel tolerance, require both a clean strip of
+                # stock and a sustained change into the artwork. Use the observed width.
+                tolerance = max(1, round(len(profile) * .002))
+                if (position - start >= max(MIN_BORDER_LINES, narrowest - tolerance)
+                        and abs(start - inset) <= tolerance and profile[start:position].mean() <= MAX_BORDER_NOISE
+                        and (profile[position:position + MIN_BORDER_LINES] >= PICTURE_FRACTION).all()):
+                    return position - start
             if position > len(profile) * MAX_SURROUND_FRACTION:
                 return None   # the picture started before a border was seen
             start = position + 1
@@ -261,7 +269,7 @@ class BorderAnalysis:
             if borders := _dark_framed(self, start) or _framed(self, start):
                 return borders
         colour, plain = self.sample
-        return _measure_plain(self.pixels, colour) if plain else None
+        return _measure_plain(self.pixels, colour, start) if plain else None
 
 
 def _profiles(down: slice, across: slice, *masks: np.ndarray) -> Iterator[tuple[str, tuple[np.ndarray, ...]]]:
@@ -450,14 +458,26 @@ def measure_aligned(image: Image.Image, start: str = "") -> Centering | None:
     return BorderAnalysis(rgb.pixels(image)).measure(start)
 
 
-def _measure_plain(pixels: np.ndarray, border_color: np.ndarray) -> Centering | None:
+def _measure_plain(pixels: np.ndarray, border_color: np.ndarray, start: str) -> Centering | None:
     """Measure a plain border of one colour around the picture."""
     height, width = pixels.shape[:2]
     differs = rgb.outside_mask(pixels, border_color, COLOR_TOLERANCE) != 0
     # the middle of each side is used, so that rounded or worn corners do not count
     columns = differs[int(height * 0.2):int(height * 0.8)].mean(axis=0)
     rows = differs[:, int(width * 0.2):int(width * 0.8)].mean(axis=1)
-    borders = (_border_width(columns), _border_width(columns[::-1]), _border_width(rows), _border_width(rows[::-1]))
-    if any(border is None for border in borders):
+    profiles = {"left": columns, "right": columns[::-1], "top": rows, "bottom": rows[::-1]}
+    borders = {side: _border_width(profile) for side, profile in profiles.items()}
+    missing = [side for side, value in borders.items() if value is None]
+    if not missing:
+        return Centering(**borders)
+    # A white border can land just below the width cutoff after deskewing.
+    # Only reconsider a single side, away from the uncertain leading edge.
+    if (len(missing) != 1 or start in missing or min(border_color) < WHITE_MIN
+            or np.ptp(border_color) > WHITE_SPREAD or border_color[2] - border_color[0] > WHITE_BLUE):
         return None
-    return Centering(*borders)
+    side = missing[0]
+    inset = boundary.backed_inset(pixels, side)
+    if inset is None:
+        return None
+    borders[side] = _border_width(profiles[side], inset)
+    return Centering(**borders) if borders[side] is not None else None

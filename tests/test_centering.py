@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from card_grading.centering import Centering, measure_centering
+from card_grading.centering import Centering, combined, measure_centering
 
 BORDER_COLOR = (245, 245, 238)
 
@@ -72,3 +72,42 @@ def test_the_shadow_and_backing_around_a_scanned_card_are_not_its_border():
     centering = measure_centering(scan)
     assert (centering.left, centering.right) == (50, 30)
     assert (centering.top, centering.bottom) == (40, 40)
+
+
+def _narrow_scan(scale=1, *, right=8, left=50, backing=14):
+    # A white edge very close to the printed frame. Keep enough real backing
+    # to distinguish it from a similar strip on the outside of a scan.
+    card = make_card(left, right, 38, 25, size=(750, 1050))
+    scan = Image.new("RGB", (750 + 2 * backing, 1050 + 2 * backing), (193, 203, 212))
+    scan.paste(card, (backing, backing))
+    return scan.resize((scale * scan.width, scale * scan.height), Image.Resampling.NEAREST)
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_one_narrow_white_border_has_a_fitted_paper_edge_in_both_passes(scale):
+    scan = _narrow_scan(scale)
+    assert measure_centering(scan, "top") == Centering(50 * scale, 8 * scale, 38 * scale, 25 * scale)
+    turned = scan.transpose(Image.Transpose.ROTATE_180)
+    assert measure_centering(turned, "bottom") == Centering(8 * scale, 50 * scale, 25 * scale, 38 * scale)
+
+
+def test_a_narrow_strip_cannot_establish_its_own_paper_edge():
+    assert measure_centering(_narrow_scan(), "right") is None
+    assert measure_centering(_narrow_scan(backing=0)) is None
+    assert measure_centering(_narrow_scan(right=3)) is None
+    assert measure_centering(_narrow_scan(left=8)) is None
+    # A thin white strip beyond the shadow, with no white paper on this side.
+    scan = _narrow_scan(right=0)
+    scan.paste(BORDER_COLOR, (scan.width - 8, 0, scan.width, scan.height))
+    assert measure_centering(scan, "top") is None
+
+
+def test_mixed_resolutions_keep_fractional_widths_until_the_final_ratio():
+    low, high = Centering(50, 9, 38, 24), Centering(102, 17, 76, 48)
+    # Rounding 17 pixels to 8 at 300 dpi changes the reported ratio and the grade limit.
+    first = combined([low, high.scaled(.5)])
+    second = combined([high, low.scaled(2)])
+    assert first == Centering(50.5, 8.75, 38, 24)
+    assert first == second.scaled(.5)
+    assert first.left_right == second.left_right == "85/15"
+    assert first.worst == pytest.approx(second.worst)

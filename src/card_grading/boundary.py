@@ -130,6 +130,20 @@ def _scanner_edge(strip: np.ndarray, short: int, *, tilted: bool = False) -> Edg
     return _fit(np.where(strength.any(axis=1), at + (step + 1) / 2, np.nan), short, tilted=tilted)
 
 
+def backed_inset(pixels: np.ndarray, side: str) -> float | None:
+    """Confirm a paper edge independently of the print, allowing one missing feeder edge."""
+    short = min(pixels.shape[:2])
+    if short < MIN_SIDE:
+        return None
+    strips = _strips(pixels, round(short * MAX_INSET) + 2)
+    edges = {name: _scanner_edge(strip, short)
+             for name, strip in zip(("left", "top", "right", "bottom"), strips, strict=True)}
+    edge = edges[side]
+    if edge is None or min(edge.start, edge.end) < 2 or sum(e is not None for e in edges.values()) < 3:
+        return None
+    return edge.at(.5)
+
+
 @dataclass(frozen=True)
 class Alignment:
     """One rigid rotation in source pixels. angle is the observed clockwise tilt in degrees."""
