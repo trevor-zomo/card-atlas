@@ -1099,6 +1099,7 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
     report = _load_page(server, tmp_path, "--browse")
     assert report["errors"] == []
     result = report["browse"]
+    assert result["revalidation"] == [["", 1, False], ["a", 1, False], ["a", 2, False], ["", 3, False]]
     assert result["order"] == ["1975", "1981", "1968"]
     assert result["filter"] == ["1975 O-Pee-Chee"]
     assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
@@ -1164,6 +1165,7 @@ def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(server, tmp_
     report = _load_page(server, tmp_path, "--bulk")
     assert not report["errors"]
     outcome = report["bulk"]
+    assert outcome["indexed"] and outcome["removed"]
     assert outcome["stale"] and outcome["conflict"] and outcome["verified"] and outcome["success"]
     assert outcome["legacy"] == 0 and len(outcome["calls"]) == 2
 

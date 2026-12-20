@@ -64,7 +64,7 @@ async function activityList(before = 0) {
   if (before) activityBody.append(loading);
   else {
     activityBody.replaceChildren(tabs);
-    const row = card && state.cards.find(r => r.card_id === card);
+    const row = card && centerCards().get(card);
     if (row?.specimen_id) {
       const host = h("section", {className:"change-group psa-panel"}, centerText("Loading grading history…"));
       activityBody.append(host);
@@ -131,7 +131,7 @@ async function showChange(id) {
     if (event.status === "Newer changes")
       activityBody.append(centerText("Undo the later changes to these cards first."));
     for (const group of event.cards) {
-      const card = state.cards.find(r => r.card_id === group.card_id);
+      const card = centerCards().get(group.card_id);
       const heading = card ? centerButton(centerCardLabel(card), () => {
         activityDialog.close();
         openDetail(group.card_id, event.cards.map(c => c.card_id).filter(k => centerCards().has(k)));

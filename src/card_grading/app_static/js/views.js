@@ -174,7 +174,7 @@ function renderLastLoad() {
   const latest = state.home?.loads?.find(item => item.card_ids.length);
   $("review-last").hidden = !latest;
   if (latest) $("review-last").onclick = () => openInbox("receipt", latest.id);
-  const newest = (latest && state.cards.find(c => c.card_id === latest.card_ids[0])) || (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
+  const newest = (latest && centerCards().get(latest.card_ids[0])) || (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
   $("lastload").hidden = !newest;
   if (!newest) return;
   const cards = latest ? cardsFor(latest.card_ids) :

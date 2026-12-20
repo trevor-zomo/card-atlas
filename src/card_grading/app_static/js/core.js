@@ -40,6 +40,16 @@ const CORNERS = [
 const PAGE = 48;
 
 let state = { cards: [], sets: [], failed_scans: [], defaults: {} };
+// All views share one lookup per snapshot. replaceCard updates individual entries after an edit.
+let indexedCards, cardsById;
+function centerCards() {
+  if (indexedCards !== state.cards) {
+    cardsById = new Map();
+    for (const card of state.cards) cardsById.set(card.card_id, card);
+    indexedCards = state.cards;
+  }
+  return cardsById;
+}
 let view = [];
 let detailList = [];
 let activeSet = null;
@@ -150,12 +160,18 @@ async function api(path, body, method) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
+  return requestJSON(path, opts);
+}
+async function requestJSON(path, opts, cache = null) {
   // Only the state request can select a new library. A poll for a different
   // library must not finish an upload, rescan or review from this tab.
   const key = state.home?.source?.key;
   if (key && path !== "/api/state") {
     opts.headers = {...opts.headers, "X-Card-Library": key};
   }
+  const previous = cache?.entry;
+  const revalidate = key && previous?.library === key && previous.path === path;
+  if (revalidate) opts.headers = {...opts.headers, "If-None-Match":previous.tag};
   const checkLibrary = () => {
     if (key && path !== "/api/state" && key !== state.home?.source?.key)
       throw new Error("The library changed while this request was in progress.");
@@ -167,10 +183,18 @@ async function api(path, body, method) {
     checkLibrary();
     response = await fetch(path, opts);
   }
+  if (response.status === 304 && revalidate) {
+    checkLibrary();
+    return previous.data;
+  }
   const data = await response.json().catch(() => ({ error: response.statusText }));
   checkLibrary();
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
   if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
+  if (cache) {
+    const tag = response.headers?.get("ETag");
+    cache.entry = key && tag ? {library:key, path, tag, data} : null;
+  }
   return data;
 }
 function toast(text) {

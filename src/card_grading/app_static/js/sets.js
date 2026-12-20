@@ -116,9 +116,11 @@ function guideNumbers(cards, number) {
 
 function browseGuide(sets, search, selected = null) {
   const words = search.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
+  if (!selected && !words.length && sets.length) return {index:true, rows:sets};
+  const needsTitle = !selected && words.some(word => !word.startsWith("#"));
   const groups = (selected ? [selected] : sets).map(set => {
-    const key = makerKey(guideTitle(set)) + (makerKey(set.brand).startsWith("opeechee") ? "opc" : "");
-    const terms = words.filter(word => selected || word.startsWith("#") || !key.includes(makerKey(word)))
+    const key = needsTitle ? makerKey(guideTitle(set)) + (makerKey(set.brand).startsWith("opeechee") ? "opc" : "") : "";
+    const terms = words.filter(word => !needsTitle || word.startsWith("#") || !key.includes(makerKey(word)))
       .map(word => guideTerm(set, word));
     return {set, terms};
   });
@@ -147,7 +149,8 @@ function guidePrice(card, grade) {
   return price;
 }
 
-let guideRequest = 0;
+// Revalidate on every open. Release the decoded lists shortly after leaving the guide.
+let guideRequest = 0, recentGuide = null, releaseGuideTimer;
 async function openGuide() {
   const dialog = $("guide"), search = $("guide-search"), grade = $("guide-grade");
   const list = $("guide-list"), count = $("guide-count"), request = ++guideRequest;
@@ -161,8 +164,12 @@ async function openGuide() {
   if (!dialog.open) dialog.showModal();
   let sets;
   try {
-    const guide = await api("/api/guide");
+    const cache = {entry:recentGuide};
+    const guide = await requestJSON("/api/guide", {cache:"no-store"}, cache);
     if (!dialog.open || request !== guideRequest) return;
+    if (!Array.isArray(guide?.sets)) throw new Error("Could not read the checklists.");
+    clearTimeout(releaseGuideTimer);
+    recentGuide = cache.entry;
     sets = guide.sets;
     if (!sets.length) {
       count.textContent = "This library has no checklists yet.";
@@ -228,6 +235,8 @@ $("guide-open").onclick = openGuide;
 $("guide-close").onclick = () => $("guide").close();
 $("guide").onclose = () => {
   guideRequest++;
+  clearTimeout(releaseGuideTimer);
+  releaseGuideTimer = setTimeout(() => { recentGuide = null; }, 60_000);
   $("guide-search").oninput = $("guide-grade").onchange = $("guide-back").onclick = null;
   $("guide-list").replaceChildren();
 };

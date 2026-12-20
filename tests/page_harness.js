@@ -238,6 +238,28 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       result.noOlder = $("stalenote").hidden;
       return result;
     })()`, page);
+    const ordinary = page.fetch;
+    report.browse.revalidation = await vm.runInContext(`(async () => {
+      const original = state.home, results = [];
+      for (const [library, tag, count] of [["one","a",1], ["one","a",1], ["one","b",2], ["two","b",3]]) {
+        state.home = {source:{key:library}};
+        let sent;
+        window.fetch = async (path, opts) => {
+          sent = opts.headers["If-None-Match"] || "";
+          if (sent === tag) return {status:304, ok:false};
+          return {status:200, ok:true, headers:{get:() => tag},
+            json:async () => ({sets:Array(count).fill({year:"1980", brand:"Topps", cards:[]})})};
+        };
+        $("guide").open = true;
+        await openGuide();
+        results.push([sent, $("guide-list").children.length, $("guide-search").disabled]);
+        $("guide").open = false;
+        $("guide").onclose();
+      }
+      state.home = original;
+      return results;
+    })()`, page);
+    page.fetch = ordinary;
   }
   if (flags.includes("--bulk") && !errors.length) {
     const run = script => vm.runInContext(script, page);
@@ -245,6 +267,16 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const ordinary = page.fetch;
     const ids = state.cards.slice(0, 2).map(c => c.card_id);
     const $ = getElementById;
+    result.indexed = run(`(() => {
+      const first = state.cards[0], id = first.card_id, lookup = centerCards();
+      const original = freezeCards([id]);
+      const edited = {...first, edit_version:"edited"};
+      replaceCard(edited);
+      const changed = centerCards() === lookup && lookup.get(id) === edited &&
+        freezeCards([id])._versions[id] === "edited" && !sameSelection(original, [id]);
+      replaceCard(first);
+      return changed && sameSelection(original, [id]);
+    })()`);
     page.fetch = async (url, options) => {
       if (options?.method === "DELETE") result.legacy++;
       if (url === "/api/cards/delete") {
@@ -271,6 +303,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await click();
     await click();
     result.success = run("selectedIds.size") === 0 && result.calls[1]?._versions[ids[1]] === "other device";
+    result.removed = ids.every(id => !run("centerCards()").has(id));
     result.verified = result.calls.every(body => body.library_key === state.home.source.key &&
       body.card_ids.length === 2 && ids.every(id => !!body._versions[id]));
     page.fetch = ordinary;

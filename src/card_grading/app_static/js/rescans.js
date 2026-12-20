@@ -2,7 +2,6 @@
 const centerDialog = $("scan-center"), centerContent = $("center-content");
 const centerState = {page: "", version: 0, box: "", filter: "", query: "", order: "priority",
   job: null, busy: false, returnTo: null, scroll: 0};
-const centerCards = () => new Map(state.cards.map(card => [card.card_id, card]));
 const centerRows = () => state.rescan_center || [];
 const centerMatches = () => centerRows().filter(p => p.kind === "match");
 const centerCaptures = () => centerRows().filter(p => p.kind === "capture");

@@ -178,7 +178,7 @@ function compareName(card) {
     card.card_id].filter(Boolean).join(" · ");
 }
 function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed") === "true" ? "back" : "front") {
-  const card = current(), target = state.cards.find(c => c.card_id === $("compare-choice").value);
+  const card = current(), target = centerCards().get($("compare-choice").value);
   if (!target || !card) {
     $("compare-side").hidden = true;
     $("compare-result").replaceChildren(h("p", {className: "muted"}, "No other cards match this search."));

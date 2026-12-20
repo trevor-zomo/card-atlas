@@ -1,4 +1,4 @@
-const current = () => (state.cards || []).find(card => card.card_id === selected);
+const current = () => centerCards().get(selected);
 
 let returnTarget = null;
 function openDetail(cardId, listIds) {
@@ -109,9 +109,9 @@ function resetDeleteButton() {
 }
 // Bind every confirmation to the exact library, IDs and revisions that were on screen.
 function freezeCards(ids) {
-  const versions = new Map(state.cards.map(c => [c.card_id, c.edit_version]));
+  const cards = centerCards();
   return {library_key:state.home?.source?.key, card_ids:[...ids],
-    _versions:Object.fromEntries(ids.map(id => [id, versions.get(id)]))};
+    _versions:Object.fromEntries(ids.map(id => [id, cards.get(id)?.edit_version]))};
 }
 function sameSelection(proposal, ids) {
   const current = freezeCards(ids);
@@ -147,11 +147,11 @@ async function deleteSelected(proposal) {
   const nextId = remaining[idx] || remaining[idx - 1];
   if (selected === cardId) closeDetail();
   await refreshAfterSave("Card deleted");
-  if (!selected && nextId && state.cards.some(card => card.card_id === nextId)) openDetail(nextId, remaining);
+  if (!selected && nextId && centerCards().has(nextId)) openDetail(nextId, remaining);
 }
 
 async function setTriage(cardId, value, fromDetail = false) {
-  const card = (state.cards || []).find(c => c.card_id === cardId);
+  const card = centerCards().get(cardId);
   const prev = card ? (card.triage || "") : "";
   if (card) { card.triage = value; render(); }
   showEditStatus(cardId, "Saving…");
@@ -937,7 +937,7 @@ function fillDetail(fields) {
 function renderDuplicateCompare(card) {
   const panel = $("dup-compare");
   if (!panel) return false;
-  const other = card.same_as && (state.cards || []).find(c => c.card_id === card.same_as);
+  const other = card.same_as && centerCards().get(card.same_as);
   // (emptied as well as hidden: its buttons decide for the card that is open, whichever card they were made for)
   if (!other) { panel.hidden = true; panel.replaceChildren(); return false; }
   panel.hidden = false;
@@ -1158,7 +1158,10 @@ function replaceCard(card) {
     refreshPending = true;
   }
   const index = state.cards.findIndex(other => other.card_id === card.card_id);
-  if (index >= 0) state.cards[index] = card;
+  if (index >= 0) {
+    state.cards[index] = card;
+    centerCards().set(card.card_id, card);
+  }
   render();
 }
 function clearCardInspectCaches(cardId) {
