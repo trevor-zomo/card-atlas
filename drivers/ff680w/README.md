@@ -42,6 +42,37 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 .venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
 ```
 
+## Standalone 600 dpi start-position experiment
+
+The 600 dpi one-card reference starts at row zero in a 2,592 × 2,362 pixel window. [Epson's scan-area code](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L2555-L2618) bounds the start at zero. Making the window taller extends the far end. To test whether the sensor can start earlier, the **separate** local module can temporarily change the two device-wide top corrections. CardAtlas never loads this module.
+
+The test uses only `TOPF` and `TOPB` codes 0 and +40 on a Wi-Fi FF-680W reporting the observed ±118 range. [Epson's top-correction implementation](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L7225-L7339) uses a coefficient of −1,000 and a maintenance command. The working hypothesis is an earlier start of about 1 mm, or 24 pixels at 600 dpi. The actual direction and distance need measurement. The lateral origin stays at zero. No unlock, firmware change or arbitrary parameter command is available.
+
+Use a library with a **Check scanner** report linked to a usable, short-edge A, one-card 600 dpi **Overscan + paper end** pass at JPEG 100. Run the plan with the folder containing `calibration/`. Planning reads saved files only. Building the trial leaves the regular driver in place. Native tests use a simulated Epson listening on localhost.
+
+```bash
+library="$HOME/Pictures/Card Grading Tests"
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library"
+.venv/bin/python drivers/ff680w/build.py --lead-trial
+.venv/bin/python -m pytest -q tests/test_lead_trial.py
+```
+
+**The following command changes scanner settings and feeds a card.** Run only with explicit approval for this test and confirmation that exactly the original card is loaded with the same face up and short edge A first. Keep the scanner on and other scanning clients idle. Loss of power, connectivity or the process can leave a change active.
+
+```bash
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" one-card-trial --confirm-device-adjustment
+```
+
+The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. A fresh reservation must confirm both temporary values before one duplex transfer. Restoration runs even on a failed transfer or interruption. An independent read must confirm both original zeros before analysis. The command never retries a feed. Inspect the recorded request, images and result before considering another run.
+
+**Recovery** works without a feed. If `calibration/lead-trials/pending.json` exists, stop other scanning, restore power and connectivity to the same scanner and run the command below. Leave the record in place until recovery succeeds. The command reads the identity and actual positions first and restores only channels still at the trial value. It refuses a different device, unknown values or unrelated adjustments.
+
+```bash
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" restore
+```
+
+Completed runs are under `calibration/lead-trials/<run>/`, separate from normal calibration rankings and the catalogue. Check `restored.json` and `comparison.json`. A positive result requires the same card and orientation, verified capture settings, at least 12 rows of genuine leading backing, clear margins around both incoming images and saved crops, and eight visible corners. Flat or repeated leading rows cannot establish an improvement. A single successful card does not establish a safe stack default.
+
 ## Files
 
 | File | Purpose |
@@ -51,9 +82,11 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 | [`card-inspect.h`](card-inspect.h) | Read-only scanner maintenance/capability inspection helper |
 | [`card-params.h`](card-params.h) | Feeder flag parsing and pre-feed parameter verification |
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
+| [`lead-trial.h`](lead-trial.h) | Fixed two-channel adjustment and restoration, compiled only with `--lead-trial` |
+| [`lead_trial.py`](lead_trial.py) | Offline plan, supervised single-card pass and recovery |
 
 Rebuild after updating the driver. Older binaries can still run Card native. Verified overscan and capture options require the corresponding entry points. Run **Check scanner** with an empty feeder to discover the additional modes. To uninstall, close the app and remove `src/card_grading/_epsonds_card_v1.so`.
 
 ## License
 
-The three C headers and `epsonds-card.patch` are licensed under **`GPL-2.0-only`** to match SANE's `epsonds` backend (separate from the repository's root [PolyForm Noncommercial 1.0.0](../../LICENSE) license).
+The C headers and `epsonds-card.patch` are licensed under **`GPL-2.0-only`** to match SANE's `epsonds` backend (separate from the repository's root [PolyForm Noncommercial 1.0.0](../../LICENSE) license).

@@ -112,6 +112,8 @@ The two additional settings appear when the selected scanner advertises the nece
 
 **Saved pass** shows the smallest leading gap and the page where it occurred. A confirmed scan window can still produce a zero gap. Look for at least **0.5 mm of real backing** on all four incoming edges of both faces, then check the saved crops and corners. **Scan details and timing** includes the confirmed pixel origin when available. Older passes show that overscan was requested without a saved confirmation.
 
+When the 600 dpi window already starts at row zero, extra height only extends the trailing end. The [standalone FF-680W experiment and recovery instructions](../drivers/ff680w/README.md#standalone-600-dpi-start-position-experiment) describe a separate one-card test of the two device-wide start positions. The app cannot change those positions.
+
 **Overscan + paper end** can return extra backing after the scanner's paper-end marker. The private driver keeps these rows when the full JPEG matches the confirmed window and the strip matches the feeder backing. This only helps the trailing edge. If a shadow reaches the first row, turn the card 180° flat on the table, keep the same face up and repeat with edge B at the same settings. Check the combined corner count. Each duplex pass can contribute the two trailing corners on each face.
 
 ### Comparing image detail and feeding

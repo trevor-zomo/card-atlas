@@ -18,8 +18,9 @@ card_position_cb(void *opaque, char *token, int len)
 {
 	struct card_positions *p = opaque;
 	char *field;
-	if (!memcmp(token, "err", 3) || !memcmp(token, "nrd", 3))
-		return SANE_STATUS_IO_ERROR;
+	SANE_Status status = card_status_cb(NULL, token, len);
+	if (status != SANE_STATUS_GOOD)
+		return status;
 	if (!p || len < 4 || memcmp(token, "ADF", 3))
 		return SANE_STATUS_GOOD;
 	if (!memcmp(token + 3, "TOPF", 4))
@@ -36,6 +37,22 @@ card_position_cb(void *opaque, char *token, int len)
 	memcpy(field, token + 7, len);
 	field[len] = '\0';
 	return SANE_STATUS_GOOD;
+}
+
+static SANE_Status
+card_read_positions(epsonds_scanner *s, struct card_inspection *out)
+{
+	out->stage = 2;
+	SANE_Status status = esci2_cmd(s, "INFOx0000000", 12, NULL, 0, NULL, card_position_cb);
+	if (status == SANE_STATUS_GOOD) {
+		out->stage = 3;
+		status = esci2_cmd(s, "CAPAx0000000", 12, NULL, 0, &out->ranges, card_position_cb);
+	}
+	if (status == SANE_STATUS_GOOD) {
+		out->stage = 4;
+		status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &out->current, card_position_cb);
+	}
+	return status;
 }
 
 /* One-shot query on a freshly opened handle. No paper motion, parameter
@@ -67,16 +84,7 @@ sane_epsonds_card_inspect_v1(SANE_Handle handle, struct card_inspection *out)
 	if (status != SANE_STATUS_GOOD)
 		return status;
 	s->locked = SANE_TRUE;
-	out->stage = 2;
-	status = esci2_cmd(s, "INFOx0000000", 12, NULL, 0, NULL, card_position_cb);
-	if (status == SANE_STATUS_GOOD) {
-		out->stage = 3;
-		status = esci2_cmd(s, "CAPAx0000000", 12, NULL, 0, &out->ranges, card_position_cb);
-	}
-	if (status == SANE_STATUS_GOOD) {
-		out->stage = 4;
-		status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &out->current, card_position_cb);
-	}
+	status = card_read_positions(s, out);
 	finish = esci2_fin(s);
 	if (finish != SANE_STATUS_GOOD) {
 		out->stage = 0;

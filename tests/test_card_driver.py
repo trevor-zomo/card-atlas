@@ -46,9 +46,10 @@ def _frames(raw, pairs, quality=90):
 
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
-              readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b""):
+              readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b"",
+              positions=None, serial=b"TESTONLY"):
     info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
-            b"#ADFOVSNd010d020#S/Nh008TESTONLY#PRDh007" + model + b"#---")
+            b"#ADFOVSNd010d020#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
     images = _frames(raw, pairs, quality) if frames is None else iter(frames)
@@ -70,6 +71,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
                 return
             request = body[8:]
             if kind == 0x2100 or request == b"\x1cX":
+                checking = False
                 send(b"\x06")
                 continue
             if request == b"\x1cZ":
@@ -86,6 +88,10 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             tokens = b""
             if cmd == b"PARA" or (cmd == b"RESA" and request != RESULT):
                 send(b"")
+                continue
+            if checking and positions is not None:
+                reply, tokens, pending = positions(request)
+                send((reply + b"x%07x" % len(pending) + tokens + b"#---").ljust(64, b"\0"))
                 continue
             if request.startswith(b"#ADF#ACQ"):
                 # Actual filtered result lacks the flags, color, resolution and JPEG setting.
