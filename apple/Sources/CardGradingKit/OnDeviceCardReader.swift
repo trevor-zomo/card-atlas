@@ -438,6 +438,17 @@ public enum OnDeviceCardReader {
             // When both sides name a player, a team or checklist at that
             // number in another set is not evidence of the player's identity.
             let proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: matched)
+            if matched.needsSeriesReview {
+                var reading = DeviceCardReading(
+                    confidence: .unreadable, year: matched.readYear, brand: matched.readMaker,
+                    cardNumber: proof.number, player: proof.front, team: team, playerPosition: position,
+                    identifyNote: matched.note, readBy: deviceName,
+                    frontRotationCW: front.rotationDegreesCW, backRotationCW: back.rotationDegreesCW
+                )
+                reading.evidence = proof
+                reading.suggestions = Array(matched.candidates.prefix(5))
+                return reading
+            }
             if let top = matched.candidates.first, case .shared(let printed) = top.evidence.number,
                top.evidence.year == .printed, top.evidence.maker == .agrees,
                proof.number == printed, heading == nil || heading?.number == printed,

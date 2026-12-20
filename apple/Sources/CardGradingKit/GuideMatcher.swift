@@ -147,6 +147,7 @@ public struct GuideMatch: Sendable, Equatable {
     public var note: String
     public var isChecklist: Bool = false
     public var conflictingFaces: Bool = false
+    public var needsSeriesReview: Bool = false
 
     public static let nothing = GuideMatch(
         confidence: .none, candidates: [], readName: "", readNumber: "", readYear: "", readMaker: "", note: ""
@@ -1093,6 +1094,14 @@ public struct GuideMatcher: Sendable {
         // can tie the full name on the front. Break the tie without raising confidence.
         let high = candidates.map(\.score).max() ?? 0
         let tied = candidates.filter { high - $0.score <= 0.0001 }
+        // Without the series logo the publisher's ordinary set and Chrome
+        // can tie. Show the ordinary set first without increasing its score.
+        var plainSets = Set<String>()
+        if tied.count > 1, series.isEmpty, !maker.isEmpty {
+            for card in tied where card.evidence.maker == .agrees && Self.printedSeries(in: Self.words(card.brand)) == nil {
+                plainSets.insert(card.setId)
+            }
+        }
         var frontNames = Set<String>()
         if backRead, tied.count > 1, !tied.contains(where: { $0.evidence.number == .printed }) {
             for face in read where !face.isBack && !face.hasOtherTitle {
@@ -1111,6 +1120,10 @@ public struct GuideMatcher: Sendable {
             let ownedA = hints.ownedSets.contains(a.setId), ownedB = hints.ownedSets.contains(b.setId)
             if ownedA != ownedB { return ownedA }
             if a.year != b.year { return a.year < b.year }
+            if !plainSets.isEmpty {
+                let plainA = plainSets.contains(a.setId), plainB = plainSets.contains(b.setId)
+                if plainA != plainB { return plainA }
+            }
             if a.brand != b.brand { return a.brand < b.brand }
             return a.card.number.localizedStandardCompare(b.card.number) == .orderedAscending
         }
@@ -1159,6 +1172,23 @@ public struct GuideMatcher: Sendable {
         let rivals = candidates.filter { $0.id != top.id && $0.id != twinOfTop?.id }
         let unopposed = top.evidence.year != .conflict && top.evidence.maker != .conflict
         let lead = top.score - (rivals.first?.score ?? 0)
+
+        if series.isEmpty, top.evidence.name == .exact, top.evidence.number == .printed,
+           top.evidence.year == .printed, top.evidence.maker == .agrees {
+            let alternatives = candidates.filter {
+                $0.year == top.year && $0.card.number == top.card.number && $0.evidence.name == .exact
+                    && $0.evidence.maker == .agrees && $0.evidence.number == .printed
+                    && Self.words($0.card.player) == Self.words(top.card.player)
+            }
+            let labels = Set(alternatives.compactMap { Self.printedSeries(in: Self.words($0.brand)) })
+            if !labels.isEmpty, Set(alternatives.map(\.brand)).count > 1 {
+                let logos = labels.sorted().map(CardLogic.nice).joined(separator: " or ")
+                match.confidence = .unsure
+                match.needsSeriesReview = true
+                match.note = "Check the card for \(logos). The player and number appear in more than one set."
+                return match
+            }
+        }
 
         if settled(top), !rivals.contains(where: { settled($0, rival: true) && (byWholeName($0) || !byWholeName(top)) }) {
             match.confidence = .sure

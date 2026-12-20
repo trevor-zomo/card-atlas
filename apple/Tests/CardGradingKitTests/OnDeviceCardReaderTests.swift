@@ -442,11 +442,21 @@ struct OnDeviceCardReaderTests {
         let front = [ReadLine("KOBE BRYANT")]
         let plain = matcher.match(sides: [front, back])
         #expect(plain.confidence == .unsure)
+        #expect(plain.needsSeriesReview && plain.candidates.first?.brand == names[0])
+        #expect(plain.note.contains("Topps Chrome") && plain.note.contains("Topps Finest"))
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: front), back: SideOCRResult(lines: back), matcher: matcher
+        )
+        #expect(!reading.isIdentifiable && reading.identifyNote == plain.note)
+        #expect(reading.suggestions.count == 3 && reading.evidence?.sure == false)
+        let narrowed = matcher.match(sides: [front, back], hints: GuideHints(lookingThrough: "1996|toppschromebasketball"))
+        #expect(narrowed.needsSeriesReview && narrowed.confidence == .unsure)
         #expect(matcher.sportPlayer(year: "1996", maker: "TOPPS", number: "138", player: "KOBE BRYANT") == nil)
         for (i, series) in [(1, "TOPPS CHROME"), (2, "TOPPS FINEST")] {
             for sides in [[front + [ReadLine(series)], back], [front, back + [ReadLine(series)]]] {
                 let match = matcher.match(sides: sides)
                 #expect(match.confidence == .sure)
+                #expect(!match.needsSeriesReview)
                 #expect(match.candidates.first?.brand == names[i])
                 #expect(match.candidates.dropFirst().allSatisfy { $0.evidence.maker == .conflict })
             }
