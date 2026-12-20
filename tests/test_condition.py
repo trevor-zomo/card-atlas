@@ -227,12 +227,52 @@ def test_no_estimate_without_a_corner():
     assert prices.scan_grade({"centering_worst": "52", "condition_grade": "9"}) == 9
 
 
+def test_measure_each_face_once_even_when_the_front_has_no_measurable_border(monkeypatch):
+    from card_grading import app_cards, boundary, centering
+
+    front = Image.new("RGB", (500, 700), "black")
+    back = scan_of(make_card(size=(500, 700)))
+    alignment = boundary.measurement_plan
+    measure = centering.BorderAnalysis.measure
+    aligned, measured = [], []
+
+    def count_plan(image, clipped):
+        aligned.append(image)
+        return alignment(image, clipped)
+
+    def count_border(face, start):
+        measured.append(face.pixels.shape)
+        return measure(face, start)
+
+    monkeypatch.setattr(boundary, "measurement_plan", count_plan)
+    monkeypatch.setattr(centering.BorderAnalysis, "measure", count_border)
+    row = app_cards.measure_images([(front, back, False, 300)], 300)
+    assert aligned == [front, back]
+    assert measured == [(700, 500, 3), (728, 528, 3)]
+    assert "centering_worst" not in row and row["corners_seen"] == "0"
+
+
+def test_printed_borders_survive_missing_stock_and_remain_in_each_scans_native_pixels():
+    from card_grading import app_cards, centering
+
+    first = make_card(size=(500, 700))
+    fine = first.resize((1000, 1400), Image.Resampling.NEAREST)
+    blank = Image.new("RGB", (500, 700), "black")
+    scans = [(first, None, False, None, 300), (blank, None, False, None, 300), (fine, None, False, None, 600)]
+    assessed = condition.assess_scans(scans, 300)
+    assert assessed.front_centrings == (centering.Centering(40, 40, 40, 40), None,
+                                       centering.Centering(80, 80, 80, 80))
+    assert assessed.grade is None and assessed.corners_seen == 0
+    row = app_cards.measure_images([(front, back, cut, dpi) for front, back, cut, _, dpi in scans], 300)
+    assert row["centering_worst"] == "50" and not row["condition_grade"]
+
+
 def test_edge_support_is_local_to_each_corner():
     # The top edge crosses the scan boundary. Its left corner is visible and
     # its right corner is cut off even though they share a fitted line.
     tilted = scan_of(make_card(), 20).rotate(1, Image.Resampling.BICUBIC, fillcolor=BACKING)
     scan = tilted.crop((0, 20, tilted.width, tilted.height))
-    look = condition._look(scan, 300, "front", None)
+    _, look = condition._look(scan, 300, "front", None)
     assert set(look.wear) == {"top-left", "bottom-left", "bottom-right"}
     view = condition.inspect_boundary(scan, 300, "front")
     assert view["corners_seen"] == 3
@@ -242,7 +282,7 @@ def test_edge_support_is_local_to_each_corner():
     assert view["edges"]["top"][-1][-1][0] < scan.width / 2
     assert condition.assess(scan, dpi=600).grade <= 9
     flipped = scan.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-    look = condition._look(flipped, 300, "front", None)
+    _, look = condition._look(flipped, 300, "front", None)
     assert set(look.wear) == {"top-right", "bottom-left", "bottom-right"}
 
 

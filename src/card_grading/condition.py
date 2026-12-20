@@ -31,16 +31,23 @@ else that was measured (a worn corner of its back) already limits it (see ``asse
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from PIL import Image
 
-from card_grading import boundary, scans
-from card_grading.centering import Centering, combined, measure_aligned, scan_start, scan_start_candidates
+from card_grading import boundary, rgb, scans
+from card_grading.centering import (
+    COLOR_TOLERANCE,
+    BorderAnalysis,
+    Centering,
+    combined,
+    scan_start,
+    scan_start_candidates,
+)
 
 # How different from the border colour (0-255) a pixel may be and still be card (as in ``centering``)
-TOLERANCE = 28.0
+TOLERANCE = float(COLOR_TOLERANCE)
 # so many card pixels in a row end the surround
 RUN = 4
 # a side whose edge lies less than this many pixels inside the image shows no surround
@@ -127,6 +134,8 @@ class Condition:
     corners_seen: int = 0       # how many of the front's four corners a scan showed
     back_corners_seen: int | None = None  # None means that no back scan was available
     observed: tuple[str, ...] = ()  # Exact sites, so a lost limiting corner cannot masquerade as less wear.
+    # Native pixels for each input, including a failed border fit. No image arrays survive the assessment.
+    front_centrings: tuple[Centering | None, ...] = field(default=(), compare=False, repr=False)
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -141,18 +150,6 @@ class Condition:
 def _allowed(value: float, limits: dict[int, float]) -> int:
     """The highest grade whose limit a measure keeps within."""
     return next((grade for grade, limit in limits.items() if value <= limit), min(limits) - 1)
-
-
-def _border_colour(rgb: np.ndarray) -> tuple[np.ndarray, bool]:
-    """The colour of the card's border (from a ring just inside its edge), and whether the border is plain."""
-    height, width = rgb.shape[:2]
-    skip_x, skip_y = max(1, round(width * 0.02)), max(1, round(height * 0.02))
-    ring_x, ring_y = max(1, round(width * 0.02)), max(1, round(height * 0.02))
-    inner = rgb[skip_y:height - skip_y, skip_x:width - skip_x]
-    ring = np.concatenate([inner[:ring_y].reshape(-1, 3), inner[-ring_y:].reshape(-1, 3),
-                           inner[:, :ring_x].reshape(-1, 3), inner[:, -ring_x:].reshape(-1, 3)])
-    border = np.median(ring, axis=0)
-    return border, bool((np.abs(ring - border).max(axis=1) > TOLERANCE).mean() <= 0.25)
 
 
 def _difference(rgb: np.ndarray, border: np.ndarray, dpi: float) -> np.ndarray:
@@ -597,13 +594,12 @@ class _Outline:
     border_kind: str
 
 
-def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str) -> _Outline | None:
-    """Locate the stock and measure the tips in the original scan's coordinates."""
-    if min(image.size) < 100:
+def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | None, start: str) -> _Outline | None:
+    """Locate the stock and measure the tips in the same coordinates as the printed border."""
+    if min(face.pixels.shape[:2]) < 100:
         return None
-    rgb = np.asarray(image.convert("RGB")).astype(np.float32)
-    border, plain = _border_colour(rgb)
-    centring = centring or measure_aligned(image, start)
+    rgb = face.pixels.astype(np.float32)
+    border, plain = face.sample
     # (two colours that are much alike pass for one plain border: the design says which it is;
     # a black border must not route through _colour_fields where dark pixels count as warp fill)
     coloured = False
@@ -658,27 +654,40 @@ def _outline(image: Image.Image, dpi: float, side: str, centring: Centering | No
     return _Outline(centring, edges, points, reasons, wear, marked, stock, material, recovered, border_kind)
 
 
-def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None,
-                  start: str) -> tuple[_Outline | None, boundary.Alignment | None, float | None]:
-    """Use the same scale-preserving deskew for inspection and condition measurements."""
+@dataclass
+class _Face:
+    """Keep the print measurement even when the physical outline cannot be recovered."""
+
+    pixels: np.ndarray  # Aligned samples for the scanner band diagnostics.
+    centring: Centering | None
+    outline: _Outline | None
+    plan: boundary.Alignment | None
+    tilt: float | None
+
+
+def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str) -> _Face:
+    """Align once and share the same RGB pixels between centring and condition."""
     tilt, plan = boundary.measurement_plan(image, bool(start))
-    if plan:
-        # Old centering measurements were made in the source grid. Refit the print
-        # on the level view before comparing it to the physical edges.
-        return _outline(plan.apply(image), dpi, side, None, start), plan, tilt
-    return _outline(image, dpi, side, centring, start), None, tilt
+    face = BorderAnalysis(rgb.pixels(plan.apply(image) if plan else image))
+    if plan or centring is None:
+        # An older centring supplied by a caller may have been in the source grid.
+        centring = face.measure(start)
+    return _Face(face.pixels, centring, _outline(face, dpi, side, centring, start), plan, tilt)
 
 
 def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
-          *, start: str | None = None) -> Look | None:
+          *, start: str | None = None) -> tuple[Centering | None, Look | None]:
     """Assess one side, excluding the edge that entered the scanner first if capture flagged it."""
     if start is None:
-        start = scan_start(image) if cut_off and min(image.size) >= 100 else ""
-    outline, _, _ = _measure_face(image, dpi, side, centring, start)
+        # A front can have measurable print below the minimum size for corner wear.
+        minimum = 50 if side == "front" else 100
+        start = scan_start(image) if cut_off and min(image.size) >= minimum else ""
+    face = _measure_face(image, dpi, side, centring, start)
+    outline = face.outline
     if not outline or not outline.wear:
-        return None
+        return face.centring, None
     corner_marks, edge_marks = _border_marks(outline, start, side, dpi)
-    return Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
+    return face.centring, Look(face.centring, start, outline.wear, corner_marks, edge_marks)
 
 
 def _border_marks(outline: _Outline, start: str, side: str, dpi: float,
@@ -755,7 +764,8 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
     """Return the view and its underlying measurements together so diagnostic overlays never refit the edges."""
     candidates = scan_start_candidates(image) if cut_off and min(image.size) >= 100 else ()
     start = candidates[0] if candidates else ""
-    outline, plan, tilt = _measure_face(image, dpi, side, None, start)
+    face = _measure_face(image, dpi, side, None, start)
+    outline, plan, tilt = face.outline, face.plan, face.tilt
     size = plan.size if plan else image.size
     edges = {edge: _edge_paths(outline, edge, size, dpi) if outline and edge != start else []
              for edge in ("top", "right", "bottom", "left")}
@@ -903,22 +913,27 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     """
     looked: dict[str, Look | None] = {}
     resolutions = [scan[4] if len(scan) > 4 and scan[4] else dpi for scan in scans]
+    fronts: list[Centering | None] = [None] * len(scans)
     for side, place in (("front", 0), ("back", 1)):
-        images = [(scan[place], scan[2], scan[3] if place == 0 else None, resolutions[i],
-                   feed_edges[i][place] if feed_edges is not None else None)
-                  for i, scan in enumerate(scans) if scan[place] is not None]
-        if images:
-            looks = []
-            base_resolution = images[0][3]
-            for image, cut_off, centring, resolution, edge in images:
-                look = _look(image, resolution, side, centring, cut_off, start=edge)
-                if look is not None:   # (the borders of every scan in the pixels of the first)
-                    scaled_centring = (look.centring if look.centring is None or resolution == base_resolution
-                                       else look.centring.scaled(base_resolution / resolution))
-                    looks.append(look if scaled_centring is look.centring else Look(
-                        scaled_centring, look.start, look.wear, look.corner_marks, look.edge_marks))
-            looked[side] = _together(looks) if looks else None
-    return assess_looks(looked, resolutions, any(scan[2] for scan in scans))
+        indices = [i for i, scan in enumerate(scans) if scan[place] is not None]
+        if not indices:
+            continue
+        looks = []
+        base_resolution = resolutions[indices[0]]
+        for i in indices:
+            scan = scans[i]
+            edge = feed_edges[i][place] if feed_edges is not None else None
+            centring, look = _look(scan[place], resolutions[i], side, scan[3] if place == 0 else None,
+                                   scan[2], start=edge)
+            if place == 0:
+                fronts[i] = centring
+            if look is not None:
+                if centring is not None and resolutions[i] != base_resolution:
+                    look = replace(look, centring=centring.scaled(base_resolution / resolutions[i]))
+                looks.append(look)
+        looked[side] = _together(looks) if looks else None
+    result = assess_looks(looked, resolutions, any(scan[2] for scan in scans))
+    return replace(result, front_centrings=tuple(fronts))
 
 
 def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_off: bool) -> Condition:

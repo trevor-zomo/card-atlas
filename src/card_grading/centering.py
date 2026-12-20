@@ -8,12 +8,14 @@ border of 1971 Topps with a white line around the picture (see ``measure_dark_fr
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from PIL import Image
 
-from card_grading import boundary, scans
+from card_grading import boundary, rgb, scans
 
 # The border colour is not taken from the outermost part of the image: it holds the cut edge and
 # the shadow of the card
@@ -183,7 +185,7 @@ def scan_start_candidates(image: Image.Image) -> tuple[str, ...]:
     frame = boundary.scan_frame(image)
     if frame:
         image = frame.apply(image)
-    pixels = np.asarray(image.convert("RGB")).astype(np.int16)
+    pixels = rgb.pixels(image)
     height, width = pixels.shape[:2]
     # Check the outermost pixel row/column for pure-black warp fill first so tightly cropped black
     # borders (max ~4..20) do not override a real (0, 0, 0) warp-fill edge.
@@ -203,12 +205,35 @@ def scan_start_candidates(image: Image.Image) -> tuple[str, ...]:
     # Break that tie only if three edges show the scanner's blue cast and one
     # is clearly different. A colour cast shared by all sides says nothing.
     if min(backing.values()) > 0.85:
-        blue = {side: float((strip[:, :, 2] - strip[:, :, 0] > WHITE_BLUE).mean())
+        blue = {side: float((np.subtract(strip[:, :, 2], strip[:, :, 0], dtype=np.int16) > WHITE_BLUE).mean())
                 for side, strip in outer.items()}
         first, second, *_ = sorted(blue, key=blue.get)
         if blue[first] < 0.15 and blue[second] > 0.5:
             return (first,)
     return tied(backing, min(backing, key=backing.get))
+
+
+class _Frame:
+    """Share colour measurements across the two framed designs for one aligned face."""
+
+    def __init__(self, pixels: np.ndarray):
+        self.brightest = rgb.maximum(pixels)
+        self.darkest = rgb.minimum(pixels)
+        self.spread = self.brightest - self.darkest
+        self.blue = np.subtract(pixels[:, :, 2], pixels[:, :, 0], dtype=np.int16)
+
+    def white(self, blue_limit: int) -> np.ndarray:
+        return (self.darkest >= WHITE_MIN) & (self.spread <= WHITE_SPREAD) & (self.blue <= blue_limit)
+
+
+def _profiles(down: slice, across: slice, *masks: np.ndarray) -> Iterator[tuple[str, tuple[np.ndarray, ...]]]:
+    """Read opposite borders from the same profile, starting at the outside of each edge."""
+    columns = tuple(mask[down].mean(axis=0) for mask in masks)
+    yield "left", columns
+    yield "right", tuple(column[::-1] for column in columns)
+    rows = tuple(mask[:, across].mean(axis=1) for mask in masks)
+    yield "top", rows
+    yield "bottom", tuple(row[::-1] for row in rows)
 
 
 def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
@@ -219,21 +244,18 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
     Returns ``None`` when there is no such line, or the borders do not have the proportions of
     that design. The image has to be upright or upside down.
     """
-    pixels = np.asarray(image.convert("RGB")).astype(np.int16)
-    height, width = pixels.shape[:2]
-    if min(height, width) < 50 or width > height:
+    if image.width < 50 or image.width > image.height:
         return None
-    brightest, darkest = pixels.max(axis=2), pixels.min(axis=2)
-    white = ((darkest >= WHITE_MIN) & (brightest - darkest <= WHITE_SPREAD)
-             & (pixels[:, :, 2] - pixels[:, :, 0] <= WHITE_BLUE))
-    card = ((brightest - darkest > CARD_COLOUR) | (brightest < CARD_DARK)) & (brightest >= FILL_DARK)
+    return _framed(_Frame(rgb.pixels(image)), start)
+
+
+def _framed(frame: _Frame, start: str) -> Centering | None:
+    height, width = frame.brightest.shape
+    white = frame.white(WHITE_BLUE)
+    card = ((frame.spread > CARD_COLOUR) | (frame.brightest < CARD_DARK)) & (frame.brightest >= FILL_DARK)
     across, down = slice(int(width * 0.3), int(width * 0.7)), slice(int(height * 0.25), int(height * 0.75))
-    profiles = {"left": (white[down].mean(axis=0), card[down].mean(axis=0)),
-                "right": (white[down].mean(axis=0)[::-1], card[down].mean(axis=0)[::-1]),
-                "top": (white[:, across].mean(axis=1), card[:, across].mean(axis=1)),
-                "bottom": (white[:, across].mean(axis=1)[::-1], card[:, across].mean(axis=1)[::-1])}
     borders = {}
-    for side, (white_share, card_share) in profiles.items():
+    for side, (white_share, card_share) in _profiles(down, across, white, card):
         surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * 0.3)
         edge = next((at for at in range(surround) if card_share[at] >= 0.5), None)
         line = None if edge is None else next(
@@ -300,30 +322,23 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
     three. Returns ``None`` when there is no such dark border and white frame, or the borders do
     not have the proportions of that design. The image has to be upright or upside down.
     """
-    pixels = np.asarray(image.convert("RGB")).astype(np.int16)
-    height, width = pixels.shape[:2]
-    if min(height, width) < 50 or width > height:
+    if image.width < 50 or image.width > image.height:
         return None
-    brightest, darkest = pixels.max(axis=2), pixels.min(axis=2)
-    white = ((darkest >= WHITE_MIN) & (brightest - darkest <= WHITE_SPREAD)
-             & (pixels[:, :, 2] - pixels[:, :, 0] <= DARK_WHITE_BLUE))
-    dark = (brightest < DARK_BORDER_MAX) & (brightest - darkest < CARD_COLOUR)
-    zero = brightest <= DARK_FILL_MAX
-    backing = (brightest - darkest < CARD_COLOUR) & (darkest >= DARK_BACKING_MIN) & ~white
+    return _dark_framed(_Frame(rgb.pixels(image)), start)
+
+
+def _dark_framed(frame: _Frame, start: str) -> Centering | None:
+    height, width = frame.brightest.shape
+    white = frame.white(DARK_WHITE_BLUE)
+    dark = (frame.brightest < DARK_BORDER_MAX) & (frame.spread < CARD_COLOUR)
+    zero = frame.brightest <= DARK_FILL_MAX
+    backing = (frame.spread < CARD_COLOUR) & (frame.darkest >= DARK_BACKING_MIN) & ~white
     down, across = slice(int(height * 0.25), int(height * 0.80)), slice(int(width * 0.15), int(width * 0.85))
-    profiles = {
-        "left": (white[down].mean(axis=0), dark[down].mean(axis=0), zero[down].mean(axis=0),
-                 backing[down].mean(axis=0), DARK_SIDE_WHITE_FRACTION),
-        "right": (white[down].mean(axis=0)[::-1], dark[down].mean(axis=0)[::-1], zero[down].mean(axis=0)[::-1],
-                  backing[down].mean(axis=0)[::-1], DARK_SIDE_WHITE_FRACTION),
-        "top": (white[:, across].mean(axis=1), dark[:, across].mean(axis=1), zero[:, across].mean(axis=1),
-                backing[:, across].mean(axis=1), DARK_END_WHITE_FRACTION),
-        "bottom": (white[:, across].mean(axis=1)[::-1], dark[:, across].mean(axis=1)[::-1],
-                   zero[:, across].mean(axis=1)[::-1], backing[:, across].mean(axis=1)[::-1], DARK_END_WHITE_FRACTION),
-    }
+    profiles = _profiles(down, across, white, dark, zero, backing)
     borders, edges = {}, {}
     strong_frame = True
-    for side, (white_share, dark_share, zero_share, backing_share, white_threshold) in profiles.items():
+    for side, (white_share, dark_share, zero_share, backing_share) in profiles:
+        white_threshold = DARK_SIDE_WHITE_FRACTION if side in ("left", "right") else DARK_END_WHITE_FRACTION
         surround, limit = int(len(dark_share) * MAX_SURROUND_FRACTION), int(len(dark_share) * 0.3)
         scan_from = 0
         # A crooked leading edge can have pure-black warp fill outside the scanner's backing: step
@@ -394,31 +409,45 @@ def measure_scan(image: Image.Image, start: str = "") -> tuple[Centering | None,
 
 def measure_aligned(image: Image.Image, start: str = "") -> Centering | None:
     """Measure a prepared face without doing another alignment pass."""
-    # the framed designs first: a black-bordered front (1971 Topps) before 1975 Topps so frayed
-    # edges do not pass for a two-colour border, and both before a plain border of one colour
-    return measure_dark_framed(image, start) or measure_framed(image, start) or _measure_plain(image)
+    return BorderAnalysis(rgb.pixels(image)).measure(start)
 
 
-def _measure_plain(image: Image.Image) -> Centering | None:
-    """The borders of a card with a plain border of one colour around its picture, or ``None``."""
-    pixels = np.asarray(image.convert("RGB")).astype(np.float32)
+class BorderAnalysis:
+    """Per-face RGB pixels and the border sample shared with condition assessment."""
+
+    def __init__(self, pixels: np.ndarray):
+        self.pixels = pixels
+
+    @cached_property
+    def sample(self) -> tuple[np.ndarray, bool]:
+        """Median of a ring just inside the stock and whether it is a plain border."""
+        height, width = self.pixels.shape[:2]
+        x, y = max(1, round(width * EDGE_SKIP_FRACTION)), max(1, round(height * EDGE_SKIP_FRACTION))
+        dx, dy = max(1, round(width * BORDER_SAMPLE_FRACTION)), max(1, round(height * BORDER_SAMPLE_FRACTION))
+        inner = self.pixels[y:height - y, x:width - x]
+        ring = np.concatenate([inner[:dy].reshape(-1, 3), inner[-dy:].reshape(-1, 3),
+                               inner[:, :dx].reshape(-1, 3), inner[:, -dx:].reshape(-1, 3)])
+        colour = np.median(ring, axis=0).astype(np.float32)
+        noise = rgb.maximum(np.abs(ring - colour)) > COLOR_TOLERANCE
+        return colour, bool(noise.mean() <= MAX_BORDER_NOISE)
+
+    def measure(self, start: str) -> Centering | None:
+        """Try the black frame first so frayed black edges cannot mimic a two-colour frame."""
+        height, width = self.pixels.shape[:2]
+        if min(height, width) < 50:
+            return None
+        if width <= height:
+            frame = _Frame(self.pixels)
+            if borders := _dark_framed(frame, start) or _framed(frame, start):
+                return borders
+        colour, plain = self.sample
+        return _measure_plain(self.pixels, colour) if plain else None
+
+
+def _measure_plain(pixels: np.ndarray, border_color: np.ndarray) -> Centering | None:
+    """Measure a plain border of one colour around the picture."""
     height, width = pixels.shape[:2]
-    if min(height, width) < 50:
-        return None
-    skip_x, skip_y = max(1, round(width * EDGE_SKIP_FRACTION)), max(1, round(height * EDGE_SKIP_FRACTION))
-    ring_x = skip_x + max(1, round(width * BORDER_SAMPLE_FRACTION))
-    ring_y = skip_y + max(1, round(height * BORDER_SAMPLE_FRACTION))
-
-    inner = pixels[skip_y:height - skip_y, skip_x:width - skip_x]
-    ring = np.concatenate([inner[:ring_y - skip_y].reshape(-1, 3), inner[-(ring_y - skip_y):].reshape(-1, 3),
-                           inner[:, :ring_x - skip_x].reshape(-1, 3), inner[:, -(ring_x - skip_x):].reshape(-1, 3)])
-    border_color = np.median(ring, axis=0).astype(np.float32)
-    if (np.abs(ring - border_color).max(axis=1) > COLOR_TOLERANCE).mean() > MAX_BORDER_NOISE:
-        return None
-
-    # (the largest of the three channels, one channel after the other: much faster than a maximum over the last axis)
-    red, green, blue = (np.abs(pixels[:, :, channel] - border_color[channel]) for channel in range(3))
-    differs = np.maximum(np.maximum(red, green), blue) > COLOR_TOLERANCE
+    differs = rgb.outside_mask(pixels, border_color, COLOR_TOLERANCE) != 0
     # the middle of each side is used, so that rounded or worn corners do not count
     columns = differs[int(height * 0.2):int(height * 0.8)].mean(axis=0)
     rows = differs[:, int(width * 0.2):int(width * 0.8)].mean(axis=1)

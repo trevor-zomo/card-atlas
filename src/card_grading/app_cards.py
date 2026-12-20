@@ -30,7 +30,7 @@ from card_grading.app_settings import (
     ApiError,
     _app_attr,
 )
-from card_grading.centering import Centering, combined, scan_start
+from card_grading.centering import combined, scan_start
 from card_grading.centering import measure_centering as measure_centering_of
 from card_grading.loads import load_key
 
@@ -311,15 +311,12 @@ def is_stale(row: dict) -> bool:
         row.get(column) for column in MEASURE_COLUMNS)
 
 
-def _front_centring(front: Image.Image, cut_off: bool) -> Centering | None:
-    return measure_centering_of(front, scan_start(front) if cut_off else "")
-
-
 def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, float]], dpi: float) -> dict:
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
+    assessed = condition.assess_scans([(front, back, cut, None, resolution)
+                                       for front, back, cut, resolution in images], dpi)
     card_scans, centrings = [], []
-    for front, back, cut_off, resolution in images:
-        centring = _front_centring(front, cut_off)
+    for (front, back, cut_off, resolution), centring in zip(images, assessed.front_centrings, strict=True):
         if centring:
             centrings.append(centring.scaled(dpi / resolution))
         card_scans.append((front, back, cut_off, centring, resolution))
@@ -327,7 +324,6 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
-    assessed = condition.assess_scans(card_scans, dpi)
     columns.update(assessed.columns())
     columns["measured_sites"] = "|".join(assessed.observed)
     columns[confidence.EDGE_COLUMN] = confidence.check_edges(card_scans, dpi, prices.scan_grade(columns))

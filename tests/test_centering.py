@@ -21,6 +21,17 @@ def test_centred_card():
     assert (centering.left_right, centering.top_bottom, centering.worst) == ("50/50", "50/50", 50.0)
 
 
+@pytest.mark.parametrize("colour", [np.array([235.5, 255, 206.5]), np.array([0, 23, 44], dtype=np.uint8)])
+def test_colour_thresholds_include_the_exact_boundary_even_near_black_and_white(colour):
+    from card_grading import rgb
+
+    pixels = np.random.default_rng(72).integers(0, 256, (123, 89, 3), dtype=np.uint8)
+    pixels[0, 0] = (28, 23, 44)
+    pixels[1, 0] = (29, 23, 44)
+    expected = np.abs(pixels.astype(float) - colour).max(axis=2) > 28
+    assert np.array_equal(rgb.outside_mask(pixels, colour, 28) != 0, expected)
+
+
 def test_off_centre_card():
     centering = measure_centering(make_card(20, 60, 45, 55))
     assert (centering.left, centering.right, centering.top, centering.bottom) == (20, 60, 45, 55)

@@ -91,10 +91,11 @@ def edge_band(rgb: np.ndarray, outline: condition._Outline, edge: str, dpi: floa
 def measure(image: Image.Image, dpi: float, cut: bool, *, page_origin: tuple[int, int] | None = None) -> dict:
     """Read the front only. Never count unavailable coverage as a clean edge."""
     excluded = centering.scan_start_candidates(image) if cut and min(image.size) >= 100 else ()
-    outline, plan, _ = condition._measure_face(image, dpi, "front", None, excluded[0] if excluded else "")
+    face = condition._measure_face(image, dpi, "front", None, excluded[0] if excluded else "")
+    outline, plan = face.outline, face.plan
     result = {"border": outline.border_kind if outline else None, "excluded": list(excluded), "edges": {}}
     if outline and outline.border_kind == "plain":
-        rgb = np.asarray((plan.apply(image) if plan else image).convert("RGB"))
+        rgb = face.pixels
         for edge in EDGES:
             if edge not in excluded:
                 band = edge_band(rgb, outline, edge, dpi)

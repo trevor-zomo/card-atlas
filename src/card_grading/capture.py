@@ -318,7 +318,7 @@ def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None, found: Feede
         return False
     depth = max(2, round(CUT_OFF_DEPTH_MM / 25.4 * dpi))
     region = slice(columns[0], columns[-1] + 1)
-    start = np.abs(scan[:depth, region].astype(np.int16) - found.colour).max(axis=2) > BACKING_MIN_CONTRAST
+    start = rgb.outside_mask(scan[:depth, region], found.colour, BACKING_MIN_CONTRAST) != 0
     card = start.all(axis=0)
     if card.sum() >= CUT_OFF_MIN_SHARE * card.size:
         return True
@@ -341,12 +341,7 @@ def _sleeve_card_mask(scan: np.ndarray, found: FeederBacking) -> np.ndarray:
     """
     height, width = scan.shape[:2]
     backing, padding_rows = found
-    # The sleeve test uses the unrounded distance. Keep the inclusive range
-    # of byte values within tolerance, even for a half-step backing median.
-    low = tuple(np.ceil(backing - BACKING_MIN_CONTRAST))
-    high = tuple(np.floor(backing + BACKING_MIN_CONTRAST))
-    mask = cv2.inRange(scan, low, high)
-    cv2.bitwise_not(mask, dst=mask)
+    mask = rgb.outside_mask(scan, backing, BACKING_MIN_CONTRAST)
     glare_floor = max(110, int(backing.min()) - 25)
     for first in range(0, height, scans.STRIP_ROWS):
         block = scan[first:first + scans.STRIP_ROWS]
