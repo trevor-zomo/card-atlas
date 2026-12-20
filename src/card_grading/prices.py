@@ -138,6 +138,8 @@ def _same_player(card: str, listed: str) -> bool:
     entry may name a variation or several players: the surname of the one has to be among the
     words of the other. An empty name says nothing.
     """
+    if card == listed:
+        return True
     ours, theirs = _words(card), _words(listed)
     if not ours or not theirs or _nearly_equal("".join(ours), "".join(theirs)):
         return True
@@ -153,6 +155,8 @@ def _cheapest(listed: list[dict]) -> dict:
 
     They are compared in the highest grade that all of them have a price for.
     """
+    if len(listed) == 1:
+        return listed[0]
     for column in (*GRADED_FIELDS.values(), "price_ungraded"):
         if all(_amount(entry.get(column) or "") for entry in listed):
             return min(listed, key=lambda entry: float(_amount(entry.get(column) or "")))
@@ -164,13 +168,14 @@ def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
     return guide_lookup(row, guide)[0]
 
 
-def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) -> tuple[dict, dict | None]:
+def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide, *,
+                 priced_at: str | None = None) -> tuple[dict, dict | None]:
     """The price columns of a card from a price guide, and the guide's line of its dearest variation.
 
     The line is ``None`` unless the card has variations of which one sells for more ungraded than
     the one whose prices are taken (see ``price_dearest``): it says which variation that is.
     """
-    result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": datetime.date.today().isoformat()}
+    result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": priced_at or datetime.date.today().isoformat()}
     if miscut.held(row):
         return result | {"price_note": miscut.PRICE_NOTE}, None
     guide = guide if isinstance(guide, (_Guide, pricedb.SqliteGuide)) else _Guide(guide)

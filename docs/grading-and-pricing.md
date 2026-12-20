@@ -61,6 +61,14 @@ card-grading-sets --library ./my_cards --sport hockey --add 1979-80 O-Pee-Chee -
 card-grading-sets --library ./my_cards --sport hockey --missing 1979 O-Pee-Chee --output missing.csv
 ```
 
+To import several seasons together, repeat `--add` and `--list` in the same order. Run one command per sport. Give a shared `--source` or one per file. CardAtlas checks every file before replacing any set, merges the two CSVs once, then checks existing cards once. Each file replaces the named set, so combine multiple series of the same set in one file.
+
+```bash
+card-grading-sets --library ./my_cards --sport basketball \
+  --add 1986-87 Fleer --list fleer86.txt --source "1986 Fleer list" \
+  --add 1991-92 "Upper Deck" --list upperdeck91.txt --source "1991 Upper Deck list"
+```
+
 For 1981–82 Topps, use `E67` or `W67` for the East and West cards and `M67` for a Midwest basketball card. Guide search and import also accept `67E` and `MW67`. The importer can read `#67 [West]` as well. A number alone cannot identify the region.
 
 For an intact 1980–81 Topps basketball panel, enter all three numbers in left-to-right order, such as `#34-174-139`. A separated player card has a different value. Keep separated cards in their own list under a distinct series name. When two different checklist cards share a printed number, use their checklist identifiers, such as `267A` and `267B` in 1975–76 O-Pee-Chee hockey.

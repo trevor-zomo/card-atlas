@@ -69,6 +69,50 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
     assert not second["price_psa8"] and second["source"] == "new"
 
 
+def test_several_lists_are_merged_once_with_separate_prices_and_sources(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    sets.add_set(library, "1990", "Upper Deck", ["Baseball Player #1|3"])
+    sets.add_set(library, "1990", "Upper Deck Hockey", ["First Player #1|4|||12", "Removed Player #2|1"])
+    files = [tmp_path / name for name in ("ud.txt", "pro.txt")]
+    files[0].write_text("First Player #1|5\n")
+    files[1].write_text("First Player #1|2\nSecond Player #2|1\n")
+    args = ["--library", str(library), "--sport", "hockey", "--add", "1990-91", "Upper Deck", "--list",
+            str(files[0]), "--add", "1990", "Pro Set", "--list", str(files[1])]
+    checks = []
+    monkeypatch.setattr(sets, "check_rows", lambda *a, **kw: checks.append(1) or 0)
+    sets.main([*args, "--source", "ud", "--source", "pro"])
+    assert checks == [1]
+    guide = read(library / prices.GUIDE_FILE)
+    assert [(r["brand"], r["source"], r["price_ungraded"], r["price_psa8"]) for r in guide] == [
+        ("PRO SET HOCKEY", "pro", "2.00", ""), ("PRO SET HOCKEY", "pro", "1.00", ""),
+        ("UPPER DECK", "", "3.00", ""), ("UPPER DECK HOCKEY", "ud", "5.00", "12.00")]
+    sets.main([*args, "--source", "shared"])
+    assert [r["source"] for r in read(library / sets.CHECKLIST_FILE)] == ["shared", "shared", "", "shared"]
+    assert not (library / "cards.csv").exists()
+
+
+def test_a_bad_batch_does_not_replace_any_existing_list(tmp_path):
+    sets.add_set(tmp_path, "1991", "Upper Deck Basketball", ["Original Player #1|3"])
+    before = {name: (tmp_path / name).read_bytes() for name in (sets.CHECKLIST_FILE, prices.GUIDE_FILE)}
+    first = tmp_path / "ud.txt"
+    first.write_text("New Player #1|2")
+    args = ["--library", str(tmp_path), "--sport", "basketball", "--add", "1991-92", "Upper Deck",
+            "--list", str(first)]
+    other = tmp_path / "other.txt"
+    for extra, message in [
+        (["--add", "1992", "Topps"], "--list"),
+        (["--add", "1992", "Topps", "--list", str(other)], "Cannot read"),
+        (["--add", "1991", "Upper-Deck Basketball", "--list", str(first)], "More than one"),
+        (["--source", "one", "--source", "two"], "--source"),
+    ]:
+        with pytest.raises(SystemExit, match=message):
+            sets.main([*args, *extra])
+    other.write_text("A box without a number")
+    with pytest.raises(SystemExit, match="no line"):
+        sets.main([*args, "--add", "1992", "Topps", "--list", str(other)])
+    assert all((tmp_path / name).read_bytes() == data for name, data in before.items())
+
+
 def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
     listing = tmp_path / "guide.txt"
     missing = tmp_path / "missing.csv"

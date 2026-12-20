@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 from card_grading import miscut
@@ -206,6 +207,8 @@ def card_key(row: dict) -> tuple[str, str, str]:
 
 def parse_amount(text: str, allow_zero: bool = True) -> str:
     """Format a dollar amount as ``12.50``, or empty when blank/invalid."""
+    if not text:
+        return ""
     text = text.strip().lstrip("$").strip()
     if re.fullmatch(r"\d+,\d{1,2}", text):   # decimal comma
         text = text.replace(",", ".")
@@ -806,22 +809,32 @@ class SqliteChecklist(_SqliteView):
             return self._cache_numbered[number_key] or None
 
 
-def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
-    """Every line of the checklist and of the price guide, as ``prices.db`` holds them: for all sets at once.
-
-    Both are empty for a library that has neither. The guide's lines come in the order in which
-    a look-up of one card gets them (see ``SqliteGuide``).
-    """
+def set_lines(library: Path) -> Iterator[tuple[list[dict], list[dict]]]:
+    """Read one set at a time from a single snapshot, preserving the same variation order as SqliteGuide."""
     if not ensure_synced(library, sync_guide=True, sync_checklist=True):
-        return [], []
+        return
     with contextlib.closing(_connect(library)) as conn:
-        checklist = [dict(row) for row in conn.execute(
-            "SELECT year, brand, card_number, player FROM checklist ORDER BY year, brand_key, rowid")]
-        guide = [dict(row) for row in conn.execute(
-            """SELECT year, brand, card_number, player,
-                      price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
-                      source, as_of
-               FROM guide ORDER BY id""")]
+        conn.execute("BEGIN")
+        keys = conn.execute("""SELECT year, brand_key FROM checklist UNION
+                               SELECT year, brand_key FROM guide ORDER BY year, brand_key""")
+        for key in keys:
+            checklist = [dict(row) for row in conn.execute(
+                """SELECT year, brand, card_number, player FROM checklist
+                   WHERE year = ? AND brand_key = ? ORDER BY rowid""", tuple(key))]
+            guide = [dict(row) for row in conn.execute(
+                """SELECT year, brand, card_number, player,
+                          price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
+                          source, as_of
+                   FROM guide WHERE year = ? AND brand_key = ? ORDER BY id""", tuple(key))]
+            yield checklist, guide
+
+
+def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
+    """Return all checklists and prices for callers that need to keep the whole guide in memory."""
+    checklist, guide = [], []
+    for cards, prices in set_lines(library):
+        checklist.extend(cards)
+        guide.extend(prices)
     return checklist, guide
 
 

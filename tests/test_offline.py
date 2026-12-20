@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("cv2")
 
-from card_grading import offline, prices, sets  # noqa: E402
+from card_grading import offline, pricedb, prices, sets  # noqa: E402
 
 FLEER = """Reggie Jackson #650|1.86|31.00|166.71
 Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
@@ -26,6 +26,20 @@ def exported(library):
     by_set = {(of_set["year"], of_set["brand"]): of_set for of_set in export["sets"]}
     cards = {key: {card["number"]: card for card in of_set["cards"]} for key, of_set in by_set.items()}
     return export, by_set, cards
+
+
+def test_set_at_a_time_export_reads_one_consistent_snapshot(tmp_path):
+    sets.add_sets(tmp_path, [("1986", "Fleer Basketball", ["First Player #57|1"], ""),
+                             ("1989", "Upper Deck", ["Second Player #1|2"], "")])
+    snapshot = pricedb.set_lines(tmp_path)
+    assert next(snapshot)[0][0]["player"] == "FIRST PLAYER"
+    # A new import while a phone downloads its guide must not mix revisions.
+    sets.add_set(tmp_path, "1989", "Upper Deck", ["Another Player #1|3"])
+    pricedb.ensure_synced(tmp_path)
+    (cards, guide), = snapshot
+    assert cards[0]["player"] == "SECOND PLAYER" and guide[0]["price_ungraded"] == "2.00"
+    cards, guide = pricedb.all_lines(tmp_path)
+    assert cards[1]["player"] == "ANOTHER PLAYER" and guide[1]["price_ungraded"] == "3.00"
 
 
 def test_the_export_names_and_prices_every_card_of_the_lists(tmp_path):

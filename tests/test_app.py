@@ -2118,7 +2118,9 @@ def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, l
         # a price that changes is another version, which the next look at the state names
         sets.add_set(library, "1981", "Fleer", ["Reggie Jackson #650|2.10|31.00|166.71"], "a price list")
         changed = call(server + "/api/state")[1]["guide_version"]
-        assert changed not in (version, empty["version"]) and made
+        assert changed not in (version, empty["version"]) and made == [library]
+        assert call(server + "/api/guide")[1]["version"] == changed
+        assert made == [library]
     finally:
         app.offline.guide_export = original
     assert call(server + "/api/guide")[1]["sets"][0]["cards"] == [

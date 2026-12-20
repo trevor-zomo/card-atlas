@@ -273,10 +273,14 @@ class CardApp(CardOpsMixin, PipelineMixin):
         They are made again only when a file that they come from has changed: the app's state
         names their version every few seconds.
         """
-        made_from = offline.signature(self.library)
         with self._guide_lock:
+            made_from = offline.signature(self.library)
             if self._guide is None or self._guide[0] != made_from:
                 try:
+                    # A CSV edit can change the database revision during the first export.
+                    # Cache the revision after syncing, before reading the snapshot.
+                    pricedb.ensure_synced(self.library)
+                    made_from = offline.signature(self.library)
                     export = offline.guide_export(self.library)
                 except (pricedb.PriceDbError, prices.PriceError) as error:
                     raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error

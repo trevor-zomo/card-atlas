@@ -27,6 +27,7 @@ a rookie card, and the prices ungraded, as a grade 9 and as a PSA 10 (empty when
 same list replaces the set's lines in the price guide (see ``card-grading-prices``). To include
 lower grades and per-card sources, append ``|psa8|psa7|psa6|price source`` after the PSA 10.
 Use ``--sport football``, ``--sport basketball`` or ``--sport hockey`` to keep each sport under its own maker label.
+Repeat ``--add YEAR MAKER --list FILE`` for multiple sets of one sport. Give one shared ``--source`` or one per list.
 
 The checklist is also what the cards that were read are held against: a card number that the set
 gives to another player was misread, and a name that was read a letter off is put right.
@@ -39,6 +40,8 @@ import csv
 import datetime
 import difflib
 import re
+import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from card_grading import capture, duplicates, identify, identity_drafts, pricedb, prices, scans
@@ -143,10 +146,14 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
     Returns the number of cards of the set, and the number of lines (cards and variations) that
     have a price.
     """
+    return add_sets(library, [(year, brand, lines, source)], as_of)[0]
+
+
+def _set_rows(year: str, brand: str, lines: list[str], source: str, as_of: str) -> tuple[list[dict], list[dict]]:
+    """Build both lists for a set before changing any files."""
     cards = parse_list(lines)
     if not cards:
         raise SetError("The list holds no line with a card number, such as: Reggie Jackson #650|1.86|31.00|166.71")
-    as_of = as_of or datetime.date.today().isoformat()
     brand = brand.upper()
     of_this_set = prices._key({"year": year, "brand": brand})[:2]
 
@@ -168,9 +175,29 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
                + (" (ROOKIE CARD)" if card["rookie"] else ""),
                **{key: card[key] for key in prices.PRICE_FIELDS}, "source": card["source"] or source, "as_of": as_of}
               for card in cards if any(card[key] for key in prices.PRICE_FIELDS)]
+    return checklist, priced
+
+
+def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
+             as_of: str | None = None) -> list[tuple[int, int]]:
+    """Validate a batch of (year, maker, lines, source), then merge each CSV once under the library lock."""
+    as_of = as_of or datetime.date.today().isoformat()
+    replacing = set()
+    checklist, priced, counts = [], [], []
+    for year, brand, lines, source in listings:
+        key = prices._key({"year": year, "brand": brand})[:2]
+        if key in replacing:
+            raise SetError(f"More than one list for {year} {brand}. Combine its lines in one file.")
+        replacing.add(key)
+        cards, entries = _set_rows(year, brand, lines, source, as_of)
+        counts.append((len(cards), len(entries)))
+        checklist.extend(cards)
+        priced.extend(entries)
+    if not counts:
+        return []
 
     library.mkdir(parents=True, exist_ok=True)
-    with catalogue_lock(library):
+    with catalogue_lock(library), tempfile.TemporaryDirectory(dir=library) as staging:
         for file, columns, new in ((CHECKLIST_FILE, CHECKLIST_COLUMNS, checklist),
                                    (prices.GUIDE_FILE, prices.GUIDE_COLUMNS, priced)):
             path = library / file
@@ -178,12 +205,12 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
             if path.is_file():
                 with open(path, newline="", encoding="utf-8-sig") as f:
                     before = list(csv.DictReader(f))
-                kept = [row for row in before if prices._key(row)[:2] != of_this_set]
+                kept = [row for row in before if prices._key(row)[:2] not in replacing]
                 if file == prices.GUIDE_FILE:
                     # A short list can coexist with previously collected lower grades.
                     # A different player or variation at the same number must never inherit them.
                     previous = {(prices._key(row), (row.get("player") or "").strip().upper()): row for row in before
-                                if prices._key(row)[:2] == of_this_set}
+                                if prices._key(row)[:2] in replacing}
                     for row in new:
                         earlier = previous.get((prices._key(row), row["player"]))
                         if not earlier:
@@ -199,13 +226,13 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
                             row["source"] = f"{row['source']}; {label}".strip("; ")
             rows = sorted(kept + new, key=lambda row: (row.get("year") or "", (row.get("brand") or "").upper(),
                                                        _number_order(row.get("card_number") or "")))
-            temporary = path.with_name(path.name + ".tmp")
-            with open(temporary, "w", newline="") as f:
+            with open(Path(staging) / file, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=columns, restval="", extrasaction="ignore")
                 writer.writeheader()
                 writer.writerows(rows)
-            temporary.replace(path)
-    return len(checklist), len(priced)
+        for file in (CHECKLIST_FILE, prices.GUIDE_FILE):
+            (Path(staging) / file).replace(library / file)
+    return counts
 
 
 def _names_read(row: dict) -> list[str]:
@@ -567,22 +594,49 @@ def inventory(rows: list[dict], checklist: Checklist) -> list[dict]:
     return result
 
 
+def _import_lists(args: argparse.Namespace) -> None:
+    """Read lists in command-line order. A missing or malformed later list must leave the earlier sets alone."""
+    if len(args.list) != len(args.add):
+        raise SetError("Each --add needs --list, a file with the cards of the set")
+    if len(args.source) not in (0, 1, len(args.add)):
+        raise SetError("Give one shared --source or one --source per list")
+    sources = args.source if len(args.source) > 1 else (args.source or [""]) * len(args.add)
+    skipped = []
+
+    def listings():
+        for (year, brand), path, source in zip(args.add, args.list, sources, strict=True):
+            try:
+                lines = path.read_text(encoding="utf-8-sig").splitlines()
+            except UnicodeDecodeError as error:
+                raise SetError(f"{path} cannot be read ({error}): save it in UTF-8") from error
+            except OSError as error:
+                raise SetError(f"Cannot read --list file {path}: {error.strerror}") from error
+            skipped.append(left_out(lines))
+            yield year, brand, lines, source
+
+    counts = add_sets(args.library, listings())
+    for (year, brand), (cards, priced), omitted in zip(args.add, counts, skipped, strict=True):
+        print(f"{year} {brand.title()}: {cards} cards in the checklist, {priced} lines with a price in the price guide")
+        if omitted:
+            print(f"{len(omitted)} line(s) without a card number were left out, for example: " + "; ".join(omitted[:3]))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="What a card library holds of every set, and what is missing")
     parser.add_argument("-l", "--library", type=Path, required=True, help="Folder of the card library")
     parser.add_argument("--missing", nargs=2, metavar=("YEAR", "MAKER"), default=None,
                         help="List the cards of this set that the library does not have, e.g. --missing 1981 Fleer")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Write the missing cards to this CSV file")
-    parser.add_argument("--add", nargs=2, metavar=("YEAR", "MAKER"), default=None,
-                        help="Add the list of this set to the library's checklist and price guide (needs --list)")
-    parser.add_argument("--list", type=Path, default=None, help="File with the cards of the set that --add names")
-    parser.add_argument("--source", default="", help="Where the list is from, for --add")
+    parser.add_argument("--add", nargs=2, metavar=("YEAR", "MAKER"), action="append", default=[],
+                        help="Add a set to the checklist and price guide. Repeat with --list for more sets.")
+    parser.add_argument("--list", type=Path, action="append", default=[], help="One file for each --add, in order")
+    parser.add_argument("--source", action="append", default=[], help="One shared source or one for each --list")
     parser.add_argument("--sport", choices=pricedb.SPORTS,
                         help="Keep sets separate by sport for --add and --missing. Use 1979 or 1979-80 for a season.")
     args = parser.parse_args(argv)
 
     try:
-        for selection in (args.add, args.missing):
+        for selection in (*args.add, args.missing):
             if not selection:
                 continue
             if args.sport or re.fullmatch(r"\d{4}[-–/]\d+", selection[0]):
@@ -594,19 +648,7 @@ def main(argv: list[str] | None = None) -> None:
                 if not selection[1]:
                     raise SetError(f"Give the maker of the {args.sport} set, for example Topps")
         if args.add:
-            if args.list is None or not args.list.is_file():
-                raise SetError("--add needs --list, a file with the cards of the set")
-            try:
-                lines = args.list.read_text(encoding="utf-8-sig").splitlines()
-            except UnicodeDecodeError as error:
-                raise SetError(f"{args.list} cannot be read ({error}): save it in UTF-8") from error
-            cards, priced = add_set(args.library, *args.add, lines, args.source)
-            print(f"{args.add[0]} {args.add[1].title()}: {cards} cards in the checklist, {priced} lines with a price "
-                  "in the price guide")
-            skipped = left_out(lines)
-            if skipped:
-                print(f"{len(skipped)} line(s) without a card number were left out, for example: "
-                      + "; ".join(skipped[:3]))
+            _import_lists(args)
             with catalogue_lock(args.library):
                 columns, rows = read_catalogue(args.library / CATALOGUE_FILE)
                 changed = check_rows(rows, load_checklist(args.library), identify.load_watchlist(args.library),
