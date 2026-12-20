@@ -89,16 +89,25 @@ CardAtlas includes an optional private SANE `epsonds` driver module under [`driv
 1. With the private driver built and the feeder **empty**, connect the FF-680W over Wi-Fi or USB and click **Refresh**.
 2. Select the scanner and click **Check scanner** (available even when **Standard driver** is selected).
 3. The tool queries device capabilities and read-only front/back start positions, origin, and supported ranges without feeding or modifying settings. If the scanner declines the maintenance query, available capabilities are still shown.
-4. Positions are signed device codes (`0` is a real reading; `—` means unavailable). Overscan dimensions reported are nominal—always verify actual capture with test passes.
+4. Positions are signed device codes. A zero is a real reading and a dash means unavailable. The scanner's nominal overscan dimensions can differ from the backing visible in a scan.
 5. Results save to `<library>/calibration/hardware/` as JSON. **Download readings** bundles the latest check plus the earliest complete baseline for the same scanner (matched across USB and Wi-Fi by a hash of the serial number).
 
-### Comparing Overscan & Feed Speed Passes
+### Testing the leading edge in one pass
 
-Under **Calibration driver**, select **FF-680W card driver · experimental** and keep the same card or stack across the 300 dpi passes.
+After updating the driver, run **Check scanner** with an empty feeder. Earlier checks did not record the new options. Select **New test card**, **Vertical · Short edge first**, and **FF-680W card driver · experimental**. Choose a 300 dpi setting and **Select A**. Load one inexpensive card and press **Scan one test card** once. Edge B is optional.
 
-1. **Card native (A, then 180° B):** Baseline using scanner-reported page dimensions; preserves native scanner JPEGs where available with no blank-row padding.
-2. **Card overscan (A, then 180° B):** Requests optional feeder overscan within the `110 × 100 mm` window (stops before feeding if the scanner does not advertise support). Verify actual extra margin using the incoming edge strips and **Scan details and timing**.
-3. **Feed speed (optional):** If **Feed speed for test passes** appears, baseline with **Device default**, then repeat A/B at an advertised speed. Results stay separated by speed, resolution, and overscan mode. Repeat at 600 dpi if needed.
+| Setting | What the scanner is asked to do |
+| --- | --- |
+| Card native | Capture the baseline with the scanner's actual page lengths and no blank-row padding. |
+| Card overscan | Request ordinary feeder overscan. |
+| Extra border | Request extra backing for CardAtlas to crop. Automatic cropping and skew correction on the Epson stay off. |
+| Overscan + paper end | Request ordinary overscan with paper end detection. Check the trailing edge as well as the leading edge. |
+
+The two additional settings appear when the selected scanner advertises the necessary options. Each overscan pass checks the scanner's active mode and `110 × 100 mm` window before feeding. If the scanner cannot confirm both, the pass stops. You can still select **Card native** explicitly. Saved passes remain available for review if a setting later becomes unavailable.
+
+**Saved pass** shows the smallest leading gap and the page where it occurred. A confirmed scan window can still produce a zero gap. Look for at least **0.5 mm of real backing** on all four incoming edges of both faces, then check the saved crops and corners. **Scan details and timing** includes the confirmed pixel origin when available. Older passes show that overscan was requested without a saved confirmation.
+
+For a controlled comparison, use the same card, face, edge and resolution across settings. Keep **Device default** speed unless testing a reported speed. The options also work at 600 dpi or with a fixed ten-card stack. Use the A/B procedure above to compare full corner coverage.
 
 ### Building the Private Driver on macOS
 
@@ -109,6 +118,6 @@ Install Xcode Command Line Tools plus Homebrew packages `pkgconf`, `jpeg-turbo`,
 .venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
 ```
 
-- [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies [`epsonds-card.patch`](../drivers/ff680w/epsonds-card.patch) and [`card-inspect.h`](../drivers/ff680w/card-inspect.h) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.
+- [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies the [private driver patch and headers](../drivers/ff680w/README.md) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.
 - Rebuild after modifying files in `drivers/ff680w/`. You can remove `_epsonds_card_v1.so` whenever the app is closed.
 - Unit tests run against synthetic images and a loopback simulator—they do not exercise physical feeder hardware.

@@ -1393,7 +1393,42 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, 
     assert inspection["posts"] == [["/api/calibration/inspect", {"device": device}]]
     assert inspection["choices"] == ["default", "fast"]
     assert "Fast" in inspection["choice"] and "Edge B" in inspection["choice"]
-    assert inspection["progress"] == "1 of 4 completed"
+    assert inspection["progress"] == "One pass at a time"
+
+
+def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    device = "epsonds:net:127.0.0.1"
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    monkeypatch.setattr(capture, "inspect_scanner", lambda selected: {
+        "model": "FF-680W", "scanner_id": None, "speeds": [], "overscan": selected != device,
+        "crop_overscan": selected == device, "paper_end": selected != device,
+        "positions": {key: card_driver._position(b"", b"") for key in ("front", "back", "origin")}, "warning": "",
+    })
+    check = calibration.inspect_hardware(library, device)
+    calibration.inspect_hardware(library, "epsonds:libusb:001:002")
+    data = call(server + "/api/calibration")[1]
+    session = "c" * 32
+    setup = dict(session=session, profile="300-software-overscan", edge="A", device=device, card_count=1,
+                 feed="short", flipped=False)
+    pages = [dict(number=n, status="contact", pixels=[1296, 1080], corners=2, tight_mm={"leading": gap})
+             for n, gap in ((1, 0.12), (2, 0.0))]
+    driver = dict(backend="epsonds-card-v1", mode="software-overscan", overscan_requested=True,
+                  verified_window_px=[625, 0, 1296, 1181], pages=[])
+    data.update(session=session, sessions=[dict(id=session, started=check["checked_at"], device=device)],
+                runs=[dict(**setup, id="d" * 32, captured=check["checked_at"], pages=pages, driver=driver,
+                           issues=[], usable=True)])
+    history = tmp_path / "borders.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(server, tmp_path, "--borders", str(history))
+    assert not ui["errors"]
+    result = ui["borders"]
+    assert result["firstBorder"] and not result["firstEnd"] and result["otherEnd"]
+    assert "0.00 mm on page 2" in result["summary"] and "confirmed Extra border" in result["summary"]
+    assert result["savedOnly"] and result["attempts"] == 0
+    assert result["posts"] == [["/api/calibration", setup]]
 
 
 def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):

@@ -14,12 +14,7 @@ from PIL import Image
 from card_grading import capture, card_driver, sane_client
 
 
-def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
-              maintenance=True, limits=b"", current=b"", pairs=1):
-    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
-            b"#ADFOVSNd010d020#S/Nh008TESTONLY#PRDh007" + model + b"#---")
-    capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
-            + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
+def _frames(raw, pairs):
     sides = []
     for face, color, rows in ((b"A", "blue", 782), (b"B", "red", 775)):
         images = []
@@ -38,7 +33,17 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
     # retain that side's identity. The front then gets a separate page-end reply.
     last, pixels = sides[0][-1]
     pair = sides[0][:-1] + sides[1] + [(b"", b""), (b"#typIM0A", pixels), (last, b"")]
-    images = iter(pair * pairs + [(b"#errADF PE  ", b"")])
+    return iter(pair * pairs + [(b"#errADF PE  ", b"")])
+
+
+def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
+              maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
+              readback_header=b"", frames=None):
+    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
+            b"#ADFOVSNd010d020#S/Nh008TESTONLY#PRDh007" + model + b"#---")
+    capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
+            + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
+    images = _frames(raw, pairs) if frames is None else iter(frames)
     channel, _ = listener.accept()
     with channel, channel.makefile("rb") as stream:
         channel.settimeout(8)
@@ -48,6 +53,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
 
         send(b"HELLO")
         pending = b""
+        applied = b""
         checking = False
         while header := stream.read(12):
             _, kind, _, size, _ = struct.unpack(">2sHHIH", header)
@@ -70,12 +76,18 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             commands.append(request)
             cmd = request[:4]
             tokens = b""
-            if cmd == b"PARA":
+            if cmd == b"PARA" or request == b"RESAx0000008":
                 send(b"")
                 continue
-            if cmd == b"#ADF":
+            if request == b"#ADF#ACQ":
+                cmd = b"RESA"
+                tokens = readback_header
+                pending = (applied if readback is None else readback) + b"#---"
+            elif cmd == b"#ADF":
                 cmd = b"PARA"
-                tokens = b"#parFAIL" if reject else b"#parOK  "
+                tokens = b"#parFAIL" if reject else ack
+                area = request.index(b"#ACQ")
+                applied = request[:request.index(b"#", 1)] + request[area:area + 36]
             if checking:
                 pending = {b"INFO": b"#---", b"CAPA": limits + b"#---",
                            b"RESA": current + b"#---", b"FIN ": b""}[cmd]
@@ -105,12 +117,12 @@ def loopback():
         listener.listen(1)
         commands = []
 
-        def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, **options):
+        def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, dpi=300, **options):
             sim = pool.submit(_simulate, listener, commands, **options)
             try:
                 if mode is None:
                     return capture.inspect_scanner("epsonds:net:127.0.0.1")
-                return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True,
+                return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True, resolution=dpi,
                                           calibration_cards=calibration_cards, card_mode=mode, card_speed=card_speed)
             finally:
                 sim.result()
@@ -125,6 +137,7 @@ def test_inspection_only_reads_the_selected_device(loopback):
     assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ",
                         b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000"]
     assert report["duplex"] and report["overscan"] and report["auto_prefeed"]
+    assert report["crop_overscan"] is False and report["paper_end"] is False
     assert report["overscan_size_mm"] == [2.54, 5.08] and report["speeds"] == ["fast"]
     assert report["scanner_id"] and "TESTONLY" not in json.dumps(report)
     assert report["positions"] == {
@@ -144,9 +157,11 @@ def test_denied_inspection_does_not_retry_or_write(loopback):
 
 def test_grouped_flags_and_refused_position_read_keep_the_ranges(loopback):
     run, commands = loopback
-    report = run(overscan=False, speed=b"#ADFFASTSLOW#ADFOVSNOVTN", limits=b"#ADFTOPFd-10d010",
+    report = run(overscan=False, speed=b"#ADFFASTSLOW#ADFOVSNOVTN#ADFPEDT", limits=b"#ADFTOPFd-10d010",
                  current=b"#errADF BUSY")
     assert report["overscan"] and report["speeds"] == ["fast", "slow"]
+    assert report["crop_overscan"] and report["paper_end"]
+    assert card_driver.supported_modes(report) == list(card_driver.MODES)
     assert report["positions"]["front"] == {"range": [-10, 10], "current": None, "status": "partial"}
     assert report["warning"] and commands[-1] == b"FIN x0000000"
 
@@ -192,7 +207,7 @@ def test_one_duplex_feed_uses_actual_page_sizes(loopback, tmp_path, mode, raw):
     run, commands = loopback
     pages = run(tmp_path, mode, raw=raw, overscan=not raw)
     assert commands.count(b"TRDTx0000000") == 1
-    params, = [block for block in commands if block.startswith(b"#ADF")]
+    params, = [block for block in commands if block.startswith(b"#ADFDPLX")]
     assert params.startswith(b"#ADFDPLXOVSN#" if mode == "overscan" else b"#ADFDPLX#")
     assert b"SKEW" not in params and b"CRP " not in params and b"#RSMd300" in params
     assert len(pages) == 2
@@ -204,7 +219,91 @@ def test_one_duplex_feed_uses_actual_page_sizes(loopback, tmp_path, mode, raw):
     report = json.loads((tmp_path / "sane.json").read_text())
     assert report["mode"] == mode
     assert report["overscan_requested"] == (mode == "overscan")
+    assert ("verified_window_px" in report) == (mode == "overscan")
+    assert commands.count(b"#ADF#ACQ") == (mode == "overscan")
     assert [p["received_lines"] for p in report["pages"]] == [782, 775]
+
+
+@pytest.mark.parametrize("mode,features,prefix", [
+    ("software-overscan", b"#ADFOVTN", b"#ADFDPLXOVTN#"),
+    ("overscan-end", b"#ADFOVSNOVTN#ADFPEDT", b"#ADFDPLXOVSNPEDT#"),
+])
+@pytest.mark.parametrize("dpi", [300, 600])
+def test_border_modes_read_back_the_window_before_one_feed(loopback, tmp_path, mode, features, prefix, dpi):
+    run, commands = loopback
+    pages = run(tmp_path, mode, overscan=False, speed=features, dpi=dpi)
+    params, = [cmd for cmd in commands if cmd.startswith(b"#ADFDPLX")]
+    assert params.startswith(prefix) and b"CRP " not in params and b"SKEW" not in params
+    assert b"\x1cZ" not in commands and commands.count(b"TRDTx0000000") == 1
+    start = commands.index(params)
+    assert commands[start + 1:start + 4] == [b"RESAx0000008", b"#ADF#ACQ", b"TRDTx0000000"]
+    report = json.loads((tmp_path / "sane.json").read_text())
+    assert report["mode"] == mode and report["overscan_requested"]
+    assert mode in report["advertised_modes"]
+    if mode == "software-overscan":
+        assert report["advertised_modes"] == ["native", "software-overscan"]
+    left, top, width, height = report["verified_window_px"]
+    assert left > 0 and top == 0 and abs(width * 25.4 / dpi - 110) < 1 and abs(height * 25.4 / dpi - 100) < 1
+    assert b"#ACQi%07di%07di%07di%07d" % (left, top, width, height) in params
+    assert len(pages) == 2 and [p["received_lines"] for p in report["pages"]] == [782, 775]
+
+
+@pytest.mark.parametrize("mode,features", [
+    ("software-overscan", b"#ADFOVSN#ADFPEDT"),
+    ("software-overscan", b"#ADFOVTN!"),
+    ("overscan-end", b"#ADFPEDT"),
+    ("overscan-end", b"#ADFOVSNOVTN"),
+])
+def test_live_capability_must_cover_every_flag(loopback, tmp_path, mode, features):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="does not advertise"):
+        run(tmp_path, mode, overscan=False, speed=features)
+    assert not any(cmd.startswith((b"PARA", b"TRDT", b"IMG ")) for cmd in commands)
+    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("ack", [b"", b"#parLOST", b"#parFAIL", b"#parOK  #parFAIL", b"#errADF BUSY"])
+def test_invalid_or_lost_parameter_ack_aborts_before_readback(loopback, tmp_path, ack):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="did not accept"):
+        run(tmp_path, "overscan", ack=ack)
+    assert b"#ADF#ACQ" not in commands and b"TRDTx0000000" not in commands
+    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("options", [
+    {"readback": b""},
+    {"readback": b"#ADFDPLXOVSN"},
+    {"readback_header": b"#errADF BUSY"},  # Followed by a correct data payload.
+    {"readback": b"#ADFDPLX#ACQi0000625i0000000i0001296i0001181"},
+    {"readback": b"#ADFDPLXOVSN#ACQi0000625i0000001i0001296i0001181"},
+    {"readback": b"#ADFDPLXOVSN#ACQi0000625i0000000i0001296i000118"},
+    {"readback": b"#ADFDPLXOVSN#ACQi0000625i0000000i0001296i000118X"},
+    {"readback": b"#ADFDPLXOVSN#ACQi0000625i0000000i0001296i0001181#ADFDPLXOVSN"},
+])
+def test_unconfirmed_overscan_never_transfers_or_retries(loopback, tmp_path, options):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="did not confirm"):
+        run(tmp_path, "overscan", **options)
+    assert commands.count(b"#ADF#ACQ") == 1 and not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
+    assert commands[-1] == b"FIN x0000000" and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("applied", [b"OVTN", b"DPLXOVSN", b"DPLXOVTNSKEW", b"DPLXOVTNCRP ",
+                                      b"DPLXOVTNCRPI", b"DPLXOVTNOVSN", b"DPLXOVTNPEDT"])
+def test_changed_mode_or_device_edits_block_software_overscan(loopback, tmp_path, applied):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="did not confirm"):
+        run(tmp_path, "software-overscan", speed=b"#ADFOVTN",
+            readback=b"#ADF" + applied + b"#ACQd625d000i0001296i0001181")
+    assert b"TRDTx0000000" not in commands
+
+
+def test_readback_accepts_reordered_flags_and_decimal_coordinates(loopback, tmp_path):
+    run, commands = loopback
+    pages = run(tmp_path, "overscan-end", speed=b"#ADFPEDT",
+                readback=b"#ACQd625d000i0001296i0001181#ADFPEDTOVSNDPLX")
+    assert len(pages) == 2 and commands.count(b"TRDTx0000000") == 1
 
 
 def test_overscan_calibration_stops_at_ten_pairs_in_one_transfer(loopback, tmp_path):
@@ -219,6 +318,38 @@ def test_overscan_calibration_stops_at_ten_pairs_in_one_transfer(loopback, tmp_p
         with Image.open(path) as image:
             assert image.getpixel((0, 0))[2 if n % 2 == 0 else 0] >= 250
         assert path.with_suffix(".jpg").is_file()
+
+
+@pytest.mark.parametrize("invalid", [b"#typIM0C", b"#typIM0", b"#errADF PJ  ", b"#errADF"])
+def test_unknown_side_or_error_with_page_end_never_becomes_a_front(loopback, tmp_path, invalid):
+    run, commands = loopback
+    jpeg = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(jpeg, format="JPEG")
+    frames = [(invalid + b"#peni0000064i0000064", jpeg.getvalue())]
+    with pytest.raises(capture.CaptureError, match="transfer failed"):
+        run(tmp_path, "software-overscan", speed=b"#ADFOVTN", frames=frames)
+    assert commands.count(b"IMG x0000000") == 1 and not list(tmp_path.iterdir())
+
+
+def test_archived_overscan_confirmation_cannot_replace_a_verified_pass():
+    report = {"backend": "epsonds-card-v1", "mode": "overscan", "overscan_requested": True,
+              "overscan_advertised": True, "pages": [{"expected_lines": 1080, "received_lines": 1080}] * 2}
+    args = ("overscan", "default", 300, 1)
+    assert card_driver.confirmed(report, *args, require_readback=False)
+    assert not card_driver.confirmed(report, *args, require_readback=True)
+    report.update(verified_window_px=[625, 0, 1296, 1181], advertised_modes=["native"])
+    assert not card_driver.confirmed(report, *args, require_readback=True)
+    report["advertised_modes"].append("overscan")
+    assert card_driver.confirmed(report, *args, require_readback=True)
+    for pages in (None, [None, None], [{}, {}], [{"expected_lines": 1080}] * 2):
+        assert not card_driver.confirmed(report | {"pages": pages}, *args, require_readback=True)
+
+
+def test_old_binary_cannot_silently_run_unverified_overscan():
+    settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100}
+    for mode in ("overscan", *card_driver.EXTRA_MODES):
+        with pytest.raises(RuntimeError, match="Rebuild"):
+            card_driver.prepare(object(), None, mode, settings)
 
 
 def test_private_short_load_keeps_completed_pages_without_restarting(loopback, tmp_path):

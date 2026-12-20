@@ -51,9 +51,9 @@ sane_epsonds_card_inspect_v1(SANE_Handle handle, struct card_inspection *out)
 		return SANE_STATUS_INVAL;
 	memset(out, 0, sizeof(*out));
 	out->duplex = s->hw->adf_is_duplex;
-	out->overscan = s->hw->adf_has_overscan;
-	out->fast = s->hw->adf_fast;
-	out->slow = s->hw->adf_slow;
+	out->overscan = !!(s->hw->card_caps & CARD_OVSN);
+	out->fast = !!(s->hw->card_caps & CARD_FAST);
+	out->slow = !!(s->hw->card_caps & CARD_SLOW);
 	out->prefeed = s->hw->adf_prefeed;
 	out->size_x = s->hw->adf_has_overscan_size ? s->hw->adf_overscan_x : -1;
 	out->size_y = s->hw->adf_has_overscan_size ? s->hw->adf_overscan_y : -1;
@@ -85,18 +85,4 @@ sane_epsonds_card_inspect_v1(SANE_Handle handle, struct card_inspection *out)
 	if (status == SANE_STATUS_GOOD)
 		out->stage = 5;
 	return status;
-}
-
-/* Separate per-pass setting. The check itself never calls this function. */
-SANE_Status
-sane_epsonds_card_speed_v1(SANE_Handle handle, SANE_Int speed)
-{
-	epsonds_scanner *s = handle;
-	if (!s || !s->card_mode || s->scanning)
-		return SANE_STATUS_INVAL;
-	if ((speed == 1 && s->hw->adf_fast) || (speed == 2 && s->hw->adf_slow)) {
-		s->card_speed = speed;
-		return SANE_STATUS_GOOD;
-	}
-	return SANE_STATUS_UNSUPPORTED;
 }

@@ -941,6 +941,43 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.inspection = { offline, choices, posts, blocked: getElementById("cal-start").disabled,
       progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent };
   }
+  if (flags.includes("--borders") && !errors.length) {
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--borders") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (options.method === "POST") {
+        posts.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
+          name: "Calibrate scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    page.devices = Object.keys(data.inspections).map(device => ({ device, preferred: true, label: "Test Epson" }));
+    await vm.runInContext('detectedScanners = devices; $("calibration").open = true; loadCalibration()', page);
+    const start = getElementById("cal-start"), picker = getElementById("cal-device");
+    const select = label => getElementById("cal-grid").children.find(b =>
+      b.tagName === "BUTTON" && b.ariaLabel.startsWith("300 dpi · " + label + ", edge A"));
+    const first = picker.value, check = data.inspections[first].latest;
+    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
+    const result = report.borders = { posts, summary: content(getElementById("cal-report")),
+      firstEnd: !!select("Overscan + paper end"), firstBorder: !!select("Extra border") };
+    picker.value = page.devices.find(d => d.device !== first).device;
+    picker.onchange();
+    result.otherEnd = !!select("Overscan + paper end");
+    const modes = check.card_modes;
+    check.card_modes = ["native"];
+    picker.value = first;
+    picker.onchange();
+    select("Extra border").onclick();
+    result.savedOnly = start.disabled && getElementById("cal-hint").textContent.includes("review only");
+    await start.onclick();
+    result.attempts = posts.length;
+    check.card_modes = modes;
+    picker.onchange();
+    select("Extra border").onclick();
+    await start.onclick();
+    await start.onclick();
+  }
   if (flags.includes("--boundary") && !errors.length) {
     // Switch faces before the first response arrives. The delayed front must never paint over the back.
     const scans = JSON.parse(fs.readFileSync(flags[flags.indexOf("--boundary") + 1], "utf8"));

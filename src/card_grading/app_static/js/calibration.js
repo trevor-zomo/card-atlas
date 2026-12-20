@@ -12,8 +12,10 @@ const calLabels = { clear: "Clear", contact: "At page start", thin: "Narrow marg
 const calDate = iso => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 const calProfile = id => calibrationData.profiles.find(p => p.id === id);
 const calSpeeds = { default: "Device default", fast: "Fast", slow: "Slow" };
-const calSetting = p => (p.card_mode === "native" ? "Card native" : p.card_mode === "overscan" ? "Card overscan"
-  : p.area_mm ? "Standard" : "Full area") + (p.speed && p.speed !== "default" ? " · " + calSpeeds[p.speed] : "");
+const calModes = { native: "Card native", overscan: "Card overscan", "software-overscan": "Extra border",
+  "overscan-end": "Overscan + paper end" };
+const calSetting = p => (calModes[p.card_mode] || (p.area_mm ? "Standard" : "Full area")) +
+  (p.speed && p.speed !== "default" ? " · " + calSpeeds[p.speed] : "");
 const calName = id => {
   const p = calProfile(id);
   return p.dpi + " dpi · " + calSetting(p);
@@ -21,16 +23,22 @@ const calName = id => {
 const calRunLabel = r => calName(r.profile) + " · " + calDirection(r) + " · Edge " + r.edge;
 const calCardDriver = () => $("cal-driver").value === "card";
 const calCheck = () => calibrationData?.inspections?.[$("cal-device").value]?.latest;
-const calOverscan = () => calCheck()?.overscan ?? !calibrationData.runs.some(r => r.driver?.overscan_advertised === false);
+function calSupports(mode) {
+  if (!mode || mode === "native") return true;
+  const check = calCheck();
+  if (check?.card_modes) return check.card_modes.includes(mode);
+  return mode === "overscan" && (check?.overscan ??
+    !calibrationData.runs.some(r => r.device === $("cal-device").value && r.driver?.overscan_advertised === false));
+}
 const calProfiles = () => calibrationData.profiles.filter(p => !!p.card_mode === calCardDriver() &&
   (!p.card_mode || p.speed === $("cal-speed").value) &&
-  (p.card_mode !== "overscan" || calOverscan() || calibrationData.runs.some(r => r.profile === p.id)));
+  (calSupports(p.card_mode) || calibrationData.runs.some(r => r.profile === p.id)));
 const calSlots = () => calProfiles().flatMap(p => ["A", "B"].map(e => calKey(p.id, e)));
 
 function nextCalibrationSlot() {
   const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r.usable]));
   calSlot = calSlots().find(key => !completed.get(key) &&
-    (calProfile(key.split("/")[0]).card_mode !== "overscan" || calOverscan())) || "";
+    calSupports(calProfile(key.split("/")[0]).card_mode)) || "";
 }
 
 function renderScannerCheck() {
@@ -45,13 +53,16 @@ function renderScannerCheck() {
   box.replaceChildren();
   if (!check) return;
   const { latest, baseline } = check;
-  const flags = [[latest.duplex, "Duplex"], [latest.overscan, "Overscan"], [latest.auto_prefeed, "Auto prefeed"]];
+  const flags = [[latest.duplex, "Duplex"], [latest.overscan, "Overscan"], [latest.crop_overscan, "Extra border"],
+    [latest.paper_end, "Paper end detection"], [latest.auto_prefeed, "Auto prefeed"]];
   const available = flags.filter(([yes]) => yes).map(([, label]) => label);
   const speeds = latest.speeds.map(speed => calSpeeds[speed]).join(", ") || "Device default only";
   box.append(h("p", {}, "Reported features · " + (available.join(", ") || "None") + " · Feed speed · " + speeds));
   if (latest.overscan && latest.overscan_size_mm) box.append(h("p", {},
     "Nominal overscan · " + latest.overscan_size_mm.join(" × ") + " mm"));
-  if (!latest.overscan) box.append(h("p", {}, "The scanner did not advertise overscan."));
+  if (latest.crop_overscan == null && data.card_driver) box.append(h("p", { className: "hint" },
+    "Check the scanner again with the updated driver to look for more overscan options."));
+  else if (!latest.overscan && !latest.crop_overscan) box.append(h("p", {}, "The scanner did not advertise overscan."));
   if (latest.warning) box.append(h("div", { className: "notice warn" }, latest.warning));
   const body = h("tbody");
   for (const [key, label] of [["front", "Front start"], ["back", "Back start"], ["origin", "Origin"]]) {
@@ -113,7 +124,8 @@ function gateCalibration() {
   const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
   const unavailable = calCardDriver() && !calibrationData?.card_driver;
-  const unsupported = calSlot && calProfile(calSlot.split("/")[0])?.card_mode === "overscan" && !calOverscan();
+  const mode = calSlot && calProfile(calSlot.split("/")[0])?.card_mode;
+  const unsupported = !calSupports(mode);
   const needsEpson = calCount() === 10 && !/^epsonds:(net|libusb):.+/.test($("cal-device").value);
   const noSpeed = calCardDriver() && $("cal-speed").value !== "default" &&
     !calCheck()?.speeds.includes($("cal-speed").value);
@@ -137,8 +149,11 @@ function gateCalibration() {
     : wrongDevice ? "Choose the original scanner or start a new session."
     : needsEpson ? "Choose an Epson scanner for a ten-card pass."
     : noSpeed ? "This speed is available for review only. Check the scanner or select Device default."
-    : calCardDriver() && calibrationData && !calOverscan() ? "This scanner did not advertise overscan. Use Card native or the standard driver."
-    : calCardDriver() ? "Card native keeps the rows reported by the scanner. Card overscan asks for extra border. Compare both at the same dpi."
+    : unsupported ? "This saved setting is available for review only. Check the scanner or choose Card native."
+    : mode === "software-overscan" ? "Ask the Epson to capture extra backing for CardAtlas to crop. Scanner cropping and skew correction stay off."
+    : mode === "overscan-end" ? "Requests overscan with paper end detection. Check both the leading and trailing edges."
+    : mode === "overscan" ? "The driver checks overscan and the scan area before feeding. Measure the actual gap on both faces."
+    : calCardDriver() ? "Card native keeps the rows reported by the scanner. Use Check scanner with the feeder empty to find overscan options."
     : "One pass per press. Full area tests are optional and can use over " +
       (calCount() === 10 ? "2 GB" : "200 MB") + " at 600 dpi.";
   if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && job.number !== calLastJob) {
@@ -194,13 +209,15 @@ function renderCalibration() {
   const { runs, comparison } = calibrationData;
   const latest = new Map(runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r]));
   const grid = $("cal-grid");
+  const slots = calSlots();
   grid.replaceChildren(...["Scan setting", "Edge A first", "Edge B first"].map(label => h("span", {}, label)));
   for (const profile of calProfiles()) {
     grid.append(h("div", {}, h("strong", {}, profile.dpi + " dpi"), h("small", {}, calSetting(profile))));
     for (const edge of ["A", "B"]) {
       const slot = calKey(profile.id, edge), r = latest.get(slot);
       const clear = r?.pages.every(p => p.status === "clear");
-      const label = !r ? "Pass " + (calSlots().indexOf(slot) + 1) : !r.usable ? "Retry" :
+      const empty = profile.card_mode ? "Select " + edge : "Pass " + (slots.indexOf(slot) + 1);
+      const label = !r ? empty : !r.usable ? "Retry" :
         clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" : "Narrow";
       const button = h("button", { type: "button", ariaLabel: calName(profile.id) + ", edge " + edge + ", " + label,
         className: !r ? "" : clear && r.usable ? "cal-clear" : "cal-warn", onclick: () => {
@@ -213,13 +230,14 @@ function renderCalibration() {
       grid.append(button);
     }
   }
-  const slots = calSlots();
-  $("cal-progress").textContent = slots.filter(key => latest.get(key)?.usable).length + " of " + slots.length + " completed";
+  const completedSlots = slots.filter(key => latest.get(key)?.usable).length;
+  $("cal-progress").textContent = calCardDriver() ? "One pass at a time" : completedSlots + " of " + slots.length + " completed";
   const [profile, edge] = calSlot.split("/");
   const stack = calCount() === 10, vertical = calFeed() === "short";
-  $("cal-instructions").textContent = stack
+  const load = stack
     ? "Load exactly 10 separate, same-size cards. Use the same stack across settings. Choose varied sports, years and borders. Set the guides just against the edges."
     : "Use the same inexpensive card with a distinctive picture throughout. Set the guides just against its edges.";
+  $("cal-instructions").textContent = calCardDriver() ? "Choose any setting. Edge B is optional. " + load : load;
   $("cal-card").setAttribute("x", vertical ? "30" : "8");
   $("cal-card").setAttribute("width", vertical ? "34" : "78");
   $("cal-leading").setAttribute("d", vertical ? "M34 22h26" : "M12 22h70");
@@ -308,6 +326,17 @@ function renderCalibrationReport() {
   list.value = r.id;
   box.append(h("div", { className: "cal-head" }, h("h3", {}, "Saved pass"),
     h("a", { href: base + "report.json" }, "Download report")), list);
+  if (r.driver?.overscan_requested) {
+    const area = r.driver.verified_window_px;
+    const confirmation = area ? "Epson confirmed " + calModes[r.driver.mode] + " and a " +
+      area[2] + " × " + area[3] + " px window." : "Overscan was requested. This pass has no saved confirmation.";
+    const measured = r.pages.filter(p => Number.isFinite(p.tight_mm?.leading));
+    const tightest = measured.reduce((a, b) => a.tight_mm.leading <= b.tight_mm.leading ? a : b, measured[0]);
+    const gap = tightest && measured.length === r.pages.length
+      ? "Smallest leading gap · " + tightest.tight_mm.leading.toFixed(2) + " mm on page " + tightest.number
+      : "Leading gap unavailable for one or more pages";
+    box.append(h("p", {}, h("strong", {}, gap), h("br"), confirmation));
+  }
   if (r.notice) box.append(h("div", { className: "notice" }, r.notice));
   for (const issue of r.issues) box.append(h("div", { className: "notice warn" }, issue));
   if (r.card_count === 10) {
@@ -399,10 +428,12 @@ function renderCalibrationReport() {
     h("p", {}, r.device + " · " + r.scan_seconds + " s total · " + r.crop_margin_mm + " mm crop margin"),
     h("p", {}, "Page dimensions · " + [...new Set(r.pages.map(p => p.pixels.join(" × ")))].join(", ") + " px"));
   if (r.driver) {
-    if (r.driver.backend === "epsonds-card-v1") technical.append(h("p", {},
-      "FF-680W · Overscan " + (r.driver.overscan_advertised ? "advertised" : "unavailable") +
-      (r.driver.overscan_requested ? " · Requested for this pass" : " · Off for this pass") +
-      " · Speed request · " + calSpeeds[r.driver.speed || "default"]));
+    if (r.driver.backend === "epsonds-card-v1") {
+      const area = r.driver.verified_window_px;
+      technical.append(h("p", {}, "FF-680W · " + calModes[r.driver.mode] +
+        " · Speed request · " + calSpeeds[r.driver.speed || "default"] +
+        (area ? " · Confirmed origin · " + area[0] + " px across, " + area[1] + " px down" : "")));
+    }
     for (const [index, p] of r.driver.pages.entries()) technical.append(h("p", {},
       "Page " + (index + 1) + " · " + p.first_bytes_ms + " ms to first data · " + p.received_ms + " ms to receive"));
     technical.append(h("p", { className: "hint" }, "These times measure driver calls on the computer. The scanner’s physical trigger time is unknown."));

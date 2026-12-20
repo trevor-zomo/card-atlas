@@ -24,7 +24,8 @@ def build(work: Path, archive: Path | None) -> None:
         raise SystemExit(f"Wrong checksum for {RELEASE}. Existing driver left in place.")
     subprocess.run(["tar", "-xzf", archive, "-C", work], check=True)
     source = work / RELEASE
-    shutil.copy(HERE / "card-inspect.h", source / "backend")
+    for header in ("card-inspect.h", "card-params.h", "card-scan.h"):
+        shutil.copy(HERE / header, source / "backend")
     env = dict(os.environ, BACKENDS="epsonds")
     for key, flag in (("CPPFLAGS", "--cflags-only-I"), ("LDFLAGS", "--libs-only-L")):
         jpeg = subprocess.check_output(["pkg-config", flag, "libjpeg"], text=True).strip()
@@ -47,7 +48,8 @@ def build(work: Path, archive: Path | None) -> None:
     product = source / "backend/.libs/libsane-epsonds.so"
     plugin = ctypes.CDLL(str(product))
     for name in ("sane_init", "sane_open", "sane_epsonds_card_prepare_v1", "sane_epsonds_card_read_v1",
-                 "sane_epsonds_card_inspect_v1", "sane_epsonds_card_speed_v1"):
+                 "sane_epsonds_card_inspect_v1", "sane_epsonds_card_speed_v1",
+                 "sane_epsonds_card_flags_v1", "sane_epsonds_card_prepare_v2", "sane_epsonds_card_window_v1"):
         getattr(plugin, name)
     # Publish only after the patch, build, dynamic dependencies and ABI have all checked out.
     with tempfile.TemporaryDirectory(dir=TARGET.parent) as stage:

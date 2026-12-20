@@ -13,7 +13,12 @@ from pathlib import Path
 from PIL import Image
 
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
-MODES = ("native", "overscan")
+# Low three bits of sane_epsonds_card_flags_v1. OVTN is its own option,
+# independent of OVSN. PEDT is only tested together with ordinary overscan.
+OVSN, OVTN, PEDT = 1, 2, 4
+MODE_FLAGS = {"native": 0, "overscan": OVSN, "software-overscan": OVTN, "overscan-end": OVSN | PEDT}
+MODES = tuple(MODE_FLAGS)
+EXTRA_MODES = ("software-overscan", "overscan-end")
 SPEEDS = {"fast": 1, "slow": 2}
 CALIBRATION_COUNTS = (1, 10)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
@@ -24,6 +29,42 @@ MAX_BYTES = 64 * 1024 * 1024
 def selected_device(device: object) -> bool:
     """Private calls must name an endpoint. Never let SANE pick a default device."""
     return isinstance(device, str) and re.fullmatch(r"epsonds:(?:libusb|net):\S+", device) is not None
+
+
+def _modes(flags: int) -> list[str]:
+    return [mode for mode, required in MODE_FLAGS.items() if flags & required == required]
+
+
+def supported_modes(check: dict) -> list[str]:
+    """Keep unmeasured capabilities unavailable in older hardware reports."""
+    return _modes(sum(bit for bit, key in ((OVSN, "overscan"), (OVTN, "crop_overscan"), (PEDT, "paper_end"))
+                      if check.get(key) is True))
+
+
+def _valid_window(window: object, dpi: int) -> bool:
+    """The centered 110 × 100 mm request, with epsonds' eight-pixel width alignment."""
+    return (isinstance(window, list) and len(window) == 4 and all(type(n) is int for n in window)
+            and window[0] >= 0 and window[1:] == [0, round(110 * dpi / 25.4) & ~7, round(100 * dpi / 25.4)])
+
+
+def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, require_readback: bool) -> bool:
+    """Match the receipt against the requested pass, including both faces of every card."""
+    if (not isinstance(report, dict) or report.get("backend") != "epsonds-card-v1"
+            or report.get("mode") != mode or report.get("speed", "default") != speed
+            or report.get("overscan_requested") is not (mode != "native")):
+        return False
+    # Archived OVSN passes only recorded the request. They remain measurable.
+    if require_readback or mode in EXTRA_MODES:
+        advertised = report.get("advertised_modes")
+        if not (isinstance(advertised, list) and mode in advertised
+                and _valid_window(report.get("verified_window_px"), dpi)):
+            return False
+    elif mode == "overscan" and report.get("overscan_advertised") is not True:
+        return False
+    pages = report.get("pages")
+    return (isinstance(pages, list) and len(pages) == 2 * count
+            and all(isinstance(p, dict) and all(type(p.get(key)) is int and p[key] > 0
+                    for key in ("expected_lines", "received_lines")) for p in pages))
 
 
 class _Positions(ctypes.Structure):
@@ -78,6 +119,15 @@ def _position(limits: bytes, value: bytes) -> dict:
 
 def inspect_device(lib, handle) -> dict:
     """Read only the selected device. A failed maintenance query leaves scan flags intact."""
+    features = {}
+    flags = getattr(lib, "sane_epsonds_card_flags_v1", None)
+    if flags is not None:
+        flags.argtypes = [ctypes.c_void_p]
+        flags.restype = ctypes.c_int
+        available = flags(handle)
+        if available < 0:
+            raise RuntimeError("Could not verify the FF-680W")
+        features = {"crop_overscan": bool(available & OVTN), "paper_end": bool(available & PEDT)}
     inspect = lib.sane_epsonds_card_inspect_v1
     inspect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inspection)]
     inspect.restype = ctypes.c_int
@@ -91,7 +141,7 @@ def inspect_device(lib, handle) -> dict:
                                 getattr(data.current, key) if data.stage == 5 else b"")
                  for key, _ in _Positions._fields_}
     return {
-        "model": "FF-680W", "backend": "epsonds-card-v1",
+        "model": "FF-680W", "backend": "epsonds-card-v1", **features,
         "scanner_id": hashlib.sha256(data.serial).hexdigest()[:16] if data.serial.strip() else None,
         "duplex": bool(data.duplex), "overscan": bool(data.overscan), "auto_prefeed": bool(data.prefeed),
         "overscan_size_mm": ([round(n * 0.254, 3) for n in (data.size_x, data.size_y)]
@@ -115,24 +165,50 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default") -> d
     if mode not in MODES or any(settings.get(k) != v for k, v in (
             ("tl-x", 0), ("tl-y", 0), ("br-x", 110), ("br-y", 100))):
         raise RuntimeError("The FF-680W did not confirm the card scan area. No feed started.")
-    lib.sane_epsonds_card_prepare_v1.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    lib.sane_epsonds_card_prepare_v1.restype = ctypes.c_int
+    configure = getattr(lib, "sane_epsonds_card_prepare_v2", None)
+    if configure is None or not hasattr(lib, "sane_epsonds_card_window_v1"):
+        if mode != "native":
+            raise RuntimeError("Rebuild the FF-680W card driver for verified overscan. No feed started.")
+        configure = lib.sane_epsonds_card_prepare_v1
+    configure.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    configure.restype = ctypes.c_int
     lib.sane_epsonds_card_read_v1.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Chunk)]
     lib.sane_epsonds_card_read_v1.restype = ctypes.c_int
-    overscan = mode == "overscan"
-    supported = lib.sane_epsonds_card_prepare_v1(handle, overscan)
+    requested = MODE_FLAGS[mode]
+    supported = configure(handle, requested)
     if supported < 0:
         raise RuntimeError("The card driver needs an FF-680W in duplex color at 300 or 600 dpi with crop and skew off")
-    if overscan and not supported:
-        raise RuntimeError("This scanner does not advertise ADF overscan. No feed started. Choose Card native.")
+    if supported & requested != requested:
+        raise RuntimeError("This scanner does not advertise the selected overscan mode. No feed started.")
     if speed != "default":
         set_speed = lib.sane_epsonds_card_speed_v1
         set_speed.argtypes = [ctypes.c_void_p, ctypes.c_int]
         set_speed.restype = ctypes.c_int
         if speed not in SPEEDS or set_speed(handle, SPEEDS[speed]):
             raise RuntimeError("This scanner does not advertise the selected feed speed. No feed started.")
-    return {"backend": "epsonds-card-v1", "mode": mode, "overscan_advertised": bool(supported),
-            "overscan_requested": overscan, "speed": speed, "settings": settings, "pages": []}
+    return {"backend": "epsonds-card-v1", "mode": mode, "advertised_modes": _modes(supported),
+            "overscan_advertised": bool(supported & OVSN),  # The original OVSN flag for earlier clients.
+            "overscan_requested": bool(requested), "speed": speed, "settings": settings, "pages": []}
+
+
+def record_window(lib, handle, report: dict, started: bool) -> None:
+    """Read the result cached by the backend before TRDT. Never issue another scanner command."""
+    window = getattr(lib, "sane_epsonds_card_window_v1", None)
+    if window is None:  # An older backend can still run the native control pass.
+        return
+    window.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    window.restype = ctypes.c_int
+    area = (ctypes.c_int * 4)()
+    result = window(handle, area)
+    if result == -1:
+        raise RuntimeError("sane_start: The Epson did not accept the scan settings. No feed started.")
+    if result == -2:
+        raise RuntimeError("sane_start: The Epson did not confirm the feeder mode and scan area. "
+                           "No feed started. Check the scanner or choose Card native.")
+    if started and report["overscan_requested"]:
+        if result != 1:
+            raise RuntimeError("The FF-680W did not return a verified scan area")
+        report["verified_window_px"] = list(area)
 
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int) -> Image.Image:

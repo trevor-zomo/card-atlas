@@ -475,6 +475,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     print(f"sane_start: {_strstatus(lib, rc)}", file=sys.stderr)
                     return rc
                 return 0
+            if args.card_driver:
+                scanning_started = rc == SANE_STATUS_GOOD
+                card_driver.record_window(lib, handle, diagnostics, scanning_started)
             if rc != SANE_STATUS_GOOD:
                 print(f"sane_start (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
                 return rc

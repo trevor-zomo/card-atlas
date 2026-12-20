@@ -193,7 +193,9 @@ def test_optional_card_driver_history_and_missing_confirmation(tmp_path, monkeyp
         if confirm:
             (folder / "sane.json").write_text(json.dumps({
                 "backend": "epsonds-card-v1", "mode": "overscan", "overscan_requested": True,
-                "overscan_advertised": True, "pages": [{"expected_lines": 1182, "received_lines": 1182}] * 2,
+                "overscan_advertised": True, "advertised_modes": ["native", "overscan"],
+                "verified_window_px": [625, 0, 1296, 1181],
+                "pages": [{"expected_lines": 1182, "received_lines": 1182}] * 2,
             }))
         return [page(folder / f"page_{n:04d}.tif", seed=50 + n) for n in (1, 2)]
 
@@ -209,6 +211,61 @@ def test_optional_card_driver_history_and_missing_confirmation(tmp_path, monkeyp
     assert not history["card_driver"] and history["runs"][0]["id"] == report["id"]
     assert "300-overscan" in {p["id"] for p in history["profiles"]}
     assert not calibration.available("300-overscan")
+
+
+@pytest.mark.parametrize("mode,features", [
+    ("software-overscan", {"overscan": False, "crop_overscan": True}),
+    ("overscan-end", {"overscan": True, "paper_end": True}),
+])
+def test_new_overscan_settings_need_matching_inspection_and_active_window(tmp_path, monkeypatch, mode, features):
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "backend.so")
+    card_driver.PLUGIN.touch()
+    calls = []
+    profile = "300-" + mode
+    window = None
+
+    def scanner(folder, **options):
+        calls.append(options["card_mode"])
+        assert options["calibration"] and not options["driver_crop"]
+        (folder / "sane.json").write_text(json.dumps({
+            "backend": "epsonds-card-v1", "mode": mode, "overscan_requested": True,
+            "overscan_advertised": features["overscan"], "advertised_modes": card_driver.supported_modes(features),
+            "verified_window_px": window,
+            "pages": [{"expected_lines": 1182, "received_lines": 1182}] * 2,
+        }))
+        return [page(folder / f"page_{n:04d}.tif", seed=25 + n, gap=0) for n in (1, 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: _check())
+    calibration.inspect_hardware(tmp_path, DEVICE)
+    assert profile not in {p["id"] for p in calibration.history(tmp_path)["profiles"]}
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: _check() | features)
+    other = "epsonds:net:127.0.0.1"
+    check = calibration.inspect_hardware(tmp_path, other)
+    assert profile in {p["id"] for p in calibration.history(tmp_path)["profiles"]}
+    for device in (DEVICE, "epsonds:libusb:001:999"):
+        with pytest.raises(capture.CaptureError, match="overscan"):
+            calibration.scan_pass(tmp_path, "new", profile, "A", device)
+    assert not calls
+    for invalid in (None, [625, 1, 1296, 1181], [625, 0, 1296, 1], [625, False, 1296, 1181]):
+        window = invalid
+        with pytest.raises(capture.CaptureError, match="did not confirm"):
+            calibration.scan_pass(tmp_path, "new", profile, "A", other)
+    assert not calibration.history(tmp_path)["runs"]
+    window = [625, 0, 1296, 1181]
+    result = calibration.scan_pass(tmp_path, "new", profile, "A", other)
+    assert result["inspection_id"] == check["id"] and result["driver"]["verified_window_px"] == window
+    assert result["summary"]["contact"] == 2 and result["summary"]["clear"] == 0
+    assert calls == [mode] * 5
+    # A later check can remove support. The old result must remain inspectable.
+    monkeypatch.setattr(capture, "inspect_scanner", lambda device: _check())
+    calibration.inspect_hardware(tmp_path, other)
+    saved = calibration.history(tmp_path)
+    assert profile in {p["id"] for p in saved["profiles"]}
+    assert mode not in saved["inspections"][other]["latest"]["card_modes"]
+    with pytest.raises(capture.CaptureError, match="overscan"):
+        calibration.scan_pass(tmp_path, result["session"], profile, "B", other)
+    assert len(calls) == 5
 
 
 def _check(serial="unit1", value=b"d000", speeds=(), overscan=True):

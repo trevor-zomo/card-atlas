@@ -3,102 +3,108 @@ Private card acquisition extensions for the pinned sane-backends 1.4.0 archive.
 
 --- a/backend/epsonds.h
 +++ b/backend/epsonds.h
-@@ -138,0 +139,5 @@ struct epsonds_device
-+	SANE_Bool adf_has_overscan;
-+	SANE_Bool adf_fast, adf_slow, adf_prefeed;
-+	SANE_Bool adf_has_overscan_size;
+@@ -99,0 +100,6 @@
++/* Low three bits also cross the private card driver ABI. */
++enum {
++	CARD_OVSN = 1, CARD_OVTN = 2, CARD_PEDT = 4, CARD_DPLX = 8,
++	CARD_FAST = 16, CARD_SLOW = 32, CARD_EDIT = 64
++};
++
+@@ -138,0 +145,4 @@
++	SANE_Int card_caps;
++	SANE_Bool adf_prefeed, adf_has_overscan_size;
 +	SANE_Int adf_overscan_x, adf_overscan_y;
 +	char card_serial[64];
-@@ -181,0 +187,2 @@ struct epsonds_scanner
-+	SANE_Bool card_mode, card_overscan;
-+	SANE_Int card_speed;
+@@ -182,0 +193,2 @@
++	SANE_Bool card_mode;
++	SANE_Int card_flags, card_speed, card_check;
 --- a/backend/epsonds-cmd.c
 +++ b/backend/epsonds-cmd.c
-@@ -374,0 +375,2 @@ info_cb: device identity
+@@ -34 +34 @@
+-	char *end = (buf + len) - 1;
++	char *end = buf + len;
+@@ -45 +45 @@
+-		while (*start != '#' && start < end)
++		while (start < end && *start != '#')
+@@ -48 +48 @@
+-		if (*start != '#')
++		if (start == end)
+@@ -49,0 +50,2 @@
++		if (end - start < 4)
++			return SANE_STATUS_IO_ERROR;
+@@ -60 +62,3 @@
+-		if (strncmp("GMT", param, 3) == 0 && *(start + 5) == 'h') {
++		if (strncmp("GMT", param, 3) == 0 && end - start > 5 && start[5] == 'h') {
++			if (end - start < 4 + 0x100)
++				return SANE_STATUS_IO_ERROR;
+@@ -70 +74 @@
+-			while (*next != '#' && *next != 0x00 && next < end)
++			while (next < end && *next != '#' && *next != 0x00)
+@@ -73,0 +78,2 @@
++			if (tlen < 0)
++				return SANE_STATUS_IO_ERROR;
+@@ -77 +83,3 @@
+-				if (status != SANE_STATUS_GOOD) {
++				/* A page end cannot override an earlier transfer error. */
++				if (status != SANE_STATUS_GOOD &&
++				    (delayed_status == SANE_STATUS_GOOD || delayed_status == SANE_STATUS_EOF)) {
+@@ -199,0 +208,2 @@
++	/* A response payload must not mask a rejection in the header. */
++	SANE_Status header_status = status;
+@@ -231 +241 @@
+-	return status;
++	return header_status != SANE_STATUS_GOOD ? header_status : status;
+@@ -374,0 +385,2 @@
 +		if (v && strlen(v) < sizeof(s->hw->card_serial))
 +			strcpy(s->hw->card_serial, v);
-@@ -429,0 +432 @@ info_cb: ADFPREF
+@@ -429,0 +442 @@
 +				s->hw->adf_prefeed = SANE_TRUE;
-@@ -520,0 +524,3 @@ info_cb: nominal size in 1/100 inch
+@@ -520,0 +534,3 @@
 +				s->hw->adf_has_overscan_size = (x >= 0 && y >= 0);
 +				s->hw->adf_overscan_x = x;
 +				s->hw->adf_overscan_y = y;
-@@ -645,0 +652,11 @@ capa_cb: ADF switches may be grouped in a list of four-byte codes
-+	if (len >= 4 && len % 4 == 0 && !memcmp(token, "ADF", 3)) {
-+		for (int i = 0; i < len; i += 4) {
-+			if (!memcmp(value + i, "OVSN", 4))
-+				s->hw->adf_has_overscan = SANE_TRUE;
-+			if (!memcmp(value + i, "FAST", 4))
-+				s->hw->adf_fast = SANE_TRUE;
-+			if (!memcmp(value + i, "SLOW", 4))
-+				s->hw->adf_slow = SANE_TRUE;
-+		}
+@@ -635,0 +652,2 @@
++#include "card-params.h"
++
+@@ -643,0 +662,6 @@
 +	}
 +
-@@ -1119,0 +1137,4 @@ esci2_img: after checking the exact read length
++	if (len >= 4 && !memcmp(token, "ADF", 3)) {
++		s->hw->card_caps |= card_adf_flags(value, len);
++		if (s->hw->card_caps & CARD_DPLX)
++			s->hw->adf_is_duplex = SANE_TRUE;
+@@ -854,0 +879,2 @@
++	if (s->card_mode)
++		return card_set_parameters(s, parameters, len);
+@@ -994,0 +1021,4 @@
++	/* Never silently assign an unknown side to the front. */
++	if (s->card_mode && !memcmp(token, "typ", 3) &&
++	    (len != 4 || (token[6] != 'A' && token[6] != 'B')))
++		return SANE_STATUS_IO_ERROR;
+@@ -1006,0 +1037,2 @@
++		if (len < 8)
++			return SANE_STATUS_IO_ERROR;
+@@ -1119,0 +1152,4 @@
 +	/* A final IMG block may carry both pixels and the page-end token. */
 +	if (s->card_mode && parse_status == SANE_STATUS_EOF)
 +		*length = read;
 +
-@@ -1134,0 +1156,2 @@ private card inspection entry points
+@@ -1134,0 +1171,2 @@
 +
 +#include "card-inspect.h"
 --- a/backend/epsonds.c
 +++ b/backend/epsonds.c
-@@ -1384,0 +1385,2 @@ close_scanner: active scan
+@@ -1384,0 +1385,2 @@
 +		if (s->card_mode && s->fd != -1)
 +			esci2_can(s);
-@@ -2901 +2903 @@ sane_start: build the ADF parameter
+@@ -2901 +2903 @@
 -		sprintf(buf, "#ADF%s%s%s",
-+		sprintf(buf, "#ADF%s%s%s%s%s",
-@@ -2902,0 +2905,2 @@ sane_start: after the duplex flag
-+		s->card_overscan ? "OVSN" : "",
++		sprintf(buf, "#ADF%s%s%s%s%s%s%s",
+@@ -2902,0 +2905,4 @@
++		(s->card_flags & CARD_OVSN) ? "OVSN" : "",
++		(s->card_flags & CARD_OVTN) ? "OVTN" : "",
++		(s->card_flags & CARD_PEDT) ? "PEDT" : "",
 +		s->card_speed == 1 ? "FAST" : s->card_speed == 2 ? "SLOW" : "",
-@@ -3321,0 +3326,47 @@ private interface after sane_start
-+/* Private FF-680W interface for one duplex calibration pass. Query CAPA
-+ * before starting transport. Never substitute a regular feed for OVSN. */
-+SANE_Int
-+sane_epsonds_card_prepare_v1(SANE_Handle handle, SANE_Bool overscan)
-+{
-+	epsonds_scanner *s = (epsonds_scanner *)handle;
-+	if (!s || s->scanning || !s->hw->sane.model ||
-+	    strcmp(s->hw->sane.model, "FF-680W") != 0 ||
-+	    !s->hw->adf_is_duplex ||
-+	    strcmp(source_list[s->val[OPT_SOURCE].w], STRING_ADFDUPLEX) != 0 ||
-+	    s->val[OPT_ADF_CRP].w || s->val[OPT_ADF_SKEW].w ||
-+	    s->val[OPT_MODE].w != MODE_COLOR || s->val[OPT_DEPTH].w != 8 ||
-+	    (s->val[OPT_RESOLUTION].w != 300 && s->val[OPT_RESOLUTION].w != 600))
-+		return -1;
-+	if (!overscan || s->hw->adf_has_overscan) {
-+		s->card_mode = SANE_TRUE;
-+		s->card_overscan = overscan;
-+	}
-+	return s->hw->adf_has_overscan;
-+}
+@@ -3320,0 +3327,2 @@
 +
-+/* Return a borrowed, length-checked IMG block. The client copies it before
-+ * the next call and uses each face's PEN dimensions, without SANE padding. */
-+struct card_chunk {
-+	const SANE_Byte *data;
-+	SANE_Int size, back, jpeg, dummy, width, height;
-+};
-+
-+SANE_Status
-+sane_epsonds_card_read_v1(SANE_Handle handle, struct card_chunk *out)
-+{
-+	epsonds_scanner *s = (epsonds_scanner *)handle;
-+	SANE_Status status;
-+	if (!s || !out || !s->card_mode || !s->scanning)
-+		return SANE_STATUS_INVAL;
-+	s->dummy = -1;
-+	s->width_temp = s->height_temp = 0;
-+	status = esci2_img(s, &out->size);
-+	out->data = s->buf;
-+	out->back = s->backside;
-+	out->jpeg = s->mode_jpeg;
-+	out->dummy = s->dummy;
-+	out->width = s->width_temp;
-+	out->height = s->height_temp;
-+	return status;
-+}
-+
++#include "card-scan.h"

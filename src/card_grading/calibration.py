@@ -320,7 +320,7 @@ def inspect_hardware(library: Path, device: str) -> dict:
     if folder.is_symlink():
         raise ValueError("Hardware folder cannot be a link")
     report = capture.inspect_scanner(device)
-    report.update(id=uuid.uuid4().hex, device=device,
+    report.update(id=uuid.uuid4().hex, device=device, card_modes=card_driver.supported_modes(report),
                   checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
     folder.mkdir(parents=True, exist_ok=True)
     pending = folder / (report["id"] + ".tmp")
@@ -355,7 +355,8 @@ def _inspections(library: Path) -> dict:
         # An address can be reused. Link separate reads only by the serial digest.
         if report["scanner_id"] and all(report["positions"][s].get("status") == "reported" for s in ("front", "back")):
             baseline.setdefault(report["scanner_id"], report)
-    return {device: {"latest": r, "baseline": baseline.get(r["scanner_id"])} for device, r in latest.items()}
+    return {device: {"latest": {**r, "card_modes": card_driver.supported_modes(r)},
+                     "baseline": baseline.get(r["scanner_id"])} for device, r in latest.items()}
 
 
 def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
@@ -526,13 +527,18 @@ def history(library: Path, session: str = "") -> dict:
     # Keep saved passes inspectable if this library is reopened on a machine without the plugin.
     show_card = card_driver.PLUGIN.is_file() or any(r["profile"] in CARD_MODES for r in runs)
     checks = _inspections(library)
+    modes = {"native", "overscan"}
+    for check in checks.values():
+        modes.update(check["latest"]["card_modes"])
+    modes.update(CARD_MODES[r["profile"]] for r in runs if r["profile"] in CARD_MODES)
     speeds = {speed for check in checks.values() for speed in check["latest"]["speeds"] if speed in card_driver.SPEEDS}
     speeds.update(CARD_SPEEDS[r["profile"]] for r in runs if r["profile"] in CARD_SPEEDS)
     return {"session": session, "sessions": list(reversed(sessions.values())), "runs": runs,
             "card_driver": card_driver.PLUGIN.is_file(), "inspections": checks,
             "profiles": [{"id": k, "dpi": dpi, "area_mm": area, "card_mode": CARD_MODES.get(k),
                           "speed": CARD_SPEEDS.get(k, "default")}
-                         for k, (dpi, area) in PROFILES.items() if (show_card or k not in CARD_MODES)
+                         for k, (dpi, area) in PROFILES.items()
+                         if (k not in CARD_MODES or (show_card and CARD_MODES[k] in modes))
                          and (k not in CARD_SPEEDS or CARD_SPEEDS[k] in speeds)],
             "comparison": _comparison(runs)}
 
@@ -562,8 +568,10 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
     check = _inspections(library).get(device, {}).get("latest") if mode else None
     if speed != "default" and (not check or speed not in check["speeds"]):
         raise capture.CaptureError("Check this scanner for available feed speeds before testing that speed")
-    if mode == "overscan" and check and not check["overscan"]:
-        raise capture.CaptureError("This scanner did not advertise overscan. Check the scanner or choose Card native.")
+    if mode in card_driver.EXTRA_MODES and not check:
+        raise capture.CaptureError("Check this scanner for available overscan settings before testing this mode")
+    if check and mode not in check["card_modes"]:
+        raise capture.CaptureError("This scanner did not advertise that overscan mode. Check it or choose Card native.")
     previous = []
     if session == "new":
         session = uuid.uuid4().hex
@@ -584,6 +592,8 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
               "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "driver_crop_requested": False}
     if check:
         report["inspection_id"] = check["id"]
+    if mode and mode != "native":
+        report["readback_required"] = True
     (folder / "request.json").write_text(json.dumps(report, indent=2))
     start = time.monotonic()
     pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
@@ -610,14 +620,9 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
         raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. Reload {label}.")
     if (folder / "sane.json").is_file():
         report["driver"] = json.loads((folder / "sane.json").read_text())
-    if mode:
-        driver = report.get("driver", {})
-        if (driver.get("backend") != "epsonds-card-v1" or driver.get("mode") != mode
-                or driver.get("speed", "default") != speed
-                or driver.get("overscan_requested") is not (mode == "overscan")
-                or (mode == "overscan" and not driver.get("overscan_advertised"))
-                or len(driver.get("pages", [])) != 2 * count or not all(driver["pages"])):
-            raise capture.CaptureError("The private driver did not confirm all pages and the requested setting")
+    if mode and not card_driver.confirmed(report.get("driver", {}), mode, speed, dpi, count,
+                                          require_readback=report.get("readback_required", False)):
+        raise capture.CaptureError("The private driver did not confirm all pages and the requested setting")
     faces = []
     for position in range(1, count + 1):
         if stop_event and stop_event.is_set():
@@ -632,7 +637,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     widths = [p["pixels"][0] * 25.4 / dpi for p in faces]
     area_ok = (all(abs(width - area[0]) < 3 for width in widths) if area else
                all(width > capture.DEFAULT_SCAN_AREA_MM[0] + 3 for width in widths))
-    if mode == "overscan":
+    if mode and mode != "native":
         # The driver verified the requested window. The response may include more columns.
         area_ok = all(width > area[0] - 3 for width in widths)
     issues = []

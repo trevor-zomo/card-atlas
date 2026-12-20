@@ -258,7 +258,7 @@ src/card_grading/
                             collector workflows, physical storage, PSA tracking, and undoable history
 apple/                      native SwiftUI macOS & iOS/iPadOS apps (CardGradingKit, CardGradingApp, SelfTest)
 docs/                       user guides, inspection workbench docs, developer docs, screenshots, and ML docs
-drivers/ff680w/             experimental private SANE epsonds build script and read-only inspect patch
+drivers/ff680w/             private SANE epsonds build, read-only inspection and verified overscan tests
 ops/                        author's homelab auto-start systemd units and Docker Compose setups
 scripts/                    check.py, pretend_server.py, page_shot.py, deploy_nas.sh, v6/v7 ML pipelines
 tests/                      Python unit/integration suites and Node.js browser script harness
@@ -270,6 +270,6 @@ tests/                      Python unit/integration suites and Node.js browser s
 
 CardAtlas is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`)—free for personal, hobby, educational, and noncommercial use; commercial use is prohibited without separate written permission.
 
-The optional private scanner driver files in [`drivers/ff680w/`](drivers/ff680w/README.md) (`card-inspect.h` and `epsonds-card.patch`) patch SANE's `epsonds` backend and are separately licensed under **`GPL-2.0-only`**.
+The C headers and `epsonds-card.patch` in [`drivers/ff680w/`](drivers/ff680w/README.md) extend SANE's `epsonds` backend and are separately licensed under **`GPL-2.0-only`**.
 
 CardAtlas was inspired by [Brian Miller and Sean Wendlandt's baseball card grading capstone](https://github.com/BrianMillerS/trading_card_grading_capstone), which explored using convolutional neural networks to estimate card grades from images. We thank them for the original inspiration.
