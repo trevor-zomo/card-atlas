@@ -86,6 +86,25 @@ def test_offline_prices_include_lower_grades_and_separate_sports(tmp_path):
     }
 
 
+def test_asks_follow_the_selected_raw_price_and_keep_source_notes_private(tmp_path):
+    sets.add_set(tmp_path, "1996", "Pinnacle", [
+        "First Player #1|0.20|8|||||Raw Sportlots EX/NM · PSA 9",
+        "Second Player #2|2.00||||||Raw SportsCardsPro",
+        "Third Player #3||9|||||Raw Sportlots NM",
+        "Fourth Player [Red] #4|1.00||||||Raw Sportlots NM",
+        "Fourth Player [Blue] #4|0.50||||||Private notes",
+        "Fifth Player #5|0.40||||||Raw Sportlots VG private details",
+    ])
+    export, _, cards = exported(tmp_path)
+    listing = cards["1996", "PINNACLE"]
+    assert listing["1"]["ask_condition"] == "EX/NM" and listing["1"]["psa9"] == "8.00"
+    assert listing["5"]["ask_condition"] == "VG"
+    assert all("ask_condition" not in listing[n] for n in ("2", "3", "4"))
+    assert "private" not in json.dumps(export).lower()
+    assert "source" not in prices.guide_prices(listing["1"] | {
+        "year": "1996", "brand": "PINNACLE", "card_number": "1"}, prices.load_guide(tmp_path))
+
+
 def test_a_freak_grade_9_price_is_left_out_of_the_export_as_it_is_of_the_library(tmp_path):
     # thirty cards whose 9 sells for 30 times ungraded, and one common at 628 times (see test_prices.py)
     lines = [f"Player {number} #{number}|2.00|60.00|" for number in range(1, 31)]

@@ -351,8 +351,14 @@ private struct ChecklistResults: View {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text("#\(card.number)  \(CardLogic.nice(card.player))").font(.item)
                                     Spacer()
-                                    Text(price(card)).font(.item.weight(.semibold).monospacedDigit())
-                                        .fixedSize(horizontal: true, vertical: false)
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text(price(card)).font(.item.weight(.semibold).monospacedDigit())
+                                        if grade == 0, !card.ungraded.isEmpty, !card.askCondition.isEmpty {
+                                            Text("\(card.askCondition) ask").font(.note).foregroundStyle(AppColors.muted)
+                                                .accessibilityLabel("Sportlots asking price, \(card.askCondition)")
+                                        }
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .padding(.vertical, 5)
                             }

@@ -555,7 +555,8 @@ a { color: var(--accent); }
 button.guide-row { width: 100%; background: transparent; border-radius: 0; text-align: left; color: var(--accent); }
 .guide-row .muted { font-size: 13.5px; font-weight: 400; }
 .guide-row > span:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.guide-price { font-weight: 600; }
+.guide-price { font-weight: 600; text-align: right; }
+.guide-price .muted { display: block; }
 @media (max-width: 480px) {
   #guide[open] { padding: 14px; height: 94dvh; }
   #guide-title { font-size: 17px; }

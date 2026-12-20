@@ -412,9 +412,9 @@ public struct GuideMatcher: Sendable {
     /// A series mark is part of the identity. Never infer T or U from an unmarked number.
     static func seriesNumber(_ text: String) -> String? {
         let value = text.lowercased()
-        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d"] where value.hasPrefix(prefix) {
+        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d", "ec", "er"] where value.hasPrefix(prefix) {
             let digits = value.dropFirst(prefix.count)
-            if ["xt", "x", "d"].contains(prefix), digits.count != 3 { continue }
+            if ["xt", "x", "d", "ec", "er"].contains(prefix), digits.count != 3 { continue }
             if (1...3).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
                 return (prefix == "u" ? "u-" : prefix) + digits
             }

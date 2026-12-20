@@ -12,6 +12,8 @@ public struct GuideCard: Codable, Sendable, Equatable {
     /// all their names, with " | " between them.
     public var player: String
     public var ungraded: String
+    /// Nonempty only when the raw quote is a seller's asking price at this condition.
+    public var askCondition: String
     public var psa6: String
     public var psa7: String
     public var psa8: String
@@ -23,6 +25,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case number, player, ungraded, psa6, psa7, psa8, psa9, psa10, dearest
+        case askCondition = "ask_condition"
         case dearestName = "dearest_name"
     }
 
@@ -30,6 +33,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
         number: String,
         player: String,
         ungraded: String = "",
+        askCondition: String = "",
         psa6: String = "",
         psa7: String = "",
         psa8: String = "",
@@ -41,6 +45,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
         self.number = number
         self.player = player
         self.ungraded = ungraded
+        self.askCondition = askCondition
         self.psa6 = psa6
         self.psa7 = psa7
         self.psa8 = psa8
@@ -55,6 +60,7 @@ public struct GuideCard: Codable, Sendable, Equatable {
         number = GuideDecoding.text(c, .number)
         player = GuideDecoding.text(c, .player)
         ungraded = GuideDecoding.text(c, .ungraded)
+        askCondition = GuideDecoding.text(c, .askCondition)
         psa6 = GuideDecoding.text(c, .psa6)
         psa7 = GuideDecoding.text(c, .psa7)
         psa8 = GuideDecoding.text(c, .psa8)
@@ -108,14 +114,16 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
     /// Prefer an exact match and never infer a series or a region from a plain number.
     fileprivate func numbered(_ number: String) -> [GuideCard] {
         let numeric = number.allSatisfy(\.isNumber)
-        let a = number + "a", b = number + "b"
-        var exact: [GuideCard] = [], pair: [GuideCard] = []
+        let a = number + "a", b = number + "b", c = number + "c"
+        var exact: [GuideCard] = [], shared: [GuideCard] = []
         for card in cards {
             let key = Self.numberKey(card.number)
             if key == number { exact.append(card) }
-            else if numeric && (key == a || key == b) { pair.append(card) }
+            else if numeric && (key == a || key == b || key == c) { shared.append(card) }
         }
-        return exact.isEmpty && Set(pair.map { Self.numberKey($0.number) }).count == 2 ? pair : exact
+        guard exact.isEmpty, shared.count >= 2 else { return exact }
+        let keys = Set(shared.map { Self.numberKey($0.number) })
+        return keys.contains(a) && keys.contains(b) ? shared : []
     }
     /// The other size of this set, as the id of that set; `nil` when it has none.
     public var twinId: String? { twin.isEmpty ? nil : GuideSet.id(year: year, brand: twin) }

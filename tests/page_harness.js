@@ -175,8 +175,16 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         {year:"1984", brand:"FLEER UPDATE", cards:[{number:"U-27", player:"UPDATE PLAYER"}]},
         {year:"1986", brand:"TOPPS", cards:[{number:"57A", player:"FIRST"}, {number:"57B", player:"SECOND"}]},
         {year:"1986", brand:"FLEER", cards:[{number:"57", player:"BASE"}, {number:"57A", player:"OTHER"}]},
+        {year:"1996", brand:"PINNACLE", cards:[{number:"305.3", player:"FIRST"}, {number:"305.6", player:"SECOND"}]},
+        {year:"1996", brand:"TOPPS FINEST BASKETBALL", cards:[
+          {number:"136A", player:"HORNACEK"}, {number:"136B", player:"LAETTNER"}, {number:"136C", player:"EWING"}]},
       ];
+      const ask = {ungraded:"0.20", ask_condition:"NM", psa9:"8.00"};
       result.guide = {
+        quotes:["ungraded", "psa9", "psa8"].map(grade =>
+          guidePrice(ask, grade).children.map(child => typeof child === "string" ? child : child.children[0])),
+        decimals:["#305.3", "#305"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
+        triples:["#136", "#136C", "ewing #136"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
         updates:["#27", "#u27", "U-27"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
         pairs:["#57", "second #57", "#57b", "#57 #58"].map(term =>
           browseGuide(updates, term).rows.map(row => row.card.number)),

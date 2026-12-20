@@ -43,6 +43,8 @@ FORMAT = 1
 PRICES = {field.removeprefix("price_"): field for field in prices.PRICE_FIELDS}
 # what the guide says of a variation behind a name, in brackets: "GRAIG NETTLES (CRAIG ON BACK)"
 REMARKS = re.compile(r"\s*\([^)]*\)")
+# Only publish a known asking condition. The source field itself can contain private notes.
+SPORTLOTS_ASK = re.compile(r"^Raw Sportlots (EX/NM|NM|EX|VG|Good)(?=\s|$)")
 
 
 def signature(library: Path) -> tuple:
@@ -61,11 +63,13 @@ def _card(year: str, brand: str, number: str, player: str, guide: prices._Guide,
         # as a card that was read with certainty is priced: the name has to be the one that the guide has
         found, dearest = prices.guide_lookup(
             {"year": year, "brand": brand, "card_number": number, "player": name, "card_code": "listed"},
-            guide, priced_at=priced_at)
+            guide, priced_at=priced_at, include_source=True)
         if found["price_product"]:
             break
     card = {"number": number, "player": player}
     card |= {name: found[column] for name, column in PRICES.items() if found.get(column)}
+    if "ungraded" in card and (ask := SPORTLOTS_ASK.match(found.get("source") or "")):
+        card["ask_condition"] = ask[1]
     if dearest is not None and found.get("price_dearest"):
         card |= {"dearest": found["price_dearest"], "dearest_name": dearest["player"]}
     return card

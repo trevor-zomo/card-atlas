@@ -96,14 +96,17 @@ function guideTerm(set, word) {
 function guideNumbers(cards, number) {
   // A checklist can file two printed #57s as 57A and 57B.
   // Never make an exact number expand into an unrelated parallel or region.
-  const exact = [], pair = [];
+  const exact = [], shared = [];
   const numeric = /^\d+$/.test(number);
+  const a = number + "A", b = number + "B", c = number + "C";
   for (const card of cards) {
     const key = numberKey(card.number);
     if (key === number) exact.push(card);
-    else if (numeric && (key === number + "A" || key === number + "B")) pair.push(card);
+    else if (numeric && (key === a || key === b || key === c)) shared.push(card);
   }
-  return !exact.length && new Set(pair.map(card => numberKey(card.number))).size === 2 ? pair : exact;
+  if (exact.length || shared.length < 2) return exact;
+  const keys = new Set(shared.map(card => numberKey(card.number)));
+  return keys.has(a) && keys.has(b) ? shared : [];
 }
 
 function browseGuide(sets, search, selected = null) {
@@ -129,6 +132,14 @@ function browseGuide(sets, search, selected = null) {
     }
   }
   return {index:false, rows};
+}
+
+function guidePrice(card, grade) {
+  const price = h("span", {className:"guide-price"}, card[grade] ? money(card[grade]) : "—");
+  if (grade === "ungraded" && card.ungraded && card.ask_condition) {
+    price.append(h("span", {className:"muted", title:"Sportlots asking price"}, card.ask_condition + " ask"));
+  }
+  return price;
 }
 
 let guideRequest = 0;
@@ -190,7 +201,7 @@ async function openGuide() {
         list.append(h("div", {className:"guide-row"},
           h("div", {}, h("b", {}, "#" + card.number + "  " + nice(card.player)),
             !selected && h("div", {className:"muted"}, guideTitle(set))),
-          h("span", {className:"guide-price"}, card[grade.value] ? money(card[grade.value]) : "—")));
+          guidePrice(card, grade.value)));
         shown++;
       }
       if (shown < rows.length) list.append(more);
@@ -198,8 +209,7 @@ async function openGuide() {
     appendRows();
     grade.onchange = () => {
       list.querySelectorAll(".guide-price").forEach((node, i) => {
-        const value = rows[i].card[grade.value];
-        node.textContent = value ? money(value) : "—";
+        node.replaceWith(guidePrice(rows[i].card, grade.value));
       });
     };
   }

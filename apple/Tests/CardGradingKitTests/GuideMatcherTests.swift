@@ -575,6 +575,15 @@ struct OfflineGuideTests {
 
     @Test("Search a duplicated printed number together or by its exact checklist suffix")
     func sharedNumbers() {
+        let triple = GuideSet(year: "1996", brand: "TOPPS FINEST BASKETBALL", cards: [
+            card("136A", "JEFF HORNACEK"), card("136B", "CHRISTIAN LAETTNER"), card("136C", "PATRICK EWING"),
+        ])
+        let finest = OfflineGuide(version: "finest", sets: [triple])
+        #expect(finest.browse("#136") == .cards([triple]))
+        var ewing = triple
+        ewing.cards = [triple.cards[2]]
+        #expect(finest.browse("#136C") == .cards([ewing]))
+        #expect(finest.browse("ewing #136") == .cards([ewing]))
         let pair = GuideSet(year: "1986", brand: "TOPPS", cards: [card("57A", "FIRST PLAYER"), card("57B", "SECOND PLAYER")])
         let normal = GuideSet(year: "1986", brand: "FLEER", cards: [card("57", "BASE"), card("57A", "OTHER")])
         let guide = OfflineGuide(version: "paired", sets: [pair, normal])
@@ -600,7 +609,7 @@ struct OfflineGuideTests {
         #expect(GuideMatcher.loneNumber("U27") == "u-27")
         #expect(GuideMatcher.loneNumber("#11T") == "11t")
         #expect(GuideMatcher.loneNumber("No. T33") == "t33")
-        for printed in ["#331S", "#261R", "#X181", "#XT443", "#D211", "#F-32", "#S-110"] {
+        for printed in ["#331S", "#261R", "#X181", "#XT443", "#D211", "#F-32", "#S-110", "#ER200", "#EC165"] {
             #expect(GuideMatcher.loneNumber(printed) == String(printed.dropFirst()).lowercased())
         }
         #expect(GuideMatcher.loneNumber("1R") == nil)
@@ -652,7 +661,8 @@ struct OfflineGuideTests {
        {"year": "1981", "brand": "FLEER", "twin": "",
         "cards": [{"number": "87", "player": "GRAIG NETTLES", "ungraded": "2.73", "psa9": "31.00", "psa10": "72.49",
                    "dearest": "11.42", "dearest_name": "GRAIG NETTLES (CRAIG ON BACK)"},
-                  {"number": 547, "player": "DON HOOD | PETE VUCKOVICH", "ungraded": 1.06, "psa6": 4, "psa7": "9.00"}]},
+                  {"number": 547, "player": "DON HOOD | PETE VUCKOVICH", "ungraded": 1.06, "ask_condition": "EX",
+                   "psa6": 4, "psa7": "9.00"}]},
        {"year": 1975, "brand": "TOPPS MINI", "twin": "TOPPS", "cards": [{"number": "590", "player": "CESAR CEDENO"}],
         "something_new": true}
      ]}
@@ -667,6 +677,7 @@ struct OfflineGuideTests {
         #expect(nettles.hasPrice && !guide.sets[1].cards[0].hasPrice)
         // a number where a text is expected is taken as its text
         let hood = guide.sets[0].cards[1]
+        #expect(hood.askCondition == "EX" && nettles.askCondition.isEmpty)
         #expect(nettles.psa6.isEmpty && nettles.psa7.isEmpty)
         #expect(hood.psa6 == "4" && hood.psa7 == "9.00")
         #expect(GuideCard(number: "2", player: "Player", psa7: "9.00").hasPrice)

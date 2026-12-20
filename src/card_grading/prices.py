@@ -169,11 +169,12 @@ def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
 
 
 def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide, *,
-                 priced_at: str | None = None) -> tuple[dict, dict | None]:
+                 priced_at: str | None = None, include_source: bool = False) -> tuple[dict, dict | None]:
     """The price columns of a card from a price guide, and the guide's line of its dearest variation.
 
     The line is ``None`` unless the card has variations of which one sells for more ungraded than
-    the one whose prices are taken (see ``price_dearest``): it says which variation that is.
+    the one whose prices are taken (see ``price_dearest``): it says which variation that is. The offline
+    exporter can also request the source of the chosen price without parsing the display description.
     """
     result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": priced_at or datetime.date.today().isoformat()}
     if miscut.held(row):
@@ -207,6 +208,8 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide, *,
     # the one that sells for the least is taken
     entry = _cheapest(listed)
     result |= {column: _amount(entry.get(column) or "") for column in PRICE_FIELDS}
+    if include_source:
+        result["source"] = entry["source"]
     source = ", ".join(part for part in (entry["source"], entry["as_of"]) if part)
     result["price_product"] = f"price guide: {entry['player'] or row.get('player', '')} #{entry['card_number']}" + (
         f" ({source})" if source else "")

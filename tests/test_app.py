@@ -1093,6 +1093,9 @@ def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
         "aliases": [["M67"], ["M67"], ["W67"], ["W67", "67W"], ["W67"]],
         "plain": ["O-PEE-CHEE HOCKEY"],
         "updates": [["27"], ["U-27"], ["U-27"]],
+        "decimals": [["305.3"], []],
+        "triples": [["136A", "136B", "136C"], ["136C"], ["136C"]],
+        "quotes": [["$0.20", "NM ask"], ["$8.00"], ["—"]],
         "pairs": [["57A", "57B", "57"], ["57B"], ["57B"], []],
     }
     assert result["first"] == [48, 52, False] and result["more"] == [52, 52, True]
