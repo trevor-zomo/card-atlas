@@ -1185,11 +1185,20 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 #cal-start { min-height: 42px; }
 #cal-verdict:not(:empty) { margin-top: 20px; padding: 15px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
 .cal-pair { border-top: 1px solid var(--line); padding-top: 7px; margin-top: 7px; }
+.cal-pair button { color: var(--accent); text-align: left; white-space: normal; min-height: 34px; }
+#cal-verdict h3 { margin: 18px 0 4px; font-size: 15px; }
+.cal-margins { width: 100%; margin: 10px 0; border-collapse: collapse; font-size: 13px; }
+.cal-margins th, .cal-margins td { padding: 5px 0; text-align: right; border-bottom: 1px solid var(--line); }
+.cal-margins th:first-child { text-align: left; }
+.cal-margins thead th { color: var(--muted); font-weight: 500; }
+.cal-margins tbody th { font-weight: 500; }
 #cal-report { font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 #cal-report a { font-size: 13px; text-underline-offset: 3px; }
 .cal-faces { margin: 12px 0; }
 .cal-face { border: 1px solid var(--line-strong); padding: 14px; border-radius: var(--radius-sm); }
 .cal-face .cal-head { margin: 0 0 12px; text-transform: capitalize; }
+.cal-card-view { display: block; width: 100%; padding: 6px; margin: 8px 0 14px; cursor: zoom-in; }
+.cal-card-view img { display: block; max-height: 295px; max-width: 100%; margin: auto; object-fit: contain; }
 .cal-head .pill { font-size: 11px; font-weight: 600; }
 .cal-measure { font-size: 12.5px; margin: 10px 0 5px; }
 .cal-strip { padding: 0; display: block; width: 100%; border: 0; border-radius: 3px; overflow: hidden; cursor: zoom-in; }

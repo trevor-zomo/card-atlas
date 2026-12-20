@@ -121,7 +121,7 @@ Every measured card receives a **`scan_grade`**—the highest PSA grade that not
 
 ### Closer Look
 
-The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
 
 ---
 
@@ -159,7 +159,7 @@ These rule-based review labels indicate evidence quality (they are not calibrate
 Open **Rescan Center** from Home, Add cards, or Tools:
 
 1. **Pull list:** Lists each rescan with its reason and affected corners/borders. Filter by **Flagged in review** for protected cards; sort by **Box order** or **Priority**. **Mark pulled** syncs across devices; resolved cards leave once saved.
-2. **Guided sessions:** **Start with urgent** begins with top-priority cards (or start from your active filter/sort). Feed one card at a time—opposite long edge first at 600 dpi—or capture photos / single-card folder imports. Compare proposed vs. saved limits and corner counts, then choose **Accept & continue**, **Scan again**, **Skip**, **Set aside**, or **End session**. **Done** saves session state in `cards.db` (offline captures stay bound to their step and hold if another device advances).
+2. **Guided sessions:** **Start with urgent** begins with top-priority cards (or start from your active filter/sort). Feed one card at a time—opposite edge first at 600 dpi—or capture photos / single-card folder imports. Compare proposed vs. saved limits and corner counts, then choose **Accept & continue**, **Scan again**, **Skip**, **Set aside**, or **End session**. **Done** saves session state in `cards.db` (offline captures stay bound to their step and hold if another device advances).
 3. **Compare cards & copies:** Search by player, box, or exact `#number`. For duplicates, **Compare copies** shows each physical copy's box location and measurements. **Prepare rescan** targets that exact copy at 600 dpi for that capture only (queued photos retain their target across restarts and upload retries).
 4. **Matches:** Unique, verified rescans can auto-link; ambiguous matches let you compare **Front** and **Back** (including **Print detail**, corner zoom, and **Turn right image** alignment without modifying files) and choose **Confirm same copy** or **Keep separate**. Linked rescans stay out of duplicate collection counts and preserve both scans.
 

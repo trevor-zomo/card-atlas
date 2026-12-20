@@ -33,6 +33,7 @@ from card_grading import (
     line_evidence,
     match_evidence,
     measurement_review,
+    miscut,
     prices,
     print_frame,
     rescan_center,
@@ -311,6 +312,8 @@ class CardOpsMixin:
         row, path = self._resolve_card_image(rows, card_id, "front")
         with Image.open(path) as front:
             width, height = front.size
+            if miscut.held(row):
+                return {"measured": False, "width": width, "height": height, "miscut": row["miscut"]}
             candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start)
@@ -362,8 +365,8 @@ class CardOpsMixin:
                 "card_number": row.get("card_number", ""),
                 "player": row.get("player", ""),
                 "scan_grade": "" if scanned is None else str(scanned),
-                "centering_left_right": row.get("centering_left_right", ""),
-                "centering_top_bottom": row.get("centering_top_bottom", ""),
+                "centering_left_right": "" if miscut.held(row) else row.get("centering_left_right", ""),
+                "centering_top_bottom": "" if miscut.held(row) else row.get("centering_top_bottom", ""),
                 "price_ungraded": row.get("price_ungraded", ""),
                 "judged_grade": str(judged[0]) if judged else "",
                 "judged_price": f"{judged[1]:.2f}" if judged else "",
@@ -400,15 +403,20 @@ class CardOpsMixin:
             activity.check_version(row, version)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
+            previous_cut = row.get("miscut", "")
             change(row)
             if new_code:
                 duplicates.mark_same_codes(rows)
+            after = same_card(rows)
+            if row.get("miscut", "") != previous_cut:
+                for other in after.get(card_id, []):
+                    if other is not row:
+                        prices.set_cut(other, row["miscut"], self.library)
             if request_link:
                 joined = rescan_center.request_links(rows, [row])
                 if joined:
                     run = rescan_center.commit_links(self, columns, rows, joined)
                     return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
-            after = same_card(rows)
             recheck = set()
             if was_cut != capture.is_cut_off(row):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
@@ -445,8 +453,13 @@ class CardOpsMixin:
                                HTTPStatus.UNPROCESSABLE_ENTITY)
             if "note" in cleaned:
                 capture_quality.retain_pair_warning(row)
+            editing_prices = any(field in cleaned for field in prices.PRICE_FIELDS)
+            if "miscut" in cleaned:
+                # Clearing a flag and entering a price in one edit must not
+                # turn newly retrieved guide quotes into hand-entered prices.
+                prices.set_cut(row, cleaned["miscut"], self.library, refresh_prices=not editing_prices)
             row.update(cleaned)
-            if any(field in cleaned for field in prices.PRICE_FIELDS):
+            if editing_prices:
                 # prices of your own are kept when the prices are looked up again
                 entered = any(row.get(field) for field in prices.PRICE_FIELDS)
                 row.update(price_product=prices.BY_HAND if entered else "", price_note="",
@@ -462,7 +475,7 @@ class CardOpsMixin:
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
                                               if row.get("player") else "")
                 # Immediately look up the corrected card in the local price guide if present
-                if row["card_code"] and not any(field in cleaned for field in prices.PRICE_FIELDS):
+                if row["card_code"] and not editing_prices:
                     prices.price_row(row, self.library)
         new_code = any(field in cleaned for field in CODE_FIELDS)
         title = ("Corrected identity" if new_code else "Changed copy decision" if "duplicate" in changes else
@@ -674,6 +687,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if miscut.held(row):
+                raise ApiError("Standard AI grades are paused for a possible miscut.")
             front_rel = (row.get("front_file") or "").strip()
             front_path = (self.library / front_rel) if front_rel else None
             if front_path is None or not front_path.is_file():
@@ -695,6 +710,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if miscut.held(row):
+                raise ApiError("The cut review changed. AI grading is paused.", HTTPStatus.CONFLICT)
             if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)

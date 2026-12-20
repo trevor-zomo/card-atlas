@@ -6,7 +6,7 @@ separate, on-demand operation. An upper bound never stands in for a prediction.
 
 from __future__ import annotations
 
-from card_grading import prices
+from card_grading import miscut, prices
 
 
 def _interval(prediction: int | None, probabilities: dict[int, float]) -> dict | None:
@@ -31,6 +31,10 @@ def _recommendation(card: dict, settings: dict, own: int | None) -> tuple[str, s
     A price at a lower grade is useful context in the ladder, but is not a quote for this grade.
     """
     review, ev = card["grade_review"], card["ai_ev"]
+    if miscut.held(card):
+        if card["miscut"] == miscut.REVIEW:
+            return "Check for a miscut", review["advice"]
+        return "Marked as a miscut", miscut.PRICE_NOTE
     if not card.get("card_code"):
         return "Check identity", "Confirm the player, year, set and number before comparing prices."
     if review["conflict"] and own is None:

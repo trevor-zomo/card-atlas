@@ -25,6 +25,7 @@ GUIDANCE = {
     "edge": ("Check the edges", "Step back until there is space around all four edges."),
     "corner": ("A corner may be missing", "Keep all four corners visible against a plain background."),
     "pair": ("Check both sides", PAIR),
+    "miscut": ("Possible miscut", "Check both faces for adjacent artwork. Keep the full border for review."),
     "duplicate": ("Possible duplicate", "Compare the copies before adding another scan."),
     "missing": ("Missing image", "Retake this side or add it later in Scan repair."),
 }
@@ -211,7 +212,7 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
         for flag in flags:
             if feeder and flag["code"] in ("edge", "corner", "blur"):
                 flag["advice"] = ("Clean the scanner glass and feed this card flat." if flag["code"] == "blur"
-                                  else "Check the guides and feed the opposite long edge first.")
+                                  else "Check the guides and feed the opposite edge first.")
         issues.extend(flags)
     a, b = (duplicates.fingerprint(images[s]) if images.get(s) else "" for s in SIDES)
     distance, match = nearest(a, known)
@@ -298,16 +299,19 @@ def load_review(app, job, options):
                 if page is None:
                     if not options.get("single_sided"):
                         images[side] = None
-                elif page[0] is None:
+                elif page.path is None:
                     images[side] = None
                 else:
-                    with Image.open(page[0]) as image:
+                    with Image.open(page.path) as image:
                         images[side] = image.convert("RGB")
-                    notes[side] = page[1]
+                    notes[side] = page.note
             issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
             if mispaired is not None and i - 1 >= mispaired:
                 issues.append(issue("pair", advice="A page may be missing. Check the order of this load."))
+            if (job.kind != "upload" and not any(w["code"] == "pair" for w in issues)
+                    and capture.possible_miscut(pages)):
+                issues.append(issue("miscut"))
             if issues:
                 flagged[i] = issues
         if not flagged or job.kind == "upload":

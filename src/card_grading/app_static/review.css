@@ -69,6 +69,7 @@
 #review-summary .ghost { color: var(--accent); padding: 7px 6px; min-height: 34px; }
 .review-advice { margin-top: 15px; border-radius: 12px; padding: 13px 15px; background: var(--panel-2); }
 #review-summary .review-advice p { color: var(--muted); }
+#review-summary .review-advice .review-actions { margin-top: 12px; }
 #detail .review-quotes { margin: 15px 0 2px; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); }
 #detail .review-quotes.large { grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: 9px; }
 .review-quotes.large > div:nth-child(3) { padding-left: 0; border: none; }

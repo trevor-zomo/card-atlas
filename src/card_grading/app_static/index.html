@@ -143,7 +143,7 @@
         </div>
 
         <div id="from-feeder" hidden>
-          <p>Load cards sideways, long edge first. The scanner captures both sides unless you select Fronts only.</p>
+          <p>Start with standard cards vertical, short edge first. Let the guides just touch the stack. Both sides are scanned unless you select Fronts only.</p>
           <div class="scanner-status">
             <div id="scanmode" class="modebar"></div>
             <button class="small" id="refreshscanners" type="button">Find scanner</button>
@@ -154,7 +154,7 @@
             <label for="device">Scanner</label>
             <select id="device"><option value="">Auto (first Epson card scanner)</option></select>
             <label for="resolution">Resolution</label>
-            <select id="resolution"><option value="300">300 dpi (faster, less corner detail)</option><option value="600">600 dpi (best corner detail, 4&times; slower)</option></select>
+            <select id="resolution"><option value="300">300 dpi (faster, less corner detail)</option><option value="600">600 dpi (finer detail, slower)</option></select>
             <label class="check"><input type="checkbox" id="fullarea"> Full scan area for sleeved or tall cards</label>
             <label class="check"><input type="checkbox" id="flip"> Flip upside-down fronts before identification</label>
           </details>
@@ -167,7 +167,7 @@
         </div>
         <div id="scan-flags" hidden>
           <label class="check"><input type="checkbox" id="single"> Fronts only</label>
-          <label class="check"><input type="checkbox" id="second"> <span>Second look for cards already in the library<small>Scan the opposite long edge first to check the other corners.</small></span></label>
+          <label class="check"><input type="checkbox" id="second"> <span>Second look for cards already in the library<small>Rotate the stack 180° on the table and keep the same face up.</small></span></label>
         </div>
         <button type="button" class="primary big wide" id="scan" hidden>Scan feeder</button>
         <button type="button" class="primary big wide" id="import" hidden>Import folder</button>
@@ -186,8 +186,8 @@
       </section>
 
       <details class="panel" id="calibration">
-        <summary><strong>Scanner calibration</strong><span>One card · Both sides</span></summary>
-        <p class="cal-intro">Test scans stay outside the catalogue. Each pass saves both original pages and crops.</p>
+        <summary><strong>Scanner calibration</strong><span>1 or 10 cards · Duplex</span></summary>
+        <p class="cal-intro">Compare feed directions and check the room around each card. Test scans stay outside the catalogue.</p>
         <div class="cal-setup">
           <div>
             <label for="cal-device">Scanner</label>
@@ -196,10 +196,26 @@
               <button class="small" id="cal-refresh" type="button">Refresh</button>
             </div>
           </div>
-          <div><label for="cal-session">Test card</label><select id="cal-session"><option value="new">New test card</option></select></div>
+          <div><label for="cal-session">Calibration session</label><select id="cal-session"><option value="new">New test card</option></select></div>
         </div>
         <div id="cal-error" class="notice warn" role="alert" hidden></div>
         <div id="cal-controls" hidden>
+          <div class="cal-setup">
+            <div>
+              <label for="cal-feed">Feed direction</label>
+              <select id="cal-feed">
+                <option value="long">Horizontal · Long edge first</option>
+                <option value="short">Vertical · Short edge first</option>
+              </select>
+            </div>
+            <div>
+              <label for="cal-face">Face up</label>
+              <select id="cal-face">
+                <option value="original">Original face</option>
+                <option value="flipped">Opposite face</option>
+              </select>
+            </div>
+          </div>
           <div id="cal-hardware" hidden>
             <div class="cal-head">
               <div><h3>FF-680W hardware check</h3><span class="hint">Leave the feeder empty for this read-only check.</span></div>
@@ -221,13 +237,13 @@
             </div>
           </div>
           <div class="cal-head"><h3>Test passes</h3><span id="cal-progress"></span></div>
-          <p id="cal-instructions" class="hint">Use one inexpensive card with a distinctive picture throughout. Keep the same face up.</p>
+          <p id="cal-instructions" class="hint">Use the same inexpensive test card throughout.</p>
           <div id="cal-grid" class="cal-grid"></div>
           <div class="cal-action">
             <svg viewBox="0 0 94 72" aria-hidden="true">
               <path d="M47 16V3m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
-              <rect x="8" y="22" width="78" height="47" rx="4" fill="var(--panel)" stroke="var(--line-strong)" stroke-width="1.5"/>
-              <path d="M12 22h70" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+              <rect id="cal-card" x="8" y="22" width="78" height="47" rx="4" fill="var(--panel)" stroke="var(--line-strong)" stroke-width="1.5"/>
+              <path id="cal-leading" d="M12 22h70" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
               <text id="cal-first" x="47" y="39">A</text><circle id="cal-dot" cx="19" cy="34" r="3" fill="currentColor"/>
               <text id="cal-last" x="47" y="62">B</text>
             </svg>
@@ -262,7 +278,7 @@
 
       <details class="panel scan-list" id="closer" hidden>
         <summary>Closer look <span id="closercount"></span></summary>
-        <p>Turn each card 180° so the other long edge goes in first. Scan both sides for a clearer view of the corners. Your usual settings stay in place for the next stack.</p>
+        <p>Rotate each card 180° on the table, keeping the same face up. After a vertical pass, the other short edge goes in first. After a sideways pass, the other long edge goes in first. Your usual settings stay in place for the next stack.</p>
         <button id="closerscan" class="primary" type="button">Rescan at 600 dpi</button>
         <div id="closerlist"></div>
       </details>
@@ -660,6 +676,10 @@
               <div><label for="f_value">My own value ($)</label><input type="text" id="f_value" inputmode="decimal" data-field="value"></div>
               <div><label for="f_rarity">Rarity</label><input type="text" id="f_rarity" list="rarities" data-field="rarity"></div>
               <div><label for="f_category">Category</label><input type="text" id="f_category" list="categories" data-field="category"></div>
+              <div><label for="f_miscut">Physical cut</label><select id="f_miscut" data-field="miscut">
+                <option value="">No miscut flagged</option><option value="review">Possible miscut</option>
+                <option value="marked">Miscut · error card</option>
+              </select></div>
             </div>
             <datalist id="rarities"></datalist>
             <datalist id="categories"></datalist>
@@ -797,7 +817,7 @@
     <button type="button" class="small" id="rescan-close">Cancel</button>
   </div>
   <p id="rescan-copy"></p>
-  <p>Capture just this card, front and back. Leave a little background around every edge. With a scanner, use 600 dpi and feed the opposite long edge first. Check the match after identification.</p>
+  <p>Capture just this card, front and back. Leave a little background around every edge. With a scanner, use 600 dpi and feed the opposite edge first. Check the match after identification.</p>
   <div class="review-actions">
     <button type="button" id="rescan-photos" class="primary">Choose photos</button>
     <button type="button" id="rescan-feeder">Set up scanner</button>

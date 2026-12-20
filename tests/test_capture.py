@@ -917,6 +917,28 @@ def test_a_few_dirty_pixels_at_the_start_do_not_flag_a_whole_card():
     assert capture.isolate_card(page)[1] == ""
 
 
+@pytest.mark.parametrize("scale", [1, 2])
+def test_a_worn_tip_connected_to_the_card_reaches_row_zero(scale):
+    import numpy as np
+
+    scan = np.full((80 * scale, 140 * scale, 3), BACKING, dtype=np.uint8)
+    mask = np.zeros(scan.shape[:2], dtype=np.uint8)
+    scan[12 * scale:, 15 * scale:125 * scale] = 15
+    mask[12 * scale:, 15 * scale:125 * scale] = 255
+    # A strip of worn stock has strong contrast for the first rows,
+    # then the same colour as the backing at several points.
+    tip = slice(15 * scale, 23 * scale)
+    scan[:12 * scale, tip] = (184, 166, 132)
+    scan[7 * scale:9 * scale, tip] = BACKING
+    mask[:12 * scale, tip] = 255
+    assert capture._cut_off(scan, mask, 300 * scale)
+    mask[7 * scale:9 * scale, tip] = 0  # A detached mark
+    assert not capture._cut_off(scan, mask, 300 * scale)
+    mask[:12 * scale, tip] = 255
+    scan[:scale, tip] = BACKING  # A real gap
+    assert not capture._cut_off(scan, mask, 300 * scale)
+
+
 def test_jpeg_noise_where_the_feeder_pads_the_tail_is_not_real_backing():
     import numpy as np
 

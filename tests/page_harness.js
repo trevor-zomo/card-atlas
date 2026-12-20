@@ -846,6 +846,27 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.confirmed = state.cards[0].value === "17.28" && getElementById("unsaved").hidden;
     page.fetch = ordinaryFetch;
   }
+  if (flags.includes("--stack") && !errors.length) {
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--stack") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (options.method === "POST") {
+        posts.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
+          name: "Calibrate scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    page.scanner = { device: data.test_device, preferred: true, label: "Test scanner" };
+    await vm.runInContext('detectedScanners = [scanner]; $("calibration").open = true; loadCalibration("new-stack")', page);
+    const feed = getElementById("cal-feed").value, face = getElementById("cal-face");
+    face.value = "flipped";
+    face.onchange();
+    const button = getElementById("cal-start");
+    await button.onclick();
+    await button.onclick();
+    report.stack = { posts, feed, blocked: button.disabled };
+  }
   if (flags.includes("--inspection") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--inspection") + 1], "utf8"));
     const posts = [];

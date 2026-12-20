@@ -9,7 +9,7 @@ and a catalogue with one row per card:
 
 USAGE:
     # scan the cards in the feeder (Linux and macOS, needs SANE's scanimage; the Epson
-    # FastFoto FF-680W is supported over USB). Feed the cards sideways, long edge first.
+    # FastFoto FF-680W is supported over USB or Wi-Fi). Start with the short edge first.
     card-grading-scan --library ./my_cards --batch box01
 
     # or import what the scanner's own software saved to a folder
@@ -39,12 +39,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-from card_grading import boundary, card_driver, duplicates, sane_client, scans
+from card_grading import boundary, card_driver, duplicates, miscut, sane_client, scans
 from card_grading import catalogue as catalogue_store
 from card_grading.loads import load_key
 
@@ -74,8 +75,8 @@ STATUS_OK, STATUS_REVIEW = "ok", "needs_review"
 DEFAULT_RESOLUTION = 300
 # the scanner's document feeder does not go above this resolution
 MAX_FEEDER_RESOLUTION = 600
-# The part of the feeder that is scanned, in mm, centred on the feeder: enough for a card fed
-# sideways. Scanning the scanner's whole area instead takes several times as long. The height is
+# The centered window in mm fits a standard card in either orientation.
+# Scanning the whole area instead takes several times as long. The height is
 # more than a card needs because the epsonds driver returns blank pages at 240 and 300 dpi when it
 # is as short as 72 mm.
 DEFAULT_SCAN_AREA_MM = (110.0, 100.0)
@@ -159,6 +160,8 @@ _EMPTY_FEEDER_HINTS = ("out of documents", "no documents", "feeder empty")
 # its condition leaves out the edge that the scan may not show
 CUT_OFF_MIN_SHARE = 0.25
 CUT_OFF_DEPTH_MM = 1.0
+TIP_DEPTH_MM = 0.25
+TIP_SPAN_MM = 0.5
 NOTE_CUT_OFF = "the edge of the card that went into the scanner first is at the very start of the scan, or cut off"
 
 
@@ -302,14 +305,18 @@ def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None) -> bool:
     if not dpi or not columns.size or found is None:
         return False
     depth = max(2, round(CUT_OFF_DEPTH_MM / 25.4 * dpi))
-    start = np.abs(scan[:depth].astype(np.int16) - found[0]).max(axis=2) > BACKING_MIN_CONTRAST
-    card = start.all(axis=0)[columns[0]:columns[-1] + 1]
+    region = slice(columns[0], columns[-1] + 1)
+    start = np.abs(scan[:depth, region].astype(np.int16) - found[0]).max(axis=2) > BACKING_MIN_CONTRAST
+    card = start.all(axis=0)
     if card.sum() >= CUT_OFF_MIN_SHARE * card.size:
         return True
-    # A skewed tip can touch just a few percent of row zero. Require a
-    # continuous strip that reaches into the detected card, not isolated dirt.
-    span = max(3, round(0.5 * dpi / 25.4))
-    contact = card & (mask[min(depth - 1, len(mask) - 1), columns[0]:columns[-1] + 1] != 0)
+    # Worn paper within the first millimetre can resemble the backing.
+    # Require raw contrast from row zero, then a continuous connection
+    # through the detected card so detached dust cannot count as a tip.
+    span = max(3, round(TIP_SPAN_MM * dpi / 25.4))
+    tip = max(2, round(TIP_DEPTH_MM * dpi / 25.4))
+    body = mask[:depth, region] != 0
+    contact = (card & body[-1]) | (start[:tip].all(axis=0) & body.all(axis=0))
     return bool(len(contact) >= span and np.lib.stride_tricks.sliding_window_view(contact, span).all(axis=1).any())
 
 
@@ -1146,12 +1153,29 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                              Path(crops), upload_id, preserve_sides, rescan, photo, on_check)
 
 
+class CroppedPage(NamedTuple):
+    path: Path | None
+    note: str
+    dpi_or_source: float | Path | None
+    score: float | None
+    size: str
+    feed_edge: str
+    outer_ink: str
+
+
+def possible_miscut(pages: list[CroppedPage | None]) -> bool:
+    first, second = pages
+    return (first is not None and second is not None
+            and all(p.path and p.note in ("", NOTE_CUT_OFF) for p in (first, second))
+            and miscut.possible(first.outer_ink, second.outer_ink))
+
+
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
-               stop_event: threading.Event | None, *, portrait: bool = True) -> tuple:
+               stop_event: threading.Event | None, *, portrait: bool = True) -> CroppedPage:
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
 
     Returns the file, a note on the scan, its resolution, how much the card looks like a front
-    (see ``picture_score``), size and recorded feed edge. For a page that cannot be read
+    (see ``picture_score``), size, feed edge and any outer band of print. For a page that cannot be read
     the file is None, and in place of the resolution stands the page.
 
     The cards are kept in files, not in memory: a load of two hundred cards at 600 dpi is
@@ -1167,10 +1191,10 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                 image.info["dpi"] = (dpi, dpi)
             card, note = isolate_card(image, portrait=portrait)
     except (OSError, ValueError, Image.DecompressionBombError) as error:
-        return None, f"the scan could not be read ({error})", source, None, "", ""
+        return CroppedPage(None, f"the scan could not be read ({error})", source, None, "", "", "")
     score, size = picture_score(card), size_of(card, dpi)
     card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
-    return kept, note, dpi, score, size, scans.feed_edge(card)
+    return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card), miscut.edge_band(card, dpi))
 
 
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
@@ -1183,7 +1207,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     total = len(card_scans)
     pages = [(index, side, source) for index, card_scan in enumerate(card_scans)
              for side, source in enumerate((card_scan.front, card_scan.back))]
-    loaded: list[list] = [[None, None] for _ in card_scans]
+    loaded: list[list[CroppedPage | None]] = [[None, None] for _ in card_scans]
     pool = ThreadPoolExecutor(max_workers=CROP_WORKERS)
     try:
         cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
@@ -1198,9 +1222,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
     # the cards may have been loaded face down: then the first image of a card is its back
     scores: list[tuple[float | None, float | None]] = [
-        (sides[0][3] if sides[0] is not None and sides[0][0] is not None else None,
-         sides[1][3] if sides[1] is not None and sides[1][0] is not None else None)
-        for sides in loaded
+        (first.score if first else None, second.score if second else None) for first, second in loaded
     ]
     margins = [s1 - s0 if s0 is not None and s1 is not None else None for s0, s1 in scores]
     mispaired = _mispaired_from(margins, scores) if odd_pages else None
@@ -1242,7 +1264,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 if scanned is None:
                     notes.append(f"no {side} image")
                     continue
-                kept, note, dpi, _, size, edge = scanned
+                kept, note, dpi, _, size, edge, _ = scanned
                 if kept is None:   # ``dpi`` is the page here
                     notes.append(f"{side}: {note}")
                     _keep_page(library, dpi, f"{card_id}_{side}")
@@ -1274,10 +1296,18 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             issues = checks.get(index + 1) or []
             if mispaired is not None and index >= mispaired and not any(w["code"] == "pair" for w in issues):
                 issues = [*issues, {"code": "pair", "side": ""}]
+            # Cut review has a reversible field of its own. A dismissed flag
+            # must not survive as an unrelated scan repair.
+            issues = [w for w in issues if w["code"] != "miscut"]
             if issues:
                 row["capture_checks"] = json.dumps([{"code": w["code"], "side": w["side"]} for w in issues])
                 if any(w["code"] == "pair" for w in issues):
                     row["identify_note"] = "Check that both scans belong to the same card before identifying it."
+            # A feeder-start warning alone says nothing about how the sheet was cut.
+            if (not notes and not photo and not card_scans[index].replacement
+                    and not any(w["code"] == "pair" for w in issues)
+                    and possible_miscut(sides)):
+                row["miscut"] = miscut.REVIEW
             if pairing := card_scans[index].pairing:
                 row.update(capture_source="scanner", scan_pairing=pairing)
             if photo or card_scans[index].replacement:

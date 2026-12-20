@@ -2814,3 +2814,57 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     assert call(server + "/api/state")[1]["rescan_center"] == []
     assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1
     assert call(server + "/api/state")[1]["rescan_center"][0] == first
+
+
+def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_out_of_the_library(
+        server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    device = "epsonds:net:127.0.0.1"
+    options = {"session": "new", "device": device, "card_count": 10, "feed": "short", "flipped": True,
+               "profile": "300-card", "edge": "A"}
+    url = server + "/api/calibration"
+    calls = []
+    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+
+    def scanner(folder, **kwargs):
+        calls.append(kwargs)
+        paths = []
+        for n in range(1, 21):
+            path = folder / f"page_{n:04d}.tif"
+            path.write_bytes(str(n).encode())
+            paths.append(path)
+            kwargs["on_pages"](n)
+        return paths
+
+    def measure(folder, dpi, position):
+        return [dict(number=n, pixels=[1296, 1182], status="clear", feed="short", corners=4, reasons={},
+                     fingerprint=hashlib.sha256(f"A{n}".encode()).hexdigest(),
+                     rotated=hashlib.sha256(f"B{n}".encode()).hexdigest()) for n in (position * 2 - 1, position * 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": device, "preferred": True}])
+    monkeypatch.setattr(calibration, "analyse_pair", measure)
+    for invalid in ({"card_count": 2}, {"card_count": True}, {"flipped": "true"}, {"feed": "auto"},
+                    {"device": ""}, {"device": "airscan:dummy"}):
+        assert call(url, options | invalid)[0] == 400
+    assert not calls
+    data = call(url)[1]
+    data["test_device"] = device
+    history = tmp_path / "new_stack.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(server, tmp_path, "--stack", str(history))
+    assert not ui["errors"]
+    assert ui["stack"]["posts"] == [["/api/calibration", options]]
+    assert ui["stack"]["feed"] == "short" and ui["stack"]["blocked"]
+    assert call(url, options)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    assert len(calls) == 1 and calls[0]["calibration_cards"] == 10 and calls[0]["duplex"]
+    report, = call(url)[1]["runs"]
+    assert report["usable"] and report["summary"]["clear_cards"] == 10
+    base = url + f"/{report['session']}/{report['id']}/"
+    with urllib.request.urlopen(base + "page_0020.tif") as response:
+        assert response.read() == b"20"
+    assert call(base + "page_0021.tif")[0] == 404
+    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert call(server + "/api/jobs")[1]["work"] is None

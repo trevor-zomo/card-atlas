@@ -42,7 +42,7 @@ import datetime
 import re
 from pathlib import Path
 
-from card_grading import identity_drafts, pricedb
+from card_grading import identity_drafts, miscut, pricedb
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words
 
@@ -170,8 +170,10 @@ def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) ->
     The line is ``None`` unless the card has variations of which one sells for more ungraded than
     the one whose prices are taken (see ``price_dearest``): it says which variation that is.
     """
-    guide = guide if isinstance(guide, (_Guide, pricedb.SqliteGuide)) else _Guide(guide)
     result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": datetime.date.today().isoformat()}
+    if miscut.held(row):
+        return result | {"price_note": miscut.PRICE_NOTE}, None
+    guide = guide if isinstance(guide, (_Guide, pricedb.SqliteGuide)) else _Guide(guide)
     key = _key(row)
     listed = guide.cards.get(key, [])
     if not listed:
@@ -233,7 +235,20 @@ def forget_prices(row: dict) -> None:
         row.update(dict.fromkeys(PRICE_COLUMNS, ""))
 
 
+def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = True) -> None:
+    """Change one copy’s cut review without losing the owner’s grade or prices."""
+    was_held = miscut.held(row)
+    row["miscut"] = status
+    if was_held != miscut.held(row):
+        row[SCAN_GRADE_COLUMN] = str(scan_grade(row) or "")
+        forget_prices(row)
+        if refresh_prices:
+            price_row(row, library)
+
+
 def _price(row: dict, column: str) -> float:
+    if column != "value" and miscut.held(row) and row.get("price_product") != BY_HAND:
+        return 0
     return float(_amount(row.get(column) or "") or 0)
 
 
@@ -247,6 +262,8 @@ def best_grade(row: dict) -> tuple[int, float] | None:
 
 def centring_grade(row: dict) -> int | None:
     """The highest grade that the centring of a card's front allows; ``None`` when it was not measured."""
+    if miscut.held(row):
+        return None
     try:
         worst = float(row.get("centering_worst") or "")
     except (TypeError, ValueError, OverflowError):
@@ -267,6 +284,8 @@ def condition_grade(row: dict) -> int | None:
 
     See ``condition.assess``. ``None`` when they were not looked at.
     """
+    if miscut.held(row):
+        return None
     grade = str(row.get("condition_grade") or "").strip()
     return int(grade) if grade.isdecimal() and len(grade) <= 2 and 1 <= int(grade) <= 10 else None
 
@@ -298,6 +317,8 @@ def own_grade(row: dict) -> int | None:
 
 def ai_grade(row: dict) -> int | None:
     """The AI grader's most likely PSA grade (1 to 10); ``None`` when not graded."""
+    if miscut.held(row):
+        return None
     text = str(row.get("ai_grade") or "").strip()
     if text.isdigit():
         value = int(text)
@@ -330,6 +351,8 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     set yet, falls back to the scan ceiling (PSA 9 at most, or 8 before 1980, capped by what was
     measured on its scans). Returns ``None`` when the guide has no price at or below that grade.
     """
+    if miscut.held(row):
+        return None
     explicit = own_grade(row)
     if explicit is None:
         explicit = ai_grade(row)
@@ -347,6 +370,8 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     when priced. Without one, it is the lowest priced grade above ``max_judged_grade`` that the
     scan ceiling still allows. ``None`` when there is none.
     """
+    if miscut.held(row):
+        return None
     explicit = own_grade(row)
     if explicit is None:
         explicit = ai_grade(row)
@@ -380,6 +405,8 @@ def grading_note(row: dict) -> str:
     That is a card without a price in the grade that it is judged by, nor in a lower one (see
     ``judged_grade``): the guide gives a card of before 1980 a grade 9 price only, say.
     """
+    if miscut.held(row):
+        return miscut.PRICE_NOTE
     if judged_grade(row) is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
         return ""
     if best_grade(row) is None:
@@ -418,6 +445,8 @@ def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep
     What a card would earn as a PSA 10 is no reason: that is a long shot for any card.
     """
     reasons = []
+    if miscut.held(row):
+        reasons.append("possible miscut, check both faces" if row["miscut"] == miscut.REVIEW else "marked as a miscut")
     worth = _price(row, "value") or _price(row, "price_ungraded")
     if worth >= keep_value > 0:
         reasons.append(f"sells for about ${worth:,.0f} as it is")
@@ -443,11 +472,13 @@ def price_row(row: dict, library: Path, redo: bool = False) -> bool:
 
     Leaves hand-entered prices alone unless ``redo`` is set. Returns whether ``row`` changed.
     """
-    if row.get("price_product") == BY_HAND and not redo:
+    if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
         return False
     key = _key(row)
     before = {col: row.get(col, "") for col in PRICE_COLUMNS}
-    if not all(key):
+    if miscut.held(row):
+        row.update(guide_prices(row, []))
+    elif not all(key):
         forget_prices(row)
     elif (library / GUIDE_FILE).is_file() or (library / pricedb.DB_FILE).is_file():
         try:
@@ -488,9 +519,12 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
             # A previous, disputed number can still be a valid key for a different player.
             if (batch is not None and row.get("batch") != batch) or row.get("card_id") in held:
                 continue
-            if row.get("price_product") == BY_HAND and not redo:
+            if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
                 continue
             key = _key(row)
+            if miscut.held(row):
+                row.update(guide_prices(row, []))
+                continue
             if not all(key):
                 if any(row.get(column) for column in PRICE_COLUMNS):
                     forget_prices(row)

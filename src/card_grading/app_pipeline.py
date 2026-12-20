@@ -22,6 +22,7 @@ from card_grading import (
     identify,
     identity_drafts,
     measurement_review,
+    miscut,
     pricedb,
     prices,
     rescan_center,
@@ -354,7 +355,8 @@ class PipelineMixin:
                 accepted = 0
                 for key, (revision, result) in pending.items():
                     row = current.get(key)
-                    if not row or not same_grader or grader.image_revision(self.library, row) != revision:
+                    if (not row or miscut.held(row) or not same_grader
+                            or grader.image_revision(self.library, row) != revision):
                         problems.append(f"{key}: images or grader changed, discarded stale grade")
                         continue
                     grader.apply_grade_to_row(row, result)
@@ -490,6 +492,12 @@ class PipelineMixin:
         profile, edge = str(options.get("profile", "")), str(options.get("edge", ""))
         session = str(options.get("session", "new"))
         selected = str(options.get("device") or "")
+        count, feed = options.get("card_count", 1), options.get("feed", "long")
+        flipped = options.get("flipped", False)
+        if not calibration.valid_setup(count, feed, flipped):
+            raise ApiError("Choose one or ten cards and a long or short edge first")
+        if count == 10 and not card_driver.selected_device(selected):
+            raise ApiError("Select an Epson scanner for ten-card calibration")
         if not calibration.available(profile) or edge not in calibration.EDGES:
             raise ApiError("Choose a calibration setting and feed edge A or B")
         if session != "new" and not calibration.ID.fullmatch(session):
@@ -501,14 +509,15 @@ class PipelineMixin:
             device = self._calibration_device(selected)
             if job.stop.is_set():
                 raise ApiError("Calibration stopped")
-            job.at("scan")
+            job.at("scan", 0, count)
             report = calibration.scan_pass(
-                self.library, session, profile, edge, device,
+                self.library, session, profile, edge, device, card_count=count, feed=feed, flipped=flipped,
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
-                on_measure=lambda: job.at("measure"))
+                on_progress=job.at)
             if report["issues"]:
                 job.went_wrong(" ".join(report["issues"]))
-            return f"Calibration saved for edge {edge}. Both original pages are available under Scanner calibration."
+            return (f"Calibration saved for {cards_of(count)}, {feed} edge {edge} first. "
+                    f"All {count * 2} original pages are under Scanner calibration.")
 
         return self.start("Calibrate scanner", work, writes_catalogue=False, lane=SCAN_LANE, kind="calibration")
 
@@ -847,7 +856,7 @@ class PipelineMixin:
             scoped = [row for row in rows
                       if (batch is None or row["batch"] == batch)
                       and (wanted_ids is None or row["card_id"] in wanted_ids)
-                      and duplicates.original(row)
+                      and duplicates.original(row) and not miscut.held(row)
                       and row.get("front_file") and (self.library / row["front_file"]).is_file()]
             todo = (
                 scoped
@@ -895,6 +904,9 @@ class PipelineMixin:
             looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), batch=batch,
                                                     say=self._price_remarks(job))
             if not looked_up:
+                _, rows = read_catalogue(self.library)
+                if any(miscut.held(row) and (batch is None or row["batch"] == batch) for row in rows):
+                    return "No standard prices to look up. Copies flagged for miscuts are set aside."
                 return "No identified cards to look up: identify the cards first"
             return f"Prices found for {found} of {looked_up} different cards"
         return self.start(f"Prices ({batch})" if batch else "Prices", work)

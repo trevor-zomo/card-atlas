@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from card_grading import miscut
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue, write_catalogue
 from card_grading.identify import _nearly_equal, _surname, _words
 
@@ -1313,7 +1314,7 @@ def sync_from_api(
     for row in rows:
         if batch and row.get("batch") != batch:
             continue
-        if row.get("price_product") == BY_HAND and not redo:
+        if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
             continue
         key = card_key(row)
         if not all(key) or not row.get("card_code"):
@@ -1342,7 +1343,7 @@ def sync_from_api(
             columns, current = read_catalogue(catalogue_path)
             changed = False
             for row in current:
-                if row.get("price_product") == BY_HAND and not redo:
+                if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
                     continue
                 patch = updates.get(card_key(row))
                 if patch:

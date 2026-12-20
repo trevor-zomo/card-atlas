@@ -65,11 +65,11 @@ function gradeActionButton(card, expanded = false) {
 
 function gradeFactor(card, factor) {
   const {name, area, side, detail, binding, limit} = factor;
-  const canOpen = area === "centering" ? card.front_file : card.front_file || card.back_file;
+  const canOpen = !card.miscut && (area === "centering" ? card.front_file : card.front_file || card.back_file);
   const row = h(canOpen ? "button" : "div", {className: "grade-factor" + (binding ? " limiting" : "")},
     h("span", {className: "grade-factor-top"},
       h("strong", {}, name),
-      h("span", {className: "grade-cap"}, limit == null ? "Unknown" : "Up to " + limit)),
+      h("span", {className: "grade-cap"}, card.miscut ? "Paused" : limit == null ? "Unknown" : "Up to " + limit)),
     h("span", {className: "grade-evidence"}, detail),
     binding && h("span", {className: "grade-binding"}, "Sets the scan limit"));
   if (canOpen) {
@@ -84,7 +84,8 @@ function gradeFactor(card, factor) {
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
   const {grade, source, interval} = summary;
-  const explanation = source === "owner" ? "Used for the price comparison." :
+  const explanation = card.miscut ? "Standard grading and guide prices are paused for this copy." :
+    source === "owner" ? "Used for the price comparison." :
     source === "scan" ? "Highest grade the scan supports." :
     source === "ai" ? modelRangeText(interval) || "Grade probabilities unavailable." : "Start with a condition check.";
   const reference = [
@@ -94,35 +95,40 @@ function renderCardReview(card) {
   const canInspect = !!(card.front_file || card.back_file);
   const needsPair = r.action === "verify";
   const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
+  const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
   const largePrices = quotes.some(([, value]) => reviewPrice(value).length > 7);
   const heading = h("div", {className: "review-headline"},
     h("div", {className: "review-score" + (!grade ? " pending" : "")},
       h("strong", {}, grade ?? "—"), grade && h("span", {}, "/ 10")),
-    h("div", {className: "score-copy"}, h("h2", {}, gradeNames[source]),
+    h("div", {className: "score-copy"}, h("h2", {}, card.miscut && !grade ? "Cut review" : gradeNames[source]),
       h("p", {}, explanation), reference && h("p", {className: r.conflict ? "attention" : ""}, reference)),
     h("button", {type: "button", className: "small ghost", ariaLabel: "Why? Explain the grade",
       onclick: () => revealReview("grade-details")}, "Why?"));
   const hero = $("review-summary");
   hero.replaceChildren(heading,
     h("div", {className: "review-advice"},
-      h("h3", {}, summary.recommendation), h("p", {}, summary.reason)),
-    h("dl", {className: "review-quotes" + (largePrices ? " large" : "")},
+      h("h3", {}, summary.recommendation), h("p", {}, summary.reason),
+      card.miscut && !needsPair && h("div", {className: "review-actions"},
+        card.miscut === "review" && reviewButton("Mark as miscut", () => save({miscut: "marked"}), "primary small"),
+        reviewButton("Clear flag", () => save({miscut: ""})))),
+    h("dl", {hidden: !!card.miscut && !hasQuotes, className: "review-quotes" + (largePrices ? " large" : "")},
       ...quotes.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, reviewPrice(value))))),
     h("div", {className: "review-quote-links"},
       h("span", {className: "muted"}, amount(card.value) > 0 ? "Your value " + money(card.value) :
+        card.miscut ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
         quotes.some(([, value]) => !(amount(value) > 0))
         ? "— Price unavailable" : "Guide prices"),
       reviewButton("All prices", () => revealReview("price-details"), "small ghost")));
   const area = (label, value, open, key) => {
     const button = reviewButton("", open, "condition-link");
     button.dataset.area = key;
-    button.disabled = !canInspect || key === "centering" && !card.front_file;
+    button.disabled = !canInspect || key === "centering" && (!card.front_file || !!card.miscut);
     button.replaceChildren(h("span", {}, label), h("strong", {}, value), h("span", {ariaHidden: "true"}, "›"));
     return button;
   };
   const ratios = [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" · ");
   const cornerText = card.corners_seen !== "" && card.corners_seen != null
-    ? card.corners_seen + "/4 front" + (card.corner_wear && (!r.explanation || r.dpi) ? " · " + card.corner_wear + " mm max" : "")
+    ? card.corners_seen + "/4 front" + (!card.miscut && card.corner_wear && (!r.explanation || r.dpi) ? " · " + card.corner_wear + " mm max" : "")
     : "Check tips";
   const reason = needsPair ? r.advice : r.limiter || card.condition_note || "Measure both scans to check the corners, edges and centering.";
   const actions = h("div", {className: "review-actions"});
@@ -130,7 +136,7 @@ function renderCardReview(card) {
   if (needsPair) actions.append(next);
   if (canInspect) actions.append(reviewButton("See findings", () => inspectArea("findings"), needsPair ? "small" : "small primary"));
   if (next && !needsPair) actions.append(next);
-  if (!next && card.front_file && !card.ai_grade && state.grader?.reachable !== false) {
+  if (!next && !card.miscut && card.front_file && !card.ai_grade && state.grader?.reachable !== false) {
     const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
     button.disabled = aiGradingCard;
     actions.append(button);
@@ -141,7 +147,7 @@ function renderCardReview(card) {
     h("p", {className: "review-limit"}, reason),
     r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
-      area("Centering", ratios || "Check borders", () => inspectArea("centering"), "centering"),
+      area("Centering", card.miscut ? "Paused" : ratios || "Check borders", () => inspectArea("centering"), "centering"),
       area("Corners", cornerText, () => inspectArea("findings", "corners", "front"), "corners"),
       area("Edges", borderShare(card) ? borderShare(card) + " max border marks" : "Check edges",
         () => inspectArea("findings", "edges", "front"), "edges"),

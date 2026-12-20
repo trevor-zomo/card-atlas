@@ -2,10 +2,10 @@
 
 [← Project README](../../README.md) · [Full Scanning & Calibration Guide](../../docs/scanning-and-hardware.md#experimental-ff-680w-card-driver)
 
-This directory builds a private, local SANE `epsonds` driver module (`src/card_grading/_epsonds_card_v1.so`) used exclusively for single-card **Scanner calibration** experiments on an Epson FastFoto FF-680W:
+This directory builds a private, local SANE `epsonds` driver module (`src/card_grading/_epsonds_card_v1.so`) for **Scanner calibration** on an Epson FastFoto FF-680W.
 
 - **Read-only hardware inspection:** Queries device capabilities, front/back start positions, origin, and supported ranges without feeding a card or mutating scanner settings.
-- **Calibration passes:** Compares native vs. optional overscan mode and advertised feed speeds on individual A/B test cards. Regular stack scanning, system scanner drivers, firmware, and NAS deployments are unaffected.
+- **Calibration passes:** Compares native vs. optional overscan mode and advertised feed speeds on one card or a fixed ten-card stack. The pass requests two or twenty duplex page images. Load exactly that count of cards and check the pairs for double feeds. Regular stack scanning, system scanner drivers, firmware, and NAS deployments are unaffected.
 
 ## Build & Test (macOS)
 

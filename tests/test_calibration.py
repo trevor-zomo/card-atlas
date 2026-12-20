@@ -282,3 +282,139 @@ def test_bands_keep_raw_tiff_coordinates_and_track_a_half_turn(tmp_path):
     assert calibration._band_checks(a, moved) == uncertain  # Unseen
     del front["bands"]
     assert calibration._band_checks(a, moved) == uncertain  # A previous format
+
+
+def test_projected_tip_requires_sustained_contact_without_counting_a_speck():
+    pixels = np.full((60, 750, 3), BACKING, np.uint8)
+    pixels[14:] = 20
+    pixels[0, 4] = 20
+    at_end = calibration._clearance(pixels, np.array(BACKING), 300)
+    assert at_end["tight_px"] == 14
+    pixels[:14, -6:] = 20
+    clipped = calibration._clearance(pixels, np.array(BACKING), 300)
+    assert clipped["tight_px"] == 0 and clipped["px"] == 14 and not clipped["clear"]
+    assert calibration._clearance(pixels[:1], np.array(BACKING), 300) is None
+
+
+def _ten_pages(*, turn=False, flip=False, order=range(10), feed="short"):
+    """Distinct artwork per face, independent of the face and card order in this pass."""
+    pages = []
+    for card in order:
+        for face in ([1, 0] if flip else [0, 1]):
+            source = f"card {card} face {face}".encode()
+            hashes = [hashlib.sha256(source + suffix).hexdigest() for suffix in (b"A", b"B")]
+            pages.append({"number": len(pages) + 1, "pixels": [1296, 1182], "status": "contact", "feed": feed,
+                          "fingerprint": hashes[int(turn)], "rotated": hashes[1 - int(turn)],
+                          "corners": 2, "reasons": {"tl": "leading_edge", "tr": "leading_edge"}})
+    return pages
+
+
+def _ten_scanner(monkeypatch, pages):
+    def scanner(folder, **options):
+        assert options["calibration_cards"] == 10 and options["duplex"] and not options["driver_crop"]
+        paths = []
+        for i in range(1, len(pages) + 1):
+            paths.append(folder / f"page_{i:04d}.tif")
+            paths[-1].touch()
+            if options["on_pages"]:
+                options["on_pages"](i)
+        return paths
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    monkeypatch.setattr(calibration, "analyse_pair", lambda folder, dpi, pos: pages[2 * pos - 2:2 * pos])
+
+
+def test_ten_pairs_track_reordered_cards_and_distinct_corners(tmp_path, monkeypatch):
+    progress = []
+    pages = _ten_pages()
+    _ten_scanner(monkeypatch, pages)
+    options = dict(card_count=10, feed="short", on_progress=lambda *args: progress.append(args))
+    a = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, **options)
+    assert a["usable"] and a["summary"]["contact"] == 20
+    assert ("scan", 10, 10) in progress and progress[-1] == ("measure", 10, 10)
+    session = a["session"]
+    assert calibration.history(tmp_path)["sessions"][0]["card_count"] == 10
+    assert calibration.artifact(tmp_path, session, a["id"], "page_0020.tif")
+    folder = tmp_path / "calibration" / session / a["id"]
+    for name in ("page_0021.tif", "page_0000.tif", "crop_0.jpg", "raw_21.png", "other.txt"):
+        (folder / name).touch()
+        assert calibration.artifact(tmp_path, session, a["id"], name) is None
+    with pytest.raises(capture.CaptureError, match="same number"):
+        calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE)
+    turned = _ten_pages(turn=True, order=reversed(range(10)))
+    turned[1].update(corners=1, reasons=dict(tl="leading_edge", tr="leading_edge", br="unclear"), miscut="review")
+    _ten_scanner(monkeypatch, turned)
+    b = calibration.scan_pass(tmp_path, session, "300-card", "B", DEVICE, **options)
+    assert b["usable"] and b["pages"][0]["card"] == 10 and b["summary"]["cut_reviews"] == [10]
+    comparison = calibration.history(tmp_path)["comparison"]
+    pair, = comparison["pairs"]
+    assert (pair["unique_corners"], pair["complete_cards"], pair["incomplete_cards"]) == (79, 9, [10])
+    assert not comparison["leaders"] and not comparison["complementary"]
+    assert not capture.catalogue_exists(tmp_path)
+
+
+def test_twenty_faces_must_agree_before_correcting_an_opposite_face_pass(tmp_path, monkeypatch):
+    _ten_scanner(monkeypatch, _ten_pages())
+    options = dict(card_count=10, feed="short")
+    a = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, **options)
+    opposite = _ten_pages(turn=True, flip=True, order=reversed(range(10)))
+    _ten_scanner(monkeypatch, opposite)
+    b = calibration.scan_pass(tmp_path, a["session"], "300-card", "B", DEVICE, **options)
+    assert b["flipped"] and not b["requested_flipped"] and b["usable"] and b["notice"]
+    comparison = calibration.history(tmp_path)["comparison"]
+    assert not comparison["pairs"] and not comparison["leaders"]
+    match, = comparison["complementary"]
+    assert match["unique_corners"] == 80 and match["complete_cards"] == 10
+    for changed in ("missing", "one_swap", "wrong_edge", "unknown", "wrong_axis"):
+        other = _ten_pages(turn=True, flip=True)
+        if changed == "missing":
+            other[-1] = _ten_pages(turn=True, flip=True, order=[44])[1]
+        elif changed == "one_swap":
+            other[-2:] = other[-2:][::-1]
+        elif changed == "wrong_edge":
+            other[-1] = _ten_pages(flip=True)[-1]
+        elif changed == "unknown":
+            other[-1]["status"] = "unknown"
+        else:
+            other[-1]["feed"] = "long"
+        _ten_scanner(monkeypatch, other)
+        failed = calibration.scan_pass(tmp_path, a["session"], "300-card", "B", DEVICE, **options)
+        assert not failed["usable"] and "requested_flipped" not in failed
+        assert not any(p.get("card") for p in failed["pages"])
+
+
+def test_duplicate_partial_or_excess_stack_cannot_score(tmp_path, monkeypatch):
+    pages = _ten_pages(order=[0] * 10)
+    assert "distinct cards" in calibration._orientation_issue(None, "A", pages)
+    assert "uniquely" in calibration._orientation_issue({"pages": _ten_pages(), "feed": "short", "edge": "A"},
+                                                       "A", pages)
+    for count in (18, 19, 21):
+        _ten_scanner(monkeypatch, [None] * count)
+        with pytest.raises(capture.CaptureError, match="both sides of ten"):
+            calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, card_count=10, feed="short")
+    assert not calibration.history(tmp_path)["runs"]
+    for count in (0, 2, 9, 11, True, 10.0, "10"):
+        assert not calibration.valid_setup(count, "short", False)
+    assert not calibration.valid_setup(10, "auto", False)
+    assert not calibration.valid_setup(10, "short", "false")
+
+
+def test_pair_coverage_requires_both_artworks_and_known_corner_locations():
+    a = dict(profile="300-card", usable=True, feed="short", edge="A", pages=_ten_pages())
+    b = dict(a, edge="B", pages=_ten_pages(turn=True))
+    assert calibration._compare_passes(a, b)["unique_corners"] == 80
+    b["pages"][-1] = _ten_pages(turn=True)[1]
+    assert calibration._compare_passes(a, b) is None  # Right front, wrong back
+    b["pages"] = _ten_pages(turn=True)
+    b["pages"][-1]["rotated"] = b["pages"][-1]["fingerprint"]
+    assert "unique_corners" not in calibration._compare_passes(a, b)
+    a["pages"][-1]["rotated"] = a["pages"][-1]["fingerprint"]
+    b["pages"][-1] = _ten_pages(turn=True)[1]
+    assert "Artwork differs" in calibration._orientation_issue(a, "B", b["pages"])
+    a["pages"], b["pages"] = _ten_pages(), _ten_pages(turn=True)
+    for reasons in (None, {}, {"tl": "missing", "unknown": "missing"}):
+        b["pages"][-1]["reasons"] = reasons
+        assert "unique_corners" not in calibration._compare_passes(a, b)
+    a["pages"].pop()
+    b["pages"].pop()
+    assert calibration._compare_passes(a, b) is None

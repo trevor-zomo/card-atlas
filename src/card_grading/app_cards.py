@@ -17,6 +17,7 @@ from card_grading import (
     duplicates,
     grader,
     identify,
+    miscut,
     prices,
     scans,
     storage,
@@ -43,7 +44,8 @@ SUBMISSION_COLUMNS = [
 ]
 CODE_FIELDS = identify.CODE_FIELDS
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
-                   "category", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN, *prices.PRICE_FIELDS)
+                   "category", "miscut", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN,
+                   *prices.PRICE_FIELDS)
 
 
 def is_unread(row: dict) -> bool:
@@ -80,7 +82,8 @@ def worth(row: dict) -> float:
 
 def needs_look(row: dict) -> bool:
     """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
-    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and not is_unread(row))
+    return (row.get("miscut") == miscut.REVIEW or row.get("status") == capture.STATUS_REVIEW
+            or (not row.get("card_code") and not is_unread(row)))
 
 
 def ladder(row: dict, fee: float) -> list[dict]:
@@ -133,7 +136,7 @@ def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
     That is a card that grading could pay for (it is worth grading as it is judged, or as its
     long shot: see ``card_view``), whose scans leave that grade open and have not shown enough
     to rest it on: fewer than four corners of its front, or nothing at ``condition.FINE_DPI`` or
-    more. A second look at 600 dpi, with the other long edge first, shows the rest. The card is
+    more. A second look at 600 dpi with the opposite edge first can show the rest. The card is
     off the list once its scans show all four corners at such a resolution, or rule the grade
     out so that grading no longer pays. A rescan is no card of its own, and is never on it.
     """
@@ -173,6 +176,13 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites")}
     view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
+    if miscut.held(row):
+        # Keep the measurements available if review clears the flag. A standard
+        # centering ratio or learned grade is misleading on a split design.
+        view.update(dict.fromkeys((*assess.CENTERING_COLUMNS, "condition_grade", "condition_note",
+                                   "corner_wear", "border_marks", *grader.AI_GRADE_COLUMNS), ""))
+        prices.forget_prices(view)
+        view["price_note"] = miscut.PRICE_NOTE
     # New libraries acquire this column on the first image edit. Both clients
     # should receive the same shape before and after that edit.
     view["image_revision"] = row.get("image_revision") or ""
@@ -204,7 +214,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
     # that is counted)
     view.setdefault("corners_seen", "")
-    ai_probs = grader.parse_probs(row.get("ai_probs"))
+    ai_probs = grader.parse_probs(view.get("ai_probs"))
     view.setdefault("ai_grade", "")
     view.setdefault("ai_expected", "")
     view.setdefault("ai_probs", "")
@@ -260,6 +270,8 @@ def clean_field(field: str, value: object) -> str:
         return f"{amount:.2f}"
     if field == "year" and not re.fullmatch(r"(18|19|20)\d\d", text):
         raise ApiError("year: four digits, such as 1981")
+    if field == "miscut" and text not in (miscut.REVIEW, miscut.MARKED):
+        raise ApiError("Choose review, marked or a standard cut.")
     if field == "status" and text not in (capture.STATUS_OK, capture.STATUS_REVIEW):
         raise ApiError("status: ok or needs_review")
     if field == duplicates.DUPLICATE_COLUMN and text not in (duplicates.RESCAN, duplicates.COPY):

@@ -1,4 +1,4 @@
-"""Compare one feeder card across settings without importing it or changing normal scan defaults."""
+"""Compare feeder passes on one card or a fixed stack, without importing or changing scan defaults."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, card_driver, condition, duplicates, scanner_bands, scans
+from card_grading import capture, card_driver, condition, duplicates, miscut, scanner_bands, scans
 
 PROFILES = {"300-card": (300, capture.DEFAULT_SCAN_AREA_MM), "600-card": (600, capture.DEFAULT_SCAN_AREA_MM),
             "300-full": (300, None), "600-full": (600, None)}
@@ -22,8 +22,10 @@ CARD_SPEEDS = {f"{key}-{speed}": speed for key in CARD_MODES for speed in card_d
 CARD_MODES.update({key: CARD_MODES[key.rsplit("-", 1)[0]] for key in CARD_SPEEDS})
 PROFILES.update({key: (int(key.split("-")[0]), capture.DEFAULT_SCAN_AREA_MM) for key in CARD_MODES})
 EDGES = ("A", "B")
+FEEDS = ("long", "short")
 ID = re.compile("[0-9a-f]{32}")
-FILES = re.compile(r"(?:page_000[12]\.(?:tif|jpg)|crop_[12]\.jpg|(?:raw|saved)_[12]\.png|report\.json)")
+FILES = re.compile(r"(?:page_00(0[1-9]|1\d|20)\.(?:tif|jpg)|(?:crop_([1-9]|1\d|20)\.jpg)"
+                   r"|(?:raw|saved)_([1-9]|1\d|20)\.png|report\.json)")
 
 
 def available(profile: str) -> bool:
@@ -33,13 +35,13 @@ def available(profile: str) -> bool:
 def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int, *, depth: int | None = None) -> dict | None:
     """Scan from row zero to the first sustained change from feeder backing in each column.
 
-    Ignore the outermost 2% at each end (rounded tips). A low percentile catches a slant
-    that would disappear in the median. Black fill from straightening is never counted as backing.
+    Keep the 5th percentile for historical comparisons. Also find the tightest
+    continuous half millimetre, including the tips. Ignoring the ends can hide
+    a clipped, skewed corner. Black fill is never counted as backing.
     """
     width = rgb.shape[1]
-    trim = max(1, round(width * 0.02))
-    strip = rgb[:depth if depth is not None else round(dpi * 0.6), trim:-trim]
-    step = max(2, round(0.25 * dpi / 25.4))
+    strip = rgb[:depth if depth is not None else round(dpi * 0.6)]
+    step = max(2, round(capture.TIP_DEPTH_MM * dpi / 25.4))
     if len(strip) < step or not strip.shape[1]:
         return None
     # A full-width 600 dpi scan can have over 1,500 columns of backing on each side.
@@ -58,36 +60,72 @@ def _clearance(rgb: np.ndarray, backing: np.ndarray, dpi: int, *, depth: int | N
         return None
     left = np.median(gaps[:ends][valid[:ends]])
     right = np.median(gaps[-ends:][valid[-ends:]])
-    pixels = float(np.percentile(gaps[valid], 5))
+    span = max(3, round(capture.TIP_SPAN_MM * dpi / 25.4))
+    if width < span:
+        return None
+    windows = np.lib.stride_tricks.sliding_window_view(np.where(valid, gaps, len(strip)), span)
+    tight = int(windows.max(axis=1).min())
+    if tight >= len(strip):
+        return None
+    trim = max(1, round(width * 0.02))
+    pixels = float(np.percentile(gaps[trim:-trim][valid[trim:-trim]], 5))
     return {"mm": round(pixels * 25.4 / dpi, 3), "px": round(pixels, 1),
+            "tight_mm": round(tight * 25.4 / dpi, 3), "tight_px": tight,
             "left_mm": round(float(left) * 25.4 / dpi, 3), "right_mm": round(float(right) * 25.4 / dpi, 3),
             "contact_pct": round(float((gaps[valid] == 0).mean()) * 100, 1),
-            "clear": pixels >= condition.MIN_SURROUND_PIXELS}
+            "clear": tight >= condition.MIN_SURROUND_PIXELS}
 
 
-def _margins(head, backing, padding, rect, dpi, page_height, leading) -> dict:
-    """Measure the incoming page in feed orientation. White filler is not extra backing."""
-    x, y, width, height = rect
-    stop = int(np.flatnonzero(~padding)[-1]) + 1
-    across = head[max(0, y):min(stop, y + height)].swapaxes(0, 1)
+def _edges(image, backing, dpi, corners=None, *, complete=True) -> dict:
+    """Read perpendicular to each page edge, over just the projection of that card edge.
 
-    def measure(view, expected):
-        # Search just past the fitted card. An absent edge should not resolve to interior artwork.
-        result = _clearance(view, backing, dpi, depth=max(0, expected) + round(0.15 * dpi))
-        return result["mm"] if result else None
+    A bounding box includes empty wedges on a tilted card. Each projected edge
+    has different endpoints. Search just beyond the farther endpoint so an
+    indistinguishable border doesn't measure as a large gap to interior artwork.
+    """
+    height, width = image.shape[:2]
+    if corners is None:  # Deskewed JPEG in feed axes.
+        corners = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
+    tl, tr, br, bl = corners
 
-    # If our 100 mm working image ends before the actual data, the trailing margin is unknown.
-    trailing = None
-    if stop == page_height or stop < len(head):
-        trailing = measure(head[:stop, x:x + width][::-1], stop - y - height)
-    return {"leading": leading, "trailing": trailing, "left": measure(across, x),
-            "right": measure(across[::-1], head.shape[1] - x - width)}
+    def measure(view, start, end, depth):
+        first, last = max(0, round(start)), min(view.shape[1], round(end) + 1)
+        if last <= first:
+            return None
+        return _clearance(view[:, first:last], backing, dpi, depth=max(0, round(depth)) + round(0.15 * dpi))
+
+    across = image.swapaxes(0, 1)
+    return {
+        "leading": measure(image, tl[0], tr[0], max(tl[1], tr[1])),
+        "trailing": measure(image[::-1], bl[0], br[0], height - min(bl[1], br[1])) if complete else None,
+        "left": measure(across, tl[1], bl[1], max(tl[0], bl[0])),
+        "right": measure(across[::-1], tr[1], br[1], width - min(tr[0], br[0])),
+    }
+
+
+def _margins(edges, key="tight_mm"):
+    return {name: reading[key] if reading else None for name, reading in edges.items()}
+
+
+def _verdict(result, incoming, saved):
+    """A pass needs enough room on all four sides, both before and after deskewing."""
+    if result["flagged"] or incoming["leading"]["tight_px"] == 0:
+        return "contact", "The card touches the first row of the incoming page."
+    for name, reading in incoming.items():
+        if reading and reading["tight_mm"] < capture.EXTRACT_SURROUND_MM:
+            return "thin", f"The incoming {name} edge has less than {capture.EXTRACT_SURROUND_MM} mm of backing."
+    for name, reading in saved.items():
+        if reading and not reading["clear"]:
+            return "crop", f"Too little backing remains on the {name} edge of the saved crop."
+    if not all(incoming.values()) or not all(saved.values()):
+        return "unknown", "At least one edge could not be distinguished from the backing."
+    return "clear", "Backing is visible along all four edges before and after cropping."
 
 
 def _strip(rgb: np.ndarray, end: str, dpi: int, path: Path) -> None:
     """A magnified portion of the first rows, in the original feeding direction."""
-    inset, span = round(rgb.shape[1] * 0.025), round(18 * dpi / 25.4)
-    start = inset if end == "left" else rgb.shape[1] - inset - span
+    span = round(18 * dpi / 25.4)
+    start = 0 if end == "left" else max(0, rgb.shape[1] - span)
     Image.fromarray(rgb[:round(4 * dpi / 25.4), start:start + span]).save(path)
 
 
@@ -102,8 +140,8 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         if capture._is_one_card(*page.size, dpi):
             return result | {"detail": "The driver returned a card-sized page. Check automatic cropping."}, None
         page.info["dpi"] = (dpi, dpi)
-        # A sideways card fits in the first 100 mm. The rest of a full page is often white padding.
-        head = np.asarray(page.crop((0, 0, page.width, min(page.height, round(100 * dpi / 25.4)))).convert("RGB"))
+        # Include a short-edge-first card and the real backing behind it, even in a full-area scan.
+        head = np.asarray(page.crop((0, 0, page.width, min(page.height, round(120 * dpi / 25.4)))).convert("RGB"))
         found = capture._backing(head)
         if found is None or found[1][0] or found[0].min() < capture.FEEDER_BACKING_MIN:
             return result | {"detail": "No reliable feeder backing at the page start."}, None
@@ -112,22 +150,24 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         rects, _ = scans.find_cards(head, dpi, size_tolerance=capture.CARD_SIZE_TOLERANCE, mask=mask)
         if len(rects) != 1:
             return result | {"detail": "Could not isolate one card against the backing."}, None
-        rect = cv2.boundingRect(cv2.boxPoints(rects[0]))
-        x, y, width, height = rect
-        if width <= height or x < 1 or x + width >= page.width or y > dpi * 0.5:
-            return result | {"detail": "Centre one card and feed a long edge first."}, None
-        raw = head[:, x:x + width]
-        gap = _clearance(raw, backing, dpi)
+        corners = scans.ordered_corners(rects[0])
+        x, y, width, height = cv2.boundingRect(corners)
+        along, down = corners[1] - corners[0], corners[3] - corners[0]
+        result.update(feed="long" if np.linalg.norm(along) > np.linalg.norm(down) else "short",
+                      skew_deg=round(float(np.degrees(np.arctan2(along[1], along[0]))), 2))
+        stop = int(np.flatnonzero(~found[1])[-1]) + 1
+        incoming = _edges(head[:stop], backing, dpi, corners, complete=stop == page.height or stop < len(head))
+        raw = head[:stop, max(0, x):x + width]
+        gap = incoming["leading"]
         if not gap:
             return result | {"detail": "Could not distinguish the leading border from the backing."}, None
         end = "left" if gap["left_mm"] <= gap["right_mm"] else "right"
-        result.update(raw=gap, end=end, margins_mm=_margins(head, backing, found[1], rect, dpi, page.height, gap["mm"]))
+        result.update(raw=gap, end=end, margins_mm=_margins(incoming, "mm"), tight_mm=_margins(incoming))
         # Keep the incoming page axes and origin. The JPEG crop rotates the card,
         # discards the origin and can add a compression halo of its own.
         if gap["clear"]:
             margin = round(.9 * dpi / 25.4)
             left, top = max(0, x - margin), max(0, y - margin)
-            stop = int(np.flatnonzero(~found[1])[-1]) + 1
             region = head[top:min(stop, y + height + margin), left:x + width + margin]
             raw_bands = scanner_bands.measure(Image.fromarray(region), dpi, False, page_origin=(left, top))
             result["bands"] = raw_bands["edges"]
@@ -136,42 +176,39 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         card, note = capture.isolate_card(page)
     if note and note != capture.NOTE_CUT_OFF:
         return result | {"detail": note}, None
+    if band := miscut.edge_band(card, dpi):
+        result["outer_ink"] = band
     path = folder / f"crop_{number}.jpg"
-    card.save(path, quality=95, dpi=(dpi, dpi))
+    card.save(path, quality=95, dpi=(dpi, dpi), comment=card.info.get("comment", b""))
     result.update(flagged=note == capture.NOTE_CUT_OFF, size=capture.size_of(card, dpi))
     with Image.open(path) as jpeg:
         result["fingerprint"] = duplicates.fingerprint(jpeg)
         result["rotated"] = duplicates.fingerprint(jpeg.transpose(Image.Transpose.ROTATE_180))
         # extract_card turns a landscape card clockwise. Undo that turn for the comparison only.
-        saved = np.asarray(jpeg.transpose(Image.Transpose.ROTATE_90))
-        result["saved"] = _clearance(saved, backing, dpi)
+        saved = np.asarray(jpeg.transpose(Image.Transpose.ROTATE_90) if result["feed"] == "long" else jpeg)
+        extracted = _edges(saved, backing, dpi)
+        result.update(saved=extracted["leading"], saved_mm=_margins(extracted))
         _strip(saved, end, dpi, folder / f"saved_{number}.png")
-    if result["flagged"] or gap["px"] == 0:
-        result.update(status="contact", detail="The card touches the first row of the incoming page.")
-    elif not gap["clear"]:
-        result.update(status="thin", detail="Too little backing in the incoming page.")
-    elif result["saved"] is None:
-        result.update(detail="The saved edge could not be distinguished from the backing.")
-    elif not result["saved"]["clear"]:
-        result.update(status="crop", detail="Backing was visible before cropping but is too narrow afterward.")
-    else:
-        result.update(status="clear", detail="Backing is visible before and after cropping.")
+    result["status"], result["detail"] = _verdict(result, incoming, extracted)
     return result, capture.picture_score(card)
 
 
-def analyse_pair(folder: Path, dpi: int) -> list[dict]:
+def analyse_pair(folder: Path, dpi: int, position: int = 1) -> list[dict]:
     """Measure faces separately, then apply the same pair-level exclusion used by condition grading."""
-    measured = [_page(folder / f"page_{n:04d}.tif", n, dpi) for n in (1, 2)]
+    measured = [_page(folder / f"page_{n:04d}.tif", n, dpi) for n in (position * 2 - 1, position * 2)]
     pages = [p for p, _ in measured]
     first, second = (score for _, score in measured)
     if first is None or second is None:
         for p in pages:
             p.pop("bands", None)
         return pages
+    if miscut.possible(*(p.get("outer_ink", "") for p in pages)):
+        for p in pages:
+            p["miscut"] = miscut.REVIEW
     back_first = capture.backs_first([second - first])[0]
     cut = any(p["flagged"] for p in pages)
     for p in pages:
-        side = "back" if (p["number"] == 1) == back_first else "front"
+        side = "back" if (p["number"] % 2 == 1) == back_first else "front"
         if side != "front":
             p.pop("bands", None)
         with Image.open(folder / f"crop_{p['number']}.jpg") as card:
@@ -181,26 +218,88 @@ def analyse_pair(folder: Path, dpi: int) -> list[dict]:
     return pages
 
 
-def _orientation_issue(reference: dict | None, edge: str, pages: list[dict]) -> str:
-    """Check the printed image in physical page order. A/B must be a turn, never a face swap."""
-    anchor = reference["pages"] if reference else pages
-    for page in sorted(anchor, key=lambda p: p["side"] != "front"):
-        original, turned = page["fingerprint"], page["rotated"]
-        if not original or not turned or (int(original, 16) ^ int(turned, 16)).bit_count() <= duplicates.MAX_DISTANCE:
+def _pairs(pages):
+    return [pages[i:i + 2] for i in range(0, len(pages), 2)]
+
+
+def _distance(original, current):
+    return (int(original, 16) ^ int(current, 16)).bit_count()
+
+
+def _distinct(page):
+    return (page.get("fingerprint") and page.get("rotated")
+            and _distance(page["fingerprint"], page["rotated"]) > duplicates.MAX_DISTANCE)
+
+
+def _match(original, current):
+    """Compare both physical page sides. A quarter turn can flip the two saved crops differently."""
+    distances, turns = [], []
+    for a, b in zip(original, current, strict=True):
+        if not a.get("fingerprint") or not a.get("rotated"):
+            turns.append(None)
             continue
-        if reference is None:
-            return ""
-        expected, other = (original, turned) if reference["edge"] == edge else (turned, original)
-        current = pages[page["number"] - 1]["fingerprint"]
-        if current:
-            correct = (int(expected, 16) ^ int(current, 16)).bit_count()
-            opposite = (int(other, 16) ^ int(current, 16)).bit_count()
-            if correct < opposite and correct <= duplicates.MAX_DISTANCE:
-                return ""
-            if opposite < correct and opposite <= duplicates.MAX_DISTANCE:
-                return f"The other edge appears to have gone in first. Turn the card 180° and repeat edge {edge}."
-        return "The artwork differs from the first pass. Use the same card and keep the same face up."
-    return "Cannot tell the two directions apart. Use a card with a distinctive picture."
+        if not b.get("fingerprint"):
+            return None
+        straight, turned = (_distance(a[key], b["fingerprint"]) for key in ("fingerprint", "rotated"))
+        if min(straight, turned) > duplicates.MAX_DISTANCE:
+            return None
+        # A symmetric back cannot prove a turn, but it can rule out
+        # pairing this front with an entirely different back.
+        if not _distinct(a):
+            turns.append(None)
+            continue
+        if straight == turned:
+            return None
+        distances.append(min(straight, turned))
+        turns.append(turned < straight)
+    if distances:
+        return sum(distances) / len(distances), turns
+    return None
+
+
+def _orientation_issue(reference: dict | None, edge: str, pages: list[dict], *, flipped: bool = False) -> str:
+    """Attach stable card numbers to the new pages, without changing page order or pairing.
+
+    A position swap is harmless when both pictures match unambiguously.
+    A changed card, face swap, ambiguous match or repeated card invalidates
+    the comparison. After changing feed axes, establish a new A/B reference.
+    """
+    pairs = _pairs(pages)
+    if not reference:
+        for index, pair in enumerate(pairs, 1):
+            if not any(_distinct(p) for p in pair):
+                return f"Cannot tell the two directions apart on card {index}. Use a distinctive picture."
+            if any(_match(other, pair) for other in pairs[:index - 1]):
+                return f"Card {index} looks like an earlier card. Use distinct cards to track both directions."
+        for index, pair in enumerate(pairs, 1):
+            for p in pair:
+                p["card"] = index
+        return ""
+    originals = _pairs(reference["pages"])
+    if len(originals) != len(pairs):
+        return "Use the same number of cards in every pass."
+    same_axis = reference.get("feed", "long") == pages[0].get("feed", "long")
+    reverse = reference.get("flipped", False) != flipped
+    matched = []
+    for position, pair in enumerate(pairs, 1):
+        candidates = []
+        for index, original in enumerate(originals, 1):
+            match = _match(original, pair[::-1] if reverse else pair)
+            if match:
+                candidates.append((match[0], original[0].get("card", index), match[1]))
+        candidates.sort()
+        if not candidates:
+            return f"Artwork differs at position {position}. Use the same cards and keep the same face up."
+        score, card, turns = candidates[0]
+        if card in matched or (len(candidates) > 1 and candidates[1][0] == score):
+            return f"Cannot match position {position} uniquely. Check for duplicates or a missed card."
+        if same_axis and any(t != (reference["edge"] != edge) for t in turns if t is not None):
+            return f"The other edge went in first at position {position}. Turn it 180° and repeat edge {edge}."
+        matched.append(card)
+    for pair, card in zip(pairs, matched, strict=True):
+        for p in pair:
+            p["card"] = card
+    return ""
 
 
 def _root(library: Path) -> Path:
@@ -256,11 +355,21 @@ def _inspections(library: Path) -> dict:
 
 def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
     """Only files produced by a finished pass may be downloaded."""
-    if not (ID.fullmatch(session) and ID.fullmatch(run) and FILES.fullmatch(name)):
+    matched = FILES.fullmatch(name)
+    if not (ID.fullmatch(session) and ID.fullmatch(run) and matched):
         return None
     path = _root(library) / session / run / name
-    if path.resolve() != path or not path.is_file() or not (path.parent / "report.json").is_file():
+    report = path.parent / "report.json"
+    if path.resolve() != path or not path.is_file() or report.is_symlink() or not report.is_file():
         return None
+    if name != "report.json":
+        number = int(next(group for group in matched.groups() if group))
+        try:
+            data = json.loads(report.read_text())
+            if not any(page["number"] == number for page in data["pages"]):
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
     return path
 
 
@@ -272,7 +381,7 @@ def _band_checks(a: dict, b: dict) -> list[dict]:
     same physical page side and setting. A page edge alone is not a sensor ID.
     """
     first, second = (next((p for p in run["pages"] if p.get("side") == "front"), None) for run in (a, b))
-    if (not first or not second or first["number"] != second["number"]
+    if (not first or not second or first["number"] % 2 != second["number"] % 2
             or first["pixels"][0] != second["pixels"][0]):
         return []
     one, two = first.get("bands", {}), second.get("bands", {})
@@ -294,26 +403,96 @@ def _band_checks(a: dict, b: dict) -> list[dict]:
     return checks
 
 
+def _summary(pages: list[dict]) -> dict:
+    """Count every page, including unknowns. A card needs both sides to clear all edges."""
+    def tightest(key):
+        gaps = [gap for page in pages for gap in page.get(key, {}).values()]
+        return min(gaps) if gaps and len(gaps) == 4 * len(pages) and None not in gaps else None
+
+    return {"sides": len(pages), "clear": sum(p["status"] == "clear" for p in pages),
+            "clear_cards": sum(all(p["status"] == "clear" for p in pair) for pair in _pairs(pages)),
+            "contact": sum(p["status"] == "contact" for p in pages),
+            "unknown": sum(p["status"] == "unknown" for p in pages),
+            "cut_reviews": sorted({p["card"] for p in pages if p.get("miscut") and p.get("card")}),
+            "corners": sum(p.get("corners", 0) for p in pages),
+            "worst_corners": min((p.get("corners", 0) for p in pages), default=0),
+            "max_skew_deg": max((abs(p["skew_deg"]) for p in pages if "skew_deg" in p), default=None),
+            "min_raw_mm": tightest("tight_mm"), "min_saved_mm": tightest("saved_mm")}
+
+
+def _combined_corners(a, b, *, reversed_faces=False):
+    """Count distinct physical corners. The B image is upside down relative to A."""
+    opposite = {"tl": "br", "tr": "bl", "bl": "tr", "br": "tl"}
+    counts = []
+    for first, second in zip(a, b, strict=True):
+        if any(not isinstance(p.get("reasons"), dict) or p["reasons"].keys() - opposite.keys()
+               or len(p["reasons"]) + p.get("corners", -1) != 4 or not p.get("number")
+               for p in (first, second)):
+            return None
+        if (first["number"] % 2 != second["number"] % 2) != reversed_faces:
+            return None
+        counts.append(sum(code not in first["reasons"] or turned not in second["reasons"]
+                          for code, turned in opposite.items()))
+    return sum(counts)
+
+
+def _compare_passes(a, b, *, reversed_faces=False):
+    """Summarize a complete match, keeping a change of duplex side out of the setting rankings."""
+    if (not a or not b or not a["usable"] or not b["usable"] or not a["pages"]
+            or len(a["pages"]) % 2 or len(a["pages"]) != len(b["pages"])):
+        return None
+    pages = a["pages"] + b["pages"]
+    checks, coverage = [], {}
+    by_card = {sides[0].get("card", i): sides for i, sides in enumerate(_pairs(b["pages"]), 1)}
+    for i, sides in enumerate(_pairs(a["pages"]), 1):
+        card = sides[0].get("card", i)
+        other = by_card.get(card)
+        if not other or card in coverage or any(p.get("card", card) != card for p in sides + other):
+            return None
+        if reversed_faces:
+            other = other[::-1]
+        # A and B may each have been matched against a different reference.
+        # Before combining corners, verify both sides against one another.
+        # Old reports without fingerprints still support pass totals.
+        match = _match(sides, other)
+        if any(p.get("fingerprint") for p in sides + other) and (not match or False in match[1]):
+            return None
+        verified = match and match[1] == [True, True] and all(_distinct(p) for p in other)
+        if reversed_faces and not verified:
+            return None
+        if not reversed_faces:
+            for check in _band_checks({"pages": sides}, {"pages": other}):
+                if len(pages) > 4:
+                    check["card"] = card
+                checks.append(check)
+        coverage[card] = _combined_corners(sides, other, reversed_faces=reversed_faces) if verified else None
+    profile, feed, flipped = a["profile"], a.get("feed", "long"), a.get("flipped", False)
+    setting = profile + ("/short" if feed == "short" else "") + ("/flipped" if flipped else "")
+    pair = {"profile": profile, "feed": feed, "flipped": flipped, "setting": setting, **_summary(pages)}
+    if checks:
+        pair["band_checks"] = checks
+    if len(coverage) * 4 == len(pages) and None not in coverage.values():
+        pair.update(unique_corners=sum(coverage.values()), complete_cards=sum(n == 8 for n in coverage.values()),
+                    incomplete_cards=[card for card, n in coverage.items() if n < 8])
+    return pair
+
+
 def _comparison(runs: list[dict]) -> dict:
-    """Compare matched directions on the same card. A repeat supersedes the previous result for its slot."""
-    latest = {(r["profile"], r["edge"]): r for r in runs}
-    pairs = []
-    for profile in PROFILES:
-        both = [latest.get((profile, edge)) for edge in EDGES]
-        if not all(r and r["usable"] for r in both):
-            continue
-        pages = [p for r in both for p in r["pages"]]
-        pairs.append({"profile": profile, "clear": sum(p["status"] == "clear" for p in pages),
-                      "corners": sum(p["corners"] for p in pages),
-                      "worst_corners": min(p["corners"] for p in pages)})
-        checks = _band_checks(*both)
-        if checks:
-            pairs[-1]["band_checks"] = checks
-    # Do not reward a change that leaves a face without enough backing. Keep ties visible.
-    scores = {p["profile"]: (p["worst_corners"], p["corners"]) for p in pairs
-              if p["clear"] == 4 and p["worst_corners"] > 0}
+    """Rank only matched A and B passes with the same feed axis and face up."""
+    latest = {(r["profile"], r.get("feed", "long"), r.get("flipped", False), r["edge"]): r for r in runs}
+    pairs, complementary = [], []
+    for profile, feed, flipped in dict.fromkeys(key[:3] for key in latest):
+        a = latest.get((profile, feed, flipped, "A"))
+        if pair := _compare_passes(a, latest.get((profile, feed, flipped, "B"))):
+            pairs.append(pair)
+        other = latest.get((profile, feed, not flipped, "B"))
+        if (pair := _compare_passes(a, other, reversed_faces=True)) and "unique_corners" in pair:
+            complementary.append(pair)
+    # Preserve existing long-edge profile keys for clients with saved one-card sessions.
+    scores = {p["setting"]: (p["worst_corners"], p["corners"]) for p in pairs
+              if p["clear"] == p["sides"] and p["worst_corners"] > 0}
     leaders = [key for key in scores if scores[key] == max(scores.values())] if len(pairs) >= 2 else []
-    return {"pairs": pairs, "leaders": leaders}
+    return {"pairs": pairs, "leaders": leaders, "complementary": complementary}
 
 
 def history(library: Path, session: str = "") -> dict:
@@ -333,7 +512,8 @@ def history(library: Path, session: str = "") -> dict:
     reports.sort(key=lambda r: r["captured"])
     sessions = {}
     for r in reports:
-        sessions.setdefault(r["session"], {"id": r["session"], "device": r["device"], "started": r["captured"]})
+        sessions.setdefault(r["session"], {"id": r["session"], "device": r["device"],
+                                             "started": r["captured"], "card_count": r.get("card_count", 1)})
     session = session or (reports[-1]["session"] if reports else "new")
     if session != "new" and session not in sessions:
         raise ValueError("Unknown calibration session")
@@ -352,11 +532,19 @@ def history(library: Path, session: str = "") -> dict:
             "comparison": _comparison(runs)}
 
 
-def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
-              *, on_process=None, stop_event=None, on_measure=None) -> dict:
+def valid_setup(card_count, feed, flipped) -> bool:
+    return (type(card_count) is int and card_count in card_driver.CALIBRATION_COUNTS
+            and feed in FEEDS and type(flipped) is bool)
+
+
+def scan_pass(library: Path, session: str, profile: str, edge: str, device: str, *,
+              card_count: int = 1, feed: str = "long", flipped: bool = False,
+              on_process=None, stop_event=None, on_progress=None) -> dict:
     """Record one physical feed. A partial capture stays on disk but cannot enter a comparison."""
     if not available(profile):
         raise ValueError("This calibration setting is unavailable on this computer")
+    if not valid_setup(card_count, feed, flipped):
+        raise ValueError("Choose one or ten cards and a long or short edge first")
     dpi, area = PROFILES[profile]
     mode = CARD_MODES.get(profile)
     speed = CARD_SPEEDS.get(profile, "default")
@@ -371,34 +559,50 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
         raise capture.CaptureError("Check this scanner for available feed speeds before testing that speed")
     if mode == "overscan" and check and not check["overscan"]:
         raise capture.CaptureError("This scanner did not advertise overscan. Check the scanner or choose Card native.")
-    reference = None
+    previous = []
     if session == "new":
         session = uuid.uuid4().hex
     else:
         previous = history(library, session)["runs"]
         if not previous or previous[-1]["device"] != device:
             raise capture.CaptureError("Use the same scanner for this card or start a new calibration")
-        reference = next((r for r in previous if r["usable"]), None)
+        if previous[-1].get("card_count", 1) != card_count:
+            raise capture.CaptureError("Use the same number of cards or start a new calibration")
     run = uuid.uuid4().hex
     folder = _root(library) / session / run
+    if folder.parent.is_symlink():
+        raise ValueError("Calibration session cannot be a link")
     folder.mkdir(parents=True)
     report = {"session": session, "id": run, "captured": datetime.datetime.now().astimezone().isoformat(),
               "device": device, "profile": profile, "dpi": dpi, "area_mm": area, "edge": edge,
+              "card_count": card_count, "feed": feed, "flipped": flipped,
               "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "driver_crop_requested": False}
     if check:
         report["inspection_id"] = check["id"]
     (folder / "request.json").write_text(json.dumps(report, indent=2))
     start = time.monotonic()
     pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
-                               scan_area_mm=area, calibration=True, card_mode=mode, card_speed=speed,
+                               scan_area_mm=area, calibration=True, calibration_cards=card_count,
+                               card_mode=mode, card_speed=speed,
+                               on_pages=(lambda n: on_progress("scan", n // 2, card_count)) if on_progress else None,
                                on_process=on_process, stop_event=stop_event)
     report["scan_seconds"] = round(time.monotonic() - start, 2)
+    return analyse_run(folder, report, pages, previous, stop_event=stop_event, on_progress=on_progress)
+
+
+def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[dict], *,
+                stop_event=None, on_progress=None) -> dict:
+    """Measure one complete capture from disk. Never re-feed or write to the card catalogue."""
+    profile, edge, feed, count = report["profile"], report["edge"], report["feed"], report["card_count"]
+    dpi, area = PROFILES[profile]
+    mode, speed = CARD_MODES.get(profile), CARD_SPEEDS.get(profile, "default")
     if stop_event and stop_event.is_set():
         raise capture.CaptureError("Calibration stopped")
-    if len(pages) != 2 or any(not (folder / f"page_{n:04d}.tif").is_file() for n in (1, 2)):
-        raise capture.CaptureError("Expected both sides of one card. Partial scans were kept. Reload one card.")
-    if on_measure:
-        on_measure()
+    expected = [folder / f"page_{n:04d}.tif" for n in range(1, 2 * count + 1)]
+    if (pages != expected or sorted(folder.glob("page_*.tif")) != expected
+            or any(p.is_symlink() or not p.is_file() for p in expected)):
+        label = "one card" if count == 1 else "ten cards"
+        raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. Reload {label}.")
     if (folder / "sane.json").is_file():
         report["driver"] = json.loads((folder / "sane.json").read_text())
     if mode:
@@ -407,11 +611,19 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
                 or driver.get("speed", "default") != speed
                 or driver.get("overscan_requested") is not (mode == "overscan")
                 or (mode == "overscan" and not driver.get("overscan_advertised"))
-                or len(driver.get("pages", [])) != 2 or not all(driver["pages"])):
-            raise capture.CaptureError("The private driver did not confirm both pages and the requested setting")
-    faces = analyse_pair(folder, dpi)
+                or len(driver.get("pages", [])) != 2 * count or not all(driver["pages"])):
+            raise capture.CaptureError("The private driver did not confirm all pages and the requested setting")
+    faces = []
+    for position in range(1, count + 1):
+        if stop_event and stop_event.is_set():
+            raise capture.CaptureError("Calibration stopped")
+        if on_progress:
+            on_progress("measure", position - 1, count)
+        faces.extend(analyse_pair(folder, dpi, position))
     if stop_event and stop_event.is_set():
         raise capture.CaptureError("Calibration stopped")
+    if on_progress:
+        on_progress("measure", count, count)
     widths = [p["pixels"][0] * 25.4 / dpi for p in faces]
     area_ok = (all(abs(width - area[0]) < 3 for width in widths) if area else
                all(width > capture.DEFAULT_SCAN_AREA_MM[0] + 3 for width in widths))
@@ -421,13 +633,29 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
     issues = []
     if not area_ok:
         issues.append("The page width does not confirm the requested scan area.")
-    if any(p["status"] == "unknown" for p in faces):
-        issues.append("One or both faces could not be measured reliably.")
-    elif issue := _orientation_issue(reference, edge, faces):
-        issues.append(issue)
-    if any(p["expected_lines"] > p["received_lines"] for p in report.get("driver", {}).get("pages", [])):
+    usable = [r for r in previous if r["usable"]]
+    reference = next((r for r in usable if r.get("feed", "long") == feed), usable[0] if usable else None)
+    if any(p["status"] == "unknown" or "corners" not in p for p in faces):
+        issues.append("Some faces could not be measured reliably.")
+    elif any(p["feed"] != feed for p in faces):
+        issues.append(f"The feed direction differs from the selection. Reload with the {feed} edge first.")
+    elif issue := _orientation_issue(reference, edge, faces, flipped=report.get("flipped", False)):
+        # Accept a reversed stack only when all twenty sides independently
+        # confirm it. Keep the intended setup and the measured setup separate.
+        flipped = report.get("flipped", False)
+        if (count == 10 and reference and reference.get("feed", "long") == feed
+                and all(_distinct(p) for p in reference["pages"] + faces)
+                and not _orientation_issue(reference, edge, faces, flipped=not flipped)):
+            report.update(requested_flipped=flipped, flipped=not flipped,
+                          notice="All 20 sides matched with the opposite face up. Filed under the observed face.")
+        else:
+            issues.append(issue)
+    diagnostics = report.get("driver", {}).get("pages", [])
+    if "driver" in report and len(diagnostics) != len(expected):
+        issues.append("Missing page measurements from the driver.")
+    elif any(p["expected_lines"] > p["received_lines"] for p in diagnostics):
         issues.append("The driver returned fewer rows than it announced.")
-    report.update(pages=faces, usable=not issues, issues=issues)
+    report.update(pages=faces, usable=not issues, issues=issues, summary=_summary(faces))
     pending = folder / "report.tmp"
     pending.write_text(json.dumps(report, indent=2, allow_nan=False))
     pending.replace(folder / "report.json")

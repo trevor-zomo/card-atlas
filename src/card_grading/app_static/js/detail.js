@@ -195,6 +195,10 @@ function setLoupeSide(side) {
 }
 
 function renderInspection(card) {
+  if (card.miscut && stageMode === "centering") {
+    stageMode = "card";
+    overlayOn = false;
+  }
   if (!card[loupeSide + "_file"]) loupeSide = card.front_file ? "front" : "back";
   renderStageSwitcher(card);
   renderStage(card);
@@ -213,13 +217,13 @@ function setStageMode(mode) {
 
 function renderStageSwitcher(card) {
   const bar = $("stage-bar");
-  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file].join("|");
+  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file, !!card.miscut].join("|");
   if (bar.dataset.key === key) return;
   bar.dataset.key = key;
   const toggles = STAGE_MODES.map(mode => {
     const button = h("button", {
       type: "button", className: "stage-pill",
-      disabled: mode.key === "centering" ? !card.front_file : !card.front_file && !card.back_file,
+      disabled: mode.key === "centering" ? !card.front_file || !!card.miscut : !card.front_file && !card.back_file,
       onclick: () => { setStageMode(mode.key); $(button.id)?.focus({preventScroll: true}); },
       id: "stage-" + mode.key
     }, mode.label);
@@ -634,6 +638,11 @@ function renderCenteringBars(card) {
 
   const frame = inspectCache[inspectCacheKey(card)]?.print_frame;
   const panel = $("centering-panel");
+  if (card.miscut) {
+    panel.replaceChildren(h("span", {className: "icard-title"}, "Centering paused"),
+      h("p", {className: "muted"}, "A miscut can split the printed frame. Check the physical borders on both sides."));
+    return;
+  }
   panel.replaceChildren(
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Centering"),
@@ -693,7 +702,11 @@ function renderGradeReview(card) {
 
 function renderAiPanel(card) {
   const checkPair = card.grade_review?.action === "verify";
-  $("ai-panel").hidden = checkPair && !card.ai_grade;
+  $("ai-panel").hidden = !!card.miscut || (checkPair && !card.ai_grade);
+  if (card.miscut) {
+    $("ai-panel").replaceChildren();
+    return;
+  }
   const probs = card.ai_prob_map && Object.keys(card.ai_prob_map).length ? card.ai_prob_map : null;
   const hasAi = !!card.ai_grade && !!probs;
   const head = h("div", { className: "icard-head" },
@@ -799,7 +812,8 @@ function renderLadder(card) {
       !above && barW > 0 && h("div", { className: "rung-bar" }, h("i", { style: `width:${barW}%` })));
   });
 
-  const query = [card.year, card.brand, card.card_number && "#" + card.card_number, card.player].filter(Boolean).join(" ");
+  const identity = [card.year, card.brand, card.card_number && "#" + card.card_number, card.player].filter(Boolean).join(" ");
+  const query = identity && card.miscut ? identity + " miscut" : identity;
   const lookup = h("div", { id: "lookup", style: "margin-top:12px;font-size:12px;color:var(--muted)" },
     ...(query ? [
       "Comps: ",
@@ -907,7 +921,7 @@ function fillDetail(fields) {
     !card.review_summary && longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
     !card.review_summary && card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
-    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the other long edge first"
+    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the opposite edge first"
       + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as && !hasVisualDup ? sameNotice(card) : "");
@@ -996,7 +1010,7 @@ async function decideAll(proposal, duplicate) {
   } catch (error) { await selectionError(error); }
 }
 
-const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value",
+const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut",
   "price_ungraded", "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10"];
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
@@ -1183,7 +1197,7 @@ async function remeasureCard() {
 }
 async function aiGradeCurrentCard() {
   const cardId = selected;
-  if (!cardId || aiGradingCard) return;
+  if (!cardId || aiGradingCard || current()?.miscut) return;
   aiGradingCard = true;
   renderCardReview(current());
   if ($("aigrade-card")) $("aigrade-card").disabled = true;

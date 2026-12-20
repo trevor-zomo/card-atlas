@@ -45,6 +45,7 @@ from card_grading import (
     inbox,
     load_history,
     measurement_review,
+    miscut,
     offline,
     pricedb,
     prices,
@@ -403,7 +404,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
             STEP_GRADE: [row for row in rows if row.get("front_file")
-                         and duplicates.original(row)
+                         and duplicates.original(row) and not miscut.held(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }

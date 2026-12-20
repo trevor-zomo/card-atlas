@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from card_grading import condition, prices
+from card_grading import condition, miscut, prices
 
 
 def _split(row):
@@ -58,6 +58,13 @@ def _condition(row, cap, front, back, dpi, calibrated):
 
 def limits(row, front, back, ceiling, dpi):
     """Explain the same minimum used by prices.scan_grade, including ties and partial evidence."""
+    if miscut.held(row):
+        return "A split design can make standard centering and grade estimates misleading.", [
+            {"name": "Front centering", "limit": None, "binding": False, "area": "centering", "side": "front",
+             "detail": "The visible border may include part of a neighboring card."},
+            {"name": "Condition", "limit": None, "binding": False, "area": "edges", "side": "",
+             "detail": "Check the physical edges before interpreting missing print as wear."},
+        ]
     center, shape = prices.centring_grade(row), prices.condition_grade(row)
     calibrated = dpi > 0 and row.get("capture_source") != "photo"
     why, area, side = _condition(row, shape, front, back, dpi, calibrated)

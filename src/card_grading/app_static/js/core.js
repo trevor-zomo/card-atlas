@@ -74,6 +74,8 @@ let aiGradingCard = false;
 
 // ``keep`` is false for a tab that nobody chose: the one that is shown while the server does not answer
 function showTab(name, keep = true) {
+  // A calibration-only launch hides the tab bar. Leave the usual landing tab intact.
+  if (location.search === "?calibration=1") { name = "scan"; keep = false; }
   name = TABS.includes(name) ? name : "home";
   if (keep) store("tab", name);
   if (keep && location.hash.slice(1) !== name) {
