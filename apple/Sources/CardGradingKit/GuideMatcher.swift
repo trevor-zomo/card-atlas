@@ -613,7 +613,14 @@ public struct GuideMatcher: Sendable {
                 lone.append((number, line, text.contains("#") || upper.hasPrefix("NO")))
             }
             marks += words.filter(Self.backWords.contains).count
-            let isCopyright = upper.contains("©") || upper.contains("(C)") || words.contains("TCG")
+            let imprint = Self.compoundMaker(words)
+            // Vision can drop the circle in “© 1976, TOPPS”. A lone C can
+            // also be a player's position, so require the date and publisher.
+            let bareCopyright = words.first == "C" && words.count > 1
+                && (imprint != nil || makers.contains(words[1]))
+                && upper.range(of: #"^[\s*•]*C\s+[0-9]{4},\s*[A-Z]"#, options: .regularExpression) != nil
+            let isCopyright = upper.contains("©") || upper.contains("(C)") || words.contains("COPYRIGHT")
+                || bareCopyright || words.contains("TCG")
                 || words.contains("PRTD") || words.contains("PRINTED") || words.contains("CHEWING")
                 || words.contains("CORP")
             if isCopyright { marks += 2 }
@@ -623,7 +630,7 @@ public struct GuideMatcher: Sendable {
 
             // the maker, and the years
             if let series = Self.printedSeries(in: words) { side.series.insert(series) }
-            if let imprint = Self.compoundMaker(words) {
+            if let imprint {
                 if makers.contains(imprint) { side.maker = imprint }
                 else { side.otherMaker = Self.otherMakers[imprint] ?? imprint }
             }
@@ -1106,6 +1113,16 @@ public struct GuideMatcher: Sendable {
                 chosen[index] = GuideEvidence(name: .surname)
             }
         }
+        // A clipped digit can coincide with a team card or a checklist in a
+        // different sport. When both faces name the player and the imprint
+        // agrees, leave the number unresolved until the reader checks it.
+        let pairedPlayer = !listsPlayers && !printed.isEmpty && read.contains { face in
+            !face.isBack && face.nameHeadings.contains { index in
+                let entry = entries[index]
+                return entry.isPerson && yearEvidence(entry) == .printed && makerEvidence(entry) == .agrees
+                    && backs.contains { $0.names[index] == .exact }
+            }
+        }
         for number in printed where records == nil {
             for index in byNumber[number] ?? [] where !entries[index].isPerson {
                 let entry = entries[index]
@@ -1113,7 +1130,8 @@ public struct GuideMatcher: Sendable {
                 let titles = guide.sets[entry.set].cards[entry.card].names
                 if read.contains(where: { !$0.isBack && titles.contains(where: $0.showsTitle) }) {
                     chosen[index] = GuideEvidence(name: .exact)
-                } else if chosen[index] == nil, year == .printed || year == .fits, makerEvidence(entry) != .conflict {
+                } else if !pairedPlayer, chosen[index] == nil, year == .printed || year == .fits,
+                          makerEvidence(entry) != .conflict {
                     chosen[index] = GuideEvidence(name: GuideEvidence.Name.none)
                 }
             }

@@ -357,6 +357,29 @@ struct GuideMatcherTests {
         }
     }
 
+    @Test("A damaged copyright symbol supports the right set without completing a clipped number")
+    func copyrightWithMissingCircle() {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "imprints", sets: [
+            GuideSet(year: "1976", brand: "TOPPS FOOTBALL", cards: [card("53", "MIKE BARNES")]),
+            GuideSet(year: "1976", brand: "TOPPS HOCKEY", cards: [card("5", "CHECKLIST 1-132")]),
+            GuideSet(year: "1995", brand: "SKYBOX IMPACT FOOTBALL", cards: [card("5", "JEFF GEORGE")])
+        ]))
+        let front = [line("COLTS"), line("MIKE BARNES")]
+        let back = [line("5", 0.05, 0.05, 0.09, 0.07), line("MIKE BARNES - DT"),
+                    line("Colt George Radosevich."), line("CHEWING GUM, INC")]
+        for imprint in ["* C 1976, TOPPS", "Copyright 1976 Topps"] {
+            let result = matcher.match(sides: [front, back + [line(imprint)]])
+            #expect(result.readYear == "1976" && result.candidates.first?.card.player == "MIKE BARNES")
+            #expect(result.readNumber == "5" && result.confidence == .unsure)
+            #expect(result.candidates.first?.evidence.number == .absent)
+            #expect(!result.candidates.contains { $0.brand == "TOPPS HOCKEY" })
+        }
+        let reverseOnly = matcher.match(sides: [back + [line("© 1976, TOPPS")]])
+        #expect(reverseOnly.candidates.contains { $0.brand == "TOPPS HOCKEY" })
+        let position = matcher.match(sides: [front, back + [line("C 1976, Baltimore"), line("TOPPS")]])
+        #expect(position.readYear.isEmpty)
+    }
+
     @Test("A figure of the statistics is not taken for the card number")
     func statisticsAreNotCardNumbers() {
         // the number was not read; "287" among the statistics is Sakata's number in 1981 Topps
