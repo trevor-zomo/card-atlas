@@ -68,6 +68,8 @@ struct OnDeviceVisionTests {
         #expect(OnDeviceVisionEngine.parseCardText(lines: biography).cardNumber.isEmpty)
         #expect(OnDeviceVisionEngine.parseCardText(lines: ["500", "Vikings #3-1961"]).cardNumber == "500")
         #expect(OnDeviceVisionEngine.parseCardText(lines: ["TOPPS CHROME", "© 2001 TOPPS"]).brand == "TOPPS CHROME")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["#305.6", "JEFF BAGWELL"]).cardNumber == "305.6")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: [".305", "305.6", "#305.67"]).cardNumber.isEmpty)
     }
 
     @Test("Recognizes modern brands (Bowman, Donruss, Panini, Prizm, Score, Leaf)")

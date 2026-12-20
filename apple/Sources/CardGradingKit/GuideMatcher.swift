@@ -412,13 +412,16 @@ public struct GuideMatcher: Sendable {
     /// A series mark is part of the identity. Never infer T or U from an unmarked number.
     static func seriesNumber(_ text: String) -> String? {
         let value = text.lowercased()
-        for prefix in ["u-", "u", "t", "cl"] where value.hasPrefix(prefix) {
+        for prefix in ["u-", "u", "t", "cl", "f-", "s-", "xt", "x", "d"] where value.hasPrefix(prefix) {
             let digits = value.dropFirst(prefix.count)
+            if ["xt", "x", "d"].contains(prefix), digits.count != 3 { continue }
             if (1...3).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) {
                 return (prefix == "u" ? "u-" : prefix) + digits
             }
         }
         if let last = value.last, last == "t" || last == "u", (2...4).contains(value.count),
+           value.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }) { return value }
+        if let last = value.last, last == "s" || last == "r", value.count == 4,
            value.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }) { return value }
         return nil
     }
@@ -428,12 +431,17 @@ public struct GuideMatcher: Sendable {
     static func loneNumber(_ text: String) -> String? {
         var trimmed = text.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix(".") || trimmed.hasPrefix("-") { return nil }
+        let marked = trimmed.hasPrefix("#") || trimmed.uppercased().hasPrefix("NO")
         trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: " .,:;*•·#"))
         if trimmed.uppercased().hasPrefix("NO") {
             trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: " .#"))
         }
         if trimmed.count <= 6, trimmed.contains(where: \.isLetter) {
             return regionalNumber(trimmed) ?? seriesNumber(trimmed)
+        }
+        // Pinnacle's .300 Series has distinct #305.3 and #305.6. A statistic has no number mark.
+        if marked, trimmed.contains("."), trimmed.range(of: #"^[0-9]{1,3}\.[0-9]$"#, options: .regularExpression) != nil {
+            return trimmed
         }
         guard (1 ... 3).contains(trimmed.count), trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
               let value = Int(trimmed), value > 0 else {

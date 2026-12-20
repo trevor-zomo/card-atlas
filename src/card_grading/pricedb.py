@@ -80,9 +80,10 @@ GRADE9_MIN_LINES = 30
 #   1978 Rookie Pitchers #703 /8 [RC]
 #   Three players #34-174-139 (intact 1980 Topps basketball panel, in printed order)
 #   Fingers / Perry #A (lettered 1984 Donruss card)
+#   Paul Molitor #305.3 (1996 Pinnacle .300 Series)
 LIST_LINE = re.compile(
     r"(?P<name>[^\[]+?)\s*(?P<before>(?:\[[^\]]*\]\s*)*)#"
-    r"(?P<number>[A-Za-z]{0,3}-?\d+(?:[A-Za-z]|[Mm][Ww])?|\d{1,3}-\d{1,3}-\d{1,3}|[A-Za-z])"
+    r"(?P<number>[A-Za-z]{0,3}-?\d+(?:[A-Za-z]|[Mm][Ww])?|\d{1,3}-\d{1,3}-\d{1,3}|\d{1,3}\.\d|[A-Za-z])"
     r"(?:\s*/\d+)?\s*(?P<after>(?:\[[^\]]*\]\s*)*)$"
 )
 

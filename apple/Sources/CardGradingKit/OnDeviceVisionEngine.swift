@@ -1220,7 +1220,7 @@ public actor OnDeviceVisionEngine {
         if upper.contains("DRAFTED") || upper.range(
             of: #"#\s*\d+\s*[-–—]\s*(?:19|20)\d{2}\b"#, options: .regularExpression
         ) != nil { return nil }
-        let pattern = #"(?:#|(?<![A-Z])NO\.?)\s*([A-Z]{0,3}-?\d{1,4}[A-Z]?)(?![A-Z0-9])"#
+        let pattern = #"(?:#|(?<![A-Z])NO\.?)\s*(\d{1,3}\.\d|[A-Z]{0,3}-?\d{1,4}[A-Z]?)(?![A-Z0-9]|\.\d)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)
         guard let match = regex.firstMatch(in: upper, range: range),
@@ -1231,6 +1231,7 @@ public actor OnDeviceVisionEngine {
     }
 
     private static func extractStandaloneCardNumber(from upper: String) -> String? {
+        guard !upper.trimmingCharacters(in: .whitespaces).hasPrefix(".") else { return nil }
         let trimmed = upper.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !positionTokens.contains(trimmed) else { return nil }
         let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?)$"#

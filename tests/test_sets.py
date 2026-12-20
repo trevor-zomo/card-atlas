@@ -136,6 +136,16 @@ def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
         sets.main([*args, "--add", "1981", "Topps Hockey", "--list", str(listing)])
 
 
+def test_decimal_subset_numbers_keep_separate_prices(tmp_path):
+    sets.add_set(tmp_path, "1996", "Pinnacle", ["Paul Molitor #305.3|1", "Jeff Bagwell #305.6|2"])
+    guide = read(tmp_path / prices.GUIDE_FILE)
+    assert {r["card_number"] for r in read(tmp_path / "checklist.csv")} == {"305.3", "305.6"}
+    for number, expected in [("305.3", "1.00"), ("305.6", "2.00"), ("305", ""), ("3053", "")]:
+        card = {"year": "1996", "brand": "Pinnacle", "card_number": number}
+        assert prices.guide_prices(card, guide)["price_ungraded"] == expected
+    assert not sets.parse_list(["Batting average #.305", "Unrelated value #305.34"])
+
+
 def test_missing_football_can_be_exported_before_the_first_scan(tmp_path):
     sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #2|2||"])
     sets.add_set(tmp_path, "1976", "Topps Football", ["Football Player #10|3||", "Another Player #2|1||"])

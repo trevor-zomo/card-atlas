@@ -539,7 +539,7 @@ def identity(front: dict, back: dict) -> dict:
 
     front_player, back_player = text(front, "player").upper(), text(back, "player").upper()
     year = re.search(r"(18|19|20)\d\d", text(back, "year"))
-    number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?)", text(back, "card_number"))
+    number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?|\d{1,3}\.\d)", text(back, "card_number"))
     # the maker's name ends where "Corp.", a comma or the year begins: "FLEER CORP., PHILA. PA" is FLEER
     brand_words = _words(re.split(r"[,(]", text(back, "brand"))[0])
     end = next((i for i, word in enumerate(brand_words) if word in COMPANY_WORDS or word.isdigit()), len(brand_words))

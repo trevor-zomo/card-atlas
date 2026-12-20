@@ -557,6 +557,22 @@ struct GuideMatcherTests {
 
 @Suite("OfflineGuide")
 struct OfflineGuideTests {
+    @Test("Keep printed decimal numbers distinct from each other and from statistics")
+    func decimalNumbers() {
+        let set = GuideSet(year: "1996", brand: "PINNACLE", cards: [
+            card("305.3", "PAUL MOLITOR"), card("305.6", "JEFF BAGWELL"),
+        ])
+        let guide = OfflineGuide(version: "decimals", sets: [set])
+        var expected = set
+        expected.cards = [set.cards[0]]
+        #expect(guide.browse("#305.3") == .cards([expected]))
+        #expect(guide.browse("#305") == .cards([]))
+        #expect(GuideMatcher.loneNumber("#305.3") == "305.3")
+        #expect(GuideMatcher.loneNumber("No. 305.6") == "305.6")
+        #expect(GuideMatcher.loneNumber("305.3") == nil)
+        #expect(GuideMatcher.loneNumber(".305") == nil)
+    }
+
     @Test("Search a duplicated printed number together or by its exact checklist suffix")
     func sharedNumbers() {
         let pair = GuideSet(year: "1986", brand: "TOPPS", cards: [card("57A", "FIRST PLAYER"), card("57B", "SECOND PLAYER")])
@@ -584,6 +600,11 @@ struct OfflineGuideTests {
         #expect(GuideMatcher.loneNumber("U27") == "u-27")
         #expect(GuideMatcher.loneNumber("#11T") == "11t")
         #expect(GuideMatcher.loneNumber("No. T33") == "t33")
+        for printed in ["#331S", "#261R", "#X181", "#XT443", "#D211", "#F-32", "#S-110"] {
+            #expect(GuideMatcher.loneNumber(printed) == String(printed.dropFirst()).lowercased())
+        }
+        #expect(GuideMatcher.loneNumber("1R") == nil)
+        #expect(GuideMatcher.loneNumber("D1") == nil)
         #expect(GuideMatcher.loneNumber("1B") == nil)
         #expect(GuideMatcher.loneNumber("T1999") == nil)
     }
