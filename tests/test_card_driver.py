@@ -4,6 +4,7 @@ import ctypes
 import errno
 import io
 import json
+import random
 import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -241,6 +242,39 @@ def test_capture_options_are_checked_together_before_feed(loopback, tmp_path, mo
     assert not card_driver.confirmed(report, mode, "default", dpi, 1, require_readback=False, options=options)
 
 
+@pytest.mark.parametrize("encoded", [90, 100])
+def test_real_backend_compares_confirmed_detail_to_the_returned_pixels(loopback, tmp_path, encoded):
+    pytest.importorskip("cv2")
+    from card_grading import calibration
+
+    run, commands = loopback
+    frames = []
+    originals = []
+    for face in [b"A", b"B"]:
+        pixels = random.Random(face).randbytes(16 * 20 * 3)
+        art = Image.frombytes("RGB", (16, 20), pixels).resize((670, 970))
+        page = Image.new("RGB", (1296, 1088), (198, 207, 215))
+        page.paste((250, 245, 233), (273, 12, 1023, 1062))
+        page.paste(art, (313, 52))
+        stream = io.BytesIO()
+        page.save(stream, "JPEG", quality=encoded, subsampling=1)
+        data = stream.getvalue()
+        originals.append(data)
+        for start in range(0, len(data), 65536):
+            piece = data[start:start + 65536]
+            end = b"#peni0001296i0001088" if start + len(piece) == len(data) else b""
+            frames.append((b"#typIMG" + face + end, piece))
+    options = card_driver.Options(True, "low")
+    pages = run(tmp_path, "native", card_options=options, speed=CAPTURE_FLAGS, idle=IDLE, frames=frames)
+    request = {"profile": "300-native", "edge": "A", "feed": "short", "card_count": 1, **options.fields()}
+    report = calibration.analyse_run(tmp_path, request, pages, [])
+    assert commands.count(b"TRDTx0000000") == 1
+    assert [path.with_suffix(".jpg").read_bytes() for path in pages] == originals
+    assert report["usable"] is (encoded == 100)
+    if encoded == 90:
+        assert len(report["issues"]) == 1 and "JPEG tables" in report["issues"][0]
+
+
 @pytest.mark.parametrize("advertised", [
     b"", b"#JPGRANGd001d090", b"#JPGRANGd001d10", b"#JPGRANGd000d100", b"#JPGRANGd001d100X",
     b"#JPGRANGd101d100", b"#JPGRANGd001d100#JPGRANGd001d090",
@@ -262,6 +296,7 @@ def test_no_high_sensitivity_inferred_from_two_dfl_tokens(loopback, tmp_path):
 @pytest.mark.parametrize("field,replacement", [
     (b"#JPGd100", b"#JPGd090"), (b"#JPGd100", b""), (b"#JPGd100", b"#JPGd100#JPGd100"),
     (b"DFL1", b"DFL3"), (b"DFL1", b""), (b"DFL1", b"DFL1DFL3"), (b"C024", b"M008"),
+    (b"DFL1", b"DFL0DFL1"), (b"DFL1", b"DFL1DFL1"), (b"DFL1", b"DFL1DFLx"),
     (b"JPG ", b"RAW "), (b"RSMd300", b"RSMd600"), (b"RSSd300", b"RSSd300x"),
 ])
 def test_coerced_or_missing_settings_abort_before_native_feed(loopback, tmp_path, field, replacement):

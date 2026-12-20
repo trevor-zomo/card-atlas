@@ -1,6 +1,7 @@
 """Feeder calibration uses generated pages only. No test needs a physical device."""
 
 import hashlib
+import io
 import json
 import threading
 from pathlib import Path
@@ -11,7 +12,7 @@ from PIL import Image
 
 pytest.importorskip("cv2")
 
-from card_grading import calibration, capture, card_driver, scans  # noqa: E402
+from card_grading import calibration, capture, card_driver, feeder_diagnostics, scans  # noqa: E402
 
 BACKING = (198, 207, 215)
 DEVICE = "epsonds:libusb:001:003"
@@ -44,6 +45,119 @@ def test_raw_contacts_are_per_face_and_jpeg_counts_follow_grading(tmp_path):
     assert 0.15 < right["saved"]["mm"] < right["raw"]["mm"]
     assert right["corners"] == 2 and right["excluded_edge"]
     assert all((tmp_path / name).is_file() for name in ("crop_1.jpg", "raw_2.png", "saved_2.png"))
+
+
+@pytest.mark.parametrize("dpi", [300, 600])
+def test_neutral_shadow_explains_contact_without_releasing_corners(tmp_path, dpi):
+    step = dpi // 300
+    page(tmp_path / "page_0001.tif", 12 * step, dpi=dpi)
+    path = page(tmp_path / "page_0002.tif", 9 * step, seed=15, dpi=dpi)
+    with Image.open(path) as source:
+        scan = np.array(source)
+    left = (scan.shape[1] - round(3.5 * dpi)) // 2
+    ramp = np.repeat([140, 124, 108, 86, 52, 34, 32, 31, 43], step)
+    scan[:len(ramp), left:-left, :] = ramp[:, None, None]
+    Image.fromarray(scan).save(path, dpi=(dpi, dpi))
+    a, b = calibration.analyse_pair(tmp_path, dpi)
+    assert b["status"] == "contact" and b["raw"]["tight_px"] == 0
+    assert b["shadows"]["leading"]["hits"] == 21 and "shadow" in b["detail"]
+    assert a["corners"] == b["corners"] == 2 and b["flagged"]
+    assert a["excluded_edge"] and b["excluded_edge"]
+    channels = feeder_diagnostics.channels([a, b], .5)
+    assert channels[0]["leading"]["contacts"] == 0 and channels[1]["leading"]["contacts"] == 1
+    assert channels[1]["leading"]["shadow_signs"] == 1 and channels[1]["both_clear"] == 0
+
+
+def test_shadow_probe_rejects_flat_ink_abrupt_changes_color_and_local_marks():
+    rgb = np.full((24, 720, 3), 240, np.uint8)
+    assert feeder_diagnostics.edge_shadow(rgb, 300) is None
+    rgb[:8] = 12
+    assert feeder_diagnostics.edge_shadow(rgb, 300) is None
+    rgb[:4] = 190
+    assert feeder_diagnostics.edge_shadow(rgb, 300) is None
+    rgb[:8, :150] = np.arange(176, 16, -20)[:, None, None]
+    assert feeder_diagnostics.edge_shadow(rgb, 300) is None
+    rgb[:8] = np.arange(176, 16, -20)[:, None, None]
+    rgb[:8, :, 0] += 35
+    assert feeder_diagnostics.edge_shadow(rgb, 300) is None
+
+
+def test_archived_review_checks_last_real_row_without_rewriting_report(tmp_path):
+    session, run = "3" * 32, "4" * 32
+    folder = tmp_path / "calibration" / session / run
+    folder.mkdir(parents=True)
+    ramp = np.array([140, 124, 108, 86, 52, 34, 32, 31, 43])
+    for n in (1, 2):
+        path = page(folder / f"page_{n:04d}.tif", gap=12 if n == 1 else 9, seed=n)
+        with Image.open(path) as original:
+            raw = np.array(original)
+        left = (raw.shape[1] - 1050) // 2
+        if n == 1:
+            raw[762:771, left:-left] = ramp[::-1, None, None]
+            raw[771:] = 255
+        else:
+            raw[:9, left:-left] = ramp[:, None, None]
+        Image.fromarray(raw).save(path, dpi=(300, 300))
+    pages = calibration.analyse_pair(folder, 300)
+    assert pages[0]["shadows"]["trailing"]["hits"] == 21
+    assert "leading" not in pages[0]["shadows"]
+    legacy = [{k: v for k, v in p.items() if k not in {"shadows", "fit_overhang_px"}} for p in pages]
+    legacy[1]["detail"] = "Old contact warning"
+    report = folder / "report.json"
+    report.write_text(json.dumps(dict(session=session, id=run, dpi=300, pages=legacy)))
+    before = {p: p.read_bytes() for p in folder.iterdir()}
+    review = calibration.review_edges(tmp_path, session, run)
+    assert review["channels"][0]["trailing"]["shadow_signs"] == 1
+    assert review["channels"][1]["leading"]["shadow_signs"] == 1
+    assert "shadow" in review["pages"][1]["detail"]
+    assert before == {p: p.read_bytes() for p in folder.iterdir()}
+    report.write_text(json.dumps(dict(session=session, id=run, dpi=600, pages=legacy)))
+    assert calibration.review_edges(tmp_path, session, run) is None
+
+
+def test_duplex_channels_keep_feed_order_and_unknowns_across_flips():
+    a, b = feeder_diagnostics.channels([
+        {"number": 1, "side": "back", "tight_mm": {"leading": .6, "trailing": .5}},
+        {"number": 2, "side": "front", "tight_mm": {"leading": 0, "trailing": 2.0}},
+        {"number": 3, "side": "front", "tight_mm": {"leading": .1, "trailing": 0}},
+        {"number": 4, "side": "back", "tight_mm": {"leading": None}},
+    ], .5)
+    assert a["both_clear"] == 1 and a["both_measured"] == 2 and a["trailing"]["contacts"] == 1
+    assert b["pages"] == 2 and b["leading"]["contacts"] == b["leading"]["measured"] == 1
+    assert b["both_measured"] == 1 and b["leading"]["shadow_checks"] == 0
+
+
+@pytest.mark.parametrize("slope", [-1, 1])
+def test_skew_span_is_the_physical_distance_between_leading_tips(slope):
+    corners = np.array([[2, 20], [80, 20 + 12 * slope], [80, 150], [2, 150]])
+    for scale in (1, 2):
+        pixels = np.zeros((160 * scale, 100 * scale, 3), np.uint8)
+        result = feeder_diagnostics.inspect(pixels, corners * scale, 300 * scale, {})
+        assert result["skew_span_mm"] == 1.016
+
+
+@pytest.mark.parametrize("angle", [-1.5, 1.5])
+def test_source_view_retains_tilt_never_adds_black_fill_or_white_padding(tmp_path, angle):
+    session, run = "1" * 32, "2" * 32
+    folder = tmp_path / "calibration" / session / run
+    folder.mkdir(parents=True)
+    source = page(folder / "page_0001.tif", -8, angle=angle)
+    with Image.open(source) as image:
+        raw = np.array(image)
+    # Only a couple of rows of real backing behind the tilted card.
+    raw[772:] = 255
+    Image.fromarray(raw).save(source, dpi=(300, 300))
+    assert calibration.source_view(tmp_path, session, run, 1) is None
+    report = folder / "report.json"
+    report.write_text(json.dumps({"pages": [{"number": 1}]}))
+    before = {p: p.read_bytes() for p in folder.iterdir()}
+    with Image.open(io.BytesIO(calibration.source_view(tmp_path, session, run, 1))) as view:
+        assert view.height == 772 and 1050 < view.width < raw.shape[1]
+        offset = (raw.shape[1] - view.width) // 2
+        assert any(np.array_equal(view, raw[:772, x:x + view.width]) for x in range(offset - 2, offset + 3))
+    assert before == {p: p.read_bytes() for p in folder.iterdir()}
+    result, _ = calibration._page(source, 1, 300)
+    assert result["fit_overhang_px"]["leading"] > 0 and result["status"] == "contact"
 
 
 @pytest.fixture
@@ -344,6 +458,43 @@ def test_comparison_requires_both_directions_and_does_not_break_ties():
     assert calibration._comparison(runs)["leaders"] == ["300-card", "600-card"]
     runs.append(run("600-card", "B", usable=False))
     assert not calibration._comparison(runs)["leaders"]
+
+
+def test_detail_and_feed_options_need_their_own_matching_passes_and_quality_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    options = card_driver.Options(True, "low")
+    seen = []
+    measured = 100
+
+    def scanner(folder, **params):
+        selected = params["card_options"]
+        seen.append(selected)
+        receipt = {"backend": "epsonds-card-v1", "mode": "native", "overscan_requested": False,
+                   "verified_window_px": [625, 0, 1296, 1181], "verified_dpi": 300, "verified_color_bits": 24,
+                   "advertised_modes": ["native"], **selected.fields(),
+                   "pages": [{"expected_lines": 1181, "received_lines": 1181, "transfer": "JPEG",
+                              "jpeg_table_match": measured if selected.detail else 90}] * 2}
+        (folder / "sane.json").write_text(json.dumps(receipt))
+        return [page(folder / f"page_{n:04d}.tif", turn=len(seen) > 1, seed=n) for n in (1, 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    with pytest.raises(ValueError, match="card driver"):
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, card_options=options)
+    assert not seen
+    first = calibration.scan_pass(tmp_path, "new", "300-native", "A", DEVICE, card_options=options)
+    assert first["readback_required"] and first["capture_options"]["detail"]
+    session = first["session"]
+    for other in [card_driver.Options(False, "low"), card_driver.Options(True, "very-low")]:
+        calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, card_options=other)
+        assert not calibration.history(tmp_path)["comparison"]["pairs"]
+    calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, card_options=options)
+    pair, = calibration.history(tmp_path)["comparison"]["pairs"]
+    assert pair["setting"] == "300-native/jpeg100/df-low"
+    measured = 90
+    report = calibration.scan_pass(tmp_path, session, "300-native", "B", DEVICE, card_options=options)
+    assert not report["usable"] and "JPEG tables" in report["issues"][0]
+    assert not calibration.history(tmp_path)["comparison"]["pairs"]
 
 
 @pytest.mark.parametrize("colour", [(198.5, 207.0, 215.5), (0, 127, 255), (1.5, 254.5, 0.5)])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import io
 import json
 import re
 import time
@@ -13,7 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, card_driver, condition, duplicates, miscut, scanner_bands, scans
+from card_grading import capture, card_driver, condition, duplicates, feeder_diagnostics, miscut, scanner_bands, scans
 
 PROFILES = {"300-card": (300, capture.DEFAULT_SCAN_AREA_MM), "600-card": (600, capture.DEFAULT_SCAN_AREA_MM),
             "300-full": (300, None), "600-full": (600, None)}
@@ -107,10 +108,16 @@ def _margins(edges, key="tight_mm"):
     return {name: reading[key] if reading else None for name, reading in edges.items()}
 
 
+def _contact_detail(page):
+    if page.get("shadows", {}).get("leading"):
+        return "A dark band reaches the first row and may be a shadow. Check both corners on the incoming page."
+    return "No clear gap is visible between the leading edge and the first row of the incoming page."
+
+
 def _verdict(result, incoming, saved):
     """A pass needs enough room on all four sides, both before and after deskewing."""
     if result["flagged"] or incoming["leading"]["tight_px"] == 0:
-        return "contact", "The card touches the first row of the incoming page."
+        return "contact", _contact_detail(result)
     for name, reading in incoming.items():
         if reading and reading["tight_mm"] < capture.EXTRACT_SURROUND_MM:
             return "thin", f"The incoming {name} edge has less than {capture.EXTRACT_SURROUND_MM} mm of backing."
@@ -129,6 +136,12 @@ def _strip(rgb: np.ndarray, end: str, dpi: int, path: Path) -> None:
     Image.fromarray(rgb[:round(4 * dpi / 25.4), start:start + span]).save(path)
 
 
+def _head(page: Image.Image, dpi: int) -> capture.PageAnalysis:
+    """Include a short-edge-first card and its backing even on a full-area scan."""
+    depth = round(120 * dpi / 25.4)
+    return capture.PageAnalysis(page if page.height <= depth else page.crop((0, 0, page.width, depth)))
+
+
 def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
     """Keep the raw TIFF untouched. Reproduce the ordinary card extraction and saved JPEG."""
     folder = source.parent
@@ -140,9 +153,7 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         if capture._is_one_card(*page.size, dpi):
             return result | {"detail": "The driver returned a card-sized page. Check automatic cropping."}, None
         page.info["dpi"] = (dpi, dpi)
-        # Include a short-edge-first card and the real backing behind it, even in a full-area scan.
-        depth = round(120 * dpi / 25.4)
-        analysis = capture.PageAnalysis(page if page.height <= depth else page.crop((0, 0, page.width, depth)))
+        analysis = _head(page, dpi)
         head, found = analysis.pixels, analysis.backing
         if found is None or found.padding_rows[0] or found.colour.min() < capture.FEEDER_BACKING_MIN:
             return result | {"detail": "No reliable feeder backing at the page start."}, None
@@ -163,6 +174,7 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             return result | {"detail": "Could not distinguish the leading border from the backing."}, None
         end = "left" if gap["left_mm"] <= gap["right_mm"] else "right"
         result.update(raw=gap, end=end, margins_mm=_margins(incoming, "mm"), tight_mm=_margins(incoming))
+        result.update(feeder_diagnostics.inspect(head[:stop], corners, dpi, result["tight_mm"]))
         # Keep the incoming page axes and origin. The JPEG crop rotates the card,
         # discards the origin and can add a compression halo of its own.
         if gap["clear"]:
@@ -379,6 +391,73 @@ def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
     return path
 
 
+def _source_pixels(library: Path, session: str, run: str, number: int) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Reopen only a completed calibration page and exclude the white filler."""
+    path = artifact(library, session, run, f"page_{number:04d}.tif")
+    if not path:
+        return None
+    try:
+        with Image.open(path, formats=["TIFF"]) as page:
+            dpi = round(scans.stated_dpi(page) or 0)
+            if dpi not in (300, 600) or page.width > 9 * dpi or page.mode != "RGB":
+                return None
+            analysis = _head(page, dpi)
+            found = analysis.backing
+            if (found is None or found.padding_rows[0] or found.colour.min() < capture.FEEDER_BACKING_MIN
+                    or len(analysis.feeder_rectangles) != 1):
+                return None
+            stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
+            corners = scans.ordered_corners(analysis.feeder_rectangles[0])
+            return analysis.pixels[:stop], corners, dpi
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def source_view(library: Path, session: str, run: str, number: int) -> bytes | None:
+    """Keep up to 2 mm around the tilted card without rotation, interpolation or fill."""
+    source = _source_pixels(library, session, run, number)
+    if source is None:
+        return None
+    pixels, corners, dpi = source
+    x, y, width, height = cv2.boundingRect(corners)
+    margin = round(2 * dpi / 25.4)
+    left, top = max(0, x - margin), max(0, y - margin)
+    # Array slicing stops at the last available sensor row and column.
+    view = Image.fromarray(pixels[top:y + height + margin, left:x + width + margin])
+    buf = io.BytesIO()
+    view.save(buf, "PNG", dpi=(dpi, dpi), compress_level=1)
+    return buf.getvalue()
+
+
+def review_edges(library: Path, session: str, run: str) -> dict | None:
+    """On-demand diagnostics for earlier passes. Keep original measurements and notes intact."""
+    path = artifact(library, session, run, "report.json")
+    if not path:
+        return None
+    try:
+        report = json.loads(path.read_text())
+        pages = report["pages"]
+        if (report["session"] != session or report["id"] != run or len(pages) not in (2, 20)
+                or any(type(p["number"]) is not int for p in pages)
+                or [p["number"] for p in pages] != list(range(1, len(pages) + 1))):
+            return None
+        for p in pages:
+            if not p.get("tight_mm"):
+                continue
+            if not isinstance(p["tight_mm"], dict):
+                return None
+            source = _source_pixels(library, session, run, p["number"])
+            if source is None or source[2] != report["dpi"]:
+                return None
+            p.update(feeder_diagnostics.inspect(*source, p["tight_mm"]))
+            if p.get("status") == "contact":
+                p["detail"] = _contact_detail(p)
+        target = report.get("crop_margin_mm", capture.EXTRACT_SURROUND_MM)
+        return {"pages": pages, "channels": feeder_diagnostics.channels(pages, target)}
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
 def _band_checks(a: dict, b: dict) -> list[dict]:
     """After a verified half turn, distinguish a page-relative band from a card-relative one.
 
@@ -445,6 +524,7 @@ def _combined_corners(a, b, *, reversed_faces=False):
 def _compare_passes(a, b, *, reversed_faces=False):
     """Summarize a complete match, keeping a change of duplex side out of the setting rankings."""
     if (not a or not b or not a["usable"] or not b["usable"] or not a["pages"]
+            or a.get("capture_options") != b.get("capture_options")
             or len(a["pages"]) % 2 or len(a["pages"]) != len(b["pages"])):
         return None
     pages = a["pages"] + b["pages"]
@@ -474,7 +554,13 @@ def _compare_passes(a, b, *, reversed_faces=False):
         coverage[card] = _combined_corners(sides, other, reversed_faces=reversed_faces) if verified else None
     profile, feed, flipped = a["profile"], a.get("feed", "long"), a.get("flipped", False)
     setting = profile + ("/short" if feed == "short" else "") + ("/flipped" if flipped else "")
-    pair = {"profile": profile, "feed": feed, "flipped": flipped, "setting": setting, **_summary(pages)}
+    options = card_driver.Options.from_request(a)
+    if options.detail:
+        setting += "/jpeg100"
+    if options.double_feed != "default":
+        setting += "/df-" + options.double_feed
+    pair = {"profile": profile, "feed": feed, "flipped": flipped, "setting": setting,
+            **options.fields(), **_summary(pages)}
     if checks:
         pair["band_checks"] = checks
     if len(coverage) * 4 == len(pages) and None not in coverage.values():
@@ -485,13 +571,14 @@ def _compare_passes(a, b, *, reversed_faces=False):
 
 def _comparison(runs: list[dict]) -> dict:
     """Rank only matched A and B passes with the same feed axis and face up."""
-    latest = {(r["profile"], r.get("feed", "long"), r.get("flipped", False), r["edge"]): r for r in runs}
+    latest = {(r["profile"], r.get("feed", "long"), card_driver.Options.from_request(r),
+               r.get("flipped", False), r["edge"]): r for r in runs}
     pairs, complementary = [], []
-    for profile, feed, flipped in dict.fromkeys(key[:3] for key in latest):
-        a = latest.get((profile, feed, flipped, "A"))
-        if pair := _compare_passes(a, latest.get((profile, feed, flipped, "B"))):
+    for profile, feed, options, flipped in dict.fromkeys(key[:4] for key in latest):
+        a = latest.get((profile, feed, options, flipped, "A"))
+        if pair := _compare_passes(a, latest.get((profile, feed, options, flipped, "B"))):
             pairs.append(pair)
-        other = latest.get((profile, feed, not flipped, "B"))
+        other = latest.get((profile, feed, options, not flipped, "B"))
         if (pair := _compare_passes(a, other, reversed_faces=True)) and "unique_corners" in pair:
             complementary.append(pair)
     # Preserve existing long-edge profile keys for clients with saved one-card sessions.
@@ -514,6 +601,10 @@ def history(library: Path, session: str = "") -> dict:
         if (isinstance(report, dict) and report.get("session") == path.parent.parent.name
                 and report.get("id") == path.parent.name and report.get("profile") in PROFILES
                 and report.get("edge") in EDGES):
+            try:
+                card_driver.Options.from_request(report)
+            except ValueError:
+                continue
             reports.append(report)
     reports.sort(key=lambda r: r["captured"])
     sessions = {}
@@ -524,6 +615,10 @@ def history(library: Path, session: str = "") -> dict:
     if session != "new" and session not in sessions:
         raise ValueError("Unknown calibration session")
     runs = [r for r in reports if r["session"] == session]
+    for r in runs:
+        if "channels" not in r and all("number" in p for p in r["pages"]):
+            target = r.get("crop_margin_mm", capture.EXTRACT_SURROUND_MM)
+            r["channels"] = feeder_diagnostics.channels(r["pages"], target)
     # Keep saved passes inspectable if this library is reopened on a machine without the plugin.
     show_card = card_driver.PLUGIN.is_file() or any(r["profile"] in CARD_MODES for r in runs)
     checks = _inspections(library)
@@ -550,6 +645,7 @@ def valid_setup(card_count, feed, flipped) -> bool:
 
 def scan_pass(library: Path, session: str, profile: str, edge: str, device: str, *,
               card_count: int = 1, feed: str = "long", flipped: bool = False,
+              card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS,
               on_process=None, stop_event=None, on_progress=None) -> dict:
     """Record one physical feed. A partial capture stays on disk but cannot enter a comparison."""
     if not available(profile):
@@ -558,6 +654,8 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
         raise ValueError("Choose one or ten cards and a long or short edge first")
     dpi, area = PROFILES[profile]
     mode = CARD_MODES.get(profile)
+    if card_options and not mode:
+        raise ValueError("Capture options require the FF-680W card driver")
     speed = CARD_SPEEDS.get(profile, "default")
     if stop_event and stop_event.is_set():
         raise capture.CaptureError("Calibration stopped")
@@ -572,6 +670,11 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
         raise capture.CaptureError("Check this scanner for available overscan settings before testing this mode")
     if check and mode not in check["card_modes"]:
         raise capture.CaptureError("This scanner did not advertise that overscan mode. Check it or choose Card native.")
+    if card_options and check and "formats" in check:
+        if card_options.detail and (not check.get("jpeg_range") or check["jpeg_range"][-1] != 100):
+            raise capture.CaptureError("The last scanner check did not report JPEG quality 100")
+        if card_options.double_feed != "default" and card_options.double_feed not in check.get("double_feed", []):
+            raise capture.CaptureError("The last scanner check did not report that double-feed sensitivity")
     previous = []
     if session == "new":
         session = uuid.uuid4().hex
@@ -589,16 +692,16 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
     report = {"session": session, "id": run, "captured": datetime.datetime.now().astimezone().isoformat(),
               "device": device, "profile": profile, "dpi": dpi, "area_mm": area, "edge": edge,
               "card_count": card_count, "feed": feed, "flipped": flipped,
-              "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "driver_crop_requested": False}
+              "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "driver_crop_requested": False, **card_options.fields()}
     if check:
         report["inspection_id"] = check["id"]
-    if mode and mode != "native":
+    if (mode and mode != "native") or card_options:
         report["readback_required"] = True
     (folder / "request.json").write_text(json.dumps(report, indent=2))
     start = time.monotonic()
     pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
                                scan_area_mm=area, calibration=True, calibration_cards=card_count,
-                               card_mode=mode, card_speed=speed,
+                               card_mode=mode, card_speed=speed, card_options=card_options,
                                on_pages=(lambda n: on_progress("scan", n // 2, card_count)) if on_progress else None,
                                on_process=on_process, stop_event=stop_event)
     report["scan_seconds"] = round(time.monotonic() - start, 2)
@@ -611,6 +714,9 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     profile, edge, feed, count = report["profile"], report["edge"], report["feed"], report["card_count"]
     dpi, area = PROFILES[profile]
     mode, speed = CARD_MODES.get(profile), CARD_SPEEDS.get(profile, "default")
+    options = card_driver.Options.from_request(report)
+    if options and not mode:
+        raise capture.CaptureError("A standard pass cannot verify FF-680W capture options")
     if stop_event and stop_event.is_set():
         raise capture.CaptureError("Calibration stopped")
     expected = [folder / f"page_{n:04d}.tif" for n in range(1, 2 * count + 1)]
@@ -621,7 +727,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     if (folder / "sane.json").is_file():
         report["driver"] = json.loads((folder / "sane.json").read_text())
     if mode and not card_driver.confirmed(report.get("driver", {}), mode, speed, dpi, count,
-                                          require_readback=report.get("readback_required", False)):
+                                          require_readback=report.get("readback_required", False), options=options):
         raise capture.CaptureError("The private driver did not confirm all pages and the requested setting")
     faces = []
     for position in range(1, count + 1):
@@ -665,7 +771,11 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
         issues.append("Missing page measurements from the driver.")
     elif any(p["expected_lines"] > p["received_lines"] for p in diagnostics):
         issues.append("The driver returned fewer rows than it announced.")
-    report.update(pages=faces, usable=not issues, issues=issues, summary=_summary(faces))
+    if options.detail and any(p.get("jpeg_table_match") != 100 for p in diagnostics):
+        issues.append("Epson confirmed quality 100, but some JPEG tables differ from the quality 100 reference. "
+                      "Originals kept for review.")
+    report.update(pages=faces, usable=not issues, issues=issues, summary=_summary(faces),
+                  channels=feeder_diagnostics.channels(faces, capture.EXTRACT_SURROUND_MM))
     pending = folder / "report.tmp"
     pending.write_text(json.dumps(report, indent=2, allow_nan=False))
     pending.replace(folder / "report.json")

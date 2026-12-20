@@ -2,7 +2,7 @@
  * Included before capa_cb in epsonds-cmd.c. CAPA advertises options. Only
  * a control-mode RESA after PARA can confirm the settings for this pass. */
 static SANE_Int
-card_adf_flags(const char *value, int len)
+card_adf_flags(const char *value, int len, SANE_Bool applied)
 {
 	static const struct { char code[4]; SANE_Int flag; } codes[] = {
 		{"DPLX", CARD_DPLX}, {"OVSN", CARD_OVSN}, {"OVTN", CARD_OVTN},
@@ -11,12 +11,21 @@ card_adf_flags(const char *value, int len)
 		{"SKEW", CARD_EDIT}, {"CRP ", CARD_EDIT}, {"CRPI", CARD_EDIT}
 	};
 	SANE_Int flags = 0;
+	SANE_Bool detection = SANE_FALSE;
 	if (len % 4)
 		return 0;
-	for (int i = 0; i < len; i += 4)
+	for (int i = 0; i < len; i += 4) {
+		/* CAPA lists alternatives together. RESA can select just one,
+		 * including DFL0 (disabled), even when two codes are identical. */
+		if (applied && !memcmp(value + i, "DFL", 3)) {
+			if (detection || value[i + 3] < '0' || value[i + 3] > '3')
+				return 0;
+			detection = SANE_TRUE;
+		}
 		for (size_t j = 0; j < sizeof(codes) / sizeof(codes[0]); ++j)
 			if (!memcmp(value + i, codes[j].code, 4))
 				flags |= codes[j].flag;
+	}
 	return flags;
 }
 
@@ -48,7 +57,7 @@ card_capability(epsonds_scanner *s, const char *token, int len)
 {
 	const char *value = token + 3;
 	if (!memcmp(token, "ADF", 3)) {
-		s->hw->card_caps |= card_adf_flags(value, len);
+		s->hw->card_caps |= card_adf_flags(value, len, SANE_FALSE);
 		if (s->hw->card_caps & CARD_DPLX)
 			s->hw->adf_is_duplex = SANE_TRUE;
 	} else if (len >= 8 && !(len % 4) && !memcmp(token, "FMTLIST", 7)) {
@@ -139,7 +148,7 @@ card_parameter_cb(void *opaque, char *token, int len)
 			return SANE_STATUS_INVAL;
 		p->accepted = SANE_TRUE;
 	} else if (!memcmp(token, "ADF", 3)) {
-		SANE_Int actual = card_adf_flags(value, len);
+		SANE_Int actual = card_adf_flags(value, len, SANE_TRUE);
 		SANE_Int expected = CARD_DPLX | s->card_flags | s->card_dfd;
 		if (s->card_speed == 1)
 			expected |= CARD_FAST;

@@ -236,6 +236,22 @@
               <select id="cal-speed"><option value="default">Device default</option></select>
             </div>
           </div>
+          <div id="cal-options" hidden>
+            <div class="cal-setup">
+              <div>
+                <label for="cal-quality">Image transfer</label>
+                <select id="cal-quality">
+                  <option value="default">Native · JPEG 90 or RGB</option>
+                  <option value="100">Fine detail · JPEG 100</option>
+                </select>
+              </div>
+              <div>
+                <label for="cal-double-feed">Double-feed detection</label>
+                <select id="cal-double-feed"><option value="default">Device default</option></select>
+              </div>
+            </div>
+            <p id="cal-options-hint" class="hint"></p>
+          </div>
           <div class="cal-head"><h3>Test passes</h3><span id="cal-progress"></span></div>
           <p id="cal-instructions" class="hint">Use the same inexpensive test card throughout.</p>
           <div id="cal-grid" class="cal-grid"></div>

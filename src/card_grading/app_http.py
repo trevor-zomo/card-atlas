@@ -157,6 +157,18 @@ def make_handler(app: CardApp, check_host: bool = True,
             self._send(json.dumps(data).encode(), "application/json", status)
 
         def _calibration_file(self, session: str, run: str, name: str) -> None:
+            if name == "edges.json":
+                review = calibration.review_edges(app.library, session, run)
+                if review is None:
+                    raise ApiError("Could not verify the original calibration pages", HTTPStatus.NOT_FOUND)
+                self._json(review)
+                return
+            if view := re.fullmatch(r"source_([1-9]|1\d|20)\.png", name):
+                image = calibration.source_view(app.library, session, run, int(view[1]))
+                if image is None:
+                    raise ApiError("No such source view", HTTPStatus.NOT_FOUND)
+                self._send(image, "image/png", headers={"Cache-Control": "private, no-store"})
+                return
             path = calibration.artifact(app.library, session, run, name)
             if path is None:
                 raise ApiError("No such calibration file", HTTPStatus.NOT_FOUND)

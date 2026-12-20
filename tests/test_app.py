@@ -817,6 +817,8 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     assert call(url)[1]["session"] == "new"
     for invalid in ({"edge": "C"}, {"session": "../other"}, {"profile": "invalid"}):
         assert call(url, options | invalid)[0] == 400
+    for invalid in [None, "100", {"detail": 1}, {"double_feed": []}, {"quality": 100}, {"detail": True}]:
+        assert call(url, options | {"capture_options": invalid})[0] == 400
     assert not started.is_set()
     assert call(url, options)[0] == 200 and started.wait(5)
     assert call(url, options)[0] == 409
@@ -833,11 +835,25 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
         assert response.headers["Content-Type"] == "image/tiff" and response.read() == originals[0]
     with urllib.request.urlopen(base + "saved_2.png") as response:
         assert response.headers["Content-Type"] == "image/png"
+    with urllib.request.urlopen(base + "source_1.png") as response:
+        assert response.headers["Content-Type"] == "image/png"
+        with Image.open(io.BytesIO(response.read())) as view:
+            assert 1050 < view.width < 1296 and 750 < view.height < 1181
+    assert call(base + "source_3.png")[0] == 404
+    assert call(base + "source_01.png")[0] == 404
+    status, review = call(base + "edges.json")
+    assert status == 200 and review["channels"] == report["channels"]
+    assert call(base + "report.json")[1] == report
     assert call(base + "request.json")[0] == 404 and call(base + "..%2Fcards.csv")[0] == 404
     sample = library / "calibration" / report["session"] / report["id"] / "crop_1.jpg"
     sample.unlink()
     sample.symlink_to(library / "cards.csv")
     assert call(base + sample.name)[0] == 404
+    tiff = sample.with_name("page_0001.tif")
+    tiff.unlink()
+    tiff.symlink_to(sample.with_name("page_0002.tif"))
+    assert call(base + "source_1.png")[0] == 404
+    assert call(base + "edges.json")[0] == 404
 
 
 def test_bulk_kept_apart(server, library):
@@ -1404,6 +1420,7 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(server
     card_driver.PLUGIN.touch()
     monkeypatch.setattr(capture, "inspect_scanner", lambda selected: {
         "model": "FF-680W", "scanner_id": None, "speeds": [], "overscan": selected != device,
+        "formats": ["JPEG"], "jpeg_range": [1, 100], "double_feed": ["low", "very-low"],
         "crop_overscan": selected == device, "paper_end": selected != device,
         "positions": {key: card_driver._position(b"", b"") for key in ("front", "back", "origin")}, "warning": "",
     })
@@ -1428,7 +1445,10 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(server
     assert result["firstBorder"] and not result["firstEnd"] and result["otherEnd"]
     assert "0.00 mm on page 2" in result["summary"] and "confirmed Extra border" in result["summary"]
     assert result["savedOnly"] and result["attempts"] == 0
-    assert result["posts"] == [["/api/calibration", setup]]
+    assert result["sensitivity"] == ["default", "low", "very-low"] and result["qualityBlocked"]
+    assert result["reset"] and "JPEG 100" in result["optionsLabel"] and "Low sensitivity" in result["optionsLabel"]
+    request = setup | {"capture_options": {"detail": True, "double_feed": "low"}}
+    assert result["posts"] == [["/api/calibration", request]]
 
 
 def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):

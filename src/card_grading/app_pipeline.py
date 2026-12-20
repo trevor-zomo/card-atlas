@@ -519,6 +519,12 @@ class PipelineMixin:
             raise ApiError("Select an Epson scanner for ten-card calibration")
         if not calibration.available(profile) or edge not in calibration.EDGES:
             raise ApiError("Choose a calibration setting and feed edge A or B")
+        try:
+            card_options = card_driver.Options.from_request(options)
+        except ValueError as error:
+            raise ApiError(str(error)) from error
+        if card_options and profile not in calibration.CARD_MODES:
+            raise ApiError("Choose the FF-680W card driver to test capture options")
         if session != "new" and not calibration.ID.fullmatch(session):
             raise ApiError("Invalid calibration session")
 
@@ -531,6 +537,7 @@ class PipelineMixin:
             job.at("scan", 0, count)
             report = calibration.scan_pass(
                 self.library, session, profile, edge, device, card_count=count, feed=feed, flipped=flipped,
+                card_options=card_options,
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
                 on_progress=job.at)
             if report["issues"]:

@@ -12,7 +12,8 @@ CardAtlas works with handheld photos, folders of existing scans (such as Epson F
   - [Interpreting Calibration Results](#interpreting-calibration-results)
 - [Experimental FF-680W Card Driver](#experimental-ff-680w-card-driver)
   - [Inspecting Hardware Settings Without Feeding](#inspecting-hardware-settings-without-feeding)
-  - [Comparing Overscan & Feed Speed Passes](#comparing-overscan--feed-speed-passes)
+  - [Testing one card](#testing-one-card)
+  - [Comparing image detail and feeding](#comparing-image-detail-and-feeding)
   - [Building the Private Driver on macOS](#building-the-private-driver-on-macos)
 
 ---
@@ -69,7 +70,11 @@ Calibration never imports cards or triggers identification, pricing, or AI gradi
 ### Interpreting Calibration Results
 
 - **Incoming page** and **Saved crop** show the tighter end of the leading edge. The four-edge table reports the tightest continuous half millimeter of backing in feed coordinates, ignoring isolated specks. The report also retains the fifth percentile for older comparisons. A dash means unknown. Zero means no visible backing at that location. It cannot tell how much stock was lost.
-- **At page start** means the incoming scan already reaches the card. **Narrow margin** indicates less than 0.5 mm of raw clearance on an edge. **Tight crop** signals too little saved backing despite adequate raw clearance. **Clear** requires all four edges to have enough backing both before and after extraction.
+- **At page start** means there is no confirmed gap at the first row. A shadow or a clipped tip can both cause this warning. **Narrow margin** indicates less than 0.5 mm of raw clearance on an edge. **Tight crop** signals too little saved backing despite adequate raw clearance. **Clear** requires all four edges to have enough backing both before and after extraction.
+- **Duplex channels** groups pages by the scanner's first and second images. Artwork may swap channels when the stack is flipped. A and B label the two physical feed edges. Each channel reports the number of measured pages with zero clean gap at the start and end, and how many meet the margin target at both ends. This last count covers only the two feed edges.
+- **Check saved edges** reopens older TIFFs locally. It checks for a smooth darkening and rebound across more than half of 21 sections near a gap of zero. A printed band can resemble a shadow. The reported distance locates the darkest part of the band. It cannot establish paper clearance, recover missing pixels or release excluded corners. Original reports and grades stay unchanged.
+- **View as scanned** opens a lossless view at the original angle. The view includes up to 2 mm beyond the tilted card's bounding box, stopping at the available pixels before white filler. Use this to check the tips against **View crop**. A fitted rectangle can project beyond the page and show black triangles after straightening. The projected distance describes the fit and cannot measure missing stock.
+- **Page skew** gives the difference in height between the two fitted leading corners. To allow 0.5 mm at the nearer tip of a straight edge, the midpoint needs 0.5 mm plus half this difference. That geometric target does not account for shadows or prove either tip is intact.
 - **Corner coverage** counts eight distinct physical corners per duplex card across A and B. A corner visible in both counts once. The report lists incomplete cards. A possible miscut gets a review prompt independently of the feed measurements.
 - **Setting comparisons** use the latest usable result for each matching setting, feed axis, face and edge. A newer failed pass disqualifies its slot. A complete A/B pair can rank when every side is clear and at least one corner is measurable on each side. Rankings prioritize the least complete page, then the total count. A stack that changed faces can show combined coverage separately when all twenty sides match and confirm the turn.
 - **Edge shading** compares visible bands on a sufficiently clear, plain front border. After a half turn, a band can stay fixed to the scanner page or move with the card. The measurement includes the fitted midpoint and perpendicular shift. These checks do not affect coverage ranking.
@@ -79,7 +84,7 @@ Calibration never imports cards or triggers identification, pricing, or AI gradi
 
 ## Experimental FF-680W Card Driver
 
-CardAtlas includes an optional private SANE `epsonds` driver module under [`drivers/ff680w/`](../drivers/ff680w/) for inspecting FF-680W hardware capabilities and comparing overscan and feed speeds on one or ten cards during calibration.
+CardAtlas includes an optional private SANE `epsonds` driver module under [`drivers/ff680w/`](../drivers/ff680w/) for inspecting FF-680W hardware capabilities and comparing overscan, image detail and feeder settings on one or ten cards during calibration.
 
 > [!NOTE]
 > The private driver runs only during calibration. It leaves regular scanning, system drivers and firmware unchanged. Load the exact count selected in the session. Overscan is a request, so check the incoming margins even if the scanner advertises support.
@@ -88,13 +93,13 @@ CardAtlas includes an optional private SANE `epsonds` driver module under [`driv
 
 1. With the private driver built and the feeder **empty**, connect the FF-680W over Wi-Fi or USB and click **Refresh**.
 2. Select the scanner and click **Check scanner** (available even when **Standard driver** is selected).
-3. The tool queries device capabilities and read-only front/back start positions, origin, and supported ranges without feeding or modifying settings. If the scanner declines the maintenance query, available capabilities are still shown.
+3. The tool queries transfer formats, JPEG quality range, double-feed sensitivities and other capabilities. It also reads front/back start positions, origin and supported ranges without feeding or modifying settings. If the scanner declines the maintenance query, the other capabilities are still shown.
 4. Positions are signed device codes. A zero is a real reading and a dash means unavailable. The scanner's nominal overscan dimensions can differ from the backing visible in a scan.
 5. Results save to `<library>/calibration/hardware/` as JSON. **Download readings** bundles the latest check plus the earliest complete baseline for the same scanner (matched across USB and Wi-Fi by a hash of the serial number).
 
-### Testing the leading edge in one pass
+### Testing one card
 
-After updating the driver, run **Check scanner** with an empty feeder. Earlier checks did not record the new options. Select **New test card**, **Vertical · Short edge first**, and **FF-680W card driver · experimental**. Choose a 300 dpi setting and **Select A**. Load one inexpensive card and press **Scan one test card** once. Edge B is optional.
+New calibration sessions start with **Vertical · Short edge first**. To refresh the displayed options after updating the driver, use **Check scanner** with the feeder empty. Choose **New test card** and **FF-680W card driver · experimental**. Choose 300 dpi **Card native** and **Select A**. Load one inexpensive card and press **Scan one test card** once. Edge B is optional.
 
 | Setting | What the scanner is asked to do |
 | --- | --- |
@@ -107,7 +112,14 @@ The two additional settings appear when the selected scanner advertises the nece
 
 **Saved pass** shows the smallest leading gap and the page where it occurred. A confirmed scan window can still produce a zero gap. Look for at least **0.5 mm of real backing** on all four incoming edges of both faces, then check the saved crops and corners. **Scan details and timing** includes the confirmed pixel origin when available. Older passes show that overscan was requested without a saved confirmation.
 
-For a controlled comparison, use the same card, face, edge and resolution across settings. Keep **Device default** speed unless testing a reported speed. The options also work at 600 dpi or with a fixed ten-card stack. Use the A/B procedure above to compare full corner coverage.
+### Comparing image detail and feeding
+
+1. Start with the native transfer and **Device default** double-feed setting. Record the first and second channels' leading and trailing margins. Inspect the actual corners with **View as scanned**.
+2. Keep the same card, face up, edge, resolution and feeder mode. Change only **Image transfer** to **Fine detail · JPEG 100**. This requests less compression. It cannot increase optical resolution or move the paper sensor. Compare small lettering and border texture at the same zoom, along with scan time. The scanner JPEG remains available separately from the deskewed crop.
+3. Compare **Overscan + paper end** at the same quality if available. Inspect all four margins. A zero nominal overscan size provides no guarantee of extra rows. Repeat at 600 dpi only if the additional detail is useful and both ends remain visible.
+4. For a separate test with loose paper cards, try **Low** double-feed sensitivity if offered. The scanner can stop on thick or layered material. Check the actual front/back pairs even if the sensor reports no warning. A jam or double feed stops the pass and preserves completed pages. There is no automatic retry.
+
+Either optional control requires the scanner to confirm the feeder settings, window, color, resolution on both axes, transfer format and applicable JPEG quality before feeding. The report also checks the JPEG quantization tables against quality 90 and 100 references. An unrecognized table is inconclusive. A detail pass without a quality 100 table match stays available for review and is excluded from rankings. A and B must have identical capture options to form a comparison.
 
 ### Building the Private Driver on macOS
 
