@@ -54,6 +54,7 @@ from card_grading.capture import (
     is_cut_off,
     keep_original,
     read_catalogue,
+    rotate_saved,
     write_catalogue,
 )
 from card_grading.loads import load_key
@@ -362,12 +363,7 @@ def _turn_file(library: Path, file: str, rotation: int) -> Image.Image:
     The image as it was scanned is kept (see ``capture.keep_original``).
     """
     keep_original(library, file)
-    path = library / file
-    with Image.open(path) as image:
-        dpi = image.info.get("dpi")
-        turned = image.rotate(rotation, expand=True)
-    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
-    return turned
+    return rotate_saved(library / file, -rotation)
 
 
 def _schema(fields: list[str]) -> dict:

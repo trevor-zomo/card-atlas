@@ -552,10 +552,7 @@ class CardOpsMixin:
                     if not path.is_file():
                         continue
                     capture.keep_original(self.library, rel)
-                    with Image.open(path) as image:
-                        dpi = image.info.get("dpi")
-                        turned = image.rotate(-deg, expand=True)
-                    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                    capture.rotate_saved(path, deg)
                     rotated = True
 
                 before = same_card(rows)
@@ -619,10 +616,7 @@ class CardOpsMixin:
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
-                with Image.open(path) as image:
-                    dpi = image.info.get("dpi")
-                    turned = image.rotate(-degrees, expand=True)
-                turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                capture.rotate_saved(path, degrees)
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)

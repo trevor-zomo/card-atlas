@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from card_grading import boundary
+from card_grading import boundary, scans
 
 # The border colour is not taken from the outermost part of the image: it holds the cut edge and
 # the shadow of the card
@@ -174,6 +174,9 @@ def scan_start_candidates(image: Image.Image) -> tuple[str, ...]:
     ``capture.NOTE_CUT_OFF``). Where the card went in crooked, the crop reaches past the scan there
     and is black; otherwise it is the side along which the least of the scanner's backing shows.
     """
+    if edge := scans.feed_edge(image):
+        return (edge,)
+
     def tied(scores: dict[str, float], first: str) -> tuple[str, ...]:
         return (first, *(s for s in scores if s != first and scores[s] == scores[first]))
 

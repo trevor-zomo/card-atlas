@@ -137,9 +137,10 @@ BACKING_STRIP_FRACTION = 0.02  # the backing colour is taken from strips this wi
 # How different from the backing (0-255) a pixel must be to count as card. Well below the difference
 # of a white card border (about 50) and above that of the shadow along the card's edges (about 25).
 BACKING_MIN_CONTRAST = 35
-# Outward surround margin (mm) preserved around cards extracted from light-backing feeder scans so
-# condition.py can see each non-cut-off edge and corner (0.35 mm ≈ 4 px @ 300 dpi, 8 px @ 600 dpi)
-EXTRACT_SURROUND_MM = 0.35
+# Keep enough real backing for the corner fit after interpolation and JPEG compression.
+# Half a millimetre is about 6 pixels at 300 dpi and 12 at 600 dpi.
+EXTRACT_SURROUND_MM = 0.5
+TRIMMED_SURROUND_MM = 0.35  # Already card-sized exports have less room to deskew.
 # Light backing threshold: feeder scans sit on a bright neutral/bluish backing, unlike dark flatbed covers
 FEEDER_BACKING_MIN = 100
 # A cut-off partial card must still cover at least this share of a standard card (or of the scan)
@@ -251,7 +252,15 @@ def _backing(scan: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
         return None
     strip = max(2, int(scan.shape[1] * BACKING_STRIP_FRACTION))
     sides = np.concatenate([scan[~padding_rows, :strip], scan[~padding_rows, -strip:]], axis=1)
-    return np.median(sides.reshape(-1, 3), axis=0), padding_rows
+    backing = np.median(sides.reshape(-1, 3), axis=0)
+    if padding_rows[-1] and backing.max() < PADDING_MIN_VALUE - 10:
+        # The first rows of white filler on an Epson JPEG can have compression
+        # noise across the card. Follow the transition at both outside strips
+        # backwards from the tail, where no card can cover the backing.
+        white = (scan[:, :strip].mean(axis=1).min(axis=1) >= PADDING_MIN_VALUE - 5) & (
+            scan[:, -strip:].mean(axis=1).min(axis=1) >= PADDING_MIN_VALUE - 5)
+        padding_rows |= np.logical_and.accumulate(white[::-1])[::-1]
+    return backing, padding_rows
 
 
 def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
@@ -273,8 +282,13 @@ def feeder_card_mask(scan: np.ndarray) -> np.ndarray:
 
     # fill the parts of the card that happen to have the backing's colour, and drop specks
     size = max(3, int(min(height, width) * 0.01)) | 1
+    # Closing at row zero otherwise fills a small real gap before a tilted
+    # corner and pushes the fitted rectangle several pixels outside the page.
+    radius = size // 2
+    padded = cv2.copyMakeBorder(mask, radius, radius, radius, radius, cv2.BORDER_CONSTANT)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
-    return cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel), cv2.MORPH_OPEN, kernel)
+    closed = cv2.morphologyEx(padded, cv2.MORPH_CLOSE, kernel)
+    return cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel)[radius:-radius, radius:-radius]
 
 
 def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None) -> bool:
@@ -290,7 +304,13 @@ def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None) -> bool:
     depth = max(2, round(CUT_OFF_DEPTH_MM / 25.4 * dpi))
     start = np.abs(scan[:depth].astype(np.int16) - found[0]).max(axis=2) > BACKING_MIN_CONTRAST
     card = start.all(axis=0)[columns[0]:columns[-1] + 1]
-    return card.sum() >= CUT_OFF_MIN_SHARE * card.size
+    if card.sum() >= CUT_OFF_MIN_SHARE * card.size:
+        return True
+    # A skewed tip can touch just a few percent of row zero. Require a
+    # continuous strip that reaches into the detected card, not isolated dirt.
+    span = max(3, round(0.5 * dpi / 25.4))
+    contact = card & (mask[min(depth - 1, len(mask) - 1), columns[0]:columns[-1] + 1] != 0)
+    return bool(len(contact) >= span and np.lib.stride_tricks.sliding_window_view(contact, span).all(axis=1).any())
 
 
 def _sleeve_card_mask(scan: np.ndarray) -> np.ndarray:
@@ -319,6 +339,16 @@ def _sleeve_card_mask(scan: np.ndarray) -> np.ndarray:
     return cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel), cv2.MORPH_OPEN, kernel)
 
 
+def _page_crop(scan, rectangle, margin, portrait):
+    card = Image.fromarray(scans.extract_card(scan, rectangle, margin=margin, portrait=False))
+    turn = portrait and card.width > card.height
+    if turn:
+        card = card.transpose(Image.Transpose.ROTATE_270)
+    if margin:
+        scans.mark_edge(card, "right" if turn else "top")
+    return card
+
+
 def _visible_part(scan: np.ndarray, mask: np.ndarray, dpi: float | None = None,
                   margin: int = 0, *, portrait: bool = True) -> Image.Image | None:
     """What a feeder page shows of its card (see ``feeder_card_mask``), straightened; None when that is nothing."""
@@ -331,7 +361,7 @@ def _visible_part(scan: np.ndarray, mask: np.ndarray, dpi: float | None = None,
                 if dpi else MIN_VISIBLE_SCAN_SHARE * scan.shape[0] * scan.shape[1])
     if area < min_area:
         return None
-    return Image.fromarray(scans.extract_card(scan, cv2.minAreaRect(largest), margin=margin, portrait=portrait))
+    return _page_crop(scan, cv2.minAreaRect(largest), margin, portrait)
 
 
 def is_cut_off(row: dict) -> bool:
@@ -363,7 +393,7 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
     if _is_one_card(image.width, image.height, dpi):
         # An already card-sized input can still be crooked. Preserve the
         # source and require a credible physical size after deskewing.
-        margin = max(3, round(EXTRACT_SURROUND_MM * (dpi or DEFAULT_RESOLUTION) / 25.4))
+        margin = max(3, round(TRIMMED_SURROUND_MM * (dpi or DEFAULT_RESOLUTION) / 25.4))
         plan = boundary.alignment(image, margin)
         if plan and _is_one_card(*plan.size, dpi):
             image = plan.apply(image)
@@ -383,7 +413,11 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
 
         def area(rectangle: tuple) -> float:
             return rectangle[1][0] * rectangle[1][1]
-        if not rectangles or (len(fed) == 1 and area(fed[0]) >= LARGER_CARD_FACTOR * area(rectangles[0])):
+        # On a light feeder even a small gap between the two fits matters.
+        # The generic threshold can stop at the print, leaving no clear
+        # backing at either side of a dark-bordered card after straightening.
+        factor = 1.0 if light_feeder else LARGER_CARD_FACTOR
+        if not rectangles or (len(fed) == 1 and area(fed[0]) >= factor * area(rectangles[0])):
             rectangles = fed
 
     # Sleeve-aware fallback: if a penny sleeve fused with the card (0 matches or oversized crop),
@@ -398,8 +432,13 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
             rectangles = sleeved
 
     cut_off = fed_mask is not None and _cut_off(scan, fed_mask, dpi)
+    if light_feeder and surround_margin and backing_info[0].min() < PADDING_MIN_VALUE:
+        # epsonds can append pure white rows after the physical scan. Never
+        # enlarge a crop into those artificial rows, even on a full-area pass.
+        stop = int(np.flatnonzero(~backing_info[1])[-1]) + 1
+        scan = scan[:stop]
     if len(rectangles) == 1:
-        return (Image.fromarray(scans.extract_card(scan, rectangles[0], margin=surround_margin, portrait=portrait)),
+        return (_page_crop(scan, rectangles[0], surround_margin, portrait),
                 NOTE_CUT_OFF if cut_off else "")
     if not rectangles:
         if cut_off:
@@ -922,14 +961,19 @@ def backs_first(margins: list[float | None]) -> list[bool]:
     return [margin is not None and (margin > 0 if abs(margin) >= SIDE_CLEAR_MARGIN else most) for margin in margins]
 
 
+def rotate_saved(path: Path, clockwise: int) -> Image.Image:
+    """Rotate an existing card JPEG after the caller has kept the original."""
+    with Image.open(path) as image:
+        dpi = image.info.get("dpi")
+        turned = scans.rotated_card(image, clockwise)
+    turned.save(path, quality=95, comment=turned.info.get("comment", b""), **({"dpi": dpi} if dpi else {}))
+    return turned
+
+
 def _turn_upside_down(library: Path, file: str) -> None:
     """Turn an image of the library by 180 degrees. The image as it was is kept (see ``keep_original``)."""
     keep_original(library, file)
-    path = library / file
-    with Image.open(path) as image:
-        dpi = image.info.get("dpi")
-        turned = image.rotate(180)
-    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+    rotate_saved(library / file, 180)
 
 
 def swap_sides(library: Path, row: dict) -> None:
@@ -1107,7 +1151,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
 
     Returns the file, a note on the scan, its resolution, how much the card looks like a front
-    (see ``picture_score``) and the card's size (see ``size_of``). For a page that cannot be read
+    (see ``picture_score``), size and recorded feed edge. For a page that cannot be read
     the file is None, and in place of the resolution stands the page.
 
     The cards are kept in files, not in memory: a load of two hundred cards at 600 dpi is
@@ -1123,10 +1167,10 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                 image.info["dpi"] = (dpi, dpi)
             card, note = isolate_card(image, portrait=portrait)
     except (OSError, ValueError, Image.DecompressionBombError) as error:
-        return None, f"the scan could not be read ({error})", source, None, ""
+        return None, f"the scan could not be read ({error})", source, None, "", ""
     score, size = picture_score(card), size_of(card, dpi)
     card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
-    return kept, note, dpi, score, size
+    return kept, note, dpi, score, size, scans.feed_edge(card)
 
 
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
@@ -1198,16 +1242,19 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 if scanned is None:
                     notes.append(f"no {side} image")
                     continue
-                kept, note, dpi, _, size = scanned
+                kept, note, dpi, _, size, edge = scanned
                 if kept is None:   # ``dpi`` is the page here
                     notes.append(f"{side}: {note}")
                     _keep_page(library, dpi, f"{card_id}_{side}")
                     continue
                 file_name = f"{card_id}_{side}.jpg"
                 with Image.open(kept) as card:
+                    if edge:
+                        scans.mark_edge(card, edge)
                     if side in turned_sides and (not note or note == NOTE_CUT_OFF):
-                        card = card.rotate(180)
-                    card.save(image_dir / file_name, quality=95, **({"dpi": (dpi, dpi)} if dpi else {}))
+                        card = scans.rotated_card(card, 180)
+                    card.save(image_dir / file_name, quality=95, comment=card.info.get("comment", b""),
+                              **({"dpi": (dpi, dpi)} if dpi else {}))
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 if dpi and not row["dpi"]:
                     row["dpi"] = round(dpi)
