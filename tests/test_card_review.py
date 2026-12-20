@@ -2,6 +2,7 @@
 
 import copy
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +15,30 @@ def report(**changes):
                corners_seen="4", back_corners_seen="4", centering_worst="56", condition_grade="8",
                feed_edge_ceilings="[]", price_ungraded="10.00", price_psa8="100.00", price_psa9="125.00")
     return app_cards.card_view(row | changes)["review_summary"]
+
+
+def test_each_card_view_reuses_one_outlook_and_refreshes_after_edits():
+    row = dict(card_id="one", card_code="CODE", own_grade="7", ai_grade="9", dpi="300",
+               price_ungraded="2", price_psa6="90", price_psa8="125", price_psa9="200")
+    with (patch.object(prices, "judged_grade", wraps=prices.judged_grade) as judged,
+          patch.object(prices, "long_shot", wraps=prices.long_shot) as shot):
+        view = app_cards.card_view(row)
+        assert judged.call_count == shot.call_count == 1
+    assert view["judged_grade"] == "6" and view["grading_gain"] == "63.00"
+    assert view["long_grade"] == "8" and view["long_gain"] == "98.00"
+    assert "PSA 6" in view["set_aside"] and view["closer_look"]
+    assert [(r["grade"], r["mark"]) for r in view["ladder"] if r["mark"]] == [("6", "judged"), ("8", "long")]
+    assert view["review_summary"]["comparison"]["price"] is None  # no exact 7 price
+
+    row.update(own_grade="8", price_psa8="103")
+    edited = app_cards.card_view(row, app_cards.DEFAULT_SETTINGS | {"fee": 35})
+    assert edited["judged_grade"] == "8" and edited["grading_gain"] == "66.00"
+    assert edited["review_summary"]["comparison"]["gain"] == 6600
+    assert "PSA 8" in edited["set_aside"] and "PSA 6" not in edited["set_aside"]
+    row.update(miscut="review")
+    held = app_cards.card_view(row)
+    assert not held["judged_grade"] and not held["long_grade"] and not held["closer_look"]
+    assert held["review_summary"]["comparison"] is None
 
 
 def test_owner_model_and_ceiling_are_distinct_and_the_range_is_from_probabilities_only():

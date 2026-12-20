@@ -362,8 +362,8 @@ class CardOpsMixin:
             if (row.get(TRIAGE_COLUMN) or "") != "submit":
                 continue
             scanned = prices.scan_grade(row)
-            judged = prices.judged_grade(row)
-            gain = prices.grading_gain(row, fee)
+            outlook = prices.GradingOutlook(row, fee)
+            judged, gain = outlook.judged, outlook.gain
             writer.writerow({
                 "card_id": row.get("card_id", ""),
                 "batch": row.get("batch", ""),

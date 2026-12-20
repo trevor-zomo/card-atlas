@@ -306,8 +306,8 @@ def display_grades(row: dict) -> list[int]:
 def best_grade(row: dict) -> tuple[int, float] | None:
     """The highest grade that a card (or an entry of the guide) has a price for, and that price."""
     for grade, column in GRADED_FIELDS.items():
-        if _price(row, column) > 0:
-            return grade, _price(row, column)
+        if (amount := _price(row, column)) > 0:
+            return grade, amount
     return None
 
 
@@ -404,13 +404,11 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     """
     if miscut.held(row):
         return None
-    explicit = own_grade(row)
-    if explicit is None:
-        explicit = ai_grade(row)
+    explicit = own_grade(row) or ai_grade(row)
     reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
     for grade, column in GRADED_FIELDS.items():
-        if grade <= reachable and _price(row, column) > 0:
-            return grade, _price(row, column)
+        if grade <= reachable and (amount := _price(row, column)) > 0:
+            return grade, amount
     return None
 
 
@@ -423,99 +421,107 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     """
     if miscut.held(row):
         return None
-    explicit = own_grade(row)
-    if explicit is None:
-        explicit = ai_grade(row)
+    explicit = own_grade(row) or ai_grade(row)
     if explicit is not None:
         next_grade = explicit + 1
         column = GRADED_FIELDS.get(next_grade)
-        if column and _price(row, column) > 0:
-            return next_grade, _price(row, column)
+        if column and (amount := _price(row, column)) > 0:
+            return next_grade, amount
         return None
-    allowed = ruled_out_above(row)
-    for grade in sorted(GRADED_FIELDS):
-        if max_judged_grade(row) < grade <= allowed and _price(row, GRADED_FIELDS[grade]) > 0:
-            return grade, _price(row, GRADED_FIELDS[grade])
+    highest, allowed = max_judged_grade(row), ruled_out_above(row)
+    for grade in range(highest + 1, allowed + 1):
+        if (amount := _price(row, GRADED_FIELDS[grade])) > 0:
+            return grade, amount
     return None
 
 
+def _gain(quote: tuple[int, float] | None, raw: float, fee: float) -> float | None:
+    return None if quote is None else quote[1] - raw - fee
+
+
+class GradingOutlook:
+    """Share the same prices and gains across one card view. Discard after any edit.
+
+    These estimates support the collection's price ladder and set-aside alerts.
+    The exact-grade comparison in card_review never falls back to a lower grade.
+    """
+
+    def __init__(self, row: dict, fee: float):
+        self.row = row
+        self.fee = fee
+        self.raw = _price(row, "price_ungraded")
+        self.worth = _price(row, "value") or self.raw
+        self.judged = judged_grade(row)
+        self.shot = long_shot(row)
+        self.gain = _gain(self.judged, self.raw, fee)
+        self.long_gain = _gain(self.shot, self.raw, fee)
+
+    def note(self) -> str:
+        """Explain a missing estimate when a card has prices."""
+        row = self.row
+        if miscut.held(row):
+            return miscut.PRICE_NOTE
+        if self.judged is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
+            return ""
+        if best_grade(row) is None:
+            return "the guide has only an ungraded price for this card"
+        if (own := own_grade(row)) is not None:
+            return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
+        if (ai := ai_grade(row)) is not None:
+            return f"the AI grade is PSA {ai}, and the guide has no price for that grade or a lower one"
+        highest, allowed = max_judged_grade(row), ruled_out_above(row)
+        if allowed < highest and any(_price(row, GRADED_FIELDS[g]) > 0 for g in range(1, highest + 1)):
+            return f"its scans allow a PSA {allowed} at most, and the guide has no price for that grade or a lower one"
+        if highest == MAX_JUDGED_GRADE_OLDER:
+            return f"the guide has no PSA {highest} price, the grade a card of before {OLDER_BEFORE_YEAR} is judged by"
+        return f"the guide has no PSA {highest} price, the highest grade that a card is judged by"
+
+    def set_aside(self, min_gain: float, keep_value: float) -> list[str]:
+        """Explain the reasons to separate this copy from the rest of its box."""
+        row = self.row
+        reasons = []
+        if miscut.held(row):
+            reasons.append("possible miscut, check both faces" if row["miscut"] == miscut.REVIEW
+                           else "marked as a miscut")
+        worth = self.worth
+        if worth >= keep_value > 0:
+            reasons.append(f"sells for about ${worth:,.0f} as it is")
+        gain = self.gain
+        if self.judged and gain is not None and gain >= min_gain:
+            graded = primary_grade(row) is not None
+            reasons.append(("could be " if not graded else "")
+                           + f"worth grading: about ${gain:,.0f} after the fee as a PSA {self.judged[0]}"
+                           + (", but its scan says nothing of its condition" if not graded else ""))
+        dearest = _price(row, "price_dearest")
+        if dearest >= keep_value > 0 and dearest > worth:
+            reasons.append(f"a variation of this card sells for ${dearest:,.0f}: see which one it is")
+        alerts = [part for part in (row.get("alert") or "").split("; ") if part]
+        named = [part for part in alerts if part != STARTER_REASON]
+        if named:
+            reasons.append("on the watchlist: " + "; ".join(named))
+        elif alerts and not row.get("price_product"):
+            reasons.append("a well-known player, and the price guide has no price for this card")
+        return reasons
+
+
 def grading_gain(row: dict, fee: float) -> float | None:
-    """What grading a card earns when it comes back in the grade that it is judged by (see ``judged_grade``).
-
-    That is its price in that grade, less the ungraded price and the fee. ``None`` when the card
-    has no price for such a grade. A card without an ungraded price counts as worth nothing
-    ungraded, so its gain is too high by what it sells for as it is.
-    """
-    judged = judged_grade(row)
-    return None if judged is None else judged[1] - _price(row, "price_ungraded") - fee
-
-
-def grading_note(row: dict) -> str:
-    """Why nothing is said of what grading a card earns, although the card has prices. Empty otherwise.
-
-    That is a card without a price in the grade that it is judged by, nor in a lower one (see
-    ``judged_grade``): the guide gives a card of before 1980 a grade 9 price only, say.
-    """
-    if miscut.held(row):
-        return miscut.PRICE_NOTE
-    if judged_grade(row) is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
-        return ""
-    if best_grade(row) is None:
-        return "the guide has only an ungraded price for this card"
-    if (own := own_grade(row)) is not None:
-        return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
-    if (ai := ai_grade(row)) is not None:
-        return f"the AI grade is PSA {ai}, and the guide has no price for that grade or a lower one"
-    highest, allowed = max_judged_grade(row), ruled_out_above(row)
-    if allowed < highest and any(_price(row, GRADED_FIELDS[grade]) > 0 for grade in GRADED_FIELDS if grade <= highest):
-        return f"its scans allow a PSA {allowed} at most, and the guide has no price for that grade or a lower one"
-    if highest == MAX_JUDGED_GRADE_OLDER:
-        return f"the guide has no PSA {highest} price, the grade a card of before {OLDER_BEFORE_YEAR} is judged by"
-    return f"the guide has no PSA {highest} price, the highest grade that a card is judged by"
+    """Estimated gain at the judged grade. A missing raw quote counts as zero here."""
+    return _gain(judged_grade(row), _price(row, "price_ungraded"), fee)
 
 
 def long_shot_gain(row: dict, fee: float) -> float | None:
-    """What grading a card earns if it comes back in a higher grade than it is judged by (see ``long_shot``).
+    """What grading could earn at the higher grade returned by long_shot."""
+    return _gain(long_shot(row), _price(row, "price_ungraded"), fee)
 
-    ``None`` when it has no price for such a grade or its centring rules it out. The centring of
-    the front is all that a scan says about such a grade: a card that is centred well enough may
-    reach it, and few do.
-    """
-    shot = long_shot(row)
-    return None if shot is None else shot[1] - _price(row, "price_ungraded") - fee
+
+def grading_note(row: dict) -> str:
+    """Explain why a price is missing at or below the judged grade."""
+    return GradingOutlook(row, fee=0).note()
 
 
 def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep_value: float = 5.0) -> list[str]:
-    """Why a card is one to keep apart from the commons of its box; empty when it is not.
-
-    - it sells for ``keep_value`` or more as it is (what you gave as its value goes before the guide's price)
-    - grading it would earn ``min_gain`` or more in a grade that it can reach (see ``grading_gain``)
-    - a variation of it sells for ``keep_value`` or more: a scan does not tell which variation it is
-    - a rule of the watchlist names it; or it is of a well-known player, and nothing is known of its price
-
-    What a card would earn as a PSA 10 is no reason: that is a long shot for any card.
-    """
-    reasons = []
-    if miscut.held(row):
-        reasons.append("possible miscut, check both faces" if row["miscut"] == miscut.REVIEW else "marked as a miscut")
-    worth = _price(row, "value") or _price(row, "price_ungraded")
-    if worth >= keep_value > 0:
-        reasons.append(f"sells for about ${worth:,.0f} as it is")
-    gain = grading_gain(row, fee)
-    if gain is not None and gain >= min_gain:
-        graded = primary_grade(row) is not None
-        reasons.append(("could be " if not graded else "")
-                       + f"worth grading: about ${gain:,.0f} after the fee as a PSA {judged_grade(row)[0]}"
-                       + (", but its scan says nothing of its condition" if not graded else ""))
-    if _price(row, "price_dearest") >= keep_value > 0 and _price(row, "price_dearest") > worth:
-        reasons.append(f"a variation of this card sells for ${_price(row, 'price_dearest'):,.0f}: see which one it is")
-    alerts = [part for part in (row.get("alert") or "").split("; ") if part]
-    named = [part for part in alerts if part != STARTER_REASON]
-    if named:
-        reasons.append("on the watchlist: " + "; ".join(named))
-    elif alerts and not row.get("price_product"):
-        reasons.append("a well-known player, and the price guide has no price for this card")
-    return reasons
+    """Use the current value, judged gain, variations and watchlist. A long shot alone never qualifies."""
+    return GradingOutlook(row, fee).set_aside(min_gain, keep_value)
 
 
 def price_row(row: dict, library: Path, redo: bool = False) -> bool:

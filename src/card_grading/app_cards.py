@@ -94,16 +94,20 @@ def ladder(row: dict, fee: float) -> list[dict]:
     ``prices.judged_grade`` and ``prices.long_shot``); ``ruled_out`` marks a grade that what was
     measured on its scans does not allow.
     """
-    judged, shot, allowed = prices.judged_grade(row), prices.long_shot(row), prices.ruled_out_above(row)
-    has_direct_grade = prices.own_grade(row) is not None or prices.ai_grade(row) is not None
-    ungraded = prices._price(row, "price_ungraded")
+    return _ladder(prices.GradingOutlook(row, fee))
+
+
+def _ladder(outlook: prices.GradingOutlook) -> list[dict]:
+    row, ungraded, fee = outlook.row, outlook.raw, outlook.fee
+    judged, shot = outlook.judged, outlook.shot
+    allowed = 10 if prices.own_grade(row) or prices.ai_grade(row) else prices.ruled_out_above(row)
     rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
     for grade in prices.display_grades(row):
         price = prices._price(row, prices.GRADED_FIELDS[grade])
         mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
         rungs.append({"grade": str(grade), "price": money(price or None),
                       "net": money(price - ungraded - fee) if price else "", "mark": mark,
-                      "ruled_out": False if has_direct_grade else grade > allowed})
+                      "ruled_out": grade > allowed})
     return rungs
 
 
@@ -140,11 +144,14 @@ def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
     off the list once its scans show all four corners at such a resolution, or rule the grade
     out so that grading no longer pays. A rescan is no card of its own, and is never on it.
     """
+    return _closer_look(prices.GradingOutlook(row, settings["fee"]), settings["min_gain"], finest_dpi)
+
+
+def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: float) -> str:
+    row = outlook.row
     if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
         return ""
-    fee, min_gain = settings["fee"], settings["min_gain"]
-    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
-    if not any(earned is not None and earned >= min_gain for earned in (gain, long_gain)):
+    if not any(earned is not None and earned >= min_gain for earned in (outlook.gain, outlook.long_gain)):
         return ""
     seen = (row.get("corners_seen") or "").strip()
     reasons = []
@@ -189,25 +196,26 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
-    view["worth"] = money(worth(row) or None)
-    judged, centring = prices.judged_grade(row), prices.centring_grade(row)
+    outlook = prices.GradingOutlook(row, fee)
+    view["worth"] = money(outlook.worth or None)
+    judged, centring = outlook.judged, prices.centring_grade(row)
     view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
     view["centring_grade"] = "" if centring is None else str(centring)
     # the highest grade that nothing seen on the scans rules out: by the centring, the corners and the border
     scanned = prices.scan_grade(row)
     view["scan_grade"] = "" if scanned is None else str(scanned)
-    shot = prices.long_shot(row)
+    shot = outlook.shot
     view["long_grade"], view["long_price"] = (str(shot[0]), f"{shot[1]:.2f}") if shot else ("", "")
     # what grading earns in the grade that the card is judged by, and in the higher one that it may reach
-    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    gain, long_gain = outlook.gain, outlook.long_gain
     view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
     view["worth_grading"] = gain is not None and gain >= min_gain
     view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
-    view["grading_note"] = prices.grading_note(row)
-    view["ladder"] = ladder(row, fee)
-    view["set_aside"] = "; ".join(set_aside(row, effective_settings))
+    view["grading_note"] = outlook.note()
+    view["ladder"] = _ladder(outlook)
+    view["set_aside"] = "; ".join(outlook.set_aside(min_gain, effective_settings["keep_value"]))
     dpi = (finest or {}).get(row.get("card_id"), _dpi(row))
-    view["closer_look"] = closer_look(row, effective_settings, dpi)
+    view["closer_look"] = _closer_look(outlook, min_gain, dpi)
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
     # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
     view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
