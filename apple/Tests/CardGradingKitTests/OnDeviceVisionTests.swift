@@ -58,6 +58,18 @@ struct OnDeviceVisionTests {
         #expect(parsed.player == "REGGIE JACKSON")
     }
 
+    @Test("A draft selection and a word in the biography are not the number or publisher")
+    func biographyAndImprint() {
+        let biography = ["Drafted: Colts #2-1973", "One of his finest games in 1974"]
+        let parsed = OnDeviceVisionEngine.parseCardText(lines: ["53"] + biography + ["© 1976, TOPPS"])
+        #expect(parsed.cardNumber == "53")
+        #expect(parsed.brand == "TOPPS")
+        #expect(parsed.year == "1976")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: biography).cardNumber.isEmpty)
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["500", "Vikings #3-1961"]).cardNumber == "500")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["TOPPS CHROME", "© 2001 TOPPS"]).brand == "TOPPS CHROME")
+    }
+
     @Test("Recognizes modern brands (Bowman, Donruss, Panini, Prizm, Score, Leaf)")
     func recognizesKnownBrands() {
         let samples: [(lines: [String], expectedBrand: String, expectedNum: String)] = [

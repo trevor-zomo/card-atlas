@@ -267,6 +267,106 @@ struct OnDeviceCardReaderTests {
         #expect(reading.identifyNote.contains("not in set lists"))
     }
 
+    @Test("A repeated player heading beats draft picks, team names and another sport's checklist")
+    func numberedPlayerHeading() {
+        let otherSport = GuideMatcher(guide: OfflineGuide(version: "football-control", sets: [
+            GuideSet(year: "1976", brand: "Topps", cards: [
+                GuideCard(number: "46", player: "DODGERS TEAM"),
+                GuideCard(number: "392", player: "CHECKLIST 265-396"),
+                GuideCard(number: "500", player: "ANOTHER PLAYER")
+            ])
+        ]))
+        let cases = [
+            ("FRAN TARKENTON", "QUARTERBACK", "MINNESOTA VIKINGS", "500", "•OB", "Vikings #3-1961"),
+            ("NEIL CLABO", "PUNTER", "MINNESOTA VIKINGS", "46", " • P", "Vikings #10-1975"),
+            ("LLOYD MUMPHORD", "CORNERBACK", "BALTIMORE COLTS", "392", " - CB", "Dolphins #16-1969"),
+            ("MIKE BARNES", "DEFENSIVE TACKLE", "BALTIMORE COLTS", "53", " • DT", "Colts #2-1973"),
+            ("HOWARD STEVENS", "RUNNING BACK", "BALTIMORE COLTS", "288", " RB", "Saints #16-1973")
+        ]
+        for (player, position, team, number, suffix, draft) in cases {
+            let front = SideOCRResult(lines: [ReadLine(position), ReadLine(player)], rotationDegreesCW: 180)
+            let back = SideOCRResult(lines: [
+                ReadLine(number, x: 0.06, y: 0.07, width: 0.06, height: 0.05), ReadLine(team),
+                ReadLine(player + suffix, x: 0.2, y: 0.14, width: 0.35, height: 0.06),
+                ReadLine("Drafted: " + draft), ReadLine("One of the finest young players"), ReadLine("© 1976, TOPPS")
+            ], rotationDegreesCW: 90)
+            for guide in [otherSport, nil] {
+                let result = OnDeviceCardReader.interpret(front: front, back: back, matcher: guide)
+                #expect(result.confidence == .ocrOnly && result.isIdentifiable)
+                #expect(result.player == player && result.cardNumber == number)
+                #expect(result.year == "1976" && result.brand == "TOPPS")
+                #expect(result.team == team.split(separator: " ").last?.capitalized)
+                #expect(result.evidence?.number == number && result.evidence?.front == player)
+                #expect(result.evidence?.back == player && result.evidence?.sure == false)
+                #expect(result.frontRotationCW == 180 && result.backRotationCW == 90)
+                #expect(result.suggestions.isEmpty)
+            }
+        }
+    }
+
+    @Test("An unrelated numbered back outside the cached checklists needs pair review")
+    func unrelatedPlayerHeading() {
+        let front = SideOCRResult(lines: [ReadLine("QUARTERBACK"), ReadLine("BERT JONES")])
+        let back = SideOCRResult(lines: [ReadLine("500"), ReadLine("MINNESOTA VIKINGS"),
+            ReadLine("FRAN TARKENTON • QB"), ReadLine("Drafted: Vikings #3-1961"), ReadLine("© 1976, TOPPS")])
+        let result = OnDeviceCardReader.interpret(front: front, back: back, matcher: nil)
+        #expect(!result.isIdentifiable && result.confidence == .unreadable)
+        #expect(result.evidence?.front == "BERT JONES" && result.evidence?.back == "FRAN TARKENTON")
+        #expect(result.identifyNote.contains("pair"))
+    }
+
+    @Test("Small labels need consistent readings and may never shorten a printed number")
+    func smallPrintAgreement() {
+        let front = SideOCRResult(lines: [ReadLine("1975 AFC"), ReadLine("DEFENSIVE END"), ReadLine("JOHN DUTTON")])
+        func scan(_ number: String, _ details: [String], _ imprints: [String]) -> DeviceCardReading {
+            let back = SideOCRResult(lines: [
+                ReadLine(number, x: 0.06, y: 0.07, width: 0.04, height: 0.05),
+                ReadLine("BALTIMORE COLTS"), ReadLine("JOHN DUTTON-DE"),
+                ReadLine("Drafted: Colts #1-1974"),
+                ReadLine("© 1978, TOPPS", x: 0.76, y: 0.81, width: 0.16, height: 0.04)
+            ])
+            var reading = OnDeviceCardReader.interpret(front: front, back: back, matcher: nil)
+            OnDeviceCardReader.checkSmallPrint(&reading, front: front, back: back) { isFront, region, scale, gray in
+                #expect(!isFront)
+                if region.minY > 0.5 {
+                    #expect(gray)
+                    return [imprints[scale == 3 ? 0 : 1]]
+                }
+                #expect(!gray && number.count < 3)
+                return [details[scale == 1 ? 0 : 1]]
+            }
+            return reading
+        }
+        let imprints = ["© 1976, TOPPS", "* © 1976. TOPPS"]
+        let fixed = scan("13", ["130", "130"], imprints)
+        #expect(fixed.year == "1976" && fixed.cardNumber == "130" && fixed.evidence?.number == "130")
+        #expect(fixed.confidence == .ocrOnly && fixed.evidence?.sure == false)
+        let disputed = scan("13", ["130", "139"], ["© 1976, TOPPS", "1978 TOPPS"])
+        #expect(disputed.year == "1978" && disputed.cardNumber == "13")
+        #expect(scan("13", ["93", "93"], imprints).cardNumber == "13")
+        #expect(scan("13", ["1", "1"], imprints).cardNumber == "13")
+        #expect(scan("130", [], ["© 1976, FLEER", "© 1976, FLEER"]).year == "1978")
+        #expect(scan("130", [], ["", ""]).cardNumber == "130")
+    }
+
+    @Test("A close spelling still needs independent support to save both faces as a match")
+    func closeSpellingNeedsConfirmation() {
+        let front = SideOCRResult(lines: [
+            ReadLine("CENTER"), ReadLine("MICK TINGELHOF", x: 0.52, y: 0.93, width: 0.4, height: 0.045)
+        ])
+        let back = SideOCRResult(lines: [ReadLine("441"), ReadLine("MINNESOTA VIKINGS"),
+                                        ReadLine("MICK TINGELHOFF • C"), ReadLine("© 1976, TOPPS")])
+        for text in ["MICK TINGELHOFF", "MICK TINGELHOF", ""] {
+            var reading = OnDeviceCardReader.interpret(front: front, back: back, matcher: nil)
+            OnDeviceCardReader.checkSmallPrint(&reading, front: front, back: back) { isFront, _, _, _ in
+                #expect(isFront)
+                return [text]
+            }
+            #expect(reading.isIdentifiable == (text == "MICK TINGELHOFF"))
+            #expect((reading.evidence?.front == reading.evidence?.back) == reading.isIdentifiable)
+        }
+    }
+
     @Test("Returns unreadable when required fields cannot be read, leaving the card for the server")
     func unreadableLeavesCardUntouched() {
         let reading = OnDeviceCardReader.interpret(

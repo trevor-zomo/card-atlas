@@ -568,6 +568,8 @@ public actor OnDeviceVisionEngine {
         "SECOND BASEMAN", "THIRD BASEMAN", "LEFT FIELD", "CENTER FIELD", "RIGHT FIELD",
         "DESIGNATED HITTER", "MANAGER", "COACH", "QUARTERBACK", "RUNNING BACK",
         "WIDE RECEIVER", "TIGHT END", "LINEBACKER", "GUARD", "FORWARD", "CENTER",
+        "DEFENSIVE END", "DEFENSIVE TACKLE", "CORNERBACK", "SAFETY", "PUNTER", "TACKLE",
+        "OFFENSIVE TACKLE", "OFFENSIVE GUARD", "KICKER", "PLACEKICKER", "FULLBACK",
         "POINT GUARD", "SHOOTING GUARD", "SMALL FORWARD", "POWER FORWARD",
         "P", "C", "1B", "2B", "3B", "SS", "OF", "LF", "CF", "RF", "DH", "IF",
         "QB", "RB", "WR", "TE", "PG", "SG", "SF", "PF",
@@ -581,6 +583,7 @@ public actor OnDeviceVisionEngine {
         "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
         "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT", "PISTONS",
         "COWBOYS", "49ERS", "PACKERS", "STEELERS", "PATRIOTS", "CHIEFS", "BEARS", "BILLS",
+        "COLTS", "VIKINGS",
     ]
 
     private static let boilerplateKeywords: Set<String> = [
@@ -605,17 +608,25 @@ public actor OnDeviceVisionEngine {
             return ("", "", "", "")
         }
 
-        // 1. Brand extraction
+        // 1. A publisher imprint outweighs a brand word in a biography
+        // (for example, "one of his finest games").
         var detectedBrand = ""
+        var brandPriority = 0
         for line in cleanedLines {
             let upper = line.uppercased()
             for (pattern, canonical) in knownBrands {
                 if containsWholePhrase(pattern, in: upper) {
-                    detectedBrand = canonical
+                    let imprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("CHEWING GUM")
+                    let title = upper == pattern || (upper.count <= 28 && !extractYears(from: upper).isEmpty)
+                    let priority = imprint ? 3 : title ? 2 : 1
+                    if priority > brandPriority && !detectedBrand.hasPrefix(canonical + " ") {
+                        detectedBrand = canonical
+                        brandPriority = priority
+                    }
                     break
                 }
             }
-            if !detectedBrand.isEmpty { break }
+            if brandPriority == 3 { break }
         }
 
         // 2. Year extraction (1950...2030), prioritizing copyright / brand-adjacent lines over stat rows or birthdates
@@ -627,16 +638,16 @@ public actor OnDeviceVisionEngine {
             let years = extractYears(from: upper)
             guard !years.isEmpty else { continue }
 
-            let isCopyrightOrBrand = upper.contains("©")
-                || upper.contains("COPYRIGHT")
-                || upper.contains("PRINTED")
-                || knownBrands.contains(where: { containsWholePhrase($0.pattern, in: upper) })
+            let isImprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("PRINTED")
+            let namesMaker = !detectedBrand.isEmpty && containsWholePhrase(detectedBrand, in: upper)
             let isBioLine = upper.contains("BORN") || upper.contains("HT:") || upper.contains("WT:") || upper.contains("DRAFTED")
             let isStatRow = upper.split(separator: " ").count >= 4
                 && upper.range(of: #"\.\d{3}"#, options: .regularExpression) != nil
 
             let priority: Int
-            if isCopyrightOrBrand {
+            if isImprint {
+                priority = 4
+            } else if namesMaker {
                 priority = 3
             } else if !isBioLine && !isStatRow && upper.count <= 24 {
                 priority = 2
@@ -1191,6 +1202,10 @@ public actor OnDeviceVisionEngine {
     }
 
     private static func extractExplicitCardNumber(from upper: String) -> String? {
+        // The draft round and year often read as “Drafted: Vikings #3-1961”.
+        if upper.contains("DRAFTED") || upper.range(
+            of: #"#\s*\d+\s*[-–—]\s*(?:19|20)\d{2}\b"#, options: .regularExpression
+        ) != nil { return nil }
         let pattern = #"(?:#|(?<![A-Z])NO\.?)\s*([A-Z]{0,3}-?\d{1,4}[A-Z]?)(?![A-Z0-9])"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)

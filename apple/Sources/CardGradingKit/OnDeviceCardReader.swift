@@ -264,7 +264,7 @@ public enum OnDeviceCardReader {
             likeness = await engine.setLikeness(for: uprightFront, cards: cards)
         }
 
-        return interpret(
+        var reading = interpret(
             front: frontOut.result,
             back: backOut.result,
             likeness: likeness,
@@ -272,6 +272,83 @@ public enum OnDeviceCardReader {
             ownedSets: ownedSets,
             deviceName: deviceName
         )
+        if reading.confidence == .ocrOnly, let image = backOut.uprightImage {
+            checkSmallPrint(&reading, front: frontOut.result, back: backOut.result) { isFront, region, scale, gray in
+                guard let source = isFront ? frontOut.uprightImage : image else { return [] }
+                return readDetail(source, region: region, scale: scale, gray: gray)
+            }
+        }
+        return reading
+    }
+
+    /// Re-read a small label from the original upright scan. The temporary
+    /// enlargement is for recognition only and never changes either scan.
+    private static func readDetail(_ source: CGImage, region: CGRect, scale: Int, gray: Bool) -> [String] {
+        let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
+        let rect = region.applying(CGAffineTransform(scaleX: bounds.width, y: bounds.height))
+            .integral.intersection(bounds)
+        guard !rect.isEmpty, let crop = source.cropping(to: rect) else { return [] }
+        var image = crop
+        if scale > 1 {
+            let w = crop.width * scale, h = crop.height * scale
+            guard max(w, h) <= 2400,
+                  let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: gray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: gray ? 0 : CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+            context.interpolationQuality = .high
+            context.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+            guard let scaled = context.makeImage() else { return [] }
+            image = scaled
+        }
+        return readLines(from: recognizeAccurateText(in: image, orientation: .up)).map(\.text)
+    }
+
+    /// Only check an unlisted player with a numbered heading on the back.
+    /// A small crop sometimes drops digits, so never shorten the page reading.
+    static func checkSmallPrint(_ reading: inout DeviceCardReading, front: SideOCRResult, back: SideOCRResult,
+                                read: (Bool, CGRect, Int, Bool) -> [String]) {
+        guard reading.confidence == .ocrOnly, let proof = reading.evidence,
+              let heading = playerHeading(back: back.lines, frontName: proof.front),
+              heading.name == reading.player, heading.number == reading.cardNumber else { return }
+        if heading.number.count < 3, let tag = back.lines.prefix(3).first(where: {
+            $0.text == heading.number && $0.width > 0 && $0.x < 0.25 && $0.y < 0.2
+        }) {
+            let region = CGRect(x: 0, y: 0, width: tag.x + max(tag.width, 0.09) + 0.035,
+                                height: tag.y + tag.height + 0.06)
+            let numbers = read(false, region, 1, false).compactMap(GuideMatcher.loneNumber)
+            if numbers.count == 1, let full = numbers.first, full.count == heading.number.count + 1,
+               full.hasPrefix(heading.number), read(false, region, 2, false).compactMap(GuideMatcher.loneNumber) == numbers {
+                reading.cardNumber = full
+                reading.evidence?.number = full
+            }
+        }
+        // A prior season can point to a misread copyright digit. Never
+        // derive the issue year from the season or the rest of the stack.
+        let seasons = front.lines.flatMap { GuideMatcher.years(in: $0.text) }
+        if let year = Int(reading.year), !seasons.isEmpty, !seasons.contains(year - 1),
+           let imprint = back.lines.first(where: {
+               $0.y > 0.5 && $0.width > 0 && $0.text.contains(reading.year)
+                   && $0.text.uppercased().contains(reading.brand.uppercased())
+           }) {
+            let region = CGRect(x: imprint.x - 0.035, y: imprint.y - 0.04,
+                                width: imprint.width + 0.07, height: imprint.height + 0.12)
+            let a = OnDeviceVisionEngine.parseCardText(lines: read(false, region, 3, true))
+            if a.brand == reading.brand, let corrected = Int(a.year), seasons.contains(corrected - 1) {
+                let b = OnDeviceVisionEngine.parseCardText(lines: read(false, region.insetBy(dx: -0.02, dy: -0.01), 2, true))
+                if a.brand == b.brand && a.year == b.year { reading.year = a.year }
+            }
+        }
+        if proof.front != proof.back, let name = front.lines.first(where: { $0.text == proof.front && $0.width > 0 }) {
+            let region = CGRect(x: name.x, y: name.y, width: name.width, height: name.height)
+                .insetBy(dx: -0.045, dy: -0.02)
+            if read(true, region, 2, false).contains(where: { GuideMatcher.words($0) == GuideMatcher.words(proof.back) }) {
+                reading.evidence?.front = proof.back
+            } else {
+                reading.confidence = .unreadable
+                reading.identifyNote = "The player names differ. Check the spelling on both faces."
+                reading.evidence?.warning = reading.identifyNote
+            }
+        }
     }
 
     /// Pure deterministic interpretation of OCR lines + set-likeness into a `DeviceCardReading`.
@@ -292,6 +369,17 @@ public enum OnDeviceCardReader {
         let allTexts = frontTexts + backTexts
         let team = extractTeam(from: frontTexts, backLines: backTexts)
         let position = extractPosition(from: frontTexts + backTexts)
+        let frontParsed = OnDeviceVisionEngine.parseCardText(lines: frontTexts)
+        let heading = playerHeading(back: back.lines, frontName: frontParsed.player)
+        if let heading, !sameName(heading.name, frontParsed.player) {
+            let note = "Different names appear on the two faces. Check the scan pair."
+            var reading = DeviceCardReading(confidence: .unreadable, cardNumber: heading.number,
+                identifyNote: note, readBy: deviceName, frontRotationCW: front.rotationDegreesCW,
+                backRotationCW: back.rotationDegreesCW)
+            reading.evidence = FaceEvidence(front: frontParsed.player, back: heading.name,
+                                            number: heading.number, warning: note)
+            return reading
+        }
 
         // Tier 1: Set-checklist matching via GuideMatcher (strongest signal when set lists are cached)
         var guideMatch: GuideMatch?
@@ -322,7 +410,14 @@ public enum OnDeviceCardReader {
                 reading.evidence = proof
                 return reading
             }
-            if let top = matched.candidates.first, matched.confidence == .sure || matched.confidence == .likely {
+            // Baseball and football issues can share maker, year and number.
+            // When both sides name a player, a team or checklist at that
+            // number in another set is not evidence of the player's identity.
+            if let heading, let top = matched.candidates.first,
+               !([top.card.player] + top.card.names).contains(where: { sameName($0, heading.name) }) {
+                guideMatch = nil
+            }
+            if let top = guideMatch?.candidates.first, matched.confidence == .sure || matched.confidence == .likely {
                 let isTwin = matched.answer.count > 1
                 let confidence: DeviceReadConfidence = (matched.confidence == .sure && !isTwin) ? .sure : .likely
                 let note: String
@@ -359,13 +454,12 @@ public enum OnDeviceCardReader {
 
         // Tier 2: General OCR fallback for cards outside the cached set lists
         let backParsed = OnDeviceVisionEngine.parseCardText(lines: backTexts)
-        let frontParsed = OnDeviceVisionEngine.parseCardText(lines: frontTexts)
         let combinedParsed = OnDeviceVisionEngine.parseCardText(lines: allTexts)
 
         let year = firstValidYear([backParsed.year, guideMatch?.readYear ?? "", combinedParsed.year, frontParsed.year])
         let brand = firstNonEmpty([backParsed.brand, guideMatch?.readMaker ?? "", combinedParsed.brand, frontParsed.brand])
-        let number = firstNonEmpty([backParsed.cardNumber, guideMatch?.readNumber ?? "", combinedParsed.cardNumber, frontParsed.cardNumber])
-        let player = bestPlayerName([frontParsed.player, backParsed.player, guideMatch?.readName ?? "", combinedParsed.player])
+        let number = heading?.number ?? firstNonEmpty([backParsed.cardNumber, guideMatch?.readNumber ?? "", combinedParsed.cardNumber, frontParsed.cardNumber])
+        let player = heading?.name ?? bestPlayerName([frontParsed.player, backParsed.player, guideMatch?.readName ?? "", combinedParsed.player])
 
         let complete = !year.isEmpty && !brand.isEmpty && !number.isEmpty && !player.isEmpty
         var reading = DeviceCardReading(
@@ -383,7 +477,10 @@ public enum OnDeviceCardReader {
             backRotationCW: back.rotationDegreesCW
         )
         reading.suggestions = Array((guideMatch?.candidates ?? []).prefix(5))
-        if let matcher, let match = guideMatch, !match.candidates.isEmpty {
+        if let heading {
+            reading.evidence = FaceEvidence(front: frontParsed.player, back: heading.name,
+                                            number: heading.number, warning: reading.identifyNote)
+        } else if let matcher, let match = guideMatch, !match.candidates.isEmpty {
             var proof = matcher.faceEvidence(front: front.lines, back: back.lines, match: match)
             if proof.front.isEmpty { proof.front = frontParsed.player }
             if proof.back.isEmpty { proof.back = backParsed.player }
@@ -397,6 +494,33 @@ public enum OnDeviceCardReader {
     }
 
     // MARK: - Field Helpers
+
+    private static func sameName(_ a: String, _ b: String) -> Bool {
+        let x = GuideMatcher.words(a), y = GuideMatcher.words(b)
+        if x == y { return true }
+        guard x.count == y.count, x.dropLast() == y.dropLast(),
+              let left = x.last, let right = y.last, min(left.count, right.count) >= 6 else { return false }
+        return GuideMatcher.lettersApart(Array(left.utf8), Array(right.utf8), limit: 1) != nil
+    }
+
+    /// A separate number above a player and position (e.g. “NAME • QB”).
+    /// Keep dates and draft picks in the biography out of card numbers.
+    private static func playerHeading(back: [ReadLine], frontName: String) -> (name: String, number: String)? {
+        guard GuideMatcher.isPersonName(GuideMatcher.words(frontName)) else { return nil }
+        let header = back.prefix(6).filter { $0.y <= 0.25 }
+        let numbers = header.prefix(3).compactMap { GuideMatcher.loneNumber($0.text) }
+        guard numbers.count == 1, let number = numbers.first else { return nil }
+        for line in header {
+            let text = line.text.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = #"(?:\s*[•·–—-]\s*[A-Z]{1,3}|\s+(?:QB|RB|FB|WR|TE|OT|OG|C|DE|DT|LB|CB|S|K|P))$"#
+            guard let range = text.range(of: suffix, options: .regularExpression) else { continue }
+            let name = String(text[..<range.lowerBound])
+            if !name.contains(where: \.isNumber), GuideMatcher.isPersonName(GuideMatcher.words(name)) {
+                return (name, number)
+            }
+        }
+        return nil
+    }
 
     private static func firstNonEmpty(_ values: [String]) -> String {
         for value in values {
@@ -441,6 +565,7 @@ public enum OnDeviceCardReader {
         "EXPOS", "INDIANS", "GUARDIANS", "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
         "SENATORS", "PILOTS", "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT",
         "PISTONS", "COWBOYS", "49ERS", "PACKERS", "STEELERS", "PATRIOTS", "CHIEFS", "BEARS", "BILLS",
+        "COLTS", "VIKINGS",
     ]
 
     private static let positionLabels: [(token: String, label: String)] = [
@@ -455,6 +580,9 @@ public enum OnDeviceCardReader {
         ("MANAGER", "Manager"),
         ("QUARTERBACK", "Quarterback"), ("RUNNING BACK", "Running Back"),
         ("WIDE RECEIVER", "Wide Receiver"), ("TIGHT END", "Tight End"), ("LINEBACKER", "Linebacker"),
+        ("DEFENSIVE END", "Defensive End"), ("DEFENSIVE TACKLE", "Defensive Tackle"),
+        ("CORNERBACK", "Cornerback"), ("SAFETY", "Safety"), ("PUNTER", "Punter"),
+        ("TACKLE", "Tackle"), ("CENTER", "Center"),
         ("POINT GUARD", "Point Guard"), ("SHOOTING GUARD", "Shooting Guard"),
         ("SMALL FORWARD", "Small Forward"), ("POWER FORWARD", "Power Forward"),
     ]
