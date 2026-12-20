@@ -733,6 +733,19 @@ struct OfflineGuideTests {
         #expect(lists.browse("", inSet: "unavailable") == .cards([]))
     }
 
+    @Test("Search recognizes displayed seasons and maker spellings and keeps exact printed numbers")
+    func browseTitles() {
+        let issue = GuideSet(year: "1999", brand: "SKYBOX NBA BASKETBALL", cards: [card("0007", "ONE")])
+        let other = GuideSet(year: "1999", brand: "ßETA", cards: [card("7", "TWO")])
+        let guide = OfflineGuide(version: "test", sets: [issue, other])
+        #expect(guide.browse(" # ") == .index([issue, other]))
+        #expect(guide.browse("1999-00 skybox NBA") == .index([issue]))
+        #expect(guide.browse(other.checklistTitle) == .index([other]))
+        #expect(guide.browse("#0007") == .cards([issue]))
+        #expect(guide.browse("#7") == .cards([other]))
+        #expect(guide.browse("", inSet: other.id) == .cards([other]))
+    }
+
     private static let export = """
     {"format": 1, "version": "4a45d76947174363", "made_at": "2026-11-21T10:15:00", "cards": 3,
      "sets": [
@@ -764,6 +777,8 @@ struct OfflineGuideTests {
         #expect(guide.sets[1].id == "1975|toppsmini" && guide.sets[1].twinId == "1975|topps")
         #expect(guide.sets[0].twinId == nil && GuideSet.id(year: " 1981 ", brand: "Fleer") == "1981|fleer")
         #expect(GuideSet.numberKey(" #12T ") == "12t")
+        #expect(GuideSet.numberKey("0007") == "0007")
+        #expect(GuideSet.numberKey(" ##0007 ") == "0007")
 
         // a server from before the lists: nothing of them in its state, and an answer that is no export
         let old = try JSONDecoder().decode(AppState.self, from: Data("{\"cards\": []}".utf8))

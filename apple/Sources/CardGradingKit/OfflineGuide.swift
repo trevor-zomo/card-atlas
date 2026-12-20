@@ -128,14 +128,28 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     public var id: String { GuideSet.id(year: year, brand: brand) }
     public var title: String { SetInventory.title(year: year, brand: brand) }
-    /// Distinguish the original baseball lists from other sports by the same maker.
-    public var checklistTitle: String {
+    private var checklistLabels: (season: String, sport: String) {
         let label = brand.uppercased()
         if (label.hasSuffix(" BASKETBALL") || label.hasSuffix(" HOCKEY")), year.count == 4, let start = Int(year) {
-            return SetInventory.title(year: year + "–" + String(start + 1).suffix(2), brand: brand)
+            return (year + "–" + String(start + 1).suffix(2), "")
         }
-        return GuideMatcher.sports.contains(where: { label.hasSuffix(" " + $0) }) || label.hasSuffix(" BASEBALL")
-            ? title : title + " Baseball"
+        let named = GuideMatcher.sports.contains(where: { label.hasSuffix(" " + $0) }) || label.hasSuffix(" BASEBALL")
+        return (year, named ? "" : " Baseball")
+    }
+
+    /// Distinguish the original baseball lists from other sports by the same maker.
+    public var checklistTitle: String {
+        let labels = checklistLabels
+        return SetInventory.title(year: labels.season, brand: brand) + labels.sport
+    }
+
+    fileprivate var checklistKey: String {
+        // The display substitutions only change case for ASCII makers. Keep full
+        // title formatting for Unicode names whose capitalization can expand.
+        let labels = checklistLabels
+        let text = brand.utf8.allSatisfy { $0 < 128 } ? labels.season + brand + labels.sport : checklistTitle
+        let alias = Self.makerKey(brand).hasPrefix("opeechee") ? "opc" : ""
+        return Self.makerKey(text) + alias
     }
 
     /// A printed 67W or MW67 is a specific regional card. Never infer a region from 67 alone.
@@ -178,6 +192,7 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     /// A card number as cards are found by: without "#" and in small letters.
     public static func numberKey(_ number: String) -> String {
+        if number.utf8.allSatisfy({ (48...57).contains($0) }) { return number }
         var text = number.trimmingCharacters(in: .whitespaces)
         while text.hasPrefix("#") { text.removeFirst() }
         return text.lowercased()
@@ -218,10 +233,11 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
     /// numbers across sets, or just inside the chosen checklist. Preserve the original prices.
     public func browse(_ search: String, inSet selected: String? = nil) -> Results {
         let words = search.lowercased().split(whereSeparator: \.isWhitespace).filter { $0 != "#" }.map(String.init)
+        if words.isEmpty && selected == nil { return .index(sets) }
+        let needsTitle = selected == nil && words.contains { !$0.hasPrefix("#") }
         let groups = sets.filter { selected == nil || $0.id == selected }.map { set in
-            let alias = GuideSet.makerKey(set.brand).hasPrefix("opeechee") ? "opc" : ""
-            let key = GuideSet.makerKey(set.checklistTitle) + alias
-            let terms = words.filter { selected != nil || $0.hasPrefix("#") || !key.contains(GuideSet.makerKey($0)) }
+            let key = needsTitle ? set.checklistKey : ""
+            let terms = words.filter { !needsTitle || $0.hasPrefix("#") || !key.contains(GuideSet.makerKey($0)) }
                 .map(set.searchTerm)
             return (set, terms)
         }
@@ -270,6 +286,7 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
 enum GuideDecoding {
     /// A text of the export, read leniently: a number is taken as its text, anything else as "".
     static func text<Key: CodingKey>(_ c: KeyedDecodingContainer<Key>, _ key: Key) -> String {
+        guard c.contains(key) else { return "" }
         if let text = try? c.decodeIfPresent(String.self, forKey: key) { return text }
         if let whole = try? c.decodeIfPresent(Int.self, forKey: key) { return String(whole) }
         if let number = try? c.decodeIfPresent(Double.self, forKey: key) { return String(format: "%.2f", number) }
