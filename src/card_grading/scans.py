@@ -194,9 +194,16 @@ def _with_margin(corners: np.ndarray, width: int, height: int, margin: int) -> n
             continue
         direction = vector / length
         edge = result[indices]
+        # A fitted tip can already lie past the first or last scanned row.
+        # Keep the side backing beside it without reaching any farther out.
+        # For a subpixel vertical displacement, extend along the same rows.
+        lower, upper = np.minimum(edge, 0), np.maximum(edge, limit)
         for step in range(margin, 0, -1):
             expanded = edge + direction * step
-            if (expanded >= -0.001).all() and (expanded <= limit + 0.001).all():
+            if (abs(direction[0]) > abs(direction[1]) and abs(direction[1] * step) <= 1
+                    and (expanded[:, 1].min() < 0 or expanded[:, 1].max() > height - 1)):
+                expanded[:, 1] = edge[:, 1]
+            if (expanded >= lower - 0.001).all() and (expanded <= upper + 0.001).all():
                 result[indices] = expanded
                 break
     return result

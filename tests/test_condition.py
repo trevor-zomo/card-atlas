@@ -434,6 +434,46 @@ def test_a_black_border_with_a_white_frame_is_measured_like_1971_topps():
     assert centering.scan_start(tight) == "bottom"
 
 
+@pytest.mark.parametrize("slope", [-.023, .023])
+def test_a_tilted_white_rule_can_be_measured_only_with_support_from_the_outer_edge(slope):
+    import numpy as np
+
+    from card_grading import centering
+
+    straight = np.asarray(scan_of(black_framed_card(shift=-12, white_header=True), margin=18))
+    h, w = straight.shape[:2]
+    y, x = np.indices((h, w))
+    displacement = np.rint((x - w / 2) * slope).astype(int)
+    tilted = straight[(y - displacement) % h, x]
+    found = centering.measure_dark_framed(Image.fromarray(tilted), "top")
+    assert found and found.left_right == "30/70" and found.top_bottom == "50/50"
+    assert not found.made_up
+
+    # Erase most of the white rule, or the independent physical edge used
+    # to establish its slope. The header and partial stripe are insufficient.
+    broken = tilted.copy()
+    broken[h - 80:h - 28, w // 4:3 * w // 4] = (62, 86, 43)
+    assert centering.measure_dark_framed(Image.fromarray(broken)) is None
+    unbacked = tilted.copy()
+    unbacked[h - 28:] = (6, 5, 6)
+    assert centering.measure_dark_framed(Image.fromarray(unbacked)) is None
+
+
+def test_wide_dark_sides_need_a_sustained_white_frame_on_all_four_edges():
+    from card_grading import centering
+
+    def example(side, thickness):
+        card = Image.new("RGB", (750, 1050), (5, 5, 5))
+        card.paste((245, 245, 237), (side, 215, 750 - side, 1015))
+        card.paste((72, 138, 100), (side + thickness, 215 + thickness, 750 - side - thickness, 1015 - thickness))
+        return scan_of(card)
+
+    measured = centering.measure_dark_framed(example(37, 8))
+    assert measured is not None and measured.top_share == centering.DARK_FRAMED_TOP_SHARE
+    assert centering.measure_dark_framed(example(37, 1)) is None
+    assert centering.measure_dark_framed(example(45, 8)) is None
+
+
 def test_a_black_bordered_card_tells_chipped_corners_from_missing_ones():
     clean = condition.assess(scan_of(black_framed_card()), None, dpi=600)
     assert clean.grade == 10 and clean.corner_wear < 0.05

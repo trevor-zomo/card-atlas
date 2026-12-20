@@ -261,6 +261,37 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
                      top_share=top_share, made_up=start)
 
 
+def _sloping_frame(white: np.ndarray, dark: np.ndarray, edge: int, limit: int) -> int | None:
+    """Look along a measured dark edge when a narrow white rule crosses several rows.
+
+    A long side and a short end can have slightly different slopes after
+    deskewing. Fit the outer edge independently of the print, then require
+    the same white coverage as a horizontal frame on two consecutive lines.
+    """
+    width = white.shape[1]
+    rim = dark[:int(len(dark) * MAX_SURROUND_FRACTION)]
+    if not edge or not len(rim) or width < 50:
+        return None
+    first = rim.argmax(axis=0)
+    x = np.arange(width) - (width - 1) / 2
+    visible = (first > 0) & (abs(first - edge) <= width * .025)
+    if visible.mean() < .8:
+        return None
+    slope, offset = np.polyfit(x[visible], first[visible], 1)
+    supported = visible & (abs(first - (offset + slope * x)) <= max(1.5, width * .003))
+    if supported.mean() < .8 or not 1 / width <= abs(slope) <= .04:
+        return None
+    shift = np.rint(slope * x).astype(int)
+    start = max(edge, -shift.min())
+    rows = np.arange(start, limit - shift.max())
+    if len(rows) < 2:
+        return None
+    aligned = white[rows[:, None] + shift, np.arange(width)]
+    rule = aligned.mean(axis=1) >= DARK_END_WHITE_FRACTION
+    lines = np.flatnonzero(rule[:-1] & rule[1:])
+    return int(rows[lines[0]]) if lines.size else None
+
+
 def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None:
     """Measure the borders of a front of 1971 Topps: from the black card edge to the white picture frame.
 
@@ -291,6 +322,7 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
                    zero[:, across].mean(axis=1)[::-1], backing[:, across].mean(axis=1)[::-1], DARK_END_WHITE_FRACTION),
     }
     borders, edges = {}, {}
+    strong_frame = True
     for side, (white_share, dark_share, zero_share, backing_share, white_threshold) in profiles.items():
         surround, limit = int(len(dark_share) * MAX_SURROUND_FRACTION), int(len(dark_share) * 0.3)
         scan_from = 0
@@ -306,11 +338,19 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
         if edge is None:
             return None
         line = next((at for at in range(edge, limit) if white_share[at] >= white_threshold), None)
+        if line is None and side in ("top", "bottom"):
+            step = 1 if side == "top" else -1
+            line = _sloping_frame(white[::step, across], dark[::step, across], edge, limit)
         narrowest = 0 if side == start else max(MIN_BORDER_LINES, round(len(dark_share) * MIN_BORDER_FRACTION))
         if line is None or line - edge < narrowest:
             return None
         if side in ("left", "right") and line > edge and dark_share[max(edge, line - 10):line].mean() < 0.4:
             return None
+        # Four sustained dark-to-white transitions distinguish this design
+        # from white lettering in the header of a two-colour card.
+        span = max(2, round(width * .004))
+        strong_frame &= (line >= 2 * span and dark_share[line - 2 * span:line].mean() >= .65
+                         and white_share[line:line + span].mean() >= .95)
         edges[side] = edge
         borders[side] = float(line - edge)
 
@@ -326,7 +366,11 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
         return None
     upside_down = borders["bottom"] > borders["top"]
     top_share = 1 - DARK_FRAMED_TOP_SHARE if upside_down else DARK_FRAMED_TOP_SHARE
-    if (not FRAMED_RATIO_FIT[0] <= sides / ends / DARK_FRAMED_SIDES_TO_ENDS <= FRAMED_RATIO_FIT[1]
+    # Allow the same 25% variation on either side of the nominal ratio only
+    # for a complete, clearly printed frame. Keep the stricter upper bound
+    # for partial frames or reconstructed edges.
+    upper = 2 - FRAMED_RATIO_FIT[0] if strong_frame and not made_up else FRAMED_RATIO_FIT[1]
+    if (not FRAMED_RATIO_FIT[0] <= sides / ends / DARK_FRAMED_SIDES_TO_ENDS <= upper
             or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
         return None
     return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
