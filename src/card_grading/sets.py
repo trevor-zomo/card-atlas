@@ -40,6 +40,7 @@ import csv
 import datetime
 import difflib
 import re
+import shutil
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -197,7 +198,8 @@ def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
         return []
 
     library.mkdir(parents=True, exist_ok=True)
-    with catalogue_lock(library), tempfile.TemporaryDirectory(dir=library) as staging:
+    with catalogue_lock(library), tempfile.TemporaryDirectory(dir=library) as folder:
+        staging = Path(folder)
         for file, columns, new in ((CHECKLIST_FILE, CHECKLIST_COLUMNS, checklist),
                                    (prices.GUIDE_FILE, prices.GUIDE_COLUMNS, priced)):
             path = library / file
@@ -226,13 +228,37 @@ def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
                             row["source"] = f"{row['source']}; {label}".strip("; ")
             rows = sorted(kept + new, key=lambda row: (row.get("year") or "", (row.get("brand") or "").upper(),
                                                        _number_order(row.get("card_number") or "")))
-            with open(Path(staging) / file, "w", newline="", encoding="utf-8") as f:
+            staged = staging / file
+            with staged.open("w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=columns, restval="", extrasaction="ignore")
                 writer.writeheader()
                 writer.writerows(rows)
-        for file in (CHECKLIST_FILE, prices.GUIDE_FILE):
-            (Path(staging) / file).replace(library / file)
+            if path.is_file():
+                # Neither widen a private library's permissions nor override a stricter umask.
+                staged.chmod(staged.stat().st_mode & path.stat().st_mode & 0o777)
+        _replace_lists(library, staging)
     return counts
+
+
+def _replace_lists(library: Path, staging: Path) -> None:
+    """Keep a failed price-guide replacement from leaving a mismatched checklist."""
+    checklist = library / CHECKLIST_FILE
+    previous = staging / "previous.csv"
+    if checklist.is_file():
+        shutil.copy2(checklist, previous)
+    new_checklist = staging / CHECKLIST_FILE
+    new_guide = staging / prices.GUIDE_FILE
+    try:
+        new_checklist.replace(checklist)
+        new_guide.replace(library / prices.GUIDE_FILE)
+    except BaseException:
+        # A signal may arrive just after either rename has completed.
+        if not new_checklist.exists() and new_guide.exists():
+            if previous.exists():
+                previous.replace(checklist)
+            else:
+                checklist.unlink()
+        raise
 
 
 def _names_read(row: dict) -> list[str]:

@@ -1,4 +1,5 @@
 import csv
+from pathlib import Path
 
 import pytest
 
@@ -118,6 +119,42 @@ def test_a_bad_batch_does_not_replace_any_existing_list(tmp_path):
     with pytest.raises(SystemExit, match="no line"):
         sets.main([*args, "--add", "1992", "Topps", "--list", str(other)])
     assert all((tmp_path / name).read_bytes() == data for name, data in before.items())
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("blocked", [sets.CHECKLIST_FILE, prices.GUIDE_FILE])
+def test_batch_restores_both_files_if_replacement_fails(tmp_path, monkeypatch, existing, blocked):
+    checklist = tmp_path / sets.CHECKLIST_FILE
+    guide = tmp_path / prices.GUIDE_FILE
+    if existing:
+        sets.add_set(tmp_path, "1991", "Upper Deck Basketball", ["Original Player #1|3"])
+    original = {p: p.read_bytes() for p in (checklist, guide) if p.exists()}
+    replace = Path.replace
+
+    def reject_file(path, target):
+        if target == tmp_path / blocked:
+            if target == guide:
+                assert "NEW PLAYER" in checklist.read_text()
+            raise PermissionError("file is busy")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", reject_file)
+    with pytest.raises(PermissionError, match="file is busy"):
+        sets.add_sets(tmp_path, [
+            ("1991", "Upper Deck Basketball", ["New Player #1|2"], "one"),
+            ("1992", "Topps Basketball", ["Another Player #1|4"], "two"),
+        ])
+    assert {p: p.read_bytes() for p in (checklist, guide) if p.exists()} == original
+    assert not any(p.is_dir() for p in tmp_path.iterdir())
+
+
+def test_updating_a_private_guide_keeps_it_private(tmp_path):
+    sets.add_set(tmp_path, "1991", "Upper Deck", ["Original Player #1|3"])
+    paths = [tmp_path / name for name in (sets.CHECKLIST_FILE, prices.GUIDE_FILE)]
+    for path in paths:
+        path.chmod(0o600)
+    sets.add_set(tmp_path, "1991", "Upper Deck", ["New Player #1|2"])
+    assert all(path.stat().st_mode & 0o077 == 0 for path in paths)
 
 
 def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
