@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from functools import cache
 from pathlib import Path
 
-from PIL import Image, JpegImagePlugin
+from PIL import Image, ImageStat, JpegImagePlugin
 
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
 # Low three bits of sane_epsonds_card_flags_v1. OVTN is its own option,
@@ -29,6 +29,7 @@ CALIBRATION_COUNTS = (1, 10)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
+JPEG_BLOCK_SLACK = 15
 
 
 @dataclass(frozen=True)
@@ -296,9 +297,39 @@ def _jpeg_tables(quality: int) -> dict:
         return ref.quantization
 
 
+def _backing_after_end(image: Image.Image, end: int) -> bool:
+    """Only keep a continuous strip of textured feeder backing beyond Epson's paper end.
+
+    Compare with the two side rails *before* the marker. The extra rows cannot
+    establish their own reference colour. Reject fill, a repeated strip or
+    another sheet, leaving the complete JPEG available for manual review.
+    """
+    if image.width < 50 or image.height - end <= JPEG_BLOCK_SLACK or end < image.height // 2:
+        return False
+    width = image.width
+    strip = width // 50
+    left, right = (ImageStat.Stat(image.crop((x, 0, x + strip, end))).median for x in (0, width - strip))
+    if any(abs(a - b) > 8 for a, b in zip(left, right, strict=True)):
+        return False
+    # Use the feeder cropper's 35-level contrast limit against both sides.
+    # A saturated patch may be the start of white padding, even on a light bed.
+    tail = image.crop((0, end, width, image.height))
+    extrema = tail.getextrema()
+    for rail in (left, right):
+        if min(rail) < 100 or max(rail) >= 240 or max(rail) - min(rail) > 28:
+            return False
+        if any(lo < ref - 35 or hi > ref + 35 or hi >= 250 for (lo, hi), ref in zip(extrema, rail, strict=True)):
+            return False
+    # A flat or repeated last JPEG block can have the right colour. Require
+    # variation across each row and distinct rows, including at the join.
+    pixels = image.crop((0, end - 1, width, image.height)).convert("L").tobytes()
+    rows = {pixels[i:i + width] for i in range(0, len(pixels), width)}
+    return len(rows) == tail.height + 1 and all(max(row) - min(row) >= 4 for row in rows)
+
+
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
-            *, measurements: dict | None = None) -> Image.Image:
-    """Use the device's page-end dimensions. Never fill in missing lines."""
+            *, measurements: dict | None = None, paper_window: tuple[int, int] | None = None) -> Image.Image:
+    """Use page end unless a verified paper-end scan also returned backing within the requested window."""
     if not (0 < width <= MAX_EDGE and 0 < height <= MAX_EDGE):
         raise RuntimeError(f"Invalid FF-680W page size {width} × {height}")
     if not jpeg:
@@ -311,16 +342,19 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
     try:
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
             # Some encoders finish the last block beyond the reported page end.
-            if (image.mode != "RGB" or not width <= image.width <= min(MAX_EDGE, width + 15)
+            if (image.mode != "RGB" or not width <= image.width <= min(MAX_EDGE, width + JPEG_BLOCK_SLACK)
                     or not height <= image.height <= MAX_EDGE):
                 raise RuntimeError("FF-680W JPEG and page-end dimensions disagree")
             if measurements is not None:
+                measurements["jpeg_lines"] = image.height
                 # JPEG has no quality field. Record exact table matches only, never
                 # infer quality from file size or from what the driver requested.
                 measurements["jpeg_table_match"] = next(
                     (q for q in (90, 100) if image.quantization == _jpeg_tables(q)), None)
                 measurements["jpeg_sampling"] = {0: "4:4:4", 1: "4:2:2", 2: "4:2:0"}.get(
                     JpegImagePlugin.get_sampling(image))
+            if image.size == paper_window and image.width == width and _backing_after_end(image, height):
+                height = image.height
             return image.crop((0, 0, width, height))
     except (OSError, Image.DecompressionBombError) as error:
         raise RuntimeError("Unreadable FF-680W JPEG data") from error
@@ -334,6 +368,9 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
     first = [None, None]
     padding = [0, 0]
     pages = report["pages"]
+    window = report.get("verified_window_px")
+    paper_window = ((window[2], window[3]) if report.get("mode") == "overscan-end" and _valid_window(window, dpi)
+                    else None)
     offset = len(pages)
     pages.extend([None, None])
     deadline = time.monotonic() + 90
@@ -368,7 +405,8 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         if rc != SANE_STATUS_EOF:
             continue
         measurements = {}
-        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side], measurements=measurements)
+        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side],
+                        measurements=measurements, paper_window=paper_window)
         name = f"page_{offset + side + 1:04d}"
         if block.jpeg:
             (folder / f"{name}.jpg").write_bytes(data)

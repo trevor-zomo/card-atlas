@@ -21,7 +21,9 @@ The spaces above separate four-byte codes for readability. The [Epson Scan 2 sou
 
 The driver rechecks the live `CAPA` flags on every open. It requires a positive `PARA` acknowledgement. For overscan or optional capture settings it then requests the [full control-mode result](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L1851-L1855). The Wi-Fi FF-680W returned only a bare `#ADF` and the scan window for a filtered query. Its full response included `#ADF#ADFDPLX` and the image settings. The first field selects the feeder. Duplex and other options require explicit flags, which can appear together or in separate fields. The parser skips binary gamma and color tables by length.
 
-`sane.json` records the available modes and, for a verified overscan pass, `verified_window_px` in left, top, width, height order. Each face keeps its own page-end dimensions. CardAtlas preserves the JPEG transfer when available and does not pad shorter pages. Measure the backing in the received pixels to determine if an edge is visible. Historical requests have no readback and retain their original measurements.
+`sane.json` records the available modes and, for a verified overscan pass, `verified_window_px` in left, top, width, height order. Each face records the Epson paper-end marker in `expected_lines`, the original JPEG height in `jpeg_lines` when available, and the TIFF height in `received_lines`. CardAtlas preserves the original JPEG byte for byte.
+
+With **Overscan + paper end**, the FF-680W can return the full requested JPEG with textured backing beyond the paper-end marker. A 600 dpi test returned 2,362 rows and marked the end at 2,146. CardAtlas keeps the extra rows only when the JPEG exactly matches the confirmed window and the extra strip passes independent backing checks against both sides of that face. Block rounding, repeated rows, white filler and ambiguous content leave the TIFF at the reported end. No rows are synthesized. The leading edge and corner checks still apply.
 
 ### Image detail and double feeds
 

@@ -103,7 +103,7 @@ New calibration sessions start with **Vertical · Short edge first**. To refresh
 
 | Setting | What the scanner is asked to do |
 | --- | --- |
-| Card native | Capture the baseline with the scanner's actual page lengths and no blank-row padding. |
+| Card native | Capture the baseline at the scanner's reported page length. White filler from the scanner is excluded from margin measurements. |
 | Card overscan | Request ordinary feeder overscan. |
 | Extra border | Request extra backing for CardAtlas to crop. Automatic cropping and skew correction on the Epson stay off. |
 | Overscan + paper end | Request ordinary overscan with paper end detection. Check the trailing edge as well as the leading edge. |
@@ -111,6 +111,8 @@ New calibration sessions start with **Vertical · Short edge first**. To refresh
 The two additional settings appear when the selected scanner advertises the necessary options. Each overscan pass checks the scanner's active mode and `110 × 100 mm` window before feeding. If the scanner cannot confirm both, the pass stops. You can still select **Card native** explicitly. Saved passes remain available for review if a setting later becomes unavailable.
 
 **Saved pass** shows the smallest leading gap and the page where it occurred. A confirmed scan window can still produce a zero gap. Look for at least **0.5 mm of real backing** on all four incoming edges of both faces, then check the saved crops and corners. **Scan details and timing** includes the confirmed pixel origin when available. Older passes show that overscan was requested without a saved confirmation.
+
+**Overscan + paper end** can return extra backing after the scanner's paper-end marker. The private driver keeps these rows when the full JPEG matches the confirmed window and the strip matches the feeder backing. This only helps the trailing edge. If a shadow reaches the first row, turn the card 180° flat on the table, keep the same face up and repeat with edge B at the same settings. Check the combined corner count. Each duplex pass can contribute the two trailing corners on each face.
 
 ### Comparing image detail and feeding
 

@@ -394,6 +394,66 @@ def test_border_modes_read_back_the_window_before_one_feed(loopback, tmp_path, m
     assert len(pages) == 2 and [p["received_lines"] for p in report["pages"]] == [782, 775]
 
 
+def _paper_end_jpeg(width, rows, end, tail="backing"):
+    """The FF-680W can encode the full requested window while reporting an earlier paper end."""
+    page = Image.new("RGB", (width, rows), (198, 207, 215))
+    noise = random.Random(17).randbytes(width * (rows - end + 16))
+    strip = Image.frombytes("L", (width, rows - end + 16), noise).point(lambda level: 199 + level % 15)
+    page.paste(strip, (0, end - 16))
+    if tail == "repeat":
+        page.paste(strip.crop((0, 0, width, 16)), (0, rows - 16))
+    elif tail == "sheet":
+        page.paste((130, 90, 50), (width // 3, rows - 12, width // 2, rows))
+    elif tail == "rails":
+        page.paste((172, 181, 193), (0, 0, width // 50, end - 16))
+    elif tail != "backing":
+        page.paste(tail, (0, end, width, rows))
+    stream = io.BytesIO()
+    page.save(stream, format="JPEG", quality=100, subsampling=1)
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("mode,dpi,end", [("overscan-end", 300, 1127), ("overscan-end", 600, 2146),
+                                          ("overscan", 300, 1127), ("native", 300, 1127)])
+def test_only_verified_paper_end_preserves_extra_backing_per_face(loopback, tmp_path, mode, dpi, end):
+    run, commands = loopback
+    width, rows = round(110 * dpi / 25.4) & ~7, round(100 * dpi / 25.4)
+    frames, originals = [], []
+    for face, tail in [(b"A", "backing"), (b"B", "white")]:
+        data = _paper_end_jpeg(width, rows, end, tail)
+        originals.append(data)
+        for offset in range(0, len(data), 65536):
+            piece = data[offset:offset + 65536]
+            marker = b"#peni%07di%07d" % (width, end) if offset + len(piece) == len(data) else b""
+            frames.append((b"#typIMG" + face + marker, piece))
+    paths = run(tmp_path, mode, dpi=dpi, speed=CAPTURE_FLAGS, frames=frames, card_options=card_driver.Options(True))
+    assert commands.count(b"TRDTx0000000") == 1
+    pages = json.loads((tmp_path / "sane.json").read_text())["pages"]
+    assert [p["jpeg_lines"] for p in pages] == [rows, rows]
+    assert [p["expected_lines"] for p in pages] == [end, end]
+    assert [p["received_lines"] for p in pages] == [rows if mode == "overscan-end" else end, end]
+    for path, original, p in zip(paths, originals, pages, strict=True):
+        assert path.with_suffix(".jpg").read_bytes() == original
+        with Image.open(path) as saved, Image.open(io.BytesIO(original)) as source:
+            assert saved.size == (width, p["received_lines"])
+            assert saved.tobytes() == source.crop((0, 0, width, saved.height)).tobytes()
+
+
+@pytest.mark.parametrize("tail", ["white", (198, 207, 215), "repeat", "sheet", "rails"])
+def test_uncertain_jpeg_tail_keeps_the_reported_end(tail):
+    data = _paper_end_jpeg(512, 480, 416, tail)
+    assert card_driver._decode(data, 512, 416, True, 0, paper_window=(512, 480)).height == 416
+
+
+def test_extra_rows_require_an_exact_window_and_more_than_block_rounding():
+    data = _paper_end_jpeg(512, 480, 416)
+    assert card_driver._decode(data, 512, 416, True, 0, paper_window=(512, 480)).height == 480
+    for window in (None, (512, 481), (504, 480)):
+        assert card_driver._decode(data, 512, 416, True, 0, paper_window=window).height == 416
+    assert card_driver._decode(data, 504, 416, True, 0, paper_window=(512, 480)).size == (504, 416)
+    assert card_driver._decode(data, 512, 470, True, 0, paper_window=(512, 480)).height == 470
+
+
 @pytest.mark.parametrize("mode,features", [
     ("software-overscan", b"#ADFOVSN#ADFPEDT"),
     ("software-overscan", b"#ADFOVTN!"),
