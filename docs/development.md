@@ -12,6 +12,7 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
   - [Native Apple Apps (`apple/`)](#native-apple-apps-apple)
   - [Storage Model](#storage-model)
 - [Fast Local Verification](#fast-local-verification)
+  - [Timing the library and checklist](#timing-the-library-and-checklist)
 - [Browser Script & Visual UI Checks](#browser-script--visual-ui-checks)
   - [Interactive Pretend Server](#interactive-pretend-server)
 - [Swift Tests & Python-Swift Contract Verification](#swift-tests--python-swift-contract-verification)
@@ -41,7 +42,7 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 | **Collector workflows** | `dashboard.py`, `inbox.py`, `quick_review.py`, `identity_review.py`, `identity_drafts.py`, `guided.py`, `cleanup.py`, `repairs.py`, `rescan_center.py`, `grading_center.py`, `grading_plan.py`, `storage.py`, `activity.py`, `specimens.py`, `catalogue.py`, `backup.py` |
 | **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
 | **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |
-| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
+| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `checklist_search.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
@@ -99,6 +100,23 @@ swift test --package-path apple --filter PhotoCaptureTests   # on macOS
 python -m pytest
 swift test --package-path apple   # on macOS
 ```
+
+### Timing the library and checklist
+
+Run the first command for a self-contained smoke test. Use the second on the same idle library before and after a change to measure a realistic workload.
+
+```bash
+python scripts/pretend_server.py --benchmark
+python scripts/pretend_server.py --benchmark --library ./my_cards
+```
+
+The benchmark copies the library into a temporary directory, stubs the scanner and model services, and exits without starting an HTTP server. Allow space for a copy on filesystems without cloning. The JSON includes counts and a guide version so you can check that two runs used the same data.
+
+- `first_state` measures the first call to `CardApp.state()` in a new app instance. It includes any pending CSV synchronization and the offline guide export. The OS file cache may already be warm.
+- `repeat_state` and the three searches report median milliseconds over seven calls. Searches use a loaded index. The queries exercise an exact number, a maker and a single letter.
+- Copying the library, encoding the state for HTTP and drawing the UI are outside the timings. Compare several fresh runs on the same machine. Keep machine-specific time thresholds out of unit tests.
+
+When changing these paths, verify that checklist ranking and price selection agree with the saved scans. The database counts use a committed revision, so write price changes through `pricedb._price_transaction`. Build a new `prices.GradingOutlook` for every edited card or fee change. The collection ladder can show a lower quoted grade while the exact-grade comparison leaves a missing price blank.
 
 ---
 

@@ -8,6 +8,7 @@ USAGE:
     python scripts/pretend_server.py --demo [--state-out state.json]
     python scripts/pretend_server.py --empty
     python scripts/pretend_server.py --demo --check-ui <new-output-folder> [--mac]
+    python scripts/pretend_server.py --benchmark [--library ./my_cards]
     python scripts/pretend_server.py --clone /tmp/pretend_cards [--port 8770] [--fresh] [--auto off] [--lan]
 
 The demo and empty library are temporary unless --clone names a folder to keep.
@@ -46,6 +47,7 @@ source.add_argument("--empty", action="store_true", help="start with an empty li
 parser.add_argument("--clone", type=Path, help="where to keep the private test copy")
 output = parser.add_mutually_exclusive_group()
 output.add_argument("--state-out", type=Path, help="save the initial /api/state and exit")
+output.add_argument("--benchmark", action="store_true", help="time state and search on a temporary copy, then exit")
 output.add_argument("--check-ui", type=Path, help="check all five tabs, save screenshots in a new folder and exit")
 parser.add_argument("--mac", action="store_true", help="include native Mac views with --check-ui")
 parser.add_argument("--port", type=int, default=8770)
@@ -54,7 +56,14 @@ parser.add_argument("--auto", choices=("on", "off"))
 parser.add_argument("--lan", action="store_true", help="listen on all interfaces (for a simulator or a phone)")
 args = parser.parse_args()
 
-if not args.clone and not (args.demo or args.empty):
+if args.benchmark:
+    if args.clone or args.fresh or args.lan or args.auto == "on":
+        parser.error("The benchmark runs on a temporary copy with automatic jobs off. Use --library for its source.")
+    args.auto = "off"
+    if not args.library and not args.empty:
+        args.demo = True
+
+if not args.clone and not (args.demo or args.empty or args.benchmark):
     parser.error("Choose a --clone destination, --demo, or --empty.")
 
 if args.mac and (not args.check_ui or sys.platform != "darwin"):
@@ -202,10 +211,15 @@ grader.fetch_health = fetch_health
 grader.grade_card_images = grade_card_images
 
 try:
-    if args.state_out:
+    if args.state_out or args.benchmark:
         api = app.CardApp(clone, ENDPOINT, grader_url=ENDPOINT)
         try:
-            args.state_out.write_text(json.dumps(api.state(), ensure_ascii=False) + "\n")
+            if args.benchmark:
+                from benchmark_library import measure_library
+
+                print(json.dumps(measure_library(api), indent=2))
+            else:
+                args.state_out.write_text(json.dumps(api.state(), ensure_ascii=False) + "\n")
         finally:
             api.close()
     elif args.check_ui:

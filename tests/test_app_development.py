@@ -38,6 +38,25 @@ def test_demo_and_first_launch_are_self_contained(tmp_path):
     assert not _run(tmp_path, "--empty", "--clone", folder, "--fresh")["cards"]
 
 
+def test_benchmark_uses_a_temporary_library_and_reports_only_measurements(tmp_path):
+    source = tmp_path / "my-private-library"
+    source.mkdir()
+    guide = source / "price_guide.csv"
+    contents = "year,brand,card_number,player,price_ungraded,source\n1991,TOPPS,130,TEST PLAYER,3.50,private note\n"
+    guide.write_text(contents)
+    command = [sys.executable, ROOT / "scripts/pretend_server.py", "--benchmark", "--library", source]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=40, check=True)
+    stats = json.loads(result.stdout)
+    assert stats["price_rows"] == 1 and stats["cards"] == 0 and stats["guide_version"]
+    assert {"first_state", "repeat_state", "search #130", "search Topps", "search a"} == stats["milliseconds"].keys()
+    assert all(ms >= 0 for ms in stats["milliseconds"].values())
+    assert not any(value in result.stdout for value in (str(source), "TEST PLAYER", "private note"))
+    assert list(source.iterdir()) == [guide] and guide.read_text() == contents
+    refused = subprocess.run([*command, "--clone", source], cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert refused.returncode and "temporary copy" in refused.stderr
+    assert list(source.iterdir()) == [guide] and guide.read_text() == contents
+
+
 def test_ui_checks_reject_existing_output_or_network_mode_before_creating_a_library(tmp_path):
     output = tmp_path / "comps"
     output.mkdir()
