@@ -51,7 +51,11 @@ chrome = subprocess.Popen([CHROME, "--headless=new", "--disable-gpu", "--hide-sc
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     port = args.port
-    for _ in range(50):
+    # A first launch on macOS can take tens of seconds. Stop immediately if Chrome exits.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if chrome.poll() is not None:
+            raise SystemExit(f"Chrome exited during startup (status {chrome.returncode})")
         try:
             if not port:
                 port = int((Path(profile.name) / "DevToolsActivePort").read_text().splitlines()[0])
@@ -61,7 +65,7 @@ try:
         except Exception:
             time.sleep(0.2)
     else:
-        raise SystemExit("Chrome did not start")
+        raise SystemExit("Chrome did not start within 60 seconds")
     with connect(page["webSocketDebuggerUrl"], max_size=None) as socket:
         ids = iter(range(1, 10_000))
         errors = []
