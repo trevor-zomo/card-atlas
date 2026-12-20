@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
-from functools import lru_cache
 from http import HTTPStatus
 
 from card_grading import (
@@ -12,12 +10,12 @@ from card_grading import (
     capture,
     capture_quality,
     catalogue,
+    checklist_search,
     duplicates,
     grader,
     identify,
     identity_drafts,
     match_evidence,
-    miscut,
     prices,
     rescan_center,
     sets,
@@ -32,6 +30,7 @@ from card_grading.app_settings import (
     _safe_card_id,
     read_catalogue,
 )
+from card_grading.checklist_search import checklist_key, name_key
 
 CONFLICT = "This card changed. Refresh and check both sides before confirming."
 SIZE_WARNING = "The two faces give different measurements. Check the card size."
@@ -117,53 +116,18 @@ def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tup
     return row, record
 
 
-def _name(value: str) -> str:
-    return " ".join(identify._words(value))
-
-
-def _key(card: dict) -> tuple:
-    return (*prices._key(card), _name(card["player"]))
-
-
-class _Index:
-    def __init__(self, data: bytes):
-        self.by_key = {}
-        self.by_number = defaultdict(list)
-        self.by_name = defaultdict(list)
-        self.by_last = defaultdict(list)
-        self.search = {}
-        for entry in json.loads(data)["sets"]:
-            for card in entry["cards"]:
-                for name in card["player"].split(sets.NAMES_SEPARATOR):
-                    row = {"year": entry["year"], "brand": entry["brand"], "card_number": card["number"],
-                           "player": name, "ungraded": card.get("ungraded") or ""}
-                    key = _key(row)
-                    if not key[3]:
-                        continue
-                    self.by_key[key] = row
-                    self.by_name[key[3]].append(key)
-                    self.by_last[key[3].split()[-1]].append(key)
-                    self.by_number[key[2]].append(key)
-                    self.search[key] = _name(" ".join((name, row["year"], row["brand"], row["card_number"])))
-
-
-@lru_cache(maxsize=2)
-def _index(data: bytes) -> _Index:
-    return _Index(data)
-
-
 def checklist_conflict(guide, reading: dict) -> str:
     """Prioritize exact, distinct entries in one set. Never infer a swap from this hint."""
-    front, back = (_name(reading.get("read_" + face) or "") for face in ("front", "back"))
+    front, back = (name_key(reading.get("read_" + face) or "") for face in ("front", "back"))
     number = (reading.get("read_number") or "").strip().lstrip("#").lower()
     year, maker, _ = prices._key(reading)
     if not all((front, back, number, year, maker)) or front == back:
         return ""
     try:
-        index = _index(guide()[0])
+        index = checklist_search.index(guide()[0])
     except (ApiError, OSError):
         return ""  # Comparing the scans still works when set lists are unavailable.
-    match = index.by_key.get((year, maker, number, back))
+    match = index.get((year, maker, number, back))
     if not match:
         return ""
     alternatives = {key[2] for key in index.by_name.get(front, ()) if key[:2] == (year, maker)}
@@ -177,8 +141,8 @@ def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
     """A connected reader supplies text, not a ranked list. Require an exact local match."""
     if _warning(reading) or not reading.get("read_front") or not reading.get("read_number"):
         return []
-    year, brand, number, name = _key(reading)
-    guide = _index(app.guide()[0]).by_key
+    year, brand, number, name = checklist_key(reading)
+    guide = checklist_search.index(app.guide()[0])
     base = brand.removesuffix(sets.MINI_SET)
     mini = (year, base + sets.MINI_SET, number, name)
     if brand.endswith(sets.MINI_SET) and size != "mini":
@@ -188,98 +152,6 @@ def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
         return []
     match = guide.get(mini if size == "mini" else (year, base, number, name))
     return [{field: match[field] for field in CODE_FIELDS}] if match else []
-
-
-def _candidates(index: _Index, row: dict, record: dict, hint: dict, size: str, query: str) -> list[dict]:
-    """A name and a printed number outweigh box context. Always return the source of the suggestion."""
-    reading = record.get("reading") or row
-    front = _name(reading.get("read_front") or "")
-    back = _name(reading.get("read_back") or "")
-    number = (reading.get("read_number") or "").strip().lstrip("#").lower()
-    names = {front, back, *(_name(s) for s in sets._names_read(row)), _name(reading.get("player") or "")} - {""}
-    numbers = {number, prices._key(row)[2], prices._key(reading)[2]} - {""}
-    year, maker, _ = prices._key(reading)
-    context = prices._key(hint)[:2]
-    listed = {_key(s): i for i, s in enumerate(record.get("suggestions") or [])}
-    is_list = _name(reading.get("player") or "") == "CHECKLIST" and not query
-    printed = " ".join(identify.paired_name(reading)) if not query else ""
-    possible = set()
-    if query:
-        terms = _name(query).split()
-        exact = [q[1:].lower() for q in query.split() if q.startswith("#") and len(q) > 1]
-        possible = {k for k, text in index.search.items()
-                    if terms and all(t in text for t in terms) and (not exact or k[2] in exact)}
-    else:
-        possible.update(listed)
-        for value in numbers:
-            possible.update(index.by_number[value])
-        for name in names:
-            possible.update(index.by_name[name])
-            if len(name.split()) > 1:
-                possible.update(index.by_last[name.split()[-1]])
-    ranked = []
-    for key in possible:
-        # A different sport can share the year, maker and number. Restrict
-        # automatic suggestions when the two scans corroborate a full name.
-        if printed and (key[3] != printed or key[2] != number):
-            continue
-        candidate = index.by_key.get(key)
-        if not candidate:
-            continue
-        if is_list and ("CHECKLIST" not in key[3].split() or (listed and key not in listed)):
-            # A previously saved name may be the first athlete printed in the list.
-            continue
-        points, reasons = 0, []
-        if key[3] == front:
-            points += 52
-            reasons.append("Name on front")
-        if key[3] == back:
-            points += 17
-            reasons.append("Name on back")
-        if key[3] in names and key[3] not in (front, back) and not is_list:
-            points += 38
-            reasons.append("Name matches")
-        if key[2] == number:
-            points += 52
-            reasons.append("Number on back")
-        elif key[2] in numbers:
-            points += 29
-            reasons.append("Number matches")
-        if key in listed:
-            points += [29, 13, 9, 5, 3][min(listed[key], 4)]
-            reasons.append("Checklist series" if is_list else "Reader suggestion")
-        if not query and not points:
-            if any(sets._same_card_name(name, key[3]) for name in names):
-                points += 15
-                reasons.append("Similar name")
-            else:
-                continue
-        if year == key[0]:
-            points += 12
-            reasons.append("Year matches")
-        if maker and maker.removesuffix("mini") == key[1].removesuffix("mini"):
-            points += 6
-            reasons.append("Maker matches")
-        if key[:2] == context:
-            points += 10
-            reasons.append("Common set in this box")
-        if size in ("mini", "standard"):
-            if key[1].endswith("mini") != (size == "mini"):
-                points -= 40
-                reasons.append("Size differs")
-            elif size == "mini" or (key[0], key[1] + "mini", key[2], key[3]) in index.by_key:
-                points += 16 if size == "mini" else 0
-                reasons.append("Measured size matches")
-        if query:
-            if key[3] == _name(query):
-                points += 100
-            if key[2] == query.lower().lstrip("#"):
-                points += 60
-        if miscut.held(row):
-            candidate = candidate | {"ungraded": ""}
-        ranked.append((-points, key, candidate | {"reasons": reasons or ["Checklist search"]}))
-    ranked.sort(key=lambda item: (item[0], item[1]))
-    return [result for _, _, result in ranked[:(16 if query else 4)]]
 
 
 def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None:
@@ -299,23 +171,23 @@ def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None
     if size == "conflict" or checklist_conflict(app.guide, reading):
         return None
     try:
-        index = _index(app.guide()[0])
+        index = checklist_search.index(app.guide()[0])
     except (ApiError, OSError):
         return None
-    options = _candidates(index, row, draft, hint, size, "")
+    options = checklist_search.candidates(index, row, draft, hint, size, "")
     if not options:
         return None
     best = options[0]
-    key = _key(best)
+    key = checklist_key(best)
     year, maker, number, _ = key
     if key[:2] != prices._key(hint)[:2] or not number:
         return None
     if maker.endswith(sets.MINI_SET) != (size == "mini"):
         return None
-    if not size and (year, maker + sets.MINI_SET, number, key[3]) in index.by_key:
+    if not size and (year, maker + sets.MINI_SET, number, key[3]) in index:
         return None
     printed = (reading.get("read_number") or "").strip().lstrip("#").lower()
-    names = [_name(reading.get("read_" + face) or "") for face in ("front", "back")]
+    names = [name_key(reading.get("read_" + face) or "") for face in ("front", "back")]
     # A team or rookie title can occur several times. A printed number can narrow
     # those choices, but must never override a name that points to a different card.
     faces = [{k for k in index.by_name.get(name, ()) if k[:2] == key[:2]} for name in names]
@@ -342,7 +214,8 @@ def describe(app, rows, row, record, query: str = "") -> dict:
     cid = row["card_id"]
     reading = _reading(row, record)
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
-    options = _candidates(_index(app.guide()[0]), row, record, hint, size, query.strip()[:120])
+    index = checklist_search.index(app.guide()[0])
+    options = checklist_search.candidates(index, row, record, hint, size, query.strip()[:120])
     warning = checklist_conflict(app.guide, reading) or _warning(reading)
     if size == "conflict":
         warning = SIZE_WARNING
@@ -355,10 +228,10 @@ def describe(app, rows, row, record, query: str = "") -> dict:
         # Only expose a one-tap confirmation when the leading choice also fits unique
         # printed evidence. Keep the normal editor available for all other readings.
         matches = _reader_suggestions(app, reading, size)
-        if matches and _key(matches[0]) == _key(options[0]):
-            _, _, number, player = _key(matches[0])
+        if matches and checklist_key(matches[0]) == checklist_key(options[0]):
+            _, _, number, player = checklist_key(matches[0])
             printed = (reading.get("read_number") or "").strip().lstrip("#").lower()
-            if printed == number and player and _name(reading.get("read_front") or "") == player:
+            if printed == number and player and name_key(reading.get("read_front") or "") == player:
                 quick = matches[0]
     clue = None
     if not query and (item["check_pair"] or item["status"] == "review"):

@@ -218,12 +218,16 @@ def import_number(year: str, brand_key: str, card: dict) -> str:
     return number
 
 
+def number_key(year: str, brand_key: str, number: str) -> str:
+    """Normalize a printed number using its set's regional and series rules."""
+    return set_number(year, brand_key, number.strip().lstrip("#")).lower()
+
+
 def card_key(row: dict) -> tuple[str, str, str]:
     """Normalized ``(year, brand_key, number_key)`` lookup key for a card."""
     year = (row.get("year") or "").strip()
     maker = "".join(re.findall(r"[a-z0-9]+", (row.get("brand") or "").lower()))
-    number = (row.get("card_number") or "").strip().lstrip("#")
-    return year, maker, set_number(year, maker, number).lower()
+    return year, maker, number_key(year, maker, row.get("card_number") or "")
 
 
 def parse_amount(text: str, allow_zero: bool = True) -> str:
