@@ -4,7 +4,7 @@
 
 This directory builds a private, local SANE `epsonds` driver module (`src/card_grading/_epsonds_card_v1.so`) for **Scanner calibration** on an Epson FastFoto FF-680W.
 
-**Check scanner** reads the advertised capabilities and the front, back and origin adjustments. It sends no scan parameters or feed command. Adjustment values are read-only. The scanner can decline maintenance queries while still reporting its normal capabilities.
+**Check scanner** reads the advertised capabilities and the front, back and origin adjustments. It sends no scan parameters or feed command. Adjustment values are read-only. The scanner can decline maintenance queries while still reporting its normal capabilities, including transfer formats, JPEG quality limits and double-feed detection levels.
 
 Each calibration pass reads two or twenty page images in one duplex transfer. Load exactly one or ten cards and check the pairs for double feeds. Regular stack scanning, system drivers, firmware and NAS deployments are unaffected.
 
@@ -22,6 +22,14 @@ The spaces above separate four-byte codes for readability. The [Epson Scan 2 sou
 The driver rechecks the live `CAPA` flags on every open. It requires a positive `PARA` acknowledgement. For overscan passes it then uses a [control-mode results query](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Command.cpp#L1986-L2005) for `#ADF#ACQ`. Only a matching feeder mode and pixel window allow the transfer command `TRDT`. A missing reply, different setting or unexpected scanner crop stops the pass. There is no automatic fallback or retry.
 
 `sane.json` records the available modes and, for a verified overscan pass, `verified_window_px` in left, top, width, height order. Each face keeps its own page-end dimensions. CardAtlas preserves the JPEG transfer when available and does not pad shorter pages. Measure the backing in the received pixels to determine if an edge is visible. Historical requests have no readback and retain their original measurements.
+
+### Image detail and double feeds
+
+The two controls are independent. Existing passes retain the original JPEG 90 or native RGB path. A detail pass requires JPEG 100 in the current device's advertised range. The idle `RESA` can say RAW on a unit whose `CAPA` lists only JPEG. CardAtlas uses the advertised formats, keeps the original transfer and records the actual JPEG chroma sampling and exact matches to reference quality 90 or 100 quantization tables. A missing match means unknown. Quality 100 still uses JPEG.
+
+Epson maps [DFL1, DFL2 and DFL3](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L5036-L5131) to low, high and very low sensitivity respectively. The Wi-Fi unit checked here advertised DFL1 and DFL3 together. Device default sends no detection option. For a stack of separate paper cards you can test low sensitivity. Always verify the pairs. A jam, `errADF DFED` or `dfiDFED` stops acquisition even when it accompanies the last pixels of a face.
+
+With either option selected, the backend requires a single filtered `RESA` for `#ADF#ACQ#COL#RSM#RSS#FMT` plus `#JPG` for JPEG. It verifies the feeder, window, 24-bit color, both resolution axes, transfer format and requested quality before feeding, even in Card native. A scanner reporting an unsupported or different setting stops the pass. The capture options are stored with the pass and never written to the scanner's maintenance settings.
 
 ## Build & Test (macOS)
 
@@ -42,7 +50,7 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 | [`card-params.h`](card-params.h) | Feeder flag parsing and pre-feed parameter verification |
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
 
-Rebuild after updating the driver. Older binaries can still run Card native. Verified overscan requires the new entry points. Run **Check scanner** again with an empty feeder to discover the additional modes. To uninstall, close the app and remove `src/card_grading/_epsonds_card_v1.so`.
+Rebuild after updating the driver. Older binaries can still run Card native. Verified overscan and capture options require the corresponding entry points. Run **Check scanner** with an empty feeder to discover the additional modes. To uninstall, close the app and remove `src/card_grading/_epsonds_card_v1.so`.
 
 ## License
 

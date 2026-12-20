@@ -694,7 +694,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                stop_event: threading.Event | None = None,
                on_pages: Callable[[int], None] | None = None, *, calibration: bool = False,
                calibration_cards: int = 1,
-               card_mode: str | None = None, card_speed: str = "default") -> list[Path]:
+               card_mode: str | None = None, card_speed: str = "default",
+               card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
@@ -709,6 +710,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         raise CaptureError("Calibration needs a duplex scan with no driver crop or extra options")
     if card_speed != "default" and (card_mode is None or card_speed not in card_driver.SPEEDS):
         raise CaptureError("Speed selection requires a card calibration preset")
+    if not isinstance(card_options, card_driver.Options) or (card_options and card_mode is None):
+        raise CaptureError("Capture options require the FF-680W card calibration driver")
     if card_mode is not None:
         if (not calibration or card_mode not in card_driver.MODES or resolution not in (300, 600)
                 or scan_area_mm != DEFAULT_SCAN_AREA_MM or not card_driver.selected_device(device)):
@@ -745,6 +748,10 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command += ["--card-driver", card_mode]
             if card_speed != "default":
                 command += ["--card-speed", card_speed]
+            if card_options.detail:
+                command.append("--card-detail")
+            if card_options.double_feed != "default":
+                command += ["--double-feed", card_options.double_feed]
         for opt in extra_options:
             command.append(f"--extra-option={opt}")
     else:

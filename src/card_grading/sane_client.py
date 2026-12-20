@@ -31,6 +31,7 @@ EPSON_SCAN_TCP_PORT = 1865
 SANE_STATUS_GOOD = 0
 SANE_STATUS_CANCELLED = 2
 SANE_STATUS_EOF = 5
+SANE_STATUS_JAMMED = 6
 SANE_STATUS_NO_DOCS = 7
 
 SANE_TYPE_BOOL = 0
@@ -387,8 +388,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                              or args.driver_crop or args.extra_option):
         print("Calibration needs an uncropped duplex color scan without extra options", file=sys.stderr)
         return 1
-    if args.card_speed != "default" and not args.card_driver:
-        print("Speed selection requires the private calibration driver", file=sys.stderr)
+    card_options = card_driver.Options(args.card_detail, args.double_feed)
+    if (args.card_speed != "default" or card_options) and not args.card_driver:
+        print("Feed and quality options require the private calibration driver", file=sys.stderr)
         return 1
     if args.card_driver:
         # Direct backend calls omit the SANE dispatcher prefix. Never open the default device.
@@ -460,7 +462,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 raise RuntimeError("The scanner did not accept the requested resolution")
             diagnostics = {"settings": settings, "pages": []}
             if args.card_driver:
-                diagnostics = card_driver.prepare(lib, handle, args.card_driver, settings, args.card_speed)
+                diagnostics = card_driver.prepare(
+                    lib, handle, args.card_driver, settings, args.card_speed, card_options)
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -477,6 +480,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 return 0
             if args.card_driver:
                 scanning_started = rc == SANE_STATUS_GOOD
+                if rc == SANE_STATUS_JAMMED:
+                    raise RuntimeError("FF-680W reported a jam or double feed. Check the feeder and separate cards.")
                 card_driver.record_window(lib, handle, diagnostics, scanning_started)
             if rc != SANE_STATUS_GOOD:
                 print(f"sane_start (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
@@ -583,6 +588,8 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--calibration-cards", type=int, choices=card_driver.CALIBRATION_COUNTS, default=1)
     scan_p.add_argument("--card-driver", choices=card_driver.MODES, help="Use the private FF-680W calibration backend")
     scan_p.add_argument("--card-speed", choices=["default", *card_driver.SPEEDS], default="default")
+    scan_p.add_argument("--card-detail", action="store_true", help="Require confirmed JPEG quality 100")
+    scan_p.add_argument("--double-feed", choices=card_driver.DOUBLE_FEED, default="default")
     scan_p.add_argument("--extra-option", action="append", default=[])
     args = parser.parse_args(argv)
     if args.command == "list":

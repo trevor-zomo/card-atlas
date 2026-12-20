@@ -13,14 +13,19 @@ from PIL import Image
 
 from card_grading import capture, card_driver, sane_client
 
+# FF-680W Wi-Fi control-mode responses. The idle format is not a supported color transfer.
+CAPTURE_FLAGS = b"#ADFPEDT#ADFDFL1DFL3#ADFLDF #ADFEJCT#ADFRSMSLISTd300d600#JPGRANGd001d100"
+IDLE = b"#ADF#COLM008#FMTRAW #JPGd090#GMMUG10#RSMd050#RSSd050#PAGd000#BSZi0065536#ACQd000d000d424d775#---"
+VERIFY_CAPTURE = b"#ADF#ACQ#COL#RSM#RSS#FMT#JPG"
 
-def _frames(raw, pairs):
+
+def _frames(raw, pairs, quality=90):
     sides = []
     for face, color, rows in ((b"A", "blue", 782), (b"B", "red", 775)):
         images = []
         im = Image.new("RGB", (1296, rows), color)
         data = io.BytesIO()
-        im.save(data, format="JPEG")
+        im.save(data, format="JPEG", quality=quality, subsampling=1)
         pixels = im.tobytes() if raw else data.getvalue()
         for index in range(0, len(pixels), 65536):
             chunk = pixels[index:index + 65536]
@@ -38,12 +43,12 @@ def _frames(raw, pairs):
 
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
-              readback_header=b"", frames=None):
+              readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b""):
     info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
             b"#ADFOVSNd010d020#S/Nh008TESTONLY#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
-    images = _frames(raw, pairs) if frames is None else iter(frames)
+    images = _frames(raw, pairs, quality) if frames is None else iter(frames)
     channel, _ = listener.accept()
     with channel, channel.makefile("rb") as stream:
         channel.settimeout(8)
@@ -53,7 +58,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
 
         send(b"HELLO")
         pending = b""
-        applied = b""
+        applied = {}
         checking = False
         while header := stream.read(12):
             _, kind, _, size, _ = struct.unpack(">2sHHIH", header)
@@ -76,18 +81,19 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
             commands.append(request)
             cmd = request[:4]
             tokens = b""
-            if cmd == b"PARA" or request == b"RESAx0000008":
+            if cmd == b"PARA" or (cmd == b"RESA" and request != b"RESAx0000000"):
                 send(b"")
                 continue
-            if request == b"#ADF#ACQ":
+            if request.startswith(b"#ADF#ACQ"):
                 cmd = b"RESA"
                 tokens = readback_header
-                pending = (applied if readback is None else readback) + b"#---"
+                selected = b"".join(applied.get(k, b"") for k in request.split(b"#")[1:])
+                pending = (selected if readback is None else readback) + b"#---"
             elif cmd == b"#ADF":
                 cmd = b"PARA"
                 tokens = b"#parFAIL" if reject else ack
                 area = request.index(b"#ACQ")
-                applied = request[:request.index(b"#", 1)] + request[area:area + 36]
+                applied = {part[:3]: b"#" + part for part in request[:area + 36].split(b"#")[1:]}
             if checking:
                 pending = {b"INFO": b"#---", b"CAPA": limits + b"#---",
                            b"RESA": current + b"#---", b"FIN ": b""}[cmd]
@@ -95,6 +101,12 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
                 pending = info
             elif cmd == b"CAPA":
                 pending = capa
+            elif request == b"RESAx0000000":
+                pending = idle
+            elif cmd == b"STAT":
+                pending = status
+            elif cmd == b"TRDT":
+                tokens = transfer
             if cmd == b"IMG ":
                 tokens, pending = next(images)
             send((cmd + b"x%07x" % len(pending) + tokens + b"#---").ljust(64, b"\0"))
@@ -117,13 +129,15 @@ def loopback():
         listener.listen(1)
         commands = []
 
-        def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, dpi=300, **options):
+        def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, dpi=300,
+                card_options=card_driver.DEFAULT_OPTIONS, **options):
             sim = pool.submit(_simulate, listener, commands, **options)
             try:
                 if mode is None:
                     return capture.inspect_scanner("epsonds:net:127.0.0.1")
                 return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True, resolution=dpi,
-                                          calibration_cards=calibration_cards, card_mode=mode, card_speed=card_speed)
+                                          calibration_cards=calibration_cards, card_mode=mode, card_speed=card_speed,
+                                          card_options=card_options)
             finally:
                 sim.result()
 
@@ -192,6 +206,95 @@ def test_speed_must_be_advertised_at_scan_time(loopback, tmp_path):
     with pytest.raises(capture.CaptureError, match="speed"):
         run(tmp_path, "native", card_speed="slow", speed=b"#ADFFAST")
     assert not any(c.startswith((b"PARA", b"TRDT")) for c in commands)
+
+
+def test_formats_come_from_capabilities_not_the_idle_response(loopback):
+    run, commands = loopback
+    result = run(speed=CAPTURE_FLAGS, idle=IDLE)
+    assert result["formats"] == ["JPEG"] and result["jpeg_range"] == [1, 100]
+    assert result["double_feed"] == ["low", "very-low"]
+    assert not any(c.startswith((b"PARA", b"TRDT", b"IMG ")) for c in commands)
+
+
+@pytest.mark.parametrize("mode,dpi,detail,detection,adf", [
+    ("native", 300, True, "default", b"DPLX"),
+    ("overscan", 300, False, "very-low", b"DPLXOVSNDFL3"),
+    ("overscan-end", 600, True, "low", b"DPLXOVSNPEDTDFL1"),
+])
+def test_capture_options_are_checked_together_before_feed(loopback, tmp_path, mode, dpi, detail, detection, adf):
+    run, commands = loopback
+    options = card_driver.Options(detail, detection)
+    quality = 100 if detail else 90
+    pages = run(tmp_path, mode, card_options=options, dpi=dpi, speed=CAPTURE_FLAGS, idle=IDLE, quality=quality)
+    assert len(pages) == 2 and commands.count(b"TRDTx0000000") == 1
+    params, = [c for c in commands if c.startswith(b"#ADFDPLX")]
+    assert params.startswith(b"#ADF" + adf + b"#COLC024#FMTJPG #JPGd%03d" % quality)
+    assert commands.index(params) < commands.index(VERIFY_CAPTURE) < commands.index(b"TRDTx0000000")
+    assert commands.count(b"STATx0000000") == 1
+    report = json.loads((tmp_path / "sane.json").read_text())
+    assert report["capture_options"] == {"detail": detail, "double_feed": detection}
+    assert report["verified_dpi"] == dpi and report["verified_color_bits"] == 24
+    assert all(p["jpeg_table_match"] == quality and p["jpeg_sampling"] == "4:2:2" for p in report["pages"])
+    assert card_driver.confirmed(report, mode, "default", dpi, 1, require_readback=True, options=options)
+    assert not card_driver.confirmed(report, mode, "default", dpi, 1, require_readback=True)
+    del report["verified_dpi"]
+    assert not card_driver.confirmed(report, mode, "default", dpi, 1, require_readback=False, options=options)
+
+
+@pytest.mark.parametrize("advertised", [
+    b"", b"#JPGRANGd001d090", b"#JPGRANGd001d10", b"#JPGRANGd000d100", b"#JPGRANGd001d100X",
+    b"#JPGRANGd101d100", b"#JPGRANGd001d100#JPGRANGd001d090",
+])
+def test_jpeg_100_requires_an_unambiguous_live_range(loopback, tmp_path, advertised):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="quality 100"):
+        run(tmp_path, "native", speed=advertised, card_options=card_driver.Options(True), idle=IDLE)
+    assert not any(c.startswith((b"PARA", b"TRDT")) for c in commands)
+
+
+def test_no_high_sensitivity_inferred_from_two_dfl_tokens(loopback, tmp_path):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="double-feed"):
+        run(tmp_path, "native", card_options=card_driver.Options(False, "high"), speed=CAPTURE_FLAGS)
+    assert not any(c.startswith((b"PARA", b"TRDT")) for c in commands)
+
+
+@pytest.mark.parametrize("field,replacement", [
+    (b"#JPGd100", b"#JPGd090"), (b"#JPGd100", b""), (b"#JPGd100", b"#JPGd100#JPGd100"),
+    (b"DFL1", b"DFL3"), (b"DFL1", b""), (b"DFL1", b"DFL1DFL3"), (b"C024", b"M008"),
+    (b"JPG ", b"RAW "), (b"RSMd300", b"RSMd600"), (b"RSSd300", b"RSSd300x"),
+])
+def test_coerced_or_missing_settings_abort_before_native_feed(loopback, tmp_path, field, replacement):
+    run, commands = loopback
+    applied = b"#ADFDPLXDFL1#ACQd625d000i0001296i0001181#COLC024#RSMd300#RSSd300#FMTJPG #JPGd100"
+    with pytest.raises(capture.CaptureError, match="did not confirm"):
+        run(tmp_path, "native", card_options=card_driver.Options(True, "low"),
+            speed=CAPTURE_FLAGS, readback=applied.replace(field, replacement))
+    assert commands.count(VERIFY_CAPTURE) == 1
+    assert not any(c.startswith((b"IMG ", b"TRDT")) for c in commands)
+
+
+@pytest.mark.parametrize("warning", [b"#dfiDFED", b"#errADF DFED"])
+def test_double_feed_with_final_pixels_cannot_complete_a_pair(loopback, tmp_path, warning):
+    run, commands = loopback
+    jpeg = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(jpeg, format="JPEG")
+    frames = [(b"#typIMGA#peni0000064i0000064" + warning, jpeg.getvalue())]
+    with pytest.raises(capture.CaptureError, match="double feed"):
+        run(tmp_path, "native", frames=frames)
+    assert commands.count(b"IMG x0000000") == 1 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("warning", [{"status": b"#ERRADF DFED#---"}, {"transfer": b"#errADF DFED"}])
+def test_existing_double_feed_blocks_capture_without_retry(loopback, tmp_path, warning):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="double feed"):
+        run(tmp_path, "native", **warning)
+    assert commands.count(b"STATx0000000") == 1
+    assert commands.count(b"TRDTx0000000") == int("transfer" in warning)
+    assert not any(c.startswith(b"IMG ") for c in commands)
+    if "status" in warning:
+        assert not any(c.startswith(b"PARA") for c in commands)
 
 
 def test_speed_is_sent_only_in_the_scan_request(loopback, tmp_path):

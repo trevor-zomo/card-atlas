@@ -10,6 +10,36 @@ sane_epsonds_card_flags_v1(SANE_Handle handle)
 	return s->hw->card_caps & (CARD_OVSN | CARD_OVTN | CARD_PEDT);
 }
 
+/* Separate entry points keep older clients and the inspection struct ABI intact. */
+SANE_Int
+sane_epsonds_card_formats_v1(SANE_Handle handle, SANE_Int limits[2])
+{
+	const epsonds_scanner *s = handle;
+	if (!limits || sane_epsonds_card_flags_v1(handle) < 0)
+		return -1;
+	limits[0] = s->hw->card_jpeg_min;
+	limits[1] = s->hw->card_jpeg_max;
+	return s->hw->card_caps & (CARD_JPEG | CARD_RAW | CARD_DFL1 | CARD_DFL2 | CARD_DFL3);
+}
+
+SANE_Status
+sane_epsonds_card_options_v1(SANE_Handle handle, SANE_Bool detail, SANE_Int detection)
+{
+	epsonds_scanner *s = handle;
+	SANE_Int limits[2];
+	SANE_Int caps = sane_epsonds_card_formats_v1(handle, limits);
+	if (caps < 0 || !s->card_mode || s->scanning ||
+	    (detection && detection != CARD_DFL1 && detection != CARD_DFL2 && detection != CARD_DFL3))
+		return SANE_STATUS_INVAL;
+	if ((detection && !(caps & detection)) ||
+	    !(caps & (s->mode_jpeg ? CARD_JPEG : CARD_RAW)) ||
+	    (detail && (!s->mode_jpeg || limits[1] != 100)))
+		return SANE_STATUS_UNSUPPORTED;
+	s->card_detail = detail;
+	s->card_dfd = detection;
+	return SANE_STATUS_GOOD;
+}
+
 /* Return the available flags even if the requested combination is absent.
  * In that case leave the handle unprepared and refuse the private scan. */
 SANE_Int

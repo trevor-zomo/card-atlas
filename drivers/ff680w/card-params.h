@@ -7,6 +7,7 @@ card_adf_flags(const char *value, int len)
 	static const struct { char code[4]; SANE_Int flag; } codes[] = {
 		{"DPLX", CARD_DPLX}, {"OVSN", CARD_OVSN}, {"OVTN", CARD_OVTN},
 		{"PEDT", CARD_PEDT}, {"FAST", CARD_FAST}, {"SLOW", CARD_SLOW},
+		{"DFL1", CARD_DFL1}, {"DFL2", CARD_DFL2}, {"DFL3", CARD_DFL3},
 		{"SKEW", CARD_EDIT}, {"CRP ", CARD_EDIT}, {"CRPI", CARD_EDIT}
 	};
 	SANE_Int flags = 0;
@@ -19,36 +20,108 @@ card_adf_flags(const char *value, int len)
 	return flags;
 }
 
-/* ACQ is left, top, width and height in pixels. Compare all four fields,
- * accepting decimal widths used by the scanner, never partial integers. */
+/* Nonnegative ESC/I-2 decimals only. A truncated field is never zero. */
+static int
+card_number(const char **cursor, int *remaining)
+{
+	const char *value = *cursor;
+	if (*remaining < 4 || (*value != 'd' && *value != 'i'))
+		return -1;
+	int size = *value == 'd' ? 4 : 8;
+	if (*remaining < size)
+		return -1;
+	int n = 0;
+	for (int j = 1; j < size; ++j) {
+		if (value[j] < '0' || value[j] > '9')
+			return -1;
+		n = n * 10 + (value[j] - '0');
+	}
+	*remaining -= size;
+	*cursor += size;
+	return n;
+}
+
+/* Only CAPA describes usable formats. In particular a JPEG-only FF-680W
+ * can report RAW in its idle (monochrome, 50 dpi) RESA response. */
+static void
+card_capability(epsonds_scanner *s, const char *token, int len)
+{
+	const char *value = token + 3;
+	if (!memcmp(token, "ADF", 3)) {
+		s->hw->card_caps |= card_adf_flags(value, len);
+		if (s->hw->card_caps & CARD_DPLX)
+			s->hw->adf_is_duplex = SANE_TRUE;
+	} else if (len >= 8 && !(len % 4) && !memcmp(token, "FMTLIST", 7)) {
+		for (int i = 4; i < len; i += 4) {
+			if (!memcmp(value + i, "JPG ", 4))
+				s->hw->card_caps |= CARD_JPEG;
+			if (!memcmp(value + i, "RAW ", 4))
+				s->hw->card_caps |= CARD_RAW;
+		}
+	} else if (!memcmp(token, "JPG", 3)) {
+		/* Duplicated or malformed limits cannot authorize a quality change. */
+		int previous = s->hw->card_jpeg_max;
+		s->hw->card_jpeg_max = -1;
+		if (previous || len < 12 || memcmp(value, "RANG", 4))
+			return;
+		value += 4;
+		len -= 4;
+		int low = card_number(&value, &len);
+		int high = card_number(&value, &len);
+		if (!len && low >= 1 && low <= high && high <= 100) {
+			s->hw->card_jpeg_min = low;
+			s->hw->card_jpeg_max = high;
+		}
+	}
+}
+
+/* ACQ is left, top, width and height in pixels. */
 static SANE_Bool
 card_same_area(const epsonds_scanner *s, const char *value, int len)
 {
 	const SANE_Int expected[] = {s->left, s->top, s->params.pixels_per_line, s->params.lines};
-	for (int i = 0; i < 4; ++i) {
-		if (len < 4 || (*value != 'd' && *value != 'i'))
+	for (int i = 0; i < 4; ++i)
+		if (card_number(&value, &len) != expected[i])
 			return SANE_FALSE;
-		int size = *value == 'd' ? 4 : 8;
-		if (len < size)
-			return SANE_FALSE;
-		int n = 0;
-		for (int j = 1; j < size; ++j) {
-			if (value[j] < '0' || value[j] > '9')
-				return SANE_FALSE;
-			n = n * 10 + (value[j] - '0');
-		}
-		if (n != expected[i])
-			return SANE_FALSE;
-		len -= size;
-		value += size;
-	}
 	return len == 0;
 }
 
+enum {
+	CHECK_ADF = 1, CHECK_ACQ = 2, CHECK_COL = 4, CHECK_RSM = 8,
+	CHECK_RSS = 16, CHECK_FMT = 32, CHECK_JPG = 64
+};
+
 struct card_parameters {
 	const epsonds_scanner *scanner;
-	SANE_Bool accepted, adf, area;
+	SANE_Bool accepted;
+	int required, seen;
 };
+
+/* STAT uses upper-case ERR. Other command headers use lower-case err.
+ * A non-stop double-feed notification can accompany the last pixels. */
+static SANE_Status
+card_status_cb(void *opaque, char *token, int len)
+{
+	(void) opaque;
+	if (len == 4 && !memcmp(token, "dfiDFED", 7))
+		return SANE_STATUS_JAMMED;
+	if (len == 4 && !memcmp(token, "atnCAN ", 7))
+		return SANE_STATUS_CANCELLED;
+	if (!memcmp(token, "nrd", 3))
+		return SANE_STATUS_DEVICE_BUSY;
+	if (memcmp(token, "ERR", 3) && memcmp(token, "err", 3))
+		return SANE_STATUS_GOOD;
+	if (len == 8 && !memcmp(token + 3, "ADF ", 4)) {
+		const char *cause = token + 7;
+		if (!memcmp(cause, "PE  ", 4))
+			return SANE_STATUS_NO_DOCS;
+		if (!memcmp(cause, "OPN ", 4))
+			return SANE_STATUS_COVER_OPEN;
+		if (!memcmp(cause, "DFED", 4) || !memcmp(cause, "PJ  ", 4))
+			return SANE_STATUS_JAMMED;
+	}
+	return SANE_STATUS_IO_ERROR;
+}
 
 static SANE_Status
 card_parameter_cb(void *opaque, char *token, int len)
@@ -56,29 +129,52 @@ card_parameter_cb(void *opaque, char *token, int len)
 	struct card_parameters *p = opaque;
 	const epsonds_scanner *s = p->scanner;
 	const char *value = token + 3;
-	if (!memcmp(token, "err", 3) || !memcmp(token, "nrd", 3))
-		return SANE_STATUS_IO_ERROR;
+	int field = 0;
+	SANE_Status status = card_status_cb(opaque, token, len);
+	if (status != SANE_STATUS_GOOD)
+		return status;
 	if (!memcmp(token, "par", 3)) {
 		/* A lost or missing parameter block must never trigger TRDT. */
-		if (p->accepted || len != 4 || memcmp(value, "OK  ", 4))
+		if (p->accepted || p->required || len != 4 || memcmp(value, "OK  ", 4))
 			return SANE_STATUS_INVAL;
 		p->accepted = SANE_TRUE;
 	} else if (!memcmp(token, "ADF", 3)) {
 		SANE_Int actual = card_adf_flags(value, len);
-		SANE_Int expected = CARD_DPLX | s->card_flags;
+		SANE_Int expected = CARD_DPLX | s->card_flags | s->card_dfd;
 		if (s->card_speed == 1)
 			expected |= CARD_FAST;
 		else if (s->card_speed == 2)
 			expected |= CARD_SLOW;
 		else
 			actual &= ~(CARD_FAST | CARD_SLOW);
-		if (!p->accepted || p->adf || actual != expected)
+		if (actual != expected)
 			return SANE_STATUS_INVAL;
-		p->adf = SANE_TRUE;
+		field = CHECK_ADF;
 	} else if (!memcmp(token, "ACQ", 3)) {
-		if (!p->accepted || p->area || !card_same_area(s, value, len))
+		if (!card_same_area(s, value, len))
 			return SANE_STATUS_INVAL;
-		p->area = SANE_TRUE;
+		field = CHECK_ACQ;
+	} else if (!memcmp(token, "COL", 3)) {
+		if (len != 4 || memcmp(value, "C024", 4))
+			return SANE_STATUS_INVAL;
+		field = CHECK_COL;
+	} else if (!memcmp(token, "FMT", 3)) {
+		if (len != 4 || memcmp(value, s->mode_jpeg ? "JPG " : "RAW ", 4))
+			return SANE_STATUS_INVAL;
+		field = CHECK_FMT;
+	} else if (!memcmp(token, "RSM", 3) || !memcmp(token, "RSS", 3)) {
+		if (card_number(&value, &len) != s->val[OPT_RESOLUTION].w || len)
+			return SANE_STATUS_INVAL;
+		field = token[2] == 'M' ? CHECK_RSM : CHECK_RSS;
+	} else if (!memcmp(token, "JPG", 3)) {
+		if (card_number(&value, &len) != (s->card_detail ? 100 : 90) || len)
+			return SANE_STATUS_INVAL;
+		field = CHECK_JPG;
+	}
+	if (field) {
+		if (!(p->required & field) || (p->seen & field))
+			return SANE_STATUS_INVAL;
+		p->seen |= field;
 	}
 	return SANE_STATUS_GOOD;
 }
@@ -94,17 +190,25 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 	if (!p.accepted)
 		return SANE_STATUS_INVAL;
 	s->card_check = 0;
-	if (!s->card_flags)
+	if (!s->card_flags && !s->card_detail && !s->card_dfd)
 		return SANE_STATUS_GOOD;
 
-	/* Ask only for the active feeder flags and window, never maintenance
-	 * data. Require both in this response, independent of device discovery. */
-	p.adf = p.area = SANE_FALSE;
+	/* One filtered control-mode query before TRDT. Never use idle settings
+	 * or an earlier hardware inspection as proof of the applied parameters. */
+	char query[] = "#ADF#ACQ#COL#RSM#RSS#FMT#JPG";
+	int size = 8;
+	p.required = CHECK_ADF | CHECK_ACQ;
+	if (s->card_detail || s->card_dfd) {
+		size = sizeof(query) - 1 - (s->mode_jpeg ? 0 : 4);
+		p.required |= CHECK_COL | CHECK_RSM | CHECK_RSS | CHECK_FMT;
+		if (s->mode_jpeg)
+			p.required |= CHECK_JPG;
+	}
 	s->card_check = -2;
-	status = esci2_cmd(s, "RESAx0000000", 12, "#ADF#ACQ", 8, &p, card_parameter_cb);
+	status = esci2_cmd(s, "RESAx0000000", 12, query, size, &p, card_parameter_cb);
 	if (status != SANE_STATUS_GOOD)
 		return status;
-	if (!p.adf || !p.area)
+	if (p.seen != p.required)
 		return SANE_STATUS_INVAL;
 	s->card_check = 1;
 	return SANE_STATUS_GOOD;
