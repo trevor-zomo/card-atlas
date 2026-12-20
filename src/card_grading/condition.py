@@ -165,7 +165,17 @@ def _difference(rgb: np.ndarray, border: np.ndarray, dpi: float) -> np.ndarray:
     return difference
 
 
-def _stock_fields(rgb: np.ndarray, border: np.ndarray, dpi: float, difference: np.ndarray, *,
+def _backing_colour(pixels: np.ndarray, border: np.ndarray, dpi: float, *, dark: bool) -> np.ndarray | None:
+    """Sample the outer half millimetre. Dark borders require a light backing in all channels."""
+    frame = max(2, round(0.5 / 25.4 * dpi))
+    outer = np.concatenate([pixels[:frame].reshape(-1, 3), pixels[-frame:].reshape(-1, 3),
+                            pixels[:, :frame].reshape(-1, 3), pixels[:, -frame:].reshape(-1, 3)])
+    light = rgb.minimum(outer) > 80 if dark else rgb.maximum(outer) > 60
+    surround = outer[(rgb.maximum(np.abs(outer - border)) > TOLERANCE) & light]
+    return np.median(surround, axis=0).astype(np.float32) if len(surround) >= 50 else None
+
+
+def _stock_fields(face: BorderAnalysis, border: np.ndarray, dpi: float, difference: np.ndarray, *,
                   printed_back: bool) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Stock evidence for edge fitting and for the material inside the tips.
 
@@ -177,28 +187,21 @@ def _stock_fields(rgb: np.ndarray, border: np.ndarray, dpi: float, difference: n
     scan are surround either way. ``None`` when the border cannot be told from the backing (a grey
     border in front of the grey backing), or no backing shows.
     """
-    frame = max(2, round(0.5 / 25.4 * dpi))
-    outer = np.concatenate([rgb[:frame].reshape(-1, 3), rgb[-frame:].reshape(-1, 3),
-                            rgb[:, :frame].reshape(-1, 3), rgb[:, -frame:].reshape(-1, 3)])
-    surround = outer[(np.abs(outer - border).max(axis=1) > TOLERANCE) & (outer.max(axis=1) > 60)]
-    if len(surround) < 50:
+    backing = _backing_colour(face.pixels, border, dpi, dark=False)
+    if backing is None:
         return None, None
-    backing = np.median(surround, axis=0)
     contrast = (border[0] - border[2]) - (backing[0] - backing[2])
     if contrast < MIN_WARMTH_CONTRAST:
         field = difference if np.abs(backing - border).max() >= 2 * TOLERANCE else None
         return field, field
-    # (only the frame matters, but these are cheap over the whole image; inside the frame all is card)
-    warmth = rgb[:, :, 0] - rgb[:, :, 2]
-    field = ((border[0] - border[2]) - warmth) * (2 * TOLERANCE / contrast)
-    brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-    shadow = brightest < min(border.max(), backing.max()) - SHADOW_DARKER
+    field = ((border[0] - border[2]) + face.blue) * (2 * TOLERANCE / contrast)
+    shadow = face.brightest < min(border.max(), backing.max()) - SHADOW_DARKER
     material = field
     if printed_back:
         # A warm printed stripe can run right into a corner of a card back.
         # It can support paper along an inward ray, but must never move the
         # fitted edge or supply missing backing. Leave dark neutral fill out.
-        ink = shadow & (brightest >= FILL_DARK) & (warmth >= 2 * BACKING_BLUE)
+        ink = shadow & (face.brightest >= FILL_DARK) & (face.blue <= -2 * BACKING_BLUE)
         material = field.copy()
         material[shadow & ~ink] = 255.0
     field[shadow] = 255.0
@@ -210,7 +213,16 @@ def _is_dark_border(border: np.ndarray) -> bool:
     return float(border.max()) <= DARK_BORDER_MAX and float(border.max() - border.min()) <= DARK_BORDER_SPREAD
 
 
-def _dark_border_fields(rgb: np.ndarray, border: np.ndarray,
+def _light_and_cool(face: BorderAnalysis) -> tuple[np.ndarray, np.ndarray]:
+    """Scale the two backing cues separately. A black frame and a coloured one combine them differently."""
+    low, high = DARK_CARD
+    light = (face.brightest.astype(np.float32) - low) / (high - low)
+    warm_stock = 2.0 * BACKING_BLUE
+    cool = (warm_stock + face.blue.astype(np.float32)) / warm_stock
+    return np.clip(light, 0, 1, out=light), np.clip(cool, 0, 1, out=cool)
+
+
+def _dark_border_fields(face: BorderAnalysis, border: np.ndarray,
                         dpi: float) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """For a card with a black border (such as 1971 Topps): the stock, mark and surround fields.
 
@@ -219,28 +231,18 @@ def _dark_border_fields(rgb: np.ndarray, border: np.ndarray,
     as discoloured card stock rather than missing cardboard, while a physically rounded corner
     reveals the backing and counts as corner wear. ``None`` when no light backing shows.
     """
-    frame = max(2, round(0.5 / 25.4 * dpi))
-    outer = np.concatenate([rgb[:frame].reshape(-1, 3), rgb[-frame:].reshape(-1, 3),
-                            rgb[:, :frame].reshape(-1, 3), rgb[:, -frame:].reshape(-1, 3)])
-    surround = outer[(np.abs(outer - border).max(axis=1) > TOLERANCE) & (outer.min(axis=1) > 80)]
-    if len(surround) < 50:
+    backing = _backing_colour(face.pixels, border, dpi, dark=True)
+    if backing is None or np.abs(backing - border).max() < 2 * TOLERANCE:
         return None
-    backing = np.median(surround, axis=0)
-    if np.abs(backing - border).max() < 2 * TOLERANCE:
-        return None
-    brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-    colour = brightest - np.minimum(np.minimum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-    light = np.clip((brightest - DARK_CARD[0]) / (DARK_CARD[1] - DARK_CARD[0]), 0.0, 1.0)
-    warm_stock = 2.0 * BACKING_BLUE
-    not_warm = np.clip((warm_stock - (rgb[:, :, 0] - rgb[:, :, 2])) / warm_stock, 0.0, 1.0)
-    uncoloured = np.clip((2.0 * COLOUR_MIN - colour) / COLOUR_MIN, 0.0, 1.0)
-    field = (2.0 * TOLERANCE * light * not_warm * uncoloured).astype(np.float32)
+    light, cool = _light_and_cool(face)
+    uncoloured = np.clip((2.0 * COLOUR_MIN - face.spread.astype(np.float32)) / COLOUR_MIN, 0.0, 1.0)
+    field = 2.0 * TOLERANCE * light * cool * uncoloured
     mark_floor = max(float(border.max()) + TOLERANCE, 60.0)
-    marked = np.where(brightest >= mark_floor, 2.0 * TOLERANCE, 0.0).astype(np.float32)
+    marked = (face.brightest >= mark_floor).astype(np.float32) * (2.0 * TOLERANCE)
     return field, marked, field
 
 
-def _colour_fields(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _colour_fields(face: BorderAnalysis) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """For a card whose border is not plain: the fields that ``_stock_fields`` and ``_difference`` give for one that is.
 
     How unlike card every pixel is (by how little colour it has, how light it is, and whether it is
@@ -248,18 +250,15 @@ def _colour_fields(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]
     card), how unlike the border (a mark is card without colour), and the same field with only the
     backing and what lies beyond the scan as surround, which is what the marks are counted on.
     """
-    brightest = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-    colour = brightest - np.minimum(np.minimum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-    fill = brightest < FILL_DARK
-    light = np.clip((brightest - DARK_CARD[0]) / (DARK_CARD[1] - DARK_CARD[0]), 0, 1)
-    warm_stock = 2.0 * BACKING_BLUE
-    not_warm = np.clip((warm_stock - (rgb[:, :, 0] - rgb[:, :, 2])) / warm_stock, 0, 1)
-    uncoloured = np.clip(1 - colour / (2 * COLOUR_MIN), 0, 1)
-    field = (2 * TOLERANCE * np.minimum(uncoloured, light * not_warm)).astype(np.float32)
+    fill = face.brightest < FILL_DARK
+    light, cool = _light_and_cool(face)
+    uncoloured = np.clip(1 - face.spread.astype(np.float32) / (2 * COLOUR_MIN), 0, 1)
+    field = 2 * TOLERANCE * np.minimum(uncoloured, light * cool)
     field[fill] = 255.0
-    backing = (colour < COLOUR_MIN) & (rgb[:, :, 2] - rgb[:, :, 0] > BACKING_BLUE) & (brightest >= DARK_CARD[1])
-    marked = np.where((colour < COLOUR_MIN) & (brightest >= DARK_CARD[1]) & ~backing, 2 * TOLERANCE, 0.0)
-    return field, marked.astype(np.float32), np.where(backing | fill, 255.0, 0.0).astype(np.float32)
+    neutral = (face.spread < COLOUR_MIN) & (face.brightest >= DARK_CARD[1])
+    backing = neutral & (face.blue > BACKING_BLUE)
+    marked = (neutral & ~backing).astype(np.float32) * (2 * TOLERANCE)
+    return field, marked, (backing | fill).astype(np.float32) * 255.0
 
 
 def _first_card(strip: np.ndarray) -> np.ndarray:
@@ -301,6 +300,8 @@ def _fringe(axis: np.ndarray, strip: np.ndarray, dpi: float, visible: np.ndarray
     Keep the revised field for the wear measurement as well as the edge fit.
     """
     reach = max(5, round(0.55 * dpi / 25.4))
+    # Signed differences are needed only in this narrow fringe of the RGB scan.
+    axis = axis[:, :reach + RUN].astype(np.float32)
     sample = axis[:, reach:reach + RUN]
     if sample.shape[1] < RUN:
         return np.zeros(len(axis), dtype=bool)
@@ -353,7 +354,7 @@ def _edges(field: np.ndarray, dpi: float, source: np.ndarray, *,
             # On saturated borders a scanner can tint the last row of backing.
             # Accept a narrow strip only when that row is neutral and the ink
             # just inside it is distinct. Keep the measured crossing unaltered.
-            outside = axis[:, 0]
+            outside = axis[:, 0].astype(np.float32)
             ink = axis[:, min(depth - 1, round(0.5 / 25.4 * dpi), axis.shape[1] - 1)]
             neutral = ((np.ptp(outside, axis=1) <= TOLERANCE)
                        & (outside[:, 0] - outside[:, 2] <= 10) & (outside.max(axis=1) > 85))
@@ -598,7 +599,6 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     """Locate the stock and measure the tips in the same coordinates as the printed border."""
     if min(face.pixels.shape[:2]) < 100:
         return None
-    rgb = face.pixels.astype(np.float32)
     border, plain = face.sample
     # (two colours that are much alike pass for one plain border: the design says which it is;
     # a black border must not route through _colour_fields where dark pixels count as warp fill)
@@ -607,26 +607,26 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     border_kind = "colour"
     if _is_dark_border(border):
         border_kind = "dark"
-        fields = _dark_border_fields(rgb, border, dpi)
+        fields = _dark_border_fields(face, border, dpi)
         field, marked, stock = fields if fields is not None else (None, None, None)
     elif plain and not (centring and centring.framed):
         border_kind = "plain"
-        marked = _difference(rgb, border, dpi)
-        field, material = _stock_fields(rgb, border, dpi, marked, printed_back=side == "back")
+        marked = _difference(face.pixels, border, dpi)
+        field, material = _stock_fields(face, border, dpi, marked, printed_back=side == "back")
         stock = field
     elif centring is None and side == "back":
         # Back without measurable centering: try stock warmth/contrast first, fall back to colour field
-        marked = _difference(rgb, border, dpi)
-        field, material = _stock_fields(rgb, border, dpi, marked, printed_back=True)
+        marked = _difference(face.pixels, border, dpi)
+        field, material = _stock_fields(face, border, dpi, marked, printed_back=True)
         stock = field
         if field is None:
-            field, marked, stock = _colour_fields(rgb)
+            field, marked, stock = _colour_fields(face)
     else:
-        field, marked, stock = _colour_fields(rgb)
+        field, marked, stock = _colour_fields(face)
         coloured = True
     if field is None:
         return None   # the card cannot be told from what lies behind it
-    edges = _edges(field, dpi, rgb, coloured=coloured)
+    edges = _edges(field, dpi, face.pixels, coloured=coloured)
     reasons: dict[str, str] = {}
     points = _corner_points(edges, field.shape, dpi, reasons)
     points = {name: None if start in CORNERS[name] else point for name, point in points.items()}
@@ -638,7 +638,7 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     retry = {name for name, why in reasons.items() if why == "no_backing" and start not in CORNERS[name]}
     recovered = set()
     if coloured and retry and scans.card_size(*sorted(field.shape), dpi, tolerance=0.045):
-        revised = _edges(field, dpi, rgb, coloured=True, fringe=True)
+        revised = _edges(field, dpi, face.pixels, coloured=True, fringe=True)
         rejected = {}
         extra = _corner_points(revised, field.shape, dpi, rejected, check_fringe=True)
         for name in retry:

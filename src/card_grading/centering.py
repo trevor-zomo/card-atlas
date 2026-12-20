@@ -213,17 +213,55 @@ def scan_start_candidates(image: Image.Image) -> tuple[str, ...]:
     return tied(backing, min(backing, key=backing.get))
 
 
-class _Frame:
-    """Share colour measurements across the two framed designs for one aligned face."""
+class BorderAnalysis:
+    """Per-face RGB pixels and the border sample shared with condition assessment."""
 
     def __init__(self, pixels: np.ndarray):
-        self.brightest = rgb.maximum(pixels)
-        self.darkest = rgb.minimum(pixels)
-        self.spread = self.brightest - self.darkest
-        self.blue = np.subtract(pixels[:, :, 2], pixels[:, :, 0], dtype=np.int16)
+        self.pixels = pixels
+
+    @cached_property
+    def brightest(self) -> np.ndarray:
+        return rgb.maximum(self.pixels)
+
+    @cached_property
+    def darkest(self) -> np.ndarray:
+        return rgb.minimum(self.pixels)
+
+    @cached_property
+    def spread(self) -> np.ndarray:
+        return self.brightest - self.darkest
+
+    @cached_property
+    def blue(self) -> np.ndarray:
+        """Signed blue minus red. Warm stock is negative, cool scanner backing positive."""
+        return np.subtract(self.pixels[:, :, 2], self.pixels[:, :, 0], dtype=np.int16)
 
     def white(self, blue_limit: int) -> np.ndarray:
         return (self.darkest >= WHITE_MIN) & (self.spread <= WHITE_SPREAD) & (self.blue <= blue_limit)
+
+    @cached_property
+    def sample(self) -> tuple[np.ndarray, bool]:
+        """Median of a ring just inside the stock and whether it is a plain border."""
+        height, width = self.pixels.shape[:2]
+        x, y = max(1, round(width * EDGE_SKIP_FRACTION)), max(1, round(height * EDGE_SKIP_FRACTION))
+        dx, dy = max(1, round(width * BORDER_SAMPLE_FRACTION)), max(1, round(height * BORDER_SAMPLE_FRACTION))
+        inner = self.pixels[y:height - y, x:width - x]
+        ring = np.concatenate([inner[:dy].reshape(-1, 3), inner[-dy:].reshape(-1, 3),
+                               inner[:, :dx].reshape(-1, 3), inner[:, -dx:].reshape(-1, 3)])
+        colour = np.median(ring, axis=0).astype(np.float32)
+        noise = rgb.maximum(np.abs(ring - colour)) > COLOR_TOLERANCE
+        return colour, bool(noise.mean() <= MAX_BORDER_NOISE)
+
+    def measure(self, start: str) -> Centering | None:
+        """Try the black frame first so frayed black edges cannot mimic a two-colour frame."""
+        height, width = self.pixels.shape[:2]
+        if min(height, width) < 50:
+            return None
+        if width <= height:
+            if borders := _dark_framed(self, start) or _framed(self, start):
+                return borders
+        colour, plain = self.sample
+        return _measure_plain(self.pixels, colour) if plain else None
 
 
 def _profiles(down: slice, across: slice, *masks: np.ndarray) -> Iterator[tuple[str, tuple[np.ndarray, ...]]]:
@@ -246,10 +284,10 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
     """
     if image.width < 50 or image.width > image.height:
         return None
-    return _framed(_Frame(rgb.pixels(image)), start)
+    return _framed(BorderAnalysis(rgb.pixels(image)), start)
 
 
-def _framed(frame: _Frame, start: str) -> Centering | None:
+def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
     height, width = frame.brightest.shape
     white = frame.white(WHITE_BLUE)
     card = ((frame.spread > CARD_COLOUR) | (frame.brightest < CARD_DARK)) & (frame.brightest >= FILL_DARK)
@@ -324,10 +362,10 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
     """
     if image.width < 50 or image.width > image.height:
         return None
-    return _dark_framed(_Frame(rgb.pixels(image)), start)
+    return _dark_framed(BorderAnalysis(rgb.pixels(image)), start)
 
 
-def _dark_framed(frame: _Frame, start: str) -> Centering | None:
+def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
     height, width = frame.brightest.shape
     white = frame.white(DARK_WHITE_BLUE)
     dark = (frame.brightest < DARK_BORDER_MAX) & (frame.spread < CARD_COLOUR)
@@ -410,38 +448,6 @@ def measure_scan(image: Image.Image, start: str = "") -> tuple[Centering | None,
 def measure_aligned(image: Image.Image, start: str = "") -> Centering | None:
     """Measure a prepared face without doing another alignment pass."""
     return BorderAnalysis(rgb.pixels(image)).measure(start)
-
-
-class BorderAnalysis:
-    """Per-face RGB pixels and the border sample shared with condition assessment."""
-
-    def __init__(self, pixels: np.ndarray):
-        self.pixels = pixels
-
-    @cached_property
-    def sample(self) -> tuple[np.ndarray, bool]:
-        """Median of a ring just inside the stock and whether it is a plain border."""
-        height, width = self.pixels.shape[:2]
-        x, y = max(1, round(width * EDGE_SKIP_FRACTION)), max(1, round(height * EDGE_SKIP_FRACTION))
-        dx, dy = max(1, round(width * BORDER_SAMPLE_FRACTION)), max(1, round(height * BORDER_SAMPLE_FRACTION))
-        inner = self.pixels[y:height - y, x:width - x]
-        ring = np.concatenate([inner[:dy].reshape(-1, 3), inner[-dy:].reshape(-1, 3),
-                               inner[:, :dx].reshape(-1, 3), inner[:, -dx:].reshape(-1, 3)])
-        colour = np.median(ring, axis=0).astype(np.float32)
-        noise = rgb.maximum(np.abs(ring - colour)) > COLOR_TOLERANCE
-        return colour, bool(noise.mean() <= MAX_BORDER_NOISE)
-
-    def measure(self, start: str) -> Centering | None:
-        """Try the black frame first so frayed black edges cannot mimic a two-colour frame."""
-        height, width = self.pixels.shape[:2]
-        if min(height, width) < 50:
-            return None
-        if width <= height:
-            frame = _Frame(self.pixels)
-            if borders := _dark_framed(frame, start) or _framed(frame, start):
-                return borders
-        colour, plain = self.sample
-        return _measure_plain(self.pixels, colour) if plain else None
 
 
 def _measure_plain(pixels: np.ndarray, border_color: np.ndarray) -> Centering | None:

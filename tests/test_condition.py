@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageOps
 
@@ -225,6 +226,20 @@ def test_a_border_that_the_scan_all_but_missed_is_made_up_from_the_others():
 def test_no_estimate_without_a_corner():
     assert prices.scan_grade({"centering_worst": "52"}) is None
     assert prices.scan_grade({"centering_worst": "52", "condition_grade": "9"}) == 9
+
+
+def test_shared_colour_measurements_keep_signed_cast_and_backing_threshold():
+    from card_grading.centering import BorderAnalysis
+
+    pixels = np.array([[[255, 0, 0], [0, 0, 255], [160, 160, 167], [161, 161, 167], [0, 0, 0]]], dtype=np.uint8)
+    face = BorderAnalysis(pixels)
+    assert face.blue.tolist() == [[-255, 255, 7, 6, 0]]
+    field, marks, surround = condition._colour_fields(face)
+    assert all(array.dtype == np.float32 for array in (field, marks, surround))
+    # A neutral cast just over the threshold is backing. At the threshold it is a mark.
+    assert marks.tolist() == [[0, 0, 0, 2 * condition.TOLERANCE, 0]]
+    assert surround.tolist() == [[0, 0, 255, 0, 255]]
+    assert field[0, 0] == field[0, 1] == 0 and field[0, -1] == 255
 
 
 def test_measure_each_face_once_even_when_the_front_has_no_measurable_border(monkeypatch):
