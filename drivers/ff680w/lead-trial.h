@@ -53,7 +53,7 @@ trial_set(epsonds_scanner *s, char *command, int front, int back)
 		&response, card_parameter_cb);
 	if (status != SANE_STATUS_GOOD || !response.accepted)
 		return SANE_STATUS_IO_ERROR;
-	status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &pos, card_position_cb);
+	status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &pos, card_position_values_cb);
 	return status == SANE_STATUS_GOOD && trial_matches(&pos, front, back)
 		? SANE_STATUS_GOOD : SANE_STATUS_IO_ERROR;
 }
@@ -61,7 +61,7 @@ trial_set(epsonds_scanner *s, char *command, int front, int back)
 /* Report the last attempted channel, even if its acknowledgement was lost.
  * The host can then recover an untouched second channel without ever
  * repeating a write. Keep in sync with lead_trial.py. */
-enum trial_result { VERIFIED, NO_WRITE, FRONT_UNCONFIRMED, BACK_UNCONFIRMED };
+enum trial_result { VERIFIED, NO_WRITE, FRONT_UNCONFIRMED, BACK_UNCONFIRMED, NOT_READY };
 
 /* No general setter. Apply only 0 -> 40, or restore previously shifted
  * channels 40 -> 0. An interrupted first change can be restored alone. */
@@ -73,6 +73,15 @@ sane_epsonds_trial_move_v1(SANE_Handle handle, SANE_Bool restore)
 	enum trial_result failed = NO_WRITE;
 	if (!trial_connection(s) || (restore != SANE_FALSE && restore != SANE_TRUE))
 		return NO_WRITE;
+	/* Test live feeder status before any adjustment. An empty or jammed
+	 * feeder after the scan must never prevent restoration. */
+	if (!restore) {
+		if (eds_lock(s) != SANE_STATUS_GOOD)
+			return NO_WRITE;
+		SANE_Status ready = esci2_cmd_simple(s, "STATx0000000", card_status_cb);
+		if (esci2_fin(s) != SANE_STATUS_GOOD || ready != SANE_STATUS_GOOD)
+			return NOT_READY;
+	}
 	SANE_Status status = eds_control(s, "\x1cZ", 2);
 	if (status != SANE_STATUS_GOOD)
 		return NO_WRITE;

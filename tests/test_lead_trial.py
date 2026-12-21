@@ -20,7 +20,7 @@ import pytest
 from PIL import Image
 
 from card_grading import card_driver
-from test_card_driver import CAPTURE_FLAGS, IDLE, _simulate
+from test_card_driver import CAPTURE_FLAGS, IDLE, POSITION_LIMITS, POSITION_VALUES, _simulate
 
 pytest.importorskip("cv2")
 SCRIPT = Path(__file__).resolve().parents[1] / "drivers/ff680w/lead_trial.py"
@@ -137,13 +137,13 @@ class Epson:
         if cmd == b"INFO":
             return cmd, b"", b"#---"
         if cmd == b"CAPA":
-            limits = b"#ADFTOPFRANGi-000118i0000118#ADFTOPBi-000118i0000118#ADFORGMd-50d050#---"
+            limits = POSITION_LIMITS + b"#---"
             return cmd, b"", limits.replace(b"118", b"117") if self.failure == "range" else limits
         if cmd == b"RESA":
             self.reads += 1
             if self.failure == "changed" and self.reads == 2:
                 self.values = [40, 0]
-            data = b"#ADFTOPFi%07d#ADFTOPBi%07d#ADFORGMd000#---" % tuple(self.values)
+            data = POSITION_VALUES % tuple(self.values) + b"#---"
             return cmd, b"#errADF BUSY" if self.failure == "busy" else b"", data
         if cmd == b"FIN ":
             return cmd, b"", b""
@@ -163,8 +163,12 @@ class Epson:
             if select.select([listener], [], [], 0.05)[0]:
                 self.connections += 1
                 swapped = self.failure == "serial" or (self.failure == "replaced" and self.connections > 1)
+                status = {"jam": b"#ERRADF PJ  ", "dfed": b"#ERRADF DFED", "empty": b"#ERRADF PE  ",
+                          "records": b"#ERRPJ  PJ  PJ  PJ  PJ  "}.get(self.failure, b"")
+                if self.connections >= 3:
+                    status = b"#ERRADF PE  "  # A finished feed cannot block restoration.
                 _simulate(listener, self.commands, positions=self.positions, speed=CAPTURE_FLAGS, idle=IDLE,
-                          serial=b"SWAPPED!" if swapped else SERIAL, frames=self.frames,
+                          serial=b"SWAPPED!" if swapped else SERIAL, frames=self.frames, status=status,
                           transfer=b"#errADF PJ  " if self.frames is None else b"")
 
     def run(self, action="one-card-trial"):
@@ -200,6 +204,17 @@ def test_unknown_device_or_positions_prevent_all_writes(tmp_path, failure):
     assert not scanner.writes and FEED not in scanner.commands and not scanner.pending.exists()
     if failure == "changed":
         assert scanner.values == [40, 0] and len(list(scanner.root.glob("*/untouched.json"))) == 1
+    if failure == "busy":
+        assert "current positions" in result.stderr
+
+
+@pytest.mark.parametrize("failure", ["jam", "dfed", "empty", "records"])
+def test_live_status_is_checked_before_changing_any_position(tmp_path, failure):
+    scanner = Epson(tmp_path, failure=failure)
+    result = scanner.run()
+    assert result.returncode == 1 and "Live feeder status" in result.stderr, result.stderr
+    assert scanner.commands.count(b"STATx0000000") == 1
+    assert not scanner.writes and FEED not in scanner.commands and not scanner.pending.exists()
 
 
 @pytest.mark.parametrize("failure", ["lost", "reject"])
@@ -217,6 +232,8 @@ def test_feed_failure_restores_both_and_reconnects_to_verify(tmp_path, failure):
     result = scanner.run()
     assert result.returncode == 1 and "scan stopped" in result.stderr, result.stderr
     assert scanner.writes == APPLY + RESTORE and scanner.commands.count(FEED) == 1
+    assert scanner.commands.count(b"STATx0000000") == 2
+    assert scanner.commands.index(b"STATx0000000") < scanner.commands.index(APPLY[0])
     assert scanner.values == [0, 0] and scanner.connections == 4 + int(bool(failure)) and not scanner.pending.exists()
 
 

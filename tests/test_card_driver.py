@@ -17,6 +17,10 @@ from card_grading import capture, card_driver, sane_client
 # FF-680W Wi-Fi control-mode responses. The idle format is not a supported color transfer.
 CAPTURE_FLAGS = b"#ADFPEDT#ADFDFL1DFL3#ADFLDF #ADFEJCT#ADFRSMSLISTd300d600#JPGRANGd001d100"
 IDLE = b"#ADF#COLM008#FMTRAW #JPGd090#GMMUG10#RSMd050#RSSd050#PAGd000#BSZi0065536#ACQd000d000d424d775#---"
+# Maintenance CAPA and RESA use ERR for a list of choices and five records, respectively.
+POSITION_LIMITS = (b"#ADFORGMi-000050d050#ADFTOPFi-000118d118#ADFTOPBi-000118d118"
+                   b"#ERRLISTNONEDCM ERR PJ  OPN PE  CLR ")
+POSITION_VALUES = b"#ADFORGMd000#ADFTOPFd%03d#ADFTOPBd%03d#ERRPJ  PJ  PJ  PJ  PJ  "
 RESULT = b"RESAx0000000"
 COLOR_300 = b"#COLC024#FMTJPG #JPGd090#RSMd300#RSSd300"
 WINDOW_300 = b"#ACQd625d000i0001296i0001181"
@@ -181,6 +185,24 @@ def test_denied_inspection_does_not_retry_or_write(loopback):
     assert report["warning"] and not report["overscan"]
     assert all(p["current"] is None and p["range"] is None for p in report["positions"].values())
     assert commands == [b"INFOx0000000", b"CAPAx0000000", b"RESAx0000000", b"FIN x0000000", b"\x1cZ"]
+
+
+def test_maintenance_error_records_do_not_hide_positions(loopback):
+    run, commands = loopback
+    report = run(limits=POSITION_LIMITS, current=POSITION_VALUES % (0, 40))
+    assert not report["warning"]
+    assert report["positions"]["front"] == {"range": [-118, 118], "current": 0, "status": "reported"}
+    assert report["positions"]["back"] == {"range": [-118, 118], "current": 40, "status": "reported"}
+    assert not any(c[:4] in (b"TRDT", b"PARA") for c in commands)
+
+
+@pytest.mark.parametrize("field", [b"#ERRADF PJ  ", b"#errADF BUSY", b"#ERRLIST", b"#ERRLISTNONE",
+                                   b"#ERRPJ  PJ  ", b"#ERRPJ  PJ  BAD PJ  PE  ", b"#nrdBUSY", b"#dfiDFED"])
+def test_maintenance_results_reject_live_malformed_or_misplaced_errors(loopback, field):
+    run, _ = loopback
+    report = run(limits=POSITION_LIMITS, current=POSITION_VALUES % (0, 0) + field)
+    assert "current positions" in report["warning"]
+    assert all(p["current"] is None for p in report["positions"].values())
 
 
 def test_grouped_flags_and_refused_position_read_keep_the_ranges(loopback):

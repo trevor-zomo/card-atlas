@@ -40,17 +40,47 @@ card_position_cb(void *opaque, char *token, int len)
 }
 
 static SANE_Status
+card_position_limits_cb(void *opaque, char *token, int len)
+{
+	/* The FF-680W advertises ERR choices in maintenance CAPA. This
+	 * declaration is data, distinct from ERR + part + cause in STAT. */
+	if (len >= 8 && !(len % 4) && !memcmp(token, "ERRLIST", 7))
+		return SANE_STATUS_GOOD;
+	return card_position_cb(opaque, token, len);
+}
+
+static SANE_Status
+card_position_values_cb(void *opaque, char *token, int len)
+{
+	/* Maintenance RESA includes a five-entry ERR record. Accept only the
+	 * observed four-byte choices, never an ADF error or a command failure.
+	 * Keep this interpretation out of STAT, PARA and image transfers. */
+	if (len == 20 && !memcmp(token, "ERR", 3)) {
+		static const char codes[][4] = {"NONE", "DCM ", "ERR ", "PJ  ", "OPN ", "PE  ", "CLR "};
+		for (int i = 0; i < len; i += 4) {
+			size_t j = 0;
+			while (j < sizeof(codes) / sizeof(codes[0]) && memcmp(token + 3 + i, codes[j], 4))
+				++j;
+			if (j == sizeof(codes) / sizeof(codes[0]))
+				return SANE_STATUS_IO_ERROR;
+		}
+		return SANE_STATUS_GOOD;
+	}
+	return card_position_cb(opaque, token, len);
+}
+
+static SANE_Status
 card_read_positions(epsonds_scanner *s, struct card_inspection *out)
 {
 	out->stage = 2;
 	SANE_Status status = esci2_cmd(s, "INFOx0000000", 12, NULL, 0, NULL, card_position_cb);
 	if (status == SANE_STATUS_GOOD) {
 		out->stage = 3;
-		status = esci2_cmd(s, "CAPAx0000000", 12, NULL, 0, &out->ranges, card_position_cb);
+		status = esci2_cmd(s, "CAPAx0000000", 12, NULL, 0, &out->ranges, card_position_limits_cb);
 	}
 	if (status == SANE_STATUS_GOOD) {
 		out->stage = 4;
-		status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &out->current, card_position_cb);
+		status = esci2_cmd(s, "RESAx0000000", 12, NULL, 0, &out->current, card_position_values_cb);
 	}
 	return status;
 }

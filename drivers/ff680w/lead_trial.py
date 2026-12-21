@@ -25,7 +25,7 @@ PROFILE = "600-" + MODE
 ZERO = (0, 0)
 SHIFT = (40, 40)
 # Private results from lead-trial.h identify the last write attempted.
-VERIFIED, NO_WRITE, FRONT_UNCONFIRMED, BACK_UNCONFIRMED = range(4)
+VERIFIED, NO_WRITE, FRONT_UNCONFIRMED, BACK_UNCONFIRMED, NOT_READY = range(5)
 WINDOW = [1251, 0, 2592, 2362]
 TARGET_ROWS = math.ceil(600 * capture.EXTRACT_SURROUND_MM / 25.4)
 INTERRUPTS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
@@ -34,8 +34,10 @@ INTERRUPTS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 def _positions(report: dict, scanner_id: str) -> tuple[int, int]:
     """A new IP owner, partial report or different alignment is never a restore target."""
     if (not re.fullmatch("[0-9a-f]{16}", scanner_id or "") or report.get("scanner_id") != scanner_id
-            or report.get("model") != "FF-680W" or report.get("warning")):
+            or report.get("model") != "FF-680W"):
         raise RuntimeError("Could not verify this FF-680W against the saved inspection")
+    if report.get("warning"):
+        raise RuntimeError(f"FF-680W position inspection failed. {report['warning']}")
     positions = report["positions"]
     if any(positions[key]["status"] != "reported" for key in ("front", "back", "origin")):
         raise RuntimeError("Incomplete FF-680W position readings")
@@ -199,10 +201,12 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
                                "original": list(current), "trial": list(SHIFT)})
             armed = True
             outcome = lib.sane_epsonds_trial_move_v1(handle, False)
-            if outcome == NO_WRITE:
+            if outcome in (NO_WRITE, NOT_READY):
                 # A concurrent adjustment observed at the last check is not ours to undo.
                 armed = False
                 pending.replace(folder / "untouched.json")
+                if outcome == NOT_READY:
+                    raise RuntimeError("Live feeder status did not confirm readiness. No adjustment or scan started.")
                 raise RuntimeError("The final position check failed before any adjustment. No scan started.")
             if outcome != VERIFIED:
                 raise RuntimeError("Epson did not confirm both temporary adjustments. No scan started.")
