@@ -68,6 +68,11 @@ def test_offline_plan_and_confirmation_are_inert(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as error:
         trial.main(["--library", str(tmp_path), "one-card-trial"])
     assert error.value.code == 2 and not root.exists()
+    for args in (["analyse"], ["plan", "--run", "d" * 32],
+                 ["analyse", "--run", "d" * 32, "--confirm-device-adjustment", "-50"]):
+        with pytest.raises(SystemExit) as error:
+            trial.main(["--library", str(tmp_path), *args])
+        assert error.value.code == 2 and not root.exists()
     for value in ("40", "-51", "0"):
         with pytest.raises(SystemExit) as error:
             trial.main(["--library", str(tmp_path), "one-card-trial", "--confirm-device-adjustment", value])
@@ -322,8 +327,9 @@ def _frames(images, end):
 def _card(seed, gap, angle=0):
     source = np.random.default_rng(seed)
     image = Image.new("RGB", (2592, 2362), (198, 207, 215))
-    texture = source.integers(-4, 5, (32, 2592, 1))
-    image.paste(Image.fromarray((texture + (198, 207, 215)).astype(np.uint8)), (0, 0))
+    for start, rows in ((0, 64), (2102, 260)):
+        texture = source.integers(-4, 5, (rows, 2592, 1))
+        image.paste(Image.fromarray((texture + (198, 207, 215)).astype(np.uint8)), (0, start))
     card = Image.new("RGB", (1500, 2100), (245, 245, 238))
     art = Image.fromarray(source.integers(0, 256, (30, 21, 3), dtype=np.uint8))
     card.paste(art.resize((1380, 1980)), (60, 60))
@@ -346,6 +352,157 @@ def test_leading_padding_is_not_clearance(tmp_path):
     image.paste(198, (0, 0, 10, 20))
     image.save(path)
     assert not trial._textured_start(path)
+
+
+@pytest.mark.parametrize("defect", ["none", "short", "long", "fill", "repeat", "patch", "another-sheet"])
+def test_crossing_needs_a_single_card_and_real_backing(defect):
+    gap = {"short": 24, "long": 84}.get(defect, 52)
+    with Image.open(io.BytesIO(_card(2, gap))) as image:
+        if defect == "fill":
+            image.paste((198, 207, 215), (0, 2180, image.width, image.height))
+        elif defect == "repeat":
+            image.paste(image.crop((0, 2145, image.width, 2146)), (0, 2146))
+        elif defect == "patch":
+            image.paste((245, 245, 238), (80, 2163, 130, 2169))
+        elif defect == "another-sheet":
+            image.paste((245, 245, 238), (546, 2250, 2046, image.height))
+        assert trial.epson_trial.crosses_paper_end(image, 2146) is (defect == "none")
+
+
+def _saved_pair(library, codes=trial.SHIFT):
+    original = library / "earlier"
+    original.mkdir()
+    for n in (1, 2):
+        with Image.open(io.BytesIO(_card(n, 4))) as image:
+            image.save(original / f"page_{n:04d}.tif", dpi=(600, 600))
+    root = _reference(library, trial.calibration.analyse_pair(original, 600))
+    baseline, identity = trial.reference(library)
+    folder = root / ("d" * 32)
+    folder.mkdir(parents=True)
+    request = {key: baseline[key] for key in trial.REFERENCE_FIELDS}
+    request.update(id=folder.name, reference=baseline["id"], captured=baseline["captured"], flipped=False,
+                   driver_crop_requested=False, readback_required=True, trial_top_codes=list(codes),
+                   **trial.DETAIL.fields())
+    recovery = {"id": folder.name, "reference": baseline["id"], "device": DEVICE, "scanner_id": identity,
+                "original": [0, 0], "trial": list(codes)}
+    driver = baseline["driver"]
+    for n, page in enumerate(driver["pages"], 1):
+        data = _card(n, 52 if n == 1 else 24)
+        path = folder / f"page_{n:04d}.jpg"
+        path.write_bytes(data)
+        height = 2146 if n == 1 else 2362
+        page.update(received_lines=height, bytes=len(data))
+        with Image.open(path) as image:
+            image.crop((0, 0, 2592, height)).save(path.with_suffix(".tif"), dpi=(600, 600))
+    for name, obj in (("sane", driver), ("request", request), ("restored", recovery)):
+        (folder / (name + ".json")).write_text(json.dumps(obj, indent=2))
+    return folder
+
+
+def _snapshot(folder):
+    return {p.name: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
+            for p in folder.iterdir() if p.is_file()}
+
+
+def test_offline_analysis_recovers_original_pixels_once_without_a_feed(tmp_path, monkeypatch):
+    monkeypatch.setattr(trial, "_connection", lambda *_: pytest.fail("Offline analysis cannot reserve the scanner"))
+    folder = _saved_pair(tmp_path)
+    before = _snapshot(folder)
+    summary = trial.execute(tmp_path, "analyse", run=folder.name)
+    assert summary["all_edges_clear"] and summary["verified_top_codes"] == [0, 0]
+    report = json.loads((folder / "report.json").read_text())
+    first, second = report["driver"]["pages"]
+    assert first["expected_lines"] == first["initial_lines"] == 2146 and first["received_lines"] == 2362
+    assert first["card_crosses_paper_end"] and first["backing_checked_from"] == 2176
+    assert "initial_lines" not in second
+    with Image.open(folder / "page_0001.jpg") as source, Image.open(folder / "page_0001.tif") as saved:
+        assert source.size == saved.size and source.tobytes() == saved.tobytes()
+    after = _snapshot(folder)
+    for name in ("request.json", "restored.json", "page_0001.jpg", "page_0002.jpg", "page_0002.tif"):
+        assert before[name] == after[name]
+    assert trial.execute(tmp_path, "analyse", run=folder.name) == summary
+    assert _snapshot(folder) == after
+    # A full TIFF in a different trial cannot bypass the paper-end test.
+    for name, key in (("request", "trial_top_codes"), ("restored", "trial")):
+        path = folder / (name + ".json")
+        path.write_text(json.dumps({**json.loads(path.read_text()), key: [40, 40]}))
+    with pytest.raises(ValueError, match="Unverified trial rows"):
+        trial.execute(tmp_path, "analyse", run=folder.name)
+    assert _snapshot(folder)["comparison.json"] == after["comparison.json"]
+
+
+def test_offline_analysis_never_expands_a_legacy_trial(tmp_path):
+    folder = _saved_pair(tmp_path, trial.LEGACY_SHIFT)
+    before = _snapshot(folder)
+    result = trial.execute(tmp_path, "analyse", run=folder.name)
+    assert not result["all_edges_clear"] and result["trial_top_codes"] == [40, 40]
+    assert _snapshot(folder)["page_0001.tif"] == before["page_0001.tif"]
+
+
+def test_replay_rejects_unverified_or_mixed_inputs_before_replacing_any_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(trial, "_connection", lambda *_: pytest.fail("No connection expected"))
+    folder = _saved_pair(tmp_path)
+    run = folder.name
+    with pytest.raises(ValueError, match="run ID"):
+        trial.execute(tmp_path, "analyse", run="../" + run)
+    pending = folder.parent / "pending.json"
+    pending.write_text("{}")
+    with pytest.raises(RuntimeError, match="pending"):
+        trial.execute(tmp_path, "analyse", run=run)
+    pending.unlink()
+    (folder / "report.json").write_text('{"scan_seconds": 7}')
+    for name, key, value in (("restored", "original", [0, 1]), ("restored", "scanner_id", "0" * 16),
+                             ("request", "edge", "B"), ("request", "readback_required", False),
+                             ("sane", "verified_window_px", [1250, 0, 2592, 2362])):
+        path = folder / (name + ".json")
+        previous = path.read_text()
+        path.write_text(json.dumps({**json.loads(previous), key: value}))
+        with pytest.raises(ValueError, match="do not match"):
+            trial.execute(tmp_path, "analyse", run=run)
+        path.write_text(previous)
+    jpeg = folder / "page_0002.jpg"
+    original = jpeg.read_bytes()
+    jpeg.write_bytes(original[:-2])
+    with pytest.raises(ValueError, match="Missing or changed"):
+        trial.execute(tmp_path, "analyse", run=run)
+    jpeg.write_bytes(original)
+    tiff = jpeg.with_suffix(".tif")
+    with Image.open(tiff) as image:
+        altered = image.copy()
+    altered.putpixel((0, 0), (0, 0, 0))
+    altered.save(tiff, dpi=(600, 600))
+    before = _snapshot(folder)
+    with pytest.raises(ValueError, match="disagree"):
+        trial.execute(tmp_path, "analyse", run=run)
+    assert _snapshot(folder) == before
+
+
+def test_failed_replacement_preserves_previous_trial_outputs(tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    for path in (tmp_path / "report.json", tmp_path / "sane.json"):
+        path.write_text("old")
+    for name in ("sane.json", "comparison.json", "report.json", "crop_1.jpg"):
+        (stage / name).write_text("new")
+    bad = tmp_path / "comparison.json"
+    bad.symlink_to(tmp_path / "report.json")
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="output path"):
+        trial.epson_trial.publish(stage, tmp_path)
+    assert _snapshot(tmp_path) == before
+    bad.unlink()
+    before = _snapshot(tmp_path)
+    replace = Path.replace
+
+    def fail_report(source, dest):
+        if source == stage / "report.json":
+            raise OSError("rename failed")
+        return replace(source, dest)
+
+    monkeypatch.setattr(Path, "replace", fail_report)
+    with pytest.raises(OSError, match="rename failed"):
+        trial.epson_trial.publish(stage, tmp_path)
+    assert _snapshot(tmp_path) == before
 
 
 def test_lost_second_face_keeps_first_and_restores_without_another_feed(tmp_path):
@@ -372,8 +529,9 @@ def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path, tilt,
         with Image.open(io.BytesIO(_card(number, 4))) as image:
             image.save(original / f"page_{number:04d}.tif")
     pages = trial.calibration.analyse_pair(original, 600)
-    images = [_card(1, 24, tilt), _card(2, 24, -tilt)]
-    scanner = Epson(tmp_path, pages=pages, frames=list(_frames(images, 2362)),
+    # The real early-start back continued past the firmware marker, while the front ended before it.
+    images = [_card(1, 52 if tilt == 0 else 24, tilt), _card(2, 24, -tilt)]
+    scanner = Epson(tmp_path, pages=pages, frames=list(_frames(images, 2146 if tilt == 0 else 2362)),
                     failure="reconnect" if tilt == 0 else None)
     result = scanner.run()
     assert result.returncode == 0, result.stderr
@@ -388,6 +546,9 @@ def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path, tilt,
     assert scanner.connections == (6 if tilt == 0 else 4)
     assert scanner.values == [0, 0] and not scanner.pending.exists()
     folder = Path(summary["report"]).parent
+    if tilt == 0:
+        back, front = json.loads((folder / "sane.json").read_text())["pages"]
+        assert back["initial_lines"] == 2146 and back["received_lines"] == front["received_lines"] == 2362
     for n, image in enumerate(images, 1):
         assert (folder / f"page_{n:04d}.jpg").read_bytes() == image
     assert (folder / "restored.json").exists()

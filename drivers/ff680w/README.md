@@ -75,6 +75,18 @@ The first Wi-Fi connection after ejection can fail or take about a minute to clo
 
 Completed runs are under `calibration/lead-trials/<run>/`, separate from normal calibration rankings and the catalogue. Check `restored.json` and `comparison.json`. A positive result requires the same card and orientation, verified capture settings, at least 12 rows of genuine leading backing, clear margins around both incoming images and saved crops, and eight visible corners. Flat or repeated leading rows cannot establish an improvement. A single successful card does not establish a safe stack default.
 
+### Recheck a saved pair offline
+
+After a separate recovery, use the run ID from the restored folder to finish an interrupted analysis. This also rechecks existing results. It opens no scanner connection. The trial, recovery record, reference pass, capture window and both saved transfers must agree. A pending recovery blocks analysis.
+
+```bash
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" analyse --run "$run_id"
+```
+
+On the tested card, the −50 pass left **16 leading rows on the front and 37 on the back**, up from 0 and 5 at zero. All eight corners were visible after rechecking the back. The front had only four rows to spare. At 600 dpi a 2½-inch card tilted by 1° can put one corner about 13 rows closer to the start than the midpoint of that edge. Check both tips on each new capture.
+
+The back transfer contained 2,362 rows. Epson still reported paper end at row 2,146, partway through the card. For this −50 trial only, the analyser checks for one standard card continuing across that marker and ending within the next 30 rows. The rest of the window must match the textured backing on both sides. The TIFF can then use the complete original JPEG. The receipt keeps the marker in `expected_lines`, the initial TIFF height in `initial_lines` and the updated height in `received_lines`. The original JPEGs are never overwritten. The regular driver's paper-end checks stay in place.
+
 ## Files
 
 | File | Purpose |
@@ -85,7 +97,8 @@ Completed runs are under `calibration/lead-trials/<run>/`, separate from normal 
 | [`card-params.h`](card-params.h) | Feeder flag parsing and pre-feed parameter verification |
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
 | [`lead-trial.h`](lead-trial.h) | Fixed two-channel adjustment and restoration, compiled only with `--lead-trial` |
-| [`lead_trial.py`](lead_trial.py) | Offline plan, supervised single-card pass and recovery |
+| [`lead_trial.py`](lead_trial.py) | Offline plan and analysis, supervised single-card pass and recovery |
+| [`epson_trial.py`](../../src/card_grading/epson_trial.py) | Validate a saved duplex pair, check the paper-end crossing and stage new derivatives |
 
 Rebuild after updating the driver. Older binaries can still run Card native. Verified overscan and capture options require the corresponding entry points. Run **Check scanner** with an empty feeder to discover the additional modes. To uninstall, close the app and remove `src/card_grading/_epsonds_card_v1.so`.
 

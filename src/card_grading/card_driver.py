@@ -297,6 +297,16 @@ def _jpeg_tables(quality: int) -> dict:
         return ref.quantization
 
 
+def textured_rows(image: Image.Image) -> bool:
+    """Reject flat padding and repeated rows, including at the join with the original page."""
+    width = image.width
+    if not width or not image.height:
+        return False
+    pixels = image.convert("L").tobytes()
+    rows = {pixels[i:i + width] for i in range(0, len(pixels), width)}
+    return len(rows) == image.height and all(max(row) - min(row) >= 4 for row in rows)
+
+
 def _backing_after_end(image: Image.Image, end: int) -> bool:
     """Only keep a continuous strip of textured feeder backing beyond Epson's paper end.
 
@@ -322,9 +332,7 @@ def _backing_after_end(image: Image.Image, end: int) -> bool:
             return False
     # A flat or repeated last JPEG block can have the right colour. Require
     # variation across each row and distinct rows, including at the join.
-    pixels = image.crop((0, end - 1, width, image.height)).convert("L").tobytes()
-    rows = {pixels[i:i + width] for i in range(0, len(pixels), width)}
-    return len(rows) == tail.height + 1 and all(max(row) - min(row) >= 4 for row in rows)
+    return textured_rows(image.crop((0, end - 1, width, image.height)))
 
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
