@@ -21,6 +21,9 @@ sane_epsonds_trial_control_v1(SANE_Handle handle)
 static int
 trial_value(const char *field)
 {
+	/* Decimal replies can switch widths even for the same position. */
+	if (!strcmp(field, "d-50") || !strcmp(field, "i-000050"))
+		return -50;
 	int len = strlen(field);
 	int value = card_number(&field, &len);
 	return len ? -1 : value;
@@ -63,15 +66,17 @@ trial_set(epsonds_scanner *s, char *command, int front, int back)
  * repeating a write. Keep in sync with lead_trial.py. */
 enum trial_result { VERIFIED, NO_WRITE, FRONT_UNCONFIRMED, BACK_UNCONFIRMED, NOT_READY };
 
-/* No general setter. Apply only 0 -> 40, or restore previously shifted
- * channels 40 -> 0. An interrupted first change can be restored alone. */
+/* +40 moved the image toward the leading edge. It is now recovery-only.
+ * Select the expected code from the journal, never reset the other trial.
+ * An interrupted first change can be restored alone. */
 SANE_Int
-sane_epsonds_trial_move_v1(SANE_Handle handle, SANE_Bool restore)
+sane_epsonds_trial_move_v2(SANE_Handle handle, SANE_Bool restore, SANE_Int shift)
 {
 	epsonds_scanner *s = handle;
 	struct card_inspection info = {0};
 	enum trial_result failed = NO_WRITE;
-	if (!trial_connection(s) || (restore != SANE_FALSE && restore != SANE_TRUE))
+	if (!trial_connection(s) || (restore != SANE_FALSE && restore != SANE_TRUE) ||
+	    (shift != -50 && !(restore && shift == 40)))
 		return NO_WRITE;
 	/* Test live feeder status before any adjustment. An empty or jammed
 	 * feeder after the scan must never prevent restoration. */
@@ -88,21 +93,21 @@ sane_epsonds_trial_move_v1(SANE_Handle handle, SANE_Bool restore)
 	s->locked = SANE_TRUE;
 	status = card_read_positions(s, &info);
 	int front = trial_value(info.current.front), back = trial_value(info.current.back);
-	int goal = restore ? 0 : 40;
+	int goal = restore ? 0 : -50;
 	if (status == SANE_STATUS_GOOD) {
 		if (!trial_range(info.ranges.front) || !trial_range(info.ranges.back) ||
 		    trial_value(info.current.origin) != 0 ||
-		    (front != 0 && !(restore && front == 40)) ||
-		    (back != 0 && !(restore && back == 40)))
+		    (front != 0 && !(restore && front == shift)) ||
+		    (back != 0 && !(restore && back == shift)))
 			status = SANE_STATUS_INVAL;
 	}
 	if (status == SANE_STATUS_GOOD && front != goal) {
 		failed = FRONT_UNCONFIRMED;
-		status = trial_set(s, restore ? "#ADFTOPFi0000000" : "#ADFTOPFi0000040", goal, back);
+		status = trial_set(s, restore ? "#ADFTOPFi0000000" : "#ADFTOPFi-000050", goal, back);
 	}
 	if (status == SANE_STATUS_GOOD && back != goal) {
 		failed = BACK_UNCONFIRMED;
-		status = trial_set(s, restore ? "#ADFTOPBi0000000" : "#ADFTOPBi0000040", goal, goal);
+		status = trial_set(s, restore ? "#ADFTOPBi0000000" : "#ADFTOPBi-000050", goal, goal);
 	}
 	SANE_Status finish = esci2_fin(s);
 	return status == SANE_STATUS_GOOD && finish == SANE_STATUS_GOOD ? VERIFIED : failed;

@@ -60,7 +60,9 @@ def build(work: Path, archive: Path | None, *, lead_trial: bool = False) -> None
                  "sane_epsonds_card_formats_v1", "sane_epsonds_card_options_v1"):
         getattr(plugin, name)
     # Publish only after the patch, build, dynamic dependencies and ABI have all checked out.
-    for name in ("sane_epsonds_trial_move_v1", "sane_epsonds_trial_control_v1"):
+    if hasattr(plugin, "sane_epsonds_trial_move_v1"):
+        raise SystemExit("Obsolete FF-680W trial entry point. Existing driver left in place.")
+    for name in ("sane_epsonds_trial_move_v2", "sane_epsonds_trial_control_v1"):
         if hasattr(plugin, name) != lead_trial:
             raise SystemExit("Unexpected FF-680W trial entry points. Existing driver left in place.")
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:

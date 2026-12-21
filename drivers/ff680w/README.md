@@ -46,7 +46,7 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 
 The 600 dpi one-card reference starts at row zero in a 2,592 × 2,362 pixel window. [Epson's scan-area code](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L2555-L2618) bounds the start at zero. Making the window taller extends the far end. To test whether the sensor can start earlier, the **separate** local module can temporarily change the two device-wide top corrections. CardAtlas never loads this module.
 
-The test uses only `TOPF` and `TOPB` codes 0 and +40 on a Wi-Fi FF-680W reporting the observed ±118 range. [Epson's top-correction implementation](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L7225-L7339) uses a coefficient of −1,000 and a maintenance command. The working hypothesis is an earlier start of about 1 mm, or 24 pixels at 600 dpi. The actual direction and distance need measurement. The lateral origin stays at zero. No unlock, firmware change or arbitrary parameter command is available.
+The test uses `TOPF` and `TOPB` on a Wi-Fi FF-680W reporting the observed ±118 range. [Epson's top-correction implementation](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L7225-L7339) uses a coefficient of −1,000 and a maintenance command. On the same physical card at 600 dpi, +40 moved the print about 25 rows toward the first row. **−50 moved the print about 29 rows farther into the image** on both faces. The driver now allows only the 0 to −50 trial. It can also restore a pending +40 trial. The lateral origin stays at zero. No unlock, firmware change or arbitrary parameter command is available.
 
 Use a library with a **Check scanner** report linked to a usable, short-edge A, one-card 600 dpi **Overscan + paper end** pass at JPEG 100. Run the plan with the folder containing `calibration/`. Planning reads saved files only. Building the trial leaves the regular driver in place. Native tests use a simulated Epson listening on localhost.
 
@@ -60,10 +60,12 @@ library="$HOME/Pictures/Card Grading Tests"
 **The following command changes scanner settings and feeds a card.** Run only with explicit approval for this test and confirmation that exactly the original card is loaded with the same face up and short edge A first. Keep the scanner on and other scanning clients idle. Loss of power, connectivity or the process can leave a change active.
 
 ```bash
-.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" one-card-trial --confirm-device-adjustment
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" one-card-trial --confirm-device-adjustment -50
 ```
 
-The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. A fresh reservation must confirm both temporary values before one duplex transfer. Restoration runs even on a failed transfer or interruption. An independent read must confirm both original zeros before analysis. The command never retries a feed. Inspect the recorded request, images and result before considering another run.
+The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. Maintenance capability lists and the five-entry error record are separate from live feeder status. The driver checks live status before making an adjustment and again before scanning. A fresh reservation must confirm both temporary values before one duplex transfer. Restoration runs even on a failed transfer or interruption. An independent read must confirm both original zeros before analysis.
+
+The first Wi-Fi connection after ejection can fail or take about a minute to close. Keep the scanner powered on until restoration finishes. During recovery, the tool can retry a failed reservation twice, after 2 and 5 seconds. This never repeats a feed or resends a settings command. Identity mismatches, unknown adjustments and rejected writes stop the operation. Inspect the recorded request, images and result before considering another run.
 
 **Recovery** works without a feed. If `calibration/lead-trials/pending.json` exists, stop other scanning, restore power and connectivity to the same scanner and run the command below. Leave the record in place until recovery succeeds. The command reads the identity and actual positions first and restores only channels still at the trial value. It refuses a different device, unknown values or unrelated adjustments.
 

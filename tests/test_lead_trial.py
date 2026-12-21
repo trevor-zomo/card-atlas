@@ -31,7 +31,7 @@ spec.loader.exec_module(trial)
 DEVICE = "epsonds:net:127.0.0.1"
 SERIAL = b"TESTONLY"
 IDENTITY = hashlib.sha256(SERIAL).hexdigest()[:16]
-APPLY = [b"#ADFTOPFi0000040", b"#ADFTOPBi0000040"]
+APPLY = [b"#ADFTOPFi-000050", b"#ADFTOPBi-000050"]
 RESTORE = [b"#ADFTOPFi0000000", b"#ADFTOPBi0000000"]
 FEED = b"TRDTx0000000"
 
@@ -68,6 +68,10 @@ def test_offline_plan_and_confirmation_are_inert(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as error:
         trial.main(["--library", str(tmp_path), "one-card-trial"])
     assert error.value.code == 2 and not root.exists()
+    for value in ("40", "-51", "0"):
+        with pytest.raises(SystemExit) as error:
+            trial.main(["--library", str(tmp_path), "one-card-trial", "--confirm-device-adjustment", value])
+        assert error.value.code == 2 and not root.exists()
     with pytest.raises(RuntimeError, match="No pending"):
         trial.execute(tmp_path, "restore")
     (root / "pending.json").write_text("{}")
@@ -82,6 +86,7 @@ def test_app_driver_has_no_adjustment_interface():
         pytest.skip("Build the app plugin to check its exported interface")
     plugin = ctypes.CDLL(str(card_driver.PLUGIN))
     assert not hasattr(plugin, "sane_epsonds_trial_move_v1")
+    assert not hasattr(plugin, "sane_epsonds_trial_move_v2")
     assert not hasattr(plugin, "sane_epsonds_trial_control_v1")
 
 
@@ -93,8 +98,8 @@ def test_interruption_runs_restore_before_analysis(tmp_path, monkeypatch):
     class Device:
         current = trial.ZERO
 
-        def sane_epsonds_trial_move_v1(self, handle, restore):
-            assert pending.is_file()
+        def sane_epsonds_trial_move_v2(self, handle, restore, shift):
+            assert pending.is_file() and shift == -50
             moves.append(restore)
             self.current = trial.ZERO if restore else trial.SHIFT
             return 0
@@ -115,6 +120,34 @@ def test_interruption_runs_restore_before_analysis(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         trial.execute(tmp_path, "one-card-trial")
     assert moves == [False, True] and not pending.exists() and len(list(root.glob("*/restored.json"))) == 1
+
+
+def test_recovery_limits_reconnections_and_never_retries_an_operation(tmp_path, monkeypatch):
+    sleeps = []
+    calls = []
+
+    @contextmanager
+    def unreachable(*args):
+        calls.append(args)
+        raise trial._ReservationError("Device I/O")
+        yield
+
+    monkeypatch.setattr(trial, "_connection", unreachable)
+    monkeypatch.setattr(trial.time, "sleep", sleeps.append)
+    with pytest.raises(trial._ReservationError), trial._recovery_connection(DEVICE, IDENTITY):
+        pytest.fail("A failed reservation cannot perform an operation")
+    assert len(calls) == 3 and sleeps == [2, 5]
+
+    @contextmanager
+    def connected(*args):
+        calls.append(args)
+        yield object()
+
+    calls.clear()
+    monkeypatch.setattr(trial, "_connection", connected)
+    with pytest.raises(trial._ReservationError), trial._recovery_connection(DEVICE, IDENTITY):
+        raise trial._ReservationError("Failure after entering the reservation")
+    assert len(calls) == 1 and sleeps == [2, 5]
 
 
 class Epson:
@@ -144,6 +177,8 @@ class Epson:
             if self.failure == "changed" and self.reads == 2:
                 self.values = [40, 0]
             data = POSITION_VALUES % tuple(self.values) + b"#---"
+            if self.failure == "wide":
+                data = data.replace(b"d-50", b"i-000050")
             return cmd, b"#errADF BUSY" if self.failure == "busy" else b"", data
         if cmd == b"FIN ":
             return cmd, b"", b""
@@ -162,6 +197,11 @@ class Epson:
         while not stop.is_set():
             if select.select([listener], [], [], 0.05)[0]:
                 self.connections += 1
+                if self.failure == "reconnect" and self.connections in (3, 5):
+                    # Lose the first restoration reservation and the first verification reservation.
+                    channel, _ = listener.accept()
+                    channel.close()
+                    continue
                 swapped = self.failure == "serial" or (self.failure == "replaced" and self.connections > 1)
                 status = {"jam": b"#ERRADF PJ  ", "dfed": b"#ERRADF DFED", "empty": b"#ERRADF PE  ",
                           "records": b"#ERRPJ  PJ  PJ  PJ  PJ  "}.get(self.failure, b"")
@@ -177,7 +217,7 @@ class Epson:
         assert trial.reference(self.library)[0]["device"] == DEVICE
         args = [sys.executable, str(SCRIPT), "--library", str(self.library), action]
         if action == "one-card-trial":
-            args.append("--confirm-device-adjustment")
+            args.extend(["--confirm-device-adjustment", "-50"])
         with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -226,7 +266,7 @@ def test_unconfirmed_first_change_never_feeds_or_replays(tmp_path, failure):
     assert scanner.values == [0, 0] and not scanner.pending.exists() and FEED not in scanner.commands
 
 
-@pytest.mark.parametrize("failure", [None, "lost-restore"])
+@pytest.mark.parametrize("failure", [None, "lost-restore", "wide"])
 def test_feed_failure_restores_both_and_reconnects_to_verify(tmp_path, failure):
     scanner = Epson(tmp_path, failure=failure)
     result = scanner.run()
@@ -234,7 +274,8 @@ def test_feed_failure_restores_both_and_reconnects_to_verify(tmp_path, failure):
     assert scanner.writes == APPLY + RESTORE and scanner.commands.count(FEED) == 1
     assert scanner.commands.count(b"STATx0000000") == 2
     assert scanner.commands.index(b"STATx0000000") < scanner.commands.index(APPLY[0])
-    assert scanner.values == [0, 0] and scanner.connections == 4 + int(bool(failure)) and not scanner.pending.exists()
+    assert scanner.connections == 4 + int(failure == "lost-restore")
+    assert scanner.values == [0, 0] and not scanner.pending.exists()
 
 
 @pytest.mark.parametrize("failure", ["restore", "restore-back", "replaced"])
@@ -244,7 +285,7 @@ def test_failed_restore_blocks_new_feeds_and_recovery_only_restores(tmp_path, fa
     assert result.returncode == 1 and "Restoration not confirmed" in result.stderr, result.stderr
     attempted = {"restore": RESTORE[:1], "restore-back": RESTORE, "replaced": []}
     assert scanner.writes == APPLY + attempted[failure]
-    assert scanner.pending.exists() and scanner.values == ([0, 40] if failure == "restore-back" else [40, 40])
+    assert scanner.pending.exists() and scanner.values == ([0, -50] if failure == "restore-back" else [-50, -50])
     feeds = scanner.commands.count(FEED)
     assert feeds == int(failure != "replaced")
     scanner.failure = None
@@ -253,6 +294,21 @@ def test_failed_restore_blocks_new_feeds_and_recovery_only_restores(tmp_path, fa
     assert scanner.writes == APPLY + attempted[failure] + (RESTORE[1:] if failure == "restore-back" else RESTORE)
     assert scanner.values == [0, 0] and not scanner.pending.exists()
     assert scanner.commands.count(FEED) == feeds
+
+
+@pytest.mark.parametrize("current,ok", [([40, 40], True), ([-50, -50], False), ([0, 40], True)])
+def test_legacy_restore_requires_matching_codes(tmp_path, current, ok):
+    scanner = Epson(tmp_path)
+    scanner.values = current.copy()
+    run = "e" * 32
+    (scanner.root / run).mkdir(parents=True)
+    trial._journal(scanner.pending, {"id": run, "reference": "b" * 32, "device": DEVICE, "scanner_id": IDENTITY,
+                                     "original": [0, 0], "trial": [40, 40]})
+    result = scanner.run("restore")
+    assert (result.returncode == 0) is ok and FEED not in scanner.commands
+    assert scanner.values == ([0, 0] if ok else current)
+    assert scanner.writes == ([cmd for n, cmd in enumerate(RESTORE) if current[n]] if ok else [])
+    assert scanner.pending.exists() is not ok
 
 
 def _frames(images, end):
@@ -317,7 +373,8 @@ def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path, tilt,
             image.save(original / f"page_{number:04d}.tif")
     pages = trial.calibration.analyse_pair(original, 600)
     images = [_card(1, 24, tilt), _card(2, 24, -tilt)]
-    scanner = Epson(tmp_path, pages=pages, frames=list(_frames(images, 2362)))
+    scanner = Epson(tmp_path, pages=pages, frames=list(_frames(images, 2362)),
+                    failure="reconnect" if tilt == 0 else None)
     result = scanner.run()
     assert result.returncode == 0, result.stderr
     summary = json.loads(result.stdout)
@@ -328,7 +385,8 @@ def test_600_dpi_trial_scores_both_original_images_after_restore(tmp_path, tilt,
         assert side["corners"] == 4 and (side["leading_rows"] >= 12) is clear
         assert side["status"] == ("clear" if clear else "thin")
     assert scanner.writes == APPLY + RESTORE and scanner.commands.count(FEED) == 1
-    assert scanner.values == [0, 0] and scanner.connections == 4 and not scanner.pending.exists()
+    assert scanner.connections == (6 if tilt == 0 else 4)
+    assert scanner.values == [0, 0] and not scanner.pending.exists()
     folder = Path(summary["report"]).parent
     for n, image in enumerate(images, 1):
         assert (folder / f"page_{n:04d}.jpg").read_bytes() == image

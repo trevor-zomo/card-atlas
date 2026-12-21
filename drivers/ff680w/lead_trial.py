@@ -11,7 +11,7 @@ import re
 import signal
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from PIL import Image
@@ -23,12 +23,18 @@ DETAIL = card_driver.Options(detail=True)
 MODE = "overscan-end"
 PROFILE = "600-" + MODE
 ZERO = (0, 0)
-SHIFT = (40, 40)
+SHIFT = (-50, -50)
+LEGACY_SHIFT = (40, 40)  # Previously tested direction, valid for recovery only.
 # Private results from lead-trial.h identify the last write attempted.
 VERIFIED, NO_WRITE, FRONT_UNCONFIRMED, BACK_UNCONFIRMED, NOT_READY = range(5)
 WINDOW = [1251, 0, 2592, 2362]
 TARGET_ROWS = math.ceil(600 * capture.EXTRACT_SURROUND_MM / 25.4)
 INTERRUPTS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+RECONNECT_DELAYS = (2, 5)
+
+
+class _ReservationError(RuntimeError):
+    """The Wi-Fi reservation failed before a handle was available."""
 
 
 def _positions(report: dict, scanner_id: str) -> tuple[int, int]:
@@ -45,7 +51,7 @@ def _positions(report: dict, scanner_id: str) -> tuple[int, int]:
             or positions["origin"]["range"] != [-50, 50] or positions["origin"]["current"] != 0):
         raise RuntimeError("Unexpected top adjustment range or lateral origin")
     pair = positions["front"]["current"], positions["back"]["current"]
-    if any(type(value) is not int or value not in (0, 40) for value in pair):
+    if any(type(value) is not int or value not in (0, SHIFT[0], LEGACY_SHIFT[0]) for value in pair):
         raise RuntimeError("An unrelated top adjustment is present. Leave it unchanged.")
     return pair
 
@@ -91,7 +97,7 @@ def _connection(device: str, scanner_id: str):
     if not card_driver.selected_device(device) or not device.startswith("epsonds:net:"):
         raise RuntimeError("A specific Epson Wi-Fi device is required")
     lib = sane_client._load_libsane(str(PLUGIN))
-    lib.sane_epsonds_trial_move_v1.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.sane_epsonds_trial_move_v2.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.sane_epsonds_trial_control_v1.argtypes = [ctypes.c_void_p]
     handle = ctypes.c_void_p()
     if lib.sane_init(ctypes.byref(ctypes.c_int()), None):
@@ -99,7 +105,9 @@ def _connection(device: str, scanner_id: str):
     try:
         code = lib.sane_open(device.removeprefix("epsonds:").encode(), ctypes.byref(handle))
         if code:
-            raise RuntimeError(f"Could not reserve the FF-680W. {sane_client._strstatus(lib, code)}")
+            error = _ReservationError if code in (sane_client.SANE_STATUS_DEVICE_BUSY,
+                                                  sane_client.SANE_STATUS_IO_ERROR) else RuntimeError
+            raise error(f"Could not reserve the FF-680W. {sane_client._strstatus(lib, code)}")
         try:
             report = card_driver.inspect_device(lib, handle)
             yield lib, handle, _positions(report, scanner_id), report
@@ -107,6 +115,21 @@ def _connection(device: str, scanner_id: str):
             lib.sane_close(handle)
     finally:
         lib.sane_exit()
+
+
+@contextmanager
+def _recovery_connection(device: str, scanner_id: str):
+    """Retry only a failed reservation. A write, inspection or feed is never inside the retry."""
+    with ExitStack() as stack:
+        for delay in RECONNECT_DELAYS:
+            try:
+                connection = stack.enter_context(_connection(device, scanner_id))
+                break
+            except _ReservationError:
+                time.sleep(delay)
+        else:
+            connection = stack.enter_context(_connection(device, scanner_id))
+        yield connection
 
 
 def _capture(lib, handle, folder: Path):
@@ -151,9 +174,10 @@ def _journal(path: Path, data: dict):
 def restore(pending: Path):
     """Read again before restoring. A lost reply is not evidence that a change failed."""
     data = json.loads(pending.read_text())
-    if (data.get("original") != list(ZERO) or data.get("trial") != list(SHIFT)
+    if (data.get("original") != list(ZERO) or data.get("trial") not in (list(SHIFT), list(LEGACY_SHIFT))
             or not calibration.ID.fullmatch(data["id"])):
         raise RuntimeError("Unexpected recovery record")
+    shift = data["trial"][0]
     folder = pending.parent / data["id"]
     if folder.is_symlink() or not folder.is_dir():
         raise RuntimeError("Unexpected recovery folder")
@@ -161,16 +185,21 @@ def restore(pending: Path):
     # uses only fresh readings and never replays a failed write to a channel.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
     try:
+        # Give the feeder a moment to release its Wi-Fi reservation after the last image.
+        if (folder / "page_0002.jpg").exists():
+            time.sleep(1)
         # At most two write sessions, followed by an independent verification.
         last = None
         for _attempt in range(3):
-            with _connection(data["device"], data["scanner_id"]) as (lib, handle, current, _):
+            with _recovery_connection(data["device"], data["scanner_id"]) as (lib, handle, current, _):
                 if current == ZERO:
                     break
-                if last is not None and (last, current) != (FRONT_UNCONFIRMED, (0, 40)):
+                if any(value not in (0, shift) for value in current):
+                    raise RuntimeError("Start positions do not match this recovery record")
+                if last is not None and (last, current) != (FRONT_UNCONFIRMED, (0, shift)):
                     raise RuntimeError("Could not verify restoration of both original start positions")
                 # A lost acknowledgement on TOPF can leave just TOPB to restore.
-                last = lib.sane_epsonds_trial_move_v1(handle, True)
+                last = lib.sane_epsonds_trial_move_v2(handle, True, shift)
         else:
             raise RuntimeError("Could not verify restoration of both original start positions")
         pending.replace(folder / "restored.json")
@@ -200,7 +229,7 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
             _journal(pending, {"id": run, "reference": baseline["id"], "device": device, "scanner_id": scanner_id,
                                "original": list(current), "trial": list(SHIFT)})
             armed = True
-            outcome = lib.sane_epsonds_trial_move_v1(handle, False)
+            outcome = lib.sane_epsonds_trial_move_v2(handle, False, SHIFT[0])
             if outcome in (NO_WRITE, NOT_READY):
                 # A concurrent adjustment observed at the last check is not ours to undo.
                 armed = False
@@ -246,6 +275,7 @@ def execute(library: Path, action: str, session: str = "") -> dict:
     if action == "plan":
         baseline, _ = reference(library, session)
         return {"action": "offline", "reference": baseline["id"], "recovery_pending": pending.exists(),
+                "trial_top_codes": list(SHIFT),
                 "target_mm": capture.EXTRACT_SURROUND_MM, "target_rows": TARGET_ROWS, "baseline": _margins(baseline)}
     if action not in ("one-card-trial", "restore"):
         raise ValueError("Unknown FF-680W trial action")
@@ -281,10 +311,10 @@ def main(argv=None):
     parser.add_argument("--library", type=Path, required=True, help="Folder containing the calibration directory")
     parser.add_argument("--session", default="", help="Saved calibration session, defaults to the most recent")
     parser.add_argument("action", nargs="?", default="plan", choices=("plan", "one-card-trial", "restore"))
-    parser.add_argument("--confirm-device-adjustment", action="store_true",
-                        help="Allow temporary device-wide top adjustment and restoration for one physical card")
+    parser.add_argument("--confirm-device-adjustment", type=int, choices=[SHIFT[0]],
+                        help="Confirm the temporary top code for both channels and restore after one card")
     args = parser.parse_args(argv)
-    if args.confirm_device_adjustment != (args.action == "one-card-trial"):
+    if (args.confirm_device_adjustment is not None) != (args.action == "one-card-trial"):
         parser.error("Only one-card-trial requires --confirm-device-adjustment")
 
     def interrupt(*_):
