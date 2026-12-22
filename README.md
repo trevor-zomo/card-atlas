@@ -13,6 +13,18 @@ CardAtlas is a local-first sports card collection manager for the **web**, **mac
 </p>
 
 <details>
+<summary>Inspect both faces at the grading desk</summary>
+<p align="center">
+  <img src="docs/images/demo-desktop-desk.png" alt="Paired scans, four front corners and a simulated grade on desktop" width="68%" />
+  &nbsp;
+  <img src="docs/images/demo-mobile-desk.png" alt="Both scans with the back selected for inspection on a phone" width="27%" />
+</p>
+
+These fictional cards use demo prices and a simulated grader. [Follow the evidence for a grade](docs/user-guide.md#inspect-and-grade-a-card) or open any corner at full resolution.
+
+</details>
+
+<details>
 <summary>Browse fronts and set up the scanner</summary>
 <p align="center">
   <img src="docs/images/demo-desktop-cards.png" alt="Front scans with collection filters on desktop" width="68%" />

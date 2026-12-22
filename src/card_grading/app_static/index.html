@@ -623,12 +623,15 @@
 </main>
 
 
-<!-- CARD DRAWER -->
+<!-- GRADING DESK -->
 <div id="shade"></div>
 <section id="detail" role="dialog" aria-modal="true" aria-labelledby="dcode">
   <div class="top">
-    <button id="prev" aria-label="Previous card" class="small" title="Previous card (left arrow)">&larr;</button>
-    <button id="next" aria-label="Next card" class="small" title="Next card (right arrow)">&rarr;</button>
+    <div class="desk-nav" role="group" aria-label="Browse this stack">
+      <button id="prev" aria-label="Previous card" class="small" title="Previous card (left arrow)">&larr;</button>
+      <span id="stack-position" class="num" aria-live="polite" aria-atomic="true"></span>
+      <button id="next" aria-label="Next card" class="small" title="Next card (right arrow)">&rarr;</button>
+    </div>
     <div class="title">
       <div class="code" id="dcode"></div>
       <div class="id" id="did"></div>
@@ -646,10 +649,18 @@
           <div id="scan-tools"></div>
           <div id="boundary-info" role="status" hidden></div>
         </div>
-        <section class="icard" id="findings-panel" aria-label="Scan findings" hidden></section>
+        <section id="loupe-panel" aria-label="Magnified corners" hidden>
+          <div class="icard-head">
+            <h3 id="loupe-title"></h3>
+            <div id="loupe-meta" class="muted"></div>
+            <button id="inspect-tips" type="button" class="small">Inspect tips</button>
+          </div>
+          <div class="loupe-grid" id="loupe-grid"></div>
+        </section>
       </div>
 
       <div class="detail-info">
+        <section class="icard" id="findings-panel" aria-label="Scan findings" hidden></section>
         <section class="icard" id="review-summary" aria-label="Grade and value"></section>
         <section class="icard" id="condition-overview" aria-label="Condition breakdown"></section>
         <div class="icard triage-bar">
@@ -683,14 +694,6 @@
           <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
         </div>
 
-        <div class="icard" id="loupe-panel" hidden>
-          <div class="icard-head">
-            <span class="icard-title">Corners, up close</span>
-            <div class="seg" id="loupe-toggle" role="group" aria-label="Loupe side"></div>
-          </div>
-          <div class="loupe-grid" id="loupe-grid"></div>
-          <div id="loupe-meta" class="muted"></div>
-        </div>
         <details class="review-fold" id="grade-details">
           <summary>Grade evidence and confidence</summary>
           <div class="icard grade-review" id="grade-review" hidden></div>

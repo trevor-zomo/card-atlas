@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -683,6 +683,65 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     getElementById("tbatch").value = "A";
     await getElementById("prices").onclick();
     page.fetch = standard;
+  }
+  if (flags.includes("--desk") && !errors.length) {
+    page.deskText = words;
+    report.desk = vm.runInContext(`(() => {
+      const card = state.cards[0], result = {};
+      selected = card.card_id;
+      const factor = {area:"corners", name:"Condition", side:"back", binding:true, limit:8};
+      card.grade_review = {action:"inspect", front_corners:4, back_corners:0, dpi:600,
+        explanation:{factors:[factor]}};
+      card.corner_wear = "0.25";
+      const faces = () => $("sides").children.map(node => node.dataset.face);
+      showBoth = true;
+      renderInspection(card);
+      const first = $("sides").children[0];
+      result.coverage = [cornerCoverage(card), cornerCoverage({}), cornerCoverage({grade_review:{back_corners:0}})];
+      result.front = [faces(), $("loupe-title").textContent, $("loupe-meta").textContent];
+      result.limiting = inspectionTarget(card, "corners", "front");
+      setLoupeSide("back");
+      result.back = [faces(), first === $("sides").children[0], $("loupe-title").textContent,
+        $("loupe-meta").textContent, $("loupe-grid").querySelectorAll("img").every(
+          (img,i) => img.src === cornerUrl(card,"back",CORNERS[i][0]))];
+      result.surface = inspectionTarget(card, "surface", "back").side;
+      showBoth = false;
+      renderInspection(card);
+      result.single = faces();
+      card.miscut = "review";
+      setStageMode("centering");
+      result.miscut = [stageMode, inspectionTarget(card, "corners", "front").limit];
+      card.miscut = "";
+      card.review_summary = {source:"owner", grade:9, comparison:{grade:9, raw:12300, fee:2500}};
+      card.ai_grade = "7";
+      renderCardReview(card);
+      result.owner = deskText($("review-summary"));
+      result.measured = deskText($("condition-overview"));
+      factor.side = "";
+      card.grade_review.dpi = null;
+      renderCardReview(card);
+      result.unknown = deskText($("condition-overview"));
+      factor.side = "back";
+      card.grade_review.action = "verify";
+      renderCardReview(card);
+      result.held = [deskText($("review-summary")), inspectionTarget(card,"corners","front").limit];
+      card.grade_review.action = "inspect";
+      const back = card.back_file;
+      card.back_file = "";
+      renderInspection(card);
+      result.missing = [faces(), inspectionTarget(card, "corners", "front").available, gradeFactor(card,factor).tagName];
+      card.front_file = "";
+      card.back_file = back;
+      renderInspection(card);
+      setStageMode("centering");
+      result.backOnly = [faces(), stageMode, inspectionTarget(card,"surface","back").available];
+      card.back_file = "";
+      renderInspection(card);
+      setStageMode("boundary");
+      result.empty = [deskText($("sides")), $("scan-tools").children.length, $("loupe-panel").hidden,
+        $("loupe-grid").children.length, stageMode];
+      return result;
+    })()`, page);
   }
   if (flags.includes("--review") && !errors.length) {
     const run = script => vm.runInContext(script, page);

@@ -33,20 +33,25 @@ async function checkLibraryChanges(expectedLibrary) {
   $("selecttoggle").click();
   gallery()[0].click();
   check(selected === order[0] && loupeSide === "back", "Opening a back switched sides");
+  const scans = () => $("sides").querySelectorAll(".scan-wrap img");
+  $("scan-layout").click();
   $("next").click();
-  check(selected === order[1] && loupeSide === "back", "Next card switched sides");
+  check(selected === order[1] && loupeSide === "back" && $("stack-position").textContent === "2 of 6",
+    "Next card switched sides or lost the stack position");
   // Leave the stored pair intact and simulate an incomplete card in the browser.
   const single = card(order[2]), backFile = single.back_file;
   try {
     single.back_file = "";
     $("next").click();
-    check(selected === single.card_id && loupeSide === "front", "A missing back hid the front");
+    check(selected === single.card_id && loupeSide === "front" && scans().length === 1 && !$("scan-layout"),
+      "A missing back hid the front or offered an empty scan");
     $("next").click();
-    check(selected === order[3] && loupeSide === "back", "A missing back switched the rest of the stack");
+    check(selected === order[3] && loupeSide === "back" && scans().length === 2,
+      "A missing back switched the rest of the stack");
     $("prev").click();
     $("prev").click();
     check(selected === order[1] && loupeSide === "back", "Previous lost the selected side");
-    click("#loupe-toggle", "Front");
+    $("face-front").click();
     $("prev").click();
     check(selected === order[0] && loupeSide === "front", "Previous ignored the chosen front");
   } finally {

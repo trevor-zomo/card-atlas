@@ -1,10 +1,18 @@
 const current = () => centerCards().get(selected);
 
 let returnTarget = null;
-// A missing side changes what this card can show, not the side chosen for the stack.
+// Each stack keeps its preferred face even while a single-sided card is open.
 let detailFace = "front";
+let showBoth = null;
+const wideDesk = window.matchMedia?.("(min-width: 640px)");
+wideDesk?.addEventListener("change", () => {
+  if (showBoth === null && selected && stageMode === "card" && current()) renderStage(current());
+});
 function openDetail(cardId, listIds, face = "front") {
-  if (!selected) returnTarget = document.activeElement;
+  if (!selected) {
+    returnTarget = document.activeElement;
+    showBoth = null;
+  }
   resetCardReview();
   selected = cardId;
   if (Array.isArray(listIds) && listIds.length) detailList = listIds;
@@ -176,7 +184,7 @@ async function setTriage(cardId, value, fromDetail = false) {
   if (shouldAdvance && selected === cardId) {
     const list = detailList.length ? detailList : view.map(c => c.card_id);
     const idx = list.indexOf(cardId);
-    if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list);
+    if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list, detailFace);
   }
 }
 
@@ -201,11 +209,11 @@ function setLoupeSide(side) {
 }
 
 function renderInspection(card) {
-  if (card.miscut && stageMode === "centering") {
+  if (!canShowStage(card, stageMode)) {
     stageMode = "card";
     overlayOn = false;
   }
-  if (!card[loupeSide + "_file"]) loupeSide = card.front_file ? "front" : "back";
+  if (!card[loupeSide + "_file"]) loupeSide = card.back_file ? "back" : "front";
   renderStageSwitcher(card);
   renderStage(card);
   renderLoupe(card);
@@ -213,12 +221,14 @@ function renderInspection(card) {
 }
 
 function setStageMode(mode) {
+  const card = current();
+  if (!card || !canShowStage(card, mode)) return;
   stageMode = STAGE_MODES.some(m => m.key === mode) ? mode : "card";
   if (stageMode === "centering") detailFace = loupeSide = "front";
   overlayOn = stageMode === "centering";
-  const card = current();
-  if (!card) return;
   renderInspection(card);
+  // The scan may be sticky while the findings list is above the visible area.
+  $("detail").querySelector(".body")?.scrollTo({top: 0});
 }
 
 function renderStageSwitcher(card) {
@@ -229,7 +239,7 @@ function renderStageSwitcher(card) {
   const toggles = STAGE_MODES.map(mode => {
     const button = h("button", {
       type: "button", className: "stage-pill",
-      disabled: mode.key === "centering" ? !card.front_file || !!card.miscut : !card.front_file && !card.back_file,
+      disabled: !canShowStage(card, mode.key),
       onclick: () => { setStageMode(mode.key); $(button.id)?.focus({preventScroll: true}); },
       id: "stage-" + mode.key
     }, mode.label);
@@ -239,56 +249,102 @@ function renderStageSwitcher(card) {
   bar.replaceChildren(h("div", {className: "stage-pills", role: "group", ariaLabel: "Inspect scan"}, ...toggles));
 }
 
+function faceButton(side, active) {
+  const button = h("button", {type: "button", id: "face-" + side, className: "stage-pill",
+    onclick: () => {
+      setLoupeSide(side);
+      $("face-" + side)?.focus({preventScroll:true});
+    }}, nice(side));
+  button.setAttribute("aria-pressed", String(side === active));
+  return button;
+}
+
+function scanImage(card, side, key) {
+  const zoom = () => openLightbox(imageUrl(card, side), (nice(current()?.player) || card.card_id) + " · " + side, key);
+  const scan = h("button", {className:"scan-wrap", type:"button", ariaLabel:"Enlarge " + side + " scan", onclick:zoom},
+    h("img", {alt:side + " scan", title:"View full resolution", src:imageUrl(card, side, 900)}));
+  if (stageMode === "centering") {
+    scan.append(svgEl("svg", {id:"center-svg", class:"center-svg", "aria-hidden":"true"}),
+      h("span", {id:"overlay-hud", className:"overlay-hud"}));
+  }
+  return stageMode === "findings" ? h("div", {className:"finding-map"}, scan) : scan;
+}
+
+function scanCommands(side, both, paired) {
+  const pick = paired ? null : both ? h("div", {className:"stage-pills", role:"group", ariaLabel:"Scan side"},
+    faceButton("front", side), faceButton("back", side)) :
+    h("span", {className:"single-scan"}, side === "front" ? "No back scan" : "No front scan");
+  const layout = both && stageMode === "card" && h("button", {type:"button", id:"scan-layout", className:"small",
+    onclick:() => {
+      showBoth = !paired;
+      renderStage(current());
+      $("scan-layout").focus({preventScroll:true});
+    }}, collectionIcon(paired ? "scan" : "compare"), paired ? "One side" : "Both sides");
+  const tools = h("div", {id:"scan-adjustments", className:"tools", hidden:true},
+    h("span", {}, side === "front" ? "Rotate front" : "Rotate back"),
+    ...[[270, "↶ 90°", "left"], [90, "↷ 90°", "right"], [180, "180°", "upside down"]]
+      .map(([degrees,label,direction]) => h("button", {type:"button", ariaLabel:"Rotate " + side + " " + direction,
+        onclick:() => rotate(side, degrees)}, label)),
+    both && h("button", {type:"button", onclick:swapSides}, "Swap sides"));
+  const adjust = h("button", {type:"button", id:"adjust-scan", className:"small", onclick:() => {
+    tools.hidden = !tools.hidden;
+    adjust.setAttribute("aria-expanded", String(!tools.hidden));
+  }}, paired ? "Adjust " + side : "Adjust");
+  adjust.setAttribute("aria-controls", tools.id);
+  adjust.setAttribute("aria-expanded", "false");
+  const zoom = h("button", {type:"button", className:"small",
+    onclick:() => $("sides").querySelector(".current-side .scan-wrap")?.click()}, paired ? "Zoom " + side : "Zoom");
+  return [h("div", {className:"scan-options"}, pick, layout, zoom, adjust), tools];
+}
+
 function renderStage(card) {
   const inspecting = stageMode === "boundary", findings = stageMode === "findings";
   const side = loupeSide, key = inspecting ? boundaryCacheKey(card) : "";
-  const sidesKey = [card.card_id, stageMode, side, card.front_file, card.back_file, scanVersion(card),
+  const both = !!(card.front_file && card.back_file);
+  const paired = both && stageMode === "card" && (showBoth ?? wideDesk?.matches ?? true);
+  const sidesKey = [card.card_id, stageMode, paired ? "pair" : side, card.front_file, card.back_file, scanVersion(card),
     card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as].join("|");
-  if (sidesKey === lastSidesKey) return;
+  const sides = $("sides");
+  if (sidesKey === lastSidesKey) {
+    // Selecting the other face keeps both decoded images and their focus targets.
+    if (paired && sides.dataset.active !== side) {
+      sides.dataset.active = side;
+      for (const face of sides.children) {
+        const active = face.dataset.face === side;
+        face.classList.toggle("current-side", active);
+        $("face-" + face.dataset.face).setAttribute("aria-pressed", String(active));
+      }
+      $("scan-tools").replaceChildren(...scanCommands(side, both, paired));
+    }
+    return;
+  }
   lastSidesKey = sidesKey;
+  const category = activeEvidence?.category;
   resetEvidence();
-  const hasImg = !!card[side + "_file"];
-  $("sides").classList.toggle("inspecting", inspecting);
-  $("sides").classList.toggle("checking", findings);
-  $("boundary-info").hidden = !inspecting;
+  sides.dataset.active = side;
+  sides.classList.toggle("paired", paired);
+  sides.classList.toggle("inspecting", inspecting);
+  sides.classList.toggle("checking", findings);
+  const available = !!card[side + "_file"];
+  $("boundary-info").hidden = !inspecting || !available;
   $("boundary-info").replaceChildren();
-  const zoom = () => openLightbox(imageUrl(card, side), (nice(card.player) || card.card_id) + " · " + side, key);
-  const media = hasImg
-    ? h("button", {className: "scan-wrap", type: "button", ariaLabel: "Enlarge " + side + " scan", onclick: zoom},
-        h("img", {alt: side + " scan", title: "View full resolution", src: imageUrl(card, side, 900)}),
-        stageMode === "centering" && svgEl("svg", {id: "center-svg", class: "center-svg", "aria-hidden": "true"}),
-        stageMode === "centering" && h("span", {id: "overlay-hud", className: "overlay-hud"}))
-    : h("div", {className: "none"}, "No scan available");
-  const figure = findings ? h("div", {className: "finding-map"}, media) : media;
-  const face = h("div", {className: "side current-side"}, figure);
-  face.dataset.face = side;
-  $("sides").replaceChildren(face);
-  const faces = h("div", {className: "stage-pills phone-faces", role: "group", ariaLabel: "Scan side"},
-    ...["front", "back"].map(name => {
-      const btn = h("button", {type: "button", className: "stage-pill", disabled: !card[name + "_file"],
-        id: "face-" + name, onclick: () => {
-          setLoupeSide(name);
-          $("face-" + name)?.focus({preventScroll: true});
-        }}, name === "front" ? "Front" : "Back");
-      btn.setAttribute("aria-pressed", String(name === side));
-      return btn;
-    }));
-  const controls = h("div", {className: "scan-options"},
-    faces, h("button", {type: "button", className: "small", onclick: zoom}, "Zoom"),
-    h("button", {type: "button", id: "adjust-scan", className: "small", onclick: event => {
-      const tools = $("scan-adjustments");
-      tools.hidden = !tools.hidden;
-      event.currentTarget.setAttribute("aria-expanded", String(!tools.hidden));
-    }}, "Adjust"));
-  const tools = h("div", {id: "scan-adjustments", className: "tools", hidden: true},
-    ...[[270, "↶ 90°", "Rotate left"], [90, "↷ 90°", "Rotate right"], [180, "180°", "Turn upside down"]]
-      .map(([degrees, label, title]) => h("button", {type: "button", title, ariaLabel: title,
-        onclick: () => rotate(side, degrees)}, label)),
-    card.front_file && card.back_file && h("button", {type: "button", onclick: swapSides}, "Swap sides"));
-  $("scan-tools").replaceChildren(...(hasImg ? [controls, tools] : []));
-  if (hasImg) $("adjust-scan").setAttribute("aria-expanded", "false");
-  if (inspecting && hasImg) loadBoundary(card, key);
-  if (findings && hasImg) loadFindings(card, side, figure);
+  if (!available) {
+    sides.replaceChildren(h("div", {className:"none"}, "No scan available"));
+    $("scan-tools").replaceChildren();
+    return;
+  }
+  // Overlays always own exactly one image. The paired view follows physical front/back order.
+  const faces = paired ? ["front", "back"] : [side];
+  sides.replaceChildren(...faces.map(name => {
+    const image = scanImage(card, name, key);
+    const face = h("div", {className:"side" + (name === side ? " current-side" : "")}, image,
+      paired && faceButton(name, side));
+    face.dataset.face = name;
+    return face;
+  }));
+  $("scan-tools").replaceChildren(...scanCommands(side, both, paired));
+  if (inspecting) loadBoundary(card, key);
+  if (findings) loadFindings(card, side, sides.querySelector(".finding-map"), category);
 }
 
 async function loadOverlay(card) {
@@ -529,38 +585,24 @@ async function loadBoundary(card, key) {
   if ($("lightbox").open && media.dataset.key === key) mountLightboxGuides(data, media.dataset.corner);
 }
 
+$("inspect-tips").onclick = () => inspectArea("findings", "corners", loupeSide);
 function renderLoupe(card) {
   const panel = $("loupe-panel");
-  const hasFront = !!card.front_file, hasBack = !!card.back_file;
-  panel.hidden = !hasFront && !hasBack;
-  if (panel.hidden) return;
-  if (loupeSide === "back" && !hasBack) loupeSide = "front";
-  if (loupeSide === "front" && !hasFront) loupeSide = "back";
-
-  const metaParts = [
-    cornersSeen(card),
-    card.corner_wear && `most worn corner ${card.corner_wear} mm`,
-    borderShare(card) && `border marks ${borderShare(card)}`
-  ].filter(Boolean);
+  panel.hidden = !card[loupeSide + "_file"];
+  if (panel.hidden) {
+    lastLoupeKey = "";
+    $("loupe-grid").replaceChildren();
+    return;
+  }
+  const count = savedTips(card, loupeSide);
   const inspecting = stageMode === "boundary";
   const key = inspecting ? boundaryCacheKey(card) : "";
   const data = inspectCache[key];
+  $("loupe-title").textContent = nice(loupeSide) + " corners";
+  $("inspect-tips").hidden = stageMode === "findings";
   $("loupe-meta").textContent = inspecting
     ? (data ? `This ${data.side} scan · ${data.corners_seen} of 4 measured · ${Math.round(data.dpi)} dpi` : "")
-    : metaParts.join(" \u00b7 ");
-  $("loupe-toggle").hidden = inspecting;
-
-  const frontBtn = h("button", {
-    type: "button", disabled: !hasFront,
-    onclick: () => setLoupeSide("front")
-  }, "Front");
-  frontBtn.setAttribute("aria-pressed", String(loupeSide === "front"));
-  const backBtn = h("button", {
-    type: "button", disabled: !hasBack,
-    onclick: () => setLoupeSide("back")
-  }, "Back");
-  backBtn.setAttribute("aria-pressed", String(loupeSide === "back"));
-  $("loupe-toggle").replaceChildren(frontBtn, backBtn);
+    : count === null ? "Select a corner to enlarge" : `Saved · ${count} of 4 measured`;
 
   const loupeKey = [card.card_id, loupeSide, scanVersion(card), card[loupeSide + "_file"], key, !!data].join("|");
   if (loupeKey === lastLoupeKey) return;
@@ -587,13 +629,9 @@ function renderLoupe(card) {
         cell.replaceChildren(h("span", { className: "loupe-fallback" }, cell.ariaLabel));
       }
     });
-    if (inspecting) {
-      cell.append(h("span", { className: "loupe-image" }, img, data && boundaryGuide(data, code)),
-        h("span", { className: "tip-label" }, shortLbl, h("strong", { className: reason ? "missing" : "" },
-          reason ? reason[0] : wear)));
-    } else {
-      cell.append(img, h("span", { className: "loupe-label" }, shortLbl));
-    }
+    cell.append(h("span", { className: "loupe-image" }, img, data && boundaryGuide(data, code)),
+      h("span", { className: "tip-label" }, fullLbl.charAt(0) + fullLbl.slice(1).toLowerCase(),
+        inspecting && h("strong", { className: reason ? "missing" : "" }, reason ? reason[0] : wear)));
     return cell;
   }));
 }
@@ -865,6 +903,7 @@ function fillDetail(fields) {
 
   const list = detailList.length ? detailList : view.map(c => c.card_id);
   const index = list.indexOf(selected);
+  $("stack-position").textContent = index < 0 ? "" : (index + 1).toLocaleString() + " of " + list.length.toLocaleString();
   $("prev").disabled = index <= 0;
   $("next").disabled = index < 0 || index >= list.length - 1;
 

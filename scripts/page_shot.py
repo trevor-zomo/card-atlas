@@ -90,6 +90,8 @@ try:
         viewport(args.height)
         if args.check:
             send("Runtime.enable")
+            # A background headless page can change activeElement without dispatching focus or blur.
+            send("Emulation.setFocusEmulationEnabled", enabled=True)
         send("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme",
                                                        "value": "light" if args.light else "dark"}])
         send("Page.enable")

@@ -32,18 +32,29 @@ READY = """(async () => {
 
 
 def _web(port: int, output: Path, *, temporary_demo: Path | None) -> None:
-    for name, width, height in (("phone", 390, 844), ("desktop", 1366, 900)):
+    def capture(name, width, height, tab, *, desk=False):
+        label = "desk" if desk else tab
+        args = [sys.executable, ROOT / "scripts/page_shot.py", f"http://127.0.0.1:{port}/#{tab}",
+                output / f"{name}-{label}.png", "--width", str(width), "--height", str(height),
+                "--wait", "0.5", "--check", "--js", READY]
+        if name == "phone" and not desk:
+            args.append("--full")
+        if name == "phone" or (desk and name == "desktop"):
+            args.append("--light")
+        # Only run interactions on the disposable sample. A --clone may contain real cards.
+        if temporary_demo is not None and (desk or (name == "phone" and tab == "cards")):
+            script = (ROOT / "tests" / ("browser_desk.js" if desk else "browser_changes.js")).read_text()
+            args.extend(["--js", f"({script})({json.dumps(str(temporary_demo.resolve()))})"])
+        subprocess.run(args, check=True, timeout=75)
+
+    sizes = (("phone", 390, 844), ("desktop", 1366, 900))
+    if temporary_demo is not None:
+        # Capture the desk at its actual viewport height before the edit tests change the sample.
+        for size in (*sizes, ("laptop", 1024, 768), ("compact", 1232, 800)):
+            capture(*size, "cards", desk=True)
+    for name, width, height in sizes:
         for tab in TABS:
-            args = [sys.executable, ROOT / "scripts/page_shot.py", f"http://127.0.0.1:{port}/#{tab}",
-                    output / f"{name}-{tab}.png", "--width", str(width), "--height", str(height),
-                    "--wait", "0.5", "--check", "--js", READY]
-            if name == "phone":
-                args.extend(["--full", "--light"])
-            if temporary_demo is not None and name == "phone" and tab == "cards":
-                # Only the disposable sample can be edited. A --clone may contain real cards.
-                script = (ROOT / "tests/browser_changes.js").read_text()
-                args.extend(["--js", f"({script})({json.dumps(str(temporary_demo.resolve()))})"])
-            subprocess.run(args, check=True, timeout=75)
+            capture(name, width, height, tab)
 
 
 def _mac(port: int, output: Path) -> None:

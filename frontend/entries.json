@@ -5,6 +5,7 @@
     "home.js",
     "sets.js",
     "views.js",
+    "inspection.ts",
     "detail.js",
     "review.js",
     "duplex.js",

@@ -37,8 +37,8 @@ function revealReview(id) {
 }
 function inspectArea(mode, category = "all", preferredSide = "") {
   const card = current();
-  if (!card) return;
-  const side = preferredSide && card[preferredSide + "_file"] ? preferredSide : loupeSide;
+  if (!card || (preferredSide && !card[preferredSide + "_file"])) return;
+  const side = preferredSide || loupeSide;
   const already = stageMode === mode && side === loupeSide;
   if (preferredSide === side) detailFace = side;
   loupeSide = side;
@@ -47,8 +47,12 @@ function inspectArea(mode, category = "all", preferredSide = "") {
     activeEvidence.category = category;
     if (already && activeEvidence.report) drawFindings(activeEvidence);
   }
-  $("stage-bar").closest(".showcase").scrollIntoView({block: "start"});
   $("stage-" + mode).focus({preventScroll: true});
+}
+
+function inspectCondition(area, side) {
+  if (area === "centering") inspectArea("centering", "all", "front");
+  else inspectArea("findings", area === "findings" ? "all" : area, side);
 }
 
 // Keep the compact condition panel and the full explanation on the same next step.
@@ -66,7 +70,8 @@ function gradeActionButton(card, expanded = false) {
 
 function gradeFactor(card, factor) {
   const {name, area, side, detail, binding, limit} = factor;
-  const canOpen = !card.miscut && (area === "centering" ? card.front_file : card.front_file || card.back_file);
+  const target = scanTarget(card, area, side || loupeSide);
+  const canOpen = !card.miscut && target.available;
   const row = h(canOpen ? "button" : "div", {className: "grade-factor" + (binding ? " limiting" : "")},
     h("span", {className: "grade-factor-top"},
       h("strong", {}, name),
@@ -75,8 +80,7 @@ function gradeFactor(card, factor) {
     binding && h("span", {className: "grade-binding"}, "Sets the scan limit"));
   if (canOpen) {
     row.type = "button";
-    row.onclick = () => area === "centering" ? inspectArea("centering", "all", "front") :
-      inspectArea("findings", ["corners","edges"].includes(area) ? area : "all", side);
+    row.onclick = () => inspectCondition(area, scanTarget(card, area, side || loupeSide).side);
     row.append(h("span", {className: "grade-arrow", ariaHidden: "true"}, "›"));
   }
   return row;
@@ -95,8 +99,12 @@ function gradingComparison(c) {
 
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
-  const {grade, source, interval} = summary;
-  const explanation = card.miscut ? "Standard grading and guide prices are paused for this copy." :
+  const needsPair = r.action === "verify";
+  const {source, interval} = summary;
+  const grade = needsPair ? null : summary.grade;
+  const title = needsPair ? "Check the scan pair" : card.miscut && !grade ? "Cut review" : gradeNames[source];
+  const explanation = needsPair ? "Grade and price comparison on hold." :
+    card.miscut ? "Standard grading and guide prices are paused for this copy." :
     source === "owner" ? "Used for the price comparison." :
     source === "scan" ? "Highest grade the scan supports." :
     source === "ai" ? modelRangeText(interval) || "Grade probabilities unavailable." : "Start with a condition check.";
@@ -105,47 +113,51 @@ function renderCardReview(card) {
     source !== "scan" && card.scan_grade && "Scan limit " + card.scan_grade
   ].filter(Boolean).join(" · ");
   const canInspect = !!(card.front_file || card.back_file);
-  const needsPair = r.action === "verify";
   const comparison = !needsPair && !card.miscut && summary.comparison;
   const personal = amount(card.value) > 0 ? "Your value " + money(card.value) : "";
   const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
   const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
   const largePrices = quotes.some(([, value]) => reviewPrice(value).length > 7);
   const heading = h("div", {className: "review-headline"},
-    h("div", {className: "review-score" + (!grade ? " pending" : "")},
-      h("strong", {}, grade ?? "—"), grade && h("span", {}, "/ 10")),
-    h("div", {className: "score-copy"}, h("h2", {}, card.miscut && !grade ? "Cut review" : gradeNames[source]),
-      h("p", {}, explanation), reference && h("p", {className: r.conflict ? "attention" : ""}, reference)),
+    h("div", {className: "review-score"},
+      grade ? [source === "scan" && h("span", {}, "Up to"), h("strong", {}, grade),
+        source !== "scan" && h("span", {}, "/ 10")] :
+        collectionIcon(needsPair ? "compare" : card.miscut ? "measure" : "scan")),
+    h("div", {className: "score-copy"}, h("h2", {}, title),
+      h("p", {}, explanation), !needsPair && reference && h("p", {className:r.conflict ? "attention" : ""}, reference)),
     h("button", {type: "button", className: "small ghost", ariaLabel: "Why? Explain the grade",
       onclick: () => revealReview("grade-details")}, "Why?"));
   const hero = $("review-summary");
-  hero.replaceChildren(heading,
+  hero.replaceChildren(heading);
+  if (!needsPair) hero.append(
     h("div", {className: "review-advice"},
       h("h3", {}, summary.recommendation), h("p", {}, summary.reason),
-      card.miscut && !needsPair && h("div", {className: "review-actions"},
+      card.miscut && h("div", {className: "review-actions"},
         card.miscut === "review" && reviewButton("Mark as miscut", () => save({miscut: "marked"}), "primary small"),
         reviewButton("Clear flag", () => save({miscut: ""})))),
     comparison ? gradingComparison(comparison) :
-    h("dl", {hidden: needsPair || (!!card.miscut && !hasQuotes), className: "review-quotes" + (largePrices ? " large" : "")},
+    h("dl", {hidden: !!card.miscut && !hasQuotes, className: "review-quotes" + (largePrices ? " large" : "")},
       ...quotes.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, reviewPrice(value))))),
     h("div", {className: "review-quote-links"},
       h("span", {className: "muted"}, comparison ? [personal, "Before shipping and selling fees"].filter(Boolean).join(" · ") :
-        needsPair ? "Confirm both faces before pricing" : personal ? personal :
+        personal ? personal :
         card.miscut ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
         quotes.some(([, value]) => !(amount(value) > 0))
         ? "— Price unavailable" : "Guide prices"),
       reviewButton("All prices", () => revealReview("price-details"), "small ghost")));
-  const area = (label, value, open, key) => {
-    const button = reviewButton("", open, "condition-link");
+  const area = (key, label, value) => {
+    const {side, available, limit, limitSide} = inspectionTarget(card, key, loupeSide);
+    const button = reviewButton("", () => inspectCondition(key, inspectionTarget(card, key, loupeSide).side), "condition-link");
     button.dataset.area = key;
-    button.disabled = !canInspect || key === "centering" && (!card.front_file || !!card.miscut);
-    button.replaceChildren(h("span", {}, label), h("strong", {}, value), h("span", {ariaHidden: "true"}, "›"));
+    button.disabled = !available || key === "centering" && !!card.miscut;
+    const wear = available && key === "corners" && !card.miscut && r.dpi > 0 && card.corner_wear;
+    button.replaceChildren(h("span", {}, label,
+      limit != null && h("small", {className:"sets-limit"}, (limitSide ? nice(limitSide) + " · limit " : "Limit ") + limit)),
+      h("strong", {}, available ? value : "No " + side + " scan",
+        wear && h("span", {className:"wear-reading"}, "Max wear " + wear + " mm")), collectionIcon("next"));
     return button;
   };
   const ratios = [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" · ");
-  const cornerText = card.corners_seen !== "" && card.corners_seen != null
-    ? card.corners_seen + "/4 front" + (!card.miscut && card.corner_wear && (!r.explanation || r.dpi) ? " · " + card.corner_wear + " mm max" : "")
-    : "Check tips";
   const reason = needsPair ? r.advice : r.limiter || card.condition_note || "Measure both scans to check the corners, edges and centering.";
   const actions = h("div", {className: "review-actions"});
   const next = gradeActionButton(card);
@@ -163,11 +175,10 @@ function renderCardReview(card) {
     h("p", {className: "review-limit"}, reason),
     r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
-      area("Centering", card.miscut ? "Paused" : ratios || "Check borders", () => inspectArea("centering"), "centering"),
-      area("Corners", cornerText, () => inspectArea("findings", "corners", "front"), "corners"),
-      area("Edges", borderShare(card) ? borderShare(card) + " max border marks" : "Check edges",
-        () => inspectArea("findings", "edges", "front"), "edges"),
-      area("Surface", "Check under light", () => inspectArea("findings", "surface", "front"), "surface")),
+      area("centering", "Centering", card.miscut ? "Paused" : ratios || "Check borders"),
+      area("corners", "Corners", cornerCoverage(card)),
+      area("edges", "Edges", borderShare(card) ? borderShare(card) + " max border marks" : "Check edges"),
+      area("surface", "Surface", "Check under light")),
     actions);
   $("compare-card").disabled = !state.cards.some(c => c.card_id !== card.card_id);
   $("rescan-card").disabled = !card.batch || isRescan(card);
@@ -363,12 +374,14 @@ function drawFindings(session) {
   if (session !== activeEvidence) return;
   const {report, side, figure, category, card} = session;
   const panel = $("findings-panel");
-  const list = report.findings.filter(f => category === "all" || f.category === category);
+  // A pin has the same number in the full list, a filtered list and the magnifier.
+  const list = report.findings.map((finding,i) => ({...finding, number:i+1}))
+    .filter(f => category === "all" || f.category === category);
   session.visible = list;
   const reviewed = report.findings.filter(f => report.decisions[f.id]).length;
   const header = h("div", {className: "icard-head"},
     h("h3", {}, nice(side) + " findings"),
-    h("span", {className: "muted"}, reviewed + " of " + report.findings.length + " reviewed"));
+    report.findings.length > 0 && h("span", {className: "muted"}, reviewed + " of " + report.findings.length + " reviewed"));
   const chooser = h("div", {className: "finding-filters", role: "group", ariaLabel: "Filter findings"},
     ...Object.entries(findingNames).map(([key, label]) => {
       const button = reviewButton(label, () => {
@@ -388,21 +401,37 @@ function drawFindings(session) {
   const note = findingComparison(card, report);
   const menu = h("div", {className: "finding-list"});
   session.layer?.remove();
-  session.layer = h("div", {className: "marker-layer"});
+  session.layer = h("div", {id:"scan-marks", className:"marker-layer", hidden:!!session.hideMarks});
   figure.append(session.layer);
+  if (list.length) {
+    const toggle = reviewButton(session.hideMarks ? "Show marks" : "Hide marks", () => {
+      session.hideMarks = !session.hideMarks;
+      session.layer.hidden = session.hideMarks;
+      toggle.textContent = session.hideMarks ? "Show marks" : "Hide marks";
+      toggle.setAttribute("aria-expanded", String(!session.hideMarks));
+      if (!session.hideMarks) positionMarkers(session);
+    });
+    toggle.setAttribute("aria-controls", "scan-marks");
+    toggle.setAttribute("aria-expanded", String(!session.hideMarks));
+    header.append(toggle);
+  }
   session.markers = list.map((finding, i) => {
     const assessment = report.decisions[finding.id];
     const select = () => openFinding(session, i);
-    const marker = reviewButton(String(i + 1), select, "finding-pin");
-    marker.setAttribute("aria-label", "Inspect " + (i + 1) + ". " + finding.title);
+    const marker = reviewButton(String(finding.number), select, "finding-pin");
+    marker.setAttribute("aria-label", "Inspect " + finding.number + ". " + finding.title);
     const status = assessment ? reviewLabels[assessment] : finding.limited ? "Limits grade" :
       finding.confidence ? "Measured" : "Check in hand";
     const row = reviewButton("", select, "finding-row");
-    row.replaceChildren(h("span", {className: "marker-number"}, String(i + 1)), h("span", {}, finding.title),
+    row.replaceChildren(h("span", {className: "marker-number"}, String(finding.number)), h("span", {}, finding.title),
       h("small", {}, status), h("span", {ariaHidden: "true"}, "›"));
     row.classList.toggle("limiting", !assessment && finding.limited);
     const dismissed = ["clear", "scan", "print"].includes(assessment);
-    for (const node of [marker, row]) node.classList.toggle("dismissed", dismissed);
+    for (const [node, other] of [[marker,row], [row,marker]]) {
+      node.classList.toggle("dismissed", dismissed);
+      node.onfocus = node.onpointerenter = () => other.classList.add("linked");
+      node.onblur = node.onpointerleave = () => other.classList.remove("linked");
+    }
     menu.append(row);
     session.layer.append(marker);
     return marker;
@@ -465,7 +494,8 @@ function openFinding(session, index) {
   }
   dialog.scrollTop = 0;
   const finding = session.visible[index];
-  $("finding-context").textContent = nice(session.side) + " · " + (index + 1) + " of " + session.visible.length;
+  $("finding-context").textContent = nice(session.side) + " · Mark " + finding.number +
+    " · " + (index + 1) + " of " + session.visible.length;
   $("finding-title").textContent = finding.title;
   $("finding-prev").disabled = index === 0;
   $("finding-next").disabled = index === session.visible.length - 1;

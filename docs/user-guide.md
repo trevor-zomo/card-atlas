@@ -8,8 +8,9 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 
 - [Try One Card in a Browser](#try-one-card-in-a-browser)
 - [How the Two-Lane Pipeline Works](#how-the-two-lane-pipeline-works)
-- [Web App Views & Card Drawer](#web-app-views--card-drawer)
+- [Web App Views & Grading Desk](#web-app-views--grading-desk)
   - [Check a duplex batch](#check-a-duplex-batch)
+  - [Inspect and grade a card](#inspect-and-grade-a-card)
 - [Continuing Where You Left Off](#continuing-where-you-left-off)
   - [Finish a Stack (Import Summary)](#finish-a-stack-import-summary)
   - [Quick Review](#quick-review)
@@ -55,7 +56,7 @@ If a model server is unreachable, unread/ungraded cards remain queued and retry 
 
 ---
 
-## Web App Views & Card Drawer
+## Web App Views & Grading Desk
 
 The interface is organized around five primary views:
 
@@ -81,23 +82,30 @@ Changing views leaves the image files and pairings untouched. If a back belongs 
 - Turning off **Automatically identify and grade cards** still measures new scans while pausing automatic reading, pricing, and AI grading.
 - In **Tools → Label & score**, select a specific box before running **Run all steps**, a measurement preview, or a price lookup. **Look up prices** preserves hand-entered values; **Replace hand-entered prices too** asks for confirmation of the scope (**All boxes** applies to the entire library).
 
-### The Card Drawer
+### Inspect and grade a card
 
-Clicking any card opens its detail drawer:
+Open a card to bring up the grading desk. Wide screens show the front and back together. Phones start on the face you opened. Use **Both sides** or **One side** to change the layout for this stack.
 
-- **Scans & Controls:** Click either face for full resolution; rotate 90°/180°, swap front and back, re-measure, or delete.
-- **Overlays:** **Centring** draws measured front borders; **Boundaries** opens the physical-edge inspector (see [Inspection & Diagnostics](inspection-and-diagnostics.md)).
-- **Assessment & Value:** **Triage** (*Evaluate*, *PSA Submit*, *Pass*), four magnified corners with front corner visibility count, centring balance against PSA limits, **Value & Profit Ladder**, notices (*Set aside*, scan findings, OCR/VLM reading, grading worth, *Closer look*, price notes), and editable details/prices (correcting an identity immediately looks up local prices in `prices.db`).
+1. **Check the pair.** Select **Front** or **Back** to choose which face controls the four magnified corners and rotation tools. Click either scan for full resolution. Zooming leaves your selection alone. If the scans might show different cards, the grade and price comparison at the top stays on hold until you [check the pair](#scan-repair).
+2. **Inspect the corners.** Select a corner to enlarge it, or use **Inspect tips** to open corner findings on the selected face. The saved count tells you how many tips were measurable. A missing measurement alone cannot establish damage.
+3. **Follow the evidence.** Select a row in **Condition** to inspect that area. A label such as **Back · limit 8** takes you to the relevant face. **Findings** shows one scan at a time. Select a pin or its matching row to magnify the original pixels. Filtering keeps the same numbers. Choose **Hide marks** to see the pixels under the pins. Saved measurements can include more than one pass.
+4. **Read the grade.** **Your grade** takes priority over the **AI estimate** in the price comparison. **Scan limit** shows the highest grade supported by the measurements and never picks a sale price by itself. **Why?** opens the evidence and confidence notes. **All prices** shows the price by grade and grading fees.
+5. **Decide what to do.** Choose **Evaluate**, **PSA queue**, or **Pass**. With **Auto-next** on, a decision advances through the current stack. A one-sided card shows its available scan and preserves your preferred face for the next pair.
 
-#### Card Drawer Keyboard Shortcuts
+**Adjust** exposes rotation and **Swap sides**. Use **Edit** to correct details or prices. **Centering** draws front border measurements and **Boundaries** opens the [physical-edge inspector](inspection-and-diagnostics.md). If a card has a possible miscut, inspect the physical edges before clearing the flag. Standard centering is paused during cut review.
+
+#### Grading Desk Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
 | `1` – `9` | Set **My own grade** to 1–9 |
 | `0` | Set **My own grade** to 10 |
 | `←` / `→` | Step to previous / next card |
+| `F` | Switch the selected face |
+| `C` | Toggle the front **Centering** overlay |
 | `B` | Toggle **Boundaries** inspector |
-| `F` | Switch between front and back faces (in Boundaries) |
+| `E` / `S` / `P` | Toggle **Evaluate**, **PSA queue**, or **Pass** |
+| `Esc` | Leave the active field or close the current view |
 
 ---
 

@@ -1327,6 +1327,26 @@ def test_http_recovery_and_activity_receipts(server):
     assert state["home"]["boxes"] == original["home"]["boxes"]
 
 
+def test_grading_desk_keeps_each_measurement_with_its_face(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--desk")
+    assert not report["errors"]
+    desk = report["desk"]
+    assert desk["coverage"] == ["4/4 front · 0/4 back", "Check tips", "0/4 back"]
+    assert desk["front"] == [["front", "back"], "Front corners", "Saved · 4 of 4 measured"]
+    assert desk["back"] == [["front", "back"], True, "Back corners", "Saved · 0 of 4 measured", True]
+    assert desk["single"] == ["back"] and desk["surface"] == "front"
+    assert desk["limiting"] == dict(side="back", available=True, limit=8, limitSide="back")
+    assert "Back · limit 8" in desk["measured"] and "Max wear 0.25 mm" in desk["measured"]
+    assert "Limit 8" in desk["unknown"] and "Back · limit" not in desk["unknown"] and "mm" not in desk["unknown"]
+    assert "Your grade" in desk["owner"] and "AI estimate 7" in desk["owner"]
+    held, limit = desk["held"]
+    assert "Check the scan pair" in held and "Your grade" not in held and "$" not in held and limit is None
+    assert desk["miscut"] == ["card", None]
+    assert desk["missing"] == [["front"], False, "DIV"]
+    assert desk["backOnly"] == [["back"], "card", False]
+    assert desk["empty"] == ["No scan available", 0, True, 0, "card"]
+
+
 def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runtime, server, tmp_path):
     report = _load_page(js_runtime, server, tmp_path, "--review")
     assert not report["errors"]
