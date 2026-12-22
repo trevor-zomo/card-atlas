@@ -1,8 +1,11 @@
 """A checkout detects stale bundles. An installed app needs only the compiled files."""
 
 import gzip
+import importlib.util
 import shutil
 import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -11,6 +14,25 @@ from card_grading.app_settings import STATIC_DIR, ApiError
 from card_grading.web_assets import web_assets
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="Wheel check needs the build backend")
+def test_wheel_contains_the_app_and_the_standalone_review_assets(tmp_path):
+    # Build from the same inputs as the container, without an editable checkout or stale egg-info.
+    for name in ("LICENSE", "README.md", "pyproject.toml"):
+        shutil.copy2(ROOT / name, tmp_path)
+    shutil.copytree(STATIC_DIR.parent, tmp_path / "src/card_grading", ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run([sys.executable, "-c", 'import setuptools.build_meta as b; b.build_wheel("dist")'],
+                   cwd=tmp_path, capture_output=True, text=True, check=True, timeout=60)
+    wheel, = (tmp_path / "dist").glob("*.whl")
+    expected = {"index.html", "cards.svg", "compiled/app.css.gz", "compiled/app.js.gz", "compiled/manifest.json"}
+    for kind in ("recovery", "precision", "severity"):
+        expected.update({f"{kind}.css", f"js/{kind}.js"})
+    with zipfile.ZipFile(wheel) as package:
+        prefix = "card_grading/app_static/"
+        assert {p.removeprefix(prefix) for p in package.namelist() if p.startswith(prefix)} == expected
+        for name in expected:
+            assert package.read(prefix + name) == (STATIC_DIR / name).read_bytes()
 
 
 @pytest.fixture

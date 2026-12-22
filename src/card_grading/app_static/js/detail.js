@@ -1,7 +1,9 @@
 const current = () => centerCards().get(selected);
 
 let returnTarget = null;
-function openDetail(cardId, listIds) {
+// A missing side changes what this card can show, not the side chosen for the stack.
+let detailFace = "front";
+function openDetail(cardId, listIds, face = "front") {
   if (!selected) returnTarget = document.activeElement;
   resetCardReview();
   selected = cardId;
@@ -9,7 +11,9 @@ function openDetail(cardId, listIds) {
   else if (!detailList.includes(cardId)) detailList = view.map(card => card.card_id);
   lastSidesKey = "";
   lastLoupeKey = "";
-  loupeSide = "front";
+  detailFace = face;
+  loupeSide = face;
+  if (loupeSide === "back" && stageMode === "centering") stageMode = "card";
   overlayOn = stageMode === "centering";
   $("edit-details").open = false;
   $("detail").style.display = "flex";
@@ -52,7 +56,7 @@ function step(by) {
   const list = detailList.length ? detailList : view.map(card => card.card_id);
   const index = list.indexOf(selected);
   const nextId = list[index + by];
-  if (index >= 0 && nextId) openDetail(nextId, list);
+  if (index >= 0 && nextId) openDetail(nextId, list, detailFace);
 }
 let lbZoom = 1, lbX = 0, lbY = 0, lbDragging = false, lbMoved = false, lbStartX = 0, lbStartY = 0;
 
@@ -187,7 +191,9 @@ function boundaryCacheKey(card) {
 
 function setLoupeSide(side) {
   const card = current();
-  if (!card || !card[side + "_file"] || side === loupeSide) return;
+  if (!card || !card[side + "_file"]) return;
+  detailFace = side;
+  if (side === loupeSide) return;
   loupeSide = side;
   // The centering overlay is measured on the front only.
   if (side === "back" && stageMode === "centering") setStageMode("card");
@@ -208,7 +214,7 @@ function renderInspection(card) {
 
 function setStageMode(mode) {
   stageMode = STAGE_MODES.some(m => m.key === mode) ? mode : "card";
-  if (stageMode === "centering") loupeSide = "front";
+  if (stageMode === "centering") detailFace = loupeSide = "front";
   overlayOn = stageMode === "centering";
   const card = current();
   if (!card) return;

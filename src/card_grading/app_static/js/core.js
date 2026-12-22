@@ -25,6 +25,7 @@ const TRIAGE_OPTIONS = [
 ];
 const FILTER_CHIPS = [
   { key: "", label: "All", tone: "" },
+  { key: "missingback", label: "No back", tone: "" },
   { key: "aside", label: "Set aside", tone: "crimson" },
   { key: "submit", label: "PSA queue", tone: "" },
   { key: "closer", label: "Closer look", tone: "amber" },
@@ -55,7 +56,8 @@ let detailList = [];
 let activeSet = null;
 let shown = PAGE;
 let selected = null;
-let displayMode = remember("viewmode", "grid") === "table" ? "table" : "grid";
+const galleryMode = mode => ["backs", "table"].includes(mode) ? mode : "grid";
+let displayMode = galleryMode(remember("viewmode", "grid"));
 let selectMode = false;
 const selectedIds = new Set();
 let lastSelectedId = null;
@@ -288,6 +290,7 @@ const FILTER_TESTS = {
   review: needsLook,
   unread: isUnread,
   unidentified: card => !card.card_code,
+  missingback: card => !card.back_file,
   alert: card => !!watched(card),
   ungraded: card => !card.own_grade,
   graded: card => !!card.own_grade,

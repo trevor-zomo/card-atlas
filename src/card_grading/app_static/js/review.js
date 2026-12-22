@@ -40,6 +40,7 @@ function inspectArea(mode, category = "all", preferredSide = "") {
   if (!card) return;
   const side = preferredSide && card[preferredSide + "_file"] ? preferredSide : loupeSide;
   const already = stageMode === mode && side === loupeSide;
+  if (preferredSide === side) detailFace = side;
   loupeSide = side;
   setStageMode(mode);
   if (mode === "findings" && activeEvidence) {

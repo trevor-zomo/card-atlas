@@ -18,20 +18,6 @@ function lastIdentity() {
 const identityFields = ["year", "brand", "card_number", "player"];
 const identitySet = c => [c.year, nice(c.brand), "#" + c.card_number].join(" ");
 
-function identityEntry() {
-  const queue = identityQueue(), left = queue.items.length, unread = queue.items.filter(i => i.status === "waiting").length;
-  const check = queue.items.filter(i => i.status === "review").length;
-  const hint = [cardsOf(left) + " to review", unread ? unread + " unread" :
-    check ? "Check details on " + check : queue.confirmed ? queue.confirmed + " confirmed" : "Compare both sides"].join(" · ");
-  const icon = svgEl("svg", {viewBox:"0 0 24 24", fill:"none", stroke:"currentColor", "stroke-width":"1.8",
-    "stroke-linecap":"round", "stroke-linejoin":"round", "aria-hidden":"true"});
-  icon.append(svgEl("path", {d:"M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v5M7 8h8M7 12h3m8.8 6.8L22 22"}));
-  icon.append(svgEl("circle", {cx:"16", cy:"16", r:"4"}));
-  return h("button", {type:"button", className:"center-entry", onclick:() => openIdentities()},
-    h("span", {className:"center-icon"}, icon), h("span", {}, h("strong", {}, "Identify cards"), h("small", {}, hint)),
-    h("span", {ariaHidden:"true"}, "›"));
-}
-
 function identityMessage(message = "") {
   $("identity-message").textContent = message;
   $("identity-message").hidden = !message;

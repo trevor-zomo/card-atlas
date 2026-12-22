@@ -9,6 +9,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 - [Try One Card in a Browser](#try-one-card-in-a-browser)
 - [How the Two-Lane Pipeline Works](#how-the-two-lane-pipeline-works)
 - [Web App Views & Card Drawer](#web-app-views--card-drawer)
+  - [Check a duplex batch](#check-a-duplex-batch)
 - [Continuing Where You Left Off](#continuing-where-you-left-off)
   - [Finish a Stack (Import Summary)](#finish-a-stack-import-summary)
   - [Quick Review](#quick-review)
@@ -60,11 +61,19 @@ The interface is organized around five primary views:
 
 | View | Purpose |
 | --- | --- |
-| **Home** | Collection value total (rescans count once), priced card count, separate activity strip for imports vs. analysis, and **Continue reviewing** resume point. |
+| **Home** | Resume a review or rescan, flip the featured card, check the latest import and find physical copies. Totals count each physical card once and show how many have prices. |
 | **Add cards** | Intake via **Photos**, **Scanner**, or **Folder** using the active box name. Also hosts **Scanner settings**, calibration, **Automatically identify and grade cards** toggle, and quick strips for **Recently added**, **Set aside**, **Closer look**, and failed scans ready to retry. |
-| **Cards** | Search by text or exact `#number`, filter by box/set/grade/condition/confidence/PSA status, sort, bulk-select for moves or deletion, and access the PSA submission queue CSV export. (On small screens, open **Filters**.) |
+| **Cards** | Switch between **Fronts**, **Backs** and **Table**. Search by text or exact `#number`, filter by box, set, grade, condition, confidence or PSA status, select cards for bulk actions and export the PSA submission queue. |
 | **Sets** | Search by year or maker; sort by owned count, completion %, value, or year. Jump to **Cards**, **Duplicates**, **Check numbers** (entries outside the checklist), or **Missing** (filterable by player or exact number like `#58A`, with filtered copy/export). |
 | **Tools** | **Label & score** controls (**Measure**, **Read**, **Price**, **AI grade**), model server settings, Measurement history, Quick Review, Guided cleanup, Scan repair, Rescan Center, Grading center, and library settings. |
+
+### Check a duplex batch
+
+1. Open **Cards**, choose the box and sort by **Scan order**. On a phone, open **Filters** to see those controls.
+2. Switch between **Fronts** and **Backs**. Each card keeps its place, and your filters and selections stay active. Open a back and use **Next** to walk through the stack.
+3. If a back is missing, choose **No back** above the gallery or **No back scan** in the filter menu. Switch to **Fronts** with that filter still on to find the physical cards that need another scan.
+
+Changing views leaves the image files and pairings untouched. If a back belongs to a different player, compare both cards with the originals before using [Scan Repair](#scan-repair).
 
 ### Intake & Scoped Tool Notes
 
@@ -96,7 +105,7 @@ Clicking any card opens its detail drawer:
 
 Open **Home** in a browser or **Discover** on Mac, iPhone, or iPad. Check the library label and host shown above the next card—the local engine displays **Mac** and the Docker setup displays **NAS** (customize with `CARD_LIBRARY_LABEL`).
 
-- Choose **Continue reviewing** to resume a paused check or jump to the highest-priority item.
+- Use **Show back** and **Show front** to inspect the featured card when both scans are available. Choose **Continue reviewing** to resume a paused check or jump to the highest-priority item. An active rescan takes priority with **Resume rescan**.
 - The **Review inbox** counts each physical copy once. Scan conflicts take priority over identity suggestions; once resolved, the same copy can reappear for a subsequent decision.
 - Use **See list** to work within one category, **Review later** to defer a card, and **Pause** to sync your current place (including active group or import) across devices connected to the same library.
 - Grading opportunities are optional and tracked with their own count.

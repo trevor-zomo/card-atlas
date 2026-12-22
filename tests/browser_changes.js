@@ -21,6 +21,58 @@ async function checkLibraryChanges(expectedLibrary) {
     check(button && !button.disabled && button.getClientRects().length, "Missing action " + text);
     button.click();
   };
+  // Check the same physical copy through gallery selection, side changes and detail navigation.
+  const order = view.map(c => c.card_id);
+  const gallery = () => document.querySelectorAll("#grid .card");
+  $("selecttoggle").click();
+  gallery()[0].click();
+  click("#viewmode", "Backs");
+  check(selectedIds.size === 1 && selectedIds.has(order[0]), "Changing sides lost a selection");
+  check(view.every((c,i) => c.card_id === order[i] &&
+    gallery()[i].querySelector("img").getAttribute("src") === imageUrl(c,"back",380)), "Backs changed the scan order");
+  $("selecttoggle").click();
+  gallery()[0].click();
+  check(selected === order[0] && loupeSide === "back", "Opening a back switched sides");
+  $("next").click();
+  check(selected === order[1] && loupeSide === "back", "Next card switched sides");
+  // Leave the stored pair intact and simulate an incomplete card in the browser.
+  const single = card(order[2]), backFile = single.back_file;
+  try {
+    single.back_file = "";
+    $("next").click();
+    check(selected === single.card_id && loupeSide === "front", "A missing back hid the front");
+    $("next").click();
+    check(selected === order[3] && loupeSide === "back", "A missing back switched the rest of the stack");
+    $("prev").click();
+    $("prev").click();
+    check(selected === order[1] && loupeSide === "back", "Previous lost the selected side");
+    click("#loupe-toggle", "Front");
+    $("prev").click();
+    check(selected === order[0] && loupeSide === "front", "Previous ignored the chosen front");
+  } finally {
+    single.back_file = backFile;
+  }
+  $("close").click();
+  click("#viewmode", "Table");
+  check($("grid").hidden && !$("tablewrap").hidden, "Could not switch to table from backs");
+  click("#viewmode", "Fronts");
+  check(gallery()[0].querySelector("img").getAttribute("src") === imageUrl(card(order[0]),"front",380),
+    "Returning to fronts lost the first scan");
+
+  showTab("home");
+  const lead = card(state.home.inbox.items[0].card_id);
+  const featured = () => document.querySelector(".inbox-overview .cover-scan");
+  check(featured().getAttribute("src") === imageUrl(lead, "front", 480), "Expected the next review on Home");
+  click(".cover-hand", "Show back");
+  await featured().decode();
+  check(featured().getAttribute("src") === imageUrl(lead, "back", 480), "Flip showed the wrong scan");
+  renderHome();
+  check(featured().getAttribute("src") === imageUrl(lead, "back", 480), "Refresh flipped the card");
+  click(".cover-hand", "Show front");
+  check(featured().getAttribute("src") === imageUrl(lead, "front", 480), "Could not restore the front");
+  showTab("cards");
+  check(versions() === original, "Viewing scans changed the inventory");
+
   // A batch is a resumable set of individual marks. Do not let a warning or pair conflict slip in.
   await openQuick(state.home.loads[0].id);
   click("#quick-dialog","Up to 25");
@@ -190,6 +242,7 @@ async function checkLibraryChanges(expectedLibrary) {
   $("inbox-close").click();
   await until(() => !inboxDialog.open && home().inbox.resume_card === uncertain, "Filtered bookmark lost");
   await refresh();
+  check(featured().getAttribute("src") === imageUrl(card(uncertain), "front", 480), "Wrong bookmarked scan on Home");
   click(".inbox-overview", "Continue reviewing");
   check(reviewFlow.filter === "identity" && reviewFlow.focus === uncertain, "Resumed outside the paused group");
   $("inbox-close").click();
@@ -316,5 +369,5 @@ async function checkLibraryChanges(expectedLibrary) {
   await until(() => !storageFlow.busy && pull()?.state === "pulled", "Return undo failed");
   $("storage-close").click();
   showTab("cards");
-  return "Quick Review, inspection, budget, cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
+  return "Gallery sides, featured scans, Quick Review, inspection, budget, cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
 }

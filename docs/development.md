@@ -59,6 +59,8 @@ The development command starts a loopback-only copy of the pretend server with f
 
 The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. Gzip-capable clients receive compressed HTML, JavaScript and CSS. The Python server can also send the original bytes.
 
+The precision, recovery and severity report exporters also embed their own scripts and styles into standalone HTML. Keep those files in the Python package. The web server exposes only the compiled bundles, icon and page.
+
 ### Native Apple Apps (`apple/`)
 
 Built with Swift 6 (`Package.swift`) + Xcode project (`CardGrading.xcodeproj`) targeting macOS 14+ and iOS/iPadOS 17+:

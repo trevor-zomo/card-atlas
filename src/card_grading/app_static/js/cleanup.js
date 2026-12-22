@@ -2,28 +2,11 @@
 const cleanupDialog = $("cleanup-dialog");
 const cleanupState = {busy:false, displayed:""};
 
-function withCleanup(tasks) {
-  const pass = state.home?.cleanup;
-  if (!pass || (!pass.active && !pass.total)) return tasks;
-  const others = tasks.filter(t => !["review", "pairs", "urgent"].includes(t.kind));
-  const priority = ["session", "matches"].includes(others[0]?.kind) || (!pass.active && others[0]?.resume);
-  others.splice(priority ? 1 : 0, 0, {kind:"cleanup", card_id:pass.current?.card_id});
-  return others;
-}
-
 function cleanupCounts(pass) {
   const {pair, identity, rescan} = pass.counts;
   return [pair && (pair === 1 ? "1 flagged pair" : pair + " flagged pairs"),
     identity && (identity === 1 ? "1 uncertain identity" : identity + " uncertain identities"),
     rescan && (rescan === 1 ? "1 urgent rescan" : rescan + " urgent rescans")].filter(Boolean).join(" · ");
-}
-
-function cleanupTaskInfo(pass) {
-  const left = pass.remaining, finished = !left && pass.active;
-  const title = finished ? "Cleanup results" : cardsOf(left) + (pass.active ? " left in cleanup" : " to check");
-  const help = finished ? (pass.skipped ? cardsOf(pass.skipped) + " skipped for now." : "Nothing left in this pass.") :
-    cleanupCounts(pass);
-  return {title, help, action:finished ? "Review results" : pass.active ? "Resume cleanup" : "Guided cleanup", icon:"check"};
 }
 
 function openCleanup() {

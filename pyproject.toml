@@ -38,10 +38,16 @@ card-grading-assess = "card_grading.assess:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-card_grading = ["app_static/index.html", "app_static/cards.svg", "app_static/compiled/*.gz", "app_static/compiled/manifest.json",
-                "grade_review.html", "consistency_report.html", "black_border_review.html", "line_review.html",
-                "severity_review.html", "severity_physical.html", "precision_review.html", "recovery_review.html",
-                "frame_review.html"]
+card_grading = [
+    "app_static/index.html", "app_static/cards.svg", "app_static/compiled/*.gz", "app_static/compiled/manifest.json",
+    # Standalone reports inline these six files and can be opened without the web app.
+    "app_static/severity.css", "app_static/js/severity.js",
+    "app_static/precision.css", "app_static/js/precision.js",
+    "app_static/recovery.css", "app_static/js/recovery.js",
+    "grade_review.html", "consistency_report.html", "black_border_review.html", "line_review.html",
+    "severity_review.html", "severity_physical.html", "precision_review.html", "recovery_review.html",
+    "frame_review.html",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

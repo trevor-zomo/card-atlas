@@ -1072,6 +1072,7 @@ def test_static_assets_and_traversal_guard(server):
             if asset != "/static/cards.svg":
                 assert asset == f"/static/app.{hashlib.sha256(data).hexdigest()[:16]}{Path(asset).suffix}"
     for name in ("../app.py", "%2e%2e/app.py", "js/core.js", "js/progress.ts", "app.js", "styles.css",
+                 "js/recovery.js", "precision.css", "js/severity.js",
                  "compiled/manifest.json", "compiled/app.css.gz", "app.0000000000000000.js", "cards.svg/.."):
         assert call(server + "/static/" + name)[0] == 404
 
@@ -1154,6 +1155,18 @@ def test_progress_display_uses_server_job_fields(js_runtime, server, tmp_path):
     assert result["progress"] == [["Starting the feeder …", None], ["1 card through the feeder so far", None],
                                   ["Reading 3 of 10", [3, 10]], ["AI grading 4 of 12", [4, 12]]]
     assert result["blocked"] == ["card reader"]
+
+
+def test_gallery_and_home_keep_scan_sides_with_their_own_copy(js_runtime, server, tmp_path):
+    data = _load_page(js_runtime, server, tmp_path, "--sides")["sides"]
+    assert data["count"] == 3 and data["empty"]
+    assert data["backs"] == ["/image/images/box01/box01-0001_back.jpg", "/image/images/box01/box01-0003_back.jpg"]
+    assert data["filtered"] == ["box01-0002"]
+    assert data["front"] == ["/image/images/box01/box01-0002_front.jpg"]
+    assert data["retained"] == ["missingback", "box01", "true"]
+    assert data["restored"] == [3, True]
+    assert data["single"] == data["backOnly"] == ["IMG", True]
+    assert data["flipped"] and not (data["other"] or data["replaced"] or data["switched"])
 
 
 def test_browse_large_collection_and_scope_older_measurements(js_runtime, server, tmp_path):
@@ -1277,7 +1290,7 @@ def test_web_checks_before_saving_and_opens_the_right_review(js_runtime, server,
     assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
     assert result["sameSession"] == result["lastVisit"] and result["newSource"] == result["newPosition"] == ""
     assert result["resume"] == ["review", "box01-0002"]
-    assert result["session"] == "session"
+    assert result["bookmark"] and result["rescanPhoto"] and result["session"] == "session"
     assert result["filtered"] == [["box01-0002"], ["box01-0003"]]
     assert result["currentFaces"]
     assert result["preview"] and result["manualCheck"] and result["undo"]

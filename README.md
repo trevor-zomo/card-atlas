@@ -7,15 +7,17 @@ CardAtlas is a local-first sports card collection manager for the **web**, **mac
 [Try the Demo](#1-try-the-live-demo-30-seconds-no-hardware) · [Setup](#setup) · [What You Need](#what-you-need-and-whats-optional) · [Architecture](#architecture) · [Documentation](#documentation) · [FAQ](#faq--troubleshooting)
 
 <p align="center">
-  <img src="docs/images/demo-desktop-home.png" alt="CardAtlas Home dashboard on desktop" width="68%" />
+  <img src="docs/images/demo-desktop-home.png" alt="Next card to review and the latest import on Home" width="68%" />
   &nbsp;
-  <img src="docs/images/demo-mobile-cards.png" alt="CardAtlas Cards grid on phone" width="27%" />
+  <img src="docs/images/demo-mobile-cards.png" alt="Back scans in scan order on a phone" width="27%" />
 </p>
 
 <details>
-<summary>More screenshots: Desktop Cards browser</summary>
+<summary>Browse fronts and set up the scanner</summary>
 <p align="center">
-  <img src="docs/images/demo-desktop-cards.png" alt="CardAtlas Cards view on desktop" width="90%" />
+  <img src="docs/images/demo-desktop-cards.png" alt="Front scans with collection filters on desktop" width="68%" />
+  &nbsp;
+  <img src="docs/images/demo-mobile-scanner.png" alt="Feeder orientation and scanner settings on a phone" width="27%" />
 </p>
 </details>
 

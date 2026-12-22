@@ -339,6 +339,7 @@ $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked))
 $("aside").ontoggle = renderAside;
 $("closer").ontoggle = renderCloser;
 for (const [button, icon] of Object.entries({
+  inbox:"inbox", quick:"quick", grading:"grade", loads:"folder", storage:"library", pulls:"pulls", cleanup:"cleanup",
   identities:"search", center:"scan", repairs:"compare", activity:"history", history:"measure"
 })) $("tool-" + button).prepend(collectionIcon(icon));
 const tabButtons = Array.from(document.querySelectorAll("#tabs button"));

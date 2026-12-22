@@ -67,7 +67,7 @@ const VIEWS = ["home", "scan", "cards", "sets", "tools"];
 // (as index.html has them: every view starts hidden)
 const views = VIEWS.map(name => Object.assign(getElementById("view-" + name), { hidden: true }));
 const tabs = VIEWS.map(name => element("", { tagName: "BUTTON", dataset: { tab: name } }));
-const modes = ["grid", "table"].map(mode => element("", { tagName: "BUTTON", dataset: { mode } }));
+const modes = ["grid", "backs", "table"].map(mode => element("", { tagName: "BUTTON", dataset: { mode } }));
 const lists = { ".view": views, "#tabs button": tabs, "#viewmode button": modes };
 
 const kept = {};
@@ -111,6 +111,7 @@ vm.createContext(page);
 process.on("unhandledRejection", error => errors.push("unhandled: " + (error && error.stack || error)));
 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
+const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
 const settled = () => new Promise(resolve => setTimeout(resolve, 60));
 
 (async () => {
@@ -131,6 +132,44 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   if (flags.includes("--progress") && !errors.length) {
     report.progress = vm.runInContext("state.progressSamples.map(job => [stepLine(job), progressOf(job)])", page);
     report.blocked = vm.runInContext("blockedSteps(state.queue)", page);
+  }
+  if (flags.includes("--sides") && !errors.length) {
+    getElementById("filter").selectedOptions = [{textContent: "No back scan"}];
+    page.tileText = words;
+    report.sides = vm.runInContext(`(() => {
+      const [both, single, other] = state.cards;
+      single.back_file = "";
+      const result = {};
+      const photos = () => $("grid").querySelectorAll("img").map(img => img.src.split("?")[0]);
+      const chip = () => $("filterchips").children.find(button => button.children[0] === "No back");
+      showCards("", "", "box01", "scan");
+      setDisplayMode("backs");
+      result.backs = photos();
+      result.count = $("grid").children.length;
+      result.empty = tileText($("grid").children[1]).includes("No back scan");
+      chip().onclick();
+      result.filtered = view.map(c => c.card_id);
+      setDisplayMode("grid");
+      result.front = photos();
+      result.retained = [$("filter").value, $("fbatch").value, chip()["aria-pressed"]];
+      showCards("");
+      result.restored = [view.length, !chip()];
+      const hand = card => cardFan([card]).children[0];
+      const singleFace = hand(single);
+      result.single = [singleFace.tagName, singleFace.src === imageUrl(single, "front", 480)];
+      const backOnly = hand({...single, front_file:"", back_file:"back.jpg"});
+      result.backOnly = [backOnly.tagName, backOnly.src.includes("/image/back.jpg?")];
+      const isBack = card => hand(card).children[0].src === imageUrl(card, "back", 480);
+      hand(both).onclick();
+      result.flipped = isBack(both);
+      result.other = isBack(other);
+      hand(both).onclick();
+      result.replaced = isBack({...both, image_revision:"new-scan"});
+      hand(both).onclick();
+      state.home.source.key = "new-library";
+      result.switched = isBack(both);
+      return result;
+    })()`, page);
   }
   if (flags.includes("--session") && !errors.length) {
     const base = flags[flags.indexOf("--session") + 1];
@@ -472,7 +511,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const result = report.collection = {choices:[], checks:0, uploads:0};
     const all = node => node && typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
     const control = (name, text) => all(getElementById(name)).find(b => b.tagName === "BUTTON" && b.children[0] === text);
-    for (const name of ["repair-dialog", "activity-history", "load-review"]) {
+    for (const name of ["repair-dialog", "activity-history", "load-review", "identity-review", "scan-center"]) {
       const dialog = getElementById(name);
       dialog.showModal = () => { dialog.open = true; };
       dialog.close = () => { dialog.open = false; };
@@ -481,21 +520,29 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const item = (card_id, status, check_pair = false) => ({card_id,status,check_pair});
     state.identity_queue = {items:[item(first,"suggested"),item(second,"review"),item(third,"review",true)]};
     state.scan_repairs = [{card_id:third, kind:"pair", reason:"Check both sides"}];
-    state.home.tasks = ["suggested","review","pairs"].map((kind,i) => ({kind,count:1,card_id:state.cards[i].card_id}));
+    Object.assign(state.home.inbox, {items:[{kind:"pair",card_id:third},{kind:"identity",card_id:second}],
+      resume_group:"identity", resume_card:second});
     state.home.source.key = "test";
     state.activity = {cursor:2, added:2, edits:1, items:[]};
     run('store("last-visit.test", JSON.stringify({cursor:0,added:0,edits:0}))');
     await run("refresh()");
     result.lastVisit = run('visits.get("last-visit.test")');
     run('store(identityKey(), state.cards[1].card_id)');
-    result.resume = run('[homeTasks()[0].kind,homeTasks()[0].card_id]');
+    await run("openIdentities()");
+    result.resume = run('[identityItems().find(i => i.card_id === idReview.card).status, idReview.card]');
+    run("identityDialog.close()");
+    const featured = () => all(getElementById("home-content")).find(node => node.className === "cover-scan")?.src;
+    result.bookmark = featured() === run('imageUrl(state.cards[1],"front",480)');
     result.filtered = run('["review", "pairs"].map(filter => {idReview.filter=filter;return identityItems().map(i=>i.card_id)})');
-    state.home.tasks.unshift({kind:"session",card_id:first,count:1});
-    state.rescan_session = {current:{card_id:first, message:"Scan"}, done:0, total:3};
+    state.rescan_session = {current:{card_id:first, message:"Scan", phase:"scan"}, done:0, total:3,
+      accepted:0, aside:0, skipped:0};
     state.activity.edits++;
     await run("refresh()");
     result.sameSession = run('visits.get("last-visit.test")');
-    result.session = run("homeTasks()[0].kind");
+    result.rescanPhoto = featured() === run('imageUrl(state.cards[0],"front",480)');
+    control("home-content", "Resume rescan").onclick();
+    result.session = run("centerState.page");
+    run("centerDialog.close()");
     state.home.source.key = "new";
     await run("refresh()");
     result.newSource = run('visits.get("last-visit.new")');
@@ -639,7 +686,6 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   }
   if (flags.includes("--review") && !errors.length) {
     const run = script => vm.runInContext(script, page);
-    const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
     const result = report.review = {posts: []};
     run("selected = state.cards[0].card_id");
     run('renderCardReview({...current(), review_summary: {source:"scan",grade:7,reason:"Check the corners."}})');

@@ -38,6 +38,7 @@
     "workspace.css",
     "collection.css",
     "organize.css",
+    "cover.css",
     "decisions.css"
   ]
 }
