@@ -50,7 +50,7 @@ def _web(port: int, output: Path, *, temporary_demo: Path | None) -> None:
     sizes = (("phone", 390, 844), ("desktop", 1366, 900))
     if temporary_demo is not None:
         # Capture the desk at its actual viewport height before the edit tests change the sample.
-        for size in (*sizes, ("laptop", 1024, 768), ("compact", 1232, 800)):
+        for size in (*sizes, ("laptop", 1024, 768), ("compact", 1232, 800), ("landscape", 568, 320)):
             capture(*size, "cards", desk=True)
     for name, width, height in sizes:
         for tab in TABS:

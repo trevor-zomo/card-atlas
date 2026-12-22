@@ -84,15 +84,16 @@ Changing views leaves the image files and pairings untouched. If a back belongs 
 
 ### Inspect and grade a card
 
-Open a card to bring up the grading desk. Wide screens show the front and back together. Phones start on the face you opened. Use **Both sides** or **One side** to change the layout for this stack.
+Open a card from **Cards** to start on the face you picked. To work through a stack, filter and sort the gallery, then choose **Review** with the remaining count. The stack keeps that order and skips cards with a decision. Close and start again to resume. Once every card in the current view has a decision, **Review again** opens the whole selection.
 
-1. **Check the pair.** Select **Front** or **Back** to choose which face controls the four magnified corners and rotation tools. Click either scan for full resolution. Zooming leaves your selection alone. If the scans might show different cards, the grade and price comparison at the top stays on hold until you [check the pair](#scan-repair).
-2. **Inspect the corners.** Select a corner to enlarge it, or use **Inspect tips** to open corner findings on the selected face. The saved count tells you how many tips were measurable. A missing measurement alone cannot establish damage.
-3. **Follow the evidence.** Select a row in **Condition** to inspect that area. A label such as **Back · limit 8** takes you to the relevant face. **Findings** shows one scan at a time. Select a pin or its matching row to magnify the original pixels. Filtering keeps the same numbers. Choose **Hide marks** to see the pixels under the pins. Saved measurements can include more than one pass.
-4. **Read the grade.** **Your grade** takes priority over the **AI estimate** in the price comparison. **Scan limit** shows the highest grade supported by the measurements and never picks a sale price by itself. **Why?** opens the evidence and confidence notes. **All prices** shows the price by grade and grading fees.
-5. **Decide what to do.** Choose **Evaluate**, **PSA queue**, or **Pass**. With **Auto-next** on, a decision advances through the current stack. A one-sided card shows its available scan and preserves your preferred face for the next pair.
+1. **Check the scans.** Use **Front**, **Back** or **Both**. Click any image for full resolution. In **Both**, the selected face determines which corners and rotation controls you see. A missing back shows the front without changing the preferred face for the next card. If the faces may belong to different cards, [check the pair](#scan-repair) before comparing grades and prices.
+2. **Read the result.** **Review** shows the AI estimate, the highest grade supported by the scan, and the raw value when available. Select **Why?** to see the confidence and evidence, with the limiting factors first. When a named corner sets the limit, select the explanation to open the correct face and magnify that tip. Turn guides off to check the actual paper.
+3. **Check what the scanner saw.** Select **Outline** to trace detected edges, or **Inspect** for centering, findings and the [physical-edge inspector](inspection-and-diagnostics.md). A feed-edge label means that tip was excluded from measurement. Check both faces and the physical card before treating missing print as damage or a miscut. Centering pauses during cut review.
+4. **Compare passes.** The count for this image can differ from the saved result. For example, opposite feeds can each measure two tips and together cover all four. Use **Compare rescans** beside the corners to see separate readings for each scan. On small screens the button reads **Compare**. Select a corner row to enlarge both views together. Use **Turn right image** if the second scan needs a half turn. This changes only the comparison.
+5. **Check the cost.** Open **Prices** for the fee, break-even price and price by grade. **Set my grade** lets you try your judgment in place of the AI estimate. Clear your grade to use the estimate again. The scan limit alone never selects a sale price.
+6. **Make a decision.** **Evaluate** marks a card for another look, **PSA queue** adds it to your shortlist, and **Pass** records a decision to skip grading. **Clear** removes the decision. **Auto-next** starts on for a new review and off for ordinary browsing. Your selection is remembered. In a review it advances to the next undecided card after a successful save, returning to any you skipped. A failed save keeps the card open. Arrows browse the original order and the strip on wide screens lets you jump back. With Auto-next off, use **Next** beside the remaining count to find the next undecided card. **Done** closes a completed stack.
 
-**Adjust** exposes rotation and **Swap sides**. Use **Edit** to correct details or prices. **Centering** draws front border measurements and **Boundaries** opens the [physical-edge inspector](inspection-and-diagnostics.md). If a card has a possible miscut, inspect the physical edges before clearing the flag. Standard centering is paused during cut review.
+Use **Adjust** to rotate or swap faces. **Edit** opens the identity and price fields. **Details** also contains comparison, rescan, history, repair and storage actions when available.
 
 #### Grading Desk Keyboard Shortcuts
 
@@ -103,7 +104,7 @@ Open a card to bring up the grading desk. Wide screens show the front and back t
 | `←` / `→` | Step to previous / next card |
 | `F` | Switch the selected face |
 | `C` | Toggle the front **Centering** overlay |
-| `B` | Toggle **Boundaries** inspector |
+| `B` | Toggle the physical **Outline** |
 | `E` / `S` / `P` | Toggle **Evaluate**, **PSA queue**, or **Pass** |
 | `Esc` | Leave the active field or close the current view |
 

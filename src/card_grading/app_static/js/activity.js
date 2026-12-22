@@ -2,6 +2,7 @@
 function collectionIcon(name) {
   const paths = {
     measure:"M3 6h18v12H3zM7 6v4m5-4v6m5-6v4",
+    adjust:"M3 6h3m4 0h11M3 18h9m4 0h5M6 4h4v4H6zM12 16h4v4h-4z",
     history:"M3 11a9 9 0 1 1 2.5 7.2M3 5v6h6M12 7v5l3.5 2",
     undo:"m9 5-6 6 6 6M3 11h12a6 6 0 0 1 6 6v2",
     check:"M21 12a9 9 0 1 1-9-9M8 11l4 4 9-10",

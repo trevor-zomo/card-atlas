@@ -3,7 +3,7 @@
 function resetCardReview() {
   resetEvidence();
   if (!selected) stageMode = "card";
-  for (const id of ["grade-details", "price-details", "centering-details"]) $(id).open = false;
+  for (const id of ["grade-details", "owner-panel", "centering-details"]) $(id).open = false;
   for (const id of ["compare-dialog", "rescan-dialog"]) if ($(id).open) $(id).close();
 }
 
@@ -30,10 +30,14 @@ const reviewButton = (title, action, className = "small") =>
   h("button", {type: "button", className, onclick: action}, title);
 
 function revealReview(id) {
+  const panel = id === "price-details" ? "prices" : id === "owner-panel" ? "review" : "inspect";
+  selectReviewPanel(panel);
   const block = $(id);
   if (block.tagName === "DETAILS") block.open = true;
   block.scrollIntoView({block: "start"});
-  block.querySelector("summary, button:not(:disabled)")?.focus({preventScroll: true});
+  const focus = block.querySelector("summary, button:not(:disabled)");
+  if (focus) focus.focus({preventScroll:true});
+  else $("panel-" + panel).focus({preventScroll:true});
 }
 function inspectArea(mode, category = "all", preferredSide = "") {
   const card = current();
@@ -60,7 +64,7 @@ function gradeActionButton(card, expanded = false) {
   const action = card.grade_review?.action;
   if (action === "verify") return reviewButton("Check pair", () => openRepairs(card.card_id), "small primary");
   if (card.front_file && (action === "measure" || (!action && !card.scan_grade && !card.condition_note))) {
-    return reviewButton("Measure scans", remeasureCard);
+    return reviewButton("Measure scans", remeasureCard, "small primary");
   }
   if ((action === "rescan" || (expanded && action === "optional")) && card.batch && !isRescan(card)) {
     return reviewButton("Prepare rescan", () => showRescanSetup(card));
@@ -97,54 +101,93 @@ function gradingComparison(c) {
     ...facts.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, value))));
 }
 
+// Keep the full arithmetic and the guide ladder together. On Review a
+// single line answers what the quoted grade would change after the fee.
+function renderReviewPrices(card, summary, held) {
+  const preview = $("value-preview"), prices = $("price-summary");
+  preview.replaceChildren();
+  if (held) {
+    prices.replaceChildren(h("p", {}, "Check that both scans belong to this card before comparing grades and prices."));
+    return;
+  }
+  const comparison = !card.miscut && summary.comparison;
+  const personal = amount(card.value) > 0 ? "Your value " + money(card.value) : "";
+  const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
+  const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
+  const large = quotes.some(([, value]) => reviewPrice(value).length > 7);
+  const footer = comparison ? "Before shipping and selling fees" :
+    card.miscut ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
+    quotes.some(([, value]) => !(amount(value) > 0)) ? "— Price unavailable" : "Guide prices";
+  prices.replaceChildren(h("h3", {}, summary.recommendation || "Grading costs"),
+    h("p", {className:"review-note"}, summary.reason || ""),
+    comparison ? gradingComparison(comparison) :
+      h("dl", {hidden: !!card.miscut && !hasQuotes, className:"review-quotes" + (large ? " large" : "")},
+        ...quotes.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, reviewPrice(value))))),
+    h("p", {className:"review-note"}, [personal, footer].filter(Boolean).join(" · ")));
+  if (card.miscut) return;
+  const data = comparison && comparison.grade != null && comparison.price != null;
+  const metric = (label, value) => h("span", {}, h("span", {}, label), h("strong", {}, value));
+  preview.append(h("button", {className:"value-link", type:"button", onclick:() => revealReview("price-details")},
+    data ? [metric("If PSA " + comparison.grade, gradeCash(comparison.price)),
+      metric("After " + gradeCash(comparison.fee) + " fee", gradeCash(comparison.net)),
+      metric("vs. raw", gradeGain(comparison.gain))] :
+      h("span", {}, personal || (hasQuotes ? "View prices by grade" : "Add prices")), collectionIcon("next")));
+}
+
+// A saved limit can come from another pass. The magnifier always opens
+// the corresponding corner on this copy and describes this scan's pixels.
+function openSavedTip(tip) {
+  setLoupeSide(tip.side);
+  if (stageMode !== "boundary") setStageMode("boundary");
+  const cell = $("loupe-grid").querySelector(`[data-corner="${tip.code}"]`);
+  if (cell && !cell.disabled) cell.click();
+}
+
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
   const needsPair = r.action === "verify";
   const {source, interval} = summary;
   const grade = needsPair ? null : summary.grade;
+  const score = (label, value) => h("div", {className:"grade-reading"},
+    h("span", {}, label), h("strong", {}, value));
   const title = needsPair ? "Check the scan pair" : card.miscut && !grade ? "Cut review" : gradeNames[source];
-  const explanation = needsPair ? "Grade and price comparison on hold." :
-    card.miscut ? "Standard grading and guide prices are paused for this copy." :
-    source === "owner" ? "Used for the price comparison." :
-    source === "scan" ? "Highest grade the scan supports." :
-    source === "ai" ? modelRangeText(interval) || "Grade probabilities unavailable." : "Start with a condition check.";
-  const reference = [
-    source === "owner" && card.ai_grade && "AI estimate " + card.ai_grade,
-    source !== "scan" && card.scan_grade && "Scan limit " + card.scan_grade
-  ].filter(Boolean).join(" · ");
-  const canInspect = !!(card.front_file || card.back_file);
-  const comparison = !needsPair && !card.miscut && summary.comparison;
-  const personal = amount(card.value) > 0 ? "Your value " + money(card.value) : "";
-  const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
-  const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
-  const largePrices = quotes.some(([, value]) => reviewPrice(value).length > 7);
-  const heading = h("div", {className: "review-headline"},
-    h("div", {className: "review-score"},
-      grade ? [source === "scan" && h("span", {}, "Up to"), h("strong", {}, grade),
-        source !== "scan" && h("span", {}, "/ 10")] :
-        collectionIcon(needsPair ? "compare" : card.miscut ? "measure" : "scan")),
-    h("div", {className: "score-copy"}, h("h2", {}, title),
-      h("p", {}, explanation), !needsPair && reference && h("p", {className:r.conflict ? "attention" : ""}, reference)),
-    h("button", {type: "button", className: "small ghost", ariaLabel: "Why? Explain the grade",
-      onclick: () => revealReview("grade-details")}, "Why?"));
+  const confidence = r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
   const hero = $("review-summary");
-  hero.replaceChildren(heading);
-  if (!needsPair) hero.append(
-    h("div", {className: "review-advice"},
-      h("h3", {}, summary.recommendation), h("p", {}, summary.reason),
-      card.miscut && h("div", {className: "review-actions"},
-        card.miscut === "review" && reviewButton("Mark as miscut", () => save({miscut: "marked"}), "primary small"),
-        reviewButton("Clear flag", () => save({miscut: ""})))),
-    comparison ? gradingComparison(comparison) :
-    h("dl", {hidden: !!card.miscut && !hasQuotes, className: "review-quotes" + (largePrices ? " large" : "")},
-      ...quotes.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, reviewPrice(value))))),
-    h("div", {className: "review-quote-links"},
-      h("span", {className: "muted"}, comparison ? [personal, "Before shipping and selling fees"].filter(Boolean).join(" · ") :
-        personal ? personal :
-        card.miscut ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
-        quotes.some(([, value]) => !(amount(value) > 0))
-        ? "— Price unavailable" : "Guide prices"),
-      reviewButton("All prices", () => revealReview("price-details"), "small ghost")));
+  const raw = summary.comparison ? gradeCash(summary.comparison.raw) : reviewPrice(card.price_ungraded);
+  const heading = h("div", {className:"review-headline"},
+    grade ? score(title, grade) : h("h2", {}, title),
+    grade && source === "owner" && card.ai_grade && score("AI estimate", card.ai_grade),
+    grade && source !== "scan" && !card.miscut && card.scan_grade && score("Scan limit", card.scan_grade),
+    !card.miscut && !needsPair && raw !== "—" && h("button", {type:"button", className:"grade-reading raw-reading",
+      onclick:() => revealReview("price-details")}, h("span", {}, "Raw value", collectionIcon("next")), h("strong", {}, raw)));
+  const basis = h("div", {className:"score-source"},
+    h("span", {}, grade ? confidence : needsPair ? "Grading on hold" : "Grade evidence"),
+    h("button", {type:"button", className:"review-text", ariaLabel:"Why? Explain the grade",
+      onclick:() => revealReview("grade-details")}, "Why?"),
+    !needsPair && reviewButton(card.own_grade ? "Edit my grade" : "Set my grade",
+      () => revealReview("owner-panel"), "review-text own-grade-link"));
+  const tip = limitingTip(card);
+  const reason = needsPair ? r.advice || "Check both scans before comparing grades and prices." :
+    card.miscut ? "Standard grading and guide prices are paused for this copy." :
+    r.limiter || card.condition_note || summary.reason;
+  const next = gradeActionButton(card);
+  const immediate = h("div", {className:"review-actions"});
+  if (needsPair && next) immediate.append(next);
+  else if (card.miscut) {
+    if (card.miscut === "review") immediate.append(reviewButton("Mark as miscut", () => save({miscut:"marked"})));
+    immediate.append(reviewButton("Clear flag", () => save({miscut:""})));
+  } else if (next) immediate.append(next);
+  else if (!card.ai_grade && card.front_file && state.grader?.reachable !== false) {
+    const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
+    button.disabled = aiGradingCard;
+    immediate.append(button);
+  }
+  hero.replaceChildren(heading, basis, h("div", {className:"review-advice"},
+    source === "ai" && interval && !needsPair && h("p", {className:"review-note"}, modelRangeText(interval)),
+    tip && reason ? h("button", {type:"button", className:"limiting-link", onclick:() => openSavedTip(tip),
+      title:"Enlarge the " + tip.side + " corner"}, h("span", {}, reason), collectionIcon("search")) :
+      reason && h("p", {}, reason), immediate));
+  renderReviewPrices(card, summary, needsPair);
   const area = (key, label, value) => {
     const {side, available, limit, limitSide} = inspectionTarget(card, key, loupeSide);
     const button = reviewButton("", () => inspectCondition(key, inspectionTarget(card, key, loupeSide).side), "condition-link");
@@ -158,21 +201,12 @@ function renderCardReview(card) {
     return button;
   };
   const ratios = [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" · ");
-  const reason = needsPair ? r.advice : r.limiter || card.condition_note || "Measure both scans to check the corners, edges and centering.";
   const actions = h("div", {className: "review-actions"});
-  const next = gradeActionButton(card);
-  if (needsPair) actions.append(next);
-  if (canInspect) actions.append(reviewButton("See findings", () => inspectArea("findings"), needsPair ? "small" : "small primary"));
-  if (next && !needsPair) actions.append(next);
-  if (!next && !card.miscut && card.front_file && !card.ai_grade && state.grader?.reachable !== false) {
-    const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
-    button.disabled = aiGradingCard;
-    actions.append(button);
-  } else if (!next) actions.append(reviewButton("Set my grade", () => revealReview("owner-panel")));
-  const confidence = r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
+  const followUp = gradeActionButton(card, true);
+  if (followUp) actions.append(followUp);
   $("condition-overview").replaceChildren(
     h("div", {className: "icard-head"}, h("h3", {}, "Condition"), reviewButton(confidence + " ›", () => revealReview("grade-details"), "small ghost confidence-note")),
-    h("p", {className: "review-limit"}, reason),
+    h("p", {className: "review-limit"}, reason || "Check the corners, edges and centering."),
     r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
       area("centering", "Centering", card.miscut ? "Paused" : ratios || "Check borders"),
@@ -182,7 +216,8 @@ function renderCardReview(card) {
     actions);
   $("compare-card").disabled = !state.cards.some(c => c.card_id !== card.card_id);
   $("rescan-card").disabled = !card.batch || isRescan(card);
-  renderCopyLinks(card, actions);
+  $("copy-links").replaceChildren();
+  renderCopyLinks(card, $("copy-links"));
 }
 
 function compareName(card) {

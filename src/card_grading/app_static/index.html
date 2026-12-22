@@ -349,6 +349,7 @@
           <button type="button" data-mode="backs" aria-pressed="false" title="Show back scans">Backs</button>
           <button type="button" data-mode="table" aria-pressed="false" title="Table view">Table</button>
         </div>
+        <button type="button" id="review-stack" class="small primary" hidden>Review stack</button>
         <button type="button" id="selecttoggle" class="small" aria-pressed="false" title="Select multiple cards for bulk actions">Select</button>
       </div>
       <div class="toolbar" id="card-toolbar">
@@ -623,54 +624,82 @@
 </main>
 
 
-<!-- GRADING DESK -->
+<!-- Card review -->
 <div id="shade"></div>
 <section id="detail" role="dialog" aria-modal="true" aria-labelledby="dcode">
   <div class="top">
-    <div class="desk-nav" role="group" aria-label="Browse this stack">
-      <button id="prev" aria-label="Previous card" class="small" title="Previous card (left arrow)">&larr;</button>
-      <span id="stack-position" class="num" aria-live="polite" aria-atomic="true"></span>
-      <button id="next" aria-label="Next card" class="small" title="Next card (right arrow)">&rarr;</button>
-    </div>
+    <button id="close" type="button" aria-label="Close card and go back" title="Back (Esc)">&larr;</button>
     <div class="title">
-      <div class="code" id="dcode"></div>
+      <h2 class="code" id="dcode" tabindex="-1"></h2>
       <div class="id" id="did"></div>
     </div>
-    <span id="saved" role="status"></span>
     <button id="edit-card" type="button" class="small" aria-label="Edit card details and prices">Edit</button>
-    <button id="close" class="small" title="Close (Esc)">Close</button>
+    <span id="location-line" class="muted"></span>
+    <div class="desk-nav" id="desk-nav" role="group" aria-label="Browse this stack">
+      <button id="prev" aria-label="Previous card" type="button" title="Previous card (left arrow)">&larr;</button>
+      <span id="stack-position" class="num" aria-live="polite" aria-atomic="true"></span>
+      <button id="next" aria-label="Next card" type="button" title="Next card (right arrow)">&rarr;</button>
+    </div>
   </div>
   <div class="body">
-    <div class="detail-split">
-      <div class="detail-visual">
-        <div class="showcase">
-          <div class="stage-bar" id="stage-bar"></div>
-          <div class="sides" id="sides"></div>
-          <div id="scan-tools"></div>
-          <div id="boundary-info" role="status" hidden></div>
-        </div>
+    <nav id="filmstrip" aria-label="Nearby cards" hidden></nav>
+    <div class="detail-visual">
+      <div class="sides" id="sides"></div>
+      <div id="scan-tools"></div>
+    </div>
+    <div class="detail-info">
+      <div class="review-tabs" role="group" aria-label="Review tools">
+        <button id="panel-review" type="button" aria-pressed="true">Review</button>
+        <button id="panel-inspect" type="button" aria-pressed="false">Inspect</button>
+        <button id="panel-prices" type="button" aria-pressed="false">Prices</button>
+        <button id="panel-details" type="button" aria-pressed="false">Details</button>
+      </div>
+      <div id="inspector" tabindex="0" role="region" aria-label="Card information">
+        <section id="review-summary" aria-label="Grade and condition"></section>
+        <div class="stage-bar" id="stage-bar" hidden></div>
+        <section id="findings-panel" aria-label="Scan findings" hidden></section>
+        <div id="boundary-info" role="status" hidden></div>
         <section id="loupe-panel" aria-label="Magnified corners" hidden>
           <div class="icard-head">
             <h3 id="loupe-title"></h3>
-            <div id="loupe-meta" class="muted"></div>
-            <button id="inspect-tips" type="button" class="small">Inspect tips</button>
+            <button id="compare-passes" type="button" class="review-text" aria-label="Compare rescans" hidden>Compare<span> rescans</span></button>
+            <button id="inspect-tips" type="button" class="small">Findings</button>
           </div>
           <div class="loupe-grid" id="loupe-grid"></div>
+          <div id="loupe-meta" class="muted"></div>
         </section>
-      </div>
-
-      <div class="detail-info">
-        <section class="icard" id="findings-panel" aria-label="Scan findings" hidden></section>
-        <section class="icard" id="review-summary" aria-label="Grade and value"></section>
-        <section class="icard" id="condition-overview" aria-label="Condition breakdown"></section>
-        <div class="icard triage-bar">
-          <div class="triage-head">
-            <span class="icard-title">Grading decision</span>
-            <label class="autonext" title="Automatically advance to the next card after picking a triage action">
-              <input type="checkbox" id="autonext"> Auto-next
-            </label>
-          </div>
-          <div class="triage-btns" id="triagebar"></div>
+        <div id="review-links">
+          <div id="value-preview"></div>
+          <div class="review-actions" id="copy-links"></div>
+        </div>
+        <div id="inspection-tools" hidden>
+          <details class="review-fold" id="centering-details">
+            <summary>Centering measurements</summary>
+            <div class="icard" id="centering-panel"></div>
+          </details>
+          <section id="condition-overview" aria-label="Condition breakdown"></section>
+          <details class="review-fold" id="grade-details">
+            <summary>Grade evidence and confidence</summary>
+            <div class="icard grade-review" id="grade-review" hidden></div>
+            <div class="icard" id="ai-panel"></div>
+          </details>
+        </div>
+        <div id="grade-input">
+          <details id="owner-panel">
+            <summary>
+              <span class="icard-title">My own grade</span>
+              <span class="muted kbd-hints">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
+            </summary>
+            <div class="grades" id="grades"></div>
+            <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
+          </details>
+        </div>
+        <div id="price-details" hidden>
+          <div id="price-summary"></div>
+          <div id="ladder-panel"></div>
+        </div>
+        <div id="card-details" hidden>
+          <div class="facts" id="facts"></div>
           <button id="card-grading" type="button" class="small wide" hidden>Inspect &amp; compare grades</button>
           <div class="review-actions">
             <button type="button" id="compare-card" class="small">Compare cards</button>
@@ -679,91 +708,78 @@
             <button type="button" id="repair-card" class="small" hidden>Repair scans</button>
             <button type="button" id="card-activity" class="small" hidden>Card history</button>
           </div>
-          <p class="queue-help">The PSA queue is a shortlist. Use Card history to record a submission or returned grade.</p>
-          <div class="kbd-hints muted">Keys <kbd>E</kbd> evaluate &middot; <kbd>S</kbd> PSA queue &middot; <kbd>P</kbd> pass &middot; <kbd>C</kbd> centering &middot; <kbd>B</kbd> boundaries &middot; <kbd>F</kbd> flip side &middot; <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> browse</div>
-        </div>
+          <p class="queue-help">The PSA queue is a shortlist. Record submissions and returned grades in Card history.</p>
+          <div class="icard dup-compare" id="dup-compare" hidden></div>
+          <details class="edit-drawer" id="edit-details">
+            <summary>Edit card details &amp; prices</summary>
+            <div class="edit-body">
+              <div class="edit-subhead">Card identity</div>
+              <p class="edit-help">Enter the player, year, maker and card number to identify a card. Changes save when you leave each field.</p>
+              <div id="unsaved" class="field-error" hidden>
+                <span id="edit-error" role="alert"></span>
+                <button id="retry-edits" type="button" class="small">Retry</button>
+                <button id="discard-edits" type="button" class="small">Discard unsaved edits</button>
+              </div>
+              <div class="form">
+                <div class="w2"><label for="f_player">Player</label><input type="text" id="f_player" data-field="player"></div>
+                <div><label for="f_year">Year</label><input type="text" id="f_year" inputmode="numeric" data-field="year"></div>
+                <div><label for="f_card_number">Card number</label><input type="text" id="f_card_number" data-field="card_number"></div>
+                <div><label for="f_brand">Maker</label><input type="text" id="f_brand" data-field="brand"></div>
+                <div><label for="f_team">Team</label><input type="text" id="f_team" data-field="team"></div>
+                <div><label for="f_player_position">Position</label><input type="text" id="f_player_position" data-field="player_position"></div>
+                <div><label for="f_status">Scan</label><select id="f_status" data-field="status"><option value="ok">ok</option><option value="needs_review">needs a look</option></select></div>
+                <div class="w4"><label for="f_note">Note</label><textarea id="f_note" data-field="note"></textarea></div>
+              </div>
+              <div class="edit-subhead">Market prices &amp; collection fields</div>
+              <div class="price-form">
+                <div><label for="f_price_ungraded">Raw / ungraded ($)</label><input type="text" id="f_price_ungraded" inputmode="decimal" data-field="price_ungraded"></div>
+                <div><label for="f_price_psa1">PSA 1 ($)</label><input type="text" id="f_price_psa1" inputmode="decimal" data-field="price_psa1"></div>
+                <div><label for="f_price_psa2">PSA 2 ($)</label><input type="text" id="f_price_psa2" inputmode="decimal" data-field="price_psa2"></div>
+                <div><label for="f_price_psa3">PSA 3 ($)</label><input type="text" id="f_price_psa3" inputmode="decimal" data-field="price_psa3"></div>
+                <div><label for="f_price_psa4">PSA 4 ($)</label><input type="text" id="f_price_psa4" inputmode="decimal" data-field="price_psa4"></div>
+                <div><label for="f_price_psa5">PSA 5 ($)</label><input type="text" id="f_price_psa5" inputmode="decimal" data-field="price_psa5"></div>
+                <div><label for="f_price_psa6">PSA 6 ($)</label><input type="text" id="f_price_psa6" inputmode="decimal" data-field="price_psa6"></div>
+                <div><label for="f_price_psa7">PSA 7 ($)</label><input type="text" id="f_price_psa7" inputmode="decimal" data-field="price_psa7"></div>
+                <div><label for="f_price_psa8">PSA 8 ($)</label><input type="text" id="f_price_psa8" inputmode="decimal" data-field="price_psa8"></div>
+                <div><label for="f_price_psa9">PSA 9 ($)</label><input type="text" id="f_price_psa9" inputmode="decimal" data-field="price_psa9"></div>
+                <div><label for="f_price_psa10">PSA 10 ($)</label><input type="text" id="f_price_psa10" inputmode="decimal" data-field="price_psa10"></div>
+                <div><label for="f_value">My own value ($)</label><input type="text" id="f_value" inputmode="decimal" data-field="value"></div>
+                <div><label for="f_rarity">Rarity</label><input type="text" id="f_rarity" list="rarities" data-field="rarity"></div>
+                <div><label for="f_category">Category</label><input type="text" id="f_category" list="categories" data-field="category"></div>
+                <div><label for="f_miscut">Physical cut</label><select id="f_miscut" data-field="miscut">
+                  <option value="">No miscut flagged</option><option value="review">Possible miscut</option>
+                  <option value="marked">Miscut · error card</option>
+                </select></div>
+              </div>
+              <datalist id="rarities"></datalist>
+              <datalist id="categories"></datalist>
+            </div>
+          </details>
 
-        <div class="icard dup-compare" id="dup-compare" hidden></div>
-
-        <div class="icard" id="owner-panel">
-          <div class="icard-head" style="margin-bottom:8px">
-            <span class="icard-title">My own grade</span>
-            <span class="muted kbd-hints">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
+          <div class="cardactions">
+            <div class="group">
+              <button id="remeasure" type="button" title="Re-measure centering, corners and border marks for this card">Re-measure condition</button>
+            </div>
+            <div class="group" id="deletebox"></div>
           </div>
-          <div class="grades" id="grades"></div>
-          <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
+
+          <p class="muted" id="dmeta" style="font-size:11.5px;margin:0"></p>
+          <p class="kbd-hints muted"><kbd>E</kbd> Evaluate · <kbd>S</kbd> PSA queue · <kbd>P</kbd> Pass · <kbd>C</kbd> Centering · <kbd>B</kbd> Outline · <kbd>F</kbd> Flip · <kbd>←</kbd> <kbd>→</kbd> Browse</p>
         </div>
-
-        <details class="review-fold" id="grade-details">
-          <summary>Grade evidence and confidence</summary>
-          <div class="icard grade-review" id="grade-review" hidden></div>
-          <div class="icard" id="ai-panel"></div>
-        </details>
-        <details class="review-fold" id="price-details">
-          <summary>All prices and grading fees</summary>
-          <div class="icard" id="ladder-panel"></div>
-        </details>
-        <details class="review-fold" id="centering-details">
-          <summary>Centering measurements</summary>
-          <div class="icard" id="centering-panel"></div>
-        </details>
-
-        <div class="facts" id="facts"></div>
         <div id="notices"></div>
-        <details class="edit-drawer" id="edit-details">
-          <summary>Edit card details &amp; prices</summary>
-          <div class="edit-body">
-            <div class="edit-subhead">Card identity</div>
-            <p class="edit-help">Enter the player, year, maker and card number to identify a card. Changes save when you leave each field.</p>
-            <div id="unsaved" class="field-error" hidden>
-              <span id="edit-error" role="alert"></span>
-              <button id="retry-edits" type="button" class="small">Retry</button>
-              <button id="discard-edits" type="button" class="small">Discard unsaved edits</button>
-            </div>
-            <div class="form">
-              <div class="w2"><label for="f_player">Player</label><input type="text" id="f_player" data-field="player"></div>
-              <div><label for="f_year">Year</label><input type="text" id="f_year" inputmode="numeric" data-field="year"></div>
-              <div><label for="f_card_number">Card number</label><input type="text" id="f_card_number" data-field="card_number"></div>
-              <div><label for="f_brand">Maker</label><input type="text" id="f_brand" data-field="brand"></div>
-              <div><label for="f_team">Team</label><input type="text" id="f_team" data-field="team"></div>
-              <div><label for="f_player_position">Position</label><input type="text" id="f_player_position" data-field="player_position"></div>
-              <div><label for="f_status">Scan</label><select id="f_status" data-field="status"><option value="ok">ok</option><option value="needs_review">needs a look</option></select></div>
-              <div class="w4"><label for="f_note">Note</label><textarea id="f_note" data-field="note"></textarea></div>
-            </div>
-            <div class="edit-subhead">Market prices &amp; collection fields</div>
-            <div class="price-form">
-              <div><label for="f_price_ungraded">Raw / ungraded ($)</label><input type="text" id="f_price_ungraded" inputmode="decimal" data-field="price_ungraded"></div>
-              <div><label for="f_price_psa1">PSA 1 ($)</label><input type="text" id="f_price_psa1" inputmode="decimal" data-field="price_psa1"></div>
-              <div><label for="f_price_psa2">PSA 2 ($)</label><input type="text" id="f_price_psa2" inputmode="decimal" data-field="price_psa2"></div>
-              <div><label for="f_price_psa3">PSA 3 ($)</label><input type="text" id="f_price_psa3" inputmode="decimal" data-field="price_psa3"></div>
-              <div><label for="f_price_psa4">PSA 4 ($)</label><input type="text" id="f_price_psa4" inputmode="decimal" data-field="price_psa4"></div>
-              <div><label for="f_price_psa5">PSA 5 ($)</label><input type="text" id="f_price_psa5" inputmode="decimal" data-field="price_psa5"></div>
-              <div><label for="f_price_psa6">PSA 6 ($)</label><input type="text" id="f_price_psa6" inputmode="decimal" data-field="price_psa6"></div>
-              <div><label for="f_price_psa7">PSA 7 ($)</label><input type="text" id="f_price_psa7" inputmode="decimal" data-field="price_psa7"></div>
-              <div><label for="f_price_psa8">PSA 8 ($)</label><input type="text" id="f_price_psa8" inputmode="decimal" data-field="price_psa8"></div>
-              <div><label for="f_price_psa9">PSA 9 ($)</label><input type="text" id="f_price_psa9" inputmode="decimal" data-field="price_psa9"></div>
-              <div><label for="f_price_psa10">PSA 10 ($)</label><input type="text" id="f_price_psa10" inputmode="decimal" data-field="price_psa10"></div>
-              <div><label for="f_value">My own value ($)</label><input type="text" id="f_value" inputmode="decimal" data-field="value"></div>
-              <div><label for="f_rarity">Rarity</label><input type="text" id="f_rarity" list="rarities" data-field="rarity"></div>
-              <div><label for="f_category">Category</label><input type="text" id="f_category" list="categories" data-field="category"></div>
-              <div><label for="f_miscut">Physical cut</label><select id="f_miscut" data-field="miscut">
-                <option value="">No miscut flagged</option><option value="review">Possible miscut</option>
-                <option value="marked">Miscut · error card</option>
-              </select></div>
-            </div>
-            <datalist id="rarities"></datalist>
-            <datalist id="categories"></datalist>
-          </div>
-        </details>
-
-        <div class="cardactions">
-          <div class="group">
-            <button id="remeasure" type="button" title="Re-measure centering, corners and border marks for this card">Re-measure condition</button>
-          </div>
-          <div class="group" id="deletebox"></div>
+      </div>
+      <div class="triage-bar">
+        <div class="triage-head">
+          <span id="decision-label">Decision</span>
+          <button id="next-pending" type="button" class="review-text" hidden></button>
+          <span id="saved" role="status"></span>
+          <button id="clear-decision" type="button" class="review-text" hidden>Clear</button>
+          <button id="finish-review" type="button" class="review-text" hidden>Done</button>
+          <label class="autonext" id="advance-label" title="Advance to the next card after saving a decision">
+            <input type="checkbox" id="autonext"> Auto-next
+          </label>
         </div>
-
-        <p class="muted" id="dmeta" style="font-size:11.5px;margin:0"></p>
+        <div class="triage-btns" id="triagebar"></div>
       </div>
     </div>
   </div>

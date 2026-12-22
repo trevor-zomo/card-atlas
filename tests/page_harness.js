@@ -425,7 +425,18 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await run("tick()");
     result.external = run('state.cards[0].value === "42.00"') && result.reads === 1;
     run('selected = state.cards[0].card_id; detailList = state.cards.map(c => c.card_id); autoNext = true');
-    for (const press of keyHandlers) press({key:"s",target:page.document.activeElement,preventDefault(){}});
+    const pressKey = (key, repeat = false) => {
+      for (const press of keyHandlers) press({key,repeat,target:page.document.activeElement,preventDefault(){}});
+    };
+    pressKey("p", true);
+    pressKey("7", true);
+    result.repeatsBlocked = !result.writes && run("!cardEdits.size && !savingTriage.size");
+    const held = run("current()"), originalReview = held.grade_review;
+    held.grade_review = {...originalReview, action:"verify"};
+    pressKey("8");
+    result.gradeBlocked = run("!cardEdits.size") && $("toast").textContent.includes("scan pair");
+    held.grade_review = originalReview;
+    pressKey("s");
     await settled();
     result.advance = run("selected") === second.card_id;
     result.pending = run('refreshPending && state.cards[0].triage === "submit"') && $("toast").textContent.includes("Refreshing");
@@ -445,6 +456,26 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     state.home.source.key = key;
     await run("tick()");
     result.reconnected = getElementById("connection-notice").hidden && run("!disconnected()");
+    let releaseDecision, attempts = 0;
+    page.fetch = (url, options) => {
+      if (url !== "/api/triage") return ordinary(url, options);
+      attempts++;
+      return new Promise(resolve => { releaseDecision = resolve; });
+    };
+    run('openDetail(state.cards[0].card_id, state.cards.map(c => c.card_id))');
+    const rejected = run('setTriage(selected, "pass", true)');
+    await run('setTriage(selected, "submit", true)');
+    result.locked = attempts === 1 && $("triagebar").children.every(b => b.disabled);
+    releaseDecision({ok:false, status:503, json:async()=>({error:"Save failed"})});
+    await rejected;
+    result.stayed = run('selected === state.cards[0].card_id && current().triage === "evaluate"') &&
+      $("saved").textContent === "Not saved" && $("triagebar").children.every(b => !b.disabled);
+    const accepted = run('setTriage(selected, "pass", true)');
+    run('step(1); step(-1)');
+    first.triage = "pass";
+    releaseDecision({ok:true, json:async()=>({changed:1})});
+    await accepted;
+    result.sameVisit = attempts === 2 && run('selected === state.cards[0].card_id && current().triage === "pass"');
     run('selected = null; showCards("")');
     page.fetch = ordinary;
   }
@@ -700,6 +731,13 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       result.coverage = [cornerCoverage(card), cornerCoverage({}), cornerCoverage({grade_review:{back_corners:0}})];
       result.front = [faces(), $("loupe-title").textContent, $("loupe-meta").textContent];
       result.limiting = inspectionTarget(card, "corners", "front");
+      result.locations = [limitingTip(card)];
+      factor.corner = "tr";
+      result.locations.push(limitingTip(card));
+      result.tipLabels = [
+        tipCoverage({side:"front",corners_seen:2,dpi:300},4,true),
+        tipCoverage({side:"back",corners_seen:0,dpi:300},0,false)
+      ];
       setLoupeSide("back");
       result.back = [faces(), first === $("sides").children[0], $("loupe-title").textContent,
         $("loupe-meta").textContent, $("loupe-grid").querySelectorAll("img").every(
@@ -711,6 +749,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       card.miscut = "review";
       setStageMode("centering");
       result.miscut = [stageMode, inspectionTarget(card, "corners", "front").limit];
+      result.locations.push(limitingTip(card));
       card.miscut = "";
       card.review_summary = {source:"owner", grade:9, comparison:{grade:9, raw:12300, fee:2500}};
       card.ai_grade = "7";
@@ -725,11 +764,13 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       card.grade_review.action = "verify";
       renderCardReview(card);
       result.held = [deskText($("review-summary")), inspectionTarget(card,"corners","front").limit];
+      result.locations.push(limitingTip(card));
       card.grade_review.action = "inspect";
       const back = card.back_file;
       card.back_file = "";
       renderInspection(card);
       result.missing = [faces(), inspectionTarget(card, "corners", "front").available, gradeFactor(card,factor).tagName];
+      result.locations.push(limitingTip(card));
       card.front_file = "";
       card.back_file = back;
       renderInspection(card);
@@ -751,12 +792,15 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.limit = words(getElementById("review-summary"));
     run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
     result.estimate = words(getElementById("review-summary"));
+    run('renderAiPanel({...current(), grade_review:{action:"optional"}, ai_grade:"8", ai_expected:"8.07", ai_prob_map:null})');
+    result.archive = words(getElementById("ai-panel"));
     run(`renderCardReview({...current(), review_summary: {source:"ai",grade:4, recommendation:"Keep raw",
         comparison:{grade:4,raw:425,price:1200,fee:2500,net:-1300,gain:-1725,break_even:2925}}})`);
-    result.comparison = words(getElementById("review-summary"));
+    result.comparison = words(getElementById("price-summary"));
+    result.quickPrice = words(getElementById("value-preview"));
     run(`renderCardReview({...current(), review_summary: {source:"scan",grade:8,
         comparison:{grade:null,raw:425,fee:2500,break_even:2925}}})`);
-    result.unpriced = words(getElementById("review-summary"));
+    result.unpriced = words(getElementById("price-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
     run('renderGradeReview(current())');
     result.evidence = words(getElementById("grade-review"));
@@ -888,6 +932,13 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const card = state.cards[0], cardID = card.card_id;
     const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     page.fetch = async (url, options) => {
+      if (url.endsWith("/boundary?side=front")) {
+        result.measurements = (result.measurements ?? 0) + 1;
+        const tip = {point:[11,7], wear_mm:.27};
+        const clipped = {point:null, reason:"leading_edge", wear_mm:null};
+        return {ok:true, json:async () => ({side:"front",corners_seen:2,
+          corners:{tl:tip,tr:tip,bl:clipped,br:clipped}})};
+      }
       if (url.startsWith("/api/rescans/alignment?")) {
         result.alignment = url;
         return {ok:true, json:async () => ({half_turn:["front"]})};
@@ -946,8 +997,14 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     region.onchange();
     const sources = node => !node?.children ? [] : node.tagName === "IMG" ? [node.src] : node.children.flatMap(sources);
     result.corners = sources(pair);
+    const reading = () => pair.children.find(n => n.className === "pair-measurements")
+      .children[0].children[1].children[0].children.slice(1).map(cell => cell.textContent);
+    await settled();
+    result.beforeTurn = reading();
     controls.children.find(node => node.tagName === "BUTTON").onclick();
     result.reset = sources(pair);
+    await settled();
+    result.afterTurn = reading();
     run('openCenter()');
     await getElementById("remeasureall").onclick();
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');

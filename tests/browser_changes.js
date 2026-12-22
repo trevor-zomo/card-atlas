@@ -33,6 +33,7 @@ async function checkLibraryChanges(expectedLibrary) {
   $("selecttoggle").click();
   gallery()[0].click();
   check(selected === order[0] && loupeSide === "back", "Opening a back switched sides");
+  check(!$("autonext").checked, "Browsing opted in to automatic review");
   const scans = () => $("sides").querySelectorAll(".scan-wrap img");
   $("scan-layout").click();
   $("next").click();
@@ -289,6 +290,20 @@ async function checkLibraryChanges(expectedLibrary) {
     if (link) click("#inbox-actions","Confirm rescan");
     await until(() => !reviewFlow.busy && card(neighbor).duplicate === (link ? "rescan" : "copy") &&
       !reviewFlow.focus && load().added === added - Number(link), "Wrong copy decision or receipt");
+    if (link) {
+      await showPair(card(neighbor), null, "back");
+      const table = () => $("center-content").querySelector(".scan-readings");
+      await until(() => table()?.querySelectorAll("td").length === 8 &&
+        !table().innerText.includes("…"), "Missing per-scan corner checks");
+      check($("center-tabs").hidden && $("center-content").querySelector(".saved-pair").innerText.includes("Saved result") &&
+        [...$("center-content").querySelectorAll(".match-art img")].every(img => img.alt.includes("back")) &&
+        !table().innerText.includes("Retry"), "Comparison switched face, misplaced saved results or lost a reading");
+      table().querySelector("button").click();
+      const pair = [...$("center-content").querySelectorAll(".match-art img")];
+      check(pair.length === 2 && pair[0].getAttribute("src") === cornerUrl(card(id),"back","tl") &&
+        pair[1].getAttribute("src").includes("/back/"), "Corner row selected the wrong regions");
+      $("center-close").click();
+    }
     click("#inbox-note", "Undo");
     await until(() => comparing() && versions() === prior && load().value === value && load().added === added,
       "Undo did not recover the comparison and value");
@@ -373,6 +388,65 @@ async function checkLibraryChanges(expectedLibrary) {
   click("#storage-note","Undo");
   await until(() => !storageFlow.busy && pull()?.state === "pulled", "Return undo failed");
   $("storage-close").click();
-  showTab("cards");
-  return "Gallery sides, featured scans, Quick Review, inspection, budget, cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
+
+  // The current sort must survive a decision and the next visit should
+  // start at the first undecided card. Work only on the temporary sample.
+  showCards("", "", "", "player");
+  const pendingStack = view.filter(c => !c.triage).map(c => c.card_id);
+  check(pendingStack.length >= 2, "Expected two cards to review");
+  click("#viewmode", "Backs");
+  $("review-stack").click();
+  check(selected === pendingStack[0] && detailList.join() === pendingStack.join() && detailFace === "back",
+    "Stack lost the selected sort, face or triage filter");
+  check($("autonext").checked && $("decision-label").textContent === pendingStack.length + " left",
+    "A new review did not offer automatic progress");
+  click("#triagebar","Evaluate");
+  await until(() => selected === pendingStack[1], "Decision did not advance after saving");
+  check(card(pendingStack[0]).triage === "evaluate" && detailFace === "back", "Saved decision or face was lost");
+  $("close").click();
+  $("review-stack").click();
+  check(selected === pendingStack[1] && !detailList.includes(pendingStack[0]), "Restart repeated a completed decision");
+  $("close").click();
+  openDetail(pendingStack[0], pendingStack, "back");
+  $("clear-decision").click();
+  await until(() => !card(pendingStack[0]).triage && !savingTriage.size, "Could not clear the decision");
+  check(selected === pendingStack[0], "Clearing a decision advanced the stack");
+  $("close").click();
+
+  // Skip the first card. The last decision must return to it, finish on
+  // that card, then let us clear one decision and resume with just one left.
+  const [first, last] = pendingStack;
+  const decide = async (label, id, expected) => {
+    const before = state;
+    click("#triagebar", label);
+    await until(() => state !== before && !savingTriage.size && card(id).triage === expected,
+      "Failed to record " + label);
+  };
+  openDetail(first, [first, last], "back", true);
+  $("next").click();
+  check(selected === last && $("next").disabled, "Could not skip to the last card");
+  await decide("Pass", last, "pass");
+  await until(() => selected === first, "Auto-next stranded a skipped card");
+  check($("decision-label").textContent === "1 left" && detailFace === "back", "Lost the remaining count or face");
+  await decide("Evaluate", first, "evaluate");
+  check(selected === first && !$("finish-review").hidden && $("advance-label").hidden,
+    "A complete stack repeated a saved card");
+  await decide("Evaluate", first, "");
+  $("next").click();
+  check(selected === last && !$("next-pending").hidden && $("finish-review").hidden, "Cleared card missing from review");
+  $("next-pending").click();
+  check(selected === first, "Could not return to a skipped decision manually");
+  $("autonext").click();
+  $("close").click();
+  $("review-stack").click();
+  check(!$("autonext").checked, "Review forgot the manual preference");
+  $("close").click();
+  openDetail(first, [first], "front", true);
+  await decide("Pass", first, "pass");
+  check(!$("finish-review").hidden && $("advance-label").hidden, "No finish action after the last remaining card");
+  $("finish-review").click();
+  check(!selected && !pendingReview, "Done left the stack open");
+  click("#viewmode", "Fronts");
+  showCards("", "", "", "scan");
+  return "Stack resume, skipped cards, completion, auto-next, gallery sides, featured scans, Quick Review, inspection, budget, cleanup, recovery, conflicts, scoped review, quick confirmation, copy decisions, matched rescans, storage, pulls, returns and Undo passed";
 }

@@ -61,7 +61,10 @@ let displayMode = galleryMode(remember("viewmode", "grid"));
 let selectMode = false;
 const selectedIds = new Set();
 let lastSelectedId = null;
-let autoNext = remember("autonext", "0") === "1";
+// Starting a review opts into moving through the pending cards. Opening a
+// single card is manual. An explicit Auto-next preference wins in both cases.
+const advancePreference = remember("autonext", null);
+let autoNext = advancePreference === null ? null : advancePreference === "1";
 let searchTimer = null;
 let lastSidesKey = "";
 let lastLoupeKey = "";
@@ -221,7 +224,7 @@ const STAGE_MODES = [
   { key: "card", label: "Card" },
   { key: "findings", label: "Findings" },
   { key: "centering", label: "Centering" },
-  { key: "boundary", label: "Boundaries" }
+  { key: "boundary", label: "Outline" }
 ];
 
 // ---- card helpers ----

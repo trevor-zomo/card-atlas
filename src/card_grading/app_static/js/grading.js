@@ -221,7 +221,11 @@ function gradeCard(id) {
     if (storageDialog.open) storageDialog.close();
     if (inboxDialog.open) inboxDialog.close();
     openDetail(id,[id]);
-    if (item.group === "price") { $("edit-details").open = true; $("f_price_ungraded").focus(); }
+    if (item.group === "price") {
+      selectReviewPanel("details");
+      $("edit-details").open = true;
+      $("f_price_ungraded").focus();
+    }
   });
   gradingBody.append(h("div",{className:"decision-title"},
     h("div",{}, h("h3",{},cardTitle(card)), centerText([card.year,nice(card.brand),id].filter(Boolean).join(" · "))),

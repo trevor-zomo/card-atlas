@@ -1251,6 +1251,8 @@ def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(js_runt
     assert result["external"] and result["advance"] and result["pending"] and result["recovered"]
     assert result["table"] and result["writes"] == 2
     assert result["destination"] and result["held"] and result["reconnected"]
+    assert result["locked"] and result["stayed"] and result["sameVisit"]
+    assert result["repeatsBlocked"] and result["gradeBlocked"]
 
 
 def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(js_runtime, server, tmp_path):
@@ -1336,6 +1338,8 @@ def test_grading_desk_keeps_each_measurement_with_its_face(js_runtime, server, t
     assert desk["back"] == [["front", "back"], True, "Back corners", "Saved · 0 of 4 measured", True]
     assert desk["single"] == ["back"] and desk["surface"] == "front"
     assert desk["limiting"] == dict(side="back", available=True, limit=8, limitSide="back")
+    assert desk["locations"] == [None, {"side": "back", "code": "tr"}, None, None, None]
+    assert desk["tipLabels"] == ["This scan 2/4 · Saved result 4/4 · 300 dpi", "This back scan · 0 of 4 measured"]
     assert "Back · limit 8" in desk["measured"] and "Max wear 0.25 mm" in desk["measured"]
     assert "Limit 8" in desk["unknown"] and "Back · limit" not in desk["unknown"] and "mm" not in desk["unknown"]
     assert "Your grade" in desk["owner"] and "AI estimate 7" in desk["owner"]
@@ -1353,8 +1357,10 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runt
     review = report["review"]
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
+    assert "Saved estimate 8 · Mean 8.07" in review["archive"] and "probabilities weren’t saved" in review["archive"]
     assert "If grade 4 $12.00" in review["comparison"] and "Grading fee $25.00" in review["comparison"]
     assert "After fee −$13.00" in review["comparison"] and "Gain vs. raw −$17.25" in review["comparison"]
+    assert "If PSA 4 $12.00" in review["quickPrice"] and "vs. raw −$17.25" in review["quickPrice"]
     assert "Break-even sale $29.25" in review["unpriced"] and "If grade" not in review["unpriced"]
     assert review["marks"] == "13%"
     assert "3 of 4 front corners" in review["coverage"] and "used 2 of 4" in review["coverage"]
@@ -1414,6 +1420,9 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(js_runtime
     assert result["turn"] and result["alignment"].endswith(f"card_id=again&target_id={card['card_id']}")
     assert "/front/tl" in result["corners"][0] and "/front/br" in result["corners"][1]
     assert "/front/tl" in result["reset"][1]
+    assert result["measurements"] == 2  # changing the displayed region reuses the two scan readings
+    assert result["beforeTurn"][0] in ("Measured", "0.27 mm") and result["beforeTurn"][1] == "Feed edge"
+    assert result["afterTurn"] == [result["beforeTurn"][0]] * 2
     assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
     assert result["pulled"] and result["preview"] == {"scope": "stale"}
     assert result["inOrder"] and result["synced"]

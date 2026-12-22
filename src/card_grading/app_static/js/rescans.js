@@ -51,8 +51,13 @@ function renderCopyLinks(card, actions) {
   if (copies?.length > 1) {
     actions.append(centerButton("Compare " + copies.length + " copies", () => showCopies(card)));
   }
-  const linked = state.cards.filter(c => c.duplicate === "rescan" && c.same_as === card.card_id);
-  if (linked.length) actions.append(centerButton("Compare rescans", () => showPair(linked.at(-1))));
+  const linked = card.duplicate === "rescan" && centerCards().has(card.same_as) ? card :
+    state.cards.findLast(c => c.duplicate === "rescan" && c.same_as === card.card_id);
+  const compare = $("compare-passes");
+  compare.hidden = !linked;
+  compare.onclick = linked ? () => showPair(linked, null, loupeSide) : null;
+  // There is no corner strip when both images are missing.
+  if (linked && !card.front_file && !card.back_file) actions.append(centerButton("Compare rescans", compare.onclick));
   if (awaitingMatch(card)) actions.append(centerButton("Check match", () => showPair(card), "primary"));
 }
 function centerMessage(text = "") {
@@ -65,6 +70,7 @@ function centerPage(page, title = "Rescan Center") {
   const version = ++centerState.version;
   centerMessage();
   $("center-title").textContent = title;
+  $("center-tabs").hidden = false;
   renderCenterTabs(page);
   centerContent.replaceChildren();
   centerContent.scrollTop = 0;
@@ -242,12 +248,69 @@ function pairSummary(card, side, includeCopy = true) {
   const limit = card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
   return [includeCopy && copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
 }
-function showPair(scan, otherCopies) {
+// Each table belongs to one rendering of the pair. A late response only
+// writes to its own cells, even when the collector changes face or region.
+function scanReadings(original, scan, face, turned, region, requests) {
+  const headings = h("tr", {}, h("th", {scope:"col"}, "Corner"));
+  const rows = CORNERS.map(([code, , label]) => {
+    const button = h("button", {type:"button", ariaPressed:String(region.value === code),
+      onclick:() => { region.value = region.value === code ? "" : code; region.onchange(); }},
+      label.charAt(0) + label.slice(1).toLowerCase());
+    return h("tr", {}, h("th", {scope:"row"}, button));
+  });
+  for (const [index, card] of [original, scan].entries()) {
+    const name = index ? "Rescan" : "Original";
+    const title = h("th", {scope:"col"}, name);
+    headings.append(title);
+    const available = !!card?.[face + "_file"];
+    const cells = rows.map(row => {
+      const cell = h("td", {}, available ? "…" : "No image");
+      row.append(cell);
+      return cell;
+    });
+    if (!available) continue;
+    const key = boundaryCacheKey(card, face);
+    const measure = async () => {
+      title.replaceChildren(name);
+      try {
+        if (!requests.has(key)) requests.set(key, inspectCache[key] || requestBoundary(card, key, face));
+        const data = await requests.get(key);
+        title.append(" · " + data.corners_seen + "/4");
+        cells.forEach((cell, i) => {
+          const code = comparisonCorner(CORNERS[i][0], index === 1 && turned);
+          const tip = data.corners[code];
+          cell.textContent = tipReading(tip, calibratedScan(card)) || "—";
+          cell.classList.toggle("muted", !tip?.point);
+          if (tip?.reason) cell.title = BOUNDARY_REASONS[tip.reason]?.[1] || "";
+        });
+      } catch {
+        requests.delete(key);
+        for (const cell of cells) cell.textContent = "—";
+        title.append(centerButton("Retry", measure));
+      }
+    };
+    measure();
+  }
+  return h("table", {className:"scan-readings", ariaLabel:nice(face) + " corner measurements by scan"},
+    h("thead", {}, headings), h("tbody", {}, ...rows));
+}
+
+function showPair(scan, otherCopies, initialFace = "") {
   const byId = centerCards(), item = centerMatches().find(p => p.card_id === scan.card_id);
   const target = item?.target_id || scan.same_as, possible = otherCopies?.map(c => c.card_id) || item?.candidates || [target];
   const ids = [...new Set([target,...possible].filter(id => byId.has(id)))];
   const linked = scan.duplicate === "rescan";
+  const readings = new Map();
+  const saved = h("div", {className:"saved-pair"});
+  const measurements = h("div", {className:"pair-measurements"});
   const version = centerPage("matches", otherCopies ? "Compare copies" : linked ? "Compare rescans" : "Check match");
+  const fromReview = linked && !!initialFace;
+  $("center-tabs").hidden = fromReview;
+  const passes = fromReview ? state.cards.filter(c => c.duplicate === "rescan" && c.same_as === scan.same_as) : [];
+  const pass = passes.length > 1 && h("select", {ariaLabel:"Choose a rescan",
+    onchange:() => showPair(byId.get(pass.value), null, face)}, ...passes.map(c =>
+    h("option", {value:c.card_id, selected:c.card_id === scan.card_id},
+      [c.card_id, c.dpi && c.dpi + " dpi"].filter(Boolean).join(" · "))));
   const pick = h("select", {ariaLabel:"Original copy"}, ...ids.map(id =>
     h("option", {value:id}, centerCardLabel(byId.get(id)))));
   pick.value = ids[0] || "";
@@ -264,7 +327,7 @@ function showPair(scan, otherCopies) {
     if (flipped.has(face)) flipped.delete(face); else flipped.add(face);
     display(face);
   });
-  let face = "front";
+  let face = initialFace || "front";
   const display = side => {
     face = side;
     const original = byId.get(pick.value);
@@ -272,16 +335,23 @@ function showPair(scan, otherCopies) {
     back.setAttribute("aria-pressed", String(side === "back"));
     flip.setAttribute("aria-pressed", String(flipped.has(side)));
     flip.textContent = flipped.has(side) ? "Reset right image" : "Turn right image";
-    const figure = (card, label) => h("div", {className:"match-face"}, h("strong", {}, label),
+    const figure = (card, label) => h("div", {className:"match-face"},
+      h("strong", {}, label, linked && card?.ai_grade && " · AI " + card.ai_grade),
       card?.[side + "_file"] ? comparisonImage(card, side, region.value, label, card === scan && flipped.has(side))
         : h("div", {className:"match-art"}, card ? "No " + side : "No original"),
-      card && h("b", {}, cardTitle(card)),
-      card && h("div", {className:"match-set"}, [card.year, nice(card.brand)].filter(Boolean).join(" ") || "Set unknown"),
+      card && !linked && h("b", {}, cardTitle(card)),
+      card && !linked && h("div", {className:"match-set"}, [card.year, nice(card.brand)].filter(Boolean).join(" ") || "Set unknown"),
       card && h("small", {}, card.card_id),
-      card && centerText(pairSummary(card, side)),
-      card && comparisonMeasurements(card, side, card === scan && flipped.has(side)),
-      card && centerButton("Open card", () => centerDetail(card)));
-    results.replaceChildren(figure(original, otherCopies ? copyName(original) : "Original"), figure(scan, otherCopies ? copyName(scan) : "New scan"));
+      card && !linked && centerText(pairSummary(card, side)),
+      card && !linked && comparisonMeasurements(card, side, card === scan && flipped.has(side)),
+      card && !fromReview && centerButton("Open card", () => centerDetail(card)));
+    results.replaceChildren(figure(original, otherCopies ? copyName(original) : "Original"),
+      figure(scan, otherCopies ? copyName(scan) : linked ? "Rescan" : "New scan"));
+    if (linked) {
+      saved.replaceChildren(h("strong", {}, cardTitle(original || scan)),
+        original ? "Saved result · " + pairSummary(original, side, false) : "Original unavailable");
+      measurements.replaceChildren(scanReadings(original, scan, side, flipped.has(side), region, readings));
+    }
     foot.replaceChildren();
     if (state.rescan_session?.current?.scan_id === scan.card_id)
       foot.append(centerButton("Back to session", () => openCenter("session")));
@@ -308,12 +378,11 @@ function showPair(scan, otherCopies) {
   };
   pick.onchange = align;
   region.onchange = () => display(face);
-  centerContent.append(centerText(otherCopies ? "Compare wear and print marks on these separate copies."
-    : linked ? "The two scans are linked to one card. Tap either image to enlarge it."
+  centerContent.append(linked ? saved : centerText(otherCopies ? "Compare wear and print marks on these separate copies."
     : item?.reason || "Check both sides before combining measurements."),
     ...(item?.facts?.length ? [h("div", {className:"reading-facts"}, item.facts.map(f => h("span", {}, f)))] : []),
-    h("div", {className:"pair-controls"}, ids.length > 1 && pick, h("div", {className:"center-actions"}, front, back), region, flip),
-    results, foot);
+    h("div", {className:"pair-controls"}, ids.length > 1 && pick, pass, h("div", {className:"center-actions"}, front, back), region, flip),
+    results, ...(linked ? [measurements] : []), foot);
   return align();
 }
 async function resolveMatch(scan, original) {

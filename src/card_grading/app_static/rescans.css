@@ -90,6 +90,22 @@ body:has(#scan-center[open]) { overflow: hidden; }
 .match-pair { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; margin: 14px 0 20px; }
 .match-face { text-align: center; min-width: 0; }
 .match-face b { display: block; }
+.saved-pair { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; font-size: 14px; color: var(--muted); }
+.saved-pair strong { font-size: 18px; color: var(--ink); }
+.saved-pair ~ .match-pair { margin-bottom: 12px; }
+.saved-pair ~ .match-pair .match-art { border-radius: 0; max-height: min(31dvh,335px); }
+.saved-pair ~ .match-pair .match-art img { max-height: min(31dvh,335px); }
+.saved-pair ~ .match-pair small { display: block; color: var(--muted); margin-bottom: 5px; }
+.scan-readings { width: 100%; table-layout: fixed; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 14px; }
+.scan-readings :is(th,td) { padding: 3px; text-align: center; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.scan-readings th:first-child { text-align: left; }
+.scan-readings thead th { padding-block: 8px; }
+.scan-readings tbody button { color: var(--accent); background: transparent; min-height: 34px; padding: 4px 0; font-size: inherit; white-space: normal; }
+.scan-readings tr:has(button[aria-pressed=true]) { background: var(--accent-soft); }
+@media (max-width: 480px) {
+  .scan-readings { font-size: 13px; }
+  .scan-readings tbody button { min-height: 38px; }
+}
 .match-set { font-size: 15px; font-weight: 550; margin: 2px 0; }
 .match-art { cursor: zoom-in; margin: 8px 0; max-height: 34dvh; }
 .match-art img { max-height: 34dvh; }

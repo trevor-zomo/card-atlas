@@ -32,6 +32,7 @@ function render() {
 
   const validIds = new Set(cards.map(card => card.card_id));
   for (const id of [...selectedIds]) if (!validIds.has(id)) selectedIds.delete(id);
+  if (selected) detailList = detailList.filter(id => validIds.has(id));
 
   renderHome(kept);
   refreshInbox();
@@ -448,6 +449,18 @@ function renderGrid() {
   const viewIds = view.map(card => card.card_id);
   const slice = view.slice(0, shown);
   renderSelectBar();
+
+  // Freeze the current sort and filters for the run, even if marking a card
+  // takes it out of the gallery. Reopening a run skips completed decisions.
+  const review = $("review-stack");
+  review.hidden = !viewIds.length || selectMode;
+  if (!review.hidden) {
+    const pending = view.filter(card => !card.triage).map(card => card.card_id);
+    const stack = pending.length ? pending : viewIds;
+    review.textContent = pending.length ? "Review " + pending.length.toLocaleString() : "Review again";
+    review.title = pending.length ? "Review cards without a decision in this view" : "Review this stack again";
+    review.onclick = () => openDetail(stack[0], stack, displayMode === "backs" ? "back" : "front", pending.length > 0);
+  }
 
   for (const btn of document.querySelectorAll("#viewmode button"))
     btn.setAttribute("aria-pressed", String(btn.dataset.mode === displayMode));

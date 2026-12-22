@@ -13,14 +13,14 @@ CardAtlas is a local-first sports card collection manager for the **web**, **mac
 </p>
 
 <details>
-<summary>Inspect both faces at the grading desk</summary>
+<summary>Review a stack and check the evidence</summary>
 <p align="center">
-  <img src="docs/images/demo-desktop-desk.png" alt="Paired scans, four front corners and a simulated grade on desktop" width="68%" />
+  <img src="docs/images/demo-desktop-desk.png" alt="A selected scan, its grade evidence and nearby cards on desktop" width="68%" />
   &nbsp;
-  <img src="docs/images/demo-mobile-desk.png" alt="Both scans with the back selected for inspection on a phone" width="27%" />
+  <img src="docs/images/demo-mobile-desk.png" alt="A card, its grade and decision controls on a phone" width="27%" />
 </p>
 
-These fictional cards use demo prices and a simulated grader. [Follow the evidence for a grade](docs/user-guide.md#inspect-and-grade-a-card) or open any corner at full resolution.
+Use **Review** in the filtered gallery to work through undecided cards in order. [Follow a grade to the limiting corner](docs/user-guide.md#inspect-and-grade-a-card), compare rescans and check grading costs before deciding. The examples use fictional cards, demo prices and a simulated grader.
 
 </details>
 
@@ -210,7 +210,7 @@ Browse the full [Documentation Index](docs/README.md) or jump directly to a guid
 | **[Mac, iPhone & iPad Apps](docs/apple-apps.md)** | Building `CardAtlas.app` & Xcode iOS app, guided camera capture, offline Card Show Mode, upload queue, and 1,047-card Apple Vision benchmark |
 | **[Scanning & Hardware](docs/scanning-and-hardware.md)** | Duplex feeder setup (FF-680W), folder import, sleeve extraction, `Calibrate Scanner.command` A/B calibration, and experimental FF-680W driver ([`drivers/ff680w/`](drivers/ff680w/README.md)) |
 | **[Identification, Grading & Pricing](docs/grading-and-pricing.md)** | Day-1 checklists & prices, VLM reader (`vLLM` / `Qwen2.5-VL`), AI grader notes, `scan_grade` & centring rules, confidence, Rescan Center, Grading Center & PSA returns, `settings.json`, and `cards.csv` schema |
-| **[Inspection & Diagnostics Workbench](docs/inspection-and-diagnostics.md)** | Boundaries view, Corner workbench & straightening, Defect overlays, and offline audit CLIs (sensitivity, edge recovery, print frame, severity, black borders, lines, texture, shading, consistency, calibration) |
+| **[Inspection & Diagnostics Workbench](docs/inspection-and-diagnostics.md)** | Outline view, Corner workbench & straightening, Defect overlays, and offline audit CLIs (sensitivity, edge recovery, print frame, severity, black borders, lines, texture, shading, consistency, calibration) |
 | **[Development, Testing & Deployment](docs/development.md)** | Backend/web/Swift architecture, `scripts/check.py`, browser harness & Chromium screenshot tests, Swift contract checks, Docker deployment, and CI jobs |
 
 ### Author's Homelab & Private ML Research

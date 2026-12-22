@@ -61,9 +61,23 @@ async function checkGradingDesk(expectedLibrary) {
   const before = versions();
   const openFirst = () => document.querySelector("#grid .card").click();
   const checkTools = () => {
-    const modes = $("stage-bar").querySelector(".stage-pills").getBoundingClientRect();
     const actions = $("scan-tools").querySelector(".scan-options").getBoundingClientRect();
-    check(actions.top >= modes.bottom || actions.left >= modes.right, "Scan controls cover the inspection modes");
+    const pane = $("inspector").getBoundingClientRect();
+    const decision = $("triagebar").getBoundingClientRect();
+    const scan = $("sides").getBoundingClientRect();
+    check(actions.top >= scan.bottom - 1 && actions.left >= 0 && actions.right <= innerWidth + 1 &&
+      decision.top >= pane.bottom - 1 && decision.bottom <= innerHeight, "Scan or decision controls overlap");
+    const visible = element => {
+      const box = element.getBoundingClientRect();
+      if (!box.width || !box.height || box.top < 0 || box.bottom > innerHeight ||
+          box.left < 0 || box.right > innerWidth) return false;
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return element.contains(hit);
+    };
+    const faces = [...document.querySelectorAll("#sides .scan-wrap")];
+    check(faces.length && faces.every(visible), "An image is covered or empty");
+    check([...document.querySelectorAll(".scan-options button, #triagebar button")].every(visible),
+      "Important controls are offscreen");
   };
   const decoded = async () => {
     await Promise.all([...document.querySelectorAll("#sides img, #loupe-grid img")].map(img => img.decode()));
@@ -74,12 +88,22 @@ async function checkGradingDesk(expectedLibrary) {
   await decoded();
   const body = $("detail").querySelector(".body");
   check(body.scrollWidth <= body.clientWidth + 1, "Grading desk is wider than the viewport");
-  check($("loupe-grid").children.length === 4 && $("loupe-panel").getBoundingClientRect().bottom <= innerHeight + 1,
-    "Corner controls were pushed below the viewport");
   const scans = () => [...$("sides").querySelectorAll(".scan-wrap img")];
-  check($("stack-position").textContent === "1 of 6" && scans().length === (innerWidth < 640 ? 1 : 2),
-    "The initial scan layout or position was wrong");
-  if (scans().length === 1) $("scan-layout").click();
+  check($("loupe-grid").children.length === 4 && !$("review-summary").hidden &&
+    $("review-summary").getBoundingClientRect().top < $("triagebar").getBoundingClientRect().top &&
+    $("panel-review").getAttribute("aria-pressed") === "true", "Missing review or corner controls");
+  check($("stack-position").textContent === "1 of 6" && scans().length === 1 &&
+    scans()[0].getAttribute("src") === imageUrl(current(),"back",900), "The selected back should fill the viewer");
+  if (innerWidth >= 960) {
+    const strip = $("filmstrip");
+    check(strip.children.length === 5 && strip.firstChild.getAttribute("aria-current") === "true" &&
+      strip.clientWidth, "Expected a bounded filmstrip");
+    strip.children[2].click();
+    check(selected === view[2].card_id && loupeSide === "back", "Filmstrip jumped out of scan order");
+    strip.children[0].click();
+  }
+  $("scan-layout").click();
+  await decoded();
   checkTools();
   const [front, back] = scans();
   check(front.getAttribute("src") === imageUrl(current(),"front",900) &&
@@ -103,6 +127,7 @@ async function checkGradingDesk(expectedLibrary) {
   await checkFindings();
   check(scans().length === 2, "Leaving findings lost the paired layout");
   $("scan-layout").click();
+  await decoded();
   checkTools();
   check(scans().length === 1 && scans()[0].getAttribute("src") === imageUrl(current(),"front",900),
     "One side did not keep the chosen front");
@@ -111,10 +136,13 @@ async function checkGradingDesk(expectedLibrary) {
   const c = current();
   renderCardReview({...c, grade_review:{...c.grade_review, action:"inspect",
     explanation:{factors:[{area:"corners", side:"back", binding:true, limit:8}]}}});
+  $("panel-inspect").click();
   $("condition-overview").querySelector('[data-area="corners"]').click();
   await until(() => activeEvidence?.report, "Did not load evidence for the limiting corner");
   check(activeEvidence.side === "back" && activeEvidence.category === "corners" &&
-    $("loupe-title").textContent === "Back corners", "Condition opened the wrong face");
+    $("findings-panel").innerText.includes("Back findings") && $("loupe-panel").hidden &&
+    $("face-back").getAttribute("aria-pressed") === "true" && scans()[0] === activeEvidence.image,
+    "Condition opened the wrong face");
   $("stage-card").click();
   check(scans().length === 1 && scans()[0].getAttribute("src") === imageUrl(current(),"back",900),
     "Inspection lost the one-side layout");
@@ -122,13 +150,46 @@ async function checkGradingDesk(expectedLibrary) {
   check(loupeSide === "front" && $("center-svg") && scans().length === 1, "Centering was not on the front");
   $("face-back").click();
   check(loupeSide === "back" && !$("center-svg") && stageMode === "card", "Front centering stayed on the back");
+  $("panel-review").click();
+  $("outline-scan").click();
+  await until(() => $("sides").querySelector(".boundary-guide"), "The outline never reached the scan");
+  check($("outline-scan").getAttribute("aria-pressed") === "true" &&
+    !$("review-summary").hidden && $("loupe-grid").querySelectorAll(".boundary-guide").length === 4,
+    "Outline lost the grade or corner guides");
+  $("panel-prices").click();
+  check(!$("price-details").hidden && !$("ladder-panel").hidden && $("review-summary").hidden &&
+    $("boundary-info").hidden && !$("sides").querySelector(".boundary-guide"), "Prices kept a stale overlay");
+  $("owner-panel").open = true;
+  check($("grades").querySelector("button").getBoundingClientRect().width >= 34, "Grade controls are cramped");
   $("edit-card").click();
-  check($("f_brand").scrollWidth <= $("f_brand").clientWidth + 1 &&
-    $("grades").querySelector("button").getBoundingClientRect().width >= 34, "Card fields or grade controls are cramped");
+  check(!$("card-details").hidden && $("edit-details").open && document.activeElement === $("f_player") &&
+    $("f_brand").scrollWidth <= $("f_brand").clientWidth + 1, "Card fields are hidden or cramped");
   $("close").click();
   click("#viewmode", "Fronts");
-  openFirst();
+  $("review-stack").click();
   await decoded();
-  check(scans().length === (innerWidth < 640 ? 1 : 2) && versions() === before, "Inspection changed the next visit");
+  check(scans().length === 1 && loupeSide === "front" && !showBoth && reviewPanel === "review" &&
+    !$("owner-panel").open && versions() === before, "Inspection changed the next visit");
+  checkTools();
+  // The shortcut follows both ends of a confirmed link, never an unrelated
+  // card. Simulate the link in memory without altering the sample library.
+  const other = view[1], {duplicate, same_as} = other;
+  try {
+    check($("compare-passes").hidden, "Unlinked card offered a rescan comparison");
+    Object.assign(other, {duplicate:"rescan", same_as:selected});
+    fillDetail(false);
+    const compare = $("compare-passes");
+    check(!compare.hidden && compare.closest("#loupe-panel") && compare.clientWidth &&
+      compare.getBoundingClientRect().right <= innerWidth, "Missing comparison beside the corners");
+    $("next").click();
+    check(selected === other.card_id && !compare.hidden, "Return pass lost the comparison");
+    $("next").click();
+    check(compare.hidden && !compare.onclick, "Unrelated card kept the previous comparison");
+  } finally {
+    Object.assign(other, {duplicate, same_as});
+    $("prev").click();
+    $("prev").click();
+    await decoded();
+  }
   return "Paired scans, corner coverage, zoom, findings and grade links passed";
 }

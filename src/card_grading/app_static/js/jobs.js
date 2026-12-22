@@ -429,14 +429,21 @@ document.addEventListener("keydown", event => {
     return;
   }
   if ($("missing").open) return;
-  if (!selected || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!selected || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (event.key === "Escape") typing ? document.activeElement.blur() : closeDetail();
   else if (typing) return;
   else if (event.key === "ArrowLeft" || event.key === "k") step(-1);
   else if (event.key === "ArrowRight" || event.key === "j") step(1);
-  else if (/^[0-9]$/.test(event.key)) save({ own_grade: event.key === "0" ? "10" : event.key });
-  else if (event.key === "s" || event.key === "e" || event.key === "p") {
+  // Navigation may repeat. A held key must not record a decision on the
+  // next card when Auto-next moves focus after a successful save.
+  else if (event.repeat) return;
+  else if (/^[0-9]$/.test(event.key)) {
+    const card = current();
+    if (!card) return;
+    if (card.grade_review?.action === "verify") return toast("Check the scan pair before setting a grade.");
+    save({ own_grade: event.key === "0" ? "10" : event.key });
+  } else if (event.key === "s" || event.key === "e" || event.key === "p") {
     const map = { s: "submit", e: "evaluate", p: "pass" };
     const card = current();
     if (!card) return;

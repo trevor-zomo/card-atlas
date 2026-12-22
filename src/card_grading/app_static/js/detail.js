@@ -3,20 +3,85 @@ const current = () => centerCards().get(selected);
 let returnTarget = null;
 // Each stack keeps its preferred face even while a single-sided card is open.
 let detailFace = "front";
-let showBoth = null;
-const wideDesk = window.matchMedia?.("(min-width: 640px)");
-wideDesk?.addEventListener("change", () => {
-  if (showBoth === null && selected && stageMode === "card" && current()) renderStage(current());
-});
-function openDetail(cardId, listIds, face = "front") {
+let showBoth = false;
+let reviewPanel = "review";
+let reviewVisit = 0;
+let pendingReview = false;
+const advancesOnSave = () => autoNext ?? pendingReview;
+const savingTriage = new Set();
+const reviewPanels = ["review", "inspect", "prices", "details"];
+
+function syncReviewPanel() {
+  const review = reviewPanel === "review", inspect = reviewPanel === "inspect";
+  for (const name of reviewPanels) $("panel-" + name).setAttribute("aria-pressed", String(name === reviewPanel));
+  $("detail").dataset.panel = reviewPanel;
+  $("review-summary").hidden = $("review-links").hidden = !review;
+  $("stage-bar").hidden = $("inspection-tools").hidden = !inspect;
+  const held = current()?.grade_review?.action === "verify";
+  $("grade-input").hidden = held || !review && reviewPanel !== "prices";
+  $("ladder-panel").hidden = held;
+  $("price-details").hidden = reviewPanel !== "prices";
+  $("card-details").hidden = reviewPanel !== "details";
+  $("notices").hidden = !review && reviewPanel !== "details";
+  $("centering-details").hidden = stageMode !== "centering";
+  $("condition-overview").hidden = stageMode !== "card";
+}
+
+function selectReviewPanel(panel) {
+  if (!current()) return;
+  reviewPanel = panel;
+  // A drawn overlay belongs to its inspection tool. The outline can also
+  // be viewed alongside the grades on Review.
+  if (panel !== "inspect" && !(panel === "review" && stageMode === "boundary")) {
+    stageMode = "card";
+    overlayOn = false;
+  }
+  renderInspection(current());
+  $("inspector").scrollTop = 0;
+}
+for (const name of reviewPanels) {
+  $("panel-" + name).onclick = () => selectReviewPanel(name);
+}
+
+function renderFilmstrip(list, index) {
+  const strip = $("filmstrip");
+  strip.hidden = list.length < 2 || index < 0;
+  if (strip.hidden) { strip.replaceChildren(); strip.dataset.key = ""; return; }
+  // Keep image requests bounded even for a full box of cards.
+  const start = Math.max(0, Math.min(index - 2, list.length - 5));
+  const nearby = list.slice(start, start + 5).map(id => centerCards().get(id));
+  const key = JSON.stringify([index, detailFace, nearby.map(c => c && [c.card_id, c.player,
+    c.front_file, c.back_file, c.triage, scanVersion(c)])]);
+  if (strip.dataset.key === key) return;
+  strip.dataset.key = key;
+  const tiles = nearby.map((c, n) => {
+    if (!c) return null;
+    const side = c[detailFace + "_file"] ? detailFace : c.front_file ? "front" : "back";
+    const label = [start + n + 1, nice(c.player) || c.card_id, c.triage && triageLabel(c.triage)].filter(Boolean).join(" · ");
+    const button = h("button", {type:"button", title:label, ariaLabel:label,
+      onclick:() => { if (selected !== c.card_id) openDetail(c.card_id, detailList, detailFace, pendingReview); }},
+      c[side + "_file"] ? h("img", {src:imageUrl(c, side, 120), loading:"lazy", alt:""}) : collectionIcon("scan"),
+      c.triage && h("span", {}, collectionIcon("check")));
+    if (c.card_id === selected) button.setAttribute("aria-current", "true");
+    return button;
+  });
+  strip.replaceChildren(...tiles.filter(Boolean));
+}
+
+function openDetail(cardId, listIds, face = "front", pending = false) {
+  reviewVisit++;
+  pendingReview = pending;
   if (!selected) {
     returnTarget = document.activeElement;
-    showBoth = null;
+    showBoth = false;
+    reviewPanel = "review";
   }
   resetCardReview();
   selected = cardId;
   if (Array.isArray(listIds) && listIds.length) detailList = listIds;
-  else if (!detailList.includes(cardId)) detailList = view.map(card => card.card_id);
+  else if (!detailList.includes(cardId)) {
+    detailList = view.some(card => card.card_id === cardId) ? view.map(card => card.card_id) : [cardId];
+  }
   lastSidesKey = "";
   lastLoupeKey = "";
   detailFace = face;
@@ -33,12 +98,15 @@ function openDetail(cardId, listIds, face = "front") {
   document.body.classList.add("detail-open");
   $("top").inert = true;
   document.querySelector("main").inert = true;
-  $("detail").querySelector(".body").scrollTop = 0;
-  $("close").focus({preventScroll: true});
+  $("inspector").scrollTop = 0;
+  $("filmstrip").querySelector("[aria-current]")?.scrollIntoView({block:"nearest"});
+  $("dcode").focus({preventScroll: true});
 }
 function closeDetail() {
+  clearTimeout(previewTimer);
   resetCardReview();
   selected = null;
+  pendingReview = false;
   lastSidesKey = "";
   lastLoupeKey = "";
   $("detail").style.display = "none";
@@ -55,17 +123,35 @@ function closeDetail() {
   resumeCenter();
 }
 function editCard() {
+  selectReviewPanel("details");
   $("edit-details").open = true;
   $("edit-details").scrollIntoView({block: "start"});
   $("f_player").focus({preventScroll: true});
 }
 $("edit-card").onclick = editCard;
+$("finish-review").onclick = closeDetail;
 function step(by) {
   const list = detailList.length ? detailList : view.map(card => card.card_id);
   const index = list.indexOf(selected);
   const nextId = list[index + by];
-  if (index >= 0 && nextId) openDetail(nextId, list, detailFace);
+  if (index >= 0 && nextId) openDetail(nextId, list, detailFace, pendingReview);
 }
+
+// Arrows always browse in physical order. A review can jump to the next
+// undecided card, including cards passed over before the current position.
+function nextPending() {
+  if (!pendingReview) return;
+  const at = detailList.indexOf(selected), cards = centerCards();
+  if (at < 0) return;
+  for (let offset = 1; offset < detailList.length; offset++) {
+    const id = detailList[(at + offset) % detailList.length];
+    if (cards.has(id) && !cards.get(id).triage) {
+      openDetail(id, detailList, detailFace, true);
+      return;
+    }
+  }
+}
+$("next-pending").onclick = nextPending;
 let lbZoom = 1, lbX = 0, lbY = 0, lbDragging = false, lbMoved = false, lbStartX = 0, lbStartY = 0;
 
 function applyLightboxTransform() {
@@ -151,6 +237,7 @@ async function deleteSelected(proposal) {
   const [cardId] = proposal.card_ids;
   if (cardId !== selected) return;
   const list = detailList.slice(), idx = list.indexOf(cardId);
+  const pending = pendingReview, face = detailFace;
   let answer;
   try { answer = await confirmCards("/api/cards/delete", proposal, [selected]); }
   catch (error) { resetDeleteButton(); await selectionError(error); return; }
@@ -159,41 +246,82 @@ async function deleteSelected(proposal) {
   const nextId = remaining[idx] || remaining[idx - 1];
   if (selected === cardId) closeDetail();
   await refreshAfterSave("Card deleted");
-  if (!selected && nextId && centerCards().has(nextId)) openDetail(nextId, remaining);
+  if (!selected && nextId && centerCards().has(nextId)) openDetail(nextId, remaining, face, pending);
 }
 
 async function setTriage(cardId, value, fromDetail = false) {
-  const card = centerCards().get(cardId);
-  const prev = card ? (card.triage || "") : "";
-  if (card) { card.triage = value; render(); }
+  if (savingTriage.has(cardId)) return;
+  const visit = reviewVisit;
+  savingTriage.add(cardId);
   showEditStatus(cardId, "Saving…");
+  if (selected === cardId && current()) renderDecision(current());
   let answer;
   try {
     answer = await api("/api/triage", {card_ids:[cardId], triage:value, receipt:!!state.activity});
   } catch (error) {
-    if (card && card.triage === value) { card.triage = prev; render(); }
     showEditStatus(cardId, "Not saved");
     refreshPending = true;
     toast(error.message);
     return;
+  } finally {
+    savingTriage.delete(cardId);
+    if (selected === cardId && current()) renderDecision(current());
   }
-  if (answer.activity_id) offerUndo(value ? triageLabel(value) : "Cleared", answer.activity_id);
-  showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
-  const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
+  const label = value ? triageLabel(value) : "Cleared";
+  if (answer.activity_id) offerUndo([nice(centerCards().get(cardId)?.player), label].filter(Boolean).join(" · "), answer.activity_id);
+  showEditStatus(cardId, label);
+  // Keep an acknowledged decision even if refreshing the whole stack fails.
+  const card = centerCards().get(cardId);
+  if (card) { card.triage = value; render(); }
   await refreshAfterSave();
-  if (shouldAdvance && selected === cardId) {
-    const list = detailList.length ? detailList : view.map(c => c.card_id);
-    const idx = list.indexOf(cardId);
-    if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list, detailFace);
+  // Opening the same card again starts a new visit. A late save must not
+  // turn the page underneath it or move someone past an unreviewed card.
+  if (fromDetail && advancesOnSave() && value && selected === cardId && visit === reviewVisit &&
+      current()?.triage === value) {
+    if (pendingReview) nextPending();
+    else step(1);
   }
+}
+
+function renderDecision(card) {
+  const curTriage = card.triage || "";
+  const pending = savingTriage.has(card.card_id);
+  const cards = centerCards();
+  const remaining = pendingReview ? detailList.reduce((n, id) => cards.get(id)?.triage ? n : n + 1, 0) : null;
+  const completed = pendingReview ? remaining === 0 :
+    !!curTriage && detailList.length > 1 && detailList.every(id => cards.get(id)?.triage);
+  const progress = pendingReview ? remaining.toLocaleString() + " left" : "Decision";
+  const jump = $("next-pending");
+  jump.hidden = !pendingReview || !curTriage || completed || pending;
+  if (!jump.hidden) {
+    jump.textContent = "Next · " + progress;
+    jump.setAttribute("aria-label", "Next undecided card · " + progress);
+  }
+  $("decision-label").hidden = !jump.hidden;
+  $("decision-label").textContent = completed ? "Stack reviewed" : progress;
+  $("finish-review").hidden = !completed;
+  $("clear-decision").hidden = !curTriage || pending;
+  $("clear-decision").onclick = () => setTriage(card.card_id, "", true);
+  $("advance-label").hidden = completed || detailList.length < 2;
+  $("autonext").checked = advancesOnSave();
+  $("triagebar").replaceChildren(...TRIAGE_OPTIONS.filter(opt => opt.value).map(opt => {
+    const active = curTriage === opt.value;
+    const button = h("button", {
+      type: "button", className: "tbtn t-" + opt.value, disabled: pending,
+      title: active ? "Clear decision" : (opt.value === "submit" ? "Shortlist for PSA" : opt.label),
+      onclick: () => setTriage(card.card_id, active ? "" : opt.value, true)
+    }, opt.label);
+    button.setAttribute("aria-pressed", String(active));
+    return button;
+  }));
 }
 
 function inspectCacheKey(card) {
   return `${card.card_id}|${scanVersion(card)}|${card.centering_left_right || ""}|${card.centering_top_bottom || ""}`;
 }
 
-function boundaryCacheKey(card) {
-  return [card.card_id, "boundary", loupeSide, scanVersion(card), card[loupeSide + "_file"],
+function boundaryCacheKey(card, side = loupeSide) {
+  return [card.card_id, "boundary", state.home?.source?.key || state.library, side, scanVersion(card), card[side + "_file"],
     card.dpi, card.scanned_at, card.note].join("|");
 }
 
@@ -206,6 +334,7 @@ function setLoupeSide(side) {
   // The centering overlay is measured on the front only.
   if (side === "back" && stageMode === "centering") setStageMode("card");
   else renderInspection(card);
+  renderFilmstrip(detailList, detailList.indexOf(selected));
 }
 
 function renderInspection(card) {
@@ -214,6 +343,7 @@ function renderInspection(card) {
     overlayOn = false;
   }
   if (!card[loupeSide + "_file"]) loupeSide = card.back_file ? "back" : "front";
+  syncReviewPanel();
   renderStageSwitcher(card);
   renderStage(card);
   renderLoupe(card);
@@ -224,11 +354,14 @@ function setStageMode(mode) {
   const card = current();
   if (!card || !canShowStage(card, mode)) return;
   stageMode = STAGE_MODES.some(m => m.key === mode) ? mode : "card";
-  if (stageMode === "centering") detailFace = loupeSide = "front";
+  if (mode === "centering" || mode === "findings" || reviewPanel !== "review") reviewPanel = "inspect";
+  if (stageMode === "centering") {
+    detailFace = loupeSide = "front";
+    $("centering-details").open = true;
+  }
   overlayOn = stageMode === "centering";
   renderInspection(card);
-  // The scan may be sticky while the findings list is above the visible area.
-  $("detail").querySelector(".body")?.scrollTo({top: 0});
+  $("inspector").scrollTop = 0;
 }
 
 function renderStageSwitcher(card) {
@@ -275,11 +408,17 @@ function scanCommands(side, both, paired) {
     faceButton("front", side), faceButton("back", side)) :
     h("span", {className:"single-scan"}, side === "front" ? "No back scan" : "No front scan");
   const layout = both && stageMode === "card" && h("button", {type:"button", id:"scan-layout", className:"small",
+    ariaPressed:String(paired), title:paired ? "Show just the selected side" : "Compare both sides",
     onclick:() => {
       showBoth = !paired;
       renderStage(current());
       $("scan-layout").focus({preventScroll:true});
-    }}, collectionIcon(paired ? "scan" : "compare"), paired ? "One side" : "Both sides");
+    }}, collectionIcon(paired ? "scan" : "compare"), h("span", {}, paired ? "One side" : "Both"));
+  const outline = h("button", {type:"button", id:"outline-scan", ariaPressed:String(stageMode === "boundary"),
+    title:"Show detected edges and measured corners (B)", onclick:() => {
+      setStageMode(stageMode === "boundary" ? "card" : "boundary");
+      $("outline-scan").focus({preventScroll:true});
+    }}, collectionIcon("scan"), h("span", {}, "Outline"));
   const tools = h("div", {id:"scan-adjustments", className:"tools", hidden:true},
     h("span", {}, side === "front" ? "Rotate front" : "Rotate back"),
     ...[[270, "↶ 90°", "left"], [90, "↷ 90°", "right"], [180, "180°", "upside down"]]
@@ -289,19 +428,20 @@ function scanCommands(side, both, paired) {
   const adjust = h("button", {type:"button", id:"adjust-scan", className:"small", onclick:() => {
     tools.hidden = !tools.hidden;
     adjust.setAttribute("aria-expanded", String(!tools.hidden));
-  }}, paired ? "Adjust " + side : "Adjust");
+  }, title:"Rotate or swap scans", ariaLabel:"Adjust " + side + " scan"}, collectionIcon("adjust"), h("span", {}, "Adjust"));
   adjust.setAttribute("aria-controls", tools.id);
   adjust.setAttribute("aria-expanded", "false");
   const zoom = h("button", {type:"button", className:"small",
-    onclick:() => $("sides").querySelector(".current-side .scan-wrap")?.click()}, paired ? "Zoom " + side : "Zoom");
-  return [h("div", {className:"scan-options"}, pick, layout, zoom, adjust), tools];
+    title:"View full resolution", ariaLabel:"Zoom " + side + " scan",
+    onclick:() => $("sides").querySelector(".current-side .scan-wrap")?.click()}, collectionIcon("search"), h("span", {}, "Zoom"));
+  return [h("div", {className:"scan-options"}, pick, layout, h("div", {className:"scan-extras"}, outline, zoom, adjust)), tools];
 }
 
 function renderStage(card) {
   const inspecting = stageMode === "boundary", findings = stageMode === "findings";
   const side = loupeSide, key = inspecting ? boundaryCacheKey(card) : "";
   const both = !!(card.front_file && card.back_file);
-  const paired = both && stageMode === "card" && (showBoth ?? wideDesk?.matches ?? true);
+  const paired = both && stageMode === "card" && showBoth;
   const sidesKey = [card.card_id, stageMode, paired ? "pair" : side, card.front_file, card.back_file, scanVersion(card),
     card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as].join("|");
   const sides = $("sides");
@@ -478,6 +618,13 @@ const BOUNDARY_REASONS = {
   too_small: ["Too small", "This scan is too small for a corner measurement."]
 };
 
+const calibratedScan = card => card.grade_review?.dpi > 0 && card.capture_source !== "photo";
+function tipReading(tip, calibrated) {
+  if (!tip) return "";
+  if (!tip.point) return BOUNDARY_REASONS[tip.reason]?.[0] || "Unmeasured";
+  return calibrated && Number.isFinite(tip.wear_mm) ? `${tip.wear_mm.toFixed(2)} mm` : "Measured";
+}
+
 // Scan and loupe images share one coordinate system. Only the SVG viewport changes.
 function boundaryGuide(data, corner = "") {
   const size = data.corner_size;
@@ -548,23 +695,52 @@ function boundarySummary(data) {
   return [legend, ...notes.map(text => h("div", { className: "boundary-note" }, text))];
 }
 
+// Review loads one face once the collector pauses. Share an in-flight
+// request with the outline tool, keeping only the most recent preview.
 const boundaryRequests = new Map();
+let previewTimer, previewKey;
+function requestBoundary(card, key, side = loupeSide) {
+  if (!boundaryRequests.has(key)) {
+    const url = `/api/card/${encodeURIComponent(card.card_id)}/boundary?side=${side}`;
+    const request = api(url).then(data => {
+      if (data.side !== side || !data.corners) throw new Error("Scan side changed");
+      return data;
+    }).finally(() => boundaryRequests.delete(key));
+    boundaryRequests.set(key, request);
+  }
+  return boundaryRequests.get(key);
+}
+function previewCorners(card, key) {
+  const ready = () => selected === card.card_id && stageMode === "card" &&
+    reviewPanel === "review" && current() && boundaryCacheKey(current()) === key;
+  previewTimer = setTimeout(async () => {
+    if (!ready()) return;
+    try {
+      const data = await requestBoundary(card, key);
+      if (!ready()) return;
+      if (previewKey && previewKey !== key) delete inspectCache[previewKey];
+      previewKey = key;
+      inspectCache[key] = data;
+      renderLoupe(current());
+    } catch {
+      // Keep the actual corner crops and the saved counts. The explicit
+      // Outline tool offers a retry and the server's diagnostic.
+      if (ready()) $("loupe-meta").append(" · Open Outline to retry measurements");
+    }
+  }, 220);
+}
+
 async function loadBoundary(card, key) {
   const wrap = $("sides").querySelector(".scan-wrap");
   const info = $("boundary-info");
   const isCurrent = () => selected === card.card_id && stageMode === "boundary" &&
-    key === boundaryCacheKey(card) && wrap === $("sides").querySelector(".scan-wrap");
+    current() && key === boundaryCacheKey(current()) && wrap === $("sides").querySelector(".scan-wrap");
   let data = inspectCache[key];
   if (!data) {
     info.textContent = "Finding edges and corners…";
     try {
-      if (!boundaryRequests.has(key)) {
-        const url = `/api/card/${encodeURIComponent(card.card_id)}/boundary?side=${loupeSide}`;
-        boundaryRequests.set(key, api(url).finally(() => boundaryRequests.delete(key)));
-      }
-      data = await boundaryRequests.get(key);
+      data = await requestBoundary(card, key);
       if (!isCurrent()) return;
-      inspectCache[key] = data;
     } catch (error) {
       if (isCurrent()) info.replaceChildren("Could not inspect this scan. ",
         h("button", { type: "button", className: "small", title: error.message,
@@ -572,6 +748,7 @@ async function loadBoundary(card, key) {
       return;
     }
   }
+  inspectCache[key] = data;
   wrap.append(boundaryGuide(data));
   info.replaceChildren(...boundarySummary(data));
   const reviewed = Object.keys(data.review?.labels || {}).length;
@@ -588,37 +765,45 @@ async function loadBoundary(card, key) {
 $("inspect-tips").onclick = () => inspectArea("findings", "corners", loupeSide);
 function renderLoupe(card) {
   const panel = $("loupe-panel");
-  panel.hidden = !card[loupeSide + "_file"];
+  panel.hidden = !card[loupeSide + "_file"] || !["review", "inspect"].includes(reviewPanel) ||
+    stageMode === "findings" || stageMode === "centering";
   if (panel.hidden) {
+    clearTimeout(previewTimer);
     lastLoupeKey = "";
     $("loupe-grid").replaceChildren();
     return;
   }
   const count = savedTips(card, loupeSide);
   const inspecting = stageMode === "boundary";
-  const key = inspecting ? boundaryCacheKey(card) : "";
-  const data = inspectCache[key];
+  const requestKey = boundaryCacheKey(card);
+  const key = inspecting ? requestKey : "";
+  const data = inspectCache[requestKey];
+  const calibrated = calibratedScan(card);
   $("loupe-title").textContent = nice(loupeSide) + " corners";
-  $("inspect-tips").hidden = stageMode === "findings";
-  $("loupe-meta").textContent = inspecting
-    ? (data ? `This ${data.side} scan · ${data.corners_seen} of 4 measured · ${Math.round(data.dpi)} dpi` : "")
-    : count === null ? "Select a corner to enlarge" : `Saved · ${count} of 4 measured`;
-
-  const loupeKey = [card.card_id, loupeSide, scanVersion(card), card[loupeSide + "_file"], key, !!data].join("|");
+  $("inspect-tips").hidden = reviewPanel === "inspect";
+  $("loupe-meta").textContent = tipCoverage(data, count, calibrated);
+  const targetTip = limitingTip(card);
+  const target = targetTip?.side === loupeSide ? targetTip.code : "";
+  const loupeKey = [requestKey, inspecting, !!data, calibrated, reviewPanel, target].join("|");
   if (loupeKey === lastLoupeKey) return;
   lastLoupeKey = loupeKey;
+  clearTimeout(previewTimer);
+  if (!data && !inspecting && reviewPanel === "review" && panel.isConnected === true &&
+      calibrated && card.grade_review?.action !== "verify" && !card.miscut) previewCorners(card, requestKey);
 
   $("loupe-grid").replaceChildren(...CORNERS.map(([code, shortLbl, fullLbl]) => {
     const src = cornerUrl(card, loupeSide, code);
     const tip = data?.corners[code];
     const reason = tip?.reason && BOUNDARY_REASONS[tip.reason];
-    const wear = tip?.point ? `${tip.wear_mm.toFixed(2)} mm` : "";
-    const explanation = reason ? reason[1] : wear ? `Measured wear · ${wear}` : "";
+    const reading = tipReading(tip, calibrated);
+    const explanation = reason ? reason[1] : tip?.point && calibrated ? `Measured wear · ${reading}` : reading;
     const caption = [nice(card.player) || card.card_id, `${loupeSide} ${fullLbl} corner`, explanation].filter(Boolean).join(" · ");
     const cell = h("button", { type: "button", className: "loupe-cell" + (inspecting ? " inspected" : ""),
       title: explanation || `Click to zoom ${loupeSide} ${fullLbl} corner`,
-      ariaLabel: [shortLbl, inspecting && (reason ? reason[0] : wear), caption].filter(Boolean).join(" · "),
+      ariaLabel: [shortLbl, reading, caption].filter(Boolean).join(" · "),
       onclick: () => openLightbox(src, caption, key, code) });
+    cell.dataset.corner = code;
+    if (target === code) cell.classList.add("limiting-tip");
     const img = h("img", {
       loading: "lazy",
       alt: `${loupeSide} ${fullLbl} corner`,
@@ -629,9 +814,9 @@ function renderLoupe(card) {
         cell.replaceChildren(h("span", { className: "loupe-fallback" }, cell.ariaLabel));
       }
     });
-    cell.append(h("span", { className: "loupe-image" }, img, data && boundaryGuide(data, code)),
+    cell.append(h("span", { className: "loupe-image" }, img, inspecting && data && boundaryGuide(data, code)),
       h("span", { className: "tip-label" }, fullLbl.charAt(0) + fullLbl.slice(1).toLowerCase(),
-        inspecting && h("strong", { className: reason ? "missing" : "" }, reason ? reason[0] : wear)));
+        data && h("strong", { className: !tip?.point ? "missing" : "" }, reading)));
     return cell;
   }));
 }
@@ -737,7 +922,9 @@ function renderGradeReview(card) {
   if (why) {
     panel.append(h("p", {className: "grade-support"}, why.support),
       h("p", {className: "grade-basis"}, why.basis),
-      h("div", {className: "grade-factors"}, ...why.factors.map(factor => gradeFactor(card, factor))));
+      h("div", {className: "grade-factors"}, ...[...why.factors]
+        .sort((a, b) => Number(b.binding) - Number(a.binding))
+        .map(factor => gradeFactor(card, factor))));
   } else {
     panel.append(h("div", {className: "review-limits"}, r.limiter, ...warnings));
   }
@@ -746,13 +933,13 @@ function renderGradeReview(card) {
 
 function renderAiPanel(card) {
   const checkPair = card.grade_review?.action === "verify";
-  $("ai-panel").hidden = !!card.miscut || (checkPair && !card.ai_grade);
-  if (card.miscut) {
+  $("ai-panel").hidden = !!card.miscut || checkPair;
+  if ($("ai-panel").hidden) {
     $("ai-panel").replaceChildren();
     return;
   }
   const probs = card.ai_prob_map && Object.keys(card.ai_prob_map).length ? card.ai_prob_map : null;
-  const hasAi = !!card.ai_grade && !!probs;
+  const hasAi = !!card.ai_grade;
   const head = h("div", { className: "icard-head" },
     h("div", {},
       h("span", { className: "icard-title" }, "AI estimate"),
@@ -761,10 +948,17 @@ function renderAiPanel(card) {
       id: "aigrade-card",
       className: hasAi ? "small" : "small primary",
       type: "button",
-      disabled: aiGradingCard || !card.front_file || checkPair,
+      disabled: aiGradingCard || !card.front_file,
       onclick: aiGradeCurrentCard
     }, aiGradingCard ? "Grading \u2026" : hasAi ? "Grade again" : "Grade this card"));
 
+  if (hasAi && !probs) {
+    const mean = card.ai_expected ? " · Mean " + Number(card.ai_expected).toFixed(2) : "";
+    $("ai-panel").replaceChildren(head,
+      h("strong", {}, "Saved estimate " + card.ai_grade + mean),
+      h("p", {className:"grade-support"}, "The individual grade probabilities weren’t saved."));
+    return;
+  }
   if (!hasAi) {
     $("ai-panel").replaceChildren(
       head,
@@ -873,6 +1067,7 @@ function renderLadder(card) {
       h("span", { className: "muted num", style: "font-size:12px" }, `Net vs raw after ${money(settings.fee || 0)} fee`)),
     h("div", { className: "ladder-grid" + (maxPrice >= 1000 ? " large" : "") }, rungs),
     lookup, reviewButton("Edit prices", () => {
+      selectReviewPanel("details");
       $("edit-details").open = true;
       const field = $("f_price_" + (amount(card.price_ungraded) > 0 ? "psa8" : "ungraded"));
       field.scrollIntoView({block: "center"});
@@ -888,12 +1083,14 @@ function fillDetail(fields) {
   $("card-grading").onclick = () => openGradingCenter(card.card_id);
   $("find-card").hidden = !state.home?.storage || isRescan(card);
   $("find-card").onclick = () => openStorage("card", {cid:card.card_id});
-  $("edit-card").textContent = card.card_code ? "Edit" : "Add details";
+  $("edit-card").replaceChildren(collectionIcon("edit"), h("span", {}, card.card_code ? "Edit" : "Add details"));
   $("edit-card").setAttribute("aria-label", card.card_code ? "Edit card details and prices" : "Add details and prices");
-  $("did").textContent = [[card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" "), nice(card.team),
-    card.location?.title || card.batch, !card.location && place(card) && place(card) + " in its stack"].filter(Boolean).join(" \u00b7 ");
+  const set = [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ");
+  $("did").textContent = [set, nice(card.team)].filter(Boolean).join(" · ");
+  $("location-line").textContent = [card.location?.title || card.batch,
+    !card.location && place(card) && place(card) + " in its stack"].filter(Boolean).join(" · ");
   $("dmeta").textContent = [
-    card.card_id,
+    card.card_id, $("location-line").textContent,
     card.card_code,
     card.card_size && `${card.card_size} size`,
     card.scanned_at && "scanned " + card.scanned_at.slice(0, 16).replace("T", " "),
@@ -901,9 +1098,11 @@ function fillDetail(fields) {
     card.read_by && "read by " + card.read_by
   ].filter(Boolean).join(" \u00b7 ");
 
-  const list = detailList.length ? detailList : view.map(c => c.card_id);
+  const list = detailList;
   const index = list.indexOf(selected);
   $("stack-position").textContent = index < 0 ? "" : (index + 1).toLocaleString() + " of " + list.length.toLocaleString();
+  $("desk-nav").hidden = list.length < 2 || index < 0;
+  renderFilmstrip(list, index);
   $("prev").disabled = index <= 0;
   $("next").disabled = index < 0 || index >= list.length - 1;
 
@@ -912,19 +1111,7 @@ function fillDetail(fields) {
 
   renderCardReview(card);
 
-  // Quick Triage Bar
-  const curTriage = card.triage || "";
-  if ($("autonext")) $("autonext").checked = autoNext;
-  $("triagebar").replaceChildren(...TRIAGE_OPTIONS.map(opt => {
-    const btn = h("button", {
-      type: "button",
-      className: "tbtn" + (opt.value ? " t-" + opt.value : ""),
-      disabled: opt.value === "" && !curTriage,
-      onclick: () => setTriage(card.card_id, opt.value === curTriage && opt.value ? "" : opt.value, true)
-    }, opt.label);
-    btn.setAttribute("aria-pressed", String(opt.value !== "" && curTriage === opt.value));
-    return btn;
-  }));
+  renderDecision(card);
 
   const hasVisualDup = renderDuplicateCompare(card);
   renderCenteringBars(card);
@@ -1189,7 +1376,10 @@ async function save(changes, version) {
     edits.pending.shift();
     if (card) replaceCard(card);
     showEditStatus(cardId, "Saved");
-    if (selected === cardId && !card && Object.keys(edits.failed).length) $("edit-details").open = true;
+    if (selected === cardId && !card && Object.keys(edits.failed).length) {
+      selectReviewPanel("details");
+      $("edit-details").open = true;
+    }
   }
   if (!Object.keys(edits.failed).length) cardEdits.delete(cardId);
   if (updateLibrary) await refresh().catch(() => { refreshPending = true; });
