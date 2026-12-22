@@ -1029,7 +1029,8 @@ def test_assess_is_cancellable_and_supports_batch_scope(server, library, tmp_pat
 def _web_ui_source() -> str:
     """All web UI assets (HTML, CSS, and split JS modules) concatenated for contract checks."""
     root = app.STATIC_DIR
-    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*")) if p.is_file()]
+    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*"))
+             if p.suffix in {".js", ".ts", ".html", ".css", ".svg"}]
     return "\n".join(parts)
 
 
@@ -1055,48 +1056,108 @@ def test_index_html_api_and_field_contract():
 
 def test_static_assets_and_traversal_guard(server):
     types = {".css": "text/css", ".svg": "image/svg+xml", ".js": "application/javascript"}
-    assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', app.INDEX_FILE.read_text())
-    assert assets and len(assets) == len(set(assets))
+    with urllib.request.urlopen(server + "/") as page:
+        html = page.read().decode()
+        assert "data-revision" not in html
+        assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
+    assert sorted(Path(asset).suffix for asset in assets) == sorted(types)
     for asset in assets:
         mime = types[Path(asset).suffix]
         req = urllib.request.Request(server + asset)
         with urllib.request.urlopen(req) as resp:
             assert resp.status == 200
             assert mime in resp.headers.get("Content-Type", "")
-            assert len(resp.read()) > 100
-    assert call(server + "/static/../app.py")[0] == 404
-    assert call(server + "/static/does_not_exist.js")[0] == 404
+            data = resp.read()
+            assert len(data) > 100
+            if asset != "/static/cards.svg":
+                assert asset == f"/static/app.{hashlib.sha256(data).hexdigest()[:16]}{Path(asset).suffix}"
+    for name in ("../app.py", "%2e%2e/app.py", "js/core.js", "js/progress.ts", "app.js", "styles.css",
+                 "compiled/manifest.json", "compiled/app.css.gz", "app.0000000000000000.js", "cards.svg/.."):
+        assert call(server + "/static/" + name)[0] == 404
 
 
-def _load_page(server, tmp_path, *flags):
+def test_web_assets_revalidate_and_negotiate_compression(server):
+    with urllib.request.urlopen(server + "/") as response:
+        paths = re.findall(r'(?:src|href)="(/static/[^"]+)"', response.read().decode())
+    for path in ["/", *paths]:
+        url = server + path
+        immutable = path.endswith((".js", ".css"))
+        cache = "public, max-age=31536000, immutable" if immutable else "no-cache"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept-Encoding": "gzip;q=0"})) as plain:
+            body = plain.read()
+            tag = plain.headers["ETag"]
+            assert tag == f'W/"{hashlib.sha256(body).hexdigest()}"'
+            assert plain.headers["Cache-Control"] == cache
+            assert "Content-Encoding" not in plain.headers
+        headers = {"Accept-Encoding": "br, GZip; q=0.8"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as encoded:
+            packed = encoded.read()
+            assert int(encoded.headers["Content-Length"]) == len(packed)
+            assert encoded.headers["ETag"] == tag and encoded.headers["Cache-Control"] == cache
+            if path.endswith(".svg"):
+                assert packed == body and "Content-Encoding" not in encoded.headers
+            else:
+                assert encoded.headers["Content-Encoding"] == "gzip"
+                assert encoded.headers["Vary"] == "Accept-Encoding"
+                assert gzip.decompress(packed) == body and len(packed) < len(body)
+        headers["If-None-Match"] = f'"old", {tag.removeprefix("W/")}'
+        with pytest.raises(urllib.error.HTTPError) as unchanged:
+            urllib.request.urlopen(urllib.request.Request(url, headers=headers))
+        with unchanged.value as response:
+            assert response.code == 304 and response.read() == b""
+            assert response.headers["ETag"] == tag and response.headers["Cache-Control"] == cache
+            if not path.endswith(".svg"):
+                assert response.headers["Vary"] == "Accept-Encoding"
+
+
+def _load_page(js_runtime, server, tmp_path, *flags):
     """What comes of loading the page's scripts against the state of ``server`` (see page_harness.js)."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed: the page's scripts cannot be run")
+    return _run_page(js_runtime, tmp_path, call(server + "/api/state")[1], *flags)
+
+
+def _run_page(js_runtime, tmp_path, state, *flags):
     state_file = tmp_path / "state.json"
-    state_file.write_text(json.dumps(call(server + "/api/state")[1]))
+    state_file.write_text(json.dumps(state))
     done = subprocess.run(
-        [node, str(Path(__file__).with_name("page_harness.js")), str(app.INDEX_FILE.parent), str(state_file), *flags],
+        [js_runtime, Path(__file__).with_name("page_harness.js"), app.STATIC_DIR, state_file, *flags],
         capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 0, done.stderr or done.stdout
     return json.loads(done.stdout)
 
 
-def test_the_page_loads_and_shows_the_cards(server, tmp_path):
-    report = _load_page(server, tmp_path)
+def test_the_page_loads_and_shows_the_cards(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
-    # The harness loads scripts in HTML order. Every module must be included once.
-    scripts = [f"js/{p.name}" for p in (app.INDEX_FILE.parent / "js").glob("*.js")]
-    assert sorted(report["scripts"]) == sorted(scripts)
-    assert report["scripts"][0] == "js/core.js" and report["scripts"][-1] == "js/jobs.js"
+    assert report["scripts"] == ["app.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
 
 
-def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
-    report = _load_page(server, tmp_path, "--browse")
+def test_progress_display_uses_server_job_fields(js_runtime, server, tmp_path):
+    state = call(server + "/api/state")[1]
+    job = app.Job("Scan", True, lane=app.SCAN_LANE, kind="scan")
+    job.at("scan")
+    samples = [job.as_dict()]
+    job.at("scan", 1)
+    samples.append(job.as_dict())
+    work = app.Job("Grade", True)
+    work.say("Reading 3 of 10\nMore details")
+    samples.append(work.as_dict())
+    work.at(app.STEP_GRADE, 4, 12)
+    samples.append(work.as_dict())
+    state["progressSamples"] = samples
+    state["queue"].update(waiting={app.STEP_GRADE: 0, app.STEP_READ: 2},
+                          blocked=[{"step": app.STEP_GRADE}, {"step": app.STEP_READ}])
+    result = _run_page(js_runtime, tmp_path, state, "--progress")
+    assert result["progress"] == [["Starting the feeder …", None], ["1 card through the feeder so far", None],
+                                  ["Reading 3 of 10", [3, 10]], ["AI grading 4 of 12", [4, 12]]]
+    assert result["blocked"] == ["card reader"]
+
+
+def test_browse_large_collection_and_scope_older_measurements(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--browse")
     assert report["errors"] == []
     result = report["browse"]
     assert result["revalidation"] == [["", 1, False], ["a", 1, False], ["a", 2, False], ["", 3, False]]
@@ -1161,8 +1222,8 @@ def test_bulk_actions_reject_wrong_library_incomplete_or_stale_selection_before_
         assert (library / card["front_file"]).exists() and (library / card["back_file"]).exists()
 
 
-def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(server, tmp_path):
-    report = _load_page(server, tmp_path, "--bulk")
+def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--bulk")
     assert not report["errors"]
     outcome = report["bulk"]
     assert outcome["indexed"] and outcome["removed"]
@@ -1170,8 +1231,8 @@ def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(server, tmp_
     assert outcome["legacy"] == 0 and len(outcome["calls"]) == 2
 
 
-def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server, tmp_path):
-    report = _load_page(server, tmp_path, "--sync")
+def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--sync")
     assert not report["errors"]
     result = report["sync"]
     assert result["external"] and result["advance"] and result["pending"] and result["recovered"]
@@ -1179,8 +1240,8 @@ def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server,
     assert result["destination"] and result["held"] and result["reconnected"]
 
 
-def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_path):
-    report = _load_page(server, tmp_path, "--workspace")
+def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--workspace")
     assert not report["errors"]
     result = report["workspace"]
     assert result["matches"] == result["confirmed"] == 1 and result["typingSafe"]
@@ -1198,8 +1259,8 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
     assert result["scan"]["check_before_add"]
 
 
-def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_path):
-    report = _load_page(server, tmp_path, "--cleanup")
+def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--cleanup")
     assert not report["errors"], report["errors"]
     result = report["cleanup"]
     assert result["actions"] == [dict(action="start", version="first"), dict(action="skip", version="started"),
@@ -1209,8 +1270,8 @@ def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_p
     assert result["saved"] == "box01-0002" and result["revisited"] == "box01-0001"
 
 
-def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
-    report = _load_page(server, tmp_path, "--collection")
+def test_web_checks_before_saving_and_opens_the_right_review(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--collection")
     assert not report["errors"], report["errors"]
     result = report["collection"]
     assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
@@ -1253,8 +1314,8 @@ def test_http_recovery_and_activity_receipts(server):
     assert state["home"]["boxes"] == original["home"]["boxes"]
 
 
-def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server, tmp_path):
-    report = _load_page(server, tmp_path, "--review")
+def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--review")
     assert not report["errors"]
     review = report["review"]
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
@@ -1285,8 +1346,8 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     assert "Printed detail" not in review["cleared"] and "Limits grade" in review["cleared"] and review["closed"]
 
 
-def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path):
-    report = _load_page(server, tmp_path, "--rescan")
+def test_prepared_rescan_applies_to_one_box_source_and_capture(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--rescan")
     assert not report["errors"]
     rescan = report["rescan"]
     assert rescan["prepared"] == ["600", False, True, False]
@@ -1311,8 +1372,8 @@ def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path)
     assert rescan["photo"] == ["300", True, False, True] and rescan["promptHidden"]
 
 
-def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tmp_path):
-    report = _load_page(server, tmp_path, "--center")
+def test_web_rescan_center_records_pull_and_only_previews_older_cards(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--center")
     assert not report["errors"]
     assert report["center"]["faces"] == ["Scan limit 7 · 2/4 front corners", "Scan limit 7 · 0/4 back corners"]
     result = report["center"]
@@ -1339,8 +1400,8 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert "Moderate confidence" in undone["more"][1] and protected["facts"] == undone["facts"]
 
 
-def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):
-    report = _load_page(server, tmp_path, "--first-card")
+def test_first_card_can_be_paired_and_retried_without_a_scanner(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--first-card")
     assert report["errors"] == [] and report["toast"] == ""
     assert report["shown"] == ["scan"]
     first = report["first"]
@@ -1355,8 +1416,8 @@ def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path
     assert attempt["cards"] == [{"front": "data:image/jpeg;base64,front", "back": "data:image/jpeg;base64,back"}]
 
 
-def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path):
-    report = _load_page(server, tmp_path, "--edits")
+def test_card_edits_keep_the_latest_input_and_the_failed_draft(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--edits")
     assert report["errors"] == []
     edits = report["edits"]
     assert edits["inFlight"] == 1
@@ -1368,8 +1429,8 @@ def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path)
     assert edits["conflict"] and edits["confirmed"]
 
 
-def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
-    report = _load_page(server, tmp_path, "--library")
+def test_card_search_and_attention_use_the_cards_they_claim(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--library")
     assert report["errors"] == []
     result = report["library"]
     assert result["number"] == ["box01-0001"] and result["suffix"] == ["box01-0003"]
@@ -1382,7 +1443,7 @@ def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
                                        ["/api/prices/box", {"batch": "A", "redo": False}]]
 
 
-def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, tmp_path, monkeypatch):
+def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
 
     plugin = tmp_path / "test-plugin.so"
@@ -1405,7 +1466,7 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, 
                        "edge": "A", "issues": [], "usable": True, "pages": []}])
     history = tmp_path / "history.json"
     history.write_text(json.dumps(data))
-    report = _load_page(server, tmp_path, "--inspection", str(history))
+    report = _load_page(js_runtime, server, tmp_path, "--inspection", str(history))
     assert not report["errors"]
     inspection = report["inspection"]
     assert inspection["offline"] and inspection["blocked"]
@@ -1415,7 +1476,8 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, 
     assert inspection["progress"] == "One pass at a time"
 
 
-def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(server, library, tmp_path, monkeypatch):
+def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
+        js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
 
     device = "epsonds:net:127.0.0.1"
@@ -1442,7 +1504,7 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(server
                            issues=[], usable=True)])
     history = tmp_path / "borders.json"
     history.write_text(json.dumps(data))
-    ui = _load_page(server, tmp_path, "--borders", str(history))
+    ui = _load_page(js_runtime, server, tmp_path, "--borders", str(history))
     assert not ui["errors"]
     result = ui["borders"]
     assert result["firstBorder"] and not result["firstEnd"] and result["otherEnd"]
@@ -1454,13 +1516,13 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(server
     assert result["posts"] == [["/api/calibration", request]]
 
 
-def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):
+def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(js_runtime, server, library, tmp_path):
     scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
     scan.crop((14, 0, scan.width, scan.height)).save(library / "images/box01/box01-0001_back.jpg", quality=95)
     path = "/api/card/box01-0001/boundary?side="
     responses = tmp_path / "boundary.json"
     responses.write_text(json.dumps({side: call(server + path + side)[1] for side in ("front", "back")}))
-    report = _load_page(server, tmp_path, "--boundary", str(responses))
+    report = _load_page(js_runtime, server, tmp_path, "--boundary", str(responses))
     assert not report["errors"]
     view = report["boundary"]
     assert view["requests"] == [path + "front", path + "back"]
@@ -1470,8 +1532,8 @@ def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, libra
     assert view["brFrame"] == "596 910 168 168" and view["brPins"] == 1
 
 
-def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(server, tmp_path):
-    report = _load_page(server, tmp_path, "--fail-first")
+def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--fail-first")
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["offline"] and report["retry"] == "Retry"
     assert report["shown"] == ["scan"]          # (every tab starts hidden: one is shown all the same)
@@ -2831,58 +2893,18 @@ def test_only_model_failures_stop_a_grading_batch(library, monkeypatch, damaged)
         state.close()
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
-def test_browser_session_covers_refresh_and_images(library, serve_library):
-    """Run the shipped sign-in code against a real local server with a minimal form and cookie jar."""
-    if int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"])) < 18:
-        pytest.skip("requires Node.js fetch")
-    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (_, base):
+def test_browser_session_covers_refresh_and_images(js_runtime, library, serve_library, tmp_path):
+    """Use the actual compiled page against a loopback server with a minimal form and cookie jar."""
+    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (api, base):
         with urllib.request.urlopen(base + "/") as page:
-            assert b'id="sign-in-form"' in page.read()
-        with urllib.request.urlopen(base + "/static/js/core.js") as script:
-            code = script.read().decode()
-        api = code[code.index("let signingIn;"):code.index("function toast(")]
-        subprocess.run(["node", "-", base], input="const originalFetch = globalThis.fetch; {\n" + api + """
-const assert = require("node:assert/strict");
-let cookie = "", prompts = 0, state = {};
-const deadline = setTimeout(() => process.exit(1), 7000);
-const input = {focus() {}};
-const form = {reset() { input.value = ""; }};
-const dialog = {close() {}, showModal() {
-    prompts++;
-    input.value = "fixture-token";
-    queueMicrotask(() => form.onsubmit({preventDefault() {}}));
-}};
-const elements = {"server-token": input, "sign-in-form": form, "sign-in": dialog, "sign-in-error": {}, later: {}};
-const $ = id => elements[id];
-async function fetch(path, opts={}) {
-    const headers = {...opts.headers, Origin: process.argv[2]};
-    if (cookie) headers.Cookie = cookie;
-    const response = await originalFetch(process.argv[2] + path, {...opts, headers});
-    const session = response.headers.get("set-cookie");
-    if (session) cookie = session.split(";")[0];
-    return response;
-}
-(async () => {
-    state = await api("/api/state");
-    assert.equal(state.cards.length, 3);
-    // The first read can build the local price index and advance the revision.
-    const jobs = await api("/api/jobs");
-    assert.ok(jobs.revision);
-    assert.equal(jobs.revision, (await api("/api/state")).jobs.revision);
-    assert.equal(input.value, "");
-    assert.ok(cookie.startsWith("cards_session="));
-    assert.equal((await api("/api/state")).cards.length, 3);
-    const image = await fetch("/image/" + state.cards[0].front_file);
-    assert.equal(image.status, 200);
-    assert.equal(image.headers.get("content-type"), "image/jpeg");
-    assert.equal(prompts, 1);
-    cookie = "";  // the session expired, but the tab still has the original library open
-    assert.equal((await api("/api/jobs")).revision, jobs.revision);
-    assert.equal(prompts, 2);
-    clearTimeout(deadline);
-})().catch(e => {console.error(e); process.exit(1);});
-}\n""", text=True, check=True, timeout=12)
+            html = page.read().decode()
+        assert 'id="sign-in-form"' in html
+        script, = re.findall(r'<script src="(/static/[^"]+)"', html)
+        with urllib.request.urlopen(base + script) as response:
+            assert response.read() == gzip.decompress((app.STATIC_DIR / "compiled/app.js.gz").read_bytes())
+        report = _run_page(js_runtime, tmp_path, api.state(), "--session", base)
+        assert not report["errors"]
+        assert report["session"] == {"cards": 3, "prompts": 2, "image": "image/jpeg", "refreshed": True}
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -3065,7 +3087,7 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
 
 
 def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_out_of_the_library(
-        server, library, tmp_path, monkeypatch):
+        js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
 
     device = "epsonds:net:127.0.0.1"
@@ -3101,7 +3123,7 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     data["test_device"] = device
     history = tmp_path / "new_stack.json"
     history.write_text(json.dumps(data))
-    ui = _load_page(server, tmp_path, "--stack", str(history))
+    ui = _load_page(js_runtime, server, tmp_path, "--stack", str(history))
     assert not ui["errors"]
     assert ui["stack"]["posts"] == [["/api/calibration", options]]
     assert ui["stack"]["feed"] == "short" and ui["stack"]["blocked"]

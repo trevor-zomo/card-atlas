@@ -54,7 +54,12 @@ parser.add_argument("--port", type=int, default=8770)
 parser.add_argument("--fresh", action="store_true", help="make the clone anew")
 parser.add_argument("--auto", choices=("on", "off"))
 parser.add_argument("--lan", action="store_true", help="listen on all interfaces (for a simulator or a phone)")
+parser.add_argument("--web-dev", type=Path, help=argparse.SUPPRESS)
 args = parser.parse_args()
+
+if args.web_dev and (not args.demo or args.clone or args.lan or args.auto != "off"
+                     or args.state_out or args.benchmark or args.check_ui):
+    parser.error("Web development requires a temporary local --demo with --auto off.")
 
 if args.benchmark:
     if args.clone or args.fresh or args.lan or args.auto == "on":
@@ -209,6 +214,16 @@ identify._identify_row = identify_row
 identify.DEFAULT_WORKERS = 1
 grader.fetch_health = fetch_health
 grader.grade_card_images = grade_card_images
+
+if args.web_dev:
+    from card_grading import app_http
+    from card_grading.web_assets import web_assets
+
+    def current_assets():
+        generation = int((args.web_dev / "current").read_text())
+        return web_assets(args.web_dev / str(generation))
+
+    app_http.web_assets = current_assets
 
 try:
     if args.state_out or args.benchmark:

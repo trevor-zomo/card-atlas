@@ -2,12 +2,9 @@
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,9 +81,8 @@ def test_fresh_does_not_remove_unowned_folders_or_source(tmp_path):
     assert original.read_text() == "keep me"
 
 
-@pytest.mark.skipif(not shutil.which("node"), reason="Node is required to execute browser scripts")
-def test_browser_harness_default_command(tmp_path):
-    result = subprocess.run(["node", ROOT / "tests/page_harness.js"], env={**os.environ, "PYTHON": sys.executable},
+def test_browser_harness_default_command(tmp_path, js_runtime):
+    result = subprocess.run([js_runtime, ROOT / "tests/page_harness.js"], env={**os.environ, "PYTHON": sys.executable},
                             cwd=tmp_path, capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stderr or result.stdout
     report = json.loads(result.stdout)

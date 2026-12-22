@@ -38,7 +38,8 @@ card-grading-assess = "card_grading.assess:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-card_grading = ["app_static/*", "app_static/js/*", "grade_review.html", "consistency_report.html", "black_border_review.html", "line_review.html",
+card_grading = ["app_static/index.html", "app_static/cards.svg", "app_static/compiled/*.gz", "app_static/compiled/manifest.json",
+                "grade_review.html", "consistency_report.html", "black_border_review.html", "line_review.html",
                 "severity_review.html", "severity_physical.html", "precision_review.html", "recovery_review.html",
                 "frame_review.html"]
 

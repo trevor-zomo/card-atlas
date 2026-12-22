@@ -47,7 +47,7 @@ You do **not** need GPUs, AI servers, or a dedicated scanner to use CardAtlas. S
 
 ## Architecture
 
-CardAtlas runs one local Python HTTP server per library (`cards.db` + synchronized `cards.csv` mirror + `prices.db`) that serves both the zero-build browser UI and the native SwiftUI apps. External AI services and scanner hardware are optional.
+CardAtlas runs one local Python HTTP server per library (`cards.db` + synchronized `cards.csv` mirror + `prices.db`). It serves the prebuilt web app and the API used by the SwiftUI apps. External AI services and scanner hardware are optional.
 
 ```mermaid
 flowchart LR
@@ -106,7 +106,7 @@ pip install -e ".[vision]"
 
 **Optional system tools:**
 - **Direct USB/Wi-Fi duplex scanning:** SANE (`brew install sane-backends` on macOS, or `sane-backends` on Linux). Not needed for photos or folder imports.
-- **Browser script checks (`scripts/check.py`):** Node.js (CI uses Node 22).
+- **Web development** uses Bun 1.5. The independent browser check in `scripts/check.py` uses Node.js (Node 22 in CI). Running CardAtlas needs neither runtime.
 - **Quick Review printed-text highlights:** Tesseract OCR on the library host.
 
 ---
@@ -210,11 +210,21 @@ Browse the full [Documentation Index](docs/README.md) or jump directly to a guid
 
 ## Development
 
-Install development dependencies (`pip install -e ".[dev]"`) and Node.js, then run the fast local check (Ruff + Node browser harness + 14 core workflow tests; requires no scanner, model server, or personal library):
+Install development dependencies (`pip install -e ".[dev]"`) and Node.js. Run the fast check against a temporary library with simulated hardware.
 
 ```bash
 python scripts/check.py
 ```
+
+For the web UI, install Bun 1.5 and use the following commands from the repository root. There are no packages to install with Bun.
+
+```bash
+bun run dev       # local demo on port 8770 with live updates
+bun run build     # type-check and rebuild the shipped script and stylesheet
+bun run test      # check for stale assets and exercise the compiled page
+```
+
+Commit the generated files in `src/card_grading/app_static/compiled/` with source changes. See the [frontend development guide](docs/development.md#web-frontend-srccard_gradingapp_static) for the build order, caching and checks.
 
 Before committing, pass targeted pytest files or node IDs (and relevant Swift test filters on macOS):
 
@@ -246,7 +256,7 @@ Dockerfile                  container image for card-grading-app (with SANE for 
 docker-compose.yml          host-networked Docker service configuration
 src/card_grading/
   app*.py                   local HTTP server, settings, card ops, and two-lane background pipeline
-  app_static/               single-page browser UI (index.html, modular CSS, 25 JS modules)
+  app_static/               web template, CSS, JavaScript, TypeScript and compiled assets
   capture.py, sane_client.py, card_driver.py, scans.py, calibration.py, pairing.py
                             SANE duplex scanning, folder import, cropping, sizing, and calibration
   centering.py, condition.py, confidence.py, boundary.py, defects.py, ...
@@ -261,7 +271,8 @@ docs/                       user guides, inspection workbench docs, developer do
 drivers/ff680w/             private SANE epsonds build, read-only inspection and verified overscan tests
 ops/                        author's homelab auto-start systemd units and Docker Compose setups
 scripts/                    check.py, pretend_server.py, page_shot.py, deploy_nas.sh, v6/v7 ML pipelines
-tests/                      Python unit/integration suites and Node.js browser script harness
+frontend/                   Bun build, script and style order, type checks and live reload
+tests/                      Python unit/integration suites and Bun/Node browser harness
 ```
 
 ---

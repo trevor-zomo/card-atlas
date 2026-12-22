@@ -46,10 +46,18 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
-A zero-build, single-page HTML/CSS/JS app (`index.html` + modular CSS files + 25 focused ES/script modules under `js/`):
+The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled script, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
 
-- Uses neutral grey surfaces and a single indigo accent defined via `:root` design tokens in `index.html`.
-- Verified headlessly via Node.js (`tests/page_harness.js`) and real Chromium screenshots (`scripts/page_shot.py`).
+Install the Python development dependencies below and Bun 1.5. The build uses Bun's built-in tools and has no third-party JavaScript dependencies. From the repository root, run `bun run dev` and open `http://127.0.0.1:8770`. Choose another port with `bun run dev --port 8771`.
+
+The development command starts a loopback-only copy of the pretend server with fictional cards, simulated scanner and models, and automatic jobs off. Set `PYTHON` to select a different interpreter from the repository's virtual environment. CSS edits keep the current page and form inputs. Script, template and icon changes reload the page. A failed build prints diagnostics and keeps the last working build. Ctrl+C removes the temporary library and build files.
+
+1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each new script or stylesheet once in `frontend/entries.json`. Scripts share a browser scope and run in the listed order. The first typed helpers in `js/progress.ts` consume scan and work progress from Python.
+2. Run `bun run typecheck` for a quick TypeScript check. Run `bun run build` to type-check, minify and precompress both assets. The development server builds in a temporary folder, so this step is needed to update the shipped files.
+3. Run `bun run test` to reproduce the build in memory, compare the outputs and load the compiled page against the demo. Run `bun run test:node` for the independent Node check. The Python browser tests exercise both runtimes when available.
+4. Include the two `.gz` files and `manifest.json` in `app_static/compiled/` with any source changes that affect them. The Node harness checks the source fingerprint in CI. Restart an ordinary Python server to pick up a new build.
+
+The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. Gzip-capable clients receive compressed HTML, JavaScript and CSS. The Python server can also send the original bytes.
 
 ### Native Apple Apps (`apple/`)
 
@@ -82,7 +90,7 @@ python scripts/check.py
 
 `scripts/check.py` runs:
 1. `ruff check .`
-2. `node tests/page_harness.js` (loads every browser script against a temporary sample library)
+2. `node tests/page_harness.js` (checks the source fingerprint and loads the compiled page against a temporary sample library)
 3. A fast regression selection covering intake, editing, Quick Review, scan repair, and Grading Center.
 
 No scanner, model server, or personal library is required.
@@ -145,17 +153,17 @@ When changing these paths, verify that checklist ranking and price selection agr
 Run the base load check or individual workflow scenarios (each exits nonzero on failure):
 
 ```bash
-node tests/page_harness.js
-node tests/page_harness.js --first-card
-node tests/page_harness.js --browse
-node tests/page_harness.js --sync
-node tests/page_harness.js --bulk
-node tests/page_harness.js --cleanup
-node tests/page_harness.js --review
-node tests/page_harness.js --edits
-node tests/page_harness.js --rescan
-node tests/page_harness.js --collection
-node tests/page_harness.js --center
+bun tests/page_harness.js
+bun tests/page_harness.js --first-card
+bun tests/page_harness.js --browse
+bun tests/page_harness.js --sync
+bun tests/page_harness.js --bulk
+bun tests/page_harness.js --cleanup
+bun tests/page_harness.js --review
+bun tests/page_harness.js --edits
+bun tests/page_harness.js --rescan
+bun tests/page_harness.js --collection
+bun tests/page_harness.js --center
 ```
 
 ### Automated Screenshot & Layout Checks

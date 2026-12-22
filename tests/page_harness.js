@@ -1,9 +1,9 @@
-// Loads the web page's scripts as a browser does (one after the other, in one global scope) against a
+// Loads the production bundle in a single browser scope against a
 // stand-in for the page, and reports what came of it as JSON. Used by tests/test_app.py: no test opened the
 // page before, and a script that stopped while it loaded went unnoticed.
 //
-//   node tests/page_harness.js                  (temporary sample library, no server required)
-//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
+//   bun tests/page_harness.js                  (temporary sample library, no server required)
+//   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
 //       [--cleanup] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
@@ -86,7 +86,7 @@ const page = {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
     createElement: tag => element("", { tagName: String(tag).toUpperCase() }),
     createElementNS: (space, tag) => element("", { tagName: String(tag) }),
-    querySelectorAll: selector => lists[selector] || [], querySelector: () => null, querySelector: () => null,
+    querySelectorAll: selector => lists[selector] || [], querySelector: () => null,
     addEventListener(type, fn) { if (type === "keydown") keyHandlers.push(fn); },
   },
   location: { hash: "" },
@@ -114,17 +114,64 @@ const shown = () => views.filter(view => !view.hidden).map(view => view.id.repla
 const settled = () => new Promise(resolve => setTimeout(resolve, 60));
 
 (async () => {
+  if (sample) (await import("../frontend/build.mjs")).checkSources();
   const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
   const scripts = [...html.matchAll(/<script src="\/static\/([^"]+)"/g)].map(match => match[1]);
+  if (scripts.length !== 1 || scripts[0] !== "app.js") throw Error("Expected one compiled CardAtlas script");
   for (const script of scripts) {
     try {
-      vm.runInContext(fs.readFileSync(path.join(staticDir, script), "utf8"), page, { filename: script });
+      const packed = fs.readFileSync(path.join(staticDir, "compiled", script + ".gz"));
+      vm.runInContext(require("node:zlib").gunzipSync(packed).toString("utf8"), page, { filename: script });
     } catch (error) {
       errors.push(`${script}: ${error && error.stack || error}`);
     }
   }
   await settled();
   const report = { scripts, shown: shown(), toast: getElementById("toast").textContent, cards: null };
+  if (flags.includes("--progress") && !errors.length) {
+    report.progress = vm.runInContext("state.progressSamples.map(job => [stepLine(job), progressOf(job)])", page);
+    report.blocked = vm.runInContext("blockedSteps(state.queue)", page);
+  }
+  if (flags.includes("--session") && !errors.length) {
+    const base = flags[flags.indexOf("--session") + 1];
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) throw Error("Expected a loopback test server");
+    const assert = require("node:assert/strict");
+    const input = getElementById("server-token"), form = getElementById("sign-in-form");
+    let cookie = "", prompts = 0;
+    form.reset = () => { input.value = ""; };
+    getElementById("sign-in").showModal = () => {
+      prompts++;
+      input.value = "fixture-token";
+      queueMicrotask(() => form.onsubmit({preventDefault() {}}));
+    };
+    page.fetch = async (path, opts = {}) => {
+      const headers = { ...opts.headers, Origin: base };
+      if (cookie) headers.Cookie = cookie;
+      const response = await fetch(base + path, { ...opts, headers, redirect: "error" });
+      const session = response.headers.get("set-cookie");
+      if (session) cookie = session.split(";")[0];
+      return response;
+    };
+    const run = code => vm.runInContext(code, page);
+    const deadline = setTimeout(() => process.exit(1), 7000);
+    const library = await run('api("/api/state")');
+    assert.equal(input.value, "");
+    assert.ok(cookie.startsWith("cards_session="));
+    const jobs = await run('api("/api/jobs")');
+    assert.ok(jobs.revision);
+    const refreshed = await run('api("/api/state")');
+    assert.equal(refreshed.cards.length, 3);
+    assert.equal(refreshed.jobs.revision, jobs.revision);
+    const image = await page.fetch("/image/" + library.cards[0].front_file);
+    assert.equal(image.status, 200);
+    await image.arrayBuffer();
+    assert.equal(prompts, 1);
+    cookie = "";
+    const retry = await run('api("/api/jobs")');
+    report.session = { cards: library.cards.length, prompts, image: image.headers.get("content-type"),
+      refreshed: retry.revision === jobs.revision };
+    clearTimeout(deadline);
+  }
   if (failFirst && !errors.length) {
     report.offline = !getElementById("connection-notice").hidden && getElementById("import").disabled;
     report.retry = getElementById("reconnect").textContent;
@@ -610,12 +657,16 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.evidence = words(getElementById("grade-review"));
     result.coverage = run('findingComparison({scan_grade:"9",grade_review:{action:"measure",front_corners:2,back_corners:4}}, {side:"front",ceiling:9,corners_seen:3})');
     result.sameBack = run('findingComparison({scan_grade:"9",grade_review:{front_corners:2,back_corners:4}}, {side:"back",ceiling:9,corners_seen:4})');
-    const inspect = page.inspectArea;
-    result.areas = [];
-    page.inspectArea = (...args) => result.areas.push(args);
-    run(`gradeFactor({front_file:"f"},{name:"Front centering",area:"centering",limit:6,binding:true}).onclick();
-      gradeFactor({front_file:"f",back_file:"b"},{name:"Condition",area:"corners",side:"back",limit:8}).onclick()`);
-    page.inspectArea = inspect;
+    // Replace the binding inside the VM. Assigning to the host object alone leaves Bun's binding unchanged.
+    result.areas = run(`(() => {
+      const inspect = inspectArea, areas = [];
+      try {
+        inspectArea = (...args) => areas.push(args);
+        gradeFactor({front_file:"f"},{name:"Front centering",area:"centering",limit:6,binding:true}).onclick();
+        gradeFactor({front_file:"f",back_file:"b"},{name:"Condition",area:"corners",side:"back",limit:8}).onclick();
+        return areas;
+      } finally { inspectArea = inspect; }
+    })()`);
     run(`renderCardReview({...current(),grade_review:{action:"verify",advice:"Compare both faces"}});
       renderAiPanel({...current(),ai_grade:"",grade_review:{action:"verify"}})`);
     result.verify = words(getElementById("condition-overview"));

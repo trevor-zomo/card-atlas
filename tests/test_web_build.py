@@ -1,0 +1,86 @@
+"""A checkout detects stale bundles. An installed app needs only the compiled files."""
+
+import gzip
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from card_grading.app_settings import STATIC_DIR, ApiError
+from card_grading.web_assets import web_assets
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def web_copy(tmp_path):
+    shutil.copytree(ROOT / "frontend", tmp_path / "frontend")
+    return shutil.copytree(STATIC_DIR, tmp_path / "src/card_grading/app_static")
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "mismatched", "template"])
+def test_incomplete_build_never_publishes_a_broken_page(web_copy, damage):
+    script = web_copy / "compiled/app.js.gz"
+    packed = script.read_bytes()
+    page = web_copy / "index.html"
+    template = page.read_bytes()
+    if damage == "missing":
+        script.unlink()
+    elif damage == "truncated":
+        script.write_bytes(packed[:10])
+    elif damage == "mismatched":
+        script.write_bytes(gzip.compress(b"wrong version"))
+    else:
+        page.write_bytes(template.replace(b"/static/app.js", b"/static/old.js"))
+    with pytest.raises(ApiError, match="bun run build") as failure:
+        web_assets(web_copy)
+    assert failure.value.status == 500
+    script.write_bytes(packed)
+    page.write_bytes(template)
+    assert web_assets(web_copy)["/"].body == web_assets()["/"].body
+
+
+def test_quick_check_detects_unbuilt_sources(js_runtime, tmp_path, web_copy):
+    def check():
+        return subprocess.run([js_runtime, "-e", 'import("./frontend/build.mjs").then(m => m.checkSources())'],
+                              cwd=tmp_path, capture_output=True, text=True, timeout=15)
+
+    assert check().returncode == 0
+    extra = web_copy / "js/another.js"
+    extra.write_text("const another = true;")
+    result = check()
+    assert result.returncode and "entries.json" in result.stderr
+    extra.unlink()
+    (web_copy / "styles.css").write_text("body { color: red; }")
+    result = check()
+    assert result.returncode and "bun run build" in result.stderr
+
+
+@pytest.mark.skipif(not shutil.which("bun"), reason="Building web assets requires Bun 1.5")
+def test_bun_rebuild_is_reproducible_and_type_errors_preserve_last_build(tmp_path, web_copy):
+    def build(*args):
+        return subprocess.run(["bun", "frontend/build.mjs", *args], cwd=tmp_path,
+                              capture_output=True, text=True, timeout=30)
+
+    def files():
+        return {file.name: file.read_bytes() for file in (web_copy / "compiled").iterdir()}
+
+    saved = files()
+    result = build("--check")
+    assert result.returncode == 0, result.stdout + result.stderr
+    progress = web_copy / "js/progress.ts"
+    original = progress.read_text()
+    progress.write_text(original + '\nconst invalidCount: number = "one";\n')
+    result = build()
+    assert result.returncode and "TS2322" in result.stdout + result.stderr
+    assert files() == saved
+    progress.write_text(original.replace("Starting the feeder", "Powering up"))
+    assert build("--check").returncode != 0 and files() == saved
+    assert build().returncode == 0
+    updated = files()
+    assert updated["app.css.gz"] == saved["app.css.gz"]
+    assert updated["app.js.gz"] != saved["app.js.gz"]
+    assert b"Powering up" in gzip.decompress(updated["app.js.gz"])
+    progress.write_text(original)
+    assert build().returncode == 0 and files() == saved

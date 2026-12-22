@@ -92,7 +92,7 @@ from card_grading.app_cards import (
     submission,
     worth,
 )
-from card_grading.app_http import _read_static_asset, main, make_handler, make_server
+from card_grading.app_http import main, make_handler, make_server
 from card_grading.app_pipeline import PipelineMixin
 from card_grading.app_settings import (
     _UPLOAD_ID_RE,

@@ -1,27 +1,8 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
-const cardsOf = count => `${Number(count).toLocaleString()} ${Number(count) === 1 ? "card" : "cards"}`;
-const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the prices up", grade: "AI grading",
-  crop: "Cropping", check:"Checking scans", review:"Check scans before adding" };
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
   "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];
 
-// how far a job is: counted by the server, else read off its last line ("12 of 40")
-function progressOf(job) {
-  if (job.total > 0) return [job.done, job.total];
-  const found = (job.log[job.log.length - 1] || "").match(/(\d+) of (\d+)/);
-  return found ? [Number(found[1]), Number(found[2])] : null;
-}
-function stepLine(job) {
-  // (how many cards are in the feeder is not known: only how many have come out of it)
-  if (job.step === "scan") return job.done ? `${cardsOf(job.done)} through the feeder so far` : "Starting the feeder \u2026";
-  if (STEP_DOING[job.step]) return STEP_DOING[job.step] + (job.total > 0 ? ` ${job.done.toLocaleString()} of ${job.total.toLocaleString()}` : " …");
-  return (job.log[job.log.length - 1] || "Starting …").split("\n")[0];
-}
-function blockedSteps(q) {
-  return (q.blocked || []).filter(entry => q.waiting?.[entry.step]).map(entry =>
-    entry.step === "read" ? "card reader" : entry.step === "grade" ? "AI grader" : entry.step);
-}
 function waitingNote() {
   const q = queue;
   if (!q || !q.cards || busy("work")) return null;
