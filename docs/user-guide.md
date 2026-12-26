@@ -186,4 +186,4 @@ Open **Activity** from the dashboard or any card to inspect before/after diffs:
 - **Library identity protection:** If a server address switches to a different library while a browser tab holds an unsaved draft, the tab retains its draft so you can reconnect to the original library or open the new one in a separate tab.
 
 > [!IMPORTANT]
-> **Back up the entire library folder**, including `cards.db` (which stores change history, review drafts, pull marks, grading history UUIDs, and original bytes needed for recovery). Use `card-grading-backup` rather than relying solely on `cards.csv`.
+> **Back up the entire library folder**, including `cards.db` (which stores change history, review drafts, pull marks, grading history UUIDs, and original bytes needed for recovery). Use `card-grading-backup` rather than relying solely on `cards.csv`. Two libraries whose folders have the same name need two backup folders; the tool refuses to write one over the other.

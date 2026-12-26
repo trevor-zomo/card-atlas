@@ -7,6 +7,8 @@ The library goes to ``<to>/<name of the library>``. Only the files that are new 
 are copied, so running it again after a scan is quick. Nothing is ever removed from the backup,
 and every run also keeps the catalogue as it is now under a name with the date and time
 (``catalogues/cards-20260101-120000.csv``): the catalogue is the one file that is written over.
+Two libraries whose folders have the same name need two folders to back up to: a backup that holds
+none of the library's cards is taken for that of another one, and is left alone.
 """
 
 from __future__ import annotations
@@ -49,6 +51,39 @@ def _verify(db: Path) -> None:
             raise BackupError(f"Snapshot verification failed for {db.name}")
 
 
+def _scans(rows: list[dict]) -> set[tuple]:
+    return {(row.get("card_id"), row.get("scanned_at")) for row in rows}
+
+
+def _require_same_library(target: Path, rows: list[dict]) -> None:
+    """Refuse to write over the backup of another library, whose folder has the same name."""
+    if not catalogue_store.catalogue_exists(target):
+        return
+    try:
+        there = _scans(catalogue_store.read_catalogue(target / CATALOGUE_FILE)[1])
+    except (OSError, sqlite3.Error):
+        return   # a backup that cannot be read is replaced by one that can
+    if there and not there & _scans(rows):
+        raise BackupError(f"{target} is the backup of another library: none of its {len(there)} card(s) is in this "
+                          "one. Choose another folder")
+
+
+def _require_closed(target: Path) -> None:
+    """Refuse while an app has the backup open.
+
+    SQLite keeps files beside a database while it is open. A program that was ended, or that only looked,
+    leaves them behind: they are folded into the database here, which takes them away unless it is in use.
+    """
+    for name in (catalogue_store.CATALOGUE_DB_FILE, pricedb.DB_FILE):
+        db = target / name
+        beside = [target / (name + suffix) for suffix in catalogue_store.DB_TRANSIENT_SUFFIXES]
+        if db.is_file() and any(path.exists() for path in beside):
+            with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if any(path.exists() for path in beside):
+            raise BackupError(f"Close the destination library before replacing {name}")
+
+
 def back_up(library: Path, destination: Path) -> tuple[int, int]:
     """Bring the backup of a library in ``destination`` up to date. Returns the files copied and the files in all."""
     library, destination = library.resolve(), destination.expanduser().resolve()
@@ -68,6 +103,8 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         expected = catalogue_store.read_catalogue(csv)
         if not csv.exists():
             catalogue_store.export_csv(library)
+        _require_closed(target)
+        _require_same_library(target, expected[1])
         for source in sorted(library.rglob("*")):
             relative = source.relative_to(library)
             if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS
@@ -96,10 +133,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         if (library / price.name).is_file():
             pricedb.backup_database(library / price.name, price)
             _verify(price)
-        for item in (db, price):
-            if item.exists() and any((target / (item.name + ext)).exists()
-                                     for ext in catalogue_store.DB_TRANSIENT_SUFFIXES):
-                raise BackupError(f"Close the destination library before replacing {item.name}")
+        _require_closed(target)
         archive = target / "catalogues"
         archive.mkdir(exist_ok=True)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")

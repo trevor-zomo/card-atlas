@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import os
 import sqlite3
@@ -400,3 +401,56 @@ def test_saves_go_on_in_the_file_while_the_database_is_busy(tmp_path: Path, monk
             capture.write_catalogue(csv_path, cols, rows)
             assert capture.read_catalogue(csv_path)[1] == rows
     assert catalogue.get_card(tmp_path, "box01-0002")["ai_grade"] == "5"
+
+
+def _files(folder: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def test_a_backup_is_not_written_over_by_another_library_of_the_same_name(tmp_path: Path) -> None:
+    cols, rows = _sample_rows()
+    mine, other = tmp_path / "mine" / "my_cards", tmp_path / "other" / "my_cards"
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    capture.write_catalogue(mine / "cards.csv", [*cols, "scanned_at"], [dict(r, scanned_at="Monday") for r in rows])
+    # another box, whose cards have the same numbers
+    capture.write_catalogue(other / "cards.csv", [*cols, "scanned_at"], [dict(r, scanned_at="Friday") for r in rows])
+    (other / "images").mkdir()
+    (other / "images" / "box01-0001_front.jpg").write_bytes(b"another card")
+    backup.back_up(mine, copies)
+    before = _files(copies)
+    with pytest.raises(backup.BackupError, match="backup of another library"):
+        backup.back_up(other, copies)
+    assert _files(copies) == before
+
+    # the library itself goes on being backed up, also when most of its cards are new
+    more = [dict(rows[0], scanned_at="Monday"),
+            *(dict(rows[1], card_id=f"box02-{number:04d}", scanned_at="Sunday") for number in range(9))]
+    capture.write_catalogue(mine / "cards.csv", [*cols, "scanned_at"], more)
+    backup.back_up(mine, copies)
+    assert catalogue.count_cards(copies / "my_cards") == 10
+
+
+def test_a_backup_that_was_looked_at_can_be_brought_up_to_date(tmp_path: Path) -> None:
+    cols, rows = _sample_rows()
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    capture.write_catalogue(library / "cards.csv", cols, rows)
+    backup.back_up(library, copies)
+    copy = copies / "library"
+
+    # a program that was ended while it had the copy open leaves SQLite's files beside it
+    held = catalogue._connect(copy / "cards.db")
+    held.execute("INSERT INTO meta VALUES ('looked', 'at')")
+    left = {suffix: (copy / f"cards.db{suffix}").read_bytes() for suffix in ("-wal", "-shm")}
+    with pytest.raises(backup.BackupError, match="Close the destination library"):   # it is open still
+        backup.back_up(library, copies)
+    held.close()
+    for suffix, data in left.items():
+        (copy / f"cards.db{suffix}").write_bytes(data)
+
+    rows[0]["ai_grade"] = "2"
+    capture.write_catalogue(library / "cards.csv", cols, rows)
+    backup.back_up(library, copies)
+    with contextlib.closing(sqlite3.connect(copy / "cards.db")) as conn:
+        assert conn.execute("SELECT ai_grade FROM cards ORDER BY seq").fetchall() == [("2",), ("9",)]
