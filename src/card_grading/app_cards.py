@@ -271,6 +271,8 @@ def clean_field(field: str, value: object) -> str:
         if lowered not in TRIAGE_VALUES:
             raise ApiError("triage: evaluate, submit, pass or nothing")
         return lowered
+    if field == "card_number":   # "#371" and "No. 371" are 371
+        text = re.sub(r"^(?:#|no\.|no(?=\s))\s*(?=\w)", "", text, flags=re.IGNORECASE)
     # a team and a position are kept in one form, however they are typed ("Cubs", "Shortstop")
     if field == "team":
         return identify.team_name(text)

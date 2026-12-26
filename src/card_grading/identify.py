@@ -39,10 +39,12 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.client import HTTPException
 from pathlib import Path
 
 from PIL import Image
@@ -154,6 +156,8 @@ LOAD_SAMPLE = 3
 COMPANY_WORDS = {"CORP", "CORPORATION", "INC", "CO", "COMPANY", "LTD", "CHEWING", "GUM"}
 CODE_FIELDS = ("year", "brand", "card_number", "player")
 NAME_SUFFIXES = {"JR", "SR", "II", "III", "IV"}
+# what the model may answer for a field that it cannot read, though it is asked for an empty string
+NOTHING_READ = {"UNKNOWN", "N/A", "NONE", "NULL", "NOT VISIBLE", "NOT AVAILABLE"}
 
 
 class IdentifyError(Exception):
@@ -192,7 +196,7 @@ def _check_server(server: str, model: str, timeout: float) -> tuple[bool, str]:
             return False, f"{server} answers with an error ({error.code})"
         # something is there, and does not list its models: the cards will show whether it reads them
         return True, f"{server} answers (it does not list its models: {error.code})"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as error:
         reason = getattr(error, "reason", None) or error
         return False, f"{server} does not answer ({getattr(reason, 'strerror', None) or reason})"
     if model not in offered:
@@ -231,7 +235,7 @@ def _answers(server: str, model: str, timeout: float) -> tuple[bool, str]:
     except TimeoutError:
         return False, (f"{server} says that it is there, and does not answer a question within "
                        f"{timeout:.0f} seconds: its model may have stopped, and it may have to be started again")
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError) as error:
         reason = getattr(error, "reason", None) or error
         if isinstance(reason, TimeoutError):
             return False, (f"{server} says that it is there, and does not answer a question within "
@@ -300,8 +304,9 @@ def _ask(images: list[Image.Image], prompt: str, schema: dict, url: str, model: 
                        f"{error.read().decode(errors='replace')[:300]}")
             if 400 <= error.code < 500 and error.code not in (408, 429):
                 break   # the question itself is refused: the next server would refuse it too
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-            # no server there, or what answered is not a model server (the page of a proxy, say)
+        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError) as error:
+            # no server there, an answer that was cut off on its way, or what answered is not a model
+            # server (the page of a proxy, say)
             problem = f"the model server at {server} could not be reached ({error})"
         else:
             answer = json.loads(content)
@@ -401,6 +406,9 @@ def read_card(front: Image.Image, back: Image.Image | None, url: str, model: str
 
 
 def _words(text: str) -> list[str]:
+    if not text.isascii():   # a phone types another apostrophe in O'NEILL, and PEREZ may be written with an accent
+        letters = unicodedata.normalize("NFKD", re.sub("[\u2018\u2019\u02bc]", "'", text))
+        text = "".join(letter for letter in letters if not unicodedata.combining(letter))
     return re.findall(r"[A-Z0-9']+", text.upper().replace(".", ""))
 
 
@@ -536,13 +544,16 @@ def _team_read(front: str, back: str) -> str:
 def identity(front: dict, back: dict) -> dict:
     """Tidy what the model read on the two sides into the catalogue's identity columns."""
     def text(reading: dict, field: str) -> str:
-        return " ".join(str(reading.get(field) or "").split())
+        found = " ".join(str(reading.get(field) or "").split())
+        return "" if found.upper().strip(".") in NOTHING_READ else found
 
     front_player, back_player = text(front, "player").upper(), text(back, "player").upper()
     year = re.search(r"(18|19|20)\d\d", text(back, "year"))
     number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?)", text(back, "card_number"))
     # the maker's name ends where "Corp.", a comma or the year begins: "FLEER CORP., PHILA. PA" is FLEER
     brand_words = _words(re.split(r"[,(]", text(back, "brand"))[0])
+    if brand_words[:1] == ["THE"]:   # "THE TOPPS COMPANY, INC." is TOPPS
+        del brand_words[0]
     end = next((i for i, word in enumerate(brand_words) if word in COMPANY_WORDS or word.isdigit()), len(brand_words))
     # the name with more words is the fuller one ("JERRY MUMPHREY" rather than "MUMPHREY")
     player = max(front_player, back_player, key=lambda name: len(_words(name)))

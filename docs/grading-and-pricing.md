@@ -73,6 +73,7 @@ card-grading-identify --library ./my_cards --url http://localhost:8001,http://lo
 - **Checklist cross-checking:** Reconciles OCR spellings against `checklist.csv` / `prices.db`, separates team/checklist cards, and routes `mini`-sized scans to `<MAKER> MINI` sets.
 - **Stack-context disambiguation:** Older cards often omit the year or abbreviate the maker (e.g., `T.C.G.`), and team/rookie/leader/checklist cards lack a single player name. When at least 4 in 5 identified cards in the same feeder load belong to one set, CardAtlas checks that set's checklist for the matching card number if it agrees with what was read.
 - **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections.
+- **What the lists cannot settle stays with you:** A card whose front and back name two different players, or whose number is one digit off that player's own card, gets no identity until you have looked at it. A card of a set that the lists lack (1970s O-Pee-Chee, for example) keeps the year and maker that were read, even when a listed set has the same player under the same number.
 - **Resilient server health checks:** Configure reader URL(s) and model name in **Tools → Model servers**. Before sending requests, CardAtlas probes `/v1/models` (2 s timeout). If offline, measuring and pricing still run, unread cards stay queued, and they are processed automatically when the server returns.
 
 ### Identify Cards Review Workspace

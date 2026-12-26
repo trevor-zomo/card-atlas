@@ -27,6 +27,18 @@ def test_readings_are_tidied_into_a_code():
     assert identify.identity(FRONT | {"team": "Meto"}, BACK | {"team": "METS-PITCHER"})["team"] == "Mets"
     assert identify.identity(FRONT | {"position": "FIRST BASE DH"}, BACK)["player_position"] == (
         "First Base DH")
+    for printed, maker in (("THE TOPPS COMPANY, INC.", "TOPPS"), ("THE UPPER DECK COMPANY", "UPPER DECK"),
+                           ("TOPPS CHEWING GUM, INC.", "TOPPS"), ("THE", "")):
+        assert identify.identity(FRONT, BACK | {"brand": printed})["brand"] == maker
+    # an answer that says that nothing could be read is no name
+    for answer in ("Unknown", "N/A", "none"):
+        row = identify.identity(FRONT | {"player": answer}, BACK | {"player": answer, "card_number": answer})
+        assert (row["card_code"], row["player"]) == ("", "")
+        assert "no player could be read" in row["identify_note"] and "no card number" in row["identify_note"]
+    # however the apostrophe is typed, and with or without the accent: the same card
+    codes = {identify.card_code("1988", "TOPPS", "204", name) for name in ("PAUL O'NEILL", "PAUL O\u2019NEILL")}
+    assert codes == {"1988-TOPPS-204-ONEILL"}
+    assert identify.card_code("1975", "TOPPS", "560", "TONY P\u00c9REZ") == "1975-TOPPS-560-PEREZ"
     assert identify.card_code("1989", "UPPER DECK", "1", "KEN GRIFFEY JR.") == "1989-UPPERDECK-1-GRIFFEY"
     assert identify.card_code("1989", "UPPER DECK", "", "KEN GRIFFEY JR.") == ""
 
@@ -660,6 +672,51 @@ def test_the_reader_is_asked_whether_it_is_there(monkeypatch):
         assert reachable and detail.startswith(f"{gone} does not answer (") and detail.endswith(f"; {here} answers")
         assert REAL_CHECK_READER("") == (False, "no address of a card reader is set")
         assert REAL_CHECK_READER("localhost:8001")[0] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_answer_that_is_cut_off_on_its_way_is_asked_for_again(monkeypatch):
+    import http.server
+    import threading
+
+    from card_grading import grader
+
+    monkeypatch.setattr(identify, "RETRY_PAUSE_SECONDS", 0)
+    asked = []
+
+    class Reader(http.server.BaseHTTPRequestHandler):
+        """Cuts its first answer short, as a link that drops does."""
+
+        def answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = json.dumps({"choices": [{"message": {"content": json.dumps({"player": "DALE MURPHY"})}}]}).encode()
+            asked.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body[:20] if len(asked) == 1 else body)
+
+        do_GET = do_POST = answer
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Reader)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert identify._ask([Image.new("RGB", (8, 8))], "Who?", {}, url, "card-reader") == {"player": "DALE MURPHY"}
+        assert len(asked) == 2
+        # the checks of a server say that it does not answer, instead of failing themselves
+        for check in (identify._check_server, identify._answers):
+            asked.clear()
+            reachable, detail = check(url, "card-reader", 2)
+            assert not reachable and "does not answer" in detail
+        asked.clear()
+        with pytest.raises(grader.GraderError, match="health"):
+            grader.fetch_health(url)
     finally:
         server.shutdown()
         server.server_close()

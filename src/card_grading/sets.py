@@ -66,6 +66,9 @@ NO_PLAYER_WORDS = {"CHECKLIST", "LEADERS", "LEADER", "TEAM", "ROOKIE", "ROOKIES"
                    "INFIELDERS", "OUTFIELDERS", "CATCHERS", "PITCHERS", "RELIEVERS", "MANAGERS"}
 NAMES_IN_NOTE = re.compile(r"front \((.*?)\) and back \((.*?)\)")
 NOTE_NAME_DIFFERS = "the name differs between"
+# What a phone or a Mac says of its own reading. It picks the card from these same lists, so that they
+# always agree with it: its caution stays until someone has looked at the card
+NOTE_READ_ON_DEVICE = "Read on "
 # Under the same card number, a name that differs from the set's in one word only is still that
 # name when the two words are this much alike ("RUELLE" for "RUHLE")
 MIN_WORD_LIKENESS = 0.7
@@ -86,6 +89,10 @@ class Checklist:
         for key, entry in self.cards.items():
             self.sets.setdefault(key[:2], []).append(entry)
             self.numbered.setdefault(key[2], []).append(entry)
+
+    def knows(self, name: str) -> bool:
+        """Whether any set has a card under this very name."""
+        return any(entry["player"] == name for entry in self.cards.values())
 
 
 def load_checklist(library: Path) -> Checklist | pricedb.SqliteChecklist:
@@ -132,6 +139,27 @@ def left_out(lines: list[str]) -> list[str]:
     return [line for line in lines if line.strip() and not LIST_LINE.match(line.split("|")[0].strip())]
 
 
+def _lines_of(path: Path, columns: list[str]) -> list[dict]:
+    """The lines of a library's checklist or price guide, by the names in its first line.
+
+    Every reader of these files takes a space after a comma as no part of a name. A file without the
+    columns that a card is found by would be written back without what its lines say: that is an error.
+    """
+    if not path.is_file():
+        return []
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
+            lines = list(reader)
+    except UnicodeDecodeError as error:
+        raise SetError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
+    missing = [column for column in prices.GUIDE_KEY_COLUMNS if column not in reader.fieldnames]
+    if missing and reader.fieldnames:
+        raise SetError(f"{path} has no column {', '.join(missing)}: its first line has to be {','.join(columns)}")
+    return lines
+
+
 def add_set(library: Path, year: str, brand: str, lines: list[str], source: str = "",
             as_of: str | None = None) -> tuple[int, int]:
     """Put the list of a set into the library's checklist and price guide, in place of what they had of the set.
@@ -164,13 +192,13 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
 
     library.mkdir(parents=True, exist_ok=True)
     with catalogue_lock(library):
-        for file, columns, new in ((CHECKLIST_FILE, CHECKLIST_COLUMNS, checklist),
-                                   (prices.GUIDE_FILE, prices.GUIDE_COLUMNS, priced)):
+        files = ((CHECKLIST_FILE, CHECKLIST_COLUMNS, checklist), (prices.GUIDE_FILE, prices.GUIDE_COLUMNS, priced))
+        # both are read before one is written: one that cannot be read leaves both as they are
+        lines_of = {file: _lines_of(library / file, columns) for file, columns, _ in files}
+        for file, columns, new in files:
             path = library / file
             kept = []
-            if path.is_file():
-                with open(path, newline="", encoding="utf-8-sig") as f:
-                    before = list(csv.DictReader(f))
+            if before := lines_of[file]:
                 kept = [row for row in before if prices._key(row)[:2] != of_this_set]
                 # The list has no PSA 8 prices, and older cards are judged by those: the ones that the
                 # guide had for a card of the set (from a list of its most valuable cards) are kept
@@ -211,6 +239,29 @@ def _same_card_name(read: str, listed: str) -> bool:
 
 # the numbers that a checklist holds, in its title ("CHECKLIST 459-506")
 CHECKLIST_RANGE = re.compile(r"(\d+)\s*-\s*(\d+)")
+# Each side of a checklist lists about half of them, and its first line is what is read: the numbers of the
+# two names are at least this part of all of them apart, and the lower one is among the first few
+CHECKLIST_APART = 0.25
+CHECKLIST_FIRST_LINES = 3
+# Cards that lie next to each other in a stack that is in order are at most about this far apart in number
+BESIDE = 3
+
+
+def _lists(entry: dict) -> range:
+    """The numbers that a checklist holds, as its title gives them; none for any other card."""
+    span = CHECKLIST_RANGE.search(entry["player"]) if "CHECKLIST" in identify._words(entry["player"]) else None
+    return range(int(span[1]), int(span[2]) + 1) if span else range(0)
+
+
+def _has_position(row: dict) -> bool:
+    """Whether the position of a player was read on the front of a card."""
+    return identify.position_name(row.get("player_position") or "") not in ("", identify.POSITIONS["MGR"])
+
+
+def _shows_manager(row: dict, names: list[str]) -> bool:
+    """Whether the front of a card names a manager, as that of a team's own card does."""
+    return (identify.position_name(row.get("player_position") or "") == identify.POSITIONS["MGR"]
+            or any({"MGR", "MANAGER"} & set(identify._words(name)) for name in names))
 
 
 def _card_named(name: str, cards: list[dict]) -> dict | None:
@@ -229,6 +280,29 @@ def _card_named(name: str, cards: list[dict]) -> dict | None:
                 None)
 
 
+def _digit_off(row: dict, names: list[str], entry: dict, cards: list[dict]) -> dict | None:
+    """The set's card of a player who was read on a card, when its number is one digit off the one that was read.
+
+    That number was misread then, though the card that has it does not contradict the name: it shows no
+    one player ("CHECKLIST 110-168"), or one of the same surname (Mike Ryan for Nolan Ryan). None when
+    the title of that card holds the name in full, or when that card is a checklist that lists the player.
+    """
+    title = identify._words(entry["player"])
+    for name in dict.fromkeys(names):
+        if all(any(identify._nearly_equal(word, titled) for titled in title) for word in identify._words(name)):
+            continue
+        card = _card_named(name, cards)
+        if card is None or card is entry:
+            continue
+        number, was_read = prices._key(card)[2], prices._key(entry)[2]
+        if number.isdigit() and int(number) in _lists(entry) and not _has_position(row):
+            continue
+        # (with a text before them, as single digits are too short to be compared by themselves)
+        if identify._nearly_equal("number" + number, "number" + was_read):
+            return card
+    return None
+
+
 def _listing(row: dict, names: list[str], cards: list[dict]) -> dict | None:
     """The card of a set that lists other cards of it, when what was read on a card are lines of such a list.
 
@@ -240,30 +314,41 @@ def _listing(row: dict, names: list[str], cards: list[dict]) -> dict | None:
       CUBS"), or the team's manager, and its back lists the team's players. It is the set's
       card of that team.
     - a checklist: the two sides name two cards of the set. It is the set's one checklist whose
-      numbers ("CHECKLIST 459-506") hold both.
+      numbers ("CHECKLIST 459-506") hold both, as the first lines of its two halves.
+
+    The front of one card with the back of another names two cards of the set as well, when the backs
+    of a stack slipped by one. Those lie next to each other as a rule, and the front of a player's
+    card names a position.
     """
     named = [entry for entry in (_card_named(name, cards) for name in dict.fromkeys(names)) if entry is not None]
+    numbers = {int(number) for number in (prices._key(entry)[2] for entry in named) if number.isdigit()}
+
+    def unless_beside(team: dict) -> dict | None:
+        """The card of a team, unless what was read besides is a card next to it: its back is of that one then."""
+        number = prices._key(team)[2]
+        return None if number.isdigit() and any(0 < abs(int(number) - other) <= BESIDE for other in numbers) else team
+
+    manager = _shows_manager(row, names)
     of_team = next((entry for entry in named if identify.is_team_card(entry["player"])), None)
-    if of_team is not None:
-        return of_team
-    manager = (identify.position_name(row.get("player_position") or "") == identify.POSITIONS["MGR"]
-               or any({"MGR", "MANAGER"} & set(identify._words(name)) for name in names))
+    differing = NAMES_IN_NOTE.search(row.get("identify_note") or "")
+    front = differing[1] if differing else row.get("player") or ""
+    if of_team is not None and (manager or not _has_position(row) or _card_named(front, cards) is of_team):
+        return unless_beside(of_team)
     club = identify.team_name(row.get("team") or "")
     if manager and club in identify.CLUBS:
         teams = [entry for entry in cards
                  if identify.is_team_card(entry["player"]) and identify.club_of(entry["player"]) == club]
         if len(teams) == 1:
-            return teams[0]
-    numbers = {int(number) for number in (prices._key(entry)[2] for entry in named) if number.isdigit()}
+            return unless_beside(teams[0])
     if len(numbers) < 2:
         return None
-    holding = []
-    for entry in cards:
-        span = CHECKLIST_RANGE.search(entry["player"])
-        if (span and "CHECKLIST" in identify._words(entry["player"])
-                and all(int(span[1]) <= number <= int(span[2]) for number in numbers)):
-            holding.append(entry)
-    return holding[0] if len(holding) == 1 else None
+    holding = [entry for entry in cards if all(number in _lists(entry) for number in numbers)]
+    if len(holding) != 1:
+        return None
+    listed, lowest = _lists(holding[0]), min(numbers)
+    two_halves = max(numbers) - lowest >= CHECKLIST_APART * len(listed)
+    first_line = lowest < listed.start + CHECKLIST_FIRST_LINES
+    return holding[0] if two_halves and (first_line or not _has_position(row)) else None
 
 
 def _is_mini(row: dict) -> bool:
@@ -282,17 +367,37 @@ def _mini_set(row: dict, checklist: Checklist) -> str | None:
     return (row.get("brand") or "").strip().upper() + MINI_BRAND
 
 
+# the makers that a card names by their initials
+MAKER_INITIALS = {"tcg": "topps"}
+
+
+def _listed_maker(row: dict, checklist: Checklist) -> str:
+    """The maker that was read on a card, when it is one that the lists have a card of this number by: not
+    initials, nor a name that was misread. Empty for any other."""
+    _, maker, number = prices._key(row)
+    return maker if any(prices._key(entry)[1] == maker for entry in checklist.numbered.get(number, [])) else ""
+
+
 def _set_of(row: dict, checklist: Checklist) -> dict | None:
     """The card of the one set in which the number that was read belongs to the player that was read.
 
     For a card whose year or maker was not read, or was read as a set that the checklist does
     not hold: older cards do not print the year, and name the maker by its initials. The name has
-    to be the set's, but for a letter; a year that was read narrows the sets down.
+    to be the set's, but for a letter; a year that was read narrows the sets down, and so does a
+    maker. A card of which both were read is of a set that the lists lack (the O-Pee-Chee cards
+    have the numbers and names of the Topps set), not of the one that they have such a card of.
+    Few sets have minis: the size of a card says more than the year and the maker that were read.
     """
-    year, _, number = prices._key(row)
+    year, maker, number = prices._key(row)
+    mini = _is_mini(row)
+    listed_maker = _listed_maker(row, checklist)
+    if listed_maker and year and not mini:
+        return None
+    maker = "" if mini else listed_maker or MAKER_INITIALS.get(maker, "")
     names = ["".join(identify._words(name)) for name in _names_read(row)]
     cards = [entry for entry in checklist.numbered.get(number, [])
-             if prices._key(entry)[1].endswith(MINI_SET) == _is_mini(row)   # a set of minis: cards of that size
+             if prices._key(entry)[1].endswith(MINI_SET) == mini   # a set of minis: cards of that size
+             and maker in ("", prices._key(entry)[1])
              and any(identify._nearly_equal(name, "".join(identify._words(listed)))
                      for name in names for listed in entry["player"].split(NAMES_SEPARATOR))]
     of_that_year = [entry for entry in cards if entry["year"] == year]
@@ -305,9 +410,11 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
 
     - The card number is the set's card of the player that was read on either side: the card is
       that card, under the name that the set has for it. That settles a name that was read a
-      letter off, or differently on the two sides.
+      letter off, or differently on the two sides. When the other side names someone else whom the
+      lists know, the front and the back may be those of two cards: it gets no code.
     - The number belongs to a card that shows no one player (a checklist), or to the card of the
-      team that was read on the card: the card is named as the set names it.
+      team that was read on the card: the card is named as the set names it. When the player that
+      was read is another card of the set, whose number is one digit off, it gets no code.
     - What was read are lines of a list that is printed on the card (a checklist, the back of a
       team's card): the card is the set's card that lists them (see ``_listing``), not the player
       of the line. When no such card is found, it gets no code.
@@ -339,7 +446,8 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
     notes = [note for note in (row.get("identify_note") or "").split("; ") if note]
     # what was remarked on besides (no team could be read), and what the two sides read: kept for the next time
     unread = {f"no {field.replace('_', ' ')} could be read" for field in identify.CODE_FIELDS}
-    remarks = [note for note in notes if note.endswith("could be read") and note not in unread]
+    remarks = [note for note in notes if note.startswith(NOTE_READ_ON_DEVICE)
+               or (note.endswith("could be read") and note not in unread)]
     sides = [note for note in notes if note.startswith(NOTE_NAME_DIFFERS)]
     entry = checklist.cards.get(key)
     names = _names_read(row)
@@ -373,8 +481,16 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
                       if card is not None and card is not entry), None)
         if agreed is not None and other is not None:
             problem = (f"the two sides name two cards of the set (#{entry['card_number']} {entry['player']} and "
-                       f"#{other['card_number']} {other['player']}): the card may be one that lists others")
+                       f"#{other['card_number']} {other['player']}): the card may be one that lists others, or the "
+                       "front and the back are of two cards")
             return found | {"card_code": "", "identify_note": "; ".join([problem, *sides, *remarks])}
+        if agreed is not None and (_shows_manager(row, apart) or any(
+                checklist.knows(name) and not identify.is_team_card(name) for name in apart)):
+            return found | {"card_code": "", "identify_note": "; ".join([*sides, *remarks])}
+    if (misread := _digit_off(row, names, entry, cards)) is not None:
+        problem = (f"the set has {entry['player']} as #{entry['card_number']} and {misread['player']} as "
+                   f"#{misread['card_number']}: the number or the name was misread")
+        return found | {"card_code": "", "identify_note": "; ".join([problem, *sides, *remarks])}
     if agreed is None and (not names or NO_PLAYER_WORDS & set(identify._words(entry["player"]))):
         agreed = listed[0]
     team = identify._words(row.get("team") or "")
@@ -419,7 +535,8 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
     such a card gets no code, or the code of a set that there is none of. The stack that it went
     through the scanner with says which set it is of. That is only taken when the list of that
     set agrees with what was read (see ``check_identity``): a card of another set that strayed
-    into the stack keeps what was read of it.
+    into the stack keeps what was read of it. One of which the year and the maker were read is
+    only of the stack's set when that has this very player under its number.
     """
     now = row | result
     if of_load is None or not now.get("card_number") or (now.get("card_code")
@@ -427,7 +544,12 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
         return result
     year, brand = of_load
     placed = check_identity(row | {"year": year, "brand": brand}, checklist)
-    return {"year": year, "brand": brand} | placed if placed.get("card_code") else result
+    if not placed.get("card_code"):
+        return result
+    if row.get("year") and _listed_maker(row, checklist) and not any(identify._nearly_equal(
+            *("".join(identify._words(one)) for one in (name, placed["player"]))) for name in _names_read(row)):
+        return result
+    return {"year": year, "brand": brand} | placed
 
 
 def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None, *,

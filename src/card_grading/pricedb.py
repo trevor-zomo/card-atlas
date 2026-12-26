@@ -23,6 +23,7 @@ import contextlib
 import csv
 import datetime
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -699,6 +700,10 @@ class SqliteChecklist(_SqliteView):
     def numbered(self) -> _LazyMap:
         return _LazyMap(self._get_numbered)
 
+    def knows(self, name: str) -> bool:
+        """Whether any set has a card under this very name."""
+        return self._has_db and bool(self._query("SELECT 1 AS found FROM checklist WHERE player = ? LIMIT 1", (name,)))
+
     def _get_set(self, set_key: tuple[str, str]) -> list[dict] | None:
         if not self._has_db:
             return None
@@ -846,7 +851,7 @@ def _open_csv_source(source: str | Path) -> tuple[io.TextIOBase, str]:
             response = urllib.request.urlopen(request, timeout=CSV_DOWNLOAD_TIMEOUT_SECONDS)
             raw = response.read()
             response.close()
-        except (urllib.error.URLError, OSError) as error:
+        except (OSError, http.client.HTTPException) as error:
             raise PriceDbError(f"Could not download CSV ({_redact_url(str(error))})") from error
         try:
             decoded = raw.decode("utf-8-sig")
@@ -1191,7 +1196,7 @@ def fetch_product(query: str, token: str) -> dict | None:
         raise PriceDbError(
             _redact_url(f"The PriceCharting API answered with HTTP {error.code} {message}".strip(), token)
         ) from None
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         raise PriceDbError(
             _redact_url(f"The PriceCharting API could not be reached ({error})", token)
         ) from None

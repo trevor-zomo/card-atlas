@@ -196,3 +196,54 @@ def test_a_card_that_lists_other_cards_is_not_the_player_of_the_line_that_was_re
     assert checked(read("306", "EARL WEAVER", team="Orioles", player_position="Manager"))["card_code"] == (
         "1981-FLEER-306-WEAVER")
     assert checked(read("104", "BILL MADLOCK", team="Cubs"))["card_code"] == "1981-FLEER-104-MADLOCK"
+
+
+def test_the_front_of_one_card_with_the_back_of_another_is_no_card_of_either(tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    capture.write_catalogue(library / "cards.csv", list(read("1", "X")), [read("1", "X")])
+    sets.add_set(library, "1973", "Topps", ["Roberto Clemente #50|9.00||", "Chicago Cubs #464|1.00||"])
+    sets.add_set(library, "1975", "Topps", [
+        "Dan Driessen #133|1.00||", "Ron Hodges #134|1.00||", "Bobby Bonds #55|1.00||", "Don Baylor #204|1.00||",
+        "George Brett #228|67.76||", "Barry Foote #229|1.00||", "Checklist 1-132 #126|1.00||",
+        "Checklist 133-264 #257|1.00||"])
+    checklist = sets.load_checklist(library)
+
+    def checked(number, front, back, position="", note=""):
+        row = read(number, max(front, back, key=len), "; ".join(filter(None, [differs(front, back), note])),
+                   year="1975", brand="TOPPS", player_position=position)
+        return row | sets.check_identity(row, checklist)
+
+    # the backs of a stack in number order slipped by one: the checklist that holds both numbers is not the card
+    for front, number, back in (("GEORGE BRETT", "229", "BARRY FOOTE"), ("DAN DRIESSEN", "134", "RON HODGES")):
+        for position in ("Third Base", ""):
+            pair = checked(number, front, back, position)
+            assert pair["card_code"] == "" and differs(front, back) in pair["identify_note"], (front, position)
+    # ... nor in a stack that is in no order: the front of a player's card names a position
+    assert checked("228", "DON BAYLOR", "GEORGE BRETT", "Outfield")["card_code"] == ""
+    # a checklist reads as the first lines of its two halves. Its list may name positions
+    for position in ("", "1st Base"):
+        assert checked("204", "DAN DRIESSEN", "DON BAYLOR", position)["player"] == "CHECKLIST 133-264"
+
+    # the front of a card of another set, whose player the lists know: the back does not settle whose card it is
+    note = "no team could be read"
+    pair = checked("228", "ROBERTO CLEMENTE", "GEORGE BRETT", "Outfield", note)
+    assert (pair["card_code"], pair["identify_note"]) == (
+        "", differs("ROBERTO CLEMENTE", "GEORGE BRETT") + "; " + note)
+    # a name that nobody has was misread, and the name of a team is that of the player's club
+    for front in ("GEORGIE BRENT", "CHICAGO CUBS"):
+        assert checked("228", front, "GEORGE BRETT")["card_code"] == "1975-TOPPS-228-BRETT"
+
+    # a team's own card lies in that stack: its back is with a player's front, its front (which names the team, or
+    # its manager) with the back of the next card
+    sets.add_set(library, "1975", "Topps", ["Ron Reed #81|1.00||", "Kansas City Royals #72|1.00||",
+                                            "Charlie Hough #71|1.00||", "Hal McRae #268|1.00||"])
+    checklist = sets.load_checklist(library)
+    assert checked("72", "RON REED", "KANSAS CITY ROYALS", "Pitcher")["card_code"] == ""
+    assert checked("71", "KANSAS CITY ROYALS", "CHARLIE HOUGH")["card_code"] == ""
+    managed = read("71", "JACK MCKEON, MGR.", differs("JACK MCKEON, MGR.", "CHARLIE HOUGH"), team="Royals",
+                   year="1975", brand="TOPPS", player_position="Manager")
+    assert (managed | sets.check_identity(managed, checklist))["card_code"] == ""
+    # ... and this back lists a player of the team
+    assert checked("268", "KANSAS CITY ROYALS", "HAL MCRAE")["card_code"] == "1975-TOPPS-72-ROYALS"
+    assert checked("72", "JACK MCKEON", "KANSAS CITY ROYALS")["card_code"] == "1975-TOPPS-72-ROYALS"

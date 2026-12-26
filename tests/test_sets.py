@@ -322,3 +322,91 @@ def test_a_card_that_names_no_one_player_is_of_the_set_of_its_stack(tmp_path):
         for index in range(3)] + [of_1971(576, "box03-0013", player="ADRIAN GARRETT") | unplaced]
     assert sets.load_sets(mixed, checklist) == {} and sets.check_rows(mixed, checklist) == 0
     assert (mixed[-1]["card_code"], mixed[-1]["brand"]) == ("", "TCG")
+
+
+def test_the_lists_of_the_other_sets_stay_when_a_file_has_spaces_in_its_first_line(tmp_path):
+    # typed by hand, or written by another tool: everything that reads these files takes "year, brand" as "year,brand"
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    checklist, guide = library / sets.CHECKLIST_FILE, library / prices.GUIDE_FILE
+    checklist.write_text(", ".join(sets.CHECKLIST_COLUMNS) + "\n1982,FLEER,1,DUSTY BAKER,a list,2026-11-12\n")
+    guide.write_text(", ".join(prices.GUIDE_COLUMNS) + "\n" + ",".join({
+        "year": "1982", "brand": "FLEER", "card_number": "1", "player": "DUSTY BAKER", "price_psa9": "9.00"}.get(
+        column, "") for column in prices.GUIDE_COLUMNS) + "\n")
+
+    sets.add_set(library, "1981", "Fleer", LIST)
+    for file in (checklist, guide):
+        assert [(row["brand"], row["card_number"], row["player"], row.get("price_psa9", "9.00"))
+                for row in read(file) if row["year"] == "1982"] == [("FLEER", "1", "DUSTY BAKER", "9.00")]
+        assert len(read(file)) == 13
+
+    # one of the two has no first line: neither is written
+    before = checklist.read_bytes()
+    guide.write_text("1982,FLEER,1,DUSTY BAKER,,,9.00,,,\n1982,FLEER,2,CECIL COOPER,,,9.00,,,\n")
+    with pytest.raises(sets.SetError, match="no column year, brand, card_number"):
+        sets.add_set(library, "1983", "Fleer", LIST)
+    assert checklist.read_bytes() == before and "DUSTY BAKER" in guide.read_text()
+
+
+def test_a_card_that_was_read_in_full_is_not_taken_for_a_card_of_another_set(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    for year, maker, *cards in (
+            ("1971", "Topps", "Dock Ellis #2", "Thurman Munson #5", "Claude Osteen #10", "Casey Cox #82",
+             "George Brett #228", "Nolan Ryan #513", "Mike Ryan #533", "Tom Bradley #588",
+             "1970 N.L. Playoffs Game 2 #200"),
+            ("1973", "Topps", "Roberto Clemente #50", "Hank Aaron #100"), ("1980", "O-Pee-Chee", "Don Baylor #228"),
+            ("1987", "Fleer", "Tom Seaver #45")):
+        sets.add_set(library, year, maker, [name + "|1.00||" for name in cards])
+    checklist = sets.load_checklist(library)
+
+    def was_read(year, maker, number, name, **more):
+        code = identify.card_code(year, maker, number, name)
+        return card(number, name) | {"year": year, "brand": maker, "card_code": code} | more
+
+    # the lists lack the set, and have the same player under the same number in another one: O-Pee-Chee
+    # printed the numbers and names of the Topps set, and the best players had the round numbers every year
+    for row in (was_read("1971", "OPEECHEE", "228", "GEORGE BRETT"), was_read("1969", "TOPPS", "100", "HANK AARON"),
+                was_read("1968", "TCG", "45", "TOM SEAVER")):       # T.C.G. is Topps, not Fleer
+        assert sets.check_identity(row, checklist) == {}
+    # older cards name the maker by its initials and print no year: the player and the number say which set it is
+    initials = was_read("", "TCG", "50", "ROBERTO CLEMENTE", identify_note="no year could be read")
+    assert (initials | sets.check_identity(initials, checklist))["card_code"] == "1973-TOPPS-50-CLEMENTE"
+
+    # such a card lies in a stack of another set, which has someone else under the number
+    stack = [was_read("1971", "TOPPS", number, name, card_id=f"box03-{number}", batch="box03") for number, name in (
+        ("2", "DOCK ELLIS"), ("5", "THURMAN MUNSON"), ("10", "CLAUDE OSTEEN"), ("82", "CASEY COX"),
+        ("588", "TOM BRADLEY"))]
+    strays = [was_read("1969", "TOPPS", "533", "NOLAN RYAN", card_id="box03-a", batch="box03"),
+              was_read("1967", "TOPPS", "200", "WILLIE MAYS", card_id="box03-b", batch="box03")]
+    before = [dict(row) for row in strays]
+    assert sets.check_rows([*stack, *strays], checklist) == 0 and strays == before
+    # ... and this one has the very player: the year on it was read wrongly
+    misread = was_read("1970", "TOPPS", "5", "THURMAN MUNSON", card_id="box03-c", batch="box03")
+    assert sets.check_rows([*stack, misread], checklist) == 1 and misread["card_code"] == "1971-TOPPS-5-MUNSON"
+
+
+def test_a_number_that_was_misread_by_a_digit_does_not_make_a_card_one_that_shows_no_player(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    sets.add_set(library, "1981", "Fleer", [
+        "Dale Murphy #243|4.00||", "Checklist 110-168 #643|1.00||", "Checklist 268-315 #647|1.00||",
+        "Rod Carew #268|2.00||", "Nolan Ryan #513|9.00||", "Mike Ryan #533|1.00||", "Mickey Lolich #133|1.00||",
+        "Checklist 133-263 #123|1.00||", "1980 Leaders: Don Baylor / Rod Carew #258|1.00||"])
+    checklist = sets.load_checklist(library)
+
+    def checked(number, player, **more):
+        row = card(number, player, **more)
+        return row | sets.check_identity(row, checklist)
+
+    # both sides name a player whom the set has under a number that is one digit off
+    wrong = checked("643", "DALE MURPHY")
+    assert (wrong["card_code"], wrong["identify_note"]) == ("", (
+        "the set has CHECKLIST 110-168 as #643 and DALE MURPHY as #243: the number or the name was misread"))
+    assert sets.check_identity(wrong, checklist).items() <= wrong.items()           # and the same the next time
+    # ... and the card that has that number shows another player of his name
+    assert checked("533", "NOLAN RYAN")["card_code"] == ""
+    assert checked("533", "MIKE RYAN")["card_code"] == "1981-FLEER-533-RYAN"
+
+    # what is read on a card that shows no one player is one of its lines, or one of the players on it
+    assert checked("647", "ROD CAREW")["player"] == "CHECKLIST 268-315"
+    assert checked("258", "ROD CAREW")["player"] == "1980 LEADERS: DON BAYLOR / ROD CAREW"
+    assert checked("123", "MICKEY LOLICH")["player"] == "CHECKLIST 133-263"         # the first of its lines
+    assert checked("123", "MICKEY LOLICH", player_position="Pitcher")["card_code"] == ""   # his own card

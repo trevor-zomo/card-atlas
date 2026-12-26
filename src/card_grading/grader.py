@@ -6,6 +6,7 @@ Prepare scans locally with Pillow and NumPy and send them to Spark #2 over LAN.
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import math
@@ -67,7 +68,7 @@ def fetch_health(url: str = DEFAULT_GRADER_URL, timeout: float = 2.0) -> dict:
             data = json.load(response)
     except urllib.error.HTTPError as exc:
         raise GraderError(f"{health_url} returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise GraderError(f"{health_url}: {exc}") from exc
     if not isinstance(data, dict) or not data.get("ok"):
         raise GraderError(f"{health_url} did not report ok=true")
@@ -190,7 +191,7 @@ def grade_card_images(
         except Exception:
             pass
         raise GraderError(f"AI grader failed ({detail})") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise GraderError(f"Could not reach AI grader at {url}: {exc}") from exc
 
     if not isinstance(data, dict) or "grade" not in data or "expected_grade" not in data or "probs" not in data:

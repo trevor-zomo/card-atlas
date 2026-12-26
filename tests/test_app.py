@@ -79,6 +79,9 @@ def test_clean_field():
     assert app.clean_field("value", "$1,234.5") == "1234.50"
     assert app.clean_field("own_grade", "08") == "8"
     assert app.clean_field("player", "  nolan   ryan ") == "NOLAN RYAN"
+    for typed, number in (("#371", "371"), ("No. 371", "371"), ("no 371", "371"), ("98t", "98T"), ("NNO", "NNO"),
+                          ("No-1", "NO-1"), ("#", "#")):
+        assert app.clean_field("card_number", typed) == number
     assert app.clean_field("rarity", "") == ""
     for field, value in [("value", "a lot"), ("value", "-1"), ("own_grade", "11"), ("own_grade", "7.5"),
                          ("year", "81"), ("status", "fine"), ("status", ""), ("note", "x" * 500)]:
@@ -2660,6 +2663,8 @@ def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server,
     """On-device fallback reads save under the device name (never 'hand'), rotate, and keep hand edits."""
     from PIL import Image
 
+    from card_grading import sets
+
     # Unread card: device_read fills code fields, marks read_by='iPhone', and keeps optional caveat note
     card_id = "box01-0001"
     front_path = library / "images/box01/box01-0001_front.jpg"
@@ -2681,6 +2686,13 @@ def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server,
     assert updated["read_by"] == "iPhone"
     assert updated["unread"] is False
     assert updated["identify_note"] == "Read on iPhone (likely) — check before grading"
+    # ... which stays when the card is held against the lists, as the phone took it from them
+    (library / "checklist.csv").write_text(
+        "year,brand,card_number,player,source,as_of\n"
+        f"{updated['year']},{updated['brand']},{updated['card_number']},{updated['player']},a list,2026-11-12\n")
+    columns, rows = capture.read_catalogue(library / "cards.csv")
+    sets.check_rows(rows, sets.load_checklist(library))
+    assert {row["card_id"]: row for row in rows}[card_id]["identify_note"] == updated["identify_note"]
     assert Image.open(front_path).size == (orig_size[1], orig_size[0])
 
     # 'read_by': 'hand' from a device is downgraded to 'device' so VLM redo can still re-read it
