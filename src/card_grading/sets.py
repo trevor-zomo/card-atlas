@@ -620,7 +620,7 @@ def inventory(rows: list[dict], checklist: Checklist) -> list[dict]:
         of_set = found.setdefault(key[:2], {"year": row["year"], "brand": row["brand"].upper(), "numbers": {},
                                             "copies": 0, "value": 0.0, "unknown": []})
         of_set["copies"] += 1
-        of_set["value"] += prices._price(row, "value") or prices._price(row, "price_ungraded")
+        of_set["value"] += prices.raw_worth(row)
         if key[:2] in checklist.sets and key not in checklist.cards:
             of_set["unknown"].append(row["card_id"])
         else:

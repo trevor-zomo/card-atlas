@@ -52,6 +52,8 @@ card-grading-prices --library ./my_cards --import_csv ~/Downloads/price-guide.cs
 card-grading-prices --library ./my_cards --db_stats
 ```
 
+An import or fetch replaces the prices of the cards it names and leaves the other cards of the set alone, so a partial file is safe. After a later edit of `price_guide.csv`, a card takes its prices from whichever source has the later `as_of` date (`price_guide.csv` on a tie).
+
 ---
 
 ## Vision Identification (VLM Reader)
@@ -203,7 +205,7 @@ card-grading-prices --library ./my_cards --db_stats
 - **Outlier protection:** If a card's PSA 9 price exceeds **10×** the set's typical PSA 9-to-raw multiple, neither the PSA 9 nor PSA 10 quote is applied to the card (preventing one freak sale from distorting grading advice; the price note explains the exclusion).
 - **Expected gain & price coverage:** Expected gain and profit chance use identical prices per grade outcome; missing graded prices fall back to the nearest lower grade, then raw value (grades below 6 also use raw value). When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.
 - **Grading verdict (`prices.py` & `condition.py`):**
-  - **Worth grading:** Price at the judged grade (at most PSA 9, or PSA 8 for pre-1980 cards, lowered by `scan_grade`), minus ungraded value and `fee`, is at least `min_gain`.
+  - **Worth grading:** Price at the judged grade (your own grade, else the AI estimate, else the scan ceiling, which counts as PSA 9 at most, or PSA 8 for pre-1980 cards), minus ungraded value and `fee`, is at least `min_gain`.
   - **Long shot (*Pays only in a top grade*):** Only clears `min_gain` at a grade higher than the judged grade.
   - **Set aside:** Flags cards to pull from storage based on raw value (`>= keep_value`), grading profit, a valuable variation, or watchlist membership.
 

@@ -119,6 +119,19 @@ def test_a_misread_card_number_does_not_get_another_cards_prices(tmp_path):
 def test_amounts_are_read_as_they_are_meant():
     assert [prices._amount(text) for text in ("$1,250", "12,50", "19", "inf", "nan", "about 5", "-3", "")] \
         == ["1250.00", "12.50", "19.00", "", "", "", "", ""]
+    assert [prices._amount(text) for text in ("1.234,50", "1.234.567,8", "1,234.50", "1.23")] \
+        == ["1234.50", "1234567.80", "1234.50", "1.23"]
+
+
+def test_an_own_value_of_nothing_counts():
+    row = {"price_ungraded": "20.00", "value": "0.00"}
+    assert prices.raw_worth(row) == 0 and prices.set_aside_reasons(row) == []
+    assert prices.raw_worth(row | {"value": ""}) == 20 and prices.raw_worth(row | {"value": "3"}) == 3
+
+
+def test_a_gain_of_exactly_the_target_is_enough():
+    row = {"year": "1990", "price_ungraded": "53.20", "price_psa9": "128.20", "price_psa10": "128.20"}
+    assert prices.grading_gain(row, 25.0) == prices.long_shot_gain(row, 25.0) == 50.0
 
 
 def test_backup_copies_what_is_new(tmp_path):

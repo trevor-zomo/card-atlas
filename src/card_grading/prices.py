@@ -256,6 +256,11 @@ def centring_grade(row: dict) -> int | None:
     return next((grade for grade, limit in CENTRING_LIMITS.items() if worst <= limit), LOWEST_CENTRING_GRADE)
 
 
+def raw_worth(row: dict) -> float:
+    """What a card is worth as it is: the value that you gave it, which may be nothing, else its ungraded price."""
+    return _price(row, "value" if _amount(row.get("value") or "") else "price_ungraded")
+
+
 def max_judged_grade(row: dict) -> int:
     """The highest grade that a card of its year is judged by (see ``MAX_JUDGED_GRADE``)."""
     year = (row.get("year") or "").strip()
@@ -371,7 +376,7 @@ def grading_gain(row: dict, fee: float) -> float | None:
     ungraded, so its gain is too high by what it sells for as it is.
     """
     judged = judged_grade(row)
-    return None if judged is None else judged[1] - _price(row, "price_ungraded") - fee
+    return None if judged is None else round(judged[1] - _price(row, "price_ungraded") - fee, 2)
 
 
 def grading_note(row: dict) -> str:
@@ -404,7 +409,7 @@ def long_shot_gain(row: dict, fee: float) -> float | None:
     reach it, and few do.
     """
     shot = long_shot(row)
-    return None if shot is None else shot[1] - _price(row, "price_ungraded") - fee
+    return None if shot is None else round(shot[1] - _price(row, "price_ungraded") - fee, 2)
 
 
 def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep_value: float = 5.0) -> list[str]:
@@ -418,7 +423,7 @@ def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep
     What a card would earn as a PSA 10 is no reason: that is a long shot for any card.
     """
     reasons = []
-    worth = _price(row, "value") or _price(row, "price_ungraded")
+    worth = raw_worth(row)
     if worth >= keep_value > 0:
         reasons.append(f"sells for about ${worth:,.0f} as it is")
     gain = grading_gain(row, fee)

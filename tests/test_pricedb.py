@@ -296,6 +296,102 @@ def test_editing_price_guide_csv_preserves_sportscardspro_rows_for_same_set(tmp_
     assert row["price_psa8"] == "450.00"
 
 
+def write_lists(library, *lines):
+    """price_guide.csv and checklist.csv of 1971 Topps; a line is (number, player, ungraded, PSA 8, as_of)."""
+    (library / pricedb.GUIDE_FILE).write_text(",".join(pricedb.GUIDE_COLUMNS) + "\n" + "".join(
+        f"1971,TOPPS,{number},{player},{ungraded},,,{psa8},,,list,{as_of}\n"
+        for number, player, ungraded, psa8, as_of in lines))
+    (library / pricedb.CHECKLIST_FILE).write_text(",".join(pricedb.CHECKLIST_COLUMNS) + "\n" + "".join(
+        f"1971,TOPPS,{number},{player},list,{as_of}\n" for number, player, _, _, as_of in lines))
+
+
+def test_a_number_has_the_lines_of_the_newer_list_only(tmp_path):
+    def munson():
+        with pricedb.SqliteGuide(tmp_path) as guide:
+            lines = guide.cards[("1971", "topps", "5")]
+        row = {"year": "1971", "brand": "TOPPS", "card_number": "5", "player": "THURMAN MUNSON", "card_code": "x"}
+        prices.price_row(row, tmp_path)
+        return [line["price_ungraded"] for line in lines], row["price_psa8"], row["price_note"]
+
+    write_lists(tmp_path, (1, "CHAMPIONS", 5, 40, "2026-01-10"), (5, "THURMAN MUNSON", 10, 150, "2026-01-10"))
+    assert munson() == (["10"], "150.00", "")
+    fresh = tmp_path / "scp.csv"
+    fresh.write_text("console-name,product-name,loose-price,new-price\n"
+                     "Baseball Cards 1971 Topps,Thurman Munson #5,$30.00,$450.00\n")
+    pricedb.import_pricecharting_csv(tmp_path, fresh, as_of="2026-06-01")
+
+    # another card's line is edited: the file's old line of #5 comes back with it, and must not count again
+    write_lists(tmp_path, (1, "CHAMPIONS", 6, 40, "2026-01-10"), (5, "THURMAN MUNSON", 10, 150, "2026-01-10"))
+    assert munson() == (["30.00"], "450.00", "")
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        assert [line["price_ungraded"] for line in guide.cards[("1971", "topps", "1")]] == ["6"]
+    # ... and a line of the file that is as new as the import replaces it
+    write_lists(tmp_path, (1, "CHAMPIONS", 6, 40, "2026-01-10"), (5, "THURMAN MUNSON", 35, 500, "2026-06-01"))
+    assert munson() == (["35"], "500.00", "")
+    # two printings that one list has under a number both stay
+    write_lists(tmp_path, (5, "THURMAN MUNSON", 35, 500, "2026-06-01"),
+                (5, "THURMAN MUNSON (ERROR)", 80, "", "2026-06-01"))
+    assert munson()[0] == ["35", "80"]
+
+
+def test_an_import_with_a_part_of_a_set_leaves_its_other_cards_alone(tmp_path):
+    players = ["AARON", "BENCH", "CAREW", "DENT", "EVANS", "FISK", "GIBSON", "HUNTER"]
+    library = make_library(tmp_path, [
+        {"card_id": f"box01-{n:04}", "batch": "box01", "position": str(n), "year": "1971", "brand": "TOPPS",
+         "card_number": str(n), "player": f"JIM {name}", "card_code": f"1971-TOPPS-{n}-{name}"}
+        for n, name in enumerate(players, 1)])
+    write_lists(library, *((n, f"JIM {name}", n, 100, "2026-01-10") for n, name in enumerate(players, 1)))
+    cut_off = tmp_path / "scp.csv"
+    cut_off.write_text("console-name,product-name,loose-price,new-price\n" + "".join(
+        f"Baseball Cards 1971 Topps,Jim {name.title()} #{n},$9.00,$90.00\n" for n, name in enumerate(players[:3], 1)))
+    pricedb.import_pricecharting_csv(library, cut_off)
+
+    rows = catalogue(library)
+    sets.check_rows(rows, sets.load_checklist(library))
+    assert [row["card_code"] for row in rows] == [f"1971-TOPPS-{n}-{name}" for n, name in enumerate(players, 1)]
+    assert prices.price_library(library) == (8, 8)
+    assert [row["price_ungraded"] for row in catalogue(library)] == [
+        "9.00", "9.00", "9.00", "4.00", "5.00", "6.00", "7.00", "8.00"]
+
+
+def test_prices_of_the_api_pass_the_checks_of_the_guide(tmp_path):
+    card = {"batch": "box01", "year": "1984", "brand": "TOPPS", "card_number": "8", "card_code": "x"}
+    library = make_library(tmp_path, [
+        card | {"card_id": "misread", "player": "JOE ORSULAK"}, card | {"card_id": "right", "player": "DON MATTINGLY"}])
+    # a set where a 9 sells for 8 times what the card sells for ungraded
+    (library / pricedb.GUIDE_FILE).write_text(",".join(pricedb.GUIDE_COLUMNS) + "\n" + "".join(
+        f"1984,TOPPS,{n},PLAYER,1,,,,8,,list,2026-01-10\n" for n in range(100, 140)))
+
+    def look_up(console, **amounts):
+        product = {"status": "success", "console-name": console, "product-name": "Don Mattingly #8 [RC]", **amounts}
+        result = pricedb.sync_from_api(library, token="t", redo=True, fetch=lambda *_: product, pause=0)
+        return result, {row["card_id"]: row for row in catalogue(library)}
+
+    # a parallel set shares the numbers and the players
+    result, rows = look_up("Baseball Cards 1984 Topps Tiffany", **{"loose-price": 12500, "graded-price": 55000})
+    assert result == (1, 0) and not rows["right"].get("price_ungraded")
+
+    result, rows = look_up("Baseball Cards 1984 Topps", **{"loose-price": 1500, "graded-price": 6000})
+    assert result == (1, 1)
+    assert (rows["right"]["price_ungraded"], rows["right"]["price_psa9"]) == ("15.00", "60.00")
+    assert not rows["misread"]["price_ungraded"] and not rows["misread"]["price_product"]
+
+    # one freak sale of a 9 is no price of the set
+    _, rows = look_up("Baseball Cards 1984 Topps", **{"loose-price": 100, "graded-price": 40000, "psa-10-price": 90000})
+    assert rows["right"]["price_ungraded"] == "1.00"
+    assert rows["right"]["price_psa9"] == rows["right"]["price_psa10"] == ""
+    assert "$400.00 is left out" in rows["right"]["price_note"]
+
+
+def test_the_api_finds_a_traded_card_by_its_number():
+    bonds = {"year": "1986", "brand": "TOPPS", "card_number": "11T", "player": "BARRY BONDS"}
+    product = {"product-name": "Barry Bonds #11T"}
+    assert pricedb.is_api_match(bonds, product | {"console-name": "Baseball Cards 1986 Topps Traded"})
+    assert not pricedb.is_api_match(bonds, product | {"console-name": "Baseball Cards 1986 Topps Traded Tiffany"})
+    assert not pricedb.is_api_match(bonds | {"card_number": "11"}, {
+        "product-name": "Barry Bonds #11", "console-name": "Baseball Cards 1986 Topps Traded"})
+
+
 def test_legacy_db_schema_migrates_idempotently_and_maps_mid_grades(tmp_path):
     # Create a legacy prices.db without price_psa6 / price_psa7 columns and seed existing data
     library = make_library(tmp_path, [

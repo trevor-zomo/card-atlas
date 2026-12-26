@@ -75,7 +75,7 @@ def money(amount: float | None) -> str:
 
 def worth(row: dict) -> float:
     """What a card is worth as it is: the value that you gave it, else what it sells for ungraded."""
-    return prices._price(row, "value") or prices._price(row, "price_ungraded")
+    return prices.raw_worth(row)
 
 
 def needs_look(row: dict) -> bool:
@@ -251,13 +251,10 @@ def clean_field(field: str, value: object) -> str:
             raise ApiError(f"own grade: a whole number from {GRADES[0]} to {GRADES[-1]}")
         return str(int(text))
     if field == "value" or field in prices.PRICE_FIELDS:
-        try:
-            amount = float(text.replace(",", "").lstrip("$"))
-        except ValueError:
-            amount = -1
-        if not 0 <= amount < 1e9:
+        amount = prices._amount(text)   # as the price guide's: "12,50" is 12.50, and "1,250" is 1250.00
+        if not amount:
             raise ApiError(f"{field.replace('_', ' ')}: an amount such as 12.50")
-        return f"{amount:.2f}"
+        return amount
     if field == "year" and not re.fullmatch(r"(18|19|20)\d\d", text):
         raise ApiError("year: four digits, such as 1981")
     if field == "status" and text not in (capture.STATUS_OK, capture.STATUS_REVIEW):

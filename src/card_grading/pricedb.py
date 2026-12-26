@@ -175,8 +175,8 @@ def card_key(row: dict) -> tuple[str, str, str]:
 def parse_amount(text: str, allow_zero: bool = True) -> str:
     """Format a dollar amount as ``12.50``, or empty when blank/invalid."""
     text = text.strip().lstrip("$").strip()
-    if re.fullmatch(r"\d+,\d{1,2}", text):   # decimal comma
-        text = text.replace(",", ".")
+    if re.fullmatch(r"(\d+|\d{1,3}(\.\d{3})+),\d{1,2}", text):   # decimal comma: 12,50 and 1.234,50
+        text = text.replace(".", "").replace(",", ".")
     try:
         amount = float(text.replace(",", ""))
     except ValueError:
@@ -319,6 +319,26 @@ def _connect(library: Path, check_same_thread: bool = True) -> sqlite3.Connectio
     return conn
 
 
+def _keep_newest_lines(conn: sqlite3.Connection) -> None:
+    """Leave every card number the lines of one list: of ``price_guide.csv``, or of what was imported or fetched.
+
+    An edit of ``price_guide.csv`` brings all of its lines of that set back, also those that an import has
+    replaced. A number with both would pass for a card with variations and get the cheaper, older prices.
+    The lines with the later ``as_of`` stay, and those of ``price_guide.csv`` when both are of one day.
+    """
+    conn.execute(
+        """WITH both AS (
+               SELECT year, brand_key, number_key,
+                      MAX(CASE WHEN origin = 'csv' THEN as_of END) AS listed,
+                      MAX(CASE WHEN origin != 'csv' THEN as_of END) AS imported
+               FROM guide GROUP BY year, brand_key, number_key
+               HAVING listed IS NOT NULL AND imported IS NOT NULL)
+           DELETE FROM guide WHERE id IN (
+               SELECT id FROM both JOIN guide USING (year, brand_key, number_key)
+               WHERE (origin = 'csv') = (listed < imported))"""
+    )
+
+
 @contextlib.contextmanager
 def _price_transaction(conn: sqlite3.Connection):
     """Version the guide and checklist in the same transaction as their edits."""
@@ -326,6 +346,7 @@ def _price_transaction(conn: sqlite3.Connection):
         before = conn.total_changes
         yield
         if conn.total_changes != before:
+            _keep_newest_lines(conn)
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('revision', lower(hex(randomblob(16))))")
 
 
@@ -885,7 +906,8 @@ def import_pricecharting_csv(
 
     Populates both the ``guide`` table (ungraded, PSA 6, PSA 7, PSA 8, PSA 9, PSA 10) and the ``checklist``
     table for every imported set, replacing existing entries for those sets while keeping
-    other sets untouched.
+    other sets untouched. A card of those sets that the file does not name keeps its entries: the file may
+    have been cut off or filtered, and may lack a card that ``checklist.csv`` has.
     """
     stream, default_label = _open_csv_source(source)
     as_of = as_of or datetime.date.today().isoformat()
@@ -1039,7 +1061,6 @@ def import_pricecharting_csv(
                         )
                     }
 
-                    conn.execute("DELETE FROM checklist WHERE year = ? AND brand_key = ?", (set_year, brand_key))
                     checklist_batch = [
                         (
                             set_year,
@@ -1061,7 +1082,8 @@ def import_pricecharting_csv(
                     )
                     checklist_inserted += len(checklist_batch)
 
-                    conn.execute("DELETE FROM guide WHERE year = ? AND brand_key = ?", (set_year, brand_key))
+                    conn.executemany("DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
+                                     [line[:3] for line in checklist_batch])
                     guide_batch = []
                     for entry in sets_guide.get(set_key, []):
                         num_key = entry["card_number"].strip().lstrip("#").lower()
@@ -1160,6 +1182,12 @@ def is_api_match(row: dict, product: dict) -> bool:
     year = (row.get("year") or "").strip()
     brand_words = [w.lower() for w in _words(row.get("brand") or "")]
     if not year or year not in set_words or not brand_words or not all(w in set_words for w in brand_words):
+        return False
+    # A parallel set has the plain set's numbers and players at other prices: 1984 Topps Tiffany is not 1984 Topps
+    named = {year, *brand_words, "baseball", "card", "cards", "mini", *_OTHER_CATEGORIES}
+    if re.search("[A-Za-z]", row.get("card_number") or ""):   # 11T and U-5 are of the Traded and Update sets only
+        named |= {"traded", "update"}
+    if set(set_words) - named:
         return False
     # Prevent standard cards from matching Mini sets (and vice versa)
     wants_mini = "mini" in brand_words or (row.get("card_size") or "").strip().lower() == "mini"
@@ -1283,6 +1311,21 @@ def _upsert_api_entry(library: Path, row: dict, product: dict, amounts: dict[str
                     )
 
 
+def _leave_out_freak_sale(library: Path, set_key: tuple[str, str], amounts: dict[str, str]) -> str:
+    """Hold a price that was fetched to the rule of the guide's own (see ``MAX_GRADE9_FACTOR``); the note, or empty."""
+    ungraded, grade9 = (float(amounts[col] or 0) for col in ("price_ungraded", "price_psa9"))
+    if not ungraded or not grade9:
+        return ""
+    with SqliteGuide(library) as guide:
+        usual = guide.grade9_multiple(set_key)
+    if not usual or grade9 / ungraded <= MAX_GRADE9_FACTOR * usual:
+        return ""
+    amounts["price_psa9"] = amounts["price_psa10"] = ""
+    return (f"the grade 9 price of ${grade9:,.2f} is left out, and any PSA 10 price with it: it is "
+            f"{grade9 / ungraded:,.0f} times the ungraded price (${ungraded:,.2f}), where a card of this set sells "
+            f"for {usual:,.0f} times in the middle")
+
+
 def sync_from_api(
     library: Path,
     token: str | None = None,
@@ -1335,7 +1378,7 @@ def sync_from_api(
         return 0, 0
 
     as_of = datetime.date.today().isoformat()
-    updates: dict[tuple[str, str, str], dict] = {}
+    updates: dict[tuple[str, str, str], tuple[dict, dict]] = {}
     looked_up = 0
     found = 0
     failure: Exception | None = None
@@ -1349,8 +1392,9 @@ def sync_from_api(
             for row in current:
                 if row.get("price_product") == BY_HAND and not redo:
                     continue
-                patch = updates.get(card_key(row))
-                if patch:
+                product, patch = updates.get(card_key(row), ({}, {}))
+                # a misread number puts another player's card under the same key
+                if patch and is_api_match(row, product):
                     row.update(patch)
                     changed = True
             if changed:
@@ -1371,17 +1415,17 @@ def sync_from_api(
                 failure = error
                 break
             looked_up += 1
-            if product is not None and is_api_match(sample, product):
+            match = next((row for row in group if product is not None and is_api_match(row, product)), None)
+            if match is not None:
                 amounts = extract_api_prices(product)
                 if any(amounts.values()):
                     found += 1
-                    _upsert_api_entry(library, sample, product, amounts, as_of)
+                    _upsert_api_entry(library, match, product, amounts, as_of)
                     label = f"PriceCharting API: {product.get('console-name', '')} — {product.get('product-name', '')}"
-                    updates[key] = {
-                        **{col: amounts[col] if redo else (amounts[col] or sample.get(col, ""))
-                           for col in PRICE_FIELDS},
+                    patch = {col: amounts[col] or ("" if redo else match.get(col, "")) for col in PRICE_FIELDS}
+                    updates[key] = product, patch | {
+                        "price_note": _leave_out_freak_sale(library, key[:2], patch),
                         "price_product": label.strip(" —"),
-                        "price_note": "",
                         "priced_at": as_of,
                     }
                     say(

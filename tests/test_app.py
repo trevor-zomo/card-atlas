@@ -77,6 +77,7 @@ def wait_for_job(server, lane=None):
 
 def test_clean_field():
     assert app.clean_field("value", "$1,234.5") == "1234.50"
+    assert app.clean_field("price_psa8", "175,00") == "175.00"   # all that many a phone's keypad offers
     assert app.clean_field("own_grade", "08") == "8"
     assert app.clean_field("player", "  nolan   ryan ") == "NOLAN RYAN"
     for typed, number in (("#371", "371"), ("No. 371", "371"), ("no 371", "371"), ("98t", "98T"), ("NNO", "NNO"),
