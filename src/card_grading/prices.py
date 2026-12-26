@@ -559,6 +559,8 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"  {item['year']} {item['brand'].title():<20s}  guide: {item['guide_rows']:4d}  "
                       f"PSA 8: {item['psa8_rows']:4d}  checklist: {item['checklist_rows']:4d}")
             return
+        if args.import_csv and not catalogue_exists(args.library):
+            return   # the lists of a new library: there is no card yet to look up
         if args.api:
             looked_up, found = pricedb.sync_from_api(
                 args.library, token=args.token, only_missing=not args.all_cards, redo=args.redo, say=print)
@@ -566,7 +568,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             looked_up, found = price_library(args.library, redo=args.redo, say=print)
             print(f"{looked_up} card(s) looked up, {found} in the price guide")
-    except (PriceError, pricedb.PriceDbError) as error:
+    except (PriceError, pricedb.PriceDbError, OSError) as error:
         raise SystemExit(str(error)) from error
 
     _, rows = read_catalogue(args.library / CATALOGUE_FILE)

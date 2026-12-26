@@ -30,7 +30,7 @@ A brand-new library starts without set checklists or prices. You can still scan,
 
 ### Option A: Add a Set from a Plain-Text List (`card-grading-sets --add`)
 
-Create a UTF-8 text file with one card (or variation) per line using pipe-delimited prices (`ungraded|psa9|psa10`, leaving unknown prices blank):
+Create a UTF-8 text file with one card (or variation) per line using pipe-delimited prices (`ungraded|psa9|psa10`, leaving unknown prices blank). A PSA 10 price is left out when there is no PSA 9 price beside it, or when it is more than 25 times that price:
 
 ```text
 Reggie Jackson #650|1.86|31.00|166.71
@@ -75,7 +75,7 @@ card-grading-identify --library ./my_cards --url http://localhost:8001,http://lo
 - **Checklist cross-checking:** Reconciles OCR spellings against `checklist.csv` / `prices.db`, separates team/checklist cards, and routes `mini`-sized scans to `<MAKER> MINI` sets.
 - **Stack-context disambiguation:** Older cards often omit the year or abbreviate the maker (e.g., `T.C.G.`), and team/rookie/leader/checklist cards lack a single player name. When at least 4 in 5 identified cards in the same feeder load belong to one set, CardAtlas checks that set's checklist for the matching card number if it agrees with what was read.
 - **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections.
-- **What the lists cannot settle stays with you:** A card whose front and back name two different players, or whose number is one digit off that player's own card, gets no identity until you have looked at it. A card of a set that the lists lack (1970s O-Pee-Chee, for example) keeps the year and maker that were read, even when a listed set has the same player under the same number.
+- **What the lists cannot settle stays with you:** A card whose front and back name two different players, or whose number is one digit off that player's own card, gets no identity until you have looked at it. A card of a set that the lists lack (1970s O-Pee-Chee, for example) keeps the year and maker that were read, even when a listed set has the same player under the same number. The set of a feeder load is only used when at least 5 of its cards were identified as cards of that set.
 - **Resilient server health checks:** Configure reader URL(s) and model name in **Tools → Model servers**. Before sending requests, CardAtlas probes `/v1/models` (2 s timeout). If offline, measuring and pricing still run, unread cards stay queued, and they are processed automatically when the server returns.
 
 ### Identify Cards Review Workspace
@@ -211,6 +211,7 @@ card-grading-prices --library ./my_cards --db_stats
   - **Worth grading:** Price at the judged grade (your own grade, else the AI estimate, else the scan ceiling, which counts as PSA 9 at most, or PSA 8 for pre-1980 cards), minus ungraded value and `fee`, is at least `min_gain`.
   - **Long shot (*Pays only in a top grade*):** Only clears `min_gain` at a grade higher than the judged grade.
   - **Set aside:** Flags cards to pull from storage based on raw value (`>= keep_value`), grading profit, a valuable variation, or watchlist membership.
+- **Small sets:** Outlier protection needs at least 30 cards of the set with both an ungraded and a PSA 9 price. In a set with fewer, check a PSA 9 price that looks too good yourself.
 
 ---
 
@@ -223,11 +224,11 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `fee` | `25` | Cost to grade one card ($) |
 | `min_gain` | `50` | Minimum net profit required to flag a card as worth grading ($) |
 | `keep_value` | `5` | Minimum raw value to flag a card as **Set aside** ($) |
-| `auto` | `true` | Automatically run background reading, set matching, pricing, and AI grading after scans (when `false`, new scans are only measured until **Run everything now**) |
+| `auto` | `true` | Automatically run background reading, set matching, pricing, and AI grading after scans (when `false`, new scans are only measured until **Run all steps**) |
 | `notify` | `true` | Send macOS desktop notifications when cards are flagged to set aside (ignored on headless servers) |
 | `reader_url` | CLI `--url` (`http://localhost:8001`) | VLM reader endpoint(s); comma-separated URLs share work |
 | `reader_model` | `card-reader` | Served model name for the VLM reader |
-| `grader_url` | CLI `--grader-url` | AI grader endpoint (ConvNeXt-V2 / ensemble returning PSA 1–10 probabilities) |
+| `grader_url` | CLI `--grader-url` (`http://192.168.4.213:8002`, the author's own) | AI grader endpoint (ConvNeXt-V2 / ensemble returning PSA 1–10 probabilities) |
 
 ---
 

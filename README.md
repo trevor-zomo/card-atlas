@@ -230,6 +230,7 @@ swift test --package-path apple --filter PhotoCaptureTests   # on macOS
 ## FAQ & Troubleshooting
 
 - **`pip install -e .` fails with `externally-managed-environment` (PEP 668):** Create and activate a virtual environment first (`python3 -m venv .venv && source .venv/bin/activate`).
+- **`pip install -e .` says that `setup.py` was not found:** This Python is too old (macOS comes with 3.9). Install Python 3.10 or newer and make the virtual environment with that one (`python3 --version` shows which it is).
 - **Why does the app mention a model server being offline or `192.168.4.213`?** The default CLI and `docker-compose.yml` point to the author's local VLM/grader endpoints. CardAtlas works completely offline without them—enter card details by hand, or disable **Automatically identify and grade cards** in **Add cards** / **Tools**.
 - **I deleted `cards.csv` to start over, but my cards came back:** `cards.db` (SQLite) is the primary catalogue and automatically mirrors to `cards.csv`. To reset a library completely, delete the whole library folder (or remove both `cards.db` and `cards.csv`).
 - **Can I edit `cards.csv` in a spreadsheet?** Yes. Save it as CSV in UTF-8 (commas, semicolons or tabs). The app reads the edit in and lists it in **Activity**, where it can be undone. Changes made in the app after the spreadsheet opened the file are replaced by the edit, so close the app first or undo from **Activity**.

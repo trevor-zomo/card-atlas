@@ -1511,7 +1511,7 @@ def main(argv: list[str] | None = None) -> None:
             rows = scan_into_library(args.library, args.batch, args.resolution, args.device, args.single_sided,
                                      args.driver_crop, tuple(args.scanimage_option),
                                      None if args.full_area else tuple(args.scan_area), args.flip)
-    except CaptureError as error:
+    except (CaptureError, OSError) as error:
         raise SystemExit(str(error)) from error
 
     if not rows:

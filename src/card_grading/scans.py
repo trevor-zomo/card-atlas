@@ -254,14 +254,21 @@ def main(argv: list[str] | None = None) -> None:
              else sorted(path for path in args.scans.iterdir() if path.suffix.lower() in SCAN_SUFFIXES))
     if not paths:
         raise SystemExit(f"No scans found in {args.scans}")
-    total = 0
+    total, unreadable = 0, []
     for path in paths:
-        saved, skipped = split_scan_file(path, args.output_dir)
+        try:
+            saved, skipped = split_scan_file(path, args.output_dir)
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            print(f"{path.name}: {error}")
+            unreadable.append(path.name)
+            continue
         total += saved
         note = (f" ({skipped} region(s) left out: not the shape or size of one card - "
                 f"are cards touching or cut off?)" if skipped else "")
         print(f"{path.name}: {saved} card(s){note}")
     print(f"{total} card image(s) saved to {args.output_dir}")
+    if unreadable:
+        raise SystemExit(f"{len(unreadable)} scan(s) could not be cut: {', '.join(unreadable)}")
 
 
 if __name__ == "__main__":

@@ -452,6 +452,8 @@ def main(argv: list[str] | None = None) -> None:
     except catalogue.CatalogueError as error:
         raise SystemExit(str(error)) from error
     except OSError as error:
+        if error.filename is not None:   # it is not about the port
+            raise SystemExit(f"The library has to be a folder that can be written to: {error}") from error
         raise SystemExit(f"Could not listen on {host}:{args.port} ({error}). Is the app already running? "
                          "Otherwise choose another --port.") from error
     address = f"http://{'localhost' if host in LOCAL_HOSTS else host}:{server.server_address[1]}"

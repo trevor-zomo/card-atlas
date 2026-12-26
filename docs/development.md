@@ -206,6 +206,8 @@ docker compose up -d --build
 | `PRICECHARTING_TOKEN` | *(empty)* | Optional PriceCharting API token for `card-grading-prices --api` |
 | `TZ` | `America/Los_Angeles` | Timezone used to stamp scan timestamps |
 
+Outside Docker, `CARD_GRADING_NO_CSV_SYNC=1` speeds up saving in a very large library: `cards.db` stays current, and the library's `cards.csv` falls behind it. A backup holds a current copy of both.
+
 ### Authentication & Session Cookies
 
 When `--token` or `CARD_GRADING_APP_TOKEN` is set:

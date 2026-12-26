@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         copied, total = back_up(args.library, args.to)
-    except BackupError as error:
+    except (BackupError, OSError, sqlite3.Error) as error:
         raise SystemExit(str(error)) from error
     print(f"{copied} of {total} file(s) copied to {args.to / args.library.resolve().name}")
 

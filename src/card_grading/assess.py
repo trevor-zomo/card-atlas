@@ -46,8 +46,10 @@ def centering_row(path: Path, cut_off: bool = False) -> dict:
             "centering_worst": f"{centering.worst:.0f}"}
 
 
-def assess(images_dir: Path, output: Path, pattern: str = "*") -> int:
-    """Write the centring assessment of every matching image in ``images_dir`` to ``output``. Returns count."""
+def assess(images_dir: Path, output: Path, pattern: str = "*") -> tuple[int, list[str]]:
+    """Write the centring assessment of every matching image in ``images_dir`` to ``output``.
+
+    Returns the number of images that were measured, and the names of those that could not be."""
     paths = find_images(images_dir, pattern)
     rows = [{"file": str(path.relative_to(images_dir))} | centering_row(path) for path in paths]
     columns = ["file"] + CENTERING_COLUMNS
@@ -56,7 +58,8 @@ def assess(images_dir: Path, output: Path, pattern: str = "*") -> int:
         writer = csv.DictWriter(f, fieldnames=columns, restval="")
         writer.writeheader()
         writer.writerows(rows)
-    return len(rows)
+    blank = [row["file"] for row in rows if len(row) == 1]
+    return len(rows) - len(blank), blank
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -68,8 +71,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if not args.images.is_dir():
         raise SystemExit(f"Not a folder: {args.images}")
-    count = assess(args.images, args.output, args.pattern)
+    count, blank = assess(args.images, args.output, args.pattern)
     print(f"{count} image(s) assessed, results in {args.output}")
+    if blank:
+        print(f"{len(blank)} without a result, as they cannot be read or show no plain border: {', '.join(blank)}")
 
 
 if __name__ == "__main__":

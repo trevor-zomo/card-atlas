@@ -173,6 +173,8 @@ def add_set(library: Path, year: str, brand: str, lines: list[str], source: str 
     as_of = as_of or datetime.date.today().isoformat()
     brand = brand.upper()
     of_this_set = prices._key({"year": year, "brand": brand})[:2]
+    if not re.match(r"\d{4}\b", year):
+        raise SetError(f"{year} is not a year: the year of the set comes first, and then its maker")
 
     # one line per card number; the names of a number that shows different players are all kept
     names: dict[str, list[str]] = {}
@@ -677,9 +679,13 @@ def main(argv: list[str] | None = None) -> None:
             print(f"{changed} card(s) of the library were put right or marked from the set's list; look the prices "
                   "up again (card-grading-prices)")
             return
+        if not args.library.is_dir():
+            raise SetError(f"Not a folder: {args.library}")
         _, rows = read_catalogue(args.library / CATALOGUE_FILE)
         sets = inventory(rows, load_checklist(args.library))
     except SetError as error:
+        raise SystemExit(str(error)) from error
+    except OSError as error:   # a library that cannot be read, for example
         raise SystemExit(str(error)) from error
 
     if args.missing:

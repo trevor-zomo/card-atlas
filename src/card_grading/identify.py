@@ -972,7 +972,7 @@ def main(argv: list[str] | None = None) -> None:
         rows, alerts = identify_library(args.library, args.url, args.model, args.batch, args.redo, args.workers,
                                         args.back_rotation, not args.keep_images,
                                         say=lambda line: print(line, flush=True))
-    except IdentifyError as error:
+    except (IdentifyError, OSError) as error:
         raise SystemExit(str(error)) from error
 
     if not rows:
