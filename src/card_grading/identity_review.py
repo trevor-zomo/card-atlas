@@ -504,21 +504,22 @@ def read_missing(app, options: dict) -> dict:
                     # A targeted second scan has its own comparison screen and stays out of inventory.
                     # The feeder's opposite edge can leave the new capture upside down.
                     # Turn only this scan, after checking it has not changed since the read.
-                    turned = False
-                    for side, angle in zip(("front", "back"), found.get(key, (0, 0)), strict=True):
-                        if angle and now.get(side + "_file"):
+                    angles = {side: angle for side, angle in zip(("front", "back"), found.get(key, (0, 0)), strict=True)
+                              if angle and now.get(side + "_file")}
+                    with activity.media(app.library, activity.image_paths([now], angles), keep=False):
+                        for side, angle in angles.items():
                             identify._turn_file(app.library, now[side + "_file"], angle)
-                            turned = True
-                    if turned:
-                        grader.clear_grade_from_row(now)
-                        measure_centering(app.library, [now], latest)
-                        with app._thumbnails_lock:
-                            app._thumbnails.clear()
-                    now.update(reading)
-                    now.update(sets.check_identity(now, sets.load_checklist(app.library)))
-                    if now.get("card_code"):
-                        prices.price_row(now, app.library)
-                    catalogue.commit_review(app.library, lambda db: None, (columns, latest))
+                        if angles:
+                            grader.clear_grade_from_row(now)
+                            measure_centering(app.library, [now], latest)
+                            with app._thumbnails_lock:
+                                app._thumbnails.clear()
+                        now.update(reading)
+                        now.update(sets.check_identity(now, sets.load_checklist(app.library)))
+                        if now.get("card_code"):
+                            prices.price_row(now, app.library)
+                        catalogue.commit_review(app.library, lambda db: db.execute("DELETE FROM image_recovery"),
+                                                (columns, latest))
                     rescan_center.join(app, job, only=key)
                     kept += 1
                 else:

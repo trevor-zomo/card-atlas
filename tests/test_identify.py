@@ -1,4 +1,5 @@
 import csv
+import json
 import urllib.error
 
 import pytest
@@ -6,7 +7,7 @@ from PIL import Image
 
 pytest.importorskip("cv2")
 
-from card_grading import assess, capture, identify  # noqa: E402
+from card_grading import assess, capture, catalogue, identify  # noqa: E402
 
 # the check itself: conftest.py stands in for it in every test
 REAL_CHECK_READER = identify.check_reader
@@ -116,6 +117,9 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     # the back is the wrong way up both as it is and upside down, so that pair takes a third question
     assert questions.count(identify.FRONT_UPRIGHT_PROMPT) == 12 and questions.count(identify.UPRIGHT_PROMPT) == 14
     assert questions.count(identify.FRONT_PROMPT) == questions.count(identify.BACK_PROMPT) == 2
+    # Activity does not list the reading, so the photos as they were before they were turned are not kept for it
+    for table in ("activity_images", "image_recovery"):
+        assert not catalogue.review_data(library, f"SELECT * FROM {table}")
 
     # cards that were identified are not read again, unless asked for
     questions.clear()
@@ -465,6 +469,107 @@ def test_partial_hand_entry_stays_in_review_and_its_scans_are_not_read(tmp_path,
     assert not identify.identify_library(library, redo=redo)[0]
     assert not questions
     assert read_catalogue(library)[0]["player"] == "TOM SEAVER"
+
+
+def photos(library):
+    return {row["card_id"]: [(library / row[side]).read_bytes() for side in ("front_file", "back_file")]
+            for row in read_catalogue(library)}
+
+
+def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_between(tmp_path, monkeypatch):
+    from card_grading import activity, app
+
+    library, _ = make_library(tmp_path)
+    fake_model(monkeypatch)
+    before = photos(library)
+    real, turned = identify._turn_file, []
+
+    with monkeypatch.context() as patch:
+        def ended(*_):
+            raise SystemExit
+
+        def turn(library, file, rotation):
+            if turned:   # the app is closed after the first photo was turned: nothing is tidied up any more
+                patch.setattr(activity, "recover", ended)
+                ended()
+            turned.append(file)
+            return real(library, file, rotation)
+
+        patch.setattr(identify, "_turn_file", turn)
+        with pytest.raises(SystemExit):
+            identify.identify_library(library, workers=1)
+    assert photos(library) != before and not any(row.get("card_code") for row in read_catalogue(library))
+
+    app.CardApp(library)                         # the app is opened again
+    assert photos(library) == before
+    assert not catalogue.review_data(library, "SELECT digest FROM activity_images")
+    identify.identify_library(library)
+    assert all(row["card_code"] for row in read_catalogue(library))
+    for row in read_catalogue(library):
+        with Image.open(library / row["back_file"]) as image:   # turned once: its white corner is at the top right
+            assert image.size == (1050, 750) and image.getpixel((1044, 5))[1] > 200
+
+
+def test_a_photo_that_the_owner_turned_while_it_was_read_is_left_as_it_is(tmp_path, monkeypatch):
+    from card_grading import app
+
+    library, _ = make_library(tmp_path, cards=1)
+    (row,) = read_catalogue(library)
+    with Image.open(library / row["front_file"]) as image:
+        image.rotate(180).save(library / row["front_file"], dpi=(300, 300))   # it was scanned upside down
+    fake_model(monkeypatch, upright_rotation=0)
+    ask, api = identify._ask, app.CardApp(library)
+
+    def ask_meanwhile(images, prompt, *rest):
+        if prompt == identify.FRONT_PROMPT:
+            api.rotate_card(row["card_id"], "front", 180)
+        return ask(images, prompt, *rest)
+
+    monkeypatch.setattr(identify, "_ask", ask_meanwhile)
+    identify.identify_library(library)
+    assert read_catalogue(library)[0]["card_code"]
+    with Image.open(library / row["front_file"]) as image:
+        assert image.getpixel((5, 5))[0] > 200   # turned once, not twice
+
+
+@pytest.mark.parametrize("trouble", ["an answer in prose", "an empty answer", "a photo that cannot be opened"])
+def test_reading_again_takes_nothing_away_when_nothing_can_be_read(tmp_path, monkeypatch, trouble):
+    library, _ = make_library(tmp_path)
+    fake_model(monkeypatch)
+    identify.identify_library(library)
+    before = read_catalogue(library)
+    assert all(row["card_code"] for row in before)
+    ask = identify._ask
+
+    def ask_again(images, prompt, *rest):
+        if prompt in (identify.FRONT_PROMPT, identify.BACK_PROMPT):
+            if trouble == "an answer in prose":
+                raise json.JSONDecodeError("Expecting value", "The card shows a catcher", 0)
+            return dict.fromkeys(("player", "team", "position", "card_number", "year", "brand"), "")
+        return ask(images, prompt, *rest)
+
+    if trouble == "a photo that cannot be opened":
+        for row in before:
+            (library / row["front_file"]).write_bytes(b"cut off")
+    else:
+        monkeypatch.setattr(identify, "_ask", ask_again)
+    seen = photos(library)
+    with pytest.raises(identify.IdentifyError, match=r"2 card\(s\) could not be read"):
+        identify.identify_library(library, redo=True)
+    assert read_catalogue(library) == before and photos(library) == seen
+
+
+@pytest.mark.parametrize("name", ["\u5c71\u672c \u7531\u4f38", "-"])
+def test_a_card_whose_name_gives_no_code_is_read_once_and_then_waits_for_you(tmp_path, monkeypatch, name):
+    library, _ = make_library(tmp_path, cards=1)
+    questions = fake_model(monkeypatch)
+    monkeypatch.setitem(FRONT, "player", name)
+    monkeypatch.setitem(BACK, "player", name)
+    identify.identify_library(library)
+    (row,) = read_catalogue(library)
+    assert not row["card_code"] and "enter it by hand" in row["identify_note"]
+    questions.clear()
+    assert identify.identify_library(library)[0] == [] and not questions
 
 
 def test_a_run_can_be_stopped_and_an_image_that_cannot_be_opened_is_the_cards_problem(tmp_path, monkeypatch):
