@@ -89,7 +89,7 @@ def view(app, rows, identities, checks, records, places):
 
 
 def _snapshot(app, rows):
-    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide)
+    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand)
     plan = _plan(rows, identities, repairs.queue(rows, identities), measurement_review.queue_records(app.library))
     session = _load(app.library)
     return session, plan, _progress(app, rows, session, plan)

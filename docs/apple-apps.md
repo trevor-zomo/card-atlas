@@ -32,7 +32,8 @@ open apple/build/CardAtlas.app
 
 ### Connecting & Adding Cards on Mac
 
-- **Server connection:** The Mac app defaults to connecting to a network server (such as a NAS). Open **Tools → Server** to enter a server address or select **This Mac** to run the embedded local Python engine.
+- **Server connection:** The Mac app defaults to connecting to a network server (such as a NAS). Open **Tools → Server** to enter a server address or select **This Mac** to run the embedded local Python engine. If a server that the app did not start already answers on that port, the panel says **Started outside the app**: the folder, access token, and Wi-Fi setting apply only after you stop that server and press **Restart the server**.
+- **Access tokens:** Each server keeps the token you entered for it. Connecting to another address never sends it along.
 - **Single photos:** Open **Add cards → Add from a card photo**, inspect the card in Card Show Mode, and select **Add to Library**. Dropping a single image never pulls in the rest of its folder.
 - **Folder imports:** Choose or drop one folder, verify the path and pairing order, and confirm. When sending a Mac folder to a remote server, update the server first—the Mac app transmits scanner files along with their pairing order so the server can detect skipped sides and apply calibrated physical dimensions when DPI is reliable.
 - **Rescans:** Opening photo or folder import from a prepared rescan keeps the chosen target physical copy attached.

@@ -150,7 +150,7 @@ def update(app, options):
             raise ApiError("Choose a review action.")
         cid = _safe_card_id(options.get("card_id"))
         focus = [r for r in rows if r["card_id"] == cid]
-        identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide)
+        identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide_at_hand)
         checks = repairs.queue(focus, identities)
         current = next(_issues(library, focus, identities, checks, measurement_review.queue_records(library)), None)
         if not current or current[0]["version"] != options.get("version") or current[0]["later"] == (action == "later"):

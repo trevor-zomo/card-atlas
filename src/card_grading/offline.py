@@ -29,16 +29,22 @@ that the guide names.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from card_grading import pricedb, prices, sets
 
 # the shape of the export: a phone that knows another one asks again
 FORMAT = 1
+# from this size of ``prices.db`` on (bytes) the export is about a second's work or more (see ``guide_export``)
+APART_BYTES = 10_000_000
 # the prices of a card, as the export names them
 PRICES = {"ungraded": "price_ungraded", "psa8": "price_psa8", "psa9": "price_psa9", "psa10": "price_psa10"}
 # what the guide says of a variation behind a name, in brackets: "GRAIG NETTLES (CRAIG ON BACK)"
@@ -70,7 +76,7 @@ def _card(year: str, brand: str, number: str, player: str, guide: prices._Guide)
     return card
 
 
-def guide_export(library: Path) -> dict:
+def _export(library: Path) -> dict:
     """The lists of the library's sets with their prices, as the phone keeps them (see the module's text)."""
     checklist, lines = pricedb.all_lines(library)
     guide = prices._Guide(lines)
@@ -99,6 +105,22 @@ def guide_export(library: Path) -> dict:
     return {"format": FORMAT, "version": hashlib.sha256(content.encode()).hexdigest()[:16],
             "made_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "cards": sum(len(of_set["cards"]) for of_set in exported), "sets": exported}
+
+
+def guide_export(library: Path) -> dict:
+    """``_export``, by a process of its own when the price lists are large.
+
+    Complete lists take ten seconds. Python computes in one thread at a time, so that the app would keep every page
+    and picture waiting meanwhile. Without that process, the export is made here.
+    """
+    if (db := library / pricedb.DB_FILE).is_file() and db.stat().st_size >= APART_BYTES:
+        code = ("import json, pathlib, sys; from card_grading import offline; "
+                "sys.stdout.write(json.dumps(offline._export(pathlib.Path(sys.argv[1]))))")
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            made = subprocess.run([sys.executable, "-c", code, str(library)], capture_output=True, check=True,
+                                  timeout=600, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
+            return json.loads(made.stdout)
+    return _export(library)
 
 
 def main(argv: list[str] | None = None) -> None:

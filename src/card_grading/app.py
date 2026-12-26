@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
 
@@ -146,6 +147,9 @@ from card_grading.app_settings import (
 )
 from card_grading.capture import CATALOGUE_FILE
 
+# how long the library waits for its set lists and prices before it opens without them (see ``guide_version``)
+GUIDE_WAIT_SECONDS = 0.5
+
 
 class CardApp(CardOpsMixin, PipelineMixin):
     """The app's state: its library and the job that is running."""
@@ -178,6 +182,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 activity.recover(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
+        # the thread that makes the guide behind the scenes, whether a state went out without it, and how often
+        # it came in after that (see ``guide_version``)
+        self._guide_maker: threading.Thread | None = None
+        self._guide_maker_lock = threading.Lock()
+        self._guide_missed = False
+        self._late_guides = 0
         self._reader_monitor = _EndpointMonitor({"url": "", "model": ""})
         # the reader (its address and model) that was found to take questions and answer none
         self._reader_silent: tuple[str, str] | None = None
@@ -283,11 +293,43 @@ class CardApp(CardOpsMixin, PipelineMixin):
             return self._guide[1], self._guide[2]
 
     def guide_version(self) -> str:
-        """The version of the set lists and prices that ``/api/guide`` hands out; empty when they cannot be made."""
-        try:
-            return self.guide()[1]
-        except (ApiError, OSError):
-            return ""
+        """The version of the set lists and prices that ``/api/guide`` hands out; empty when there are none (yet).
+
+        Complete price lists take many seconds to put together, and the library opens without waiting for that:
+        a thread of its own does it. Whoever starts it waits a moment, since small lists are there at once. After
+        that the last known version is named, and ``library_revision`` changes when the new one comes in.
+        """
+        with suppress(ApiError, OSError):
+            return self.guide_at_hand()[1]
+        with self._guide_maker_lock:
+            waits = self._guide_maker is None or not self._guide_maker.is_alive()
+            if waits:
+                self._guide_maker = threading.Thread(target=self._make_guide, daemon=True)
+                self._guide_maker.start()
+            maker = self._guide_maker
+        if waits:
+            maker.join(GUIDE_WAIT_SECONDS)
+        with self._guide_maker_lock:
+            with suppress(ApiError, OSError):
+                return self.guide_at_hand()[1]
+            self._guide_missed = self._guide_missed or maker.is_alive()
+            return self._guide[2] if self._guide else ""
+
+    def _make_guide(self) -> None:
+        with suppress(ApiError, OSError, pricedb.PriceDbError):
+            # an edited CSV is taken in first: that alone would make the guide look out of date again
+            pricedb.ensure_synced(self.library)
+            self.guide()
+            with self._guide_maker_lock:
+                self._late_guides += self._guide_missed
+                self._guide_missed = False
+
+    def guide_at_hand(self) -> tuple[bytes, str]:
+        """``guide`` for what cannot wait until it is made, like the app's state. Fails when it is not there."""
+        kept = self._guide
+        if kept is None or kept[0] != offline.signature(self.library):
+            raise ApiError("The set lists and prices are still being put together.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return kept[1], kept[2]
 
     # ---- what the app shows
 
@@ -296,7 +338,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # before read_catalogue has imported a new version into SQLite.
         inputs = (dashboard.source(self.library)["key"], catalogue.revision(self.library),
                   catalogue._csv_signature(self.library / CATALOGUE_FILE),
-                  catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library))
+                  catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library),
+                  self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
     def review_cards(self, rows, settings, places):
@@ -306,7 +349,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
         specimens.enrich(self.library, rows, cards)
         records = measurement_review.queue_records(self.library)
-        identities = identity_review.queue(self.library, rows, cards, guide=self.guide)
+        identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
         rescans = rescan_center.center(rows, cards, records)
         checks = repairs.queue(rows, identities)
         flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
@@ -319,6 +362,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
         revision = self.library_revision()
+        guide_version = self.guide_version()
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
         kept = [row for row in rows if duplicates.original(row)]
@@ -368,7 +412,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "sets": held,
             "price_db": db_stats,
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
-            "guide_version": self.guide_version(),
+            "guide_version": guide_version,
             # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
             "jobs": self.jobs_view(revision),
             "queue": self.queue_state(rows, settings, waiting=waiting),

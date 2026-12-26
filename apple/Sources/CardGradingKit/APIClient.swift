@@ -50,12 +50,18 @@ public struct APIClient: Sendable {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 20
-            config.timeoutIntervalForResource = 120
-            config.waitsForConnectivity = false
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(configuration: Self.sessionConfiguration)
         }
+    }
+
+    /// A request ends when nothing has come or gone for its timeout. One that makes progress may take long: a full
+    /// capture is 46 MB, and away from home it can need several minutes.
+    static var sessionConfiguration: URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 3600
+        config.waitsForConnectivity = false
+        return config
     }
 
     public static func normalizeURLString(_ raw: String) -> URL? {

@@ -80,7 +80,7 @@ def describe(app, row, records, places):
     place, total = places[row["card_id"]]
     problem = identity_review._pair_problem(reading, match_evidence.scan_size(app.library, row))
     if problem and problem != identity_review.SIZE_WARNING:
-        problem = identity_review.checklist_conflict(app.guide, reading) or problem
+        problem = identity_review.checklist_conflict(app.guide_at_hand, reading) or problem
     return {"card_id": row["card_id"], "place": place, "total": total,
             "front_file": row.get("front_file") or "", "back_file": row.get("back_file") or "",
             "image_revision": row.get("image_revision") or "",

@@ -56,8 +56,7 @@ struct ConnectionSheet: View {
                     } else {
                         ForEach(discovery.servers) { server in
                             Button {
-                                manualURL = server.url.absoluteString
-                                Task { await connectManual() }
+                                Task { await connect(to: server.url.absoluteString) }
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -115,8 +114,7 @@ struct ConnectionSheet: View {
 
                     if manualURL != AppStore.defaultNASServerURL {
                         Button("Use the NAS (\(AppStore.defaultNASServerURL))") {
-                            manualURL = AppStore.defaultNASServerURL
-                            Task { await connectManual() }
+                            Task { await connect(to: AppStore.defaultNASServerURL) }
                         }
                         .font(.note)
                     }
@@ -193,12 +191,24 @@ struct ConnectionSheet: View {
         }
     }
 
+    /// Connects to a server that was tapped. The access token of the server in use stays with that one.
+    private func connect(to address: String) async {
+        if manualToken == store.authToken { manualToken = store.token(for: address) }
+        manualURL = address
+        await connectManual()
+    }
+
     private func connectManual() async {
         testing = true
         statusBanner = nil
         defer { testing = false }
         do {
             let ping = try await store.testConnection(urlString: manualURL, token: manualToken)
+            guard !ping.authRequired || !manualToken.isEmpty else {
+                statusIsError = true
+                statusBanner = "Enter the server\u{2019}s access token."
+                return
+            }
             let ok = await store.connect(to: manualURL, token: manualToken)
             if ok {
                 statusIsError = false

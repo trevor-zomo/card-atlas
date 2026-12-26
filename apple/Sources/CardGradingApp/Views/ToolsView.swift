@@ -1294,8 +1294,8 @@ struct ToolsView: View {
                 PillBadge(
                     text: server.backendMode == .remote
                         ? (store.connectionStatus.isOnline ? "Connected" : "Out of reach")
-                        : server.status.description,
-                    tone: isHealthy ? .good : .warn,
+                        : server.statusText,
+                    tone: isHealthy && !server.isServerOfOthers ? .good : .warn,
                     compact: true
                 )
             }
@@ -1380,7 +1380,9 @@ struct ToolsView: View {
                                 }
                                 Spacer()
                                 Button("Use") {
-                                    remoteURLDraft = found.url.absoluteString
+                                    let address = found.url.absoluteString
+                                    if remoteTokenDraft == server.remoteToken { remoteTokenDraft = store.token(for: address) }
+                                    remoteURLDraft = address
                                     Task { await testAndConnectRemote() }
                                 }
                                 .buttonStyle(.tonal)
@@ -1459,9 +1461,15 @@ struct ToolsView: View {
                         server.stop()
                     }
                     .buttonStyle(.tonal)
-                    .disabled(!server.status.isRunning)
+                    .disabled(!server.ownsServer)
                 }
                 .disabled(store.isScanLaneBusy)
+                if server.isServerOfOthers {
+                    Text("This server was started in a terminal, or by the app before it was ended by force. It does not use the folder, access token and Wi-Fi setting above. Stop it there or restart the Mac, then press \u{201C}Restart the server\u{201D}.")
+                        .font(.note)
+                        .foregroundStyle(AppColors.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if store.isScanLaneBusy {
                     Text("Finish or cancel the scan before changing the local server.")
                         .font(.note).foregroundStyle(AppColors.muted)
@@ -1490,6 +1498,11 @@ struct ToolsView: View {
         defer { testingRemote = false }
         do {
             let ping = try await store.testConnection(urlString: remoteURLDraft, token: remoteTokenDraft)
+            guard !ping.authRequired || !remoteTokenDraft.isEmpty else {
+                remoteStatusIsError = true
+                remoteStatusBanner = "Enter the server\u{2019}s access token."
+                return
+            }
             let ok = await server.connectRemote(url: remoteURLDraft, token: remoteTokenDraft, store: store)
             if ok {
                 remoteStatusIsError = false

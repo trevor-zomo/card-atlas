@@ -46,6 +46,8 @@ def no_real_reader(monkeypatch):
         return
     monkeypatch.setattr(app, "PIPELINE_START_SECONDS", None)
     monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", None)
+    # ... and a state names the set lists that it has just changed, however busy this computer is
+    monkeypatch.setattr(app, "GUIDE_WAIT_SECONDS", 30)
 
 
 @pytest.fixture

@@ -148,9 +148,10 @@ extension AppStore {
             // the upload queue follows its own job: there is no need to ask twice as often
             return isUploadingCaptures && jobs.work?.isRunning != true ? 3 : 1
         }
+        // Retry a disconnected session that has a library to show, also one that was opened offline (nothing is
+        // known of the server's lanes then). Switching servers cancels its task.
+        if !connectionStatus.isOnline { return lastSyncedAt == nil ? nil : offlinePause }
         guard hasLanes else { return nil }
-        // Retry a disconnected, previously synced session. Switching servers cancels its task.
-        if !connectionStatus.isOnline { return lastSyncedAt == nil ? nil : 30 }
         switch queue?.state {
         case .running?, .queued?, .waiting?: return 3
         default: return 15
@@ -159,7 +160,7 @@ extension AppStore {
 
     /// Follows the jobs from here on. With `now` the next look does not wait for the pause that
     /// is running out: a job was just started or stopped.
-    private func watchJobs(now: Bool = false) {
+    func watchJobs(now: Bool = false) {
         if pollTask != nil && !now { return }
         pollTask?.cancel()
         pollGeneration += 1
