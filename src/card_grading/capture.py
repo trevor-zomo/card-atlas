@@ -1101,22 +1101,71 @@ def _keep_page(library: Path, page: Path, name: str) -> None:
 
 
 FAILED_META_FILE = ".failed_scans_meta.json"
+# In the folder of a scan for as long as it runs, and locked: without the lock, what is there was left behind
+RUNNING_SCAN_FILE = ".scanning"
 # How many pages of a load are cropped at a time. Cropping is what a scan still has to do once the feeder
 # is empty, and it leaves the interpreter free for most of its work, so several pages go at once
 CROP_WORKERS = max(1, min(4, os.cpu_count() or 1))
 
 
-def _save_failed_meta(library: Path, folder_name: str, meta: dict) -> None:
-    """Record scan metadata (dpi, turned_sides, single_sided) for a saved ``failed_scans`` load."""
+def _save_failed_meta(library: Path, folder_name: str, meta: dict | None) -> None:
+    """Record scan metadata (dpi, turned_sides, single_sided) for a saved ``failed_scans`` load; None forgets it."""
     path = library / FAILED_META_FILE
     try:
-        stored = json.loads(path.read_text()) if path.is_file() else {}
-        if not isinstance(stored, dict):
-            stored = {}
-        stored[folder_name] = meta
-        path.write_text(json.dumps(stored))
+        stored = json.loads(path.read_text())
     except (OSError, ValueError):
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    stored.pop(folder_name, None)
+    if meta is not None:
+        stored[folder_name] = meta
+    with contextlib.suppress(OSError):
+        if stored:
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_text(json.dumps(stored))
+            os.replace(temporary, path)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def discard_saved_scan(library: Path, folder: Path) -> None:
+    """Remove the pages of a scan in ``failed_scans``, and what was noted of it."""
+    # out of sight first: what is left of a folder that is half removed would pass for a scan with other pages
+    folder.rename(folder.with_name(f".{folder.name}"))
+    for removed in folder.parent.glob(".*"):   # (and what an earlier removal may have left)
+        shutil.rmtree(removed, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        folder.parent.rmdir()   # (when it was the only one)
+    _save_failed_meta(library, folder.name, None)
+
+
+@contextlib.contextmanager
+def _running_scan(folder: Path):
+    """Mark the folder of a scan as in use for as long as this program scans into it."""
+    marker = folder / RUNNING_SCAN_FILE
+    with open(marker, "w") as held:
+        if fcntl is not None:
+            fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            marker.unlink(missing_ok=True)
+
+
+def is_saved_scan(folder: Path) -> bool:
+    """Whether a folder of ``failed_scans`` is a scan to retry: not one that still runs, or that is being removed."""
+    if folder.name.startswith("."):
+        return False
+    try:
+        with open(folder / RUNNING_SCAN_FILE) as marker:
+            if fcntl is not None:
+                fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError:   # no scan is at work here
         pass
+    return True
 
 
 def failed_batch(name: str) -> str:
@@ -1383,62 +1432,46 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     side of the scan of its back, so turning both the same way leaves one of them upside down:
     the front, unless ``flip`` says that the cards were loaded the other way round.
 
-    When the pages cannot be added to the library, they are kept in its ``failed_scans`` folder:
-    the cards have been through the scanner and need not be fed again.
+    The pages go to a folder of their own in ``failed_scans``, which is removed once the cards are in the
+    library. When that goes wrong, they are there still, also when the app is closed or the power goes in the
+    middle of it: the cards have been through the scanner and need not be fed again.
     """
     check_batch_name(batch)   # before the scan, so that a typo does not cost a feeder load
     turned_sides = ("back",) if flip else ("front",)
-    with tempfile.TemporaryDirectory() as temporary:
-        temp_dir = Path(temporary)
-
-        def keep(pages_to_save: list[Path]) -> Path:
-            kept = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
-            kept.mkdir(parents=True, exist_ok=False)
-            for page in pages_to_save:
-                shutil.copy2(page, kept / page.name)
-            _save_failed_meta(library, kept.name, {
-                "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided,
-                **(rescan or {}),
-            })
-            if on_saved:
-                on_saved(kept.name)
-            return kept
-
+    folder = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
+    folder.mkdir(parents=True)
+    _save_failed_meta(library, folder.name, {
+        "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided, **(rescan or {})})
+    pages = rows = None
+    with _running_scan(folder):
         try:
-            pages = scan_pages(temp_dir, resolution, device, duplex=not single_sided,
+            pages = scan_pages(folder, resolution, device, duplex=not single_sided,
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
                                on_process=on_process, stop_event=stop_event,
                                **({"on_pages": on_pages} if on_pages is not None else {}))
-        except Exception as error:
-            partial = sorted(temp_dir.glob("page_*.tif"), key=_natural_key)
-            if partial:
-                try:
-                    kept = keep(partial)
-                except OSError:
-                    pass
-                else:
-                    raise CaptureError(
-                        f"{error}. The {len(partial)} page(s) scanned so far were kept in {kept}."
-                    ) from error
-            raise
-        try:
-            return import_cards(pair_scans(pages, single_sided), library, batch, dpi=resolution,
+            rows = import_cards(pair_scans(pages, single_sided), library, batch, dpi=resolution,
                                 turned_sides=turned_sides,
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
                                 stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check)
         except Exception as error:
-            reason = f"{type(error).__name__}: {error}"
-            try:
-                kept = keep(pages)
-            except OSError as copy_error:
-                raise CaptureError(f"The {len(pages)} scanned page(s) could not be added to the library ({reason}), "
-                                   f"and could not be kept either ({copy_error})") from error
+            count = len(list(folder.glob("page_*.tif")))
+            if not count:
+                raise
+            if on_saved:
+                on_saved(folder.name)
+            if pages is None:
+                raise CaptureError(f"{error}. The {count} page(s) scanned so far were kept in {folder}.") from error
             if isinstance(error, ReviewStopped):
                 raise ReviewStopped("Stopped before adding cards. Scanned pages saved for retry.") from error
             raise CaptureError(
-                f"The {len(pages)} scanned page(s) could not be added to the library ({reason}). They were kept in "
-                f"{kept}: once the cause is put right, import that folder instead of feeding the cards again."
-            ) from error
+                f"The {count} scanned page(s) could not be added to the library ({type(error).__name__}: {error}). "
+                f"They were kept in {folder}: once the cause is put right, import that folder instead of feeding "
+                "the cards again.") from error
+        finally:
+            if rows is not None or not any(folder.glob("page_*.tif")):
+                with contextlib.suppress(OSError):
+                    discard_saved_scan(library, folder)
+    return rows
 
 
 def main(argv: list[str] | None = None) -> None:

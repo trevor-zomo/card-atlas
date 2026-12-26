@@ -4,8 +4,11 @@ import io
 import json
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,7 +18,7 @@ from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, capture, card_driver, grader, identify  # noqa: E402
+from card_grading import app, backup, capture, card_driver, grader, identify  # noqa: E402
 
 BORDER = (245, 245, 238)
 
@@ -962,6 +965,140 @@ def test_discard_cannot_remove_saved_pages_during_retry(server, library, monkeyp
     assert wait_for_job(server, "scan")["step"] == "stopped"
     assert page.read_bytes() == original and capture._load_failed_meta(library, kept) == meta
     assert call(server + "/api/failed_scans/delete", options)[0] == 200
+
+
+def wait_until(happened, seconds=10.0):
+    for _ in range(int(seconds / 0.02)):
+        if happened():
+            return
+        time.sleep(0.02)
+    raise AssertionError("it did not happen")
+
+
+SCANNING_APP = """
+import subprocess, sys
+from PIL import Image
+from card_grading import app, capture
+
+def feeder(folder, *args, on_process, on_pages, stop_event, **kwargs):
+    scanner = subprocess.Popen(["sleep", "30"])
+    on_process(scanner)
+    print("scanner", scanner.pid, flush=True)
+    for number, color in enumerate([(200, 40, 40), (90, 90, 90), (40, 90, 170), (90, 90, 90)], start=1):
+        page = Image.new("RGB", (1050, 750), (245, 245, 238))
+        page.paste(color, (40, 40, 1010, 710))
+        page.save(folder / f"page_{number:04d}.tif")
+    on_pages(number)
+    stop_event.wait(30)          # the next card, which takes its time
+    raise capture.CaptureError("Scan was stopped")
+
+capture.find_scanner = lambda *a, **kw: "epsonds:libusb:001:004"
+capture.scan_pages = feeder
+nobody = "http://127.0.0.1:9"
+app.main(["--library", sys.argv[1], "--port", "0", "--no_browser", "--url", nobody, "--grader-url", nobody])
+"""
+
+
+@pytest.mark.parametrize("ending", [signal.SIGTERM, signal.SIGKILL])   # the Mac app or a container; a power cut
+def test_an_app_that_is_ended_during_a_scan_has_its_pages_the_next_time(tmp_path, serve_library, ending):
+    library = tmp_path / "library"
+    library.mkdir()
+    app.save_settings(library, {"auto": False, "notify": False})
+    program = subprocess.Popen([sys.executable, "-c", SCANNING_APP, str(library)], stdout=subprocess.PIPE, text=True)
+    scanner = None
+    try:
+        address = re.search(r"http://localhost:\d+", program.stdout.readline())[0]
+        assert call(address + "/api/scan", {"batch": "box07"})[0] == 200
+        scanner = int(program.stdout.readline().removeprefix("scanner "))
+        wait_until(lambda: call(address + "/api/jobs")[1]["scan"]["done"] == 2)   # (cards)
+        assert call(address + "/api/failed_scans")[1] == []
+        program.send_signal(ending)
+        assert program.wait(10) == (0 if ending == signal.SIGTERM else -ending)
+        if ending == signal.SIGTERM:          # a feeder that went on would take in cards that nobody keeps
+            wait_until(lambda: subprocess.run(["ps", "-p", str(scanner)], capture_output=True, check=False).returncode)
+    finally:
+        program.kill()
+        program.stdout.close()
+        program.wait()
+        if scanner:
+            subprocess.run(["kill", "-9", str(scanner)], capture_output=True, check=False)
+
+    with serve_library(library, url=NO_READER) as (_, address):
+        (saved,) = call(address + "/api/failed_scans")[1]
+        assert (saved["batch"], saved["pages"], saved["dpi"]) == ("box07", 4, 300)
+        folder = library / capture.FAILED_SCANS_DIR / saved["name"]
+        assert capture._load_failed_meta(library, folder)["turned_sides"] == ["front"]
+        assert call(address + "/api/failed_scans/retry", {"name": saved["name"]})[0] == 200
+        job = wait_for_job(address, "scan")
+        assert job["state"] == "done" and job["message"].startswith("2 cards added to box07")
+        assert call(address + "/api/failed_scans")[1] == [] and not folder.exists()
+
+
+def test_a_scan_that_still_runs_is_no_saved_scan(server, library, tmp_path, monkeypatch):
+    fed, go = threading.Event(), threading.Event()
+
+    def feeder(folder, *args, **kwargs):
+        pages = [folder / "page_0001.tif", folder / "page_0002.tif"]
+        for page, color in zip(pages, [(150, 60, 150), (90, 90, 90)], strict=True):
+            make_card(color).rotate(90, expand=True).save(page)
+        fed.set()
+        assert go.wait(10)
+        return pages
+
+    monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
+    monkeypatch.setattr(capture, "scan_pages", feeder)
+    assert call(server + "/api/scan", {"batch": "box02"})[0] == 200
+    try:
+        assert fed.wait(5)
+        (folder,) = (library / capture.FAILED_SCANS_DIR).iterdir()
+        assert call(server + "/api/failed_scans")[1] == [] and call(server + "/api/state")[1]["failed_scans"] == []
+        # another program on the library, such as a second app, leaves it alone too
+        other = app.CardApp(library, url=NO_READER)
+        for refused in (other.delete_failed_scan, other.retry_failed_scan):
+            with pytest.raises(app.ApiError, match="still being scanned"):
+                refused({"name": folder.name})
+        copies = tmp_path / "copies"
+        copies.mkdir()
+        backup.back_up(library, copies)
+        assert (copies / library.name / "cards.db").is_file()
+        assert not (copies / library.name / capture.FAILED_SCANS_DIR).exists()
+    finally:
+        go.set()
+    assert wait_for_job(server, "scan")["message"].startswith("1 card added to box02")
+    assert not (library / capture.FAILED_SCANS_DIR).exists() and not (library / capture.FAILED_META_FILE).exists()
+
+
+def test_what_is_left_of_a_scan_that_was_being_removed_is_no_saved_scan(library, tmp_path):
+    root = library / capture.FAILED_SCANS_DIR
+    for name in (".box01-20261119-120000", "box02-20261119-120500"):
+        (root / name).mkdir(parents=True)
+        make_card((120, 40, 160)).save(root / name / "page_0003.tif", dpi=(300, 300))
+    assert [scan["name"] for scan in app.list_failed_scans(library)] == ["box02-20261119-120500"]
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    backup.back_up(library, copies)
+    assert [path.name for path in (copies / library.name / root.name).iterdir()] == ["box02-20261119-120500"]
+    # and it goes with the next one
+    capture.discard_saved_scan(library, root / "box02-20261119-120500")
+    assert not root.exists() and app.list_failed_scans(library) == []
+
+
+def test_the_cards_that_wait_are_not_looked_for_while_another_job_runs(library, monkeypatch):
+    api = app.CardApp(library, url=NO_READER)
+    looks, go = [], threading.Event()
+    monkeypatch.setattr(api, "_go_on", lambda: looks.append(time.monotonic()))
+    api.start("Assess", lambda job: "done" if go.wait(10) else "", writes_catalogue=False)
+    api.watch()
+    try:
+        api._try_again_in(0)                  # a model server that was gone is to be tried again now
+        time.sleep(0.3)
+        during = len(looks)
+        assert during < 5
+        go.set()                              # ... which happens as soon as the lane is free
+        wait_until(lambda: len(looks) > during)
+    finally:
+        go.set()
+        api.close()
 
 
 def test_failed_scans_list_retry_and_delete(server, library):

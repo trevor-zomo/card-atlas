@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import shutil
+import contextlib
 import threading
 import time
 import traceback
@@ -111,9 +110,7 @@ class PipelineMixin:
         if not job or job.state != "running" or not (job.process is not None or job.stoppable):
             raise ApiError("Nothing is running that can be stopped")
         job.cancelled = True
-        job.stop.set()
-        if job.process is not None:
-            job.process.terminate()
+        job.interrupt()
         return job.as_dict()
 
     def _added(self, job: Job, rows: list[dict]) -> str:
@@ -163,16 +160,19 @@ class PipelineMixin:
             self._watcher.start()
 
     def close(self) -> None:
-        """End what ``watch`` started."""
+        """End what ``watch`` started, and what runs: a scanner would go on feeding with nobody to take its cards."""
         self._closed.set()
         self._wake.set()
+        for job in filter(None, map(self.running, LANES)):
+            job.interrupt()
 
     def _watch(self) -> None:
         """Start a go at the cards that wait whenever there is reason to: see ``_go_on``."""
         while not self._closed.is_set():
             with self._pipeline_lock:
                 pause = None if self._retry_at is None else max(0.0, self._retry_at - time.monotonic())
-            self._wake.wait(pause)
+            # (nothing is started while the lane is taken: its job wakes this when it ends)
+            self._wake.wait(None if self.running(WORK_LANE) is not None else pause)
             self._wake.clear()
             if self._closed.is_set():
                 break
@@ -540,25 +540,9 @@ class PipelineMixin:
         folder = (root / cleaned).resolve()
         if not folder.is_relative_to(root) or folder == root or not folder.is_dir():
             raise ApiError(f"Saved scan folder not found: {cleaned}", HTTPStatus.NOT_FOUND)
+        if not capture.is_saved_scan(folder):
+            raise ApiError(f"{cleaned} is still being scanned", HTTPStatus.CONFLICT)
         return folder
-
-    def _remove_failed_meta(self, folder_name: str) -> None:
-        meta_path = self.library / capture.FAILED_META_FILE
-        if not meta_path.is_file():
-            return
-        try:
-            stored = json.loads(meta_path.read_text())
-        except (OSError, ValueError):
-            return
-        if isinstance(stored, dict) and folder_name in stored:
-            stored.pop(folder_name, None)
-            try:
-                if stored:
-                    meta_path.write_text(json.dumps(stored, indent=2) + "\n")
-                else:
-                    meta_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def retry_failed_scan(self, options: dict) -> dict:
         def work(job: Job) -> str:
@@ -569,8 +553,8 @@ class PipelineMixin:
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             summary = self._added(job, rows)
-            shutil.rmtree(folder, ignore_errors=True)
-            self._remove_failed_meta(folder.name)
+            with contextlib.suppress(OSError):
+                capture.discard_saved_scan(self.library, folder)
             return summary
         # Resolve the folder and reserve the lane under the same lock as discard. The worker
         # can then wait for a quality decision without holding the catalogue lock.
@@ -588,8 +572,7 @@ class PipelineMixin:
                 raise ApiError("Wait for the current scan or import to finish before discarding pages.",
                                HTTPStatus.CONFLICT)
             folder = self._failed_scan_folder(options.get("name") or "")
-            shutil.rmtree(folder)
-            self._remove_failed_meta(folder.name)
+            capture.discard_saved_scan(self.library, folder)
             return {"deleted": folder.name}
 
     @staticmethod

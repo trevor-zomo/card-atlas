@@ -46,7 +46,7 @@ card-grading-split-scan --help
 - **Leading edge & second look:** Before cropping, CardAtlas checks whether either face touches the very start of the incoming page. If clipped, the pair is flagged so grading excludes the inferred leading edge on both faces—a wider crop cannot recover pixels the scanner never delivered. Use [Closer look](grading-and-pricing.md#closer-look) and feed the **opposite long edge first** to capture the missing end.
 - **Originals & jam recovery:**
   - The first time an image is rotated, the untouched scan is archived in `<library>/originals/`.
-  - If a jam or disk error interrupts a load, captured pages and metadata (DPI, flip/duplex settings) are saved in `<library>/failed_scans/` and can be retried from **Add cards** without re-feeding.
+  - If a jam or disk error interrupts a load, or the app is closed during it, the pages captured so far and their metadata (DPI, flip/duplex settings) stay in `<library>/failed_scans/` and can be retried from **Add cards** without re-feeding.
 - **Safe concurrency:** Catalogue writes use file and thread locking (`cards.csv.lock`) and atomic replacement so scanning, background analysis, and browser edits run safely together.
 - **Wi-Fi discovery:** Set `CARD_GRADING_SCANNER_IP` (comma-separated for multiple devices) if your network blocks mDNS/broadcast discovery.
 

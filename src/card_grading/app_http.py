@@ -10,7 +10,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -456,6 +458,9 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Card library {args.library} is open at {address} (Ctrl+C stops the app)", flush=True)
     if not args.no_browser:
         webbrowser.open(address + ("/?calibration=1#scan" if args.open_calibration else ""))
+    if threading.current_thread() is threading.main_thread():
+        # the Mac app and a container end the app with this: it takes the same way out as with Ctrl+C
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

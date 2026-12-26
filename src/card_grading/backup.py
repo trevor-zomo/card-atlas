@@ -25,7 +25,7 @@ from pathlib import Path
 
 from card_grading import catalogue as catalogue_store
 from card_grading import pricedb
-from card_grading.capture import CATALOGUE_FILE, LOCK_FILE, catalogue_lock
+from card_grading.capture import CATALOGUE_FILE, FAILED_SCANS_DIR, LOCK_FILE, catalogue_lock, is_saved_scan
 
 # what is not worth a place in the backup: it is made again from the rest
 SKIPPED_FOLDERS = ("training_data",)
@@ -105,22 +105,31 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             catalogue_store.export_csv(library)
         _require_closed(target)
         _require_same_library(target, expected[1])
-        for source in sorted(library.rglob("*")):
+        sources = sorted(library.rglob("*"))
+        # the pages of a scan that runs are on their way into the library: in the backup they would stay for good
+        passing = {folder for folder in library.glob(f"{FAILED_SCANS_DIR}/*") if not is_saved_scan(folder)}
+        for source in sources:
             relative = source.relative_to(library)
-            if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS
+            if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS or source.parent in passing
                     or source.name.endswith((".tmp", ".swap", *catalogue_store.DB_TRANSIENT_SUFFIXES))
                     or source.name == LOCK_FILE
                     or relative in (Path(CATALOGUE_FILE), Path(catalogue_store.CATALOGUE_DB_FILE),
                                     Path(pricedb.DB_FILE))):
                 continue
-            total += 1
             copy = target / relative
-            if _same(source, copy):
-                continue
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, stage / "copy")
-            os.replace(stage / "copy", copy)
-            copied += 1
+            try:
+                changed = not _same(source, copy)
+                if changed:
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, stage / "copy")
+            except FileNotFoundError:
+                if source.exists():
+                    raise
+                continue   # removed just now: the pages of a scan that is in the library since
+            total += 1
+            if changed:
+                os.replace(stage / "copy", copy)
+                copied += 1
 
         # The CSV is generated from the frozen database, even when a stale mirror exists.
         db = stage / catalogue_store.CATALOGUE_DB_FILE

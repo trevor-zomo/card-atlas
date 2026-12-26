@@ -14,6 +14,7 @@ import concurrent.futures
 import ctypes
 import ctypes.util
 import json
+import os
 import signal
 import socket
 import sys
@@ -518,7 +519,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
             page_num += 1
             out_path = output_dir / f"page_{page_num:04d}.tif"
-            image.save(out_path, format="TIFF", compression="raw", dpi=(args.resolution, args.resolution))
+            # under another name until it is whole: a page that was cut short would spoil the rest of the load
+            unfinished = out_path.with_suffix(".part")
+            image.save(unfinished, format="TIFF", compression="raw", dpi=(args.resolution, args.resolution))
+            os.replace(unfinished, out_path)
 
             if args.calibration:
                 # These are host API timings. They cannot locate the hardware's edge trigger.
