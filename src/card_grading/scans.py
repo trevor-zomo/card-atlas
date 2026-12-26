@@ -13,11 +13,12 @@ example) and leave a gap between the cards. Every card that is found is saved as
 from __future__ import annotations
 
 import argparse
+import struct
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import ExifTags, Image
 
 SCAN_SUFFIXES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 
@@ -196,8 +197,19 @@ def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrai
     return cv2.rotate(card, cv2.ROTATE_90_CLOCKWISE) if portrait and width > height else card
 
 
+def _from_camera(image: Image.Image) -> bool:
+    """Whether a camera took the image: only a camera notes how long it exposed it."""
+    try:
+        return ExifTags.Base.ExposureTime in image.getexif().get_ifd(ExifTags.IFD.Exif)
+    except (OSError, SyntaxError, ValueError, KeyError, TypeError, struct.error):   # a note that cannot be read
+        return False
+
+
 def stated_dpi(image: Image.Image) -> float | None:
-    """The resolution an image file states, or ``None`` when it states none that can be trusted."""
+    """The resolution an image file states, or ``None`` when it states none that can be trusted.
+
+    What a camera writes there (300 or 350 with many) is how to print the picture, not how large the card is.
+    """
     raw = image.info.get("dpi")
     # Both axes must agree. A JPEG's default 72/96 dpi or a nonsquare pixel
     # density is not a calibration, even if one axis looks plausible.
@@ -207,7 +219,8 @@ def stated_dpi(image: Image.Image) -> float | None:
         x, y = map(float, raw)
     except (ValueError, TypeError, OverflowError):
         return None
-    return x if 150 <= x <= 2400 and 150 <= y <= 2400 and abs(y / x - 1) <= 0.01 else None
+    trusted = 150 <= x <= 2400 and 150 <= y <= 2400 and abs(y / x - 1) <= 0.01
+    return x if trusted and not _from_camera(image) else None
 
 
 def split_scan(image: Image.Image) -> tuple[list[Image.Image], int]:

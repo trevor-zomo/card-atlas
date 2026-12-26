@@ -220,6 +220,25 @@ def test_bulk_deletion_and_restore_are_one_decision_with_original_order_and_imag
     assert photos() == before and identity_drafts.records(api.library) == drafts
 
 
+def test_the_places_of_cards_that_were_deleted_together_are_kept_for_them(library, tmp_path):
+    api = library
+    before = read(api)
+    state = api.state()
+    versions = {card["card_id"]: card["edit_version"] for card in state["cards"] if card["card_id"] != B}
+    api.delete_cards({"card_ids": [A, C], "library_key": state["home"]["source"]["key"], "_versions": versions})
+    assert capture._next_position(api.library, "box", list(read(api).values())) == 4
+
+    # so the next load does not take them, and the deletion can be undone after it
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    for number, color in enumerate(["red", "gray"], start=1):
+        Image.new("RGB", (750, 1050), color).save(pages / f"page_{number}.png", dpi=(300, 300))
+    assert [row["card_id"] for row in capture.import_folder(pages, api.library, "box")] == ["box-0004"]
+    assert undo(api, activity.history(api.library, deleted=True)["items"][0])["restored"]
+    after = read(api)
+    assert sorted(after) == [A, B, C, "box-0004"] and (after[A], after[C]) == (before[A], before[C])
+
+
 def test_recover_deleted_card_including_both_faces_originals_drafts_and_links_from_backup(library, tmp_path):
     api = library
     stage(api, C)

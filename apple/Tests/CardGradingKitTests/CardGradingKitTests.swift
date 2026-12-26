@@ -745,6 +745,34 @@ struct CardGradingKitTests {
         #expect(ScanFolder.pairs(in: pages, singleSided: true).count == 3)
     }
 
+    /// The same names as in tests/test_capture.py: the server pairs a folder of its own as the app pairs this one.
+    @Test("Names that scanning programs give pair every front with its back", arguments: [
+        ["Scan.jpeg", "Scan 1.jpeg", "Scan 2.jpeg", "Scan 3.jpeg", "Scan 10.jpeg", "Scan 11.jpeg"],
+        ["Scan.jpg", "Scan (2).jpg", "Scan (3).jpg", "Scan (4).jpg"],
+        ["Card.tif", "Card-1.tif", "Card-2.tif", "Card-3.tif"],
+        ["front1.jpg", "back1.jpg", "front2.jpg", "back2.jpg", "front10.jpg", "back10.jpg"],
+        ["box 1 Front.png", "box 1 Back.png", "box 2 Front.png", "box 2 Back.png"],
+        ["1 frontside.png", "1 backside.png", "2 frontside.png", "2 backside.png"],
+        ["Backman_front.jpg", "Backman_back.jpg", "Frontier_front.jpg", "Frontier_back.jpg"],
+        ["Frontier 1.jpg", "Frontier 2.jpg", "Frontier 3.jpg", "Frontier 4.jpg"],
+    ])
+    func scanNames(files: [String]) {
+        let urls = files.map { URL(fileURLWithPath: "/scans/" + $0) }
+        for given in [urls, urls.reversed(), urls.sorted { $0.path < $1.path }] {
+            let cards = ScanFolder.pairs(in: given, singleSided: false)
+            #expect(cards.flatMap { [$0.front.lastPathComponent, $0.back?.lastPathComponent] } == files)
+        }
+    }
+
+    @Test("Names that say their side tell which side is missing")
+    func scanNamesWithAMissingBack() {
+        let urls = ["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"].map { URL(fileURLWithPath: "/scans/" + $0) }
+        let cards = ScanFolder.pairs(in: urls, singleSided: false)
+        #expect(cards.map(\.front.lastPathComponent) == ["front1.jpg", "front2.jpg", "front3.jpg"])
+        #expect(cards.map { $0.back?.lastPathComponent } == ["back1.jpg", nil, "back3.jpg"])
+        #expect(ScanFolder.pairs(in: urls, singleSided: true).map(\.front.lastPathComponent) == ["front1.jpg", "front2.jpg", "front3.jpg"])
+    }
+
     @Test("Scanner discovery, missing prices and explicit zero are different states")
     @MainActor func intakeReadiness() throws {
         let suite = "CardGradingTests.\(UUID())"

@@ -68,7 +68,8 @@ The interface is organized around five primary views:
 
 ### Intake & Scoped Tool Notes
 
-- **Folder import** expects a path accessible on the computer hosting the library. Choose **Fronts only** for single-sided scans, or pair `card.jpg` with `card_b.jpg` for FastFoto exports; otherwise files pair in filename order.
+- **Folder import** expects a path accessible on the computer hosting the library. Choose **Fronts only** for single-sided scans. `card.jpg` pairs with `card_b.jpg` (FastFoto exports) and `front1.jpg` with `back1.jpg`; otherwise files pair in filename order (`Scan.jpeg` before `Scan 1.jpeg`). Save HEIC and WebP pictures as JPEG first: a folder that holds any adds nothing, because the pairs after a skipped file would be wrong.
+- When a page is missing from a folder that pairs in filename order, the cards from there on are marked for review. Two missing pages look much like a pile that was turned over and cannot always be told from it, so compare the number of files with the number of cards.
 - Turning off **Automatically identify and grade cards** still measures new scans while pausing automatic reading, pricing, and AI grading.
 - In **Tools → Label & score**, select a specific box before running **Run all steps**, a measurement preview, or a price lookup. **Look up prices** preserves hand-entered values; **Replace hand-entered prices too** asks for confirmation of the scope (**All boxes** applies to the entire library).
 

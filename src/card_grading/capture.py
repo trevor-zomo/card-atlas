@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import itertools
 import json
 import os
 import re
@@ -42,7 +43,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 from card_grading import boundary, card_driver, duplicates, sane_client, scans
 from card_grading import catalogue as catalogue_store
@@ -118,13 +119,16 @@ PREFERRED_BACKENDS = ("epsonds:",)
 
 # Epson FastFoto saves the back of a photo with this suffix, and an enhanced copy of the front with the other
 BACK_SUFFIX, ENHANCED_SUFFIX = "_b", "_a"
+# Pictures that a folder of scans may hold and that cannot be read (see ``scans.SCAN_SUFFIXES`` for those that can)
+OTHER_PICTURE_SUFFIXES = (".heic", ".heif", ".webp", ".avif", ".gif", ".dng")
 
 # How far an image may be from the real card size (when it states its resolution) or from the
 # proportions of a card (when it does not) and still count as showing exactly one card
 CARD_SIZE_TOLERANCE = 0.05
 # ... and how far an image that was cropped to a card may be from the card size that it is nearest to
 CROPPED_SIZE_TOLERANCE = 0.08
-CARD_ASPECT_TOLERANCE = 0.04
+# (a card is 0.714 wide to high and the picture of a phone or a camera 0.75: that one shows a card on a table)
+CARD_ASPECT_TOLERANCE = 0.03
 # A card with narrow borders: seen against the scanner's backing, its picture alone can pass for a
 # card. When the card as the feeder shows it is this much larger than what was found, that is the card
 LARGER_CARD_FACTOR = 1.04
@@ -180,16 +184,34 @@ class CardScan:
 
 
 def _natural_key(path: Path) -> list:
-    """Sort key that puts page2 before page10."""
-    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
+    """Sort key that puts page2 before page10, and Scan.jpeg before Scan 1.jpeg."""
+    return [[int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.stem)],
+            path.suffix.lower()]
+
+
+def _sides_by_name(ordered: list[Path]) -> list[CardScan] | None:
+    """The cards of files whose names say "front" and "back" (front1.jpg, back1.jpg), or None when they do not."""
+    fronts: dict[str, Path] = {}
+    backs: dict[str, Path] = {}
+    for path in ordered:
+        said = re.fullmatch(r"(.*)(front|back)((?:side)?(?![a-z]).*)", path.stem.lower())   # (not Frontier or Backman)
+        if said is None:
+            return None
+        side, card = fronts if said[2] == "front" else backs, said[1] + said[3]
+        if card in side:
+            return None
+        side[card] = path
+    if not backs.keys() <= fronts.keys():
+        return None
+    return [CardScan(front, backs.get(card)) for card, front in fronts.items()]
 
 
 def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
     """Work out which files are the front and the back of the same card.
 
-    Two layouts are understood: Epson FastFoto's, where the back of ``name.jpg`` is ``name_b.jpg``
-    (and ``name_a.jpg`` is an enhanced copy that is not needed), and a plain sequence of pages
-    in which fronts and backs alternate, as a duplex scan produces.
+    Three layouts are understood: Epson FastFoto's, where the back of ``name.jpg`` is ``name_b.jpg``
+    (and ``name_a.jpg`` is an enhanced copy that is not needed), names that say front and back
+    themselves, and a plain sequence of pages in which fronts and backs alternate, as a duplex scan produces.
     """
     by_stem: dict[str, list[Path]] = {}
     for path in sorted(paths, key=_natural_key):
@@ -213,10 +235,11 @@ def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
         return pairs
 
     ordered = sorted(paths, key=_natural_key)
+    cards = _sides_by_name(ordered)
     if single_sided:
-        return [CardScan(front, None) for front in ordered]
-    return [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
-            for i in range(0, len(ordered), 2)]
+        return [CardScan(card.front, None) for card in cards] if cards else [CardScan(front, None) for front in ordered]
+    return cards or [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
+                     for i in range(0, len(ordered), 2)]
 
 
 def _is_one_card(width: int, height: int, dpi: float | None) -> bool:
@@ -408,6 +431,23 @@ def isolate_card(image: Image.Image, *, portrait: bool = True) -> tuple[Image.Im
                 return visible, NOTE_CUT_OFF
         return image, "no card could be told apart from the background"
     return image, f"{len(rectangles)} cards in one image"
+
+
+def isolate_photo(image: Image.Image, *, portrait: bool = False) -> tuple[Image.Image, str, float | None]:
+    """Crop a photo to the card it shows. Returns what ``isolate_card`` does, and the resolution of the image.
+
+    The resolution that a photo states mostly says how to print it. When it shows no card of the size that this
+    makes, a card of any size is looked for, and the resolution is not that of the card.
+    """
+    dpi = scans.stated_dpi(image)
+    card, note = isolate_card(image, portrait=portrait)
+    if note and dpi:
+        plain = image.copy()
+        del plain.info["dpi"]
+        other, unclear = isolate_card(plain, portrait=portrait)
+        if not unclear:
+            return other, "", None
+    return card, note, dpi
 
 
 EPSONDS_CONF_CANDIDATES = (
@@ -858,9 +898,9 @@ def _next_position(library: Path, batch: str, rows: list[dict]) -> int:
         if row.get("batch") == batch and str(row.get("position") or "").strip().isdigit():
             taken.append(int(row["position"]))
     name = re.compile(re.escape(batch) + r"-(\d+)_", re.IGNORECASE)
-    # A deleted scan may be restored to its original position, even after the next load.
-    reserved = catalogue_store.review_data(library, "SELECT card_id FROM activity "
-                                            "WHERE kind='delete' AND undone_by=''")
+    # Deleted scans may be restored to their original positions, even after the next load.
+    reserved = catalogue_store.review_data(library, "SELECT card_id FROM activity_cards WHERE seq IN "
+                                           "(SELECT seq FROM activity WHERE kind='delete' AND undone_by='')")
     taken.extend(int(m.group(1)) for (cid,) in reserved if (m := name.fullmatch(cid + "_")))
     for folder in ("images", ORIGINALS_DIR):
         if (library / folder / batch).is_dir():
@@ -996,31 +1036,58 @@ def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None
     return swapped
 
 
-def _mispaired_from(margins: list[float | None],
-                    scores: list[tuple[float | None, float | None]] | None = None) -> int | None:
-    """The first card of a load with a missing page whose front and back may be of different cards, or None.
+def _two_alike(scores: list[tuple[float | None, float | None]]) -> dict[int, bool]:
+    """The pairs of a load that are two fronts (True) or two backs (False), going by the sides of its other cards."""
+    told = [pair for pair in scores if None not in pair and abs(pair[0] - pair[1]) >= SIDE_CLEAR_MARGIN]
+    if len(told) < 3:
+        return {}
+    front, back = (float(np.median([side(pair) for pair in told])) for side in (max, min))
+    if front - back < 2 * SIDE_CLEAR_MARGIN:
+        return {}
+    middle = (front + back) / 2
+    return {index: pair[0] > middle for index, pair in enumerate(scores)
+            if None not in pair and (pair[0] > middle) == (pair[1] > middle)
+            and abs(pair[0] - pair[1]) < (front - back) / 2}
 
-    When a page is missing in the middle of a load, every card after it is paired with a side of
-    its neighbour, and those cards look as if they lay the other way up than the cards before
-    (see ``backs_first`` for ``margins``). When page 1 (card 1's front) is missing, every pair
-    looks back-first and the lone trailing page looks like a back rather than a front, so every
-    card from index 0 is flagged.
+
+def _mispaired_from(scores: list[tuple[float | None, float | None]], *, odd: bool = True) -> int | None:
+    """The first card of a load whose front and back may be of different cards because a page is missing, or None.
+
+    ``scores`` are the ``picture_score`` of the two pages of every card. When a page is missing in the
+    middle of a load, every card after it is paired with a side of its neighbour, and those cards look as if
+    they lay the other way up than the cards before (see ``backs_first``). Where that begins, the last page of a
+    load, which is alone, is the other side than the first pages of the cards.
+
+    With ``odd`` false the load has a second page to every card: none is missing, or two are. A complete load
+    may have cards that lie the other way, one or a whole pile, and nothing is said of that. When two
+    pages are missing, a pair of two fronts or of two backs mostly stands where the cards begin to look turned:
+    then all of the load is in doubt. (Two that leave no such pair behind cannot be told from a pile that was turned.)
     """
-    ways = [(index, margin > 0) for index, margin in enumerate(margins)
-            if margin is not None and abs(margin) >= SIDE_CLEAR_MARGIN]
-    turn = next((place for place, (_, way) in enumerate(ways) if way != ways[0][1]), None)
-    if turn is not None:
-        # the cards between the last one that lies as the first and the one that does not are in doubt too
-        return ways[turn - 1][0] + 1
-    # Check for a dropped page 1: all paired cards look back-first and the lone last page looks like a back
-    if (scores and len(scores) >= 2 and ways and all(way for _, way in ways)
-            and scores[-1][0] is not None and scores[-1][1] is None):
-        front_scores = [max(a, b) for a, b in scores[:-1] if a is not None and b is not None]
-        back_scores = [min(a, b) for a, b in scores[:-1] if a is not None and b is not None]
-        if front_scores and back_scores:
-            lone = scores[-1][0]
-            if abs(lone - float(np.mean(back_scores))) + SIDE_CLEAR_MARGIN <= abs(lone - float(np.mean(front_scores))):
-                return 0
+    alike = _two_alike(scores)
+    ways = [(index, pair[1] > pair[0]) for index, pair in enumerate(scores)
+            if None not in pair and abs(pair[1] - pair[0]) >= SIDE_CLEAR_MARGIN and index not in alike]
+    turns = [(last, first, way) for (last, before), (first, way) in itertools.pairwise(ways) if way != before]
+    if not odd:
+        # the missing back of a card leaves its front with the next one's, and the backs come first from there on
+        return 0 if any(alike.get(index) is way for last, first, way in turns
+                        for index in range(last + 1, first)) else None
+
+
+    def doubtful(last: int, first: int) -> int:
+        # The cards between the last one that lies as the first and the one that does not are in doubt too. With none
+        # between them, that last one may itself be two fronts that happen to differ as a front and a back do
+        return last + 1 if first > last + 1 else last
+
+    if turns:
+        return doubtful(*turns[0][:2])
+    if ways and scores[-1][0] is not None and scores[-1][1] is None:
+        pairs = [pair for pair in scores[:-1] if None not in pair]
+        front, back = (abs(scores[-1][0] - float(np.mean([side(pair) for pair in pairs]))) for side in (max, min))
+        back_first = ways[0][1]
+        if back_first and back + SIDE_CLEAR_MARGIN <= front:
+            return 0    # the first page of the load is missing
+        if (front if back_first else back) + SIDE_CLEAR_MARGIN <= (back if back_first else front):
+            return doubtful(ways[-1][0], len(scores) - 1)
     return None
 
 
@@ -1074,7 +1141,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  stop_event: threading.Event | None = None,
                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
-                 on_check: Callable | None = None) -> list[dict]:
+                 on_check: Callable | None = None, by_order: bool = False) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1084,6 +1151,8 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     to keep the order and orientation of explicitly paired photos. A page that cannot be read (a jam cuts the last one
     short) costs its card that side, not the load. ``odd_pages`` says that the load has an odd
     number of pages although its cards have two sides: a page is missing (see ``_mispaired_from``).
+    ``by_order`` says that nothing but the order of the files tells which are of one card, so that two pages
+    may be missing without a trace. (The scanner's feeder always gives both sides of a card.)
 
     A batch that is typed with other capitals than an earlier one is that batch (see
     ``existing_batch``): the rows say which batch the cards went into.
@@ -1091,11 +1160,11 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     check_batch_name(batch)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
-                             Path(crops), upload_id, preserve_sides, rescan, photo, on_check)
+                             Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order)
 
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
-               stop_event: threading.Event | None, *, portrait: bool = True) -> tuple:
+               stop_event: threading.Event | None, *, portrait: bool = True, photo: bool = False) -> tuple:
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
 
     Returns the file, a note on the scan, its resolution, how much the card looks like a front
@@ -1110,10 +1179,14 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     try:
         with Image.open(source) as image:
             dpi = scans.stated_dpi(image)
+            ImageOps.exif_transpose(image, in_place=True)   # as it was held, which a camera notes beside the picture
             if not dpi and fallback_dpi:
                 dpi = fallback_dpi
                 image.info["dpi"] = (dpi, dpi)
-            card, note = isolate_card(image, portrait=portrait)
+            if photo:
+                card, note, dpi = isolate_photo(image, portrait=portrait)
+            else:
+                card, note = isolate_card(image, portrait=portrait)
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         return None, f"the scan could not be read ({error})", source, None, ""
     score, size = picture_score(card), size_of(card, dpi)
@@ -1125,7 +1198,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
-                 on_check: Callable | None = None) -> list[dict]:
+                 on_check: Callable | None = None, by_order: bool = False) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
@@ -1136,7 +1209,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     try:
         cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
             page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
-            portrait=not preserve_sides), pages)
+            portrait=not preserve_sides, photo=photo), pages)
         for (index, side, _), result in zip(pages, cropped, strict=True):
             loaded[index][side] = result
             if side == 1 and on_progress is not None:
@@ -1151,7 +1224,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         for sides in loaded
     ]
     margins = [s1 - s0 if s0 is not None and s1 is not None else None for s0, s1 in scores]
-    mispaired = _mispaired_from(margins, scores) if odd_pages else None
+    mispaired = _mispaired_from(scores, odd=odd_pages) if odd_pages or by_order else None
     # A missing page may precede a network chunk boundary. No individual part
     # can establish which pairs are safe, so hold them all for physical review.
     split_odd = bool(card_scans and card_scans[0].pairing == "split_odd")
@@ -1258,7 +1331,15 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                  on_check: Callable | None = None) -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
-    paths = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in scans.SCAN_SUFFIXES]
+    # (a Mac puts a file "._name" beside every file on a disk of another system: that is no picture)
+    files = [path for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")]
+    paths = [path for path in files if path.suffix.lower() in scans.SCAN_SUFFIXES]
+    unreadable = sorted(path.name for path in files if path.suffix.lower() in OTHER_PICTURE_SUFFIXES)
+    if unreadable:
+        raise CaptureError(
+            f"{len(unreadable)} picture(s) in {folder} are in a format that cannot be read here: "
+            f"{', '.join(unreadable[:5])}{' ...' if len(unreadable) > 5 else ''}. Save them as JPEG first. Nothing was "
+            "added: without them, fronts and backs of different cards would be put together")
     if not paths:
         raise CaptureError(f"No scans found in {folder}")
     # Restore saved scan metadata (dpi, turned_sides, single_sided) when retrying a failed_scans folder
@@ -1276,10 +1357,12 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
             single_sided = True
     # FastFoto's names say which images belong together; pages that only alternate must come in twos
     stems = {path.stem for path in paths}
-    named = any(stem.endswith(suffix) and stem[:-len(suffix)] in stems
-                for stem in stems for suffix in (BACK_SUFFIX, ENHANCED_SUFFIX))
+    named = (any(stem.endswith(suffix) and stem[:-len(suffix)] in stems
+                 for stem in stems for suffix in (BACK_SUFFIX, ENHANCED_SUFFIX))
+             or _sides_by_name(sorted(paths, key=_natural_key)) is not None)
     return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
+                        by_order=not single_sided and not named and not meta,
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
                         preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check)
 

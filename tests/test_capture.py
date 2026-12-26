@@ -70,6 +70,35 @@ def test_alternating_pages_are_paired_in_page_order():
     assert names(capture.pair_scans(paths, single_sided=True))[1] == ("page_2.png", None)
 
 
+@pytest.mark.parametrize("files", [
+    ["Scan.jpeg", "Scan 1.jpeg", "Scan 2.jpeg", "Scan 3.jpeg", "Scan 10.jpeg", "Scan 11.jpeg"],    # Image Capture
+    ["Scan.jpg", "Scan (2).jpg", "Scan (3).jpg", "Scan (4).jpg"],
+    ["Card.tif", "Card-1.tif", "Card-2.tif", "Card-3.tif"],
+    ["front1.jpg", "back1.jpg", "front2.jpg", "back2.jpg", "front10.jpg", "back10.jpg"],
+    ["box 1 Front.png", "box 1 Back.png", "box 2 Front.png", "box 2 Back.png"],
+    ["1 frontside.png", "1 backside.png", "2 frontside.png", "2 backside.png"],
+    # words that only begin like a side say nothing: the side stands beside them, or these are pages in their order
+    ["Backman_front.jpg", "Backman_back.jpg", "Frontier_front.jpg", "Frontier_back.jpg"],
+    ["Frontier 1.jpg", "Frontier 2.jpg", "Frontier 3.jpg", "Frontier 4.jpg"],
+])
+def test_names_that_scanning_programs_give_pair_every_front_with_its_back(files):
+    paths = [Path(name) for name in files]
+    pairs = list(zip(files[::2], files[1::2], strict=True))
+    assert names(capture.pair_scans(sorted(paths))) == pairs
+    assert names(capture.pair_scans(paths[::-1])) == pairs
+
+
+def test_names_that_say_their_side_tell_which_side_is_missing():
+    files = [Path(name) for name in ["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"]]
+    assert names(capture.pair_scans(files)) == [
+        ("front1.jpg", "back1.jpg"), ("front2.jpg", None), ("front3.jpg", "back3.jpg")]
+    assert names(capture.pair_scans(files, single_sided=True)) == [
+        ("front1.jpg", None), ("front2.jpg", None), ("front3.jpg", None)]
+    # names of which only some say so tell nothing: these are pages in their order
+    files = [Path(name) for name in ["page 1 back in town.jpg", "page 2.jpg"]]
+    assert names(capture.pair_scans(files)) == [("page 1 back in town.jpg", "page 2.jpg")]
+
+
 def test_image_of_exactly_one_card_is_only_turned_upright():
     upright = make_card((200, 40, 40))
     upright.info["dpi"] = (300, 300)
@@ -110,6 +139,72 @@ def test_card_with_scanner_background_around_it_is_cropped_and_straightened():
     assert note == ""
     assert abs(card.width - 750) <= 8 and abs(card.height - 1050) <= 8
     assert max(abs(a - b) for a, b in zip(card.getpixel((375, 12)), BORDER, strict=True)) < 40
+
+
+def on_table(card, size, at):
+    """The card as a phone or a camera sees it: lying on a table that is larger than the card."""
+    photo = Image.new("RGB", size, (120, 96, 70))
+    photo.paste(card, at)
+    return photo
+
+
+def test_a_photo_that_is_as_wide_to_high_as_a_phone_takes_it_is_cropped_to_the_card():
+    photo = on_table(make_card((200, 40, 40)), (1500, 2000), (370, 460))        # 3:4: nearly what a card is
+    card, note = capture.isolate_card(photo, portrait=False)
+    assert note == "" and card.size == pytest.approx((750, 1050), abs=8)
+
+
+def test_what_a_photo_says_of_its_print_does_not_say_how_large_the_card_is(tmp_path):
+    photo = on_table(make_card((200, 40, 40), size=(1700, 2380)), (2800, 4200), (500, 900))
+    photo.info["dpi"] = (300, 300)                                              # 14 inches of table, on paper
+    card, note, dpi = capture.isolate_photo(photo)
+    assert note == "" and card.size == pytest.approx((1700, 2380), abs=16) and dpi is None
+    # the page of a scanner says how large its card is, and that stands
+    page = on_scanner_background(make_card((40, 160, 60)))
+    page.info["dpi"] = (300, 300)
+    assert capture.isolate_photo(page, portrait=True)[1:] == ("", 300)
+
+    # among the files of a folder, a camera's are told by what the camera noted of the picture
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x829A] = 0.01                                         # ExposureTime
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    folder.mkdir()
+    for number in (1, 2):
+        photo.save(folder / f"DSC_{number}.jpg", dpi=(300, 300), exif=exif)
+    (row,) = capture.import_folder(folder, library, "photos")
+    assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
+    with Image.open(library / row["front_file"]) as front:
+        assert front.size == pytest.approx((1700, 2380), abs=16)
+
+
+@pytest.mark.parametrize("orientation, held", [(3, 180), (6, 90), (8, 270)])
+def test_photos_in_a_folder_are_added_the_way_they_were_held(tmp_path, orientation, held):
+    card = make_card((200, 40, 40))
+    card.paste((40, 60, 200), (40, 525, 710, 1010))                             # red above, blue below
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    folder.mkdir()
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    for number in (1, 2):
+        on_table(card, (1500, 2200), (370, 560)).rotate(held, expand=True).save(folder / f"IMG_{number}.jpg", exif=exif)
+    (row,) = capture.import_folder(folder, library, "photos")
+    with Image.open(library / row["front_file"]) as front:
+        assert front.size == pytest.approx((750, 1050), abs=8)
+        assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
+
+
+def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    for number in range(4):
+        save(photo_card(number) if number % 2 == 0 else print_card(), folder / f"IMG_{number + 1}.jpg")
+    # what a Mac leaves beside every file on a disk of another system is no picture
+    (folder / "._IMG_1.jpg").write_bytes(b"\0\5\x16\7")
+    (folder / "IMG_2.jpg").rename(folder / "IMG_2.HEIC")
+    with pytest.raises(capture.CaptureError, match=r"IMG_2\.HEIC.*Nothing was added"):
+        capture.import_folder(folder, library, "phone")
+    assert not capture.catalogue_exists(library)
+    (folder / "IMG_2.HEIC").rename(folder / "IMG_2.jpg")
+    assert [row["status"] for row in capture.import_folder(folder, library, "phone")] == ["ok", "ok"]
 
 
 def test_image_without_a_recognisable_card_is_kept_and_flagged():
@@ -508,6 +603,56 @@ def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
         path.unlink()
     rows = capture.import_folder(folder, library, "gap03")
     assert [row["note"] for row in rows] == ["", "no back image"]
+
+
+FRONT, BACK = 27.0, 8.0   # how much the two sides of a card look like a front (see picture_score)
+
+
+def scores_of(sides):
+    """The scores of a load, from the sides that its pages show in their order ("fb" for a card)."""
+    pages = [{"f": FRONT, "b": BACK}.get(side, side) for side in sides]
+    return [(front, back) for front, back in zip(pages[::2], [*pages[1::2], *[None] * (len(pages) % 2)], strict=True)]
+
+
+@pytest.mark.parametrize("sides, begins", [
+    ("fb" * 6, None), ("bf" * 6, None),                                         # nothing is missing
+    ("fb" * 3 + "bf" + "fb" * 2, None), ("fb" * 3 + "bf" * 3, None),            # a card, and a pile, that was turned
+    ("fb" * 2 + "bb" + "fb" * 3, None),                                         # a card with small print on both sides
+    ("fb" * 2 + "f" + "fb" * 3, 2),                                             # the back of the third card
+    ("fb" * 4 + "f" + "fb", 4),                                                 # ... and that of the last but one
+    # the front of the third card: that leaves no pair of two fronts, so the second card may be such a pair
+    ("fb" * 2 + "b" + "fb" * 3, 1),
+    ("b" + "fb" * 5, 0),                                                        # the first page of all
+    ("fb" * 2 + "f" + "fb" * 3 + "f" + "fb" * 2, 0),                            # two backs: nobody knows how many cards
+    ("fb" * 5 + "f", None),                                                     # the last back, which leaves no doubt
+])
+def test_where_the_pages_of_a_load_stop_being_of_one_card(sides, begins):
+    assert capture._mispaired_from(scores_of(sides), odd=len(sides) % 2 == 1) == begins
+
+
+def test_two_fronts_that_differ_as_a_front_and_a_back_do_are_no_card():
+    # the third card lost its back, and the front of the fourth has little on it
+    load = [(FRONT, BACK), (FRONT, BACK), (FRONT, 12.0), (BACK, FRONT), (BACK, FRONT), (BACK, None)]
+    assert capture._mispaired_from(load) == 2
+
+
+def test_two_pages_that_are_missing_hold_the_load(tmp_path):
+    from card_grading import app, capture_quality
+
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    pages = [side for number in range(8) for side in (photo_card(number), print_card())]
+    del pages[11], pages[3]                                                     # the backs of cards 2 and 6
+    for number, page in enumerate(pages, start=1):
+        save(page, folder / f"page_{number:03d}.png")
+    rows = capture.import_folder(folder, library, "gap01")
+    assert len(rows) == 7 and {row["status"] for row in rows} == {"needs_review"}
+    assert all("a page of this feeder load is missing" in row["note"] for row in rows)
+
+    # the same is said before the cards of a folder on another computer are added
+    encoded = [base64.b64encode(capture_quality.jpeg(page, dpi=(300, 300))).decode() for page in pages]
+    cards = [{"front": front, "back": back} for front, back in zip(encoded[::2], encoded[1::2], strict=True)]
+    checked = capture_quality.check(app.CardApp(library), {"cards": cards, "scan_pairing": "alternating"})
+    assert all(any(w["code"] == "pair" for w in item["issues"]) for item in checked["items"])
 
 
 def test_remote_folder_checks_odd_sequences_before_and_after_queuing(tmp_path, monkeypatch):

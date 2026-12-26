@@ -90,9 +90,32 @@ public enum ScanFolder {
         layout(urls, singleSided: singleSided).0
     }
 
+    private static func stem(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+
+    /// The cards of files whose names say “front” and “back” (front1.jpg, back1.jpg), or nil when they do not.
+    private static func sidesByName(_ sorted: [URL]) -> [(front: URL, back: URL?)]? {
+        var fronts: [(card: String, url: URL)] = [], backs: [String: URL] = [:]
+        for url in sorted {
+            // Frontier and Backman are not sides.
+            guard let said = stem(url).lowercased().wholeMatch(of: /(.*)(front|back)((?:side)?(?![a-z]).*)/) else { return nil }
+            let card = String(said.1 + said.3)
+            if said.2 == "back" {
+                guard backs.updateValue(url, forKey: card) == nil else { return nil }
+            } else {
+                fronts.append((card, url))
+            }
+        }
+        let cards = Set(fronts.map(\.card))
+        guard cards.count == fronts.count, cards.isSuperset(of: backs.keys) else { return nil }
+        return fronts.map { ($0.url, backs[$0.card]) }
+    }
+
     private static func layout(_ urls: [URL], singleSided: Bool) -> ([(front: URL, back: URL?)], ScanPairing) {
-        let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        func stem(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+        // The names without their extension come first, so that Scan.jpeg stands before Scan 1.jpeg.
+        let sorted = urls.sorted {
+            let order = stem($0).localizedStandardCompare(stem($1))
+            return order == .orderedSame ? $0.pathExtension < $1.pathExtension : order == .orderedAscending
+        }
         let byName = Dictionary(grouping: sorted, by: stem)
         let copies = Set(byName.keys.filter { name in
             (name.hasSuffix("_a") || name.hasSuffix("_b")) && byName[String(name.dropLast(2))] != nil
@@ -104,6 +127,9 @@ public enum ScanFolder {
                 return (front, singleSided ? nil : (matching ?? backs.first))
             }
             return (named, singleSided ? .fronts : .named)
+        }
+        if let cards = sidesByName(sorted) {
+            return singleSided ? (cards.map { ($0.front, nil) }, .fronts) : (cards, .named)
         }
         let pages = stride(from: 0, to: sorted.count, by: singleSided ? 1 : 2).map { index -> (URL, URL?) in
             (sorted[index], !singleSided && index + 1 < sorted.count ? sorted[index + 1] : nil)

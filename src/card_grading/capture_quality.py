@@ -67,7 +67,7 @@ def jpeg(image: Image.Image, *, dpi=None) -> bytes:
 
 def photo(encoded, label: str) -> tuple[Image.Image, str]:
     with Image.open(io.BytesIO(decode_image(encoded, label))) as image:
-        return capture.isolate_card(image, portrait=False)
+        return capture.isolate_photo(image)[:2]
 
 
 def _glare(rgb: np.ndarray) -> bool:
@@ -266,14 +266,14 @@ def check(app, options: dict) -> dict:
         for side in SIDES:
             if side == "front" or card.get(side):
                 images[side], notes[side] = photo(card.get(side), f"card {number} {side}")
-        if pairing == "alternating" and not cards[-1].get("back"):
+        if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
                              expected=options.get("rescan_target") or "", number=number)
         results.append({"index": number, "issues": flags})
     start = 0 if pairing == "split_odd" else None
     if scores:
-        start = capture._mispaired_from([b - a if b is not None and a is not None else None for a, b in scores], scores)
+        start = capture._mispaired_from(scores, odd=not cards[-1].get("back"))
     if start is not None:
         for result in results[start:]:
             if not any(w["code"] == "pair" for w in result["issues"]):

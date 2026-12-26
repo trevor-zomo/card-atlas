@@ -556,7 +556,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                               on_progress=lambda done, total, _: self._cropping(job, done, total))
                 if scan_folder:
                     rows = capture.import_cards(pages, self.library, batch, **common,
-                                                odd_pages=pairing == "alternating" and pages[-1].back is None)
+                                                odd_pages=pairing == "alternating" and pages[-1].back is None,
+                                                by_order=pairing == "alternating")
                 else:
                     rows = capture.import_folder(folder, self.library, batch, single_sided=single_sided, **common,
                                                  preserve_sides=options.get("preserve_sides") is True, photo=True)
