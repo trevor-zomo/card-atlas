@@ -342,6 +342,7 @@ class CardOpsMixin:
     def submission_csv(self) -> bytes:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
         _, rows = read_catalogue(self.library)
+        away = specimens.at_psa(self.library, rows)
         fee = self.settings()["fee"]
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
@@ -349,7 +350,7 @@ class CardOpsMixin:
         for row in rows:
             if not duplicates.original(row):
                 continue
-            if (row.get(TRIAGE_COLUMN) or "") != "submit":
+            if (row.get(TRIAGE_COLUMN) or "") != "submit" or row["card_id"] in away:
                 continue
             scanned = prices.scan_grade(row)
             judged = prices.judged_grade(row)
@@ -437,6 +438,9 @@ class CardOpsMixin:
         def change(row: dict) -> None:
             if "duplicate" in changes and duplicates.pending(row):
                 raise ApiError("Confirm this scan in Rescan Center.", HTTPStatus.CONFLICT)
+            if cleaned.get(TRIAGE_COLUMN) == "submit" and card_id in specimens.at_psa(
+                    self.library, read_catalogue(self.library)[1]):
+                raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)
             # Even a single identity edit changes the draft signature. Check the saved
             # evidence first, before losing either the warning or the collector's draft.
             if any(k in cleaned for k in (*CODE_FIELDS, "team", "player_position")) and (
@@ -866,13 +870,17 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
+            away = wanted_set & specimens.at_psa(self.library, rows) if value == "submit" else set()
+            if away == wanted_set:
+                raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)
+            result = {"at_psa": len(away)} if away else {}
             changed = 0
             for row in rows:
-                if row["card_id"] in wanted_set and (row.get(TRIAGE_COLUMN) or "") != value:
+                if row["card_id"] in wanted_set - away and (row.get(TRIAGE_COLUMN) or "") != value:
                     row[TRIAGE_COLUMN] = value
                     changed += 1
             if changed:
                 receipt = activity.commit(self.library, "Updated grading queue", (columns, rows))
                 if options.get("receipt"):
-                    return {"changed": changed, "activity_id": receipt}
-        return {"changed": changed}
+                    result["activity_id"] = receipt
+        return {"changed": changed} | result

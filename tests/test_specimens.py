@@ -98,6 +98,44 @@ def test_evidence_stale_writes_frozen_prediction_and_corrections(api):
     assert len(snapshot["hashes"]) == 2
 
 
+def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
+    def card(cid="c0"):
+        return next(c for c in api.state()["cards"] if c["card_id"] == cid)
+
+    def pulled():
+        return [p["card_id"] for p in api.state()["home"]["storage"]["pulls"]]
+
+    for cid in ("c0", "c2"):
+        api.update_card(cid, {"price_ungraded": "20", "price_psa9": "150"})
+    assert card()["worth_grading"] and card()["set_aside"] and "c0" in pulled()
+    submit(api)
+    away = card()
+    assert not (away["worth_grading"] or away["long_shot"] or away["closer_look"] or away["set_aside"])
+    assert away["location"]["title"] == "At PSA · box · Position 0"
+    assert away["review_summary"]["recommendation"] == "At PSA"
+    assert "c0" not in pulled() and "c2" in pulled()
+
+    # it cannot be queued a second time, alone or with others
+    api.set_triage({"card_ids": ["c2"], "triage": ""})
+    with pytest.raises(ApiError, match="already at PSA") as refused:
+        api.set_triage({"card_ids": ["c0"], "triage": "submit"})
+    assert refused.value.status == 409
+    with pytest.raises(ApiError, match="already at PSA"):
+        api.update_card("c0", {"triage": "submit"})
+    assert api.set_triage({"card_ids": ["c0", "c2"], "triage": "submit"}) == {"changed": 1, "at_psa": 1}
+    # ... and one that was queued again before is not in the list to send
+    catalogue.upsert_card(api.library, {"card_id": "c0", "triage": "submit"})
+    assert card()["triage"] == "" and api.state()["submission"]["cards"] == 1
+    assert b"c2," in api.submission_csv() and b"c0," not in api.submission_csv()
+
+    specimens.record(api, returned(specimens.detail(api, "c0")))
+    back = card()
+    assert back["grading_status"] == "returned" and not back["worth_grading"]
+    assert back["location"]["title"] == "PSA 8 · box · Position 0"
+    assert back["review_summary"]["recommendation"] == "PSA 8" and "01234567" in back["review_summary"]["reason"]
+    assert api.set_triage({"card_ids": ["c0"], "triage": "evaluate"})["changed"] == 1
+
+
 def test_no_return_after_scan_replacement_even_on_refreshed_form(api):
     v = submit(api)
     view = api.update_card("c0", {"note": "Mailed"})

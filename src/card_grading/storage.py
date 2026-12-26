@@ -124,6 +124,8 @@ def _version(record, kinds):
 
 
 def _pull(card, record, review, rescan):
+    if card.get("grading_status") == "submitted":   # it is at PSA, not in its box
+        return None
     cid = card["card_id"]
     if record.get("stamp") != card.get("scanned_at"):
         record = {}

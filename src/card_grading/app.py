@@ -332,6 +332,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places)
+        away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
@@ -359,7 +360,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
-            "submission": submission(kept, settings["fee"]),
+            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"]),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),
             "stale_by_batch": dict(stale),
