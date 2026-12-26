@@ -72,6 +72,8 @@ PAGE = 50
 LOT_RE = re.compile(r"\blots?\b|\blot\(|\(\d+\)\s*(?:cards?|different)|\bcomplete set\b|\bpartial set\b", re.I)
 # "PSA 3 MK", "PSA 8 NM-MT (OC)", "PSA 1(mc) PR": a grade with a qualifier is not a plain grade
 QUALIFIER_RE = re.compile(r"\(\s*(?:OC|ST|PD|OF|MK|MC)\s*\)|(?-i:\b(?:OC|ST|PD|OF|MK|MC)\b)", re.I)
+# Why the images of a card are not to be had. After any other failure the next run asks again
+FINAL_RE = re.compile(r"front (too small|not a JPEG \(b.(?!<)|HTTP 404|HTTP 410)|no large image")
 STOP = threading.Event()
 
 
@@ -93,6 +95,7 @@ class Api:
         self._last = 0.0
 
     def get(self, path: str = "", params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """The answer, ``{}`` when the API knows of no such thing, or None when it does not answer."""
         url = API + path + ("?" + urllib.parse.urlencode(params, safe=",") if params else "")
         attempt = 0
         while not STOP.is_set():
@@ -116,7 +119,7 @@ class Api:
             except urllib.error.HTTPError as err:
                 code = err.code
                 if code in (400, 404):
-                    return None
+                    return {}
                 reason = f"HTTP {code}"
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError, OSError) as err:
                 code = 0
@@ -167,11 +170,14 @@ def fetch_image(url: str, dest: Path) -> dict[str, Any]:
     for attempt in range(4):
         if attempt and STOP.is_set():
             return {"error": "stopped"}
+        wait = 5 * (attempt + 1)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=120) as resp:
                 data = resp.read()
             size = jpeg_size(data)
+            if size is None and data.lstrip().startswith(b"<"):
+                return {"error": "refused with a page"}
             if size is None:
                 return {"error": f"not a JPEG ({data[:8]!r}, {len(data)} bytes)"}
             tmp = dest.with_suffix(".part")
@@ -182,9 +188,14 @@ def fetch_image(url: str, dest: Path) -> dict[str, Any]:
             last = f"HTTP {err.code}"
             if err.code in (404, 410):
                 break
+            if err.code == 403:
+                return {"error": "refused with HTTP 403"}
+            told = err.headers.get("Retry-After") or ""
+            wait = int(told) if told.isdigit() else wait
+            last = "refused with HTTP 429" if err.code == 429 else last
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
             last = f"{type(err).__name__}: {err}"
-        STOP.wait(5 * (attempt + 1))
+        STOP.wait(wait)
     return {"error": last}
 
 
@@ -230,7 +241,8 @@ class Collector:
         self.records: dict[str, dict[str, Any]] = {}     # sale id -> what was written to records.jsonl
         self.items: dict[str, dict[str, Any]] = {}       # sale id -> item answer
         self.done_keys: set[str] = set()                 # cert (or sale id) of every card in the manifest
-        self.failed: dict[str, str] = {}                 # sale id -> why its images were not had
+        self.failed: dict[str, str] = {}                 # sale id -> why its images are not to be had
+        self.refused = 0                                 # cards in a row that the image host turned away
         self.taken_keys: set[str] = set()                # keys of taken sales, so a card sold twice is taken once
         self.by_grade: collections.Counter[str] = collections.Counter()
         self.bytes = 0
@@ -271,7 +283,8 @@ class Collector:
             self.by_grade[row["grade"]] += 1
             self.bytes += row["front"]["bytes"] + (row.get("back") or {}).get("bytes", 0)
         for row in lines("failed.jsonl"):
-            self.failed[row["id"]] = row["why"]
+            if FINAL_RE.match(row["why"]):
+                self.failed[row["id"]] = row["why"]
         state = self.out / "state.json"
         if state.exists():
             self.state = json.loads(state.read_text())
@@ -313,10 +326,17 @@ class Collector:
 
     def _fail(self, row: dict[str, Any], why: str) -> None:
         with self.lock:
-            self.failed[row["id"]] = why
-            self.f_failed.write(json.dumps({"id": row["id"], "key": row["key"], "why": why}) + "\n")
-            self.f_failed.flush()
+            if FINAL_RE.match(why):
+                self.failed[row["id"]] = why
+                self.f_failed.write(json.dumps({"id": row["id"], "key": row["key"], "why": why}) + "\n")
+                self.f_failed.flush()
+            else:
+                self.unanswered += 1
             self.skips["images: " + why.split(" (")[0].split(":")[0]] += 1
+            self.refused = self.refused + 1 if "refused" in why else 0
+            if self.refused == 5:
+                log("the image host refused five cards in a row: stopping")
+                STOP.set()
 
     def _download(self, row: dict[str, Any], item: dict[str, Any]) -> None:
         try:
@@ -333,7 +353,12 @@ class Collector:
             back = None
             if item.get("largeImage2"):
                 back = fetch_image(item["largeImage2"], folder / f"{row['key']}_back.jpg")
-                if "error" in back:
+                problem = back.get("error", "")
+                if problem == "stopped":
+                    return None
+                if problem and not FINAL_RE.match("front " + problem):
+                    return self._fail(row, "back " + problem)
+                if problem:   # there is none
                     back = None
             host = urllib.parse.urlparse(item["largeImage1"]).netloc
             rel = "images/" + grade_dir(row["grade"])
@@ -347,6 +372,7 @@ class Collector:
                 self.f_manifest.write(json.dumps(line) + "\n")
                 self.f_manifest.flush()
                 self.done_keys.add(row["key"])
+                self.refused = 0
                 self.by_grade[row["grade"]] += 1
                 self.bytes += front["bytes"] + (back or {}).get("bytes", 0)
         except Exception as err:   # never let one card stop the run
@@ -378,7 +404,7 @@ class Collector:
         answer = self.api.get(params={
             "gradingService": "PSA", "grades": grade, "category": ",".join(SPORTS),
             "yearMin": years[0], "yearMax": years[1], "page": page, "size": PAGE, "sort": sort})
-        if answer is None:
+        if not answer:
             return [], -1
         return ((answer.get("_embedded") or {}).get("SalesRecords") or [],
                 int((answer.get("page") or {}).get("totalElements") or 0))

@@ -1,11 +1,14 @@
 """NAS publish tests use a disposable library, with no network or external services."""
+import contextlib
 import json
+import os
+import sqlite3
 import sys
 from pathlib import Path
 
 import pytest
 
-from card_grading import capture
+from card_grading import app, capture, pricedb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import library_snapshot as snapshot  # noqa: E402
@@ -56,3 +59,42 @@ def test_cancelled_start_rolls_back_both_directories(tmp_path, monkeypatch):
         snapshot.promote(stage, live, lambda: None, start)
     assert (live / "old").read_bytes() == b"previous"
     assert snapshot.verify(stage)
+
+
+def test_a_library_can_be_synced_again_when_the_app_has_only_opened_it(tmp_path, monkeypatch):
+    source, live = tmp_path / "box", tmp_path / "nas" / "my_cards"
+    live.parent.mkdir()
+    card = {"card_id": "a", "front_file": "a.jpg", "year": "1989", "brand": "Topps", "card_number": "10", "player": ""}
+    capture.write_catalogue(source / "cards.csv", list(card), [card])
+    (source / "a.jpg").write_bytes(b"scan")
+    (source / pricedb.GUIDE_FILE).write_text("year,brand,card_number,player,price_ungraded\n1989,TOPPS,10,A,1.50\n")
+
+    def swap(a, b):
+        a.rename(tmp_path / "temp")
+        b.rename(a)
+        (tmp_path / "temp").rename(b)
+
+    def sync(name):
+        """As scripts/deploy_nas.sh does it: rsync may leave a file's time in whole seconds only."""
+        snapshot.prepare(source, tmp_path / name)
+        for path in (tmp_path / name / "box").iterdir():
+            os.utime(path, (int(path.stat().st_mtime),) * 2)
+        stage = live.parent / f".library.{name}"
+        (tmp_path / name / "box").rename(stage)
+        snapshot.promote(stage, live, lambda: None, lambda: None)
+
+    monkeypatch.setattr(snapshot, "exchange", swap)
+    for name in ("first", "second", "third"):
+        (tmp_path / name).mkdir()
+    sync("first")
+    nas = app.CardApp(live, "", "")
+    assert [shown["card_id"] for shown in nas.state()["cards"]] == ["a"]
+    assert pricedb.revision(live)
+    with contextlib.closing(sqlite3.connect(live / "cards.db")) as conn:
+        conn.execute("CREATE TABLE made_by_a_newer_app (note TEXT)")
+    sync("second")
+
+    nas.update_card("a", {"player": "Player B"})
+    with pytest.raises(ValueError, match="independent edits"):
+        sync("third")
+    assert "PLAYER B" in (live / "cards.csv").read_text()   # and the edit is still there

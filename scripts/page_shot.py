@@ -89,8 +89,14 @@ try:
         send("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme",
                                                        "value": "light" if args.light else "dark"}])
         send("Page.enable")
-        send("Page.navigate", url=args.url)
+        problem = send("Page.navigate", url=args.url).get("errorText")
+        if problem:
+            raise SystemExit(f"{args.url} did not load: {problem}")
         time.sleep(args.wait)
+        status = send("Runtime.evaluate", returnByValue=True, expression=(
+            "performance.getEntriesByType('navigation')[0]?.responseStatus"))["result"].get("value") or 0
+        if status >= 400:
+            raise SystemExit(f"{args.url} answered with HTTP {status}")
         for expression in args.js:
             result = send("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
             value = result.get("result", {})

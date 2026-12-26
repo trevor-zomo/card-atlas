@@ -15,6 +15,7 @@ from pathlib import Path
 
 MANIFEST = ".library-snapshot.json"
 IGNORED = {MANIFEST, "cards.csv.lock", ".DS_Store"}
+DATABASES = ("cards.db", "prices.db")
 
 
 def fingerprint(path):
@@ -25,6 +26,23 @@ def fingerprint(path):
     return value.hexdigest()
 
 
+def contents(path):
+    """The fingerprint of a database by its rows. A newer app changes the file when it opens it, and no row."""
+    value = hashlib.sha256()
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?immutable=1&mode=ro", uri=True)) as conn:
+        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
+            for row in conn.execute(f'SELECT * FROM "{table}"'):
+                value.update(ascii((table, row)).encode())
+    return value.hexdigest()
+
+
+def settle(root):
+    """Take in the -wal and -shm files that a stopped app left behind. They stay while another program has them open."""
+    for path in filter(Path.is_file, map(root.joinpath, DATABASES)):
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
 def revision(root):
     result = {}
     for path in sorted(root.rglob("*")):
@@ -33,7 +51,8 @@ def revision(root):
         if path.is_file() and path.name not in IGNORED:
             if path.name.endswith(("-wal", "-shm", "-journal")):
                 raise ValueError(f"Active SQLite files at {path}. Close the library before switching.")
-            result[str(path.relative_to(root))] = fingerprint(path)
+            database = path.parent == root and path.name in DATABASES
+            result[str(path.relative_to(root))] = contents(path) if database else fingerprint(path)
     return result
 
 
@@ -63,12 +82,22 @@ def verify(root):
 
 
 def prepare(library, destination):
+    from card_grading import pricedb, specimens
+    from card_grading.app_settings import read_catalogue
     from card_grading.backup import back_up
 
     target = destination / library.name
     if target.exists():
         raise FileExistsError(target)
     back_up(library, destination)
+    # What the app would write by itself when it first opens the copy, which would then look edited: the
+    # identities of cards that are new to it, and price lists again once their CSV file has another time.
+    # (rsync may leave whole seconds only)
+    for path in target.glob("*.csv"):
+        os.utime(path, (int(path.stat().st_mtime),) * 2)
+    specimens.registry(target, read_catalogue(target)[1])
+    pricedb.ensure_synced(target)
+    settle(target)
     (target / MANIFEST).write_text(json.dumps(revision(target), sort_keys=True))
     verify(target)
 
@@ -89,6 +118,7 @@ def promote(staged, target, stop, start):
         target.mkdir()
     try:
         stop()
+        settle(target)
         current = revision(target)
         baseline = target / MANIFEST
         if current and current != incoming and (

@@ -34,6 +34,8 @@ import requests
 from PIL import Image
 
 USER_AGENT = "card-grading-research/1.0"
+# The page of a bot check, which may come with status 200 in place of the one that was asked for
+CHALLENGE_RE = re.compile(r"<title>\s*Just a moment|_cf_chl_opt|captcha-delivery\.com|_Incapsula_Resource", re.I)
 
 # Strict single-card sports PSA 1-10 filters
 QUAL_OR_AUTH_RE = re.compile(
@@ -170,73 +172,63 @@ class PoliteClient:
         self.delay = max(0.0, delay)
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
-        self.consecutive_blocks = 0
+        self.refusals: Counter[str] = Counter()  # in a row, by host: the images have one of their own
+        self.unanswered = 0
         self._last_html_ts = 0.0
 
-    def get_html(self, url: str) -> str | None:
-        elapsed = time.monotonic() - self._last_html_ts
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
+    def _go_on(self, host: str) -> None:
+        if self.refusals[host] >= 5:
+            raise RuntimeError(f"Aborting: {host} refused 5 requests in a row")
 
-        for attempt in range(4):
+    def _get(self, url: str, attempts: int, pause: float) -> requests.Response | None:
+        """The answer of the site, or None when it gives none for now. A refusal is a 403, a 429 or a bot check."""
+        host, problem = urllib.parse.urlsplit(url).netloc, ""
+        for attempt in range(attempts):
+            self._go_on(host)
+            wait = pause * 2**attempt
             try:
                 resp = self.session.get(url, timeout=(10, 30))
             except requests.RequestException as err:
-                if attempt == 3:
-                    print(f"[WARN] GET failed ({url}): {err}", flush=True)
-                    return None
-                time.sleep(1.5 * (2**attempt))
-                continue
-            finally:
-                self._last_html_ts = time.monotonic()
-
-            if resp.status_code in (403, 429):
-                self.consecutive_blocks += 1
-                if self.consecutive_blocks >= 5:
-                    raise RuntimeError(
-                        f"Aborting: {self.consecutive_blocks} consecutive HTTP {resp.status_code} responses"
-                    )
-                if resp.status_code == 403:
-                    # Do not try to bypass 403 blocks; pause briefly and let caller skip/abort
-                    time.sleep(3.0)
-                    return None
-                time.sleep(3.0 * (2**attempt))
-                continue
-
-            if resp.status_code >= 500:
-                if attempt == 3:
-                    print(f"[WARN] HTTP {resp.status_code} on {url}", flush=True)
-                    return None
-                time.sleep(1.5 * (2**attempt))
-                continue
-
-            if 400 <= resp.status_code < 500:
-                self.consecutive_blocks = 0
-                if resp.status_code != 404:
-                    print(f"[WARN] HTTP {resp.status_code} on {url}", flush=True)
-                return None
-
-            self.consecutive_blocks = 0
-            resp.raise_for_status()
-            return resp.text
+                problem = str(err)
+            else:
+                problem = f"HTTP {resp.status_code}"
+                page = resp.text if "html" in resp.headers.get("Content-Type", "") else ""
+                if resp.status_code in (403, 429) or CHALLENGE_RE.search(page):
+                    self.refusals[host] += 1
+                    self._go_on(host)
+                    told = resp.headers.get("Retry-After", "")
+                    wait = int(told) if told.isdigit() else 3.0 * 2**attempt
+                    if resp.status_code != 429:  # a block is not to be got around: go on without this one
+                        time.sleep(wait)
+                        break
+                elif resp.status_code < 500:
+                    self.refusals[host] = 0
+                    return resp
+            if attempt < attempts - 1:
+                time.sleep(wait)
+        print(f"[WARN] No answer for {url}: {problem}", flush=True)
+        self.unanswered += 1
         return None
+
+    def get_html(self, url: str) -> str | None:
+        """A page, "" when the site has none there, or None when it did not answer."""
+        elapsed = time.monotonic() - self._last_html_ts
+        if elapsed < self.delay:
+            time.sleep(self.delay - elapsed)
+        resp = self._get(url, attempts=4, pause=1.5)
+        self._last_html_ts = time.monotonic()
+        if resp is None:
+            return None
+        if resp.status_code not in (200, 404):
+            print(f"[WARN] HTTP {resp.status_code} on {url}", flush=True)
+        return resp.text if resp.status_code < 400 else ""
 
     def fetch_image_bytes(self, url: str) -> bytes | None:
-        for attempt in range(3):
-            try:
-                resp = self.session.get(url, timeout=(10, 30))
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(1.0 * (2**attempt))
-                    continue
-                if 400 <= resp.status_code < 500:
-                    return None
-                resp.raise_for_status()
-                return resp.content
-            except requests.RequestException:
-                if attempt == 2:
-                    return None
-                time.sleep(1.0 * (2**attempt))
-        return None
+        """An image, b"" when the site has none there, or None when it did not answer."""
+        resp = self._get(url, attempts=3, pause=1.0)
+        if resp is None:
+            return None
+        return resp.content if resp.status_code < 400 else b""
 
 
 def verify_and_decode_jpeg(raw: bytes) -> tuple[Image.Image, tuple[int, int]] | None:
@@ -633,7 +625,7 @@ class AuctionCollector:
             return "grade_capped", None
 
         f_bytes = self.client.fetch_image_bytes(item["front_url"])
-        if not f_bytes:
+        if f_bytes is None:
             return "front_dl_err", None
         f_dec = verify_and_decode_jpeg(f_bytes)
         if f_dec is None:
@@ -645,10 +637,11 @@ class AuctionCollector:
         back_url = item.get("back_url")
         if back_url:
             b_bytes = self.client.fetch_image_bytes(back_url)
-            if b_bytes:
-                b_dec = verify_and_decode_jpeg(b_bytes)
-                if b_dec is not None:
-                    b_im, b_size = b_dec
+            if b_bytes is None:
+                return "back_dl_err", None
+            b_dec = verify_and_decode_jpeg(b_bytes)
+            if b_dec is not None:
+                b_im, b_size = b_dec
 
         card_dir = self.raw_dir / f"psa{grade}" / lot_id
         save_image_atomic(f_im, card_dir / "front.jpg")
@@ -720,6 +713,7 @@ class AuctionCollector:
                     continue
 
                 newly_seen: list[str] = []
+                unanswered: set[str] = set()  # not on the seen list, so that the next run asks for them again
                 accepted_items: list[dict[str, Any]] = []
                 for lp in lot_paths:
                     if not replay_mode and lp in self.seen_lots:
@@ -735,6 +729,8 @@ class AuctionCollector:
                     self.lots_inspected += 1
                     if not lot_html:
                         self.skips["lot_http_err"] += 1
+                        if lot_html is None:
+                            unanswered.add(lp)
                         continue
                     item = lot_parser(lp, lot_html)
                     if item is None:
@@ -743,7 +739,7 @@ class AuctionCollector:
                     if self._grade_capped(item["grade"]):
                         self.skips["grade_capped"] += 1
                         continue
-                    accepted_items.append(item)
+                    accepted_items.append(item | {"lot_path": lp})
                     if (
                         self.args.max_lots
                         and sum(self.grade_counts.values()) + len(accepted_items) >= self.args.max_lots
@@ -753,7 +749,7 @@ class AuctionCollector:
                 if accepted_items:
                     results = list(pool.map(self._download_and_save_one, accepted_items))
                     with self.manifest_path.open("a") as mf:
-                        for status, rec in results:
+                        for item, (status, rec) in zip(accepted_items, results, strict=True):
                             if status == "saved" and rec is not None:
                                 if not self._grade_capped(rec["grade"]):
                                     mf.write(json.dumps(rec) + "\n")
@@ -761,8 +757,10 @@ class AuctionCollector:
                                     self.grade_counts[int(rec["grade"])] += 1
                             else:
                                 self.skips[status] += 1
+                                if status in ("front_dl_err", "back_dl_err"):
+                                    unanswered.add(item["lot_path"])
 
-                self._record_seen(newly_seen)
+                self._record_seen([lp for lp in newly_seen if lp not in unanswered])
                 self._write_status(free_gb, label)
                 print(
                     f"[{self.args.source}] {label} | saved={sum(self.grade_counts.values())} "
@@ -775,9 +773,11 @@ class AuctionCollector:
                     break
 
         free_gb = shutil.disk_usage(self.out_dir).free / float(1024**3)
-        self._write_status(free_gb, "completed")
+        missed = self.client.unanswered
+        ended = f"UNFINISHED ({missed} requests were not answered: run again)" if missed else "COMPLETE"
+        self._write_status(free_gb, "unfinished" if missed else "completed")
         print(
-            f"[{self.args.source}] COMPLETE saved={sum(self.grade_counts.values())} "
+            f"[{self.args.source}] {ended} saved={sum(self.grade_counts.values())} "
             f"grades={dict(sorted(self.grade_counts.items()))} skips={dict(self.skips.most_common(8))}",
             flush=True,
         )
@@ -802,7 +802,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--replay-seen-regex",
         default="",
-        help="Optional regex to replay unsaved paths from seen_lots.txt (e.g. previously capped PSA 8 lots)",
+        help="Optional regex to replay unsaved paths from seen_lots.txt (e.g. previously capped PSA 8 lots, or "
+             "lots that a run before December 2026 gave up although the site had only refused for a while)",
     )
     parser.add_argument("--min-free-gb", type=float, default=150.0, help="Stop cleanly below this free disk GB")
     parser.add_argument("--delay", type=float, default=0.4, help="Seconds between HTML requests")

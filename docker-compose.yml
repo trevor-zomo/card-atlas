@@ -15,8 +15,9 @@ services:
       TZ: "${TZ:-America/Los_Angeles}"
       CARD_LIBRARY_DIR: /data/my_cards
       CARD_LIBRARY_LABEL: "${CARD_LIBRARY_LABEL:-NAS}"
-      CARD_READER_URL: "${CARD_READER_URL:-http://192.168.4.59:8001}"
-      CARD_GRADER_URL: "${CARD_GRADER_URL:-http://192.168.4.213:8002}"
+      # (a dash without a colon: set to an empty value, there is no reader or no grader)
+      CARD_READER_URL: "${CARD_READER_URL-http://192.168.4.59:8001}"
+      CARD_GRADER_URL: "${CARD_GRADER_URL-http://192.168.4.213:8002}"
       CARD_GRADING_APP_TOKEN: "${CARD_GRADING_APP_TOKEN:-}"
       # the scanner's address, when it is not found by asking around (several: separated by commas)
       CARD_GRADING_SCANNER_IP: "${CARD_GRADING_SCANNER_IP:-}"

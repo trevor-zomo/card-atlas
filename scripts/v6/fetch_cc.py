@@ -37,11 +37,14 @@ def download(task):
                 if response.geturl().split(":")[0] != "https":
                     raise ValueError("insecure redirect")
                 data = response.read(32000001)
+                size = int(response.headers.get("Content-Length") or 0)
             if len(data) > 32000000:
                 raise ValueError("too large")
+            if len(data) < size:
+                raise ValueError("connection closed early")
             tmp.write_bytes(data)
             with Image.open(tmp) as im:
-                im.verify()
+                im.load()  # verify() does not notice that the end of a JPEG is missing
             tmp.replace(path)
             return [cid, side, "ok"]
         except (OSError, ValueError) as exc:
