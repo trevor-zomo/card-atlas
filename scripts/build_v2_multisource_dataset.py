@@ -751,6 +751,8 @@ def _make_record(cand: CardCandidate) -> dict[str, Any]:
         "year": cand.year,
         "item_name": cand.item_name,
         "paths": {k: f"{rel_dir}/{k}.jpg" for k in VIEW_KEYS},
+        # Without this a tall card looks like a slab to extract_card_cv_features.py, which cuts it once more.
+        "already_cropped": True,
     }
 
 

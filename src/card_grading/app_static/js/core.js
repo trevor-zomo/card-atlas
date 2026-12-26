@@ -397,7 +397,7 @@ function renderModelStatus(service, name, checking) {
   $(service + "-check").disabled = checking;
   const detail = [
     info.detail, info.model, info.checked_at && "Checked " + info.checked_at.replace("T", " "),
-    info.best_val_mae != null && "Average test error of " + Number(info.best_val_mae).toFixed(2) + " grades"
+    info.best_val_mae != null && "off by " + Number(info.best_val_mae).toFixed(2) + " of a grade on average, on cards it was not trained on"
   ].filter(Boolean).join(" · ");
   $(service + "-info").hidden = !detail;
   $(service + "-info-text").textContent = detail;

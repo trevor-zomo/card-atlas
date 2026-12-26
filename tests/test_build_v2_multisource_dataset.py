@@ -734,6 +734,19 @@ def test_cc_fast_path_reuses_six_views_without_recropping(tmp_path: Path, monkey
         assert dst_bytes == src_bytes
 
 
+def test_a_card_as_narrow_as_a_slab_is_measured_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tobacco card of 1.44 x 2.63 inches. Its stored face was cut once more, down to the middle of the picture."""
+    import extract_card_cv_features as measure
+
+    make_synthetic_portrait_slab(432, 789).save(tmp_path / "card.png")
+    monkeypatch.setattr(mod, "crop_psa_pair", lambda front, back, **_: (front, back, "cut out"))
+    cand = mod.CardCandidate("t206", "rea", "1", 5, "Baseball", 1910, "", *[tmp_path / "card.png"] * 2)
+    _, record, _ = mod.process_one_card(cand, tmp_path / "cards")
+    assert record is not None
+    row = measure._extract_row(record, tmp_path)
+    assert row is not None and row["features"]["front_min_dim"] == 432
+
+
 # ---------------------------------------------------------------------------
 # 8. Stratified zero-leakage splits
 # ---------------------------------------------------------------------------

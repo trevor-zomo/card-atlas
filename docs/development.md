@@ -236,6 +236,8 @@ See [`ops/README.md`](../ops/README.md) for homelab auto-start systemd units, Sp
 
 The two PSA dataset builders share [`scripts/slab_crop.py`](../scripts/slab_crop.py) and [`scripts/extract_card_cv_features.py`](../scripts/extract_card_cv_features.py)—keep both modules alongside the builders when copying scripts to a training host. For raw slab photos, the builders locate each label independently, check card outlines on both faces, and skip uncertain/mismatched pairs before cropping corners. The multisource builder reuses existing six-view Collector Crypt exports as supplied; rebuild from raw photos to apply the updated boundary checks.
 
+The multisource builder records that its faces are cropped (`"already_cropped": true`). Sets built before December 2026 lack the field, so a tall card (tobacco, tall boy) was taken for a slab and only the middle of its picture was measured: add the field to every line of their `*.jsonl` files, extract the measurements again without `--resume`, and refit the fusion.
+
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
 
 Pushes to `main`, pull requests, and manual **Actions → CI → Run workflow** runs execute five parallel jobs:

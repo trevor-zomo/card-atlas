@@ -782,7 +782,7 @@ struct ToolsView: View {
                     if let grader, grader.reachable == true {
                         let facts = [
                             grader.model.isEmpty ? nil : grader.model,
-                            grader.bestValMae.map { "off by \(String(format: "%.2f", $0)) of a grade on average, on cards it had not seen" },
+                            grader.bestValMae.map { "off by \(String(format: "%.2f", $0)) of a grade on average, on cards it was not trained on" },
                             grader.epoch.map { "epoch \($0)" },
                         ].compactMap { $0 }
                         if !facts.isEmpty {

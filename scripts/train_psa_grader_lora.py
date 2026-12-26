@@ -231,7 +231,8 @@ def evaluate_split(
         pred_g = parse_predicted_grade(text)
         if pred_g is None:
             parse_fail += 1
-            continue
+            # No readable answer is the worst answer. Left out, a model that says nothing would have no error.
+            pred_g = 1 if true_g > 5 else 10
         preds.append(pred_g)
         trues.append(true_g)
         abs_e = abs(pred_g - true_g)
@@ -249,7 +250,8 @@ def evaluate_split(
 
     metrics = {
         "tag": tag,
-        "evaluated": len(preds),
+        "n": len(preds),
+        "evaluated": len(preds) - parse_fail,
         "parse_fail": parse_fail,
         "exact_acc": round(exact, 4),
         "within1_acc": round(within1, 4),

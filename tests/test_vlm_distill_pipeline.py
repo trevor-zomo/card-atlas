@@ -9,10 +9,16 @@ import ast
 import importlib.util
 import json
 import math
+import random
+import re
 import sys
+import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -39,8 +45,8 @@ ev = _load("eval_vision_and_vlm")
 
 def _trainer_namespace() -> dict[str, Any]:
     tree = ast.parse((SCRIPTS / "train_psa_grader_lora.py").read_text())
-    wanted_assign = {"PSA_TIER_LABELS", "GRADING_PROMPT", "IMAGE_KEYS", "IMAGE_LABELS"}
-    wanted_funcs = {"build_user_messages", "target_json_str"}
+    wanted_assign = {"PSA_TIER_LABELS", "GRADING_PROMPT", "IMAGE_KEYS", "IMAGE_LABELS", "GRADE_JSON_RE"}
+    wanted_funcs = {"build_user_messages", "target_json_str", "parse_predicted_grade", "evaluate_split"}
     body: list[ast.stmt] = []
     for node in tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -48,9 +54,11 @@ def _trainer_namespace() -> dict[str, Any]:
             if any(isinstance(t, ast.Name) and t.id in wanted_assign for t in targets):
                 body.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+            node.decorator_list = []  # @torch.no_grad()
             body.append(node)
     module = ast.Module(body=body, type_ignores=[])
-    ns: dict[str, Any] = {"json": json, "Any": Any}
+    ns: dict[str, Any] = {"json": json, "math": math, "random": random, "re": re, "time": time,
+                          "defaultdict": defaultdict, "Any": Any}
     exec(compile(module, "train_psa_grader_lora.py", "exec"), ns)  # noqa: S102 - trusted repo source
     return ns
 
@@ -74,6 +82,24 @@ def test_defect_prompt_keeps_trainer_prompt_header_for_six_views():
     prompt = bd.defect_prompt(list(bd.IMAGE_LABELS))
     trainer_lines = TRAINER["GRADING_PROMPT"].split("\n")
     assert prompt.split("\n")[:3] == trainer_lines[:3]
+
+
+def _score_of_lora(answers: list[str]) -> dict[str, Any]:
+    """What the trainer makes of a model that gives these answers to cards of grade 1, 2, 3 and so on."""
+    processor, model = MagicMock(), MagicMock()
+    processor.return_value.to.return_value = {"input_ids": np.zeros((1, 2))}
+    model.generate.return_value = np.zeros((1, 3))
+    processor.decode.side_effect = answers
+    cards = [{"grade": g, "images": [], "record": {"sport": "Baseball"}} for g in range(1, len(answers) + 1)]
+    return TRAINER["evaluate_split"](model, processor, cards, "cpu")
+
+
+def test_a_lora_that_answers_nothing_readable_scores_worse_than_one_that_is_wrong():
+    wrong = _score_of_lora([json.dumps({"psa_grade": max(1, g - 2)}) for g in range(1, 11)])
+    mute = _score_of_lora(["!!!!!!!!"] * 10)
+    assert (wrong["mae"], wrong["n"], wrong["evaluated"]) == (1.7, 10, 10)
+    assert (mute["mae"], mute["n"], mute["evaluated"], mute["parse_fail"]) == (7, 10, 0, 10)
+    assert mute["exact_acc"] == mute["within1_acc"] == 0
 
 
 def test_assistant_target_serialization_matches_trainer():
