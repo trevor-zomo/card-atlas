@@ -63,7 +63,7 @@ Built with Swift 6 (`Package.swift`) + Xcode project (`CardGrading.xcodeproj`) t
 Inside each library directory (e.g., `./my_cards/`):
 
 - **`cards.db`** — Primary SQLite database storing the catalogue, permanent copy/capture UUIDs, activity & undo history, review/cleanup/rescan session state, storage moves, pull marks, and PSA submission history.
-- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
+- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. An edit made outside the app (e.g. in a spreadsheet) is read in and listed in **Activity** with **Undo**; a file without cards, without a `card_id` column, or cut off in a card is refused and changes nothing. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
 - **`prices.db`**, **`price_guide.csv`**, **`checklist.csv`**, **`watchlist.csv`** — Local offline pricing, set checklists, and player alerts.
 - **`settings.json`** — Library-specific fees, thresholds, `auto` flag, and model URLs.
 - **`originals/`**, **`failed_scans/`**, **`calibration/`**, **`boundary-reviews/`**, **`finding-reviews/`** — Preserved pre-rotation scans, jam recovery queues, calibration artifacts, and per-image diagnostic reviews.

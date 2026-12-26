@@ -7,7 +7,9 @@ import os
 import sqlite3
 from pathlib import Path
 
-from card_grading import backup, capture, catalogue
+import pytest
+
+from card_grading import activity, app, backup, capture, catalogue
 
 
 def _sample_rows() -> tuple[list[str], list[dict[str, str]]]:
@@ -280,3 +282,121 @@ def test_rapid_backups_restore_latest_even_with_old_csv(tmp_path, monkeypatch):
         archives = list((saved / "catalogues").glob("cards-*.csv"))
         assert len(archives) == 2
         assert sorted(catalogue._read_csv_raw(a)[1][0]["ai_grade"] for a in archives) == ["8", "9"]
+
+
+def _save_outside(csv_path: Path, cols: list[str], rows: list[dict], encoding: str = "utf-8", **how) -> None:
+    """Save cards.csv as a spreadsheet does, which knows nothing of the app or of its lock."""
+    with open(csv_path, "w", newline="", encoding=encoding) as f:
+        writer = csv.DictWriter(f, fieldnames=cols, **how)
+        writer.writeheader()
+        writer.writerows(rows)
+    st = csv_path.stat()
+    os.utime(csv_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+
+def test_an_edit_from_outside_is_listed_in_activity_and_can_be_undone(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    third = dict(rows[1], card_id="box01-0003", player="Rickey Henderson")
+    capture.write_catalogue(csv_path, cols, [*rows, third])
+
+    # the spreadsheet was sorted and one of its lines was deleted, one was changed and one was added
+    changed = dict(rows[0], ai_grade="3")
+    added = dict(third, card_id="box01-0009", player="Added By Hand")
+    _save_outside(csv_path, cols, [third, changed, added])
+
+    assert capture.read_catalogue(csv_path)[1] == [third, changed, added]
+    (event,) = activity.history(tmp_path)["items"]
+    assert event["title"] == "Edited cards.csv outside the app" and event["can_undo"]
+    activity.undo(app.CardApp(tmp_path), {"id": event["id"]})
+    after = {row["card_id"]: row for row in capture.read_catalogue(csv_path)[1]}
+    assert after == {row["card_id"]: row for row in (*rows, third)}   # (the line that was added is gone again)
+
+
+@pytest.mark.parametrize("spoil", [
+    lambda data: b"",                                              # it was opened for writing just now
+    lambda data: data.partition(b"\n")[0] + b"\n",                 # nothing but the names of the columns
+    lambda data: data[:-20],                                       # half written
+    lambda data: data.replace(b"card_id", b"Card", 1),             # another table
+    lambda data: data.replace(b"Nolan", "Nol\u00e1n".encode("cp1252"), 1),
+], ids=["empty", "no cards", "half", "no card_id", "not UTF-8"])
+def test_a_file_that_is_no_finished_list_of_the_cards_does_not_replace_them(tmp_path: Path, spoil) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    spoiled = spoil(csv_path.read_bytes())
+    csv_path.write_bytes(spoiled)
+
+    for read in (lambda: capture.read_catalogue(csv_path), lambda: catalogue.count_cards(tmp_path)):
+        with pytest.raises(catalogue.CatalogueError, match="Nothing was changed"):
+            read()
+    assert csv_path.read_bytes() == spoiled
+    csv_path.unlink()                    # as the message says: the cards are in the database as they were
+    assert capture.read_catalogue(csv_path) == (cols, rows)
+
+
+@pytest.mark.parametrize("how", [dict(encoding="utf-8-sig"), dict(encoding="utf-8-sig", delimiter=";"),
+                                 dict(delimiter="\t")], ids=["mark", "semicolons", "tabs"])
+def test_a_file_as_a_spreadsheet_saves_it_reads_the_same(tmp_path: Path, how) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    rows[0]["player"] = "Nolan Ryan; \u201cThe Express\u201d, jr."
+    _save_outside(csv_path, cols, [*rows, dict.fromkeys(cols, "")], **how)   # (with an empty line at its end)
+    assert capture.read_catalogue(csv_path) == (cols, rows)
+
+
+def test_rows_from_before_an_edit_outside_are_not_written_over_it(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    scanned = dict(card_id="box01-0003", batch="box01", scanned_at="today")
+    receipts = iter(["first", "second"])
+    ways = {
+        "9": lambda rows: capture.write_catalogue(csv_path, cols, rows),
+        "8": lambda rows: catalogue.commit_review(tmp_path, lambda db: None, (cols, rows)),
+        "7": lambda rows: catalogue.commit_upload(csv_path, cols, [*rows, scanned], next(receipts), [scanned]),
+    }
+    for grade, save in ways.items():
+        columns, before = capture.read_catalogue(csv_path)
+        _save_outside(csv_path, columns, [dict(row, triage=f"note {grade}") for row in before])
+        outside = csv_path.read_bytes()
+        with pytest.raises(catalogue.CatalogueChanged, match="try again"):
+            save([dict(row, ai_grade=grade) for row in before])
+        assert csv_path.read_bytes() == outside
+        save([dict(row, ai_grade=grade) for row in capture.read_catalogue(csv_path)[1]])
+        for row in capture.read_catalogue(csv_path)[1][:2]:
+            assert (row["ai_grade"], row["triage"]) == (grade, f"note {grade}")
+    assert catalogue.count_cards(tmp_path) == 3
+
+
+def test_a_library_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", "1")
+    rows[0]["ai_grade"] = "10"
+    capture.write_catalogue(csv_path, cols, rows)
+    os.utime(csv_path, (1_700_000_000, 1_700_000_000))   # copied: the contents of the older file are the same
+    assert capture.read_catalogue(csv_path)[1] == rows
+    rows[1]["ai_grade"] = "4"
+    capture.write_catalogue(csv_path, cols, rows)
+    assert capture.read_catalogue(csv_path)[1] == rows
+    assert not activity.history(tmp_path)["items"]
+
+
+def test_saves_go_on_in_the_file_while_the_database_is_busy(tmp_path: Path, monkeypatch) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(catalogue, "_replace_db_contents", locked)
+        for grade in ("7", "6", "5"):        # (the app's own saves, which the database has not heard of)
+            rows[1]["ai_grade"] = grade
+            capture.write_catalogue(csv_path, cols, rows)
+            assert capture.read_catalogue(csv_path)[1] == rows
+    assert catalogue.get_card(tmp_path, "box01-0002")["ai_grade"] == "5"

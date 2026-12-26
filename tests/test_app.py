@@ -275,6 +275,61 @@ def test_assess_puts_cards_right_that_were_saved_back_first(server, library, tmp
     assert "had the back" not in wait_for_job(server)["message"]
 
 
+def damage(path):
+    """Write over the first pages of a database, as a disk or a sync program that goes wrong does."""
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    data = path.read_bytes()
+    path.write_bytes(b"\xff" * 4096 + data[4096:])
+
+
+def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve_library):
+    before = app.read_catalogue(library)
+    damage(library / "cards.db")
+    with serve_library(library, url=NO_READER) as (_, server):
+        assert call(server + "/api/card/box01-0002", {"own_grade": "8"})[0] == 200
+        (event,) = [item for item in call(server + "/api/activity")[1]["items"] if item["kind"] == "notice"]
+        assert event["title"] == "Rebuilt the damaged card database" and event["count"] == 3
+        assert not event["can_undo"]
+        columns, rows = app.read_catalogue(library)
+        assert [row.pop("own_grade") for row in rows] == ["", "8", ""]
+        assert [{key: row[key] for key in before[0]} for row in rows] == before[1]
+        assert len(list(library.glob("cards.db.damaged-*"))) == 1
+
+        # ... and also when that happens while it is open
+        damage(library / "cards.db")
+        assert call(server + "/api/card/box01-0003", {"own_grade": "7"})[0] == 200
+    assert [row["own_grade"] for row in app.read_catalogue(library)[1]] == ["", "8", "7"]
+
+
+def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(library, monkeypatch):
+    damage(library / "cards.db")
+    (library / "cards.csv").write_text("Name,Price\nNolan Ryan,12\n")
+    before = {path.name: path.read_bytes() for path in library.iterdir() if path.is_file()}
+    with pytest.raises(SystemExit) as ended:
+        app.main(["--library", str(library), "--port", "0"])
+    assert "Restore the library from a backup" in str(ended.value)
+    assert before.items() <= {path.name: path.read_bytes() for path in library.iterdir() if path.is_file()}.items()
+
+
+def test_an_edit_that_meets_a_spreadsheet_is_refused_with_a_plain_sentence(server, library, monkeypatch):
+    from card_grading import catalogue
+
+    path = library / "cards.csv"
+    real = catalogue._require_seen
+
+    def saved_meanwhile(conn, csv_path):   # between the reading of the rows and the writing of them
+        monkeypatch.setattr(catalogue, "_require_seen", real)
+        path.write_bytes(path.read_bytes().replace(b"box01-0001,", b'box01-0001 ,'))
+        real(conn, csv_path)
+
+    monkeypatch.setattr(catalogue, "_require_seen", saved_meanwhile)
+    status, answer = call(server + "/api/card/box01-0002", {"own_grade": "8"})
+    assert (status, answer["error"]) == (409, "cards.csv was changed by another program in the meantime. "
+                                              "This change was not saved: try again")
+    assert call(server + "/api/card/box01-0002", {"own_grade": "8"})[0] == 200
+
+
 def test_the_app_can_be_started_with_model_servers_of_its_own(library):
     servers = "http://localhost:8001,http://localhost:8002"
     state = app.CardApp(library, servers).state()

@@ -17,6 +17,7 @@ from card_grading import (
     capture,
     capture_quality,
     card_driver,
+    catalogue,
     duplicates,
     grader,
     identify,
@@ -90,7 +91,8 @@ class PipelineMixin:
                 job.at("stopped")
                 job.ended("done", str(stopped))
             except (capture.CaptureError, identify.IdentifyError, prices.PriceError, pricedb.PriceDbError,
-                    backup.BackupError, sets.SetError, grader.GraderError, ApiError) as error:
+                    backup.BackupError, sets.SetError, grader.GraderError, catalogue.CatalogueError,
+                    ApiError) as error:
                 job.ended("failed", str(error))
             except Exception as error:   # shown in the app instead of ending the thread silently
                 job.say(traceback.format_exc())

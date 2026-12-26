@@ -119,27 +119,44 @@ def _restore(library: Path, images: dict) -> None:
             raise ApiError("The saved scan is missing or damaged. Restore the library backup.", HTTPStatus.CONFLICT)
         if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             write_image(path, saved[0][0])
+    for rel in images:   # what an interrupted swap had put aside: the next swap would take it for the other side
+        path = _path(library, rel)
+        path.with_name(path.name + ".swap").unlink(missing_ok=True)
 
 
 def recover(library: Path) -> None:
     """Called under the library lock on startup and after an interrupted media change."""
     pending = catalogue.review_data(library, "SELECT files FROM image_recovery")
     if pending:
-        _restore(library, json.loads(pending[0][0]))
-        catalogue.commit_review(library, lambda db: db.execute("DELETE FROM image_recovery"))
+        images = json.loads(pending[0][0])
+        _restore(library, images)
+
+        def done(db):
+            db.execute("DELETE FROM image_recovery")
+            # the copies were made for the change that did not happen, unless an earlier one is listed with them
+            db.executemany("DELETE FROM activity_images WHERE digest=? AND NOT EXISTS "
+                           "(SELECT 1 FROM activity WHERE instr(payload, digest))",
+                           [(digest,) for digest in set(images.values())])
+
+        catalogue.commit_review(library, done)
 
 
 @contextlib.contextmanager
-def media(library: Path, paths):
-    """Save durable originals before touching either side. Clear recovery only at commit."""
+def media(library: Path, paths, *, keep=True):
+    """Save durable originals before touching either side. Clear recovery only at commit.
+
+    Pass ``keep=False`` for a change that Activity does not list: nothing would ever ask for its photos again.
+    """
     if not paths:
         yield {}
         return
     recover(library)
-    saved = {}
+    saved, fresh = {}, set()
 
     def begin(db):
+        known = {digest for (digest,) in db.execute("SELECT digest FROM activity_images")}
         saved.update(_images(library, sorted(paths), db))
+        fresh.update(set(saved.values()) - known)
         db.execute("INSERT INTO image_recovery VALUES (1, ?)", (json.dumps(saved),))
 
     catalogue.commit_review(library, begin)
@@ -148,6 +165,9 @@ def media(library: Path, paths):
     finally:
         # Also handles an early return and a failed CSV export *after* a successful commit.
         recover(library)
+        if not keep:
+            catalogue.commit_review(library, lambda db: db.executemany(
+                "DELETE FROM activity_images WHERE digest=?", [(digest,) for digest in fresh]))
 
 
 def _metadata(db, ids) -> dict:
@@ -192,6 +212,12 @@ def added(library: Path, rows: list[dict]) -> None:
                              "load_id": first.get("load_id") or ""}))
 
 
+def notice(library: Path, title: str, ids: list[str]) -> None:
+    """Something that happened to the library by itself. There is nothing to undo."""
+    catalogue.commit_review(library, lambda db: _event(db, uuid.uuid4().hex, "notice", title, sorted(set(ids)), "",
+                                                       "", {}))
+
+
 def grading_event(db, row, title, values):
     """A historical fact can be voided through the grading ledger, never by replaying old card fields."""
     cid = row["card_id"]
@@ -200,11 +226,12 @@ def grading_event(db, row, title, values):
 
 
 def commit(library: Path, title: str, update=None, *, review=None, subjects=(), kind="edit", focus="",
-           images=None, run_id="", after_record=None) -> str:
+           images=None, run_id="", after_record=None, store=None) -> str:
     """Record only actual changes, including secondary copy links and derived prices.
 
     The review callback runs while the old catalogue is still visible in the same transaction.
     Metadata-only decisions do not rewrite the CSV. A measurement run keeps its existing undo UI.
+    ``store`` takes the place of ``catalogue.commit_review`` for a change that is already in ``cards.csv``.
     """
     event_id = uuid.uuid4().hex
     result = ""
@@ -259,7 +286,7 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         if after_record:
             after_record(db, event_id)
 
-    catalogue.commit_review(library, save, update)
+    (store or catalogue.commit_review)(library, save, update)
     return result
 
 
@@ -272,6 +299,7 @@ def _summary(row) -> dict:
     reason = ("Restored" if kind == "delete" else "Undone") if undone else (
         "View the cards" if kind == "add" else "Reversed" if kind == "undo" else
         "Measurement history" if kind == "measure" else "Grading record" if kind == "grading" else
+        "Old file kept" if kind == "notice" else
         "Newer changes" if newer else "")
     return dict(seq=seq, id=key, created=created, kind=kind, title=title, card_id=cid, player=player, count=count,
                 run_id=run, can_undo=not reason, status=reason)
@@ -418,6 +446,10 @@ def undo(app, options: dict) -> dict:
         order = list(current)
         for cid, change in sorted(cards.items(), key=lambda item: item[1].get("index", -1)):
             row = current.get(cid, {})
+            if row and change["values"].get("card_id", ["shown before"])[0] == "":
+                rows.remove(row)   # the change had brought the card (a line that was added to cards.csv)
+                order.remove(cid)
+                continue
             row.update({key: values[0] for key, values in change["values"].items()})
             if "index" in change:
                 index = (order.index(change["next"]) if change["next"] in order else

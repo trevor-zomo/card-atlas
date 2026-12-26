@@ -14,16 +14,22 @@ indexed lookup columns) while keeping ``<library>/cards.csv`` seamlessly in sync
 
 Which of the two files is believed:
 
-- ``cards.csv`` is there and is not the file that the database last saw (another size or time): it was
-  edited from outside, and is read into the database.
+- ``cards.csv`` is there and is not the file that the database last saw (another size or time, and other
+  contents): it was edited from outside, and is read into the database. The cards that it replaces go to
+  Activity with it, where the edit can be undone. A file that cannot be a finished list of the cards (no
+  cards, no ``card_id`` column, cut off in a card) is refused, and nothing changes.
 - ``cards.csv`` is there and is the file that the database last saw: the database. With
-  ``CARD_GRADING_NO_CSV_SYNC=1`` that file is older than the database, and is known to be.
+  ``CARD_GRADING_NO_CSV_SYNC=1`` that file is older than the database, and is known to be: also after the
+  library was moved, which changes the time of the file and not its contents.
 - ``cards.csv`` is not there: the database. Removing ``cards.csv`` alone therefore does not empty a
   library; remove ``cards.db`` as well (:func:`catalogue_exists` says whether either is there).
 
 When the database cannot be written, a library that mirrors ``cards.csv`` goes on from that file (a
 damaged database is set aside as ``cards.db.damaged-<time>`` and made anew). Where the database is the
 only copy, :class:`CatalogueError` is raised instead of losing a change or showing an empty library.
+
+A program that saves ``cards.csv`` does not know of the library's lock. Rows that were read before such a
+save are not written over it: :class:`CatalogueChanged` is raised, and the change is made again on top of it.
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ from __future__ import annotations
 import contextlib
 import csv
 import datetime
+import hashlib
+import io
 import json
 import logging
 import os
@@ -152,6 +160,15 @@ class CatalogueError(OSError):
     """
 
 
+class CatalogueChanged(CatalogueError):
+    """Another program saved ``cards.csv`` after the rows that were to be written had been read."""
+
+
+# The ``cards.csv`` files as this program itself last wrote or read them. The database notes the same, but it
+# falls behind while it cannot be written: this program's own save is not to be taken for one from outside then
+_own_csv: dict[str, tuple[int, int]] = {}
+
+
 def catalogue_exists(library: Path) -> bool:
     """Whether a library has a catalogue: ``cards.csv``, or ``cards.db`` alone (see the module's notes)."""
     return (Path(library) / CATALOGUE_FILE).is_file() or (Path(library) / CATALOGUE_DB_FILE).is_file()
@@ -210,6 +227,35 @@ def _set_aside(db_path: Path) -> None:
             os.replace(part, db_path.with_name(f"{db_path.name}.damaged-{stamp}{suffix}"))
 
 
+def _made_anew(db_path: Path, error: sqlite3.Error) -> bool:
+    """Set a damaged database aside and make it anew from the mirrored ``cards.csv``, when that can be done.
+
+    The cards are in that file as they are. Activity and the reviews were in the database alone: they stay in the
+    file that was set aside, and Activity says so. ``False`` when the error has to be dealt with otherwise.
+    """
+    csv_path = db_path.with_name(CATALOGUE_FILE)
+    if not (_is_damaged(error) and _csv_sync_enabled(None) and csv_path.is_file()):
+        return False
+    from card_grading import activity, capture  # those modules build on this one
+    with capture.catalogue_lock(db_path.parent):
+        try:
+            with contextlib.closing(_connect(db_path)) as conn:
+                whole = conn.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+        except sqlite3.Error:
+            whole = False
+        if not whole:   # (another request may have seen to it meanwhile)
+            try:
+                _read_csv_raw(csv_path)
+            except CatalogueError as unreadable:
+                raise CatalogueError(f"{db_path} is damaged ({error}), and {CATALOGUE_FILE} cannot take its place: "
+                                     f"{unreadable}. Restore the library from a backup") from error
+            _set_aside(db_path)
+            rows = read_catalogue(csv_path)[1]
+            log.error("%s was damaged (%s): it was set aside and made anew from %s", db_path, error, CATALOGUE_FILE)
+            activity.notice(db_path.parent, "Rebuilt the damaged card database", [r["card_id"] for r in rows])
+    return True
+
+
 def _store_in_db(
     db_path: Path,
     columns: list[str],
@@ -217,6 +263,7 @@ def _store_in_db(
     csv_sig: tuple[int, int] | None,
     *,
     csv_holds_them: bool,
+    digest: str | None = None,
 ) -> None:
     """Replace the database's rows. ``csv_holds_them``: ``cards.csv`` was just written with the same rows.
 
@@ -226,7 +273,7 @@ def _store_in_db(
     """
     try:
         with contextlib.closing(_connect(db_path)) as conn:
-            _replace_db_contents(conn, columns, rows, csv_sig)
+            _replace_db_contents(conn, columns, rows, csv_sig, digest=digest)
         return
     except (OSError, sqlite3.Error) as first:
         error: Exception = first
@@ -234,7 +281,7 @@ def _store_in_db(
         try:
             _set_aside(db_path)
             with contextlib.closing(_connect(db_path)) as conn:
-                _replace_db_contents(conn, columns, rows, csv_sig)
+                _replace_db_contents(conn, columns, rows, csv_sig, digest=digest)
             log.warning("%s was damaged (%s): it was set aside and made anew", db_path, error)
             return
         except (OSError, sqlite3.Error) as second:
@@ -246,30 +293,47 @@ def _store_in_db(
 
 
 def _read_csv_raw(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """The cards of a ``cards.csv``, also as a spreadsheet saves it: with a mark before the first column's name,
+    or with semicolons where the comma is the decimal sign. Raises CatalogueError for a file that is no such list.
+    """
     if not csv_path.is_file():
         return [], []
-    with open(csv_path, newline="") as f:
-        reader = csv.DictReader(f)
+    try:
+        text = csv_path.read_bytes().decode("utf-8-sig")
+        header = text.partition("\n")[0]
+        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=max(",;\t", key=header.count))
+        reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
         rows = list(reader)
+    except (UnicodeDecodeError, csv.Error) as error:
+        raise CatalogueError(f"{csv_path} is no CSV file in UTF-8 ({error})") from error
+    columns = [column for column in reader.fieldnames or [] if column]
+    if columns and "card_id" not in columns:
+        raise CatalogueError(f"{csv_path} does not name the column card_id in its first line")
+    if rows and None in rows[-1].values() and not text.endswith("\n"):
+        raise CatalogueError(f"{csv_path} ends in the middle of a card: it is still being written, or was cut off")
     for row in rows:
         row.pop(None, None)
-    columns = [column for column in (reader.fieldnames or []) if column]
-    return columns, rows
+    return columns, [row for row in rows if any(row.values())]
 
 
-def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict]) -> tuple[int, int]:
+def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict]) -> tuple[tuple[int, int], str]:
+    """Write ``cards.csv``. Returns its signature and the hash of its contents."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    text = io.StringIO(newline="")
+    writer = csv.DictWriter(text, fieldnames=columns, restval="", extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    data = text.getvalue().encode()
     temporary = csv_path.with_suffix(".csv.tmp")
-    with open(temporary, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns, restval="", extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+    with open(temporary, "wb") as f:
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
     os.replace(temporary, csv_path)
     sig = _csv_signature(csv_path)
     assert sig is not None
-    return sig
+    _own_csv[os.path.abspath(csv_path)] = sig
+    return sig, hashlib.sha256(data).hexdigest()
 
 
 def _normalize_row(row: dict, columns: list[str]) -> dict[str, str]:
@@ -300,6 +364,18 @@ def _get_meta(conn: sqlite3.Connection) -> dict[str, str]:
     return {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
 
 
+def _note_csv(conn: sqlite3.Connection, csv_sig: tuple[int, int] | None, digest: str | None = None) -> None:
+    """Note which ``cards.csv`` the database has seen: its time and size, and the hash of what it holds.
+
+    Without a ``digest`` the contents stay the ones that were noted before.
+    """
+    seen = {"csv_mtime_ns": "" if csv_sig is None else str(csv_sig[0]),
+            "csv_size": "" if csv_sig is None else str(csv_sig[1])}
+    if digest is not None:
+        seen["csv_sha256"] = digest
+    conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", list(seen.items()))
+
+
 def _mark_changed(conn: sqlite3.Connection) -> None:
     # This token must commit (or roll back) in the same transaction as the change.
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('revision', lower(hex(randomblob(16))))")
@@ -321,6 +397,7 @@ def _replace_db_contents(
     rows: list[dict],
     csv_sig: tuple[int, int] | None,
     *,
+    digest: str | None = None,
     receipt: tuple[str, str, list[str], str] | None = None,
     review: Callable[[sqlite3.Connection], None] | None = None,
 ) -> None:
@@ -343,13 +420,10 @@ def _replace_db_contents(
             """,
             [_row_tuple(i, row) for i, row in enumerate(norm_rows)],
         )
-        meta_items = [
-            ("schema_version", SCHEMA_VERSION),
-            ("columns_json", json.dumps(columns, ensure_ascii=False)),
-            ("csv_mtime_ns", "" if csv_sig is None else str(csv_sig[0])),
-            ("csv_size", "" if csv_sig is None else str(csv_sig[1])),
-        ]
-        conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta_items)
+        conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                         [("schema_version", SCHEMA_VERSION),
+                          ("columns_json", json.dumps(columns, ensure_ascii=False))])
+        _note_csv(conn, csv_sig, digest)
         _mark_changed(conn)
         conn.execute("COMMIT")
     except Exception:
@@ -387,6 +461,34 @@ def _checked_meta(db: Path) -> dict[str, str] | None:
     raise AssertionError("unreachable")
 
 
+def _import_csv(csv_path: Path, columns: list[str], rows: list[dict], sig: tuple[int, int], digest: str) -> None:
+    """Put the rows of an edited ``cards.csv`` in the place of the cards, which go to Activity in the same transaction.
+
+    There the edit shows what it changed, card by card, and can be undone like any other.
+    """
+    with contextlib.closing(_connect(db_path_for(csv_path))) as conn:
+        held = conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+        if not held:
+            _replace_db_contents(conn, columns, rows, sig, digest=digest)
+            return
+        if not rows:
+            raise CatalogueError(f"{csv_path} has no cards, and the library has {held}")
+        from card_grading import activity  # that module builds on this one
+        activity.commit(csv_path.parent, f"Edited {CATALOGUE_FILE} outside the app", (columns, rows),
+                        store=lambda library, save, update: _replace_db_contents(
+                            conn, columns, rows, sig, digest=digest, review=save))
+
+
+def _require_seen(conn: sqlite3.Connection, csv_path: Path) -> None:
+    """Refuse to write over a ``cards.csv`` that another program saved after the rows had been read."""
+    sig, meta = _csv_signature(csv_path), _get_meta(conn)
+    if ("columns_json" in meta and not _db_matches_csv(meta, sig)
+            and sig != _own_csv.get(os.path.abspath(csv_path))
+            and hashlib.sha256(csv_path.read_bytes()).hexdigest() != meta.get("csv_sha256")):
+        raise CatalogueChanged(f"{csv_path.name} was changed by another program in the meantime. "
+                               "This change was not saved: try again")
+
+
 def _ensure_db_synced(
     csv_path: Path,
     lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
@@ -408,16 +510,33 @@ def _ensure_db_synced(
             if db.is_file():
                 raise CatalogueError(f"The catalogue database {db} could not be read")
             return db, False
-        columns, rows = _read_csv_raw(csv_path)
-        if _csv_signature(csv_path) != sig:
-            raise CatalogueError("The catalogue changed during import. Retry the read.")
-        try:
-            with contextlib.closing(_connect(db)) as conn:
-                _replace_db_contents(conn, columns, rows, sig)
+        digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+        known = meta is not None and "columns_json" in meta
+        if known and meta.get("csv_sha256") == digest:
+            # the file that was seen last with another time (the library was moved or copied): no edit
+            with contextlib.suppress(sqlite3.Error), contextlib.closing(_connect(db)) as conn:
+                _note_csv(conn, sig)
             return db, True
-        except (OSError, sqlite3.Error):
+        try:
+            columns, rows = _read_csv_raw(csv_path)
+            if _csv_signature(csv_path) != sig:
+                raise CatalogueChanged(f"{csv_path.name} is being changed by another program: try again")
+            _import_csv(csv_path, columns, rows, sig, digest)
+        except CatalogueChanged:
+            raise
+        except CatalogueError as error:
+            if not known:
+                raise
+            raise CatalogueError(f"{error}. Nothing was changed: put the file right, or delete it to go on with the "
+                                 f"cards of {CATALOGUE_DB_FILE}") from error
+        except (OSError, sqlite3.Error) as error:
+            with contextlib.suppress(OSError):
+                if isinstance(error, sqlite3.Error) and _made_anew(db, error):
+                    return db, True
             # A proven external edit or the first migration may be on a read-only disk.
+            _own_csv[os.path.abspath(csv_path)] = sig
             return db, False
+        return db, True
 
 
 def read_catalogue(
@@ -435,6 +554,8 @@ def read_catalogue(
             conn.execute("BEGIN")
             return _read_db_rows(conn, _get_meta(conn))
     except sqlite3.Error as error:
+        if _made_anew(db, error):
+            return _read_csv_raw(path)
         raise CatalogueError(f"The catalogue database {db} could not be read: {error}") from error
 
 
@@ -456,6 +577,7 @@ def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: s
     columns = list(dict.fromkeys([*columns, *(k for row in rows for k in row if k)]))
     receipt = (upload_id, added[0]["batch"], [row["card_id"] for row in added], added[0]["scanned_at"])
     with contextlib.closing(_connect(db_path_for(path))) as conn:
+        _require_seen(conn, path)
         _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt)
     if _csv_sync_enabled(None):
         export_csv(path.parent)
@@ -479,6 +601,7 @@ def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
             return
         columns, rows = catalogue
         columns = list(dict.fromkeys([*columns, *(key for row in rows for key in row if key)]))
+        _require_seen(conn, path)
         _replace_db_contents(conn, columns, rows, _csv_signature(path), review=review)
     if _csv_sync_enabled(None):
         export_csv(library)
@@ -489,8 +612,17 @@ def review_data(library: Path, query: str, args: tuple = ()) -> list[tuple]:
     db = library / CATALOGUE_DB_FILE
     if not db.is_file():
         return []
-    with contextlib.closing(_connect(db)) as conn:
-        return conn.execute(query, args).fetchall()
+
+    def fetch() -> list[tuple]:
+        with contextlib.closing(_connect(db)) as conn:
+            return conn.execute(query, args).fetchall()
+
+    try:
+        return fetch()
+    except sqlite3.Error as error:
+        if not _made_anew(db, error):
+            raise
+        return fetch()
 
 
 def write_catalogue(
@@ -513,8 +645,12 @@ def write_catalogue(
         # Without a CSV of its own to write, the database notes the ``cards.csv`` that lies there (if any):
         # that file is then known to be older than the database, and only a change to it is taken for an
         # edit from outside. Noting nothing would have the next read take the old file for such an edit
-        csv_sig = _write_csv_atomic(path, merged_columns, rows) if do_csv else _csv_signature(path)
-        _store_in_db(db_path, merged_columns, rows, csv_sig, csv_holds_them=do_csv)
+        if db_path.is_file():
+            with contextlib.suppress(sqlite3.Error), contextlib.closing(_connect(db_path)) as conn:
+                _require_seen(conn, path)
+        csv_sig, digest = (_write_csv_atomic(path, merged_columns, rows) if do_csv
+                           else (_csv_signature(path), None))
+        _store_in_db(db_path, merged_columns, rows, csv_sig, csv_holds_them=do_csv, digest=digest)
 
 
 def export_csv(
@@ -528,14 +664,11 @@ def export_csv(
     ctx = lock_fn(Path(library)) if lock_fn is not None else contextlib.nullcontext()
     with ctx:
         columns, rows = read_catalogue(csv_path)
-        sig = _write_csv_atomic(csv_path, columns, rows)
+        written = _write_csv_atomic(csv_path, columns, rows)
         if db_path.is_file():
             with contextlib.closing(_connect(db_path)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.executemany(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                    [("csv_mtime_ns", str(sig[0])), ("csv_size", str(sig[1]))],
-                )
+                _note_csv(conn, *written)
                 conn.execute("COMMIT")
     return csv_path
 
@@ -659,12 +792,9 @@ def upsert_card(
 
             if do_csv:
                 all_rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
-                sig = _write_csv_atomic(csv_path, new_cols, all_rows)
+                written = _write_csv_atomic(csv_path, new_cols, all_rows)
                 conn.execute("BEGIN IMMEDIATE")
-                conn.executemany(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                    [("csv_mtime_ns", str(sig[0])), ("csv_size", str(sig[1]))],
-                )
+                _note_csv(conn, *written)
                 conn.execute("COMMIT")
             return norm
 
@@ -701,12 +831,9 @@ def delete_card(
                 meta = _get_meta(conn)
                 cols = json.loads(meta.get("columns_json") or "[]")
                 all_rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
-                sig = _write_csv_atomic(csv_path, cols, all_rows)
+                written = _write_csv_atomic(csv_path, cols, all_rows)
                 conn.execute("BEGIN IMMEDIATE")
-                conn.executemany(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                    [("csv_mtime_ns", str(sig[0])), ("csv_size", str(sig[1]))],
-                )
+                _note_csv(conn, *written)
                 conn.execute("COMMIT")
             return deleted
 

@@ -24,6 +24,7 @@ from card_grading import (
     activity,
     calibration,
     capture_quality,
+    catalogue,
     cleanup,
     dashboard,
     grader,
@@ -228,6 +229,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                 self._json({"error": str(error)}, error.status)
             except (ValueError, TypeError, KeyError) as error:
                 self._json({"error": f"Bad request: {error}"}, HTTPStatus.BAD_REQUEST)
+            except catalogue.CatalogueError as error:   # (the message says what to do about it)
+                self._json({"error": str(error)}, HTTPStatus.CONFLICT if isinstance(error, catalogue.CatalogueChanged)
+                           else HTTPStatus.INTERNAL_SERVER_ERROR)
             except (OSError, sqlite3.Error) as error:   # a file of the library that is missing or cannot be
                 # written, or one of its databases (the catalogue's, the prices') that is busy or damaged
                 self._json({"error": f"{type(error).__name__}: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -443,6 +447,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url)
+    except catalogue.CatalogueError as error:
+        raise SystemExit(str(error)) from error
     except OSError as error:
         raise SystemExit(f"Could not listen on {host}:{args.port} ({error}). Is the app already running? "
                          "Otherwise choose another --port.") from error

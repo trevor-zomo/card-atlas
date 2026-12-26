@@ -283,6 +283,10 @@ def test_rotate_swap_and_failed_commit_restore_exact_bytes(library, monkeypatch)
     assert [path.read_bytes() for path in paths] == changed[::-1]
     undo(api, latest(api))
     assert [path.read_bytes() for path in paths] == changed
+    with monkeypatch.context() as patch:   # (a change that fails takes nothing of the undo of an earlier one with it)
+        patch.setattr(activity, "_event", lambda *a, **k: (_ for _ in ()).throw(OSError("full")))
+        with pytest.raises(OSError, match="full"):
+            api.rotate_card(A, "front", 180)
     undo(api, rotation)
     assert [path.read_bytes() for path in paths] == original and read(api)[A] == row
 
@@ -301,6 +305,25 @@ def test_startup_finishes_interrupted_filesystem_rollback(library):
     app.CardApp(api.library)
     assert (api.library / path).read_bytes() == data
     assert not catalogue.review_data(api.library, "SELECT * FROM image_recovery")
+
+
+def test_an_interrupted_swap_leaves_nothing_that_the_next_one_takes_for_the_other_side(library):
+    api = library
+    row = read(api)[A]
+    front, back = (api.library / row[key] for key in ("front_file", "back_file"))
+    sides = front.read_bytes(), back.read_bytes()
+
+    def interrupt(db):
+        saved = activity._images(api.library, [row["front_file"], row["back_file"]], db)
+        db.execute("INSERT INTO image_recovery VALUES (1,?)", (json.dumps(saved),))
+
+    catalogue.commit_review(api.library, interrupt)
+    front.rename(front.with_name(front.name + ".swap"))   # the power went after the first of the three renames
+    again = app.CardApp(api.library)
+    assert (front.read_bytes(), back.read_bytes()) == sides
+    assert not list(front.parent.glob("*.swap"))
+    again.swap_card(A)
+    assert (back.read_bytes(), front.read_bytes()) == sides
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
