@@ -3,6 +3,7 @@
   flex-wrap: wrap; padding: 12px 16px; margin-bottom: 15px; border-radius: 12px;
   background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-ring);
 }
+#connection-notice.opening { background: var(--panel); color: var(--muted); border-color: var(--line); }
 #connection-status { flex: 1 1 220px; }
 #connection-notice.initial ~ #view-scan .after-add { display: none; }
 

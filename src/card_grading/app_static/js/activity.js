@@ -160,7 +160,7 @@ async function reverseChange(id) {
   lastSidesKey = lastLoupeKey = "";
   inspectCache = {};
   await refreshAfterSave("Change undone");
-  if (selected && !cardEdits.has(selected)) fillDetail(true);
+  if (selected && !cardEdits.has(selected)) fillDetail(!typedIn(activeField()));
   return result;
 }
 

@@ -32,6 +32,7 @@ function render() {
 
   const validIds = new Set(cards.map(card => card.card_id));
   for (const id of [...selectedIds]) if (!validIds.has(id)) selectedIds.delete(id);
+  if (selected) detailList = detailList.filter(id => validIds.has(id));
 
   renderHome();
   refreshInbox();
@@ -189,7 +190,7 @@ function renderLastLoad() {
 }
 
 async function keptApart(cards, value) {
-  if (!cards.length) return;
+  if (!cards.length || secondClick) return;
   $("asidedone").disabled = true;
   try {
     if (cards.length === 1) {

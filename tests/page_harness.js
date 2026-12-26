@@ -108,6 +108,9 @@ const page = {
 };
 page.window = page;
 vm.createContext(page);
+// (``--moment <name>`` plays one of the scenes of page_moments.js)
+const moment = flags.includes("--moment") && require("./page_moments.js")[flags[flags.indexOf("--moment") + 1]]({
+  page, state, getElementById, lists, timers, keyHandlers, settled: () => settled(), run: script => vm.runInContext(script, page)});
 process.on("unhandledRejection", error => errors.push("unhandled: " + (error && error.stack || error)));
 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
@@ -896,6 +899,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       brFrame: br.children[0].viewBox, brPins: br.children.length - 1,
     };
   }
+  if (moment && !errors.length) report.wrong = await moment();
   report.tiles = getElementById("grid").children.length;
   report.errors = errors;
   if (errors.length) process.exitCode = 1;

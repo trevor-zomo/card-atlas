@@ -26,7 +26,7 @@ function gradeNavigate(fn) {
   $("grading-note").append(centerButton("Discard changes",() => {grading.dirty=false; fn();}));
 }
 async function gradingRequest(action, fields = {}, after, message = "") {
-  if (grading.busy) return;
+  if (grading.busy || secondClick) return;
   grading.busy = true;
   const controls = [...gradingDialog.querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled")];
   controls.forEach(c => c.disabled = true);

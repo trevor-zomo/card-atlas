@@ -1,0 +1,331 @@
+// Moments in which more than one thing happens on the page: somebody goes on typing while an answer is on its way,
+// clicks twice, holds a key down, leaves in the middle of a word, or the connection breaks off.
+//
+//   node page_harness.js <app_static folder> <state.json> --moment <name>
+//
+// Each is prepared before the page's scripts are loaded, and gives back what is done once they are. That returns what
+// went wrong, in words: nothing, when all is well. The list in test_page_moments.py names them all.
+"use strict";
+
+// The server of the page, for the addresses that matter here; it is otherwise as page_harness.js has it. An answer is
+// what the function gives back: {refused: 409, error: ...} for a refusal, "broken" for one that is cut off on its way
+function serve(page, paths) {
+  const ordinary = page.fetch;
+  page.fetch = async (url, options) => {
+    const path = Object.keys(paths).find(start => String(url).startsWith(start));
+    if (!path) return ordinary(url, options);
+    const answer = await paths[path](options?.body && JSON.parse(options.body));
+    if (answer === undefined) return ordinary(url, options);
+    const status = answer.refused || 200;
+    return {ok: status < 400, status, statusText: "", json: async () => {
+      if (answer === "broken") throw new SyntaxError("Unexpected end of JSON input");
+      return JSON.parse(JSON.stringify(answer));
+    }};
+  };
+}
+function hold() {
+  let release;
+  return {until: new Promise(resolve => { release = resolve; }), release: () => release()};
+}
+function wrongs() {
+  const wrong = [];
+  return {wrong, check: (ok, message) => { if (!ok) wrong.push(message); }};
+}
+
+// The card's drawer with two of its fields. They can be entered, typed in and left as in a browser, which says that a
+// field was changed when it is left, not before
+function drawer({page, getElementById: $, lists}) {
+  page.document.querySelector = selector => selector === "main" ? $("main") : null;
+  $("detail").querySelector = () => $("detail-body");
+  const nowhere = page.document.activeElement;
+  const field = name => {
+    const input = $("f_" + name);
+    let entered = "", changed;
+    return Object.assign(input, {
+      tagName: "INPUT", type: "text", dataset: {field: name}, labels: [], closest: () => input,
+      addEventListener(type, action) { if (type === "change") changed = action; },
+      enter(typed) {
+        page.document.activeElement = input;
+        entered = input.value;
+        if (typed !== undefined) input.value = typed;
+      },
+      blur() {
+        if (page.document.activeElement !== input) return;
+        page.document.activeElement = nowhere;
+        if (input.value !== entered) changed();
+      },
+    });
+  };
+  const fields = {value: field("value"), note: field("note")};
+  lists["#detail [data-field]"] = Object.values(fields);
+  return fields;
+}
+// The server's side of an edit: it is refused when the card has changed since
+let changes = 0;
+const renew = card => { card.edit_version = "change " + ++changes; };
+const edit = card => body => {
+  const {_version, ...values} = body;
+  if (_version !== card.edit_version) return {refused: 409, error: "This card changed."};
+  Object.assign(card, values);
+  renew(card);
+  return card;
+};
+const press = (page, keyHandlers, key, more = {}) => {
+  for (const handler of keyHandlers) handler({key, target: page.document.activeElement, preventDefault() {}, ...more});
+};
+
+module.exports = {
+  // Yes, delete: the next card is there at once, and none comes up when the library has been read again a while later
+  delete({page, state, getElementById: $, lists, settled, run}) {
+    drawer({page, getElementById: $, lists});
+    state.cards = state.cards.slice(0, 3);
+    return async () => {
+      const {wrong, check} = wrongs(), library = hold();
+      const [first, second, last] = state.cards.map(card => card.card_id);
+      serve(page, {
+        "/api/cards/delete": ({card_ids}) => {
+          state.cards = state.cards.filter(card => !card_ids.includes(card.card_id));
+          return {deleted: 1, activity_id: "1"};
+        },
+        "/api/state": async () => { await library.until; },
+      });
+      const remove = () => { run("confirmDelete()"); $("deletebox").children[1].onclick(); return settled(); };
+      run(`openDetail("${first}", state.cards.map(card => card.card_id))`);
+      await remove();
+      check(run("selected") === second, "the next card did not open at once: " + run("selected"));
+      run("closeDetail()");
+      library.release();
+      await settled();
+      check(run("selected") === null, "a card came up after the drawer had been closed");
+      run(`openDetail("${last}", state.cards.map(card => card.card_id))`);
+      await remove();
+      check(run("selected") === second, "the card before the last one did not open: " + run("selected"));
+      await remove();
+      check(run("selected") === null, "a card stayed open when none was left: " + run("selected"));
+      return wrong;
+    };
+  },
+
+  // A decision with Auto-next on, and the note of the same card begun before the answer is there
+  typing({page, state, getElementById: $, lists, keyHandlers, settled, run}) {
+    const {note} = drawer({page, getElementById: $, lists});
+    return async () => {
+      const {wrong, check} = wrongs(), library = hold(), card = state.cards[0];
+      serve(page, {
+        "/api/triage": ({triage}) => { card.triage = triage; renew(card); return {changed: 1}; },
+        "/api/state": async () => { await library.until; },
+        "/api/card/": edit(card),
+      });
+      run(`autoNext = true; openDetail("${card.card_id}", state.cards.map(card => card.card_id))`);
+      press(page, keyHandlers, "s");
+      await settled();
+      note.enter("soft corner");
+      library.release();
+      await settled();
+      check(run("selected") === card.card_id, "Auto-next took the card away while its note was written");
+      check(note.value === "soft corner", "the note was wiped: " + note.value);
+      note.blur();
+      await settled();
+      check(card.note === "soft corner" && $("unsaved").hidden, "the note was not saved: " + $("edit-error").textContent);
+      // but a field whose own value was changed elsewhere is not written over
+      note.enter("soft corner, crease");
+      card.note = "written on the phone";
+      renew(card);
+      await run("refresh()");
+      note.blur();
+      await settled();
+      check(card.note === "written on the phone" && !$("unsaved").hidden, "a note from elsewhere was written over");
+      return wrong;
+    };
+  },
+
+  // Undo in the message at the bottom of the page, with the keyboard still in a field of the card
+  undo({page, state, getElementById: $, lists, run}) {
+    const {value} = drawer({page, getElementById: $, lists});
+    return async () => {
+      const {wrong, check} = wrongs(), card = state.cards[0];
+      serve(page, {"/api/activity/undo": () => { card.value = "10.00"; renew(card); return {changed: 1}; }});
+      run(`openDetail("${card.card_id}")`);
+      value.enter();
+      await run('reverseChange("1")');
+      check(value.value === "10.00", "the field still shows the value that was undone: " + value.value);
+      value.value = "99";
+      card.value = "20.00";
+      await run('reverseChange("2")');
+      check(value.value === "99", "Undo wiped what was being typed: " + value.value);
+      return wrong;
+    };
+  },
+
+  // Back, or the page closed or loaded anew, in the middle of a field
+  leaving({page, state, getElementById: $, lists, settled, run}) {
+    const {note} = drawer({page, getElementById: $, lists}), leave = [];
+    page.addEventListener = (type, action) => { if (type === "beforeunload") leave.push(action); };
+    return async () => {
+      const {wrong, check} = wrongs(), card = state.cards[0];
+      serve(page, {"/api/card/": edit(card)});
+      run(`openDetail("${card.card_id}")`);
+      note.enter("from grandpa");
+      run("closeDetail()");
+      await settled();
+      check(card.note === "from grandpa", "closing the card dropped its note");
+      run(`openDetail("${card.card_id}")`);
+      note.enter("from grandma");
+      const event = {preventDefault() { event.asked = true; }};
+      leave.forEach(action => action(event));
+      check(event.asked, "the page did not ask before it was left with an unsaved note");
+      await settled();
+      check(card.note === "from grandma", "leaving the page dropped the note");
+      return wrong;
+    };
+  },
+
+  // A card of the row that is being gone through is deleted on another device
+  gone({page, state, getElementById: $, lists, run}) {
+    drawer({page, getElementById: $, lists});
+    return async () => {
+      const {wrong, check} = wrongs();
+      const [first, second, third] = state.cards.map(card => card.card_id);
+      run(`openDetail("${first}", state.cards.map(card => card.card_id))`);
+      state.cards = state.cards.filter(card => card.card_id !== second);
+      await run("refresh()");
+      run("step(1)");
+      check(run("selected") === third, "Next did not go to the next card that is there: " + run("selected"));
+      return wrong;
+    };
+  },
+
+  // The keys that decide: held down for longer than was meant, and with a box that was ticked just before
+  keys({page, state, getElementById: $, lists, keyHandlers, settled, run}) {
+    drawer({page, getElementById: $, lists});
+    return async () => {
+      const {wrong, check} = wrongs();
+      serve(page, {"/api/triage": ({card_ids, triage}) => {
+        state.cards.find(card => card.card_id === card_ids[0]).triage = triage;
+        return {changed: 1};
+      }});
+      run("autoNext = true; openDetail(state.cards[0].card_id, state.cards.map(card => card.card_id))");
+      press(page, keyHandlers, "s");
+      await settled();
+      press(page, keyHandlers, "s", {repeat: true});
+      await settled();
+      check(state.cards[0].triage === "submit" && !state.cards[1].triage, "a key that was held down decided on the next card too");
+      page.document.activeElement = {tagName: "INPUT", type: "checkbox", closest: () => null, blur() {}};
+      press(page, keyHandlers, "p");
+      await settled();
+      check(state.cards[1].triage === "pass", "P did nothing after a box had been ticked: " + state.cards[1].triage);
+      return wrong;
+    };
+  },
+
+  // Two clicks in a row: when are they one?
+  twice({page, state, timers, settled, run}) {
+    const heard = [], ordinary = page.document.addEventListener;
+    page.document.addEventListener = (type, action) => type === "click" ? heard.push(action) : ordinary(type, action);
+    return async () => {
+      const {wrong, check} = wrongs();
+      // (what the click is on: its name, and the places of the page that it lies in)
+      const click = (name, at, {detail = 1, x = 100, within = {}, pointerType = "mouse"} = {}) => {
+        let arrives = true;
+        const target = {textContent: name, ariaLabel: "", closest: place => within[place] || null};
+        for (const action of heard) action({target, detail, pointerType, timeStamp: at, clientX: x, clientY: 100,
+          stopPropagation() { arrives = false; }, preventDefault() {}});
+        return arrives;
+      };
+      check(click("Nolan Ryan", 1000), "a click was dropped");
+      check(!click("Pull list", 1150, {detail: 2}), "a double-click on a card went on to what lay under it");
+      check(!click("Pull list", 1300, {detail: 3}), "and so did a third click");
+      const tap = {pointerType: "touch"};
+      check(click("Delete card", 3000, tap) && !click("Yes, delete", 3300, {...tap, x: 110}), "two hasty taps answered the question too");
+      check(click("Yes, delete", 3800, tap), "the answer was not taken a moment later");
+      check(click("Delete card", 5000, tap) && click("Cancel", 5200, {...tap, x: 180}), "a quick tap somewhere else was dropped");
+      check(click("Feeder", 6000) && click("Scan", 6300), "a click that the browser does not count as a second one was dropped");
+      check(click("Next", 7000) && click("Next", 7100, {detail: 2}) && click("Next", 7200, {detail: 3}), "quick clicks on Next were dropped");
+      check(click("Open", 9000) && click("Yes", 9050, {detail: 0}), "a click by a script or by the keyboard was dropped");
+      const box = {textContent: "", ariaLabel: "", id: "box"}, label = {within: {label: {control: box}}};
+      check(click("Auto-next", 11000, label) && click("", 11000, label), "a click on a label did not reach its box");
+      const bar = {within: {"#triagebar, .tbl-triage": {}}};
+      check(click("Pass", 13000, bar) && !click("Pass", 13150, {...bar, detail: 2}), "a double-click decided on two cards");
+      // the same button for one card after the other, as in the list of cards that are to be set aside
+      const [first, second] = state.cards;
+      const edits = [];
+      serve(page, {"/api/card/": body => { edits.push(body); return first; }});
+      run('state.cards.slice(0, 2).forEach((card, i) => Object.assign(card, {set_aside: "10", kept_apart: "", load_place: i + 1, load_size: 2}))');
+      run('$("aside").open = true; renderAside()');
+      const done = () => run(`$("asidelist").children.filter(row => row.className === "asiderow")[0].children.at(-1).onclick()`);
+      first.kept_apart = "yes";
+      click("Done", 20000); done(); await settled();
+      click("Done", 20150, {detail: 2}); done(); await settled();
+      check(edits.length === 1, "a double-click on Done took two cards off the list: " + edits.length);
+      timers.at(-1)();
+      done(); await settled();
+      check(edits.length === 2, "Done did nothing afterwards");
+      return wrong;
+    };
+  },
+
+  // An answer that is cut off on its way is no library, and no change that was made
+  broken({page, state, getElementById: $, lists, settled, run}) {
+    const {note} = drawer({page, getElementById: $, lists});
+    return async () => {
+      const {wrong, check} = wrongs(), cards = state.cards.length;
+      serve(page, {"/api/state": () => "broken", "/api/card/": () => "broken"});
+      const refused = await run("refresh()").then(() => false, () => true);
+      check(refused, "half an answer was taken for the library");
+      check(run("(state.cards || []).length") === cards, "the cards on the page were lost");
+      run("openDetail(state.cards[0].card_id)");
+      note.enter("soft corner");
+      note.blur();
+      await settled();
+      check(!$("unsaved").hidden && note.value === "soft corner", "a note was called saved without an answer: " + $("saved").textContent);
+      return wrong;
+    };
+  },
+
+  // The server reads a large library first: the page says what it waits for, and photos may be chosen by then
+  opening({page, state, getElementById: $, settled, run}) {
+    const library = hold(), waits = [], sent = [], later = page.setTimeout;
+    page.setTimeout = (action, delay) => { waits.push([delay, action]); return later(action); };
+    serve(page, {"/api/state": async () => { await library.until; },
+      "/api/capture/check": () => ({items: []}), "/api/upload": body => { sent.push(body); return {number: 1}; }});
+    Object.assign(page, {crypto: require("crypto").webcrypto, URL: {createObjectURL: () => "blob:1", revokeObjectURL() {}},
+      FileReader: class { readAsDataURL() { this.result = "data:image/jpeg;base64,AAAA"; this.onload(); } }});
+    return async () => {
+      const {wrong, check} = wrongs();
+      const notice = () => $("connection-notice").hidden ? "" : $("connection-status").textContent;
+      for (const [delay, action] of waits) if (delay === 400) action();
+      check(notice() === "Opening your library…", "the page did not say what it waits for: " + notice());
+      run('setPhotos([{front: {name: "card.jpg", size: 9, type: "image/jpeg"}}])');
+      library.release();
+      await settled();
+      check(notice() === "", "the notice stayed: " + notice());
+      const refused = await run('uploadPhotos("box02")').then(() => "", error => error.message);
+      check(sent.length === 1 && sent[0].library_key === state.home.source.key, "the photos were not added: " + refused);
+      return wrong;
+    };
+  },
+
+  // The list of missing cards lies over the page, and over the messages of the page
+  copying({page, getElementById: $, run}) {
+    return async () => {
+      const {wrong, check} = wrongs(), note = () => $("missing-note").textContent;
+      page.getSelection = () => null;
+      const copy = async (navigator, command) => {
+        page.navigator = navigator;
+        page.document.execCommand = command;
+        await $("missingcopy").onclick();
+      };
+      run('showMissing({year: "1981", brand: "FLEER", have: 1, cards: 2, doubles: {}, unknown: [], missing: [{card_number: "57", player: "NOLAN RYAN"}]})');
+      let copied = "";
+      await copy({clipboard: {writeText: async text => { copied = text; }}});
+      check(copied.includes("Nolan Ryan") && note() === "Copied", "Copy list did not answer in its dialog: " + note());
+      $("missing-search").oninput();
+      check(note() === "", "the answer stayed for another list");
+      await copy({}, () => true);
+      check(note() === "Copied", "without a clipboard: " + note());
+      await copy({}, () => false);
+      check(note().startsWith("List selected"), "without any way to copy: " + note());
+      return wrong;
+    };
+  },
+};

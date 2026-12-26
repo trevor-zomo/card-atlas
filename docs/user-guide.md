@@ -28,7 +28,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
    ```
 2. Keep the default box name **`box01`** or enter your own (for example, `1981-Fleer`). Box names must start with a letter or digit and may contain letters, digits, single dots, dashes, and underscores.
 3. Select **Photos** and choose a JPG or PNG of the card's front with all four edges and corners visible. Choose **Add back** to attach the reverse side. Each selected photo starts a separate card unless you enable **Pair fronts and backs**. Check the preview before saving.
-4. Select **Add 1 card**, then **View card**. Inspect the scans and magnify a corner. Use **Add details** to enter player, year, maker, and card number by hand (**Edit** opens the same fields on an already-identified card). Changes save automatically when you leave each field.
+4. Select **Add 1 card**, then **Review import**. Select the card's picture to open it, inspect the scans and magnify a corner. Use **Add details** to enter player, year, maker, and card number by hand (**Edit** opens the same fields on an already-identified card). Changes save automatically when you leave each field.
 5. Find the card again in **Cards**. Use `#58` for an exact card number match, or combine queries like `Ryan #58`.
 
 > [!NOTE]

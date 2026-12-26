@@ -124,7 +124,9 @@ Every measured card receives a **`scan_grade`**—the highest PSA grade that not
 
 ### Closer Look
 
-The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Linked scans are measured together, lined up by their print whichever edge went in first. Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+
+Linked scans are measured together, lined up by their print whichever edge went in first.
 
 ---
 

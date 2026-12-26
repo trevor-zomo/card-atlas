@@ -48,7 +48,7 @@ function cleanupReceipt(message, activityID) {
 }
 
 async function changeCleanup(pass, action) {
-  if (cleanupState.busy || !cleanupDialog.open) return;
+  if (cleanupState.busy || secondClick || !cleanupDialog.open) return;
   cleanupState.busy = true;
   const version = pass.version;
   collectionNote("cleanup-note", "Saving progress…");

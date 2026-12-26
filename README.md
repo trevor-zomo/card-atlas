@@ -134,7 +134,7 @@ card-grading-app --library ./my_cards --lan --no_browser --token "your-secret"
 Open `http://localhost:8765`. An empty library opens directly on **Add cards**:
 1. Keep box **`box01`** (or enter a name like `1981-Fleer`).
 2. Choose **Photos** (up to 40 cards / 37 MB per upload), **Folder**, or **Scanner**.
-3. Select **Add 1 card → View card** to inspect corners, enter or confirm details, and browse in **Cards** (use `#58` for exact numbers or `Ryan #58`).
+3. Select **Add 1 card → Review import** and then the card's picture to inspect corners and enter or confirm details. Browse in **Cards** (use `#58` for exact numbers or `Ryan #58`).
 4. When you are ready for automatic set matching and offline valuations, populate your first set checklist and price guide—see [Populating Checklists & Prices on Day 1](docs/grading-and-pricing.md#populating-checklists--prices-on-day-1).
 
 See the [Collector's User Guide](docs/user-guide.md) for all five views (**Home**, **Add cards**, **Cards**, **Sets**, **Tools**), Quick Review, pull lists, Guided cleanup, scan repair, and undo/recovery.

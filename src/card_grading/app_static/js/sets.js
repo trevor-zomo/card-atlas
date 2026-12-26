@@ -87,14 +87,22 @@ function showMissing(set) {
     $("missinglist").textContent = matches.map(card => "#" + numberKey(card.card_number) + "  " + nice(card.player)).join("\n")
       || "No missing card matches.";
     $("missinglist").scrollTop = 0;
+    $("missing-note").textContent = "";
     $("missingcopy").disabled = $("missingsave").disabled = !matches.length;
     $("missingcopy").textContent = filtered ? "Copy matches" : "Copy list";
     $("missingsave").textContent = filtered ? "Save matches" : "Save CSV";
   };
   search.oninput();
   $("missingcopy").onclick = async () => {
-    try { await navigator.clipboard.writeText($("missinglist").textContent); toast("Copied"); }
-    catch { window.getSelection()?.selectAllChildren($("missinglist")); toast("List selected. Use Copy to copy it."); }
+    // Answer in the dialog: the page's own messages lie under it. A page that was opened from another device over plain
+    // http has no clipboard. There the selected list can still be copied.
+    let copied = true;
+    try { await navigator.clipboard.writeText($("missinglist").textContent); }
+    catch {
+      window.getSelection()?.selectAllChildren($("missinglist"));
+      copied = document.execCommand?.("copy") === true;
+    }
+    $("missing-note").textContent = copied ? "Copied" : "List selected. Use Copy to copy it.";
   };
   $("missingsave").onclick = () => {
     const cell = text => '"' + String(text ?? "").replaceAll('"', '""') + '"';

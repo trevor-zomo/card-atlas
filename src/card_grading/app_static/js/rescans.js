@@ -486,7 +486,7 @@ function drawRun(data) {
     renderItems();
   } else centerContent.append(centerText("No changes to save."));
   async function decide(action, cardIds) {
-    if (centerState.busy) return;
+    if (centerState.busy || secondClick) return;
     const version = centerState.version;
     const verb = {apply:"Apply changes to", undo:"Undo measurements for", dismiss:"Keep existing measurements for"}[action];
     if (cardIds.length > 1 && !window.confirm(verb + " " + cardsOf(cardIds.length) + "? Your grades and prices stay the same.")) return;

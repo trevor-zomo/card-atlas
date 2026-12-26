@@ -142,6 +142,65 @@ async function checkLibraryChanges(expectedLibrary) {
   $("close").click();
   check(!selected, "Card detail did not close");
 
+  // The second half of a double-click falls on what came up under the pointer, or on what lay behind it
+  const half = (element, detail) => element.dispatchEvent(
+    new PointerEvent("click",{detail,pointerType:"mouse",bubbles:true,cancelable:true}));
+  const tile = id => document.querySelector('#grid [data-card-id="' + id + '"]');
+  half(tile(ids[0]), 1);
+  half($("shade"), 2);
+  check(selected === ids[0], "A double-click on a card closed it again");
+  half($("close"), 1);
+  half(tile(ids[1]), 2);
+  check(!selected, "A double-click on Close opened the card behind it");
+
+  // The button that was pressed is gone after a decision. The shortcuts of the dialog have to go on working
+  const press = (container, text) => {
+    [...document.querySelectorAll(container + " button")].find(b => b.textContent === text)?.focus();
+    click(container, text);
+  };
+  await openQuick(state.home.loads[0].id);
+  click("#quick-dialog","Up to 25");
+  await until(() => quick.ready, "Quick Review did not open again");
+  press("#quick-actions","Mark match");
+  await until(() => quick.page === "summary" && !quick.busy, "Could not mark the match again");
+  check(quickDialog.contains(document.activeElement), "Quick Review lost the keyboard after a decision");
+  click("#quick-actions","Back to scans");
+  await until(() => quick.ready, "Could not go back to the scans");
+  click("#quick-body","Clear mark");
+  await until(() => !quick.busy && quick.ready && !quickMarked().length, "Could not clear the mark again");
+  $("quick-close").click();
+  await openIdentities();
+  await until(() => idReview.data, "Identify did not open");
+  const first = idReview.data;
+  press("#identity-review","Review later");
+  await until(() => !idReview.writing && idReview.data && idReview.data !== first &&
+    identityQueue().items.some(i => i.card_id === first.card_id && i.status === "later"), "Identify did not go on to the next card");
+  check(identityDialog.contains(document.activeElement), "Identify lost the keyboard after a decision");
+  await new Promise(closed => {
+    identityDialog.addEventListener("close",closed,{once:true});
+    $("identity-close").click();
+  });
+  await openIdentities("later",first.card_id);
+  await until(() => idReview.data?.card_id === first.card_id, "The card was not kept for later");
+  click("#identity-review","Return to list");
+  await until(() => !idReview.writing && !identityQueue().items.some(i => i.status === "later"), "The card did not return");
+  $("identity-close").click();
+  check(versions() === original, "Marks and cards for later changed the inventory");
+
+  // The strip of a running job is drawn anew every second
+  const idle = lanes.scan;
+  const running = done => {
+    lanes.scan = {lane:"scan",number:0,kind:"scan",name:"Scan",state:"running",step:"scan",cancellable:true,done,total:0,log:[],message:""};
+    renderActivity();
+    return [...document.querySelectorAll("#activity button")].find(b => b.textContent === "Stop");
+  };
+  const stop = running(1);
+  stop.focus();
+  running(2);
+  check(document.activeElement === stop && $("activity").textContent.includes("2 cards"), "Stop lost the keyboard");
+  lanes.scan = idle;
+  renderActivity();
+
   // A second client writes directly to the server. Only the normal idle poll can update this page.
   const notes = ["Kept in the top drawer", "Signed copy"];
   const edit = i => api("/api/card/" + ids[i], {note:notes[i], _version:card(ids[i]).edit_version});

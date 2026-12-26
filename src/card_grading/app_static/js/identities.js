@@ -58,6 +58,7 @@ function identityProgress() {
   }
   for (const button of identityDialog.querySelectorAll("[data-read]"))
     button.disabled = busy("work") || idReview.writing || disconnected();
+  if (!idReview.writing) holdFocus(identityDialog);
 }
 function identityFilters() {
   const cards = centerCards();
@@ -150,6 +151,7 @@ async function showIdentity(preferred = "") {
       centerText(left ? "Your decisions are saved. Choose another list to continue." : "Every card in the library has an identity."),
       left ? centerButton(later ? "Review set-aside cards" : "Show remaining cards", action, "primary")
         : centerButton("Done", () => identityDialog.close(), "primary")));
+    holdFocus(identityDialog);
     return;
   }
   const card = centerCards().get(item.card_id);
@@ -160,6 +162,7 @@ async function showIdentity(preferred = "") {
   next.disabled = index === items.length - 1;
   nav.replaceChildren(prev, h("span", {}, (index + 1) + " of " + items.length), next);
   host.replaceChildren(centerText("Loading " + item.card_id + "…"));
+  holdFocus(identityDialog);
   try {
     const data = await api("/api/identities?card_id=" + encodeURIComponent(item.card_id));
     if (serial !== idReview.serial || !identityDialog.open) return;
@@ -305,7 +308,7 @@ function editIdentity(fields) {
 
 async function identityDecision(action, fields) {
   const data = idReview.data;
-  if (!data || idReview.writing) return;
+  if (!data || idReview.writing || secondClick) return;
   if (action === "confirm" && data.check_pair && !idReview.checkedPair) {
     identityMessage("Check both sides of the physical card, or choose Review later.");
     return;

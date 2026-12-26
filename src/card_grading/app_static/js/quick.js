@@ -20,6 +20,7 @@ function quickPage(page, ...content) {
   $("quick-body").replaceChildren(...content.filter(Boolean));
   $("quick-body").scrollTop = 0;
   collectionNote("quick-note");
+  holdFocus(quickDialog);
 }
 function quickFooter(...items) {
   $("quick-actions").replaceChildren(...items.filter(Boolean));
@@ -48,6 +49,7 @@ async function quickRequest(action, args = {}) {
   } finally {
     quick.busy = false;
     $("quick-close").disabled = false;
+    holdFocus(quickDialog);
   }
 }
 async function openQuick(scope = "") {
@@ -167,7 +169,7 @@ async function quickCard(index) {
   }
 }
 async function quickChoose(choice) {
-  if (quick.busy || quick.page !== "card" || (choice === "confirm" && !quick.ready)) return;
+  if (quick.busy || secondClick || quick.page !== "card" || (choice === "confirm" && !quick.ready)) return;
   const index = quick.index, item = quick.data.items[index];
   const result = await quickRequest("mark", {card_id:item.card_id,choice});
   if (!result) return;

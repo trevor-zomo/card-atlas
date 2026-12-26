@@ -24,8 +24,13 @@ function openDetail(cardId, listIds) {
   $("detail").querySelector(".body").scrollTop = 0;
   $("close").focus({preventScroll: true});
 }
+// The drawer's field that has the keyboard, and whether something was typed in it that is not saved yet
+const activeField = () => document.activeElement?.closest?.("#detail [data-field]") || null;
+const typedIn = input => !!input && input.value !== inputFilled.get(input)?.text;
 function closeDetail() {
   resetCardReview();
+  // Back and Close leave a field without a word: what was typed in it is saved like after a Tab
+  activeField()?.blur();
   selected = null;
   lastSidesKey = "";
   lastLoupeKey = "";
@@ -145,9 +150,12 @@ async function deleteSelected(proposal) {
   offerUndo("Deleted " + cardId, answer.activity_id);
   const remaining = list.filter(id => id !== cardId);
   const nextId = remaining[idx] || remaining[idx - 1];
-  if (selected === cardId) closeDetail();
+  // The next card opens at once. One that waits for the library comes up in the middle of what is typed by then
+  if (selected === cardId) {
+    if (state.cards.some(card => card.card_id === nextId)) openDetail(nextId, remaining);
+    else closeDetail();
+  }
   await refreshAfterSave("Card deleted");
-  if (!selected && nextId && state.cards.some(card => card.card_id === nextId)) openDetail(nextId, remaining);
 }
 
 async function setTriage(cardId, value, fromDetail = false) {
@@ -169,7 +177,8 @@ async function setTriage(cardId, value, fromDetail = false) {
   showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
   const shouldAdvance = fromDetail && autoNext && value && selected === cardId;
   await refreshAfterSave();
-  if (shouldAdvance && selected === cardId) {
+  // (who has gone on to fill in a field of this card is not taken away from it)
+  if (shouldAdvance && selected === cardId && !activeField()) {
     const list = detailList.length ? detailList : view.map(c => c.card_id);
     const idx = list.indexOf(cardId);
     if (idx >= 0 && list[idx + 1]) openDetail(list[idx + 1], list);
@@ -1004,12 +1013,21 @@ const cardEdits = new Map();
 // The field keeps the version that supplied its value while a refresh updates the rest
 // of the drawer. Only a successful edit from this tab may advance that version in place.
 const inputVersions = new WeakMap();
+// What each field was filled from: the card as it was, and the text
+const inputFilled = new WeakMap();
 function fillEditFields(card, reset) {
   const failed = cardEdits.get(card.card_id)?.failed;
   for (const input of document.querySelectorAll("#detail [data-field]")) {
-    if (!reset && document.activeElement === input) continue;
     const field = input.dataset.field;
+    if (!reset && document.activeElement === input) {
+      // A decision, a grade or a measurement came in. What is being typed rests on none of them, so it is not outdated
+      const from = inputFilled.get(input)?.card;
+      if (from && !failed?.[field] && [...identityFields, field].every(key => (from[key] || "") === (card[key] || "")))
+        inputVersions.set(input, card.edit_version);
+      continue;
+    }
     input.value = editValue(card, field);
+    inputFilled.set(input, {card, text: input.value});
     inputVersions.set(input, failed?.[field]?.version ?? card.edit_version);
   }
   if (failed && Object.keys(failed).length) showEditStatus(card.card_id);
@@ -1111,7 +1129,10 @@ async function save(changes, version) {
       card = await api("/api/card/" + encodeURIComponent(cardId), {...next, _version:edits.version});
       if (selected === cardId && card.edit_version)
         for (const input of document.querySelectorAll("#detail [data-field]"))
-          if (inputVersions.get(input) === edits.version) inputVersions.set(input, card.edit_version);
+          if (inputVersions.get(input) === edits.version) {
+            inputVersions.set(input, card.edit_version);
+            inputFilled.set(input, {...inputFilled.get(input), card});
+          }
       edits.version = card.edit_version;
       if (card.activity_id) {
         offerUndo("Saved " + (nice(card.player) || cardId), card.activity_id);

@@ -62,6 +62,8 @@ let scannersLoaded = false, detectedScanners = [], scannerError = "";
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
 let awaitingState = false, libraryChanged = false;
+// the first answer is still on its way: after a start the server has a large library to read first
+let opening = false;
 const disconnected = () => awaitingState || libraryChanged || signInPaused || pollErrors >= 3;
 // the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
 let lanes = { scan: null, work: null }, queue = null, activityShown = "";
@@ -167,6 +169,8 @@ async function api(path, body, method) {
   }
   const data = await response.json().catch(() => ({ error: response.statusText }));
   checkLibrary();
+  // The answer broke off on its way. Its remains must not pass for a library, nor for a change that was confirmed
+  if (response.ok && data?.error !== undefined) throw new TypeError("The connection was lost. Try again.");
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
   if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
   return data;
@@ -176,6 +180,34 @@ function toast(text) {
   $("toast").style.display = "block";
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").style.display = "none", 4500);
+}
+// A double-click, or two hasty taps, is one act. Its first half may have put something else under the pointer: a card,
+// the page behind what was closed, or the question whether to go on. The second half is not meant for that, and is dropped.
+// Nor is a decision that comes up again for the next card. (In the dialogs the step itself looks at secondClick.)
+let secondClick = false, lastClick = {at: -Infinity};
+document.addEventListener("click", event => {
+  const {target, detail, pointerType, timeStamp: at, clientX: x, clientY: y} = event;
+  if (!detail) return;   // by the keyboard, or by a script
+  // (a click on a label comes a second time, for its box)
+  const control = target.closest("label")?.control || target.closest("a, button, input, select, summary, textarea") || target;
+  let name = control.ariaLabel || control.textContent || control;
+  // (the browser counts the clicks of a mouse, but not every browser counts taps)
+  secondClick = detail > 1 || (detail === 1 && pointerType !== "mouse" &&
+    at - lastClick.at < 400 && Math.hypot(x - lastClick.x, y - lastClick.y) < 24);
+  if (secondClick && (name !== lastClick.name || target.closest("#triagebar, .tbl-triage"))) {
+    event.stopPropagation();
+    event.preventDefault();
+    name = lastClick.name;
+  }
+  lastClick = {at, x, y, name};
+  setTimeout(() => { secondClick = false; });
+}, true);
+// The button that was pressed is disabled or gone when the next card is shown, and the keyboard's place with it.
+// The dialog takes that place, so that its shortcuts go on working.
+function holdFocus(dialog) {
+  if (!dialog.open || (document.activeElement && document.activeElement !== document.body)) return;
+  dialog.tabIndex = -1;
+  dialog.focus({preventScroll: true});
 }
 const money =amount => "$" + Number(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const moneyShort = amount => {
@@ -322,7 +354,7 @@ async function refresh() {
   state = snapshot;
   rememberVisit();
   pollErrors = 0;
-  awaitingState = false;
+  awaitingState = opening = false;
   renderConnection();
   const settings = state.settings || {};
   for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
