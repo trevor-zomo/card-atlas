@@ -8,7 +8,7 @@ import re
 from collections import defaultdict
 from http import HTTPStatus
 
-from card_grading import activity, duplicates, measurement_review
+from card_grading import activity, duplicates
 from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
 
 FIELDS = ("box", "row", "divider", "binder", "page", "slot")
@@ -168,6 +168,9 @@ def view(cards, inbox, rescans, records) -> dict:
 
 def mark(app, options: dict) -> dict:
     """Version the pull separately from catalogue fields because either can change remotely."""
+    # Measurement review also uses the card view, which needs storage.describe at import time.
+    from card_grading import measurement_review
+
     cid, action = _safe_card_id(options.get("card_id")), options.get("action")
     if action not in ("add", "remove", "pull", "return", "reset"):
         raise ApiError("Choose a pull list action.")
