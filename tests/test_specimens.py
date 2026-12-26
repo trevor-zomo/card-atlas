@@ -136,6 +136,28 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     assert api.set_triage({"card_ids": ["c0"], "triage": "evaluate"})["changed"] == 1
 
 
+def test_a_scan_that_was_sent_in_before_it_was_linked_is_the_same_copy(api):
+    submit(api, "c2")   # taken for a second copy of c0
+    link = api.update_card("c2", {"duplicate": "rescan"})
+    card = next(c for c in api.state()["cards"] if c["card_id"] == "c0")
+    assert card["grading_status"] == "submitted" and card["location"]["title"].startswith("At PSA")
+    rows = app.read_catalogue(api.library)[1]
+    assert specimens.at_psa(api.library, rows) == specimens.sent_in(api.library, rows) == {"c0", "c1", "c2"}
+    with pytest.raises(ApiError, match="already at PSA"):
+        api.set_triage({"card_ids": ["c0"], "triage": "submit"})
+    with pytest.raises(ApiError, match="own PSA record"):
+        submit(api)
+    activity.undo(api, {"id": link["activity_id"]})
+    rows = app.read_catalogue(api.library)[1]
+    assert specimens.at_psa(api.library, rows) == {"c2"}
+    specimens.record(api, returned(specimens.detail(api, "c2")))
+    api.update_card("c2", {"duplicate": "rescan"})
+    rows = app.read_catalogue(api.library)[1]
+    assert not specimens.at_psa(api.library, rows) and "c0" in specimens.sent_in(api.library, rows)
+    card = next(c for c in api.state()["cards"] if c["card_id"] == "c0")
+    assert card["grading_status"] == "returned" and card["location"]["title"].startswith("PSA 8")
+
+
 def test_no_return_after_scan_replacement_even_on_refreshed_form(api):
     v = submit(api)
     view = api.update_card("c0", {"note": "Mailed"})

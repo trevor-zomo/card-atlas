@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from http import HTTPStatus
 
 from card_grading import activity, duplicates
@@ -166,6 +167,22 @@ def view(cards, inbox, rescans, records) -> dict:
         if item := _pull(card, records.get(cid, {}), cid in checks, cid in captures):
             pulls.append(item)
     return {"containers": list(containers.values()), "pulls": pulls, "copies": _best_copies(kept, checks)}
+
+
+def queued_again(ids) -> Callable:
+    """Goes with a change that puts cards on the PSA queue, for ``activity.commit``.
+
+    A card that was pulled and put back the last time that it was on the queue is to be pulled once more.
+    """
+    from card_grading import measurement_review
+
+    def reopen(db):
+        for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue").fetchall():
+            record = json.loads(raw)
+            if cid in ids and "submit" in record.get("returned_for", []):
+                record["returned_for"].remove("submit")
+                measurement_review.save_record(db, cid, record)
+    return reopen
 
 
 def mark(app, options: dict) -> dict:

@@ -26,6 +26,7 @@ from card_grading.app_cards import load_places
 from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
 
 STALE = "The cards, costs or draft changed. Reload Grading and check again."
+KEPT_DRAFTS = 10   # of so many drafts that went to the queue the cards are known, for Undo
 
 
 def _revision(value):
@@ -37,10 +38,17 @@ def _load(library):
     if not rows:
         return {"members": {}, "budget": None, "shipping": 0, "insurance": 0}
     plan = json.loads(rows[0][0])
+    # A draft that went to the queue comes back when that is undone, whatever was changed on the desk since.
+    sent = plan.pop("sent", {})
     if receipt := plan.pop("queued", ""):
-        record = catalogue.review_data(library, "SELECT undone_by FROM activity WHERE id=?", (receipt,))
-        if not record or not record[0][0]:
-            plan["members"] = {}
+        sent, plan["members"] = dict([*sent.items(), (receipt, plan["members"])][-KEPT_DRAFTS:]), {}
+    if sent:
+        undone = catalogue.review_data(library, "SELECT id FROM activity WHERE undone_by<>'' AND id IN "
+                                                f"({','.join('?' * len(sent))}) ORDER BY seq", tuple(sent))
+        for receipt, in undone:
+            plan["members"] = sent.pop(receipt) | plan["members"]
+    if sent:
+        plan["sent"] = sent
     return plan
 
 
@@ -220,9 +228,9 @@ def update(app, data):
                 if row["card_id"] in plan["members"]:
                     row["triage"] = "submit"
             receipt = activity.commit(app.library, "Added grading draft to PSA queue", (columns, rows),
-                                      focus=ids[0], kind="triage",
+                                      focus=ids[0], kind="triage", review=storage.queued_again(ids),
                                       after_record=lambda db, key: _save(db, plan | {"queued": key}))
-            plan["members"] = {}
+            plan = _load(app.library)
         else:
             _change_plan(plan, data, view["plan"], items)
             catalogue.commit_review(app.library, lambda db: _save(db, plan))

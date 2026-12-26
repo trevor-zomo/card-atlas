@@ -13,6 +13,7 @@ from card_grading import (
     backup,
     capture,
     catalogue,
+    grader,
     identity_drafts,
     identity_review,
     measurement_review,
@@ -20,6 +21,7 @@ from card_grading import (
     prices,
     rescan_center,
     sets,
+    storage,
 )
 
 CARD = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
@@ -139,6 +141,157 @@ def test_untracked_change_stops_undo(library, kind):
     with pytest.raises(app.ApiError, match="changed"):
         undo(api, edit)
     assert read(api)[A]["player"] == "SAM JONES"
+
+
+def graded_by_itself(api, cid, grade="8"):
+    """What the pipeline saves when the AI grader gets to a card: nobody did that."""
+    columns, rows = app.read_catalogue(api.library)
+    next(r for r in rows if r["card_id"] == cid).update(dict.fromkeys(grader.AI_GRADE_COLUMNS, grade))
+    app.write_catalogue(api.library, columns, rows)
+
+
+def test_an_ai_grade_that_came_by_itself_does_not_stop_undo(library):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    rows[1].update(CARD, card_code=rows[0]["card_code"], same_as=A, duplicate="rescan")
+    app.write_catalogue(api.library, columns, rows)
+    before = read(api)
+    picture = (api.library / before[C]["front_file"]).read_bytes()
+    api.rotate_card(C, "front", 180)
+    turned = latest(api)
+    api.delete_card(A)
+    deleted = latest(api)
+    for cid in (B, C):   # a scan that is a card of its own now, and one whose picture was turned
+        graded_by_itself(api, cid)
+    assert activity.detail(api.library, turned["id"])["can_undo"]
+    undo(api, turned)
+    assert (api.library / before[C]["front_file"]).read_bytes() == picture
+    assert read(api)[C] == before[C]   # the grade was one of the turned picture
+    assert undo(api, deleted)["restored"]
+    after = read(api)
+    assert after[A] == before[A] and (after[B]["same_as"], after[B]["duplicate"]) == (A, "rescan")
+
+
+def test_an_ai_estimate_and_the_entries_of_earlier_versions_can_be_undone(library, monkeypatch):
+    api = library
+    graded_by_itself(api, A)
+    before = read(api)
+    guard = activity._guard
+    with monkeypatch.context() as earlier:   # they counted the AI grade as well
+        earlier.setattr(activity, "_guard", lambda *args: guard(*args, whole=True))
+        api.update_card(A, {"note": "from grandpa"})
+    undo(api, latest(api))
+    assert read(api) == before
+    # an estimate that was asked for is taken back itself, but not one that has replaced it
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(ai_grade="9", ai_expected="8.90")
+    activity.commit(api.library, "Saved AI estimate", (columns, rows), focus=A)
+    estimate = latest(api)
+    graded_by_itself(api, A, "4")
+    with pytest.raises(app.ApiError):
+        undo(api, estimate)
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(ai_grade="9", ai_expected="8.90", ai_probs="8", ai_model="8")
+    app.write_catalogue(api.library, columns, rows)
+    undo(api, estimate)
+    assert read(api) == before
+
+
+def priced_before(api, **values):
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(values, priced_at="2026-01-01")
+    app.write_catalogue(api.library, columns, rows)
+    return read(api)
+
+
+def test_looking_the_prices_up_again_does_not_stop_undo(library):
+    api = library
+    before = priced_before(api, price_ungraded="2.40")
+    api.update_card(A, {"note": "from grandpa"})
+    note = latest(api)
+    prices.price_library(api.library)
+    refresh = latest(api)
+    assert refresh["kind"] == "prices" and read(api)[A]["price_ungraded"] == "2.50"
+    assert activity.detail(api.library, note["id"])["can_undo"]
+    undo(api, note)
+    assert "note" not in read(api)[A] and read(api)[A]["price_ungraded"] == "2.50"
+    undo(api, refresh)
+    assert read(api) == before
+    # of two look-ups the later one goes first
+    looked_up = []
+    for price in ("15.00", "16.00"):
+        priced_before(api, price_ungraded=price)
+        prices.price_library(api.library)
+        looked_up.append(latest(api))
+    assert not activity.detail(api.library, looked_up[0]["id"])["can_undo"]
+    with pytest.raises(app.ApiError):
+        undo(api, looked_up[0])
+
+
+def test_the_prices_of_a_correction_that_is_undone_go_with_it(library):
+    api = library
+    before = priced_before(api, price_ungraded="2.40")
+    api.update_card(A, {"player": "HANK AARON", "card_number": "1"})
+    correction = latest(api)
+    guide = api.library / "price_guide.csv"
+    guide.write_text(guide.read_text().replace("5.00", "6.00").replace("8.00", "88.00"))
+    prices.price_library(api.library)   # the next day
+    looked_up = read(api)[A]
+    assert latest(api)["kind"] == "prices" and looked_up["price_ungraded"] == "6.00" and "88.00" in looked_up.values()
+    undo(api, correction)
+    assert read(api)[A] == before[A]
+
+
+def test_a_rescan_link_can_be_undone_once_its_measurement_was(library, monkeypatch):
+    api = library
+    corners = "|".join(f"{side} {place} corner" for side in ("front", "back")
+                       for place in ("top-left", "top-right", "bottom-left", "bottom-right"))
+    monkeypatch.setattr(app, "measured_row", lambda *_: dict(
+        centering_worst="52", condition_grade="8", corners_seen="4", back_corners_seen="4", measured_sites=corners,
+        feed_edge_ceilings="[]"))
+    columns, rows = app.read_catalogue(api.library)
+    for row in rows[:2]:
+        row.update(CARD, card_code=rows[0]["card_code"], corners_seen="2", back_corners_seen="2",
+                   condition_grade="6", scan_grade="6", feed_edge_ceilings="[]", centering_worst="53")
+    rows[1].update(same_as=A)
+    app.write_catalogue(api.library, columns, rows)
+    before = read(api)
+    api.update_card(B, {"duplicate": "rescan"})
+    link = latest(api)
+    run = measurement_review.history(api.library)["runs"][0]
+    assert link["kind"] == "link" and run["pending"] == 1
+    for action in ("apply", "undo"):
+        measurement_review.decide(api, {"run_id": run["id"], "action": action, "card_ids": [A]})
+    assert activity.detail(api.library, link["id"])["can_undo"]
+    undo(api, link)
+    assert read(api) == before
+    assert measurement_review.history(api.library, run["id"])["undone"] == 1
+
+
+def test_what_was_decided_on_a_later_scan_goes_on_with_the_card(library):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(own_grade="")
+    rows[1].update(CARD, card_code=rows[0]["card_code"], same_as=A, identify_note="")
+    app.write_catalogue(api.library, columns, rows)
+    api.update_card(B, {"own_grade": "9", "value": "50", "triage": "submit", "kept_apart": "yes"})
+    state = api.state()
+    picked = dict(library_key=state["home"]["source"]["key"], card_ids=[B],
+                  _versions={c["card_id"]: c["edit_version"] for c in state["cards"] if c["card_id"] == B})
+    storage.move(api, picked | {"location": {"box": "Keepers", "row": "1", "slot": "3"}})
+    before = read(api)
+    api.update_card(B, {"duplicate": "rescan"})
+    after = read(api)
+    decided = {"own_grade": "9", "value": "50.00", "triage": "submit", "kept_apart": "yes", "storage_box": "Keepers",
+               "storage_row": "1", "storage_slot": "3"}
+    assert after[A].items() >= decided.items() and not decided.keys() & after[B].keys()
+    undo(api, latest(api))
+    assert read(api) == before
+    # what the card has already stays
+    api.update_card(A, {"value": "20"})
+    api.update_card(B, {"duplicate": "rescan"})
+    after = read(api)
+    assert (after[A]["value"], after[B]["value"], after[A]["own_grade"]) == ("20.00", "50.00", "9")
 
 
 def test_jobs_change_token_tracks_commits_not_reads_or_failed_writes(library, monkeypatch):

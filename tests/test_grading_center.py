@@ -115,6 +115,32 @@ def test_budget_proposal_queue_and_undo_include_exact_postage_and_preserve_previ
     assert [e["card_id"] for e in restored["items"] if e["queued"]] == ["d"]
 
 
+def test_a_queued_draft_comes_back_whatever_was_changed_on_the_desk_since(api):
+    view = act(api)
+    for cid in "abc":
+        view = inspect(api, view, cid)
+    view = act(api, view, "costs", budget=60000, shipping=800, insurance=201)
+    receipts = []
+    for ids in (["a", "b"], ["c"]):
+        for cid in ids:
+            view = act(api, view, "add", card_id=cid)
+        view = act(api, view, "queue", card_ids=ids, confirmed=True)
+        assert view["version"] == act(api)["version"] and not view["plan"]["ids"]
+        receipts.append(view["activity_id"])
+        view = act(api, view, "costs", budget=60000, shipping=900 + len(receipts), insurance=201)
+    activity.undo(api, {"id": receipts[0]})
+    view = act(api)
+    assert view["plan"]["ids"] == ["a", "b"] and view["plan"]["shipping"] == 902
+    assert sorted(e["card_id"] for e in view["items"] if e["queued"]) == ["c", "d"]
+    view = act(api, view, "remove", card_id="b")
+    assert view["version"] == act(api)["version"]
+    activity.undo(api, {"id": receipts[1]})
+    view = act(api)
+    assert view["plan"]["ids"] == ["c", "a"] and [e["card_id"] for e in view["items"] if e["queued"]] == ["d"]
+    view = act(api, view, "clear", card_ids=["c", "a"])
+    assert not act(api)["plan"]["ids"] and view["version"] == act(api)["version"]
+
+
 def test_stale_price_missing_card_and_conflicting_draft_cannot_move_cards(api):
     draft = inspect(api, act(api))
     draft = act(api, draft, "costs", budget=5000, shipping=200, insurance=0)

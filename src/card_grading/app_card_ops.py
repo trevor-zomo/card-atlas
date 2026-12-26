@@ -40,6 +40,7 @@ from card_grading import (
     scans,
     severity,
     specimens,
+    storage,
     texture,
 )
 from card_grading.app_cards import (
@@ -399,6 +400,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
+            was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
             change(row)
@@ -419,7 +421,9 @@ class CardOpsMixin:
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
-            change_id = activity.commit(self.library, title, (columns, rows), focus=card_id)
+            queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
+            change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
+                                        review=storage.queued_again({card_id}) if queued else None)
             return self._card_result(row, rows) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:
@@ -874,13 +878,14 @@ class CardOpsMixin:
             if away == wanted_set:
                 raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)
             result = {"at_psa": len(away)} if away else {}
-            changed = 0
+            changed = set()
             for row in rows:
                 if row["card_id"] in wanted_set - away and (row.get(TRIAGE_COLUMN) or "") != value:
                     row[TRIAGE_COLUMN] = value
-                    changed += 1
+                    changed.add(row["card_id"])
             if changed:
-                receipt = activity.commit(self.library, "Updated grading queue", (columns, rows))
+                receipt = activity.commit(self.library, "Updated grading queue", (columns, rows),
+                                          review=storage.queued_again(changed) if value == "submit" else None)
                 if options.get("receipt"):
                     result["activity_id"] = receipt
-        return {"changed": changed} | result
+        return {"changed": len(changed)} | result

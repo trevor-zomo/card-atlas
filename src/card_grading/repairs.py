@@ -115,10 +115,7 @@ def _suggest(app, rows, load, cid, records, places):
     if not all(load_key(next(r for r in load if r["card_id"] == cid))):
         return None
     # Never propose redistributing evidence for a card already sent to PSA.
-    protected = set()
-    if submitted := specimens.submitted_ids(app.library):
-        links = specimens.registry(app.library, rows)
-        protected = {r["card_id"] for r in load if links[r["card_id"]]["specimen_id"] in submitted}
+    protected = specimens.sent_in(app.library, rows) & {r["card_id"] for r in load}
     result = pairing.suggest(app, load, cid, records, places, protected)
     if result and result["moves"]:
         lookup = {r["card_id"]: r for r in load}

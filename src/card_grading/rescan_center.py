@@ -19,6 +19,7 @@ from card_grading import (
 )
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
+from card_grading.storage import COLUMNS as STORAGE_COLUMNS
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
 NO_ORIGINAL = "No original found. Check the identity or keep separately."
@@ -97,9 +98,15 @@ def _candidates(row: dict, originals: dict[str, list[dict]]) -> list[str]:
     return result
 
 
-def _link(row: dict, target: str) -> None:
-    row.update(same_as=target, duplicate=duplicates.RESCAN, second_look="",
+def _link(row: dict, first: dict) -> None:
+    """The two scans show one piece of cardboard: what was decided on the later one goes on with the card."""
+    row.update(same_as=first["card_id"], duplicate=duplicates.RESCAN, second_look="",
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
+    for fields in (("own_grade",), ("value",), ("rarity",), ("category",), ("triage",), ("kept_apart",),
+                   STORAGE_COLUMNS):
+        if any(row.get(field) for field in fields) and not any(first.get(field) for field in fields):
+            first.update({field: row.get(field) or "" for field in fields})
+            row.update(dict.fromkeys(fields, ""))
 
 
 def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:
@@ -139,7 +146,7 @@ def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
             row["rescan_suggestion"] = target
             duplicates.hold(row, "Compare the scans and choose the original physical card.")
         else:
-            _link(row, target)
+            _link(row, other)
             joined.add(cid)
     return joined
 
@@ -178,7 +185,7 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
             elif _different_names(row, originals[code][0]) or any(_uncertain(r) for r in (row, originals[code][0])):
                 reason = (row.get("identify_note") or "Check the scan and its identity before combining measurements.")
             else:
-                _link(row, candidates[0])
+                _link(row, originals[code][0])
                 joined.add(cid)
                 continue
             if cid in guesses:
@@ -235,7 +242,7 @@ def resolve(app, options: dict) -> dict:
         earlier = next(r for r in rows if r["card_id"] == target)
         if options.get("target_stamp") != earlier.get("scanned_at", ""):
             raise ApiError("The original changed. Compare the scans again.", HTTPStatus.CONFLICT)
-        _link(row, target)
+        _link(row, earlier)
         row["rescan_suggestion"] = ""
         result = commit_links(app, columns, rows, {cid})
         return {"card_id": target, "linked": True, "run_id": result["id"], "activity_id": result["activity_id"]}

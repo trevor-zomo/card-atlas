@@ -79,21 +79,39 @@ def submitted_ids(library):
         library, "SELECT DISTINCT specimen_id FROM grading_submissions WHERE voided_at IS NULL")}
 
 
+def _sent(library, links):
+    """The copies that were sent to PSA: the day of the last time, and the grade that one came back with, if any.
+
+    A scan that was sent in before it was linked to an earlier one shows the same piece of cardboard.
+    """
+    copy = {link["own_specimen_id"]: link["specimen_id"] for link in links.values()}
+    return {copy.get(sid, sid): (day, json.loads(result) if result else None) for sid, day, result in
+            catalogue.review_data(library, "SELECT specimen_id,submitted,result FROM grading_submissions "
+                                           "WHERE voided_at IS NULL ORDER BY result IS NULL, rowid")}
+
+
+def sent_in(library, rows):
+    """The scans of every copy that was sent to PSA, whether it is back or not."""
+    if not submitted_ids(library):
+        return set()
+    links = registry(library, rows)
+    sent = _sent(library, links)
+    return {cid for cid, link in links.items() if link["specimen_id"] in sent}
+
+
 def at_psa(library, rows):
     """The scans of every copy that was sent to PSA and is not back: nobody can pull it or send it in again."""
-    away = {sid for sid, in catalogue.review_data(
-        library, "SELECT specimen_id FROM grading_submissions WHERE result IS NULL AND voided_at IS NULL")}
-    return {cid for cid, link in registry(library, rows).items() if link["specimen_id"] in away} if away else set()
+    if not submitted_ids(library):
+        return set()
+    links = registry(library, rows)
+    away = {sid for sid, (_, graded) in _sent(library, links).items() if not graded}
+    return {cid for cid, link in links.items() if link["specimen_id"] in away}
 
 
 def enrich(library, rows, views):
     """Tell the views of cards which copy they show, and where it is with PSA."""
     links = registry(library, rows)
-    latest = {}
-    if links:
-        for sid, day, result in catalogue.review_data(library, "SELECT specimen_id,submitted,result "
-                                                  "FROM grading_submissions WHERE voided_at IS NULL ORDER BY rowid"):
-            latest[sid] = day, json.loads(result) if result else None
+    latest = _sent(library, links) if links else {}
     for view in views:
         link = links[view["card_id"]]
         day, graded = latest.get(link["specimen_id"], ("", None))
@@ -156,8 +174,11 @@ def _context(library, rows, cid):
     entries = _history(library, sid)
     hashes = face_hashes(library, row)
     block = ""
+    others = {v["own_specimen_id"] for v in links.values() if v["specimen_id"] == sid} - {sid}
     if conflict:
         block = "This scan has a separate grading history. Review the rescan link first."
+    elif others & submitted_ids(library):
+        block = "A linked scan of this card has its own PSA record. Review the rescan link first."
     elif not duplicates.original(row) or (row.get("same_as") and not row.get("duplicate")):
         block = "Use the original card or resolve the copy decision first."
     elif not all(row.get(k) for k in IDENTITY):
