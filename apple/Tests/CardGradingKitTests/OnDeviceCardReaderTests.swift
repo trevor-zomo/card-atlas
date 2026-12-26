@@ -279,6 +279,75 @@ struct OnDeviceCardReaderTests {
         #expect(!reading.isIdentifiable)
     }
 
+    /// A back as Topps printed it in 1975: a record in small figures, and the number of the card larger, if it can be read.
+    private static func back(_ name: String, number: String?, copyright: String? = "© 1975 TOPPS CHEWING GUM, INC.",
+                             seasons: [String] = ["1973", "1974"]) -> SideOCRResult {
+        var lines = [ReadLine(".284", x: 0.80, y: 0.10, width: 0.08, height: 0.02), ReadLine("OF-1B", x: 0.85, y: 0.04, width: 0.08, height: 0.02)]
+        if let number { lines.append(ReadLine(number, x: 0.05, y: 0.35, width: 0.10, height: 0.05)) }
+        lines.append(ReadLine(name, x: 0.20, y: 0.35, width: 0.45, height: 0.04))
+        lines.append(ReadLine("YEAR CLUB # 2B 3B HR RBI", x: 0.10, y: 0.45, width: 0.60, height: 0.02))
+        for (row, season) in seasons.enumerated() {
+            let y = 0.50 + 0.04 * Double(row)
+            lines += [ReadLine(season, x: 0.10, y: y, width: 0.08, height: 0.02), ReadLine("659", x: 0.25, y: y, width: 0.06, height: 0.02),
+                      ReadLine("185", x: 0.38, y: y, width: 0.06, height: 0.02), ReadLine("45", x: 0.50, y: y, width: 0.04, height: 0.02)]
+        }
+        if let copyright { lines.append(ReadLine(copyright, x: 0.10, y: 0.92, width: 0.75, height: 0.02)) }
+        return SideOCRResult(lines: lines)
+    }
+
+    @Test("A card whose number cannot be read is left for review, not saved under a figure of its statistics")
+    func aStatisticIsNoCardNumber() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        let rose = OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine("PETE ROSE")]),
+                                                back: Self.back("PETE ROSE", number: nil), matcher: matcher)
+        #expect(rose.confidence == .unreadable && !rose.isIdentifiable)
+        #expect(rose.cardNumber.isEmpty && rose.evidence?.number == "")
+        #expect(rose.suggestions.first?.card.number == "320")
+
+        // the same for a player of whom no list knows
+        for lists in [matcher, nil] {
+            let front = SideOCRResult(lines: [ReadLine("GEORGE BRETT")])
+            let unread = OnDeviceCardReader.interpret(front: front, back: Self.back("GEORGE BRETT", number: nil), matcher: lists)
+            #expect(!unread.isIdentifiable && unread.cardNumber.isEmpty && unread.evidence?.number == "")
+            let read = OnDeviceCardReader.interpret(front: front, back: Self.back("GEORGE BRETT", number: "228"), matcher: lists)
+            #expect(read.confidence == .ocrOnly && read.isIdentifiable)
+            #expect([read.year, read.brand, read.cardNumber, read.player] == ["1975", "TOPPS", "228", "GEORGE BRETT"])
+        }
+
+        // the one figure of the heading needs no larger print; with an average beside it, it could be anything
+        var heading = Self.back("GEORGE BRETT", number: nil).lines.filter { $0.text != ".284" }
+        heading.append(ReadLine("228", x: 0.06, y: 0.10, width: 0.06, height: 0.02))
+        #expect(OnDeviceCardReader.isCardNumber("228", front: [], back: heading))
+        #expect(!OnDeviceCardReader.isCardNumber("659", front: [], back: heading))
+        heading.append(ReadLine(".284", x: 0.80, y: 0.10, width: 0.08, height: 0.02))
+        #expect(!OnDeviceCardReader.isCardNumber("228", front: [], back: heading))
+        #expect(OnDeviceCardReader.isCardNumber("228", front: [], back: heading + [ReadLine("Card No. 228 of 660")]))
+    }
+
+    @Test("A number that contradicts the lists is not saved, one that several sets share is")
+    func listedPlayerUnderAnotherNumber() {
+        let front = SideOCRResult(lines: [ReadLine("PETE ROSE")])
+        let misread = OnDeviceCardReader.interpret(front: front, back: Self.back("PETE ROSE", number: "329"),
+                                                   matcher: GuideMatcher(guide: Self.makeGuide()))
+        #expect(!misread.isIdentifiable && misread.suggestions.first?.card.number == "320")
+
+        var guide = Self.makeGuide()
+        guide.sets.append(GuideSet(year: "1975", brand: "Topps Tiffany", cards: [GuideCard(number: "320", player: "PETE ROSE")]))
+        let shared = OnDeviceCardReader.interpret(front: front, back: Self.back("PETE ROSE", number: "320"),
+                                                  matcher: GuideMatcher(guide: guide))
+        #expect(shared.confidence == .ocrOnly && shared.isIdentifiable && shared.suggestions.count >= 2)
+        #expect([shared.year, shared.brand, shared.cardNumber] == ["1975", "TOPPS", "320"])
+    }
+
+    @Test("Without a copyright line the card is of the year after its last season, not of a season")
+    func theYearAfterTheLastSeason() {
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: [ReadLine("GEORGE BRETT"), ReadLine("TOPPS")]),
+            back: Self.back("GEORGE BRETT", number: "228", copyright: nil, seasons: ["1996", "1997", "1998"]),
+            matcher: GuideMatcher(guide: Self.makeGuide()))
+        #expect(reading.year == "1999" && reading.isIdentifiable)
+    }
+
     // MARK: - Activity Rows Integration
 
     @Test("Blocked reader row offers readOnDevice action only when enabled")

@@ -558,6 +558,11 @@ class CardOpsMixin:
                     "read_front": proof["front"], "read_back": proof["back"], "read_number": proof["number"]})
                 if conflict:
                     raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
+                # an identified card does not become another one by a number that was not read on its back
+                known = row.get("card_code") or ""
+                if known and not proof["number"] and known != identify.card_code(*(cleaned[f] for f in CODE_FIELDS)):
+                    raise ApiError("The card number could not be read on the back, so this card was not changed. "
+                                   "Correct it by hand, or add a clearer picture of the back.", HTTPStatus.CONFLICT)
 
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
                 for side, deg in rotations.items():

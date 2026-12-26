@@ -60,6 +60,24 @@ def test_ordinary_device_read_with_conflicting_names_cannot_replace_or_rotate_a_
     assert ((root / "a.jpg").read_bytes(), app.read_catalogue(root)) == before
 
 
+def test_a_device_read_without_the_number_cannot_turn_a_card_into_another_one(twins):
+    """Phones that are not updated yet can send a figure of the statistics as the number, with no evidence for it."""
+    root = twins.library
+    unread = EVIDENCE | {"number": "", "sure": False, "twin": False}
+    before = app.read_catalogue(root)
+    with pytest.raises(app.ApiError, match="number could not be read on the back") as refused:
+        twins.device_read_card("original", READING | {"card_number": "659", "evidence": unread})
+    assert refused.value.status == 409 and app.read_catalogue(root) == before
+    # The card that it already is stays welcome, and a card without an identity may get its first one.
+    same = twins.device_read_card("original", READING | {"brand": "TOPPS MINI", "evidence": unread})
+    assert same["card_code"] == "1975-TOPPSMINI-320-ROSE"
+    columns, rows = before
+    blank = dict.fromkeys(("year", "brand", "card_number", "player", "card_code"), "")
+    app.write_catalogue(root, columns, [rows[0] | blank])
+    first = twins.device_read_card("original", READING | {"card_number": "659", "evidence": unread})
+    assert first["card_number"] == "659" and first["identify_note"]
+
+
 def test_device_read_two_sizes_verified_independent_of_original(twins):
     result = twins.device_read_card("new", READING)
     assert result["brand"] == "TOPPS MINI" and result["read_size"] == "mini"

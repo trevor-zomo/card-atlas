@@ -380,6 +380,52 @@ struct GuideMatcherTests {
         #expect(other.candidates.first { $0.id == "1976|topps|449" }?.evidence.year == .conflict)
     }
 
+    @Test("The whole name of another player ends a match by surname and number, or by number and year")
+    func anotherPlayersCard() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "test", sets: [
+            GuideSet(year: "1974", brand: "TOPPS", cards: [card("392", "DICK GREEN")]),
+            GuideSet(year: "1975", brand: "TOPPS FOOTBALL", cards: [card("91", "CORNELL GREEN"), card("250", "KEN BRETT")]),
+            GuideSet(year: "1980", brand: "TOPPS", cards: [card("682", "RAMON AVILES"), card("521", "KENNY BRETT")]),
+            GuideSet(year: "1981", brand: "FLEER TEAM ACTION FOOTBALL", cards: [card("23", "KANSAS CITY CHIEFS - ON THE BALL")]),
+        ]))
+        func match(_ front: String, _ back: String, _ number: String) -> GuideMatch {
+            lists.match(sides: [[line(front, 0.10, 0.90, 0.59, 0.04)], topps75Back(number: number, name: back)])
+        }
+        // no list has the 1975 card of Dick Green: Cornell Green's has its number, surname, year and maker
+        let green = match("DICK GREEN", "RICHARD LARRY GREEN • 2B", "91")
+        #expect(green.confidence == .unsure && green.candidates.first?.card.player == "CORNELL GREEN")
+        #expect(green.note == "Dick Green was read, and no card of that name in your lists fits the back.")
+        // without a name that says otherwise it stays what it was, and the short form of a first name says nothing
+        #expect(match("GREEN", "RICHARD LARRY GREEN • 2B", "91").confidence == .sure)
+        #expect(match("KENNY BRETT", "KENNETH ALVEN BRETT • P", "250").confidence == .sure)
+
+        // of a team's card only the number, the year and the maker fit
+        var back = fleerBack(number: "23").filter { $0.text != "LENN SAKATA" }
+        let unnamed = lists.match(sides: [back])
+        #expect(unnamed.confidence == .likely && unnamed.candidates.first?.id == "1981|fleerteamactionfootball|23")
+        back.append(line("RAMON AVILES", 0.26, 0.09, 0.45, 0.07))
+        let aviles = lists.match(sides: [back])
+        #expect(aviles.confidence == .unsure && aviles.note.hasPrefix("Ramon Aviles was read"))
+    }
+
+    @Test("The years after 1995 count like any other")
+    func laterYears() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "test", sets: [
+            GuideSet(year: "1996", brand: "FLEER FOOTBALL", cards: [card("182", "MARCUS ALLEN")]),
+            GuideSet(year: "1997", brand: "FLEER FOOTBALL", cards: [card("182", "ERIC ALLEN")]),
+        ]))
+        func back(_ copyright: String, _ seasons: [String]) -> [ReadLine] {
+            topps75Back(number: "182", name: "ERIC ANDRE ALLEN • CB", copyright: copyright, seasons: seasons)
+        }
+        let match = lists.match(sides: [back("© 1997 FLEER CORP.", ["1993", "1994", "1995", "1996"])])
+        #expect(match.confidence == .sure && match.candidates.first?.year == "1997")
+        #expect(match.candidates.first?.evidence.year == .printed)
+        // a card of 2001 is in neither set
+        let later = lists.match(sides: [back("© 2001 FLEER CORP.", ["1998", "1999", "2000"])])
+        #expect(later.confidence == .unsure && later.readYear == "2001")
+        #expect(later.candidates.allSatisfy { $0.evidence.year == .conflict })
+    }
+
     @Test("A copyright year that was misread does not undo the name and the number")
     func misreadCopyrightYear() {
         let back = topps75Back(

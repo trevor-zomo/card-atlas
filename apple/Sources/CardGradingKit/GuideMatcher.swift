@@ -357,18 +357,22 @@ public struct GuideMatcher: Sendable {
         words.last(where: { !nameSuffixes.contains($0) })
     }
 
-    /// The years (1950 to 1995) that a text names.
+    static let cardYears = 1950 ... 2030
+
+    /// A season such as 1999–2000 is filed under 1999. Independent dates on
+    /// the same line still count separately, as do years in a statistics table.
     static func years(in text: String) -> [Int] {
         var found: [Int] = []
-        var digits = ""
-        func close() {
-            if digits.count == 4, let year = Int(digits), (1950 ... 1995).contains(year) { found.append(year) }
-            digits = ""
+        var previousEnd: String.Index?
+        for digits in text.split(whereSeparator: { !$0.isASCII || !$0.isNumber }) where digits.count == 4 {
+            guard let year = Int(digits), cardYears.contains(year) else { continue }
+            if let end = previousEnd, found.last == year - 1 {
+                let separator = text[end ..< digits.startIndex].trimmingCharacters(in: .whitespaces)
+                if ["-", "–", "—", "/"].contains(separator) { continue }
+            }
+            found.append(year)
+            previousEnd = digits.endIndex
         }
-        for character in text {
-            if character.isASCII, character.isNumber { digits.append(character) } else { close() }
-        }
-        close()
         return found
     }
 
@@ -975,6 +979,18 @@ public struct GuideMatcher: Sendable {
             match.confidence = .unsure
             match.conflictingFaces = true
             match.note = "The names on the front and back differ. Check both images."
+            return match
+        }
+
+        // The whole name of another player was read: "JOHN STARKS" is not Duane Starks, and "RAMON AVILES" is
+        // not the Kansas City Chiefs. A surname with a number, or a number with a year, is no answer then.
+        if top.evidence.name == .surname || top.evidence.name == GuideEvidence.Name.none,
+           let other = read.filter({ !$0.hasOtherTitle }).compactMap({ singlePlayer(on: $0) }).first(where: { name in
+               let first = Self.words(name).first ?? ""
+               return !top.card.names.contains { Self.sameFirstName(Self.words($0).first ?? "", first) }
+           }) {
+            match.confidence = .unsure
+            match.note = "\(CardLogic.nice(other)) was read, and no card of that name in your lists fits the back."
             return match
         }
 

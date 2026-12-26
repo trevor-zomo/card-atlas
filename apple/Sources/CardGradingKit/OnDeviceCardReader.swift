@@ -362,17 +362,25 @@ public enum OnDeviceCardReader {
         let frontParsed = OnDeviceVisionEngine.parseCardText(lines: frontTexts)
         let combinedParsed = OnDeviceVisionEngine.parseCardText(lines: allTexts)
 
-        let year = firstValidYear([backParsed.year, guideMatch?.readYear ?? "", combinedParsed.year, frontParsed.year])
+        // (the matcher knows a copyright line from a season of the statistics)
+        let year = firstValidYear([guideMatch?.readYear ?? "", backParsed.year, combinedParsed.year, frontParsed.year])
         let brand = firstNonEmpty([backParsed.brand, guideMatch?.readMaker ?? "", combinedParsed.brand, frontParsed.brand])
         let number = firstNonEmpty([backParsed.cardNumber, guideMatch?.readNumber ?? "", combinedParsed.cardNumber, frontParsed.cardNumber])
         let player = bestPlayerName([frontParsed.player, backParsed.player, guideMatch?.readName ?? "", combinedParsed.player])
 
-        let complete = !year.isEmpty && !brand.isEmpty && !number.isEmpty && !player.isEmpty
+        // A figure of the statistics is not the number of a card whose number could not be read. And when
+        // the lists have this player's card of the year and maker under another number, that one was misread.
+        let numbered = isCardNumber(number, front: front.lines, back: back.lines)
+        let listed = (guideMatch?.candidates ?? []).filter {
+            $0.evidence.name == .exact && $0.evidence.year != .conflict && $0.evidence.maker != .conflict
+        }
+        let agrees = listed.isEmpty || listed.contains { GuideSet.numberKey($0.card.number) == GuideSet.numberKey(number) }
+        let complete = numbered && agrees && !year.isEmpty && !brand.isEmpty && !player.isEmpty
         var reading = DeviceCardReading(
             confidence: complete ? .ocrOnly : .unreadable,
             year: year,
             brand: brand,
-            cardNumber: number,
+            cardNumber: numbered ? number : "",
             player: player,
             team: team,
             playerPosition: position,
@@ -391,7 +399,7 @@ public enum OnDeviceCardReader {
             reading.evidence = proof
         } else {
             reading.evidence = FaceEvidence(front: frontParsed.player, back: backParsed.player,
-                                            number: backParsed.cardNumber, warning: reading.identifyNote)
+                                            number: reading.cardNumber, warning: reading.identifyNote)
         }
         return reading
     }
@@ -404,6 +412,29 @@ public enum OnDeviceCardReader {
             if !trimmed.isEmpty { return trimmed }
         }
         return ""
+    }
+
+    /// Whether a number is printed as the number of a card is: marked as one ("#57", "No. 12"), or on a line of its
+    /// own and larger than the statistics, or the only figure in the heading of the back. The same figure anywhere
+    /// else in the statistics says nothing.
+    static func isCardNumber(_ number: String, front: [ReadLine], back: [ReadLine]) -> Bool {
+        guard !number.isEmpty else { return false }
+        let marked = "(?:#|(?<![A-Z])NO\\.?)\\s*" + NSRegularExpression.escapedPattern(for: number) + "(?![A-Z0-9])"
+        if (front + back).contains(where: { $0.text.uppercased().range(of: marked, options: .regularExpression) != nil }) {
+            return true
+        }
+        let heading = back.filter { $0.y <= 0.25 && GuideMatcher.isFigure($0.text) }
+        return back.indices.contains { index in
+            let text = back[index].text.trimmingCharacters(in: .whitespaces)
+            guard !text.hasPrefix("."), !text.hasPrefix("-"),   // ".191" is an average
+                  text.trimmingCharacters(in: .punctuationCharacters).uppercased() == number
+                    || GuideMatcher.loneNumber(text)?.uppercased() == number else { return false }
+            if heading == [back[index]] { return true }
+            let figures = back.indices.filter { $0 != index && GuideMatcher.isFigure(back[$0].text) }
+                .map { GuideMatcher.printSize(back[$0]) }.filter { $0 > 0 }.sorted()
+            return figures.isEmpty
+                || GuideMatcher.printSize(back[index]) >= GuideMatcher.largerThanStatistics * figures[figures.count / 2]
+        }
     }
 
     private static func firstValidYear(_ values: [String]) -> String {

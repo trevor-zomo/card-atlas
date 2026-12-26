@@ -660,7 +660,7 @@ public actor OnDeviceVisionEngine {
             let upper = line.uppercased()
 
             // Priority 3: Explicit `#` or `NO.` prefix (e.g. "#57", "NO. 1", "#US175", "#228A")
-            if let explicit = extractExplicitCardNumber(from: upper), !isValidCardYear(explicit) {
+            if let explicit = extractExplicitCardNumber(from: upper), !isValidCardYear(explicit), !isBase(explicit) {
                 if 3 > numberPriority {
                     numberPriority = 3
                     detectedNumber = explicit
@@ -669,7 +669,7 @@ public actor OnDeviceVisionEngine {
             }
 
             // Priority 2: Standalone short card number line (e.g. "57", "260", "12T", "US175")
-            if let standalone = extractStandaloneCardNumber(from: upper), !isValidCardYear(standalone) {
+            if let standalone = extractStandaloneCardNumber(from: upper), !isValidCardYear(standalone), !isBase(standalone) {
                 if 2 > numberPriority {
                     numberPriority = 2
                     detectedNumber = standalone
@@ -696,6 +696,11 @@ public actor OnDeviceVisionEngine {
             cardNumber: detectedNumber,
             brand: detectedBrand
         )
+    }
+
+    /// "2B" in the heading "# 2B 3B HR" of a record, and the position "OF-1B", are no card numbers.
+    private static func isBase(_ text: String) -> Bool {
+        text.range(of: "^([A-Z]{1,2}-?)?[123]B$", options: .regularExpression) != nil
     }
 
     // MARK: - Pure Testable Library Matcher & Ownership Resolver
@@ -1202,6 +1207,7 @@ public actor OnDeviceVisionEngine {
     }
 
     private static func extractStandaloneCardNumber(from upper: String) -> String? {
+        guard !upper.trimmingCharacters(in: .whitespaces).hasPrefix(".") else { return nil }
         let trimmed = upper.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !positionTokens.contains(trimmed) else { return nil }
         let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?)$"#
