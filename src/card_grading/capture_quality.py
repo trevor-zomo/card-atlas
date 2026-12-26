@@ -8,6 +8,7 @@ import io
 import json
 import secrets
 from http import HTTPStatus
+from itertools import pairwise
 from pathlib import Path
 
 import cv2
@@ -70,9 +71,36 @@ def photo(encoded, label: str) -> tuple[Image.Image, str]:
         return capture.isolate_photo(image)[:2]
 
 
+def _around(grey: np.ndarray, patch: np.ndarray, share: int, start: int = 0) -> list[float]:
+    """The brightness going outwards from a white area, in rings of a hundredth of the card.
+    This share of each ring is darker, in percent."""
+    away = cv2.distanceTransform(1 - patch, cv2.DIST_C, 3) - start
+    step = max(2, round(min(grey.shape) / 96))
+    rings = (grey[(away > step * i) & (away <= step * (i + 1))] for i in range(7))
+    return [float(np.percentile(ring, share)) for ring in rings if ring.size]
+
+
+def _lamp(grey: np.ndarray, bright: np.ndarray) -> bool:
+    """A large white area that no printed edge ends: the light falls evenly until the print shows again."""
+    # White lines and letters that touch the light are no part of it.
+    reach = min(grey.shape) // 64
+    square = np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)
+    solid = cv2.erode(bright, square, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(solid)
+    for i, area in enumerate(stats[1:, cv2.CC_STAT_AREA], 1):
+        if area >= grey.size * 0.04:
+            # A light as wide as the card has white margins beside it. The darker third is the print.
+            rings = _around(grey, (labels == i).astype(np.uint8), 30, reach)
+            if (len(rings) > 3 and rings[0] >= 200 and rings[0] - rings[-1] >= 25
+                    and all(further <= near + 5 for near, further in pairwise(rings))):
+                return True
+    return False
+
+
 def _glare(rgb: np.ndarray) -> bool:
     """Large clipped highlights surrounded by darker print. Ignore white margins and text."""
     bright = (rgb.min(axis=2) >= 250).astype(np.uint8)
+    grey = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     h, w = bright.shape
     _, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
     for i, (x, y, width, height, area) in enumerate(stats[1:], 1):
@@ -88,9 +116,10 @@ def _glare(rgb: np.ndarray) -> bool:
         if area < 0.84 * cv2.contourArea(hull) or area < 0.70 * (length + 1) * (breadth + 1):
             continue
         ring = cv2.dilate(patch, np.ones((13, 13), np.uint8)) > patch
-        if ring.any() and np.median(rgb[ring]) < 206:
+        # Past the dark line around a white panel the card is just as bright again.
+        if ring.any() and np.median(rgb[ring]) < 206 and max(_around(grey, patch, 50)[2:6], default=0) < 225:
             return True
-    return False
+    return _lamp(grey, bright)
 
 
 def _corner(rgb: np.ndarray) -> bool:
@@ -98,7 +127,8 @@ def _corner(rgb: np.ndarray) -> bool:
     n = min(rgb.shape[:2])
     if n < 90:
         return False
-    a, b, c, d = (round(n * k) for k in (0.015, 0.04, 0.09, 0.14))
+    # The margins are read beyond the reach of a large missing piece.
+    a, b, c, d = (round(n * k) for k in (0.015, 0.04, 0.23, 0.28))
     for image in (rgb, rgb[::-1], rgb[:, ::-1], rgb[::-1, ::-1]):
         tip, x, y = image[a:b, a:b], image[a:b, c:d], image[c:d, a:b]
         border = np.concatenate((x.reshape(-1, 3), y.reshape(-1, 3)))

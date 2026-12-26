@@ -245,21 +245,58 @@ struct CollectionTests {
                 }
             }
         }
-        if style == "reflection" || style == "shirt" {
+        if style == "reflection" || style == "shirt" || style == "shaded shirt" {
             context.setFillColor(gray: 1, alpha: 1)
             context.translateBy(x: 150, y: 210)
             context.rotate(by: .pi / 5)
             if style == "reflection" {
                 context.fill(CGRect(x: -110, y: -8, width: 220, height: 16))
             } else {
-                context.addLines(between: [CGPoint(x: -85, y: -35), CGPoint(x: 85, y: -10),
-                                           CGPoint(x: 85, y: 10), CGPoint(x: -85, y: 35)])
+                let sleeve = [CGPoint(x: -85, y: -35), CGPoint(x: 85, y: -10), CGPoint(x: 85, y: 10), CGPoint(x: -85, y: 35)]
+                if style == "shaded shirt" {
+                    context.setStrokeColor(gray: 0.67, alpha: 1)
+                    context.setLineWidth(20)
+                    context.addLines(between: sleeve)
+                    context.closePath()
+                    context.strokePath()
+                }
+                context.addLines(between: sleeve)
                 context.fillPath()
             }
         }
         if style == "corner" {
             context.setFillColor(gray: 1, alpha: 1)
             context.fill(CGRect(x: 0, y: 0, width: 22, height: 22))
+        }
+        if style == "cut" {
+            context.setFillColor(gray: 1, alpha: 1)
+            context.addLines(between: [.zero, CGPoint(x: 60, y: 0), CGPoint(x: 0, y: 60)])
+            context.fillPath()
+        }
+        if style == "lines" {
+            context.setFillColor(gray: 1, alpha: 1)
+            for x in stride(from: 90, to: 220, by: 20) { context.fill(CGRect(x: x, y: 60, width: 4, height: 300)) }
+        }
+        if style == "margins" {
+            context.setFillColor(gray: 0.93, alpha: 1)
+            for x in [0, 222] { context.fill(CGRect(x: x, y: 0, width: 78, height: 420)) }
+        }
+        // How far the light of a lamp reaches, and how much wider than high it is
+        let lamps: [String: (CGFloat, CGFloat)] = ["lamp": (110, 1), "margins": (100, 2.4), "lines": (110, 1), "ball": (60, 1)]
+        if let (reach, width) = lamps[style] {
+            let parts: [CGFloat] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]
+            let light = try #require(CGGradient(colorSpace: CGColorSpaceCreateDeviceRGB(), colorComponents: parts,
+                                                locations: [0, 0.5, 1], count: 3))
+            context.translateBy(x: 150, y: 210)
+            context.scaleBy(x: width, y: 1)
+            context.drawRadialGradient(light, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: reach, options: [])
+        }
+        // Brightness and width of what lies around a white panel, from the outside to the panel
+        let panels: [String: [(CGFloat, Int)]] = ["panel": [(0.95, 60), (0.1, 5), (1, 0)],
+                                                  "frame": [(0.1, 14), (0.95, 7), (1, 0)], "paper": [(0.95, 60), (1, 0)]]
+        for (gray, edge) in panels[style] ?? [] {
+            context.setFillColor(gray: gray, alpha: 1)
+            context.fill(CGRect(x: 75 - edge, y: 160 - edge, width: 150 + 2 * edge, height: 100 + 2 * edge))
         }
         let data = NSMutableData()
         let dest = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
@@ -277,6 +314,13 @@ struct CollectionTests {
         #expect(!CardPhoto.check(printed, side: .front).contains { $0.code == "glare" })
         let issues = LocalCaptureQuality.report([card], secondLook: false).items[0].issues
         #expect(issues.filter { $0.code == "glare" }.map(\.side) == ["back"])
+    }
+
+    @Test("A lamp's light over the print and a large missing corner are noticed, white that is printed is not",
+          arguments: [("sharp", []), ("lamp", ["glare"]), ("margins", ["glare"]), ("lines", ["glare"]), ("cut", ["corner"]),
+                      ("ball", []), ("panel", []), ("frame", []), ("paper", []), ("shaded shirt", [])] as [(String, [String])])
+    func lampAndLargeCorner(_ style: String, expected: [String]) throws {
+        #expect(LocalCaptureQuality.inspect(try image(style), side: "front").map(\.code) == expected)
     }
 
     @Test("Offline warnings distinguish printed statistics from glare and never remove cards")
