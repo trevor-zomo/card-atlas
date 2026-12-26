@@ -98,6 +98,40 @@ def test_evidence_stale_writes_frozen_prediction_and_corrections(api):
     assert len(snapshot["hashes"]) == 2
 
 
+def test_a_scan_that_may_be_of_another_copy_is_not_sent_in(api):
+    def edit(cid, **fields):
+        columns, rows = app.read_catalogue(api.library)
+        row = next(r for r in rows if r["card_id"] == cid)
+        old = {key: row.get(key, "") for key in fields}
+        row.update(fields)
+        app.write_catalogue(api.library, columns, rows)
+        return old
+
+    for fields, reason in (({"duplicate": ""}, "resolve the copy decision"), ({"player": ""}, "Confirm the year"),
+                           ({"back_file": ""}, "Both scans")):
+        old = edit("c2", **fields)
+        assert reason in specimens.detail(api, "c2")["blocked"]
+        with pytest.raises(ApiError, match=reason):
+            submit(api, "c2")
+        edit("c2", **old)
+    # a scan whose match is still to be confirmed is not yet one of that copy
+    edit("c1", second_look="review")
+    links = specimens.registry(api.library, app.read_catalogue(api.library)[1])
+    assert links["c1"]["specimen_id"] != links["c0"]["specimen_id"]
+
+
+def test_a_grade_is_recorded_once_and_on_the_scan_that_was_sent(api):
+    first = submit(api)
+    with pytest.raises(ApiError, match="original submitted scan"):
+        specimens.record(api, returned(specimens.detail(api, "c1")))
+    with pytest.raises(ApiError, match="should be voided"):
+        specimens.record(api, returned(first, action="void", confirmed=False))
+    back = specimens.record(api, returned(first))
+    yesterday = str(dt.date.today() - dt.timedelta(days=1))
+    with pytest.raises(ApiError, match="must follow the previous return"):
+        specimens.record(api, dict(action="submit", submitted=yesterday, card_id="c0", version=back["version"]))
+
+
 def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     def card(cid="c0"):
         return next(c for c in api.state()["cards"] if c["card_id"] == cid)
@@ -147,6 +181,7 @@ def test_a_scan_that_was_sent_in_before_it_was_linked_is_the_same_copy(api):
         api.set_triage({"card_ids": ["c0"], "triage": "submit"})
     with pytest.raises(ApiError, match="own PSA record"):
         submit(api)
+    assert "separate grading history" in specimens.detail(api, "c2")["blocked"]
     activity.undo(api, {"id": link["activity_id"]})
     rows = app.read_catalogue(api.library)[1]
     assert specimens.at_psa(api.library, rows) == {"c2"}

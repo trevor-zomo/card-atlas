@@ -301,6 +301,21 @@ def test_apple_vision_retake_is_a_draft_and_one_undo(library):
     assert pics(api) == before and identity_drafts.records(api.library) == originals
 
 
+def test_a_new_photo_never_replaces_the_scan_of_another_card(library):
+    api = library
+    columns, saved = app.read_catalogue(api.library)
+    by_id = {r["card_id"]: r for r in saved}
+    left = api.library / by_id[C]["back_file"]
+    by_id[C]["back_file"] = ""                                                  # a file that is of no card
+    by_id[B]["back_file"] = by_id[A]["back_file"]                               # one file for two cards
+    app.write_catalogue(api.library, columns, saved)
+    before = pics(api)
+    for cid, reason in ((C, "already occupies"), (A, "share a file")):
+        with pytest.raises(app.ApiError, match=reason):
+            repairs.apply(api, checked(api, options(api, cid, other=None)))
+    assert pics(api) == before and left.is_file()
+
+
 def test_failure_mid_exchange_has_no_partial_changes(library, monkeypatch):
     api = library
     data = checked(api, options(api))

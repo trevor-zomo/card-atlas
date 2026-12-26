@@ -1732,6 +1732,36 @@ def test_optional_bearer_token_protects_lan_server(library, serve_library):
         assert call(base + "/api/state", headers={"Cookie": headers["Cookie"] + "x"})[0] == 401
 
 
+def test_the_token_guards_the_scans_too_and_a_session_ends(library, serve_library, monkeypatch):
+    with serve_library(library, token="secret-123") as (_, base):
+        scan = "/image/images/box01/box01-0001_front.jpg"
+
+        def status(path, body=None, **headers):
+            request = urllib.request.Request(base + path, body, headers)
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, response.headers.get("Set-Cookie", "").split(";")[0]
+            except urllib.error.HTTPError as error:
+                return error.code, ""
+
+        assert status(scan)[0] == 401
+        assert status("/api/state", Authorization="Bearer secret")[0] == 401    # a part of the token
+        assert status("/api/session?token=secret-123", b"{}")[0] == 401         # a link does not open a session
+        ok, cookie = status("/api/session", b"{}", Authorization="Bearer secret-123")
+        assert ok == 200 and status(scan, Cookie=cookie)[0] == 200
+        assert status(scan, Cookie=cookie, Authorization="Bearer wrong")[0] == 401
+        assert status(scan, Cookie=cookie, Host=base[7:].replace("127.0.0.1", "localhost"))[0] == 401
+        later = time.time() + 8 * 60 * 60 + 1
+        monkeypatch.setattr(time, "time", lambda: later)
+        assert status(scan, Cookie=cookie)[0] == 401
+
+
+def test_a_page_of_another_program_on_this_computer_cannot_change_the_library(server):
+    for origin in ("http://127.0.0.1:1", "http://localhost:1"):
+        assert call(server + "/api/triage", {"card_ids": ["box01-0001"], "triage": "submit"},
+                    {"Origin": origin})[0] == 403
+
+
 def test_triage_bulk_endpoint(server, library, monkeypatch):
     # clean_field validation for triage
     for valid in ("", "evaluate", "submit", "pass", "SUBMIT"):

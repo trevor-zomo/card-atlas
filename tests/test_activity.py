@@ -419,6 +419,34 @@ def test_recover_deleted_card_including_both_faces_originals_drafts_and_links_fr
     assert not activity.history(copy, deleted=True)["items"]
 
 
+def test_deleting_a_card_leaves_the_files_that_are_not_its_own(library, tmp_path):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    rows[1]["back_file"] = rows[0]["back_file"]                                 # as an old library may have it
+    app.write_catalogue(api.library, columns, rows)
+    shared, own = (api.library / rows[0][side + "_file"] for side in ("back", "front"))
+    api.delete_card(A)
+    assert shared.is_file() and not own.exists()
+
+    outside = tmp_path / "holiday.jpg"
+    outside.write_bytes(b"mine")
+    columns, rows = app.read_catalogue(api.library)
+    next(r for r in rows if r["card_id"] == C)["front_file"] = "images/../../holiday.jpg"
+    app.write_catalogue(api.library, columns, rows)
+    with pytest.raises(app.ApiError, match="outside the library"):
+        api.delete_card(C)
+    assert outside.read_bytes() == b"mine" and C in read(api)
+
+
+def test_a_damaged_scan_is_not_put_back(library):
+    api = library
+    api.delete_card(A)
+    catalogue.commit_review(api.library, lambda db: db.execute("UPDATE activity_images SET body=?", (b"rot",)))
+    with pytest.raises(app.ApiError, match="missing or damaged"):
+        undo(api, latest(api))
+    assert A not in read(api) and not list((api.library / "images/box").glob(A + "*"))
+
+
 def test_recovery_never_overwrites_new_scan(library):
     api = library
     front = api.library / read(api)[A]["front_file"]
@@ -427,6 +455,29 @@ def test_recovery_never_overwrites_new_scan(library):
     with pytest.raises(app.ApiError, match="changed"):
         undo(api, latest(api))
     assert front.read_bytes() == b"new" and A not in read(api)
+
+
+def dark_quarter(path):
+    """Where the black block of a test scan is now: (right half, lower half)."""
+    with Image.open(path) as image:
+        gray, width, height = image.convert("L"), image.width // 2, image.height // 2
+    dark = {(x, y): sum(gray.crop((x * width, y * height, (x + 1) * width, (y + 1) * height)).histogram()[:40])
+            for x in (0, 1) for y in (0, 1)}
+    return max(dark, key=dark.get)
+
+
+def test_a_scan_is_turned_clockwise_and_its_original_is_kept(library):
+    api = library
+    front, _ = (api.library / read(api)[A][side + "_file"] for side in ("front", "back"))
+    assert dark_quarter(front) == (0, 0)
+    api.rotate_card(A, "front", 90)
+    assert dark_quarter(front) == (1, 0)
+    # ... also when a phone says so, with what it read
+    front, back = (api.library / read(api)[C][side + "_file"] for side in ("front", "back"))
+    scanned = back.read_bytes()
+    api.device_read_card(C, CARD | {"card_number": "1", "player": "HANK AARON", "back_rotation": 90})
+    assert dark_quarter(back) == (1, 0) and dark_quarter(front) == (0, 0)
+    assert (api.library / "originals/box" / back.name).read_bytes() == scanned
 
 
 def test_rotate_swap_and_failed_commit_restore_exact_bytes(library, monkeypatch):

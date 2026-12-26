@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import capture  # noqa: E402
+from card_grading import backup, capture, catalogue  # noqa: E402
 
 BACKGROUND = (25, 25, 28)
 BORDER = (245, 245, 238)
@@ -584,6 +584,68 @@ def test_pages_are_kept_when_they_cannot_be_added_to_the_library(tmp_path, monke
     assert sorted(page.name for page in kept.iterdir()) == ["page_0001.tif", "page_0002.tif"]
 
 
+def feeder(monkeypatch, pages, error=""):
+    """Stands in for the scanner: the pages that it feeds, and what it says at the end when it stops halfway."""
+    def scan_pages(folder, *args, **options):
+        for number, page in enumerate(pages, start=1):
+            page.save(folder / f"page_{number:04d}.tif")
+        if error:
+            raise capture.CaptureError(error)
+        return sorted(folder.glob("page_*.tif"))
+    monkeypatch.setattr(capture, "scan_pages", scan_pages)
+
+
+def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, monkeypatch):
+    pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card())]
+    del pages[3]                                                                # the back of the second card
+    feeder(monkeypatch, pages)
+    rows = capture.scan_into_library(tmp_path, "gap01")
+    assert [row["status"] for row in rows] == ["ok", "needs_review", "needs_review", "needs_review"]
+    for row in rows[1:]:
+        assert '"pair"' in row["capture_checks"] and "same card" in row["identify_note"]
+
+
+def test_the_pages_before_a_jam_are_kept_and_can_be_imported(tmp_path, monkeypatch):
+    feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2)], error="Paper jam")
+    with pytest.raises(capture.CaptureError, match=r"Paper jam.*3 page\(s\) scanned so far were kept"):
+        capture.scan_into_library(tmp_path, "jam01")
+    (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    assert len(capture.import_folder(kept, tmp_path, "jam01")) == 2
+
+
+@pytest.mark.parametrize("options", [
+    {"flip": True}, {"single_sided": True},
+    {"rescan": {"second_look": "yes", "rescan_target": "box01-0001", "rescan_stamp": "today", "rescan_code": "X"}}])
+def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path, monkeypatch, options):
+    feeder(monkeypatch, [page.resize((1500, 2100)) for page in (photo_card(1), print_card())])
+    done, failed = tmp_path / "done", tmp_path / "failed"
+    straight = capture.scan_into_library(done, "box02", resolution=600, **options)
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "write_catalogue", full_disk)
+        with pytest.raises(capture.CaptureError, match="kept in"):
+            capture.scan_into_library(failed, "box02", resolution=600, **options)
+    (kept,) = (failed / capture.FAILED_SCANS_DIR).iterdir()
+    for path in (failed / "images").rglob("*.jpg"):
+        path.unlink()
+    retried = capture.import_folder(kept, failed, "box02")
+    fields = ("card_id", "status", "note", "dpi", "front_file", "back_file", "second_look", "rescan_target")
+    assert [{k: r.get(k) for k in fields} for r in retried] == [{k: r.get(k) for k in fields} for r in straight]
+    for row in straight:
+        for name in filter(None, (row["front_file"], row["back_file"])):
+            assert (failed / name).read_bytes() == (done / name).read_bytes()
+
+
+def test_two_cards_for_one_rescan_are_held(tmp_path, monkeypatch):
+    feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2), print_card()])
+    rows = capture.scan_into_library(tmp_path, "box02", rescan={"second_look": "yes", "rescan_target": "box01-0001"})
+    assert [row["second_look"] for row in rows] == ["review", "review"]
+    assert "Several scans" in rows[0]["rescan_reason"]
+
+
 def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
     folder, library = tmp_path / "pages", tmp_path / "library"
     pages = [side for number in range(4) for side in (photo_card(number), print_card())]
@@ -716,6 +778,18 @@ def test_a_swap_that_was_interrupted_is_finished_and_not_begun_again(tmp_path):
     assert (front.read_bytes(), back.read_bytes(), spare.exists()) == (was_front, was_back, False)
 
 
+def test_swapped_sides_take_their_originals_with_them(tmp_path):
+    library = tmp_path / "library"
+    (row,) = add_cards(tmp_path, library, "box01")
+    kept = []
+    for side in ("front_file", "back_file"):
+        capture.keep_original(library, row[side])
+        kept.append(library / capture.ORIGINALS_DIR / Path(row[side]).relative_to("images"))
+    front, back = (path.read_bytes() for path in kept)
+    capture.swap_sides(library, row)
+    assert [path.read_bytes() for path in kept] == [back, front] != [front, back]
+
+
 def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeypatch):
     library = tmp_path / "library"
     (row,) = add_cards(tmp_path, library, "box01")
@@ -749,6 +823,43 @@ def test_the_catalogue_is_held_by_one_at_a_time(tmp_path):
             assert thread.is_alive() and entered == []
     thread.join(5)
     assert entered == ["other"]
+
+
+def test_another_program_waits_while_the_library_is_changed_or_copied(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+
+    def free():
+        """Whether another program, which opens the lock file itself, could have the library now."""
+        with open(library / capture.LOCK_FILE, "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    with capture.catalogue_lock(library):
+        assert not free()
+    assert free()
+    seen = []
+
+    def watch(module, name):
+        real = getattr(module, name)
+
+        def watched(*args, **options):
+            seen.append((name, free()))
+            return real(*args, **options)
+        monkeypatch.setattr(module, name, watched)
+
+    # an import reads which positions are taken and saves its cards, and a backup copies them, all in one go
+    watch(capture, "read_catalogue")
+    watch(capture, "write_catalogue")
+    watch(catalogue, "backup_database")
+    add_cards(tmp_path, library, "box01")
+    backup.back_up(library, copies)
+    assert dict(seen) == {"read_catalogue": False, "write_catalogue": False, "backup_database": False}
+    assert not any(was_free for _, was_free in seen)
 
 
 def fed_short_edge_first(card, angle=1.5, lost=85):

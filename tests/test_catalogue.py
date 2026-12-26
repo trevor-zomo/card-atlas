@@ -386,6 +386,28 @@ def test_a_library_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) ->
     assert not activity.history(tmp_path)["items"]
 
 
+def test_an_edit_that_another_program_took_over_first_is_not_taken_over_again(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", "1")
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    catalogue.write_catalogue(csv_path, cols, rows, sync_csv=True)
+    csv_path.write_text(csv_path.read_text().replace("Nolan Ryan", "Nolan Ryan Jr"))   # in a spreadsheet
+    entered = []
+
+    @contextlib.contextmanager
+    def after_the_other_program(folder):
+        columns, current = catalogue.read_catalogue(csv_path)
+        assert current[0]["player"] == "Nolan Ryan Jr"
+        current[1]["triage"] = "pass"            # it saved something of its own as well
+        catalogue.write_catalogue(csv_path, columns, current)
+        entered.append(folder)
+        yield
+
+    _, got = catalogue.read_catalogue(csv_path, lock_fn=after_the_other_program)
+    assert entered == [tmp_path]
+    assert (got[0]["player"], got[1]["triage"]) == ("Nolan Ryan Jr", "pass")
+
+
 def test_saves_go_on_in_the_file_while_the_database_is_busy(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -405,6 +427,52 @@ def test_saves_go_on_in_the_file_while_the_database_is_busy(tmp_path: Path, monk
 
 def _files(folder: Path) -> dict[str, bytes]:
     return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def test_a_backup_holds_every_scan_of_the_library(tmp_path: Path) -> None:
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    capture.write_catalogue(library / "cards.csv", *_sample_rows())
+    scans = ["images/box01/box01-0001_front.jpg", "originals/box01/box01-0001_front.jpg",
+             "failed_scans/box01-20260101-120000-000000/page_0001.tif"]
+    for name in scans:
+        (library / name).parent.mkdir(parents=True, exist_ok=True)
+        (library / name).write_bytes(name.encode())
+    backup.back_up(library, copies)
+    assert [(copies / "library" / name).read_bytes() for name in scans] == [name.encode() for name in scans]
+
+    turned = scans[0].encode()[::-1]             # another image, of the same length
+    (library / scans[0]).write_bytes(turned)
+    backup.back_up(library, copies)
+    assert (copies / "library" / scans[0]).read_bytes() == turned
+
+
+def test_a_damaged_copy_never_takes_the_place_of_a_good_backup(tmp_path: Path, monkeypatch) -> None:
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    capture.write_catalogue(library / "cards.csv", *_sample_rows())
+    backup.back_up(library, copies)
+    good, copy = (copies / "library" / "cards.db").read_bytes(), catalogue.backup_database
+
+    def damaged(source, target):
+        copy(source, target)
+        with contextlib.closing(sqlite3.connect(target)) as db:
+            (size,), (page,) = db.execute("PRAGMA page_size").fetchone(), db.execute(
+                "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='activity'").fetchone()
+        with open(target, "r+b") as file:        # in a table that says nothing of the cards
+            file.seek((page - 1) * size)
+            file.write(b"\xff" * size)
+
+    def a_card_short(source, target):
+        copy(source, target)
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
+            db.execute("DELETE FROM cards WHERE card_id='box01-0002'")
+
+    for bad in (damaged, a_card_short):
+        monkeypatch.setattr(catalogue, "backup_database", bad)
+        with pytest.raises((backup.BackupError, sqlite3.DatabaseError)):
+            backup.back_up(library, copies)
+        assert (copies / "library" / "cards.db").read_bytes() == good
 
 
 def test_a_backup_is_not_written_over_by_another_library_of_the_same_name(tmp_path: Path) -> None:
