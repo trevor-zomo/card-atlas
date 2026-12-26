@@ -51,6 +51,7 @@ from card_grading.app_cards import (
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
     _dpi,
+    card_dpi,
     card_view,
     clean_field,
     finest_scans,
@@ -184,7 +185,7 @@ class CardOpsMixin:
     def _printed_copies(self, rows: list[dict], row: dict, digest: str):
         """Only a confirmed separate copy can be a reference for printed artwork."""
         def usable(r):
-            return (r.get("status") == capture.STATUS_OK and r.get("sides") == capture.SIDES_CHECKED
+            return (r.get("status") == capture.STATUS_OK and r.get("sides") in capture.SIDES_KNOWN
                     and r.get("duplicate") != duplicates.RESCAN
                     and "may be of different cards" not in (r.get("note") or ""))
 
@@ -216,17 +217,20 @@ class CardOpsMixin:
         _, rows = read_catalogue(self.library)
         row, path = self._resolve_card_image(rows, card_id, side)
         dpi = _dpi(row)
-        # measured_row uses the front's resolution for both faces when the catalogue omits it.
+        known = bool(dpi)
+        # measured_row uses the resolution that the front states for both faces when the catalogue omits it.
         # A missing front must still leave the back available for inspection.
         if not dpi and side == "back" and row.get("front_file"):
             with suppress(ApiError, OSError):
                 _, front = self._resolve_card_image(rows, card_id, "front")
                 with Image.open(front) as source:
-                    dpi = scans.stated_dpi(source) or 300.0
+                    dpi = scans.stated_dpi(source) or 0
+                    known = bool(dpi)
         source = path.read_bytes()
         digest = hashlib.sha256(source).hexdigest()
         with Image.open(io.BytesIO(source)) as image:
-            dpi = dpi or scans.stated_dpi(image) or 300.0
+            if not dpi:
+                dpi, known = card_dpi(row, image)
             if with_defects:
                 opposite = "back" if side == "front" else "front"
                 paired = bool(row.get(f"{opposite}_file"))
@@ -254,12 +258,16 @@ class CardOpsMixin:
                             and row.get("status") == capture.STATUS_OK and row.get("sides") == capture.SIDES_CHECKED):
                         profile = scanner_bands.lookup(self.library, row, digest)
                     checked = (side == "front" and not suspect and (not paired or other is not None)
-                               and row.get("status") == capture.STATUS_OK and row.get("sides") == capture.SIDES_CHECKED)
+                               and row.get("status") == capture.STATUS_OK and row.get("sides") in capture.SIDES_KNOWN)
                     copies = list(self._printed_copies(rows, row, digest)) if checked else []
                     result = defects.inspect(image, dpi, side, capture.is_cut_off(row), other,
                                              missing_pair=paired and other is None, suspect_pair=suspect,
                                              rescans=rescans, profile=profile, copies=copies,
                                              with_severity=checked, with_recovery=checked)
+                    if not known and result["defects"]["ceiling"] == 10:
+                        # The saved limit is a 9 as well: see ``app_cards.measured_row``.
+                        result["defects"].update(ceiling=9, limiters=[
+                            {"side": None, "metric": "resolution", "location": ""}])
                     pair = result["defects"]["duplex"]
                     # Recovery shows native back crops even when there is too little
                     # evidence to register the two faces against each other.

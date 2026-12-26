@@ -1889,6 +1889,23 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert view["defects"]["corner_analysis"]["bl"]["flags"] == ["leading_edge"]
 
 
+def test_sides_that_were_set_by_hand_are_inspected_like_checked_ones(server, library):
+    columns, rows = app.read_catalogue(library)
+    for side, colour in (("front", (180, 40, 40)), ("back", (60, 90, 160))):
+        card = make_card(colour, size=(1500, 2100), left=40, right=40)
+        ImageOps.expand(card, 28, fill=(198, 207, 215)).save(library / rows[0][side + "_file"], quality=95)
+    checks = {"severity", "precision", "recovery", "lines", "texture"}
+    for sides, ran in ((capture.SIDES_CHECKED, checks), (capture.SIDES_BY_HAND, checks), ("", set())):
+        rows[0].update(dpi="", note="", sides=sides, status=capture.STATUS_OK)
+        app.write_catalogue(library, columns, rows)
+        view = call(server + "/api/card/box01-0001/boundary?side=front&defects=1")[1]
+        assert checks.intersection(view["defects"]) == ran, sides
+        # The file states no resolution: the card is the ruler, here as for the saved limit, and shows no 10
+        assert view["dpi"] == pytest.approx(2156 / 3.5)
+        assert view["defects"]["ceiling"] == 9 and [n["metric"] for n in view["defects"]["limiters"]] == ["resolution"]
+        assert call(server + "/api/card/box01-0001/measure", {})[1]["scan_grade"] == "9"
+
+
 def test_inspector_only_consults_confirmed_and_independent_rescans(server, library):
     columns, rows = app.read_catalogue(library)
     for index, row in enumerate(rows):

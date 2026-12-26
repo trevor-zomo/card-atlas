@@ -118,13 +118,13 @@ Every measured card receives a **`scan_grade`**—the highest PSA grade that not
 - **Corner visibility:** Depends on both physical edges meeting at each tip. Measurements use original pixels and exclude any leading edge flagged as clipped. Even when a printed border cannot be measured, visible corner wear can still cap a card at 8 or below; a clean-looking tip alone cannot earn a high grade.
 - **Only what was seen is graded:** `corners_seen` tracks how many front corners were measurable (0–4):
   - **PSA 10** requires all 4 front corners at **≥ 500 dpi**.
-  - **1–3 corners** seen, or a scan **< 500 dpi**, caps `scan_grade` at **9** at most.
+  - **1–3 corners** seen, or a scan **< 500 dpi**, caps `scan_grade` at **9** at most. The same goes for a picture that states no resolution, such as a phone photo: its millimetres are worked out from the size of the card it shows.
   - **0 front corners** leaves `scan_grade` unmeasured unless another measured defect (such as a worn back corner) already caps it at 8 or lower.
 - **Physical limits of scanning:** Flat scans cannot reliably detect surface gloss loss or hairline scratches. Use `scan_grade` to shortlist sharp candidates, then inspect them under angled light in hand.
 
 ### Closer Look
 
-The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Linked scans are measured together, lined up by their print whichever edge went in first. Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
 
 ---
 

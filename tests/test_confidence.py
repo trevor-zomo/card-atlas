@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from card_grading import app_cards, capture, centering, condition, confidence, grader, prices
 
@@ -122,6 +122,85 @@ def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
     assert joined["feed_edge_ceilings"] == "[]"
     app_cards.sides_changed(row, read_again=False)
     assert not row["feed_edge_ceilings"] and not row["back_corners_seen"]
+
+
+def drawn(folder, name, scale=1, box=(0, 0, 778, 1078), *, worn=False, turn=0, dpi=None):
+    """A scan of a card with its picture a little off centre and a print that tells top from bottom."""
+    scan = Image.new("RGB", (778 * scale, 1078 * scale), (198, 207, 215))
+    draw = ImageDraw.Draw(scan)
+    for colour, *place in (((245, 245, 238), 14, 14, 764, 1064), ((150, 40, 40), 48, 58, 716, 1020),
+                           ((245, 198, 16), 130, 150, 330, 480), ((22, 11, 82), 420, 640, 640, 900)):
+        draw.rectangle([n * scale - (i > 1) for i, n in enumerate(place)], fill=colour)
+    if worn:
+        draw.polygon([(14 * scale, 14 * scale), (19 * scale, 14 * scale), (14 * scale, 19 * scale)], (198, 207, 215))
+        draw.polygon([(763 * scale, 14 * scale), (756 * scale, 14 * scale), (763 * scale, 21 * scale)], (198, 207, 215))
+    scan = scan.crop([n * scale for n in box]).rotate(turn, expand=True)
+    scan.save(folder / name, **({"dpi": (dpi, dpi)} if dpi else {}))
+    return {"front_file": name, "back_file": name}
+
+
+@pytest.mark.parametrize("turn", [90, 180, 270])
+def test_a_second_look_is_measured_the_same_way_up_as_the_first(tmp_path, turn):
+    """It goes in with the other long edge first, so its left border lies where the first scan has the right one."""
+    first = measured(**drawn(tmp_path, "first.png", worn=True), dpi="300")
+    again = measured(**drawn(tmp_path, "again.png", worn=True, turn=turn), dpi="300", card_id="two",
+                     duplicate="rescan", same_as="one")
+    alone = app_cards.measured_row(tmp_path, first)
+    assert alone["centering_left_right"] == "41/59"
+    assert "front top-right corner worn back 0.52 mm" in alone["condition_note"]
+    together = app_cards.measured_row(tmp_path, first, (again,))
+    assert together.pop("condition_note").endswith("seen in 2 scans") and alone.pop("condition_note")
+    assert together == alone
+    # ... as the card lies in its first scan, also when the catalogue holds the other one before it
+    rows = [again, first]
+    app_cards.measure_centering(tmp_path, rows, rows)
+    assert [row["centering_left_right"] for row in rows] == ["41/59"] * 2
+    # and two scans of one card have the same borders, whichever way they lie
+    assert app_cards.borders_apart(tmp_path, first, again) < .05
+
+
+def test_a_ten_takes_every_front_corner_from_a_fine_scan(tmp_path):
+    first = measured(**drawn(tmp_path, "first.png", box=(14, 0, 778, 1078)), dpi="300", note=capture.NOTE_CUT_OFF)
+    again = measured(**drawn(tmp_path, "again.png", 2, (0, 0, 764, 1078)), dpi="600", note=capture.NOTE_CUT_OFF,
+                     card_id="two", duplicate="rescan", same_as="one")
+    row = first | app_cards.measured_row(tmp_path, first, (again,))
+    assert (row["corners_seen"], row["back_corners_seen"], prices.scan_grade(row)) == ("4", "4", 9)
+    assert row["condition_note"].startswith("nothing found at the front top-right corner and the front bottom-right ")
+    assert "limited image resolution" in app_cards.card_view(row)["grade_review"]["limiter"]
+    assert confidence.review(row, 600, {})["edge_status"] != "pending"
+    # the card stays on the list of those to look at more closely
+    row.update(price_ungraded="5", price_psa9="400")
+    settings = {"fee": 25, "min_gain": 20}
+    assert app_cards.closer_look(row, settings, 600) == "2 of 4 front corners seen at 500 dpi or more"
+    # ... until a fine scan has shown the other two as well
+    last = measured(**drawn(tmp_path, "last.png", 2, (14, 0, 778, 1078)), dpi="600", note=capture.NOTE_CUT_OFF,
+                    card_id="three", duplicate="rescan", same_as="one")
+    row.update(app_cards.measured_row(tmp_path, first, (again, last)))
+    assert prices.scan_grade(row) == 10 and app_cards.closer_look(row, settings, 600) == ""
+
+
+def test_a_picture_that_states_no_resolution_is_measured_by_the_card_it_shows(tmp_path):
+    """At a made-up 300 dpi the wear on a phone picture came out two to four times too large."""
+    known = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "scan.png", 2, worn=True), dpi="600"))
+    for scale in (1, 2, 4):
+        row = measured(**drawn(tmp_path, f"photo{scale}.png", scale, worn=True), dpi="", capture_source="photo")
+        found = app_cards.measured_row(tmp_path, row)
+        assert prices.scan_grade(found) == prices.scan_grade(known)
+        assert float(found["corner_wear"]) == pytest.approx(float(known["corner_wear"]), abs=.03)
+    assert app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "stated.png", 2, worn=True, dpi=600), dpi="")
+                                  ) == known
+    # ... each of its two pictures by itself: the back was taken from closer by
+    row = measured(front_file="photo2.png", back_file="photo4.png", dpi="", capture_source="photo")
+    found = app_cards.measured_row(tmp_path, row)
+    assert found["back_corners_seen"] == "4"
+    assert float(found["corner_wear"]) == pytest.approx(float(known["corner_wear"]), abs=.03)
+    # how fine the picture is stays unknown, so it cannot tell a 10 from a 9
+    clean = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "clean.png", 4), dpi=""))
+    assert (clean["corners_seen"], prices.scan_grade(clean)) == ("4", 9)
+    assert clean["condition_note"].startswith("nothing found at a resolution that is not known")
+    with Image.open(tmp_path / "clean.png") as image:
+        assert app_cards.card_dpi({}, image) == (4312 / 3.5, False)
+        assert app_cards.card_dpi({"brand": "Topps Mini"}, image) == (4312 / 3.125, False)
 
 
 @pytest.mark.parametrize(("worst", "shape", "limits", "binding"), [

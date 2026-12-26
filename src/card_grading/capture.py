@@ -109,6 +109,7 @@ SIDE_CLEAR_MARGIN = 0.75
 # what the catalogue's ``sides`` column says: the sides were told apart from the images, or by you
 SIDES_COLUMN = "sides"
 SIDES_CHECKED, SIDES_BY_HAND = "checked", "by hand"
+SIDES_KNOWN = (SIDES_CHECKED, SIDES_BY_HAND)
 MISSING_PAGE = "a page of this feeder load is missing"
 # what the catalogue's ``card_size`` column says: the name of the card's size ("standard", "mini": see
 # ``scans.CARD_SIZES_INCHES``), or nothing when its image does not tell. The same card in another

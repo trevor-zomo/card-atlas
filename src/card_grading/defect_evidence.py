@@ -15,10 +15,16 @@ WEAR = {"tip_wear", "rounding"}
 DIRECT = {"edges", "feed", "edges_and_feed"}
 
 
-def _artwork(image: Image.Image) -> np.ndarray:
-    """Compare the central print, excluding the border and every tested corner."""
-    gray = np.asarray(image.convert("L").resize((96, 96)), dtype=np.float32)[16:-16, 16:-16]
-    return gray - gray.mean()
+# two scans of a face are compared at this many pixels along the longer side of the first
+ARTWORK_LONG = 160
+# The middle of the print that is looked for in the other scan: this share of each side, so that
+# the border and every tested corner stay out of it
+ARTWORK_MIDDLE = .7
+
+
+def _artwork(image: Image.Image, size: tuple[int, int]) -> np.ndarray:
+    """A small grey copy, blurred a little: a tilt of two degrees moves fine print by more than its own height."""
+    return cv2.GaussianBlur(np.asarray(image.convert("L").resize(size), dtype=np.float32), (0, 0), 1.5)
 
 
 def pixel_id(image: Image.Image) -> bytes:
@@ -26,14 +32,25 @@ def pixel_id(image: Image.Image) -> bytes:
 
 
 def artwork_turns(reference: Image.Image, candidate: Image.Image) -> int | None:
-    """Counterclockwise quarter turns that align the central print. Never evidence of the same copy."""
-    a, b = _artwork(reference), _artwork(candidate)
-    if min(a.std(), b.std()) < 8:
-        return None
-    norm = float(a.std() * b.std())
-    scores = sorted((float((a * np.rot90(b, n)).mean()) / norm, n) for n in range(4))
-    best, turns = scores[-1]
-    return turns if best >= .80 and best - scores[-2][0] >= .12 else None
+    """Counterclockwise quarter turns that put the print of a face the same way up as in another scan of it.
+
+    None when that is not clear. Never evidence of the same copy. No two passes of a card are cut
+    and tilted alike, so the middle of the print is looked for around its place, not only at it.
+    """
+    size = tuple(max(1, round(side * ARTWORK_LONG / max(reference.size))) for side in reference.size)
+    lies = [width > height for width, height in (reference.size, candidate.size)]
+    odd = lies[0] != lies[1]   # a card that stands in one scan and lies in the other: a quarter turn
+    whole, other = _artwork(reference, size), _artwork(candidate, size[::-1] if odd else size)
+    x, y = (round(side * (1 - ARTWORK_MIDDLE) / 2) for side in size)
+    scores = []
+    for turns in (1, 3) if odd else (0, 2):
+        middle = np.rot90(other, turns)[y:size[1] - y, x:size[0] - x]
+        if min(whole.std(), middle.std()) < 4:
+            return None   # nothing printed there
+        found = cv2.matchTemplate(whole, np.ascontiguousarray(middle), cv2.TM_CCOEFF_NORMED)
+        scores.append((float(found.max()), turns))
+    (second, _), (best, turns) = sorted(scores)
+    return turns if best >= .6 and best - second >= .1 else None
 
 
 def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi: float,
