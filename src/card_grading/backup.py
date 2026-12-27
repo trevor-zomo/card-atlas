@@ -8,7 +8,8 @@ are copied, so running it again after a scan is quick. Nothing is ever removed f
 and every run also keeps the catalogue as it is now under a name with the date and time
 (``catalogues/cards-20260101-120000.csv``): the catalogue is the one file that is written over.
 Two libraries whose folders have the same name need two folders to back up to: a backup that holds
-none of the library's cards is taken for that of another one, and is left alone.
+none of the library's cards is taken for that of another one, and is left alone. So is one that was
+opened in the app and worked in since: its cards are in no list that the backups keep.
 """
 
 from __future__ import annotations
@@ -55,24 +56,47 @@ def _scans(rows: list[dict]) -> set[tuple]:
     return {(row.get("card_id"), row.get("scanned_at")) for row in rows}
 
 
+def _told(rows: list[dict]) -> list[dict]:
+    """What a list of the cards tells of them: no columns without a value, no lines without a card, and none of the
+    spaces around the name of a column, which an earlier version kept."""
+    told = [{name.strip(): value for name, value in row.items() if value and name.strip()} for row in rows]
+    return [row for row in told if row]
+
+
 def _require_same_library(target: Path, rows: list[dict]) -> None:
-    """Refuse to write over the backup of another library, whose folder has the same name."""
+    """Refuse to write over the backup of another library, whose folder has the same name, and over cards that
+    were changed in the backup itself: the app opens it like any other library."""
     if not catalogue_store.catalogue_exists(target):
         return
     try:
-        there = _scans(catalogue_store.read_catalogue(target / CATALOGUE_FILE)[1])
+        cards = catalogue_store.read_catalogue(target / CATALOGUE_FILE)[1]
     except (OSError, sqlite3.Error):
         return   # a backup that cannot be read is replaced by one that can
+    there = _scans(cards)
     if there and not there & _scans(rows):
         raise BackupError(f"{target} is the backup of another library: none of its {len(there)} card(s) is in this "
                           "one. Choose another folder")
+    here, last = _told(cards), None
+    # (the last list but one is that of the cards when a backup was cut off between the two)
+    for archived in sorted((target / "catalogues").glob("cards-*.csv"), reverse=True):
+        with contextlib.suppress(OSError):
+            listed = _told(catalogue_store._read_csv_raw(archived)[1])
+            if listed == here:
+                return
+            last = listed if last is None else last
+    if last is not None:
+        before = {row.get("card_id"): row for row in last}
+        changed = [row for row in here if before.pop(row.get("card_id"), None) != row]
+        raise BackupError(f"{len(changed) + len(before)} card(s) were changed in {target} itself since the last "
+                          "backup, which would be lost. Choose another folder, or move this one away first")
 
 
 def _require_closed(target: Path) -> None:
-    """Refuse while an app has the backup open.
+    """Refuse while a program is at work in a database of the backup.
 
     SQLite keeps files beside a database while it is open. A program that was ended, or that only looked,
     leaves them behind: they are folded into the database here, which takes them away unless it is in use.
+    (The app opens a database for each request alone: see ``_require_same_library`` for what it did there.)
     """
     for name in (catalogue_store.CATALOGUE_DB_FILE, pricedb.DB_FILE):
         db = target / name
@@ -136,7 +160,8 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         catalogue_store.backup_database(library / db.name, db)
         _verify(db)
         snapshot = catalogue_store.export_csv(stage)
-        if catalogue_store.read_catalogue(snapshot) != expected or catalogue_store._read_csv_raw(snapshot) != expected:
+        if (catalogue_store.read_catalogue(snapshot) != expected
+                or _told(catalogue_store._read_csv_raw(snapshot)[1]) != _told(expected[1])):
             raise BackupError("Restored catalogue differs from the live catalogue")
         price = stage / pricedb.DB_FILE
         if (library / price.name).is_file():

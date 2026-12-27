@@ -6,6 +6,7 @@ import contextlib
 import csv
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -186,6 +187,37 @@ def test_a_damaged_database_is_set_aside_and_made_anew(tmp_path: Path) -> None:
         assert conn.execute("SELECT triage FROM cards WHERE card_id='box01-0001'").fetchone()[0] == "evaluate"
 
 
+@pytest.mark.parametrize("length_first", [False, True])
+def test_a_backup_that_is_being_copied_back_is_not_taken_for_a_damaged_database(tmp_path: Path, length_first) -> None:
+    csv_path, db_path = tmp_path / "cards.csv", tmp_path / "cards.db"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    app.CardApp(tmp_path).update_card("box01-0001", {"note": "from grandpa"})
+    _, rows = capture.read_catalogue(csv_path)
+    whole = db_path.read_bytes()
+    with open(db_path, "wb") as copying:   # as cp does; other programs give the file its length first
+        if length_first:
+            copying.truncate(len(whole))
+        copying.write(whole[:len(whole) // 2])
+        copying.flush()
+        with pytest.raises(sqlite3.DatabaseError):
+            activity.history(tmp_path)
+        assert capture.read_catalogue(csv_path)[1] == rows
+        rows[1]["triage"] = "pass"         # (a save meanwhile stays in the file, and is an edit from outside then)
+        capture.write_catalogue(csv_path, list(rows[0]), rows)
+        copying.write(whole[len(whole) // 2:])
+    assert not list(tmp_path.glob("cards.db.damaged-*"))
+    assert capture.read_catalogue(csv_path)[1] == rows
+    assert [event["title"] for event in activity.history(tmp_path)["items"]] == [
+        "Edited cards.csv outside the app", "Edited card"]
+
+    # one whose end never came is made anew after a while
+    db_path.write_bytes(whole[:len(whole) // 2])
+    os.utime(db_path, (time.time() - catalogue.COPYING_SECONDS - 1,) * 2)
+    assert [event["title"] for event in activity.history(tmp_path)["items"]] == ["Rebuilt the damaged card database"]
+    assert capture.read_catalogue(csv_path)[1] == rows
+
+
 def test_a_database_that_cannot_be_written(tmp_path: Path, monkeypatch) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
@@ -306,12 +338,17 @@ def test_an_edit_from_outside_is_listed_in_activity_and_can_be_undone(tmp_path: 
     added = dict(third, card_id="box01-0009", player="Added By Hand")
     _save_outside(csv_path, cols, [third, changed, added])
 
-    assert capture.read_catalogue(csv_path)[1] == [third, changed, added]
+    # the cards stay in their order: the first scan of a card is the one that the others are copies of
+    assert capture.read_catalogue(csv_path)[1] == [changed, third, added]
     (event,) = activity.history(tmp_path)["items"]
     assert event["title"] == "Edited cards.csv outside the app" and event["can_undo"]
     activity.undo(app.CardApp(tmp_path), {"id": event["id"]})
-    after = {row["card_id"]: row for row in capture.read_catalogue(csv_path)[1]}
-    assert after == {row["card_id"]: row for row in (*rows, third)}   # (the line that was added is gone again)
+    assert capture.read_catalogue(csv_path)[1] == [*rows, third]   # (the line that was added is gone again)
+
+    events = activity.history(tmp_path)["items"]
+    _save_outside(csv_path, cols, [third, *rows[::-1]])   # it was sorted, and nothing else
+    assert capture.read_catalogue(csv_path)[1] == [*rows, third]
+    assert activity.history(tmp_path)["items"] == events
 
 
 @pytest.mark.parametrize("spoil", [
@@ -384,6 +421,37 @@ def test_a_library_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) ->
     capture.write_catalogue(csv_path, cols, rows)
     assert capture.read_catalogue(csv_path)[1] == rows
     assert not activity.history(tmp_path)["items"]
+
+
+def test_a_library_of_an_earlier_version_that_was_moved_was_not_edited(tmp_path: Path, monkeypatch) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as conn, conn:
+        conn.execute("DELETE FROM meta WHERE key='csv_sha256'")
+    monkeypatch.setenv("CARD_GRADING_NO_CSV_SYNC", "1")   # so the file is behind the database from now on
+    rows = capture.read_catalogue(csv_path)[1]
+    rows[0]["ai_grade"] = "10"
+    capture.write_catalogue(csv_path, cols, rows)
+    os.utime(csv_path, (1_700_000_000, 1_700_000_000))
+    assert capture.read_catalogue(csv_path)[1] == rows
+
+
+def test_a_file_from_before_an_earlier_version_worked_on_is_an_edit(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(csv_path, cols, rows)
+    before = csv_path.read_bytes()
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as conn:
+        noted = conn.execute("SELECT value FROM meta WHERE key='csv_sha256'").fetchone()
+    # it saves the cards and the file, notes the time and size of that, and knows nothing of the hash
+    capture.write_catalogue(csv_path, cols, [dict(rows[0], ai_grade="3"), rows[1]])
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as conn, conn:
+        conn.execute("UPDATE meta SET value=? WHERE key='csv_sha256'", noted)
+    csv_path.write_bytes(before)   # and now the file is put back
+    os.utime(csv_path, (1_700_000_000, 1_700_000_000))
+    assert capture.read_catalogue(csv_path)[1] == rows
+    assert activity.history(tmp_path)["items"][0]["title"] == "Edited cards.csv outside the app"
 
 
 def test_an_edit_that_another_program_took_over_first_is_not_taken_over_again(tmp_path: Path, monkeypatch) -> None:
@@ -497,6 +565,53 @@ def test_a_backup_is_not_written_over_by_another_library_of_the_same_name(tmp_pa
     capture.write_catalogue(mine / "cards.csv", [*cols, "scanned_at"], more)
     backup.back_up(mine, copies)
     assert catalogue.count_cards(copies / "my_cards") == 10
+
+
+def test_a_backup_that_was_worked_in_is_not_written_over(tmp_path: Path, monkeypatch) -> None:
+    cols, rows = _sample_rows()
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    capture.write_catalogue(library / "cards.csv", cols, rows)
+    backup.back_up(library, copies)
+    copy = copies / "library"
+    assert len(app.CardApp(copy).state()["cards"]) == 2   # it may be opened in the app
+    backup.back_up(library, copies)
+
+    # a backup that was cut off after it had kept the list of the cards changed nothing in the copy
+    capture.write_catalogue(library / "cards.csv", cols, [dict(rows[0], ai_grade="5"), rows[1]])
+    replace = os.replace
+
+    def cut_off(source, target):
+        if Path(target).parent == copy:
+            raise OSError("the disk is gone")
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", cut_off)
+        with pytest.raises(OSError, match="the disk is gone"):
+            backup.back_up(library, copies)
+    backup.back_up(library, copies)
+    assert catalogue.get_card(copy, "box01-0001")["ai_grade"] == "5"
+
+    app.CardApp(copy).update_card("box01-0002", {"note": "corrected in the copy"})
+    app.CardApp(copy).delete_card("box01-0001")
+    before = _files(copies)
+    with pytest.raises(backup.BackupError, match=r"2 card\(s\) were changed in .*library itself"):
+        backup.back_up(library, copies)
+    assert _files(copies) == before
+
+
+def test_a_backup_is_made_of_what_an_earlier_version_took_from_a_spreadsheet(tmp_path: Path) -> None:
+    cols, rows = _sample_rows()
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    # it kept a space after the name of a column, and took an empty line for a card
+    odd = [dict(rows[0], **{"Paid ": "4"}), dict(rows[1], **{"Paid ": ""}), dict.fromkeys([*cols, "Paid "], "")]
+    capture.write_catalogue(library / "cards.csv", [*cols, "Paid "], odd)
+    for grade in ("7", "8"):
+        backup.back_up(library, copies)
+        assert catalogue.get_card(copies / "library", "box01-0001")["Paid "] == "4"
+        capture.write_catalogue(library / "cards.csv", [*cols, "Paid "], [dict(odd[0], ai_grade=grade), *odd[1:]])
 
 
 def test_a_backup_that_was_looked_at_can_be_brought_up_to_date(tmp_path: Path) -> None:

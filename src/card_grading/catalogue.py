@@ -16,8 +16,9 @@ Which of the two files is believed:
 
 - ``cards.csv`` is there and is not the file that the database last saw (another size or time, and other
   contents): it was edited from outside, and is read into the database. The cards that it replaces go to
-  Activity with it, where the edit can be undone. A file that cannot be a finished list of the cards (no
-  cards, no ``card_id`` column, cut off in a card) is refused, and nothing changes.
+  Activity with it, where the edit can be undone. They stay in the order that the library has them in, however
+  the file is sorted. A file that cannot be a finished list of the cards (no cards, no ``card_id`` column, cut
+  off in a card) is refused, and nothing changes.
 - ``cards.csv`` is there and is the file that the database last saw: the database. With
   ``CARD_GRADING_NO_CSV_SYNC=1`` that file is older than the database, and is known to be: also after the
   library was moved, which changes the time of the file and not its contents.
@@ -25,8 +26,9 @@ Which of the two files is believed:
   library; remove ``cards.db`` as well (:func:`catalogue_exists` says whether either is there).
 
 When the database cannot be written, a library that mirrors ``cards.csv`` goes on from that file (a
-damaged database is set aside as ``cards.db.damaged-<time>`` and made anew). Where the database is the
-only copy, :class:`CatalogueError` is raised instead of losing a change or showing an empty library.
+damaged database is set aside as ``cards.db.damaged-<time>`` and made anew, but not one that is being
+copied back from a backup just then). Where the database is the only copy, :class:`CatalogueError` is
+raised instead of losing a change or showing an empty library.
 
 A program that saves ``cards.csv`` does not know of the library's lock. Rows that were read before such a
 save are not written over it: :class:`CatalogueChanged` is raised, and the change is made again on top of it.
@@ -43,6 +45,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -52,6 +55,7 @@ CATALOGUE_FILE = "cards.csv"
 CATALOGUE_DB_FILE = "cards.db"
 DB_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal")
 SCHEMA_VERSION = "1"
+COPYING_SECONDS = 60   # a copy that nothing was written to for this long was cut off
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -218,6 +222,21 @@ def _is_damaged(error: sqlite3.Error) -> bool:
     return "malformed" in str(error) or "not a database" in str(error)
 
 
+def _being_copied(db_path: Path) -> bool:
+    """Whether a database is on its way into the library, as one of a backup is that is copied back over it: its
+    first page is there and says how long it is, its end is not there yet, and it was written to just now.
+    """
+    with open(db_path, "rb") as file:
+        first, changed = file.read(100), os.fstat(file.fileno()).st_mtime
+        page = int.from_bytes(first[16:18], "big")
+        page = 65536 if page == 1 else page
+        file.seek(max(int.from_bytes(first[28:32], "big") - 1, 0) * page)
+        last = file.read(page)
+    # (some programs give the file its length first, and fill it in after that)
+    return (first.startswith(b"SQLite format 3") and time.time() - changed < COPYING_SECONDS
+            and (len(last) < page or not any(last)))
+
+
 def _set_aside(db_path: Path) -> None:
     """Move a damaged database, and what belongs to it, out of the way under a name with the time."""
     stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
@@ -243,6 +262,8 @@ def _made_anew(db_path: Path, error: sqlite3.Error) -> bool:
                 whole = conn.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
         except sqlite3.Error:
             whole = False
+        if not whole and _being_copied(db_path):
+            return False
         if not whole:   # (another request may have seen to it meanwhile)
             try:
                 _read_csv_raw(csv_path)
@@ -277,7 +298,7 @@ def _store_in_db(
         return
     except (OSError, sqlite3.Error) as first:
         error: Exception = first
-    if isinstance(error, sqlite3.Error) and _is_damaged(error):
+    if isinstance(error, sqlite3.Error) and _is_damaged(error) and not _being_copied(db_path):
         try:
             _set_aside(db_path)
             with contextlib.closing(_connect(db_path)) as conn:
@@ -364,16 +385,25 @@ def _get_meta(conn: sqlite3.Connection) -> dict[str, str]:
     return {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
 
 
+def _seen_sha256(meta: dict[str, str]) -> str:
+    """The hash of the ``cards.csv`` that the database last saw. Nothing is known of it when that was an earlier
+    version, which notes the time and size of the file alone and leaves the hash of one before it standing.
+    """
+    of, _, digest = meta.get("csv_sha256", "").rpartition(" ")
+    return digest if of == f"{meta.get('csv_mtime_ns')} {meta.get('csv_size')}" else ""
+
+
 def _note_csv(conn: sqlite3.Connection, csv_sig: tuple[int, int] | None, digest: str | None = None) -> None:
     """Note which ``cards.csv`` the database has seen: its time and size, and the hash of what it holds.
 
-    Without a ``digest`` the contents stay the ones that were noted before.
+    Without a ``digest`` that stays what was noted, if the file is still the one that it was noted of.
     """
-    seen = {"csv_mtime_ns": "" if csv_sig is None else str(csv_sig[0]),
-            "csv_size": "" if csv_sig is None else str(csv_sig[1])}
-    if digest is not None:
-        seen["csv_sha256"] = digest
-    conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", list(seen.items()))
+    mtime, size = ("", "") if csv_sig is None else (str(csv_sig[0]), str(csv_sig[1]))
+    if digest is None:
+        meta = _get_meta(conn)
+        digest = _seen_sha256(meta) if (meta.get("csv_mtime_ns"), meta.get("csv_size")) == (mtime, size) else ""
+    conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                     [("csv_mtime_ns", mtime), ("csv_size", size), ("csv_sha256", f"{mtime} {size} {digest}")])
 
 
 def _mark_changed(conn: sqlite3.Connection) -> None:
@@ -473,6 +503,8 @@ def _import_csv(csv_path: Path, columns: list[str], rows: list[dict], sig: tuple
             return
         if not rows:
             raise CatalogueError(f"{csv_path} has no cards, and the library has {held}")
+        place = dict(conn.execute("SELECT card_id, seq FROM cards"))
+        rows.sort(key=lambda row: place.get(row.get("card_id"), float("inf")))   # new cards go last
         from card_grading import activity  # that module builds on this one
         activity.commit(csv_path.parent, f"Edited {CATALOGUE_FILE} outside the app", (columns, rows),
                         store=lambda library, save, update: _replace_db_contents(
@@ -484,7 +516,7 @@ def _require_seen(conn: sqlite3.Connection, csv_path: Path) -> None:
     sig, meta = _csv_signature(csv_path), _get_meta(conn)
     if ("columns_json" in meta and not _db_matches_csv(meta, sig)
             and sig != _own_csv.get(os.path.abspath(csv_path))
-            and hashlib.sha256(csv_path.read_bytes()).hexdigest() != meta.get("csv_sha256")):
+            and hashlib.sha256(csv_path.read_bytes()).hexdigest() != _seen_sha256(meta)):
         raise CatalogueChanged(f"{csv_path.name} was changed by another program in the meantime. "
                                "This change was not saved: try again")
 
@@ -494,17 +526,20 @@ def _ensure_db_synced(
     lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
 ) -> tuple[Path, bool]:
     """Import a new or externally edited CSV only after checking the current DB under the lock."""
+    def up_to_date() -> bool:
+        return meta is not None and _db_matches_csv(meta, sig) and (sig is None or bool(_seen_sha256(meta)))
+
     db = db_path_for(csv_path)
     sig = _csv_signature(csv_path)
     meta = _checked_meta(db)
-    if meta is not None and _db_matches_csv(meta, sig):
+    if up_to_date():
         return db, True
     if sig is None and not db.is_file():
         return db, False
     with lock_fn(csv_path.parent) if lock_fn else contextlib.nullcontext():
         sig = _csv_signature(csv_path)
         meta = _checked_meta(db)
-        if meta is not None and _db_matches_csv(meta, sig):
+        if up_to_date():
             return db, True
         if sig is None:
             if db.is_file():
@@ -512,10 +547,12 @@ def _ensure_db_synced(
             return db, False
         digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
         known = meta is not None and "columns_json" in meta
-        if known and meta.get("csv_sha256") == digest:
-            # the file that was seen last with another time (the library was moved or copied): no edit
+        if known and (_db_matches_csv(meta, sig) or _seen_sha256(meta) == digest):
+            # no edit: the file that an earlier version saw last, which noted no hash of it, or the one that was
+            # seen last with another time (the library was moved or copied)
             with contextlib.suppress(sqlite3.Error), contextlib.closing(_connect(db)) as conn:
-                _note_csv(conn, sig)
+                if _csv_signature(csv_path) == sig:
+                    _note_csv(conn, sig, digest)
             return db, True
         try:
             columns, rows = _read_csv_raw(csv_path)
