@@ -152,6 +152,17 @@ async function checkLibraryChanges(expectedLibrary) {
   half($("close"), 1);
   half(tile(ids[1]), 2);
   check(!selected, "A double-click on Close opened the card behind it");
+  // A card is held down with the mouse while the library is read again. It has to be there still when it is let go
+  const pressed = tile(ids[0]), mouse = type => pressed.dispatchEvent(new PointerEvent(type,{bubbles:true}));
+  mouse("pointerdown");
+  const reading = refresh();
+  await new Promise(resolve => setTimeout(resolve, 600));
+  check(pressed.isConnected, "A card was replaced while it was being pressed");
+  mouse("pointerup");
+  half(pressed, 1);
+  await reading;
+  check(selected === ids[0] && !pressed.isConnected, "A press on a card was lost, or the page stood still after it");
+  $("close").click();
 
   // The button that was pressed is gone after a decision. The shortcuts of the dialog have to go on working
   const press = (container, text) => {

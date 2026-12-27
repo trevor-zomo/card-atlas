@@ -1,5 +1,6 @@
 let boxInitialized = false;
-function render() {
+function render() { unlessHeld(drawPage); }
+function drawPage() {
   const cards = state.cards || [];
   $("library").textContent = state.library || "";
   const kept = cards.filter(card => !isRescan(card));

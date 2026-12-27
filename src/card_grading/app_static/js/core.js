@@ -183,7 +183,8 @@ function toast(text) {
 }
 // A double-click, or two hasty taps, is one act. Its first half may have put something else under the pointer: a card,
 // the page behind what was closed, or the question whether to go on. The second half is not meant for that, and is dropped.
-// Nor is a decision that comes up again for the next card. (In the dialogs the step itself looks at secondClick.)
+// Nor is a decision or a grade, which it would take back, or a step that comes up again for the next card. (In the other
+// dialogs the step itself looks at secondClick.)
 let secondClick = false, lastClick = {at: -Infinity};
 document.addEventListener("click", event => {
   const {target, detail, pointerType, timeStamp: at, clientX: x, clientY: y} = event;
@@ -191,17 +192,38 @@ document.addEventListener("click", event => {
   // (a click on a label comes a second time, for its box)
   const control = target.closest("label")?.control || target.closest("a, button, input, select, summary, textarea") || target;
   let name = control.ariaLabel || control.textContent || control;
+  // (a switch that says what it does next, as Hide guides does, stays the same button)
+  const again = control === lastClick.control && control.hasAttribute?.("aria-pressed");
   // (the browser counts the clicks of a mouse, but not every browser counts taps)
   secondClick = detail > 1 || (detail === 1 && pointerType !== "mouse" &&
     at - lastClick.at < 400 && Math.hypot(x - lastClick.x, y - lastClick.y) < 24);
-  if (secondClick && (name !== lastClick.name || target.closest("#triagebar, .tbl-triage"))) {
+  if (secondClick && ((name !== lastClick.name && !again) ||
+      target.closest("#triagebar, .tbl-triage, #grades, .photo-tools, #storage-actions"))) {
     event.stopPropagation();
     event.preventDefault();
     name = lastClick.name;
   }
-  lastClick = {at, x, y, name};
+  lastClick = {at, x, y, name, control};
   setTimeout(() => { secondClick = false; });
 }, true);
+// A button that is being pressed has to be there still when it is let go, or the press counts for nothing. So the page is
+// not drawn anew while the mouse or a finger is down, nor in the moment after, until the click has come. (For two seconds
+// at most: a browser does not always say that it was let go.)
+let held = null;
+const waiting = new Set();
+const unlessHeld = draw => { held ? waiting.add(draw) : draw(); };
+function hold(time) {
+  clearTimeout(held);
+  held = setTimeout(() => {
+    const all = [...waiting];
+    held = null;
+    waiting.clear();
+    for (const draw of all) draw();
+  }, time);
+}
+document.addEventListener("pointerdown", event => { if (!event.button) hold(2000); }, true);
+for (const [type, time] of [["pointerup", 100], ["pointercancel", 0], ["click", 0]])
+  document.addEventListener(type, () => { if (held) hold(time); }, true);
 // The button that was pressed is disabled or gone when the next card is shown, and the keyboard's place with it.
 // The dialog takes that place, so that its shortcuts go on working.
 function holdFocus(dialog) {
@@ -316,8 +338,11 @@ const FILTER_TESTS = {
 
 // Polling and edits can both fetch the library. An older response must never undo a newer save.
 let stateRequest = 0, appliedRequest = 0;
+// What was asked for before a change does not show it yet, and must not take it back on the page
+const dropOlderReads = () => { appliedRequest = ++stateRequest; };
 // Only use after the server acknowledged a write. A failed read is safe to retry.
 async function refreshAfterSave(message = "Saved") {
+  dropOlderReads();
   try { await refresh(); }
   catch {
     refreshPending = true;
@@ -338,6 +363,7 @@ function holdLibrary() {
 async function refresh() {
   const request = ++stateRequest;
   const snapshot = await api("/api/state");
+  await new Promise(unlessHeld);
   if (request < appliedRequest) return;
   appliedRequest = request;
   const previous = state.home?.source?.key || state.library;

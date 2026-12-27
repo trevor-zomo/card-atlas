@@ -123,19 +123,18 @@ function laneRow(lane) {
 function renderActivity(force) {
   const shown = JSON.stringify([lanes, queue, dismissedJobs, pollErrors >= 3]);
   if (!force && shown === activityShown) return;
-  const strip = $("activity"), under = selector => strip.matches(selector) === true;
-  // A running job moves on every second. A button that is being pressed has to be there still when it is let go
-  if (!force && under(":active")) return;
+  // (a running job moves on every second, also while its Stop is being pressed)
+  if (!force && held) return unlessHeld(renderActivity);
   activityShown = shown;
-  const rows = ["scan", "work"].map(laneRow).filter(Boolean);
-  const held = under(":focus-within") && document.activeElement.closest(".lane");
-  const row = held && rows.find(other => other.dataset.job === held.dataset.job);
-  // and one that has the keyboard, as Stop may, keeps it: the rest of the strip is renewed around it
-  if (row && held.lastChild.contains(document.activeElement) && held.lastChild.textContent === row.lastChild.textContent) {
-    held.className = row.className;
-    held.replaceChild(row.children[0], held.children[0]);
-    held.replaceChild(row.querySelector(".lane-body"), held.children[1]);
-    for (const other of [...strip.children]) if (other !== held) other.remove();
+  const strip = $("activity"), rows = ["scan", "work"].map(laneRow).filter(Boolean);
+  const kept = strip.matches(":focus-within") === true && document.activeElement.closest(".lane");
+  const row = kept && rows.find(other => other.dataset.job === kept.dataset.job);
+  // A button that has the keyboard, as Stop may, keeps it: the rest of the strip is renewed around it
+  if (row && kept.lastChild.contains(document.activeElement) && kept.lastChild.textContent === row.lastChild.textContent) {
+    kept.className = row.className;
+    kept.replaceChild(row.children[0], kept.children[0]);
+    kept.replaceChild(row.querySelector(".lane-body"), kept.children[1]);
+    for (const other of [...strip.children]) if (other !== kept) other.remove();
     strip.prepend(...rows.slice(0, rows.indexOf(row)));
     strip.append(...rows.slice(rows.indexOf(row) + 1));
   } else strip.replaceChildren(...rows);
@@ -206,7 +205,7 @@ async function tick(retry = false) {
       refreshPending = true;
       await refresh();
       if (first) {
-        if (!remember("resolution", "")) { $("resolution").value = String(state.defaults.resolution || 300); updateScanMode(); }
+        settle();
         showTab(namedTab() || (photos.length ? "scan" : homeTab()));
       }
     }
@@ -493,8 +492,10 @@ document.addEventListener("keydown", event => {
 // The page as it was left: what was typed on it
 $("backupto").value = remember("backupto", "");
 $("folder").value = remember("folder", "");
+let resolution = "";   // (as it was chosen while the library was still being opened)
+$("resolution").addEventListener("change", () => { resolution = $("resolution").value; });
 function settle() {
-  $("resolution").value = remember("resolution", String(state.defaults.resolution || 300));
+  $("resolution").value = resolution || remember("resolution", String(state.defaults.resolution || 300));
   updateScanMode();
 }
 // (a tab can be named in the address: /#tools), else the tab of last time

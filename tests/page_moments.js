@@ -25,7 +25,9 @@ function serve(page, paths) {
 }
 function hold() {
   let release;
-  return {until: new Promise(resolve => { release = resolve; }), release: () => release()};
+  const door = {again() { door.until = new Promise(resolve => { release = resolve; }); }, release: () => release()};
+  door.again();
+  return door;
 }
 function wrongs() {
   const wrong = [];
@@ -127,6 +129,26 @@ module.exports = {
       note.blur();
       await settled();
       check(card.note === "soft corner" && $("unsaved").hidden, "the note was not saved: " + $("edit-error").textContent);
+      // a grade and a note right after a decision, which has changed the card before the page knows of it
+      run("autoNext = false");
+      library.again();
+      press(page, keyHandlers, "p");
+      await settled();
+      press(page, keyHandlers, "9");
+      note.enter("two soft corners");
+      note.blur();
+      await settled();
+      library.release();
+      await settled();
+      check(card.triage === "pass" && card.own_grade === "9" && card.note === "two soft corners" && $("unsaved").hidden,
+        "an edit right after a decision was refused: " + [card.triage, card.own_grade, card.note, $("edit-error").textContent]);
+      // but not the grade of a scan that is another one by now
+      card.image_revision = "scanned again";
+      renew(card);
+      press(page, keyHandlers, "4");
+      await settled();
+      check(card.own_grade === "9" && !$("unsaved").hidden, "a grade was given to a scan that nobody had seen");
+      $("discard-edits").onclick();
       // but a field whose own value was changed elsewhere is not written over
       note.enter("soft corner, crease");
       card.note = "written on the phone";
@@ -135,6 +157,13 @@ module.exports = {
       note.blur();
       await settled();
       check(card.note === "written on the phone" && !$("unsaved").hidden, "a note from elsewhere was written over");
+      note.enter("soft corner, crease, stain");
+      note.blur();
+      await settled();
+      check(card.note === "written on the phone" && !$("unsaved").hidden, "and it was when the typing went on");
+      $("retry-edits").onclick();
+      await settled();
+      check(card.note === "soft corner, crease, stain" && $("unsaved").hidden, "Apply my edits did not save the note");
       return wrong;
     };
   },
@@ -227,7 +256,8 @@ module.exports = {
       // (what the click is on: its name, and the places of the page that it lies in)
       const click = (name, at, {detail = 1, x = 100, within = {}, pointerType = "mouse"} = {}) => {
         let arrives = true;
-        const target = {textContent: name, ariaLabel: "", closest: place => within[place] || null};
+        const target = {textContent: name, ariaLabel: "", closest: places => within[Object.keys(within).find(place =>
+          places.split(", ").includes(place))] || null};
         for (const action of heard) action({target, detail, pointerType, timeStamp: at, clientX: x, clientY: 100,
           stopPropagation() { arrives = false; }, preventDefault() {}});
         return arrives;
@@ -244,8 +274,21 @@ module.exports = {
       check(click("Open", 9000) && click("Yes", 9050, {detail: 0}), "a click by a script or by the keyboard was dropped");
       const box = {textContent: "", ariaLabel: "", id: "box"}, label = {within: {label: {control: box}}};
       check(click("Auto-next", 11000, label) && click("", 11000, label), "a click on a label did not reach its box");
-      const bar = {within: {"#triagebar, .tbl-triage": {}}};
-      check(click("Pass", 13000, bar) && !click("Pass", 13150, {...bar, detail: 2}), "a double-click decided on two cards");
+      let at = 13000;
+      for (const place of ["#triagebar", ".tbl-triage", "#grades", ".photo-tools", "#storage-actions"]) {
+        const there = {within: {[place]: {}}};
+        check(click("Pass", at += 1000, there) && !click("Pass", at + 150, {...there, detail: 2}), "a double-click counted twice in " + place);
+      }
+      // a switch, as Hide guides, is another word and the same button at every click
+      const control = more => ({within: {button: {textContent: "Hide guides", ...more}}});
+      const quick = more => {
+        const place = control(more), button = place.within.button;
+        const first = click("", at += 1000, place);
+        button.textContent = "Show guides";
+        return first && click("", at + 300, {...place, detail: 2});
+      };
+      check(quick({hasAttribute: name => name === "aria-pressed"}), "the second of two quick clicks on a switch was dropped");
+      check(!quick({hasAttribute: () => false}), "a second click answered the question that the first one had asked");
       // the same button for one card after the other, as in the list of cards that are to be set aside
       const [first, second] = state.cards;
       const edits = [];
@@ -260,6 +303,70 @@ module.exports = {
       timers.at(-1)();
       done(); await settled();
       check(edits.length === 2, "Done did nothing afterwards");
+      return wrong;
+    };
+  },
+
+  // A button is held down while the library is read again, an edit is answered and a job goes on
+  pressing({page, state, getElementById: $, lists, timers, settled, run}) {
+    const {value} = drawer({page, getElementById: $, lists}), heard = {}, ordinary = page.document.addEventListener;
+    page.document.addEventListener = (type, action) => { (heard[type] ||= []).push(action); ordinary(type, action); };
+    const pointer = (type, more) => { for (const action of heard[type] || []) action({button: 0, detail: 0, ...more}); };
+    // (the page sets a timer when a button is let go, and at the click: the last one draws what has waited)
+    const later = async () => { timers.at(-1)(); await settled(); };
+    return async () => {
+      const {wrong, check} = wrongs(), card = state.cards[0], decision = hold();
+      serve(page, {"/api/card/": edit(card), "/api/triage": async ({triage}) => {
+        await decision.until;
+        card.triage = triage;
+        renew(card);
+        return {changed: 1};
+      }});
+      const tiles = () => $("grid").children[0];
+      const tile = tiles();
+      pointer("pointerdown");
+      await Promise.race([run("refresh()"), settled()]);
+      check(tiles() === tile, "a card was replaced while it was being pressed");
+      pointer("pointerup");
+      pointer("click");
+      await later();
+      check(tiles() !== tile, "the page was not drawn anew after the press");
+      // leaving a field with the press of a button: the edit is answered before the button is let go
+      run(`openDetail("${card.card_id}")`);
+      const queue = () => $("triagebar").children.find(button => button.className.includes("t-submit"));
+      const button = queue();
+      value.enter("31");
+      pointer("pointerdown");
+      value.blur();
+      await settled();
+      check(card.value === "31" && queue() === button, "the button was replaced while it was being pressed");
+      const older = hold(), before = JSON.parse(JSON.stringify(state));
+      serve(page, {"/api/state": async () => { await older.until; return before; }});
+      run("refresh()");
+      pointer("pointerup");
+      pointer("click");
+      button.onclick();
+      await later();
+      check(queue()["aria-pressed"] === "true", "the decision does not show");
+      older.release();
+      await settled();
+      check(queue()["aria-pressed"] === "true", "a library that was asked for before the decision took it back");
+      // Stop, with a job that moves on
+      const strip = () => $("activity").children[0];
+      const job = done => run(`lanes.scan = {lane: "scan", number: 1, state: "running", step: "scan", name: "Scan", cancellable: true,
+        done: ${done}, total: 0, log: []}; renderActivity()`);
+      job(1);
+      const row = strip();
+      pointer("pointerdown", {button: 2});
+      job(2);
+      check(strip() !== row, "the menu of the other mouse button held the page back");
+      const next = strip();
+      pointer("pointerdown");
+      job(3);
+      check(strip() === next, "Stop was replaced while it was being pressed");
+      // (let go outside of the window, of which the page hears nothing: the timer runs out)
+      await later();
+      check(strip() !== next, "the strip stands still after a press that did not end");
       return wrong;
     };
   },
@@ -284,7 +391,8 @@ module.exports = {
 
   // The server reads a large library first: the page says what it waits for, and photos may be chosen by then
   opening({page, state, getElementById: $, settled, run}) {
-    const library = hold(), waits = [], sent = [], later = page.setTimeout;
+    const library = hold(), waits = [], sent = [], later = page.setTimeout, list = $("resolution"), chosen = [];
+    list.addEventListener = (type, action) => { if (type === "change") chosen.push(action); };
     page.setTimeout = (action, delay) => { waits.push([delay, action]); return later(action); };
     serve(page, {"/api/state": async () => { await library.until; },
       "/api/capture/check": () => ({items: []}), "/api/upload": body => { sent.push(body); return {number: 1}; }});
@@ -296,9 +404,12 @@ module.exports = {
       for (const [delay, action] of waits) if (delay === 400) action();
       check(notice() === "Opening your library…", "the page did not say what it waits for: " + notice());
       run('setPhotos([{front: {name: "card.jpg", size: 9, type: "image/jpeg"}}])');
+      list.value = "600";
+      for (const action of chosen) action();
       library.release();
       await settled();
       check(notice() === "", "the notice stayed: " + notice());
+      check(list.value === "600", "the resolution that was chosen meanwhile was set back to " + list.value);
       const refused = await run('uploadPhotos("box02")').then(() => "", error => error.message);
       check(sent.length === 1 && sent[0].library_key === state.home.source.key, "the photos were not added: " + refused);
       return wrong;

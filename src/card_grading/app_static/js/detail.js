@@ -165,6 +165,7 @@ async function setTriage(cardId, value, fromDetail = false) {
   showEditStatus(cardId, "Saving…");
   let answer;
   try {
+    dropOlderReads();
     answer = await api("/api/triage", {card_ids:[cardId], triage:value, receipt:!!state.activity});
   } catch (error) {
     if (card && card.triage === value) { card.triage = prev; render(); }
@@ -1027,7 +1028,7 @@ function fillEditFields(card, reset) {
       continue;
     }
     input.value = editValue(card, field);
-    inputFilled.set(input, {card, text: input.value});
+    inputFilled.set(input, {card: failed?.[field]?.from ?? card, text: input.value});
     inputVersions.set(input, failed?.[field]?.version ?? card.edit_version);
   }
   if (failed && Object.keys(failed).length) showEditStatus(card.card_id);
@@ -1036,7 +1037,7 @@ function fillEditFields(card, reset) {
 function saveInput(input) {
   const card = current(), field = input.dataset.field;
   if (card && editValue(card, field) !== input.value.trim())
-    return save({[field]:input.value}, inputVersions.get(input));
+    return save({[field]:input.value}, inputVersions.get(input), inputFilled.get(input)?.card);
 }
 
 function editValue(card, field) {
@@ -1106,22 +1107,31 @@ $("discard-edits").onclick = () => {
   fillDetail(true);
 };
 
-async function save(changes, version) {
+// An edit is refused when the card has changed since, and a decision that was made just before it has changed the card.
+// It is sent once more when all that it rests on is as it was: the identity, the scans and what the field itself said
+async function stillHolds(cardId, {version, from}, change) {
+  await refresh().catch(() => {});
+  const card = state.cards.find(other => other.card_id === cardId);
+  return card && from && card.edit_version !== version &&
+    [...identityFields, "image_revision", "same_as", ...Object.keys(change)]
+      .every(key => (from[key] || "") === (card[key] || "")) && card.edit_version;
+}
+async function save(changes, version, from = current()) {
   const cardId = selected;
   const edits = cardEdits.get(cardId) || {pending: [], failed: {}};
-  if (!edits.pending.length) edits.version = version ?? current()?.edit_version;
+  if (!edits.pending.length) Object.assign(edits, {version: version ?? current()?.edit_version, from});
   cardEdits.set(cardId, edits);
   for (const field of Object.keys(changes)) delete edits.failed[field];
   if (needsIdentityCheck(cardId, changes)) {
     const message = "Your draft is here. Check the front and back before saving the identity.";
-    for (const [field, value] of Object.entries(changes)) edits.failed[field] = {value, message, version:edits.version};
+    for (const [field, value] of Object.entries(changes)) edits.failed[field] = {value, message, version:edits.version, from};
     showEditStatus(cardId);
     return;
   }
   edits.pending.push(changes);
   showEditStatus(cardId);
   if (edits.pending.length > 1) return;
-  let updateLibrary = false;
+  let updateLibrary = false, again;
   while (edits.pending.length) {
     const next = edits.pending[0];
     let card;
@@ -1133,17 +1143,22 @@ async function save(changes, version) {
             inputVersions.set(input, card.edit_version);
             inputFilled.set(input, {...inputFilled.get(input), card});
           }
-      edits.version = card.edit_version;
+      Object.assign(edits, {version: card.edit_version, from: card});
       if (card.activity_id) {
         offerUndo("Saved " + (nice(card.player) || cardId), card.activity_id);
         refreshPending = true;
       }
       updateLibrary ||= REFRESH_FIELDS.some(field => field in next);
     } catch (error) {
+      if (error.status === 409 && again !== next) {
+        again = next;
+        const newer = await stillHolds(cardId, edits, next);
+        if (newer) { edits.version = newer; continue; }
+      }
       const message = error instanceof TypeError ? "Couldn’t confirm this edit. Check your connection and retry." : error.message;
       for (const [field, value] of Object.entries(next)) {
         if (!edits.pending.slice(1).some(later => field in later))
-          edits.failed[field] = {value, message, version:edits.version};
+          edits.failed[field] = {value, message, version:edits.version, from:edits.from};
       }
       if (error.status === 409 || error.status === 422) updateLibrary = true;
       if (error.status !== 409 || selected !== cardId) toast(message);
