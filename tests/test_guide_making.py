@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("cv2")
 
-from card_grading import app, offline, sets  # noqa: E402
+from card_grading import app, cleanup, identity_review, inbox, offline, pricedb, sets  # noqa: E402
 
 ROSE = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
 CONFLICT = dict(ROSE, status="review", identify_note="The names differ", read_front="HANK AARON", read_back="PETE ROSE",
@@ -27,10 +27,10 @@ def slow(monkeypatch):
     """Holds the making of the lists up until the test lets it go on, and counts how often they are made."""
     go_on, export, made = threading.Event(), offline.guide_export, []
 
-    def wait(folder):
+    def wait(folder, **how):
         made.append(folder)
         assert go_on.wait(30)
-        return export(folder)
+        return export(folder, **how)
 
     monkeypatch.setattr(offline, "guide_export", wait)
     monkeypatch.setattr(app, "GUIDE_WAIT_SECONDS", 0.05)
@@ -91,10 +91,79 @@ def test_what_the_lists_say_of_a_card_follows_when_they_are_ready(library, slow)
     assert "Front name matches #1" in ready and "Front name matches" not in first
 
 
+def test_a_card_that_waits_for_a_decision_does_not_make_the_library_wait(library, slow):
+    api, (go_on, _) = library, slow
+    card = dict(batch="box", scanned_at="2026-12-01T10:00:00", front_file="a.jpg", back_file="b.jpg")
+    known = card | ROSE | dict(card_code="1975-TOPPS-320-ROSE")
+    app.write_catalogue(api.library, [], [*(known | dict(card_id=f"box-000{n}") for n in range(1, 8)),
+                                          card | dict(card_id="box-0008")])
+    printed = dict(front="PETE ROSE", back="TOTAL BASES", number="320")
+    assert api.state()["home"]["cleanup"]["current"] is None
+    identity_review.decide(api, dict(action="stage", card_id="box-0008", suggestions=[ROSE],
+                                     version=api.state()["identity_queue"]["items"][0]["version"],
+                                     reading=ROSE | {"evidence": printed}))
+    shown = api.state()["home"]["cleanup"]["current"]
+    assert shown["card_id"] == "box-0008" and "clue" not in shown
+    finish(api, go_on)
+    assert api.state()["home"]["cleanup"]["current"]["clue"] == ROSE
+
+
+def test_lists_that_come_in_are_not_a_change_on_another_screen(library, slow):
+    api, (go_on, _) = library, slow
+    app.write_catalogue(api.library, [], [
+        CONFLICT | dict(card_id="box-0001", front_file="a.jpg", back_file="b.jpg", read_front="CINCINNATI REDS"),
+        CONFLICT | dict(card_id="box-0002", front_file="c.jpg", back_file="d.jpg")])
+    first = api.state()["home"]
+    finish(api, go_on)
+    ready = api.state()["home"]
+    # the lists know both names of the second card, which comes first from then on
+    assert (first["cleanup"]["current"]["card_id"], ready["cleanup"]["current"]["card_id"]) == ("box-0001", "box-0002")
+    # what was on the page before that can still be answered
+    assert cleanup.update(api, dict(action="start", version=first["cleanup"]["version"]))["cleanup"]["active"]
+    shown = next(item for item in first["inbox"]["items"] if item["card_id"] == "box-0002")
+    inbox.update(api, dict(action="later", card_id="box-0002", version=shown["version"],
+                           library_key=first["source"]["key"]))
+    # and what was put off stays put off while the lists are made again
+    go_on.clear()
+    after = app.CardApp(api.library).state()
+    assert after["guide_version"] == ""
+    assert [item["later"] for item in after["home"]["inbox"]["items"]] == [False, True]
+
+
+@pytest.mark.parametrize("apart_from", [1, 10**9])
+def test_the_lists_are_made_without_the_lock_of_the_library(library, monkeypatch, apart_from):
+    """Whoever holds that lock may wait for the lists. Both would wait for each other, and the whole app with them."""
+    api, export = library, offline.guide_export
+    making, held = threading.Event(), threading.Event()
+
+    def edited_meanwhile(folder, **how):
+        making.set()
+        assert held.wait(20)
+        with open(folder / pricedb.GUIDE_FILE, "a") as f:
+            f.write("1975,TOPPS,2,JOHNNY BENCH,3.00\n")
+        return export(folder, **how)
+
+    def hold():
+        assert making.wait(20)
+        with api.lock:
+            held.set()
+            answers.append(api.guide()[1])
+
+    monkeypatch.setattr(offline, "APART_BYTES", apart_from)
+    monkeypatch.setattr(offline, "guide_export", edited_meanwhile)
+    answers = []
+    threads = [threading.Thread(target=job, daemon=True) for job in (hold, api.guide)]
+    for thread in threads:
+        thread.start()
+    threads[0].join(20)
+    assert len(answers) == 1
+    assert answers[0] == api.guide()[1]
+
+
 def test_lists_that_cannot_be_made_do_not_keep_the_apps_asking(library, monkeypatch):
     api, asked = library, []
 
-    def broken(folder):
+    def broken(folder, **how):
         asked.append(folder)
         raise app.pricedb.PriceDbError("prices.db is damaged")
 

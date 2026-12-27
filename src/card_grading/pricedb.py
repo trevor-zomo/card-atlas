@@ -773,13 +773,14 @@ class SqliteChecklist(_SqliteView):
             return self._cache_numbered[number_key] or None
 
 
-def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
+def all_lines(library: Path, sync: bool = True) -> tuple[list[dict], list[dict]]:
     """Every line of the checklist and of the price guide, as ``prices.db`` holds them: for all sets at once.
 
     Both are empty for a library that has neither. The guide's lines come in the order in which
-    a look-up of one card gets them (see ``SqliteGuide``).
+    a look-up of one card gets them (see ``SqliteGuide``). Without ``sync`` changed CSV files are not
+    taken in, which needs the library's lock (see ``offline.guide_export``).
     """
-    if not ensure_synced(library, sync_guide=True, sync_checklist=True):
+    if not (ensure_synced(library) if sync else (library / DB_FILE).is_file()):
         return [], []
     with contextlib.closing(_connect(library)) as conn:
         checklist = [dict(row) for row in conn.execute(

@@ -282,15 +282,18 @@ class CardApp(CardOpsMixin, PipelineMixin):
         They are made again only when a file that they come from has changed: the app's state
         names their version every few seconds.
         """
-        made_from = offline.signature(self.library)
-        with self._guide_lock:
-            if self._guide is None or self._guide[0] != made_from:
-                try:
-                    export = offline.guide_export(self.library)
-                except (pricedb.PriceDbError, prices.PriceError) as error:
-                    raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
-                self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
-            return self._guide[1], self._guide[2]
+        try:
+            # An edited CSV is taken in first, which alone would make the guide look out of date again. That needs the
+            # library's lock. Whoever waits below may hold it, so that nothing may ask for it from there on
+            pricedb.ensure_synced(self.library)
+            made_from = offline.signature(self.library)
+            with self._guide_lock:
+                if self._guide is None or self._guide[0] != made_from:
+                    export = offline.guide_export(self.library, sync=False)
+                    self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
+                return self._guide[1], self._guide[2]
+        except (pricedb.PriceDbError, prices.PriceError) as error:
+            raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
 
     def guide_version(self) -> str:
         """The version of the set lists and prices that ``/api/guide`` hands out; empty when there are none (yet).
@@ -316,9 +319,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             return self._guide[2] if self._guide else ""
 
     def _make_guide(self) -> None:
-        with suppress(ApiError, OSError, pricedb.PriceDbError):
-            # an edited CSV is taken in first: that alone would make the guide look out of date again
-            pricedb.ensure_synced(self.library)
+        with suppress(ApiError, OSError):
             self.guide()
             with self._guide_maker_lock:
                 self._late_guides += self._guide_missed

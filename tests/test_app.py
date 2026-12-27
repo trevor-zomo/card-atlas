@@ -2326,7 +2326,7 @@ def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, l
     made = []
     original = app.offline.guide_export
     try:
-        app.offline.guide_export = lambda folder: made.append(folder) or original(folder)
+        app.offline.guide_export = lambda folder, **how: made.append(folder) or original(folder, **how)
         assert call(server + "/api/state")[1]["guide_version"] == version
         assert call(server + "/api/guide")[1]["version"] == version
         assert made == []

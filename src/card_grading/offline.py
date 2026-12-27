@@ -78,7 +78,7 @@ def _card(year: str, brand: str, number: str, player: str, guide: prices._Guide)
 
 def _export(library: Path) -> dict:
     """The lists of the library's sets with their prices, as the phone keeps them (see the module's text)."""
-    checklist, lines = pricedb.all_lines(library)
+    checklist, lines = pricedb.all_lines(library, sync=False)
     guide = prices._Guide(lines)
     held: dict[tuple[str, str], dict] = {}
     for entry in checklist:
@@ -107,12 +107,17 @@ def _export(library: Path) -> dict:
             "cards": sum(len(of_set["cards"]) for of_set in exported), "sets": exported}
 
 
-def guide_export(library: Path) -> dict:
+def guide_export(library: Path, sync: bool = True) -> dict:
     """``_export``, by a process of its own when the price lists are large.
 
     Complete lists take ten seconds. Python computes in one thread at a time, so that the app would keep every page
     and picture waiting meanwhile. Without that process, the export is made here.
+
+    Changed CSV files are taken in first, which needs the library's lock. The rest does without it: a request may hold
+    it and wait for the export, and both would wait for ever. The app has taken them in by then (``sync=False``).
     """
+    if sync:
+        pricedb.ensure_synced(library)
     if (db := library / pricedb.DB_FILE).is_file() and db.stat().st_size >= APART_BYTES:
         code = ("import json, pathlib, sys; from card_grading import offline; "
                 "sys.stdout.write(json.dumps(offline._export(pathlib.Path(sys.argv[1]))))")

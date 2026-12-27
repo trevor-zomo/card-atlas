@@ -288,10 +288,10 @@ def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None
     if not hint or reading.get("read_warning") == SIZE_WARNING:
         return None
     size = match_evidence.scan_size(app.library, row)
-    if size == "conflict" or checklist_conflict(app.guide, reading):
+    if size == "conflict" or checklist_conflict(app.guide_at_hand, reading):
         return None
     try:
-        index = _index(app.guide()[0])
+        index = _index(app.guide_at_hand()[0])
     except (ApiError, OSError):
         return None
     options = _candidates(index, row, draft, hint, size, "")

@@ -65,7 +65,9 @@ def _issues(library, rows, identities, checks, records):
         kind, reason = task
         target = (row.get("same_as") or "") if kind == "duplicate" else ""
         # A new scan, changed suggestion or different problem must become visible again.
-        issue = _digest([cid, row.get("scanned_at"), row.get("load_id"), kind, reason, target,
+        # What the set lists add to a pair check comes in after the cards do, and is no other problem.
+        problem = "Check both sides" if kind == "pair" else reason
+        issue = _digest([cid, row.get("scanned_at"), row.get("load_id"), kind, problem, target,
                          row.get("image_revision"), identity.get("version"), row.get("measurement_revision")])
         later = identity.get("status") == "later" or deferred.get(cid) == issue
         version = _digest([activity.version(row), issue, later])
