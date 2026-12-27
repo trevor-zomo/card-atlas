@@ -319,24 +319,65 @@ def _connect(library: Path, check_same_thread: bool = True) -> sqlite3.Connectio
     return conn
 
 
-def _keep_newest_lines(conn: sqlite3.Connection) -> None:
-    """Leave every card number the lines of one list: of ``price_guide.csv``, or of what was imported or fetched.
+def _day(as_of: str) -> list[int]:
+    """The date of a line, to compare it by: also as a spreadsheet saves 2026-07-05, which is 7/5/2026 or 7/5/26."""
+    numbers = [int(number) for number in re.findall(r"\d{1,4}", as_of)[:3]]
+    if len(numbers) == 3 and numbers[0] <= 31:
+        month, day, year = numbers
+        return [year + 2000 if year < 100 else year, *((day, month) if month > 12 else (month, day))]
+    return numbers
 
-    An edit of ``price_guide.csv`` brings all of its lines of that set back, also those that an import has
-    replaced. A number with both would pass for a card with variations and get the cheaper, older prices.
-    The lines with the later ``as_of`` stay, and those of ``price_guide.csv`` when both are of one day.
+
+def _printing(line: dict) -> tuple[str, set[str]]:
+    """The surname that a line has, and its remarks on the printing: "NETTLES" and "CRAIG ON BACK"."""
+    name = re.sub(r"#\S+", "", line["player"].upper())   # what was fetched is called "DON MATTINGLY #8 [RC]"
+    remarks = {" ".join(remark.split()) for remark in re.findall(r"[(\[]([^)\]]*)[)\]]", name)}
+    return _surname(re.sub(r"[(\[][^)\]]*[)\]]", " ", name)), remarks - {"ROOKIE CARD", ROOKIE_REMARK}
+
+
+def _same_printing(line: dict, other: dict) -> bool:
+    """Whether two lines of one card number are of the same player and the same printing."""
+    (player, remarks), (other_player, other_remarks) = _printing(line), _printing(other)
+    return remarks == other_remarks and (not player or not other_player or _nearly_equal(player, other_player))
+
+
+def keep_lower_prices(entry: dict, previous: dict) -> None:
+    """Fill the grades 6 to 8 that a line has no price for from another line of the same printing."""
+    if previous["price_psa8"] and not entry["price_psa8"]:
+        source = previous["source"].rpartition("PSA 8: ")[2]
+        if source not in entry["source"]:
+            entry["source"] = f"{entry['source']}; PSA 8: {source}".strip("; ")
+    for column in ("price_psa6", "price_psa7", "price_psa8"):
+        entry[column] = entry[column] or previous[column]
+
+
+def _newest_lines(lines: list[dict]) -> list[dict]:
+    """Lines of the guide, without those that a newer list has as well.
+
+    ``price_guide.csv`` and what was imported or fetched may both name a card. The two are no variations of it: the
+    line with the later ``as_of`` counts, and that of ``price_guide.csv`` when both are of one day. What the other one
+    knows of the lower grades is added, as an import does. Both stay in the database: an import cannot be read again,
+    and it counts once more when its card is taken out of the file.
     """
-    conn.execute(
-        """WITH both AS (
-               SELECT year, brand_key, number_key,
-                      MAX(CASE WHEN origin = 'csv' THEN as_of END) AS listed,
-                      MAX(CASE WHEN origin != 'csv' THEN as_of END) AS imported
-               FROM guide GROUP BY year, brand_key, number_key
-               HAVING listed IS NOT NULL AND imported IS NOT NULL)
-           DELETE FROM guide WHERE id IN (
-               SELECT id FROM both JOIN guide USING (year, brand_key, number_key)
-               WHERE (origin = 'csv') = (listed < imported))"""
-    )
+    if len({line["origin"] for line in lines}) < 2:
+        return lines
+    numbers: dict[tuple, list[dict]] = {}
+    for line in lines:
+        numbers.setdefault((line["year"], line["brand_key"], line["number_key"]), []).append(line)
+    older = set()
+    for listed in numbers.values():
+        if len({line["origin"] for line in listed}) < 2:
+            continue
+        listed = sorted(listed, reverse=True,
+                        key=lambda line: (_day(line["as_of"]), line["origin"] == "csv", line["origin"] == "api"))
+        for index, line in enumerate(listed):
+            newer = next((other for other in listed[:index] if other["origin"] != line["origin"]
+                          and other["id"] not in older and _same_printing(line, other)), None)
+            if newer is None:
+                continue
+            older.add(line["id"])
+            keep_lower_prices(newer, line)
+    return [line for line in lines if line["id"] not in older]
 
 
 @contextlib.contextmanager
@@ -346,7 +387,6 @@ def _price_transaction(conn: sqlite3.Connection):
         before = conn.total_changes
         yield
         if conn.total_changes != before:
-            _keep_newest_lines(conn)
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('revision', lower(hex(randomblob(16))))")
 
 
@@ -665,11 +705,8 @@ class SqliteGuide(_SqliteView):
             return None
         with self._lock:
             if set_key not in self._cache_multiples:
-                self._cache_multiples[set_key] = grade9_multiple(self._query(
-                    """SELECT price_ungraded, price_psa9 FROM guide
-                       WHERE year = ? AND brand_key = ? AND price_ungraded != '' AND price_psa9 != ''""",
-                    set_key,
-                ))
+                self._cache_multiples[set_key] = grade9_multiple(_newest_lines(self._query(
+                    "SELECT * FROM guide WHERE year = ? AND brand_key = ?", set_key)))
             return self._cache_multiples[set_key]
 
     def _get_card(self, key: tuple[str, str, str]) -> list[dict] | None:
@@ -677,14 +714,8 @@ class SqliteGuide(_SqliteView):
             return None
         with self._lock:
             if key not in self._cache_cards:
-                self._cache_cards[key] = self._query(
-                    """SELECT year, brand, card_number, player,
-                              price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
-                              source, as_of
-                       FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?
-                       ORDER BY id""",
-                    key,
-                )
+                self._cache_cards[key] = _newest_lines(self._query(
+                    "SELECT * FROM guide WHERE year = ? AND brand_key = ? AND number_key = ? ORDER BY id", key))
             return self._cache_cards[key] or None
 
     def _has_set(self, set_key: tuple[str, str]) -> bool:
@@ -785,11 +816,7 @@ def all_lines(library: Path, sync: bool = True) -> tuple[list[dict], list[dict]]
     with contextlib.closing(_connect(library)) as conn:
         checklist = [dict(row) for row in conn.execute(
             "SELECT year, brand, card_number, player FROM checklist ORDER BY year, brand_key, rowid")]
-        guide = [dict(row) for row in conn.execute(
-            """SELECT year, brand, card_number, player,
-                      price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
-                      source, as_of
-               FROM guide ORDER BY id""")]
+        guide = _newest_lines([dict(row) for row in conn.execute("SELECT * FROM guide ORDER BY id")])
     return checklist, guide
 
 
@@ -1037,30 +1064,10 @@ def import_pricecharting_csv(
                     display_brand = sets_display_brand[set_key]
 
                     # Preserve earlier mid-grade / PSA 8 prices if incoming import has none for a card
-                    prior_psa6 = {
-                        row["number_key"]: row["price_psa6"]
-                        for row in conn.execute(
-                            """SELECT number_key, price_psa6 FROM guide
-                               WHERE year = ? AND brand_key = ? AND price_psa6 != ''""",
-                            (set_year, brand_key),
-                        )
-                    }
-                    prior_psa7 = {
-                        row["number_key"]: row["price_psa7"]
-                        for row in conn.execute(
-                            """SELECT number_key, price_psa7 FROM guide
-                               WHERE year = ? AND brand_key = ? AND price_psa7 != ''""",
-                            (set_year, brand_key),
-                        )
-                    }
-                    prior_psa8 = {
-                        row["number_key"]: (row["price_psa8"], row["source"])
-                        for row in conn.execute(
-                            """SELECT number_key, price_psa8, source FROM guide
-                               WHERE year = ? AND brand_key = ? AND price_psa8 != ''""",
-                            (set_year, brand_key),
-                        )
-                    }
+                    prior: dict[str, list[dict]] = {}
+                    for row in _newest_lines([dict(row) for row in conn.execute(
+                            "SELECT * FROM guide WHERE year = ? AND brand_key = ?", (set_year, brand_key))]):
+                        prior.setdefault(row["number_key"], []).append(row)
 
                     checklist_batch = [
                         (
@@ -1088,15 +1095,10 @@ def import_pricecharting_csv(
                     guide_batch = []
                     for entry in sets_guide.get(set_key, []):
                         num_key = entry["card_number"].strip().lstrip("#").lower()
-                        p6 = entry["price_psa6"] or prior_psa6.get(num_key, "")
-                        p7 = entry["price_psa7"] or prior_psa7.get(num_key, "")
-                        p8 = entry["price_psa8"]
-                        src = entry["source"]
-                        if not p8 and num_key in prior_psa8:
-                            p8, prior_src = prior_psa8[num_key]
-                            if prior_src and prior_src not in src:
-                                src = f"{src}; PSA 8: {prior_src}".strip("; ")
-                        if p8:
+                        previous = next((row for row in prior.get(num_key, []) if _same_printing(row, entry)), None)
+                        if previous:
+                            keep_lower_prices(entry, previous)
+                        if entry["price_psa8"]:
                             psa8_inserted += 1
                         guide_batch.append((
                             set_year,
@@ -1106,12 +1108,12 @@ def import_pricecharting_csv(
                             entry["card_number"],
                             entry["player"],
                             entry["price_ungraded"],
-                            p6,
-                            p7,
-                            p8,
+                            entry["price_psa6"],
+                            entry["price_psa7"],
+                            entry["price_psa8"],
                             entry["price_psa9"],
                             entry["price_psa10"],
-                            src,
+                            entry["source"],
                             as_of,
                         ))
                     conn.executemany(
@@ -1263,11 +1265,9 @@ def _upsert_api_entry(library: Path, row: dict, product: dict, amounts: dict[str
                     (year, brand_key, num_key),
                 )
                 # Also update existing rows for this exact card key with any newly filled mid-grade / PSA 8 prices
-                existing = conn.execute(
-                    "SELECT id, price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10 "
-                    "FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
-                    (year, brand_key, num_key),
-                ).fetchall()
+                existing = _newest_lines([dict(line) for line in conn.execute(
+                    "SELECT * FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
+                    (year, brand_key, num_key))])
                 if len(existing) == 1:
                     conn.execute(
                         """UPDATE guide

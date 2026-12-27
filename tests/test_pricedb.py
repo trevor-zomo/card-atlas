@@ -1,4 +1,5 @@
 import csv
+import datetime
 import json
 import sqlite3
 import threading
@@ -332,6 +333,104 @@ def test_a_number_has_the_lines_of_the_newer_list_only(tmp_path):
     write_lists(tmp_path, (5, "THURMAN MUNSON", 35, 500, "2026-06-01"),
                 (5, "THURMAN MUNSON (ERROR)", 80, "", "2026-06-01"))
     assert munson()[0] == ["35", "80"]
+
+
+def import_1971(library, as_of, *cards):
+    """An export of the price service; a card is (title, ungraded, PSA 7, PSA 8)."""
+    export = library / "scp.csv"
+    export.write_text("console-name,product-name,loose-price,cib-price,new-price\n" + "".join(
+        "Baseball Cards 1971 Topps," + ",".join(map(str, card)) + "\n" for card in cards))
+    pricedb.import_pricecharting_csv(library, export, source_label=f"export of {as_of}", as_of=as_of)
+
+
+def lines_of(library, number="5"):
+    """The lines that count for a card number, as (player, ungraded, PSA 7, PSA 8)."""
+    def told(lines):
+        return [(line["player"], *(float(line[f"price_{of}"] or 0) for of in ("ungraded", "psa7", "psa8")))
+                for line in lines if line["card_number"] == number]
+
+    with pricedb.SqliteGuide(library) as guide:
+        found = told(guide.cards.get(("1971", "topps", number), []))
+    assert told(pricedb.all_lines(library)[1]) == found   # the lists of the phone
+    return found
+
+
+def test_a_newer_list_neither_loses_an_import_nor_its_lower_grades(tmp_path):
+    import_1971(tmp_path, "2026-06-01", ("Thurman Munson #5 [RC]", 30, 150, 450))
+    write_lists(tmp_path, (1, "CHAMPIONS", 5, "", "2026-06-01"), (5, "THURMAN MUNSON", 31, "", "2026-06-01"))
+    assert lines_of(tmp_path) == [("THURMAN MUNSON", 31, 150, 450)]
+    row = {"year": "1971", "brand": "TOPPS", "card_number": "5", "player": "THURMAN MUNSON", "card_code": "x"}
+    prices.price_row(row, tmp_path)
+    assert (row["price_psa8"], row["price_note"]) == ("450.00", "")
+    assert "(list; PSA 8: export of 2026-06-01, 2026-06-01)" in row["price_product"]
+    # taken out of the file again, the import counts
+    write_lists(tmp_path, (1, "CHAMPIONS", 5, "", "2026-06-01"))
+    assert lines_of(tmp_path) == [("THURMAN MUNSON (ROOKIE CARD)", 30, 150, 450)]
+
+
+def test_a_newer_list_does_not_hide_another_printing_or_player(tmp_path):
+    import_1971(tmp_path, "2026-06-01", ("Graig Nettles #87", 0.5, "", 8))
+    write_lists(tmp_path, (87, "GRAIG NETTLES (CRAIG ON BACK)", 11.42, "", "2026-07-01"))
+    row = {"year": "1971", "brand": "TOPPS", "card_number": "87", "player": "GRAIG NETTLES", "card_code": "x"}
+    prices.price_row(row, tmp_path)
+    assert (row["price_ungraded"], row["price_psa8"], row["price_dearest"]) == ("0.50", "8.00", "11.42")
+    assert row["price_note"].startswith("2 variations")
+    write_lists(tmp_path, (87, "REGGIE JACKSON", 20, 90, "2026-07-01"))   # a number that was typed wrong
+    prices.price_row(row, tmp_path)
+    assert (row["price_ungraded"], row["price_note"]) == ("0.50", "")
+
+
+@pytest.mark.parametrize("old, new", [("2025-07-05", "2026-06-01"), ("7/5/2025", "6/1/2026"), ("7/5/25", "6/2/26"),
+                                      ("25.7.2025", "13.6.2026"), ("", "2026/6/1"), ("summer", "06/01/2026")])
+def test_the_dates_of_a_spreadsheet_are_understood(tmp_path, old, new):
+    import_1971(tmp_path, "2026-06-01", ("Thurman Munson #5", 30, "", 450))
+    write_lists(tmp_path, (5, "THURMAN MUNSON", 10, 150, old))
+    assert lines_of(tmp_path) == [("THURMAN MUNSON", 30, 0, 450)]
+    write_lists(tmp_path, (5, "THURMAN MUNSON", 35, 500, new))
+    assert lines_of(tmp_path) == [("THURMAN MUNSON", 35, 0, 500)]
+
+
+def test_an_import_takes_lower_grades_from_the_newer_list_and_the_same_printing(tmp_path):
+    import_1971(tmp_path, "2026-06-01", ("Thurman Munson #5", 30, 150, 450))
+    write_lists(tmp_path, (5, "THURMAN MUNSON", 10, 90, "2026-01-10"))
+    import_1971(tmp_path, "2026-07-01", ("Thurman Munson #5", 33, "", ""), ("Thurman Munson [Error] #5", 80, "", ""))
+    assert lines_of(tmp_path) == [("THURMAN MUNSON", 33, 150, 450), ("THURMAN MUNSON (ERROR)", 80, 0, 0)]
+    # where a carried price is from is said once, however many exports without one follow
+    import_1971(tmp_path, "2026-08-01", ("Thurman Munson #5", 34, "", ""))
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        assert guide.cards[("1971", "topps", "5")][0]["source"] == "export of 2026-08-01; PSA 8: export of 2026-06-01"
+
+
+def test_what_is_usual_for_a_grade_9_is_of_the_newer_list_only(tmp_path):
+    (tmp_path / "scp.csv").write_text("console-name,product-name,loose-price,graded-price\n" + "".join(
+        f"Baseball Cards 1971 Topps,Some Player #{n},1,10\n" for n in range(1, 41)))
+    pricedb.import_pricecharting_csv(tmp_path, tmp_path / "scp.csv", as_of="2026-06-01")
+    (tmp_path / pricedb.GUIDE_FILE).write_text(",".join(pricedb.GUIDE_COLUMNS) + "\n" + "".join(
+        f"1971,TOPPS,{n},SOME PLAYER,1,,,,300,,list,2026-01-10\n" for n in range(1, 41)))
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        assert guide.grade9_multiple(("1971", "topps")) == 10
+
+
+def test_a_fetched_price_counts_with_two_lists_and_beside_a_later_one(tmp_path):
+    library = make_library(tmp_path, [{"card_id": "box01-0001", "batch": "box01", "position": "1", "year": "1971",
+                                       "brand": "TOPPS", "card_number": "5", "player": "THURMAN MUNSON",
+                                       "card_code": "1971-TOPPS-5-MUNSON"}])
+
+    def fetch(*_):
+        return {"status": "success", "console-name": "Baseball Cards 1971 Topps",
+                "product-name": "Thurman Munson #5 [RC]", "loose-price": 4000}
+
+    pricedb.sync_from_api(library, token="t", redo=True, fetch=fetch, pause=0)
+    today = datetime.date.today()
+    write_lists(library, (5, "THURMAN MUNSON", 10, 150, today - datetime.timedelta(9)))
+    assert lines_of(library) == [("THURMAN MUNSON #5 [RC]", 40, 0, 150)]
+    write_lists(library, (5, "THURMAN MUNSON", 11, 160, today + datetime.timedelta(9)))
+    assert lines_of(library) == [("THURMAN MUNSON", 11, 0, 160)]
+    # it takes the place of whichever counts, and keeps the lower grades of that one
+    import_1971(library, "2026-06-01", ("Thurman Munson #5", 30, 150, 450))
+    write_lists(library, (5, "THURMAN MUNSON", 10, 90, "2026-01-10"))
+    pricedb.sync_from_api(library, token="t", redo=True, fetch=fetch, pause=0)
+    assert lines_of(library) == [("THURMAN MUNSON", 40, 150, 450)]
 
 
 def test_an_import_with_a_part_of_a_set_leaves_its_other_cards_alone(tmp_path):

@@ -52,7 +52,7 @@ card-grading-prices --library ./my_cards --import_csv ~/Downloads/price-guide.cs
 card-grading-prices --library ./my_cards --db_stats
 ```
 
-An import or fetch replaces the prices of the cards it names and leaves the other cards of the set alone, so a partial file is safe. After a later edit of `price_guide.csv`, a card takes its prices from whichever source has the later `as_of` date (`price_guide.csv` on a tie).
+An import or fetch replaces the prices of the cards it names and leaves the other cards of the set alone, so a partial file is safe. After a later edit of `price_guide.csv`, a card takes its prices from whichever source has the later `as_of` date (`price_guide.csv` on a tie), and PSA 6–8 prices that this one lacks from the other.
 
 ---
 
