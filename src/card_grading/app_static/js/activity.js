@@ -185,6 +185,8 @@ async function undoChange(event) {
 }
 
 function offerUndo(text, id) {
+  // (the Undo of the change before may be what is just being pressed)
+  if (held) return unlessHeld(() => offerUndo(text, id));
   toast(text);
   if (!id) return;
   const button = centerButton("Undo", async () => {

@@ -200,7 +200,12 @@ async function tick(retry = false) {
     // A mismatched server will reject this lightweight check. Until the original is back,
     // avoid repeatedly downloading the entire replacement library over a phone connection.
     if (!retry && libraryChanged && hasLibraryWork()) await api("/api/jobs");
-    if (retry || disconnected() || refreshPending || adopt(await api("/api/jobs")) ||
+    const news = async () => {
+      const jobs = await api("/api/jobs");
+      await new Promise(unlessHeld);   // (it moves on what is said in the dialogs, next to their buttons)
+      return adopt(jobs);
+    };
+    if (retry || disconnected() || refreshPending || await news() ||
         ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) {
       refreshPending = true;
       await refresh();

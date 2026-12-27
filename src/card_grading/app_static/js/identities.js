@@ -48,10 +48,16 @@ function identityProgress() {
   const {items, confirmed} = identityQueue(), total = items.length + confirmed;
   const job = lanes.work, running = busy("work") && job.kind === "identities";
   const reading = running && job.total ? "Reading " + job.done + " of " + job.total : "Reading cards…";
-  $("identity-progress").replaceChildren(h("span", {}, running ? reading : confirmed + " confirmed · " + items.length + " left"),
-    h("progress", {max:running ? job.total || 1 : total || 1, value:running ? job.done || 0 : confirmed,
-      ariaLabel:running ? "Cards read" : "Identities confirmed"}),
-    running && job.cancellable ? centerButton("Stop", () => run("/api/cancel", {lane:"work"})) : "");
+  // (made once and then changed in place: Stop is still there when the press on it ends, and keeps the keyboard)
+  const box = $("identity-progress");
+  if (!box.children.length)
+    box.append(h("span"), h("progress"), centerButton("Stop", () => run("/api/cancel", {lane:"work"})));
+  const [words, bar, stop] = box.children;
+  words.textContent = running ? reading : confirmed + " confirmed · " + items.length + " left";
+  Object.assign(bar, {max:running ? job.total || 1 : total || 1, value:running ? job.done || 0 : confirmed,
+    ariaLabel:running ? "Cards read" : "Identities confirmed"});
+  stop.hidden = !running || !job.cancellable;
+  if (stop.hidden) stop.blur();
   if (idReview.readJob && !running && job?.number === idReview.readJob) {
     idReview.readJob = null;
     identityMessage(job.problem || job.message);

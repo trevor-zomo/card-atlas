@@ -367,11 +367,16 @@ function reviewProgress(job) {
     return;
   }
   if (job.state === "running") {
-    centerContent.replaceChildren(h("h3", {className:"center-section"}, "Checking saved scans"),
-      centerText(job.total ? job.done + " of " + cardsOf(job.total) + " checked" : "Starting preview…"),
-      h("progress", {value:job.done, max:job.total || 1, ariaLabel:"Measurements checked"}),
-      centerText("Nothing is applied while you preview. You can close this window and return in History."),
-      centerButton("Stop preview", () => run("/api/cancel", {lane:"work"})));
+    // (made once and then changed in place, as in identityProgress)
+    if (![...centerContent.children].includes(centerState.checked?.bar)) {
+      const {words, bar} = centerState.checked = {words:centerText(""), bar:h("progress", {ariaLabel:"Measurements checked"})};
+      centerContent.replaceChildren(h("h3", {className:"center-section"}, "Checking saved scans"), words, bar,
+        centerText("Nothing is applied while you preview. You can close this window and return in History."),
+        centerButton("Stop preview", () => run("/api/cancel", {lane:"work"})));
+    }
+    const {words, bar} = centerState.checked;
+    words.textContent = job.total ? job.done + " of " + cardsOf(job.total) + " checked" : "Starting preview…";
+    Object.assign(bar, {max:job.total || 1, value:job.done});
   } else {
     centerState.job = null;
     if (job.run_id) openRun(job.run_id);

@@ -161,18 +161,21 @@ async function deleteSelected(proposal) {
 async function setTriage(cardId, value, fromDetail = false) {
   const card = (state.cards || []).find(c => c.card_id === cardId);
   const prev = card ? (card.triage || "") : "";
-  if (card) { card.triage = value; render(); }
+  deciding.set(cardId, value);
+  if (card) { showDecision(card); render(); }
   showEditStatus(cardId, "Saving…");
   let answer;
   try {
-    dropOlderReads();
     answer = await api("/api/triage", {card_ids:[cardId], triage:value, receipt:!!state.activity});
   } catch (error) {
-    if (card && card.triage === value) { card.triage = prev; render(); }
+    const shown = (state.cards || []).find(c => c.card_id === cardId);   // (the page may have been renewed since)
+    if (shown && shown.triage === value) { shown.triage = prev; render(); }
     showEditStatus(cardId, "Not saved");
     refreshPending = true;
     toast(error.message);
     return;
+  } finally {
+    if (deciding.get(cardId) === value) deciding.delete(cardId);
   }
   if (answer.activity_id) offerUndo(value ? triageLabel(value) : "Cleared", answer.activity_id);
   showEditStatus(cardId, value ? triageLabel(value) : "Cleared");
@@ -1011,25 +1014,26 @@ const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
 const cardEdits = new Map();
-// The field keeps the version that supplied its value while a refresh updates the rest
-// of the drawer. Only a successful edit from this tab may advance that version in place.
-const inputVersions = new WeakMap();
-// What each field was filled from: the card as it was, and the text
+// What each edit was made on: the card as it was shown
+const editRests = new WeakMap();
+// What each field was filled from: the card as it was, and the text. The field keeps that card while a refresh
+// updates the rest of the drawer. Only a successful edit from this tab may advance it in place.
 const inputFilled = new WeakMap();
+// Are the identity and these fields as they were? What this page has saved itself since (``ours``) is no change to it
+const unchanged = (fields, from, card, ours = {}) => [...identityFields, ...fields].every(key =>
+  (from[key] || "") === (card[key] || "") || (key in ours && (ours[key] || "") === (card[key] || "")));
 function fillEditFields(card, reset) {
   const failed = cardEdits.get(card.card_id)?.failed;
   for (const input of document.querySelectorAll("#detail [data-field]")) {
     const field = input.dataset.field;
     if (!reset && document.activeElement === input) {
       // A decision, a grade or a measurement came in. What is being typed rests on none of them, so it is not outdated
-      const from = inputFilled.get(input)?.card;
-      if (from && !failed?.[field] && [...identityFields, field].every(key => (from[key] || "") === (card[key] || "")))
-        inputVersions.set(input, card.edit_version);
+      const filled = inputFilled.get(input);
+      if (filled && unchanged([field], filled.card, card)) inputFilled.set(input, {...filled, card});
       continue;
     }
     input.value = editValue(card, field);
     inputFilled.set(input, {card: failed?.[field]?.from ?? card, text: input.value});
-    inputVersions.set(input, failed?.[field]?.version ?? card.edit_version);
   }
   if (failed && Object.keys(failed).length) showEditStatus(card.card_id);
 }
@@ -1037,7 +1041,7 @@ function fillEditFields(card, reset) {
 function saveInput(input) {
   const card = current(), field = input.dataset.field;
   if (card && editValue(card, field) !== input.value.trim())
-    return save({[field]:input.value}, inputVersions.get(input), inputFilled.get(input)?.card);
+    return save({[field]:input.value}, inputFilled.get(input)?.card);
 }
 
 function editValue(card, field) {
@@ -1082,7 +1086,7 @@ function showEditStatus(cardId, status = "") {
   for (const input of document.querySelectorAll("#detail [data-field]")) {
     const field = input.dataset.field, edit = failed[field];
     input.setAttribute("aria-invalid", String(!!edit));
-    if (edit?.version && card?.edit_version && edit.version !== card.edit_version) {
+    if (edit?.from?.edit_version && card?.edit_version && edit.from.edit_version !== card.edit_version) {
       const label = input.labels?.[0]?.textContent?.replace(/\s*\(\$\)$/, "") || nice(field.replaceAll("_", " "));
       const both = {field, before:card[field], after:edit.value.trim()};
       saved.push(label + " · Saved " + changeValue(both, "before") + " · Your draft " + changeValue(both, "after"));
@@ -1107,64 +1111,65 @@ $("discard-edits").onclick = () => {
   fillDetail(true);
 };
 
-// An edit is refused when the card has changed since, and a decision that was made just before it has changed the card.
-// It is sent once more when all that it rests on is as it was: the identity, the scans and what the field itself said
-async function stillHolds(cardId, {version, from}, change) {
-  await refresh().catch(() => {});
-  const card = state.cards.find(other => other.card_id === cardId);
-  return card && from && card.edit_version !== version &&
-    [...identityFields, "image_revision", "same_as", ...Object.keys(change)]
-      .every(key => (from[key] || "") === (card[key] || "")) && card.edit_version;
-}
-async function save(changes, version, from = current()) {
+async function save(changes, from = current()) {
   const cardId = selected;
   const edits = cardEdits.get(cardId) || {pending: [], failed: {}};
-  if (!edits.pending.length) Object.assign(edits, {version: version ?? current()?.edit_version, from});
   cardEdits.set(cardId, edits);
   for (const field of Object.keys(changes)) delete edits.failed[field];
   if (needsIdentityCheck(cardId, changes)) {
     const message = "Your draft is here. Check the front and back before saving the identity.";
-    for (const [field, value] of Object.entries(changes)) edits.failed[field] = {value, message, version:edits.version, from};
+    for (const [field, value] of Object.entries(changes)) edits.failed[field] = {value, message, from};
     showEditStatus(cardId);
     return;
   }
+  editRests.set(changes, from);
   edits.pending.push(changes);
   showEditStatus(cardId);
   if (edits.pending.length > 1) return;
-  let updateLibrary = false, again;
+  // The card as the server last gave it, and what the edits of this queue have changed in it
+  let updateLibrary = false, known, tries = 0;
+  const ours = {};
   while (edits.pending.length) {
-    const next = edits.pending[0];
-    let card;
+    const next = edits.pending[0], made = editRests.get(next);
+    const holds = card => made && unchanged(["image_revision", "same_as", ...Object.keys(next)], made, card, ours);
+    const base = known && holds(known) ? known : made;
+    let card, refused;
     try {
-      card = await api("/api/card/" + encodeURIComponent(cardId), {...next, _version:edits.version});
-      if (selected === cardId && card.edit_version)
-        for (const input of document.querySelectorAll("#detail [data-field]"))
-          if (inputVersions.get(input) === edits.version) {
-            inputVersions.set(input, card.edit_version);
-            inputFilled.set(input, {...inputFilled.get(input), card});
-          }
-      Object.assign(edits, {version: card.edit_version, from: card});
+      card = await api("/api/card/" + encodeURIComponent(cardId), {...next, _version:base?.edit_version});
+      for (const key of Object.keys(card)) if (card[key] !== base?.[key]) ours[key] = card[key];
+      known = card;
+      if (selected === cardId)
+        for (const input of document.querySelectorAll("#detail [data-field]")) {
+          const filled = inputFilled.get(input);
+          if (filled && unchanged([input.dataset.field], filled.card, card, ours)) inputFilled.set(input, {...filled, card});
+        }
       if (card.activity_id) {
         offerUndo("Saved " + (nice(card.player) || cardId), card.activity_id);
         refreshPending = true;
       }
       updateLibrary ||= REFRESH_FIELDS.some(field => field in next);
     } catch (error) {
-      if (error.status === 409 && again !== next) {
-        again = next;
-        const newer = await stillHolds(cardId, edits, next);
-        if (newer) { edits.version = newer; continue; }
+      // An edit is refused when the card has changed since, and a decision that was made just before it has changed the
+      // card. The refusal brings the card as it stands. The edit is sent once more when all that it rests on is as it
+      // was: the identity, the scans and what the field itself said
+      refused = error.card;
+      if (refused) {
+        known = refused;
+        if (tries++ < 5 && holds(known)) continue;
       }
       const message = error instanceof TypeError ? "Couldn’t confirm this edit. Check your connection and retry." : error.message;
       for (const [field, value] of Object.entries(next)) {
         if (!edits.pending.slice(1).some(later => field in later))
-          edits.failed[field] = {value, message, version:edits.version, from:edits.from};
+          edits.failed[field] = {value, message, from:base};
       }
       if (error.status === 409 || error.status === 422) updateLibrary = true;
       if (error.status !== 409 || selected !== cardId) toast(message);
     }
+    // (a button that is being pressed belongs to the card as it is shown: what it saves still waits behind this edit)
+    await new Promise(unlessHeld);
     edits.pending.shift();
-    if (card) replaceCard(card);
+    tries = 0;
+    if (card || refused) replaceCard(card || refused);
     showEditStatus(cardId, "Saved");
     if (selected === cardId && !card && Object.keys(edits.failed).length) $("edit-details").open = true;
   }
@@ -1174,12 +1179,14 @@ async function save(changes, version, from = current()) {
     $("unsaved").scrollIntoView({block:"nearest"});
 }
 function replaceCard(card) {
+  if (held) return unlessHeld(() => replaceCard(card));   // (what is pressed is saved for the card as it was shown)
   if (stateRequest > appliedRequest) {
     // A library fetch was in flight when this card changed. Ask for a fresh snapshot on the next poll.
     appliedRequest = ++stateRequest;
     refreshPending = true;
   }
   const index = state.cards.findIndex(other => other.card_id === card.card_id);
+  showDecision(card);
   if (index >= 0) state.cards[index] = card;
   render();
 }

@@ -52,9 +52,11 @@ def version(row: dict) -> str:
     return _hash(_sparse(row))
 
 
-def check_version(row: dict, shown) -> None:
+def check_version(row: dict, shown, card=None) -> None:
+    """``card()`` gives the card as it stands, which goes with the refusal."""
     if shown is not None and shown != version(row):
-        raise ApiError("This card changed on another device. Refresh before saving.", HTTPStatus.CONFLICT)
+        raise ApiError("This card changed on another device. Refresh before saving.", HTTPStatus.CONFLICT,
+                       card and card())
 
 
 def image_paths(rows: list[dict], sides=("front", "back")) -> set[str]:

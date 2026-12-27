@@ -229,7 +229,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     return
                 respond()
             except ApiError as error:
-                self._json({"error": str(error)}, error.status)
+                self._json({"error": str(error)} | ({"card": error.card} if error.card else {}), error.status)
             except (ValueError, TypeError, KeyError) as error:
                 self._json({"error": f"Bad request: {error}"}, HTTPStatus.BAD_REQUEST)
             except catalogue.CatalogueError as error:   # (the message says what to do about it)

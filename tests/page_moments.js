@@ -68,7 +68,7 @@ let changes = 0;
 const renew = card => { card.edit_version = "change " + ++changes; };
 const edit = card => body => {
   const {_version, ...values} = body;
-  if (_version !== card.edit_version) return {refused: 409, error: "This card changed."};
+  if (_version !== card.edit_version) return {refused: 409, error: "This card changed.", card};
   Object.assign(card, values);
   renew(card);
   return card;
@@ -143,13 +143,24 @@ module.exports = {
       await settled();
       check(card.triage === "pass" && card.own_grade === "9" && card.note === "two soft corners" && $("unsaved").hidden,
         "an edit right after a decision was refused: " + [card.triage, card.own_grade, card.note, $("edit-error").textContent]);
-      // but not the grade of a scan that is another one by now
-      card.image_revision = "scanned again";
+      // but not the grade of a card that is another one by now
+      for (const [field, other] of [["image_revision", "scanned again"], ["player", "NOBODY"], ["same_as", "demo-0002"]]) {
+        await run("refresh()");
+        card[field] = other;
+        renew(card);
+        press(page, keyHandlers, "4");
+        await settled();
+        check(card.own_grade === "9" && !$("unsaved").hidden, "a grade was given to a card that nobody had seen: " + field);
+        $("discard-edits").onclick();
+      }
+      // the scan is turned elsewhere while a note is typed, and is shown so
+      note.enter("soft corners");
+      card.image_revision = "turned";
       renew(card);
-      press(page, keyHandlers, "4");
+      await run("refresh()");
+      note.blur();
       await settled();
-      check(card.own_grade === "9" && !$("unsaved").hidden, "a grade was given to a scan that nobody had seen");
-      $("discard-edits").onclick();
+      check(card.note === "soft corners" && $("unsaved").hidden, "a note was refused after its scan had been turned: " + $("edit-error").textContent);
       // but a field whose own value was changed elsewhere is not written over
       note.enter("soft corner, crease");
       card.note = "written on the phone";
@@ -175,6 +186,164 @@ module.exports = {
       note.submit();
       await settled();
       check(card.note === "soft corner" && $("unsaved").hidden, "the second of two edits in a row was refused: " + card.note);
+      return wrong;
+    };
+  },
+
+  // Edits in a row: each is judged by the card that it was made on, also when it had to wait for the one before
+  queued({page, state, getElementById: $, lists, keyHandlers, settled, run}) {
+    const {value, note} = drawer({page, getElementById: $, lists});
+    return async () => {
+      const {wrong, check} = wrongs(), [card, next] = state.cards, save = edit(card);
+      const library = hold(), decision = hold(), saving = hold(), answering = hold();
+      // (what is done on another device as soon as an edit from here has been saved; and how often it was tried)
+      let elsewhere = null, lost = null, tried = 0, busy = false, restless = false;
+      serve(page, {
+        "/api/triage": async ({card_ids, triage}) => {
+          await decision.until;
+          renew(Object.assign(state.cards.find(other => other.card_id === card_ids[0]), {triage}));
+          return {changed: 1};
+        },
+        "/api/state": async () => { await library.until; },
+        ["/api/card/" + card.card_id]: async body => {
+          await saving.until;
+          tried += 1;
+          if (lost && body.value === lost) return "broken";
+          if (restless) renew(card);
+          const answer = save(body);
+          // (the lists know the year of this number)
+          if (body.card_number && !answer.refused) card.year = "1975";
+          const said = JSON.parse(JSON.stringify(answer));
+          if (elsewhere && !answer.refused) { onThePhone(elsewhere); elsewhere = null; }
+          if (busy && !answer.refused) onThePhone({category: "seen " + tried});
+          await answering.until;
+          return said;
+        },
+      });
+      const onThePhone = changed => renew(Object.assign(card, changed));
+      const grade = key => press(page, keyHandlers, key);
+      const isSaved = values => Object.keys(values).every(key => card[key] === values[key]) && $("unsaved").hidden;
+      const is = () => JSON.stringify([card.value, card.note, card.own_grade, $("unsaved").hidden ? "saved" : $("edit-error").textContent]);
+      const fresh = async () => { $("discard-edits").onclick(); await run("refresh()"); await settled(); };
+      for (const door of [library, decision, saving, answering]) door.release();
+      run(`autoNext = false; openDetail("${card.card_id}", state.cards.map(card => card.card_id))`);
+
+      library.again();
+      onThePhone({own_grade: "2"});   // (a moment ago: this page does not know of it yet)
+      grade("4");
+      await settled();
+      check(card.own_grade === "2" && !$("unsaved").hidden && tried === 1, "a grade took the phone's away: " + is() + tried);
+      check(run("current().own_grade") === "2", "the page does not show the grade from the phone");
+      $("discard-edits").onclick();
+      onThePhone({own_grade: "8"});
+      note.enter("soft corner");
+      note.blur();
+      grade("4");
+      await settled();
+      check(card.note === "soft corner", "the first of two edits was not saved: " + is());
+      check(card.own_grade === "8" && !$("unsaved").hidden, "the second of two edits took the phone's grade away: " + is());
+      $("retry-edits").onclick();
+      await settled();
+      check(isSaved({own_grade: "4"}), "and Retry did not save the other one: " + is());
+      library.release();
+
+      await fresh();
+      elsewhere = {own_grade: "7"};
+      value.enter("31");
+      value.blur();
+      grade("5");
+      await settled();
+      check(card.value === "31" && card.own_grade === "7" && !$("unsaved").hidden, "a grade that came in between was lost: " + is());
+
+      // the first is saved but not answered yet, and by then the page has shown what came from the phone
+      await fresh();
+      answering.again();
+      elsewhere = {own_grade: "6"};
+      value.enter("32");
+      value.blur();
+      await settled();
+      await run("refresh()");
+      grade("9");
+      answering.release();
+      await settled();
+      check(isSaved({value: "32", own_grade: "9"}), "a grade was refused although the other one had been seen: " + is());
+
+      // what the first has changed is no change from elsewhere: its own field, and what the server makes of a number
+      await fresh();
+      saving.again();
+      value.enter("33");
+      value.submit();
+      value.value = "34";
+      value.submit();
+      saving.release();
+      await settled();
+      check(isSaved({value: "34"}), "the second of two values was refused: " + is());
+      value.value = "35";
+      value.submit();
+      await settled();
+      check(isSaved({value: "35"}), "and so was the next one: " + is());
+      value.blur();
+      saving.again();
+      elsewhere = {value: "40"};
+      value.value = "38";
+      value.submit();
+      value.value = "39";
+      value.submit();
+      saving.release();
+      await settled();
+      check(card.value === "40" && !$("unsaved").hidden, "a value from the phone was taken for the one from here: " + is());
+      value.blur();
+      await fresh();
+      note.enter("typed here");
+      onThePhone({note: "from the phone"});
+      run('save({value: "37"})');
+      await settled();
+      note.blur();
+      await settled();
+      check(card.value === "37" && card.note === "from the phone", "a note came in with the answer to a value, and was lost: " + is());
+      await fresh();
+      // (every one of these finds the card changed)
+      busy = true;
+      const many = ["team", "rarity", "status", "player_position", "price_psa7", "price_psa8", "price_psa9", "price_psa10"];
+      for (const field of many) run(`save({${field}: "7"})`);
+      await settled();
+      busy = false;
+      check(isSaved(Object.fromEntries(many.map(field => [field, "7"]))), "eight edits in a row were too many: " + is());
+      // the answer to the second is lost: that is no change from elsewhere either
+      lost = "36";
+      run('save({note: "crease"})');
+      run('save({value: "36"})');
+      await settled();
+      check(card.note === "crease" && $("edit-error").textContent.startsWith("Couldn’t confirm"), "a lost answer was called a change: " + is());
+      lost = null;
+      await fresh();
+      run('save({card_number: "55"})');
+      grade("3");
+      await settled();
+      check(isSaved({card_number: "55", own_grade: "3"}), "a grade right after a number was refused: " + is());
+
+      // a decision, a grade, and the decision on the next card before the library has been read again
+      library.again();
+      grade("p");
+      await settled();
+      grade("6");
+      await settled();
+      grade("ArrowRight");
+      decision.again();
+      grade("p");
+      library.release();
+      await settled();
+      decision.release();
+      await settled();
+      check(card.own_grade === "6" && next.triage === "pass", "a grade was lost to the decision on the next card: " + is());
+
+      // a card that is another one at every look is given up, and what was typed is kept
+      run(`openDetail("${card.card_id}", state.cards.map(card => card.card_id))`);
+      await fresh();
+      [tried, restless] = [0, true];
+      grade("2");
+      await settled();
+      check(card.own_grade === "6" && tried < 10 && !$("unsaved").hidden, "an edit was tried again and again: " + tried);
       return wrong;
     };
   },
@@ -383,9 +552,11 @@ module.exports = {
     // (the page sets a timer when a button is let go, and at the click: the last one draws what has waited)
     const later = async () => { timers.at(-1)(); await settled(); };
     return async () => {
-      const {wrong, check} = wrongs(), card = state.cards[0], decision = hold();
+      const {wrong, check} = wrongs(), card = state.cards[0], decision = hold(), second = hold();
+      let atPsa = false, slow = false;
       serve(page, {"/api/card/": edit(card), "/api/triage": async ({triage}) => {
-        await decision.until;
+        await (triage === "evaluate" ? second : decision).until;
+        if (atPsa) return {refused: 409, error: "This card is at PSA."};
         card.triage = triage;
         renew(card);
         return {changed: 1};
@@ -408,17 +579,109 @@ module.exports = {
       value.blur();
       await settled();
       check(card.value === "31" && queue() === button, "the button was replaced while it was being pressed");
-      const older = hold(), before = JSON.parse(JSON.stringify(state));
-      serve(page, {"/api/state": async () => { await older.until; return before; }});
+      // the decision, while the library is read time and again: each says what it was when it was asked for
+      const reads = [], decided = () => queue()["aria-pressed"] === "true";
+      const arrive = async () => { for (const read of reads.splice(0)) read.release(); await settled(); };
+      serve(page, {"/api/state": async () => {
+        const door = hold(), was = JSON.parse(JSON.stringify(state));
+        if (slow) await (reads.push(door), door.until);
+        return was;
+      }});
+      slow = true;
       run("refresh()");
       pointer("pointerup");
       pointer("click");
       button.onclick();
       await later();
-      check(queue()["aria-pressed"] === "true", "the decision does not show");
-      older.release();
+      check(decided(), "the answer to the edit took the decision back");
+      run("refresh()");
+      await arrive();
+      check(decided(), "a library that was read before the decision was saved took it back");
+      run("refresh()");
+      const late = reads.splice(0);
+      decision.release();
       await settled();
-      check(queue()["aria-pressed"] === "true", "a library that was asked for before the decision took it back");
+      late.forEach(read => read.release());
+      await settled();
+      check(decided(), "a library that was asked for before the decision was saved took it back afterwards");
+      await arrive();
+      check(decided() && card.triage === "submit", "the decision is not there in the end");
+      // one that is refused goes back to what was there, and not only on the page as it was then
+      atPsa = true;
+      decision.again();
+      $("triagebar").children.find(other => other.className.includes("t-pass")).onclick();
+      run("refresh()");
+      await arrive();
+      check(!decided(), "a decision on its way is not shown");
+      decision.release();
+      await settled();
+      check(decided(), "a decision that was refused is still shown");
+      // two in a row: the answer to the first, and the library that is read for it, do not show it while the second is on its way
+      atPsa = false;
+      decision.again();
+      const evaluate = () => $("triagebar").children.find(other => other.className.includes("t-evaluate"));
+      $("triagebar").children.find(other => other.className.includes("t-pass")).onclick();
+      evaluate().onclick();
+      decision.release();
+      await settled();
+      await arrive();
+      check(card.triage === "pass" && evaluate()["aria-pressed"] === "true", "the answer to one decision took the next one back");
+      second.release();
+      await settled();
+      await arrive();
+      check(card.triage === "evaluate" && evaluate()["aria-pressed"] === "true", "the second of two decisions is not there in the end");
+      slow = false;
+      await run("refresh()");
+      // the next card is due while another button of this one is held down
+      const next = state.cards[1].card_id;
+      run(`autoNext = true; openDetail("${card.card_id}", ["${card.card_id}", "${next}"])`);
+      decision.again();
+      $("triagebar").children.find(other => other.className.includes("t-pass")).onclick();
+      pointer("pointerdown");
+      decision.release();
+      await settled();
+      check(run("selected") === card.card_id, "the next card came in the middle of a press");
+      pointer("pointerup");
+      pointer("click");
+      await later();
+      check(run("selected") === next, "the next card did not come after the press");
+      // a grade is pressed, and one from the phone comes in before the button is let go: nobody has seen that one
+      const nine = () => $("grades").children.find(button => button.ariaLabel === "My grade 9");
+      const save = edit(card);
+      serve(page, {"/api/card/": body => {
+        const answer = save(body);
+        if (body.card_number && !answer.refused) card.year = "1975";   // (the lists know the year of this number)
+        return answer;
+      }});
+      run(`autoNext = false; openDetail("${card.card_id}")`);
+      const pressNine = async during => {
+        await run("refresh()");
+        const button = nine();
+        pointer("pointerdown");
+        during();
+        await settled();
+        pointer("pointerup");
+        pointer("click");
+        button.onclick();
+        await later();
+        const said = $("unsaved").hidden ? "saved" : "not saved";
+        $("discard-edits").onclick();
+        return card.own_grade + ", " + said;
+      };
+      const phone = () => { card.own_grade = "8"; renew(card); };
+      const comes = {
+        "with the answer to an edit": () => { value.enter("41"); phone(); value.blur(); },
+        "with the library": () => { phone(); run("refresh()"); },
+        "with another answer": () => { phone(); run(`replaceCard(${JSON.stringify(card)})`); },
+      };
+      for (const [how, during] of Object.entries(comes)) {
+        card.own_grade = "";
+        renew(card);
+        const came = await pressNine(during);
+        check(came === "8, not saved", `a grade came in ${how} during a press, and was written over: ` + came);
+      }
+      const own = await pressNine(() => run('save({card_number: "55"})'));
+      check(own === "9, saved", "a grade was refused after a number that was saved during the press: " + own);
       // Stop, with a job that moves on
       const strip = () => $("activity").children[0];
       const job = done => run(`lanes.scan = {lane: "scan", number: 1, state: "running", step: "scan", name: "Scan", cancellable: true,
@@ -428,13 +691,72 @@ module.exports = {
       pointer("pointerdown", {button: 2});
       job(2);
       check(strip() !== row, "the menu of the other mouse button held the page back");
-      const next = strip();
+      const pressed = strip();
       pointer("pointerdown");
       job(3);
-      check(strip() === next, "Stop was replaced while it was being pressed");
+      check(strip() === pressed, "Stop was replaced while it was being pressed");
       // (let go outside of the window, of which the page hears nothing: the timer runs out)
       await later();
-      check(strip() !== next, "the strip stands still after a press that did not end");
+      check(strip() !== pressed, "the strip stands still after a press that did not end");
+      return wrong;
+    };
+  },
+
+  // The buttons that the page itself puts in place while an answer comes in: in the dialogs, on Home, in the message below
+  answered({page, state, getElementById: $, timers, settled, run}) {
+    const heard = {}, ordinary = page.document.addEventListener;
+    page.document.addEventListener = (type, action) => { (heard[type] ||= []).push(action); ordinary(type, action); };
+    const pointer = type => { for (const action of heard[type] || []) action({button: 0, detail: 0}); };
+    const letGo = async () => { pointer("pointerup"); pointer("click"); timers.at(-1)(); await settled(); };
+    return async () => {
+      const {wrong, check} = wrongs();
+      const job = {lane: "work", number: 5, kind: "identities", state: "running", cancellable: true, done: 1, total: 9, log: []};
+      state.jobs = {scan: null, work: job};
+      serve(page, {"/api/reader": () => ({reachable: true})});
+      const poll = async done => { job.done = done; run("tick()"); await settled(); };
+      const progress = {
+        "Identify cards": () => $("identity-progress").children,
+        "a preview of measurements": () => { const [, words, bar, , stop] = $("center-content").children; return [words, bar, stop]; },
+      };
+      $("identity-review").open = $("scan-center").open = true;
+      run("centerState.job = 5");
+      for (const [name, parts] of Object.entries(progress)) {
+        await poll(1);
+        const stop = parts()[2];
+        await poll(2);
+        check(parts()[2] === stop && !stop.hidden, "Stop was made anew while the job went on, in " + name);
+        check(parts()[0].textContent.includes("2 of 9") && parts()[1].value === 2, "the job stands still in " + name);
+        pointer("pointerdown");
+        await poll(3);
+        check(parts()[0].textContent.includes("2 of 9"), "a poll moved on during a press, in " + name);
+        await letGo();
+        check(parts()[0].textContent.includes("3 of 9"), "and did not after it, in " + name);
+      }
+      run('centerPage("history"); centerState.job = 5');
+      await poll(4);
+      check(progress["a preview of measurements"]()[0]?.textContent.includes("4 of 9"), "a preview that is opened once more shows nothing");
+      let left = false;
+      const stop = $("identity-progress").children[2];
+      stop.blur = () => { left = true; };
+      job.state = "done";
+      await poll(9);
+      check(stop.hidden && left, "Stop is still there, or has the keyboard, when nothing is being read");
+      run('showTab("home")');
+      const card = $("home-content").children[0];
+      pointer("pointerdown");
+      await Promise.race([run("checkReader()"), settled()]);
+      check($("home-content").children[0] === card, "Home was drawn anew during a press");
+      await letGo();
+      check($("home-content").children[0] !== card, "and was not after it");
+      // Undo is pressed with the keyboard still in a field: leaving it saves an edit, and that has a message of its own
+      const undo = () => $("toast").children.length;
+      $("toast").replaceChildren();
+      run('offerUndo("PSA queue", "1")');
+      pointer("pointerdown");
+      run('offerUndo("Saved", "2")');
+      check(undo() === 1 && $("toast").textContent === "PSA queue", "the message was replaced while its Undo was being pressed");
+      await letGo();
+      check(undo() === 2 && $("toast").textContent === "Saved", "the message of the edit did not come after the press");
       return wrong;
     };
   },

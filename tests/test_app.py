@@ -118,6 +118,13 @@ def test_update_card_gives_it_a_code_and_an_alert(server, library):
     assert call(url, {"value": "a lot"})[0] == 400
     assert call(url, {"card_id": "other"})[0] == 400
     assert call(server + "/api/card/box01-0099", {"value": "1"})[0] == 404
+    # an edit of a card that has changed since is refused, and the page is told how the card stands
+    shown = call(url, {"note": "from grandpa"})[1]
+    now = call(url, {"own_grade": "9"})[1]
+    status, answer = call(url, {"note": "from grandma", "_version": shown["edit_version"]})
+    assert status == 409 and "another device" in answer["error"]
+    assert answer["card"] == {key: value for key, value in now.items() if key != "activity_id"}
+    assert answer["card"]["own_grade"] == "9" and answer["card"]["note"] == "from grandpa"
 
 
 def test_images_and_rotation(server, library):

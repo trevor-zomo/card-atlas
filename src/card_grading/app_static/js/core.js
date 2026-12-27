@@ -172,7 +172,8 @@ async function api(path, body, method) {
   // The answer broke off on its way. Its remains must not pass for a library, nor for a change that was confirmed
   if (response.ok && data?.error !== undefined) throw new TypeError("The connection was lost. Try again.");
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
-  if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
+  if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText),
+    {status:response.status, card:data?.card});
   return data;
 }
 function toast(text) {
@@ -338,11 +339,12 @@ const FILTER_TESTS = {
 
 // Polling and edits can both fetch the library. An older response must never undo a newer save.
 let stateRequest = 0, appliedRequest = 0;
-// What was asked for before a change does not show it yet, and must not take it back on the page
-const dropOlderReads = () => { appliedRequest = ++stateRequest; };
+// Decisions that are on their way to the server. The page shows them already, whatever else comes in meanwhile
+const deciding = new Map();
+const showDecision = card => { if (deciding.has(card.card_id)) card.triage = deciding.get(card.card_id); };
 // Only use after the server acknowledged a write. A failed read is safe to retry.
 async function refreshAfterSave(message = "Saved") {
-  dropOlderReads();
+  appliedRequest = ++stateRequest;   // (what was asked for before does not show the change yet)
   try { await refresh(); }
   catch {
     refreshPending = true;
@@ -378,6 +380,7 @@ async function refresh() {
   }
   libraryChanged = false;
   state = snapshot;
+  state.cards?.forEach(showDecision);
   rememberVisit();
   pollErrors = 0;
   awaitingState = opening = false;
@@ -429,7 +432,7 @@ function renderModelStatus(service, name, checking) {
   $(service + "-info-text").textContent = detail;
   renderProcessing();
   renderPipeline();
-  if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
+  if (typeof renderHome === "function" && !$("view-home").hidden) unlessHeld(renderHome);
 }
 function renderGrader() {
   renderModelStatus("grader", "AI grader", graderAsking);

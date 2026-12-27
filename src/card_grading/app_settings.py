@@ -65,11 +65,15 @@ def _app_attr(name: str, default):
 
 
 class ApiError(Exception):
-    """A request that cannot be carried out; the message is shown in the app."""
+    """A request that cannot be carried out; the message is shown in the app.
 
-    def __init__(self, message: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST):
+    ``card`` is the card as it stands: the page tells from it whether a change that was refused still holds.
+    """
+
+    def __init__(self, message: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST, card: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.card = card
 
 
 def _safe_card_id(card_id: str) -> str:

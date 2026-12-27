@@ -409,7 +409,7 @@ class CardOpsMixin:
             row = next((row for row in rows if row["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            activity.check_version(row, version)
+            activity.check_version(row, version, lambda: self._card_result(row, rows))
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
