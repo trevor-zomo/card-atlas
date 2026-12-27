@@ -491,7 +491,7 @@ struct CardShowScannerView: View {
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label("Choose card photo\u{2026}", systemImage: "photo.badge.magnifyingglass")
+                    Label("Choose card photo\u{2026}", systemImage: "photo")
                 }
                 .buttonStyle(.primary)
                 .disabled(isScanning)

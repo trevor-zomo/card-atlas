@@ -79,7 +79,7 @@ struct CardGradingApp: App {
             Label {
                 Text(store.setAsideCards.isEmpty ? "CardAtlas" : "CardAtlas (\(store.setAsideCards.count))")
             } icon: {
-                Image(systemName: store.setAsideCards.isEmpty ? "rectangle.stack" : "rectangle.stack.badge.exclamationmark")
+                Image(systemName: store.setAsideCards.isEmpty ? "rectangle.stack" : "rectangle.stack.fill")
             }
         }
         .menuBarExtraStyle(.window)

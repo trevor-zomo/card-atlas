@@ -268,7 +268,7 @@ struct RescanCenterView: View {
             }
             if rows.isEmpty {
                 ContentUnavailableView(all.isEmpty ? "No cards need a rescan" : "No cards match this filter",
-                                       systemImage: "rectangle.stack.badge.checkmark")
+                                       systemImage: "checkmark.rectangle.stack")
             } else {
                 ProgressView(value: Double(pulled + putBack), total: Double(rows.count)) {
                     Text("\(rows.count) \(rows.count == 1 ? "card" : "cards") · \(pulled) pulled" +

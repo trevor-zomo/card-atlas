@@ -60,7 +60,7 @@ struct ToolsView: View {
                             FlowLayout(spacing: 8) {
                                 if store.state.home?.inbox != nil {
                                     if store.state.home?.quickReview != nil {
-                                        Button("Quick Review", systemImage: "rectangle.stack.badge.checkmark") {
+                                        Button("Quick Review", systemImage: "checkmark.rectangle.stack") {
                                             collectionPage = .quick("")
                                         }
                                     }
