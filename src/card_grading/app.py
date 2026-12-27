@@ -295,6 +295,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except (pricedb.PriceDbError, prices.PriceError) as error:
             raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
 
+    def await_guide(self) -> None:
+        """Wait until the lists are there. Whoever looks at them under the library's lock calls this before it takes
+        that, or nobody could decide on a card until they are made."""
+        with suppress(ApiError, OSError):
+            self.guide()
+
     def guide_version(self) -> str:
         """The version of the set lists and prices that ``/api/guide`` hands out; empty when there are none (yet).
 

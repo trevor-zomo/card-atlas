@@ -122,7 +122,8 @@ function refreshCleanup() {
   $("tool-cleanup").hidden = !pass;
   if (!cleanupDialog.open || cleanupState.busy) return;
   if (!pass) return cleanupDialog.close();
-  const key = [pass.version, state.rescan_session?.version, disconnected()].join("|");
+  // (what the set lists say of a card comes in after the card does, which is no new version of the pass)
+  const key = JSON.stringify([pass.version, pass.current, state.rescan_session?.version, disconnected()]);
   if (cleanupState.displayed === key) return;
   cleanupState.displayed = key;
   const body = $("cleanup-body"), actions = $("cleanup-actions");

@@ -354,6 +354,27 @@ module.exports = {
     };
   },
 
+  // The set lists come in after the library: what they say of the card that is up in Cleanup is shown with it
+  learning({getElementById: $, run}) {
+    return async () => {
+      const {wrong, check} = wrongs();
+      const text = node => typeof node === "string" ? node : [node?.textContent, ...(node?.children || []).map(text)].join(" ");
+      const say = (reason, clue) => run(`{ const card_id = state.cards[0].card_id;
+        state.home.cleanup = {active: true, total: 1, remaining: 1, skipped: 0, added: 0, version: "1",
+          counts: {pair: 1, identity: 0, rescan: 0}, current: {card_id, kind: "pair", scan: {card_id},
+            reason: ${JSON.stringify(reason)}, clue: ${JSON.stringify(clue)}}}; }`);
+      say("The reader found different names.");
+      $("cleanup-dialog").open = true;
+      run("refreshCleanup()");
+      check(text($("cleanup-body")).includes("different names"), "the card is not up: " + text($("cleanup-body")));
+      say("Front name matches #29.", {year: "1971", brand: "TOPPS", card_number: "343", player: "ED ACOSTA"});
+      run("refreshCleanup()");
+      check(text($("cleanup-body")).includes("matches #29") && text($("cleanup-body")).includes("Ed Acosta"),
+        "the dialog keeps what was said before the lists came in: " + text($("cleanup-body")));
+      return wrong;
+    };
+  },
+
   // A button is held down while the library is read again, an edit is answered and a job goes on
   pressing({page, state, getElementById: $, lists, timers, settled, run}) {
     const {value} = drawer({page, getElementById: $, lists}), heard = {}, ordinary = page.document.addEventListener;

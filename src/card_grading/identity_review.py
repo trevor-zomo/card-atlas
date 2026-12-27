@@ -492,6 +492,7 @@ def read_missing(app, options: dict) -> dict:
                 job.went_wrong(problem or "The reader did not answer.")
                 break
             key = row["card_id"]
+            app.await_guide()
             with app.lock:
                 columns, latest = read_catalogue(app.library)
                 now = next((r for r in latest if r["card_id"] == key), None)

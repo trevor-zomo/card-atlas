@@ -150,6 +150,8 @@ def _commit(app, session, options):
 
 def update(app, options):
     action = options.get("action")
+    if action in ("start", "finish") or action == "open" and _load(app.library)["items"]:
+        app.await_guide()
     with app.lock:
         if options.get("library_key") != dashboard.source(app.library)["key"]:
             raise ApiError("Open Quick Review in the original library.", HTTPStatus.CONFLICT)

@@ -150,12 +150,13 @@ def detail(app, card_id, around="") -> dict:
             issues = [i for i in issues if i["code"] != "pair"]
             issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))
         suggestion = None
-        if focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues) or not focus["back_file"]:
-            suggestion = _suggest(app, rows, load, row["card_id"], records, places)
-        return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,
-                "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
-                "previous": load[max(0, start - 3)]["card_id"] if start else "",
-                "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
+    if focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues) or not focus["back_file"]:
+        # (without the lock: this may wait until the lists are made)
+        suggestion = _suggest(app, rows, load, row["card_id"], records, places)
+    return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,
+            "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
+            "previous": load[max(0, start - 3)]["card_id"] if start else "",
+            "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
 
 
 def _merge_warnings(issues, saved):
@@ -238,6 +239,8 @@ def _prepare(app, options) -> Proposal:
     if options.get("photo"):
         photo, note = capture_quality.photo(options["photo"], side)
         data = capture_quality.jpeg(photo)
+    if "plan" in options:
+        app.await_guide()
     with app.lock:
         _, rows = read_catalogue(app.library)
         records = identity_drafts.records(app.library)
@@ -428,6 +431,7 @@ def apply(app, options) -> dict:
         raise ApiError("Check each proposed pair against the card in hand before saving.")
     readings = _read(app, options, proposal)
     side = proposal.side
+    app.await_guide()
     with app.lock:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
