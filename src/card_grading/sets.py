@@ -375,6 +375,11 @@ MAKER_INITIALS = {"tcg": "topps"}
 KIND_OF_SET = re.compile(r"(?<=.)(football|basketball|hockey|mini)$")
 
 
+def _in_full(maker: str) -> str:
+    """The maker that a name stands for which begins with its initials ("T.C.G. PRTD. IN U.S.A." is Topps)."""
+    return next((name for initials, name in MAKER_INITIALS.items() if maker.startswith(initials)), maker)
+
+
 def _makers(entry: dict) -> tuple[str, str]:
     """The maker of a card that is listed or known, as the lists name it and as the card prints it."""
     maker = prices._key(entry)[1]
@@ -419,7 +424,7 @@ def is_less(read: dict, known: dict) -> bool:
     players = [name for name in (known.get("player") or "").split(NAMES_SEPARATOR) if name]
     return (any(known.get(field) and not read.get(field) for field in identify.CODE_FIELDS)
             and year in ("", of_year) and number in ("", of_number)
-            and MAKER_INITIALS.get(maker, maker) in ("", *_makers(known))
+            and _in_full(maker) in ("", *map(_in_full, _makers(known)))
             and all(any(_same_card_name(name, player) for player in players) for name in _names_read(read)))
 
 
@@ -431,8 +436,9 @@ def _set_of(row: dict, checklist: Checklist) -> dict | None:
     was read narrows the sets down, and so does a maker. A card of which both were read is of a
     set of that year and maker, under another sport ("O-PEE-CHEE HOCKEY"), or of one that the
     lists lack: not of the one that they have such a card of (the O-Pee-Chee cards have the numbers
-    and names of the Topps set). Few sets have minis: the size of a card says more than the year
-    and the maker that were read.
+    and names of the Topps set). That takes a maker that they have a card of this number by, of
+    whatever year: any other counts as misread. Few sets have minis: the size of a card says more
+    than the year and the maker that were read.
     """
     year, maker, _ = prices._key(row)
     mini = _is_mini(row)
@@ -523,7 +529,7 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
         listing = lists_cards()
         if listing is not None:
             return listing
-        other = next((card for card in (_card_named(name, [entry, *cards]) for name in apart)
+        other = next((card for card in (_card_named(name, cards) for name in apart)
                       if card is not None and card is not entry), None)
         if agreed is not None and other is not None:
             problem = (f"the two sides name two cards of the set (#{entry['card_number']} {entry['player']} and "
@@ -598,6 +604,11 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
     return {"year": year, "brand": brand} | placed
 
 
+def as_listed(row: dict, checklist: Checklist, of_load: tuple[str, str] | None = None) -> dict:
+    """The columns of a card that was read which the lists change: that of its set, or that of its load's set."""
+    return _as_of_its_load(row, check_identity(row, checklist), checklist, of_load)
+
+
 def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None, *,
                library: Path | None = None, batch: str | None = None) -> int:
     """Hold the cards of a catalogue against the lists of their sets (see ``check_identity``), and put their
@@ -625,7 +636,7 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
         if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
                                                                          or row.get("identify_note")):
             continue
-        result = _as_of_its_load(row, check_identity(row, checklist), checklist, of_loads.get(load_key(row)))
+        result = as_listed(row, checklist, of_loads.get(load_key(row)))
         different = any((row.get(column) or "") != value for column, value in result.items())
         if different:
             if result.get("card_code") != (row.get("card_code") or ""):

@@ -230,6 +230,9 @@ def test_the_front_of_one_card_with_the_back_of_another_is_no_card_of_either(tmp
     pair = checked("228", "ROBERTO CLEMENTE", "GEORGE BRETT", "Outfield", note)
     assert (pair["card_code"], pair["identify_note"]) == (
         "", differs("ROBERTO CLEMENTE", "GEORGE BRETT") + "; " + note)
+    for lists in (checklist, sets.Checklist([{"year": "1973", "brand": "TOPPS", "card_number": "50",
+                                              "player": "ROBERTO CLEMENTE"}])):
+        assert lists.knows("ROBERTO CLEMENTE") and not lists.knows("GEORGIE BRENT")
     # a name that nobody has was misread, and the name of a team is that of the player's club
     for front in ("GEORGIE BRENT", "CHICAGO CUBS"):
         assert checked("228", front, "GEORGE BRETT")["card_code"] == "1975-TOPPS-228-BRETT"

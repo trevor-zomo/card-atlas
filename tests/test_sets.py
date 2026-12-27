@@ -451,6 +451,8 @@ def test_a_reading_that_gives_less_than_is_known():
         assert not sets.is_less(other, known)
     for maker in ("TOPPS FOOTBALL", "TOPPS MINI"):       # as the lists name what is printed as TOPPS
         assert sets.is_less(read(brand="TOPPS"), known | {"brand": maker})
+    for maker in ("TCG", "TCG PRTD IN USA"):             # initials with more behind them, now or the first time
+        assert sets.is_less(read(brand="TCG"), known | {"brand": maker}) and sets.is_less(read(brand=maker), known)
     # what was not known before is no less
     for field in ("year", "card_number", "player"):
         assert not sets.is_less(read(**{field: known[field]}), known | {field: ""})

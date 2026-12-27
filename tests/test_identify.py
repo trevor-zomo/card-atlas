@@ -7,7 +7,7 @@ from PIL import Image
 
 pytest.importorskip("cv2")
 
-from card_grading import assess, capture, catalogue, identify  # noqa: E402
+from card_grading import assess, capture, catalogue, identify, sets  # noqa: E402
 
 # the check itself: conftest.py stands in for it in every test
 REAL_CHECK_READER = identify.check_reader
@@ -594,6 +594,96 @@ def test_reading_less_the_second_time_takes_nothing_away(tmp_path, monkeypatch, 
     monkeypatch.setitem(BACK, "player", "MIKE SCHMIDT")
     identify.identify_library(library, redo=True)
     assert not any(row["card_code"] for row in read_catalogue(library))
+
+
+@pytest.mark.parametrize("unread", [("brand",), ("year",), ("year", "brand"), ("year", "T.C.G.")])
+@pytest.mark.parametrize("listed", ["Topps", "Fleer"])
+def test_reading_less_takes_nothing_from_a_card_that_the_lists_know(tmp_path, monkeypatch, listed, unread):
+    library, _ = make_library(tmp_path)
+    monkeypatch.setitem(BACK, "brand", "TOPPS" if "T.C.G." in unread else "FLEER")
+    sets.add_set(library, "1981", listed, ["Steve Nicosia #371|1.00||"])   # its own set, or another one with that card
+    fake_model(monkeypatch)
+    identify.identify_library(library)
+    before = read_catalogue(library)
+    assert all(row["card_code"] for row in before)
+    for field in unread:
+        monkeypatch.setitem(BACK, *(("brand", field) if field == "T.C.G." else (field, "")))
+    identify.identify_library(library, redo=True)
+    assert read_catalogue(library) == before
+
+
+@pytest.mark.parametrize(("maker", "size", "printed"), [
+    ("TOPPS", "", {"year": "", "brand": "T.C.G."}),   # as older cards print it. One is a team's, with its manager
+    ("TOPPS FOOTBALL", "", {}),                       # the lists name the sport, and the size
+    ("TOPPS MINI", "mini", {}),
+    ("TOPPS", "", {"player": "X"}),                   # a letter of the name is misread
+])
+def test_a_card_that_is_read_again_as_itself_keeps_its_code_and_its_second_scan(
+        tmp_path, monkeypatch, maker, size, printed):
+    names = ["HANK AARON", "PETE ROSE", "NOLAN RYAN", "TOM SEAVER", "ROD CAREW", "JOE MORGAN"]
+    if "year" in printed:
+        names[5] = "CINCINNATI REDS"
+    sets.add_set(tmp_path, "1977", maker.title(), [f"{name.title()} #{n}|1.00||" for n, name in enumerate(names, 1)])
+    rows = [{"card_id": f"{box}-{n}", "batch": box, "status": "ok", "scanned_at": f"{box}{n}" if size else box,
+             "year": "1977", "brand": maker, "card_number": str(n), "player": name, "card_size": size,
+             "card_code": identify.card_code("1977", maker, str(n), name),
+             "same_as": "" if box == "a" else f"a-{n}", "duplicate": "" if box == "a" else "rescan"}
+            for box in "ab" for n, name in enumerate(names, 1)]   # (a mini is known by its size, not by its stack)
+    capture.write_catalogue(tmp_path / capture.CATALOGUE_FILE, list(rows[0]), rows)
+
+    def read(row, *_, **__):
+        player = row["player"][:-1] + printed["player"] if "player" in printed else row["player"]
+        front = {"player": player, "team": "Reds", "position": "Catcher"}
+        if player == "CINCINNATI REDS":
+            front |= {"player": "SPARKY ANDERSON", "position": "Manager"}
+        back = {"player": front["player"], "card_number": row["card_number"], "year": printed.get("year", "1977"),
+                "brand": printed.get("brand", "TOPPS")}
+        return dict.fromkeys(identify.IDENTITY_COLUMNS, "") | identify.identity(front, back), {}, ""
+
+    monkeypatch.setattr(identify, "_identify_row", read)
+    monkeypatch.setattr(identify, "SAVE_EVERY", 1)
+    identify.identify_library(tmp_path, redo=True, workers=1)
+    now = read_catalogue(tmp_path)
+    assert [row["card_code"] for row in now] == [row["card_code"] for row in rows]
+    assert [(row["same_as"], row["duplicate"]) for row in now] == [(row["same_as"], row["duplicate"]) for row in rows]
+
+
+def test_a_card_without_a_code_takes_less_when_the_lists_can_place_it(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path, cards=1)
+    sets.add_set(library, "1981", "Fleer", ["Steve Nicosia #371|1.00||"])
+    sets.add_set(library, "1981", "Topps", ["Bob Boone #371|1.00||"])
+    fake_model(monkeypatch)
+
+    def listed():
+        columns, rows = capture.read_catalogue(library / capture.CATALOGUE_FILE)
+        sets.check_rows(rows, sets.load_checklist(library))
+        capture.write_catalogue(library / capture.CATALOGUE_FILE, columns, rows)
+        return rows[0]["card_code"]
+
+    monkeypatch.setitem(BACK, "brand", "TOPPS")   # misread: its number is another player's there
+    identify.identify_library(library)
+    assert listed() == ""
+    monkeypatch.setitem(BACK, "brand", "")
+    identify.identify_library(library, redo=True)
+    assert listed() == "1981-FLEER-371-NICOSIA"
+
+
+def test_what_the_phone_read_meanwhile_is_not_replaced_by_less(tmp_path, monkeypatch):
+    library, _ = make_library(tmp_path, cards=1)
+    fake_model(monkeypatch, upright_rotation=0)
+    working, known = identify._ask, identify.identity(FRONT, BACK) | {"read_by": "iPhone"}
+    monkeypatch.setitem(BACK, "year", "")
+
+    def ask(*args):
+        columns, rows = capture.read_catalogue(library / capture.CATALOGUE_FILE)
+        if not rows[0].get("card_code"):
+            rows[0].update(known)
+            capture.write_catalogue(library / capture.CATALOGUE_FILE, [*columns, *known], rows)
+        return working(*args)
+
+    monkeypatch.setattr(identify, "_ask", ask)
+    identify.identify_library(library)
+    assert known.items() <= read_catalogue(library)[0].items()
 
 
 @pytest.mark.parametrize("name", ["\u5c71\u672c \u7531\u4f38", "-"])

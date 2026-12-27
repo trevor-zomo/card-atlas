@@ -795,6 +795,11 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     def verified(result: dict) -> bool:
         return bool((result | sets.check_identity(result, checklist))["card_code"])
 
+    def keeps(row: dict, result: dict) -> bool:
+        """Whether less was read of a card than is known of it: that changes neither what is known nor its photos.
+        A card without a code takes what the lists can place all the same."""
+        return sets.is_less(result, row) and (bool(row.get("card_code")) or not verified(result))
+
     # the first cards of every feeder load, whose way up is found in full, and the others
     first: list[dict] = []
     later: list[dict] = []
@@ -821,7 +826,11 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 columns, current = read_catalogue(catalogue_path)
                 turns, images = {}, set()
                 for row in current:
-                    turn = _as_read(library, row, results.get(row["card_id"], (None, {}))[1])
+                    result, to_turn = results.get(row["card_id"], (None, {}))
+                    if result and keeps(row, result):   # (it may have been read on the phone meanwhile)
+                        to_turn = {}
+                        results[row["card_id"]] = {}, to_turn
+                    turn = _as_read(library, row, to_turn)
                     if turn:
                         turns[row["card_id"]] = turn
                         images |= activity.image_paths([row], [column.removesuffix("_file") for column in turn])
@@ -839,10 +848,17 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         """What ``save`` does under the library's lock, with ``turns``: how far to turn which images of which cards."""
         before = [dict(row) for row in current]
         held_now = identity_drafts.held_ids(library, current)
+        of_loads = sets.load_sets(current, checklist)
         to_measure = set()
         for row in current:
             result = results.get(row["card_id"], (None, {}))[0]
             if result is not None and row.get(READ_BY_COLUMN) != BY_HAND and row["card_id"] not in held_now:
+                if row.get("card_code"):
+                    # The lists may say more than a card prints, or name it otherwise ("TOPPS MINI"). One that was read
+                    # as the card that it is known as keeps its code all the time: its second scan is linked by that
+                    listed = sets.as_listed(row | result, checklist, of_loads.get(load_key(row)))
+                    if listed.get("card_code") == row["card_code"]:
+                        result = result | listed
                 row.update(result)
                 row[ALERT_COLUMN] = alert(row)
             if row["card_id"] in turns:
@@ -913,8 +929,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     continue
                 result, to_turn, problem = outcome
                 card_id = cards[card]["card_id"]
-                if result is not None and not verified(result) and sets.is_less(result, cards[card]):
-                    # Less was read of a card than is known of it: that changes neither what is known nor its photos.
+                if result is not None and keeps(cards[card], result):
                     # (A card of which nothing was read counts as one that could not be read)
                     anything = any(result.get(field) for field in CODE_FIELDS)
                     result, to_turn, problem = {} if anything else None, {}, result["identify_note"]
