@@ -764,13 +764,28 @@ struct CardGradingKitTests {
         }
     }
 
-    @Test("Names that say their side tell which side is missing")
-    func scanNamesWithAMissingBack() {
-        let urls = ["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"].map { URL(fileURLWithPath: "/scans/" + $0) }
-        let cards = ScanFolder.pairs(in: urls, singleSided: false)
-        #expect(cards.map(\.front.lastPathComponent) == ["front1.jpg", "front2.jpg", "front3.jpg"])
-        #expect(cards.map { $0.back?.lastPathComponent } == ["back1.jpg", nil, "back3.jpg"])
-        #expect(ScanFolder.pairs(in: urls, singleSided: true).map(\.front.lastPathComponent) == ["front1.jpg", "front2.jpg", "front3.jpg"])
+    @Test("Names that say their side tell which side is missing", arguments: [
+        // the files, the cards (front and back), and the fronts alone
+        (["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"],
+         ["front1.jpg back1.jpg", "front2.jpg", "front3.jpg back3.jpg"], ["front1.jpg", "front2.jpg", "front3.jpg"]),
+        // a back without its front is a card of its own, where it lay in the stack
+        (["front1.jpg", "front3.jpg", "back1.jpg", "back2.jpg", "back3.jpg", "back10.jpg"],
+         ["front1.jpg back1.jpg", "back2.jpg", "front3.jpg back3.jpg", "back10.jpg"], ["front1.jpg", "front3.jpg"]),
+        // files that all show the same side are of a card each
+        (["front1.jpg", "front2.jpg", "front10.jpg"], ["front1.jpg", "front2.jpg", "front10.jpg"],
+         ["front1.jpg", "front2.jpg", "front10.jpg"]),
+        (["back1.jpg", "back2.jpg", "back10.jpg"], ["back1.jpg", "back2.jpg", "back10.jpg"],
+         ["back1.jpg", "back2.jpg", "back10.jpg"]),
+        // these count the pages: no card has both sides
+        (["scan_1_front.jpg", "scan_2_back.jpg", "scan_3_front.jpg", "scan_4_back.jpg"],
+         ["scan_1_front.jpg scan_2_back.jpg", "scan_3_front.jpg scan_4_back.jpg"],
+         ["scan_1_front.jpg", "scan_3_front.jpg"]),
+    ])
+    func scanNamesWithAMissingSide(files: [String], cards: [String], fronts: [String]) {
+        let urls = files.map { URL(fileURLWithPath: "/scans/" + $0) }
+        let pairs = ScanFolder.pairs(in: urls, singleSided: false)
+        #expect(pairs.map { [$0.front, $0.back].compactMap(\.?.lastPathComponent).joined(separator: " ") } == cards)
+        #expect(ScanFolder.pairs(in: urls, singleSided: true).map(\.front.lastPathComponent) == fronts)
     }
 
     @Test("Scanner discovery, missing prices and explicit zero are different states")

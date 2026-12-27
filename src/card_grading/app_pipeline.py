@@ -529,7 +529,7 @@ class PipelineMixin:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            return self._added(job, rows)
+            return self._added(job, rows) if rows else capture.ALREADY_ADDED
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -552,7 +552,8 @@ class PipelineMixin:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            summary = self._added(job, rows)
+            # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
+            summary = self._added(job, rows) if rows else capture.ALREADY_ADDED
             with contextlib.suppress(OSError):
                 capture.discard_saved_scan(self.library, folder)
             return summary

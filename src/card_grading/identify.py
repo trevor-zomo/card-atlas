@@ -784,6 +784,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     # What was read holds when it gives a code, also once the list of its set has had its say
     # (which puts a letter right, and knows a number that belongs to another player)
     from card_grading import activity, app_cards, catalogue, grader, sets  # here: those modules build on this one
+    with catalogue_lock(library):
+        activity.recover(library)   # (photos that a run turned which was ended before it could save that)
     try:
         checklist = sets.load_checklist(library)
     except sets.SetError:

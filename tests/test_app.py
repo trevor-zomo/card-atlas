@@ -1072,6 +1072,44 @@ def test_a_scan_that_still_runs_is_no_saved_scan(server, library, tmp_path, monk
     assert not (library / capture.FAILED_SCANS_DIR).exists() and not (library / capture.FAILED_META_FILE).exists()
 
 
+def test_a_scan_that_is_in_the_library_is_not_added_a_second_time(server, library, monkeypatch):
+    def feeder(folder, *args, **kwargs):
+        pages = [folder / f"page_{number:04d}.tif" for number in range(1, 5)]
+        for page, color in zip(pages, [(150, 60, 150), (90, 90, 90), (40, 90, 170), (90, 90, 90)], strict=True):
+            make_card(color).rotate(90, expand=True).save(page)
+        return pages
+
+    monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
+    monkeypatch.setattr(capture, "scan_pages", feeder)
+    with monkeypatch.context() as ended:      # the app is ended when the cards are saved, and their pages still there
+        ended.setattr(capture, "discard_saved_scan", lambda *_: None)
+        assert call(server + "/api/scan", {"batch": "box02"})[0] == 200
+        assert wait_for_job(server, "scan")["message"].startswith("2 cards added to box02")
+    cards = [row["card_id"] for row in app.read_catalogue(library)[1]]
+    assert cards[-2:] == ["box02-0001", "box02-0002"]
+    ((saved,), folder) = call(server + "/api/failed_scans")[1], library / capture.FAILED_SCANS_DIR
+
+    with pytest.raises(SystemExit, match=f"^{capture.ALREADY_ADDED}$"):
+        capture.main(["--library", str(library), "--batch", "box02", "--from_folder", str(folder / saved["name"])])
+    assert call(server + "/api/failed_scans/retry", {"name": saved["name"]})[0] == 200
+    job = wait_for_job(server, "scan")
+    assert (job["state"], job["message"]) == ("done", capture.ALREADY_ADDED)
+    assert [row["card_id"] for row in app.read_catalogue(library)[1]] == cards
+    assert call(server + "/api/failed_scans")[1] == [] and not folder.exists()
+
+
+def test_a_saved_scan_can_be_added_again_once_its_cards_were_deleted(server, library, monkeypatch):
+    kept = library / capture.FAILED_SCANS_DIR / "box02-20261119-120000-123456"
+    kept.mkdir(parents=True)
+    make_card((120, 40, 160)).save(kept / "page_0001.tif", dpi=(300, 300))
+    monkeypatch.setattr(capture, "discard_saved_scan", lambda *_: None)
+    for _ in range(2):
+        assert call(server + "/api/failed_scans/retry", {"name": kept.name})[0] == 200
+        assert wait_for_job(server, "scan")["message"].startswith("1 card added to box02")
+        (card,) = (row["card_id"] for row in app.read_catalogue(library)[1] if row["batch"] == "box02")
+        assert call(server + f"/api/card/{card}", method="DELETE")[0] == 200
+
+
 def test_what_is_left_of_a_scan_that_was_being_removed_is_no_saved_scan(library, tmp_path):
     root = library / capture.FAILED_SCANS_DIR
     for name in (".box01-20261119-120000", "box02-20261119-120500"):

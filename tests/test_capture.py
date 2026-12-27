@@ -1,6 +1,7 @@
 import base64
 import csv
 import os
+import struct
 import threading
 from pathlib import Path
 
@@ -88,15 +89,32 @@ def test_names_that_scanning_programs_give_pair_every_front_with_its_back(files)
     assert names(capture.pair_scans(paths[::-1])) == pairs
 
 
+def paired(files, **options):
+    return names(capture.pair_scans([Path(name) for name in files], **options))
+
+
 def test_names_that_say_their_side_tell_which_side_is_missing():
-    files = [Path(name) for name in ["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"]]
-    assert names(capture.pair_scans(files)) == [
-        ("front1.jpg", "back1.jpg"), ("front2.jpg", None), ("front3.jpg", "back3.jpg")]
-    assert names(capture.pair_scans(files, single_sided=True)) == [
-        ("front1.jpg", None), ("front2.jpg", None), ("front3.jpg", None)]
+    files = ["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"]
+    assert paired(files) == [("front1.jpg", "back1.jpg"), ("front2.jpg", None), ("front3.jpg", "back3.jpg")]
+    assert paired(files, single_sided=True) == [("front1.jpg", None), ("front2.jpg", None), ("front3.jpg", None)]
+    # a back without its front is a card of its own, where it lay in the stack
+    files = ["front1.jpg", "front3.jpg", "back1.jpg", "back2.jpg", "back3.jpg", "back10.jpg"]
+    assert paired(files) == [
+        ("front1.jpg", "back1.jpg"), ("back2.jpg", None), ("front3.jpg", "back3.jpg"), ("back10.jpg", None)]
+    assert paired(files, single_sided=True) == [("front1.jpg", None), ("front3.jpg", None)]
+    # files that all show the same side are of a card each
+    for files in (["front1.jpg", "front2.jpg", "front10.jpg"], ["back1.jpg", "back2.jpg", "back10.jpg"]):
+        assert paired(files) == paired(files, single_sided=True) == [(file, None) for file in files]
     # names of which only some say so tell nothing: these are pages in their order
-    files = [Path(name) for name in ["page 1 back in town.jpg", "page 2.jpg"]]
-    assert names(capture.pair_scans(files)) == [("page 1 back in town.jpg", "page 2.jpg")]
+    assert paired(["page 1 back in town.jpg", "page 2.jpg"]) == [("page 1 back in town.jpg", "page 2.jpg")]
+
+
+def test_names_that_count_the_pages_go_in_their_order_and_are_never_two_fronts():
+    files = ["scan_1_front.jpg", "scan_2_back.jpg", "scan_3_front.jpg", "scan_4_back.jpg"]
+    assert paired(files) == [(files[0], files[1]), (files[2], files[3])]
+    assert paired(files, single_sided=True) == [(files[0], None), (files[2], None)]
+    with pytest.raises(capture.CaptureError, match=r"^scan_3_front\.jpg and scan_5_front\.jpg .* both names say front"):
+        paired([*files[:3], "scan_5_front.jpg", "scan_6_back.jpg"])
 
 
 def test_image_of_exactly_one_card_is_only_turned_upright():
@@ -193,6 +211,34 @@ def test_photos_in_a_folder_are_added_the_way_they_were_held(tmp_path, orientati
         assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
 
 
+def camera_note(*tags):
+    """What a camera notes beside a picture: the number, the type, the count and the value of each."""
+    return b"II*\0\x08\0\0\0" + struct.pack("<H", len(tags)) + b"".join(
+        struct.pack("<HHI4s", *tag) for tag in tags) + bytes(4)
+
+
+@pytest.mark.parametrize("note, held", [
+    (b"garbage of an old program" * 3, 0),
+    # how it was held can be read, and the resolution is a text where a number belongs
+    (camera_note((0x0112, 3, 1, b"\6"), (0x011A, 2, 4, b"72")), 90),
+    (camera_note((0x0112, 3, 1, b"\x08"), (0x011A, 2, 4, b"72")), 270),
+], ids=["unreadable", "held to the left", "held to the right"])
+def test_a_damaged_note_beside_one_picture_does_not_keep_the_cards_out(tmp_path, note, held):
+    card = make_card((200, 40, 40))
+    card.paste((40, 60, 200), (40, 525, 710, 1010))                             # red above, blue below
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    for number in range(1, 5):
+        save(card.rotate(held if number == 3 else 0, expand=True), folder / f"IMG_{number}.jpg", dpi=72)
+    page, block = folder / "IMG_3.jpg", b"Exif\0\0" + note
+    jpeg = page.read_bytes()
+    page.write_bytes(jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(block) + 2) + block + jpeg[2:])
+    rows = capture.import_folder(folder, library, "photos")
+    assert len(rows) == 2 and all(row["front_file"] and row["back_file"] for row in rows)
+    with Image.open(library / rows[1]["front_file"]) as front:
+        assert front.size == (750, 1050)
+        assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
+
+
 def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
     folder, library = tmp_path / "photos", tmp_path / "library"
     for number in range(4):
@@ -204,7 +250,14 @@ def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
         capture.import_folder(folder, library, "phone")
     assert not capture.catalogue_exists(library)
     (folder / "IMG_2.HEIC").rename(folder / "IMG_2.jpg")
+    # and what lies beside its own copy as JPEG is no picture that is missing
+    for number in (1, 2, 3, 4):
+        (folder / f"img_{number}.heic").write_bytes(b"as the phone took it")
     assert [row["status"] for row in capture.import_folder(folder, library, "phone")] == ["ok", "ok"]
+    (folder / "IMG_5.HEIC").write_bytes(b"without a copy")
+    with pytest.raises(capture.CaptureError, match=r"^1 picture.* here: IMG_5\.HEIC\. Save"):
+        capture.import_folder(folder, library, "phone")
+    assert len(read_catalogue(library)) == 2
 
 
 def test_image_without_a_recognisable_card_is_kept_and_flagged():

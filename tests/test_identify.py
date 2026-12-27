@@ -488,7 +488,8 @@ def photos(library):
             for row in read_catalogue(library)}
 
 
-def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_between(tmp_path, monkeypatch):
+@pytest.mark.parametrize("next_is", ["the app", "the command"])
+def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_between(tmp_path, monkeypatch, next_is):
     from card_grading import activity, app
 
     library, _ = make_library(tmp_path)
@@ -512,10 +513,12 @@ def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_betw
             identify.identify_library(library, workers=1)
     assert photos(library) != before and not any(row.get("card_code") for row in read_catalogue(library))
 
-    app.CardApp(library)                         # the app is opened again
-    assert photos(library) == before
-    assert not catalogue.review_data(library, "SELECT digest FROM activity_images")
+    if next_is == "the app":                     # which is opened again
+        app.CardApp(library)
+        assert photos(library) == before
+        assert not catalogue.review_data(library, "SELECT digest FROM activity_images")
     identify.identify_library(library)
+    assert not catalogue.review_data(library, "SELECT files FROM image_recovery")
     assert all(row["card_code"] for row in read_catalogue(library))
     for row in read_catalogue(library):
         with Image.open(library / row["back_file"]) as image:   # turned once: its white corner is at the top right

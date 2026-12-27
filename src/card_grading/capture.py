@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -166,6 +167,9 @@ CUT_OFF_DEPTH_MM = 1.0
 NOTE_CUT_OFF = "the edge of the card that went into the scanner first is at the very start of the scan, or cut off"
 
 
+ALREADY_ADDED = "The cards of this scan are in the library already"
+
+
 class CaptureError(Exception):
     """The scan or import could not be carried out."""
 
@@ -190,21 +194,29 @@ def _natural_key(path: Path) -> list:
             path.suffix.lower()]
 
 
-def _sides_by_name(ordered: list[Path]) -> list[CardScan] | None:
-    """The cards of files whose names say "front" and "back" (front1.jpg, back1.jpg), or None when they do not."""
-    fronts: dict[str, Path] = {}
-    backs: dict[str, Path] = {}
+def _said_side(path: Path) -> tuple[str, str] | None:
+    """Which side of a card the name of a file says that it shows, and the rest of the name: that of the card."""
+    said = re.fullmatch(r"(.*)(front|back)((?:side)?(?![a-z]).*)", path.stem.lower())   # (not Frontier or Backman)
+    return (said[2], said[1] + said[3]) if said else None
+
+
+def _sides_by_name(ordered: list[Path]) -> list[tuple[Path | None, Path | None]] | None:
+    """The front and the back of every card, going by names that say so (front1.jpg, back1.jpg).
+
+    A card may have one of them alone. None when the names do not tell which two are of one card: some say no
+    side, or no card has both, which is so when they count the pages (scan1_front.jpg, scan2_back.jpg).
+    """
+    sides: dict[str, dict[str, Path]] = {"front": {}, "back": {}}
     for path in ordered:
-        said = re.fullmatch(r"(.*)(front|back)((?:side)?(?![a-z]).*)", path.stem.lower())   # (not Frontier or Backman)
-        if said is None:
+        side, card = _said_side(path) or ("", "")
+        if not side or card in sides[side]:
             return None
-        side, card = fronts if said[2] == "front" else backs, said[1] + said[3]
-        if card in side:
-            return None
-        side[card] = path
-    if not backs.keys() <= fronts.keys():
+        sides[side][card] = path
+    fronts, backs = sides["front"], sides["back"]
+    if fronts and backs and not fronts.keys() & backs.keys():
         return None
-    return [CardScan(front, backs.get(card)) for card, front in fronts.items()]
+    cards = sorted(fronts | backs, key=lambda card: _natural_key(Path(f"{card}.jpg")))
+    return [(fronts.get(card), backs.get(card)) for card in cards]
 
 
 def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
@@ -236,11 +248,22 @@ def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
         return pairs
 
     ordered = sorted(paths, key=_natural_key)
-    cards = _sides_by_name(ordered)
+    said = [_said_side(path) for path in ordered]
     if single_sided:
-        return [CardScan(card.front, None) for card in cards] if cards else [CardScan(front, None) for front in ordered]
-    return cards or [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
-                     for i in range(0, len(ordered), 2)]
+        fronts = [path for path, side in zip(ordered, said, strict=True) if side and side[0] == "front"]
+        return [CardScan(front, None) for front in (fronts if None not in said and fronts else ordered)]
+    cards = _sides_by_name(ordered)
+    if cards:   # (a back without its front is a card of its own, as with FastFoto's names)
+        return [CardScan(front, back) if front else CardScan(back, None) for front, back in cards]
+    pairs = [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
+             for i in range(0, len(ordered), 2)]
+    for pair, one, other in zip(pairs, said[::2], said[1::2], strict=False):
+        if None not in said and one[0] == other[0]:
+            raise CaptureError(
+                f"{pair.front.name} and {pair.back.name} would be put together as one card, and both names say "
+                f"{one[0]}. Add the picture that is missing, or give the two sides of a card the same name "
+                "(front1.jpg and back1.jpg). Nothing was added")
+    return pairs
 
 
 def _is_one_card(width: int, height: int, dpi: float | None) -> bool:
@@ -1130,6 +1153,11 @@ def _save_failed_meta(library: Path, folder_name: str, meta: dict | None) -> Non
             path.unlink(missing_ok=True)
 
 
+def _load_id_of(folder: Path) -> str:
+    """The load of a scan in ``failed_scans``: the same however often its pages are added, so that they are once."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, folder.name).hex
+
+
 def discard_saved_scan(library: Path, folder: Path) -> None:
     """Remove the pages of a scan in ``failed_scans``, and what was noted of it."""
     # out of sight first: what is left of a folder that is half removed would pass for a scan with other pages
@@ -1191,7 +1219,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  stop_event: threading.Event | None = None,
                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
-                 on_check: Callable | None = None, by_order: bool = False) -> list[dict]:
+                 on_check: Callable | None = None, by_order: bool = False, load_id: str = "") -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1203,6 +1231,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     number of pages although its cards have two sides: a page is missing (see ``_mispaired_from``).
     ``by_order`` says that nothing but the order of the files tells which are of one card, so that two pages
     may be missing without a trace. (The scanner's feeder always gives both sides of a card.)
+    ``load_id`` names a load that may have been added before: then nothing is, and there are no rows.
 
     A batch that is typed with other capitals than an earlier one is that batch (see
     ``existing_batch``): the rows say which batch the cards went into.
@@ -1210,7 +1239,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     check_batch_name(batch)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
-                             Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order)
+                             Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order, load_id)
 
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
@@ -1229,7 +1258,10 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     try:
         with Image.open(source) as image:
             dpi = scans.stated_dpi(image)
-            ImageOps.exif_transpose(image, in_place=True)   # as it was held, which a camera notes beside the picture
+            image.load()
+            # as it was held, which a camera notes beside the picture. (A note that is damaged says nothing of it)
+            with contextlib.suppress(SyntaxError, TypeError, ValueError, KeyError, struct.error):
+                ImageOps.exif_transpose(image, in_place=True)
             if not dpi and fallback_dpi:
                 dpi = fallback_dpi
                 image.info["dpi"] = (dpi, dpi)
@@ -1248,7 +1280,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
-                 on_check: Callable | None = None, by_order: bool = False) -> list[dict]:
+                 on_check: Callable | None = None, by_order: bool = False, load_id: str = "") -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
@@ -1288,6 +1320,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         columns, existing = read_catalogue(catalogue_path)
         if upload_id and catalogue_store.upload_receipt(library, upload_id):
             return []
+        if load_id and any(row.get("load_id") == load_id for row in existing):
+            return []
         if rescan and rescan.get("rescan_step"):
             # Re-check under the catalogue lock, after the feeder and crop work. A queued
             # upload or a second device may have filled this slot in the meantime.
@@ -1301,7 +1335,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         image_dir = library / "images" / batch
         image_dir.mkdir(parents=True, exist_ok=True)
         scanned_at = datetime.datetime.now().isoformat(timespec="seconds")
-        load_id = uuid.uuid4().hex
+        load_id = load_id or uuid.uuid4().hex
 
         rows = []
         for index, (sides, swapped) in enumerate(zip(loaded, swaps, strict=True)):
@@ -1384,7 +1418,10 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     # (a Mac puts a file "._name" beside every file on a disk of another system: that is no picture)
     files = [path for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")]
     paths = [path for path in files if path.suffix.lower() in scans.SCAN_SUFFIXES]
-    unreadable = sorted(path.name for path in files if path.suffix.lower() in OTHER_PICTURE_SUFFIXES)
+    # (a phone, a camera or a conversion may keep a picture in both forms: IMG_1.HEIC beside IMG_1.JPG)
+    readable = {path.stem.lower() for path in paths}
+    unreadable = sorted(path.name for path in files
+                        if path.suffix.lower() in OTHER_PICTURE_SUFFIXES and path.stem.lower() not in readable)
     if unreadable:
         raise CaptureError(
             f"{len(unreadable)} picture(s) in {folder} are in a format that cannot be read here: "
@@ -1395,6 +1432,7 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     # Restore saved scan metadata (dpi, turned_sides, single_sided) when retrying a failed_scans folder
     dpi: float | None = None
     turned_sides: tuple[str, ...] = ()
+    saved_scans = library / FAILED_SCANS_DIR
     meta = _load_failed_meta(library, folder)
     if meta:
         if meta.get("second_look"):
@@ -1414,7 +1452,8 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
                         by_order=not single_sided and not named and not meta,
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
-                        preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check)
+                        preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check,
+                        load_id=_load_id_of(folder) if folder.resolve().parent == saved_scans.resolve() else "")
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
@@ -1453,7 +1492,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
             rows = import_cards(pair_scans(pages, single_sided), library, batch, dpi=resolution,
                                 turned_sides=turned_sides,
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
-                                stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check)
+                                stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check,
+                                load_id=_load_id_of(folder))
         except Exception as error:
             count = len(list(folder.glob("page_*.tif")))
             if not count:
@@ -1515,7 +1555,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(str(error)) from error
 
     if not rows:
-        raise SystemExit("No cards were scanned")
+        raise SystemExit(ALREADY_ADDED if args.from_folder is not None else "No cards were scanned")
     to_review = [row for row in rows if row["status"] == STATUS_REVIEW]
     print(f"{len(rows)} card(s) added to batch {args.batch}: {rows[0]['card_id']} to {rows[-1]['card_id']}")
     if to_review:
