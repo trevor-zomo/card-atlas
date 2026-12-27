@@ -242,6 +242,12 @@ class CardOpsMixin:
                     suspect = "may be of different cards" in (row.get("note") or "")
                     if other is not None:
                         suspect = suspect or source == other_source
+                    at_front = None
+                    if side == "back" and other is not None and other is not candidate:
+                        # (the saved limit has the back at the scale of the front, whichever is on screen)
+                        at_front = defects.inspect(
+                            image.resize([round(length * (resolution / dpi)) for length in image.size]), resolution,
+                            side, capture.is_cut_off(row), candidate, suspect_pair=suspect)["defects"]
                     # same_card follows explicit rescan decisions only. A shared
                     # code, fingerprint or separate copy is never a repeat.
                     group = same_card(rows).get(card_id, [])
@@ -259,7 +265,7 @@ class CardOpsMixin:
                     result = defects.inspect(image, dpi, side, capture.is_cut_off(row), other,
                                              missing_pair=paired and other is None, suspect_pair=suspect,
                                              rescans=rescans, profile=profile, copies=copies,
-                                             with_severity=checked, with_recovery=checked)
+                                             with_severity=checked, with_recovery=checked, limits_of=at_front)
                     if not known and result["defects"]["ceiling"] == 10:
                         # The saved limit is a 9 as well: see ``app_cards.measured_row``.
                         result["defects"].update(ceiling=9, limiters=[

@@ -46,7 +46,7 @@ public enum ScanFolder {
         // Pair by filename before decoding. Skipping a bad page would attach every subsequent
         // back to the wrong front. Queue the whole selection atomically; UploadQueue splits it.
         let (pairs, pairing) = layout(imageURLs, singleSided: singleSided)
-        if pairing == .alternating, imageURLs.allSatisfy({ saidSide($0) != nil }) {
+        if pairing == .alternating, namesSayTheSide(imageURLs) {
             for (front, back) in pairs {
                 guard let back, let side = saidSide(front)?.side, saidSide(back)?.side == side else { continue }
                 throw ReadError("\(front.lastPathComponent) and \(back.lastPathComponent) would become one card, and both names "
@@ -111,9 +111,16 @@ public enum ScanFolder {
             .map { (String($0.2), String($0.1 + $0.3)) }
     }
 
+    /// Whether the names say which side each picture shows. If none says front, "back" is a part of the name
+    /// that they share (throwback_001.jpg).
+    private static func namesSayTheSide(_ urls: [URL]) -> Bool {
+        let sides = urls.compactMap { saidSide($0)?.side }
+        return sides.count == urls.count && sides.contains("front")
+    }
+
     /// The front and the back of every card, going by names that say so (front1.jpg, back1.jpg). A card may have one
-    /// of them alone. Nil when the names do not tell which two are of one card: some say no side, or no card has both,
-    /// which is so when they count the pages (scan1_front.jpg, scan2_back.jpg).
+    /// of them alone. Nil when the names do not tell which two are of one card: some say no side, none says front, or
+    /// no card has both, which is so when they count the pages (scan1_front.jpg, scan2_back.jpg).
     private static func sidesByName(_ sorted: [URL]) -> [(front: URL?, back: URL?)]? {
         var fronts: [String: URL] = [:], backs: [String: URL] = [:]
         for url in sorted {
@@ -122,7 +129,7 @@ public enum ScanFolder {
             guard other == nil else { return nil }
         }
         let cards = Set(fronts.keys).union(backs.keys)
-        if !fronts.isEmpty, !backs.isEmpty, cards.count == fronts.count + backs.count { return nil }
+        if fronts.isEmpty || (!backs.isEmpty && cards.count == fronts.count + backs.count) { return nil }
         return cards.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { (fronts[$0], backs[$0]) }
     }
 
@@ -145,9 +152,8 @@ public enum ScanFolder {
             return (named, singleSided ? .fronts : .named)
         }
         if singleSided {
-            let sides = sorted.compactMap { saidSide($0)?.side }
-            let onlyFronts = sides.count == sorted.count && sides.contains("front")
-            return (sorted.filter { !onlyFronts || saidSide($0)?.side == "front" }.map { ($0, nil) }, .fronts)
+            let known = namesSayTheSide(sorted)
+            return (sorted.filter { !known || saidSide($0)?.side == "front" }.map { ($0, nil) }, .fronts)
         }
         if let cards = sidesByName(sorted) {
             // A back without its front is a card of its own, as with FastFoto's names.

@@ -771,11 +771,15 @@ struct CardGradingKitTests {
         // a back without its front is a card of its own, where it lay in the stack
         (["front1.jpg", "front3.jpg", "back1.jpg", "back2.jpg", "back3.jpg", "back10.jpg"],
          ["front1.jpg back1.jpg", "back2.jpg", "front3.jpg back3.jpg", "back10.jpg"], ["front1.jpg", "front3.jpg"]),
-        // files that all show the same side are of a card each
+        // files that all show the front are of a card each
         (["front1.jpg", "front2.jpg", "front10.jpg"], ["front1.jpg", "front2.jpg", "front10.jpg"],
          ["front1.jpg", "front2.jpg", "front10.jpg"]),
-        (["back1.jpg", "back2.jpg", "back10.jpg"], ["back1.jpg", "back2.jpg", "back10.jpg"],
-         ["back1.jpg", "back2.jpg", "back10.jpg"]),
+        // if all say back and none says front, that is a part of the name they share: pages in their order
+        (["throwback_001.jpg", "throwback_002.jpg", "throwback_003.jpg", "throwback_004.jpg"],
+         ["throwback_001.jpg throwback_002.jpg", "throwback_003.jpg throwback_004.jpg"],
+         ["throwback_001.jpg", "throwback_002.jpg", "throwback_003.jpg", "throwback_004.jpg"]),
+        (["Back room 1.jpg", "Back room 2.jpg", "Back room 10.jpg"], ["Back room 1.jpg Back room 2.jpg", "Back room 10.jpg"],
+         ["Back room 1.jpg", "Back room 2.jpg", "Back room 10.jpg"]),
         // these count the pages: no card has both sides
         (["scan_1_front.jpg", "scan_2_back.jpg", "scan_3_front.jpg", "scan_4_back.jpg"],
          ["scan_1_front.jpg scan_2_back.jpg", "scan_3_front.jpg scan_4_back.jpg"],

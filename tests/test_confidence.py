@@ -224,6 +224,12 @@ def test_a_photo_beside_a_scan_is_measured_at_its_own_scale(tmp_path, front, bac
     assert (found["corners_seen"], found["back_corners_seen"]) == ("4", "4")
 
 
+def inspected(library, row, side):
+    app.write_catalogue(library, list(row), [row])
+    app.save_settings(library, {"auto": False, "notify": False})
+    return app.CardApp(library).inspect_boundary(row["card_id"], side, with_defects=True)
+
+
 @pytest.mark.parametrize("front, back", [((2, None), (3, None)), ((3, None), (2, None)), ((1, 300), (3, None))])
 def test_the_inspector_shows_the_limit_that_is_saved_of_two_pictures_of_different_sizes(tmp_path, front, back):
     (tmp_path / "images").mkdir()
@@ -231,12 +237,30 @@ def test_the_inspector_shows_the_limit_that_is_saved_of_two_pictures_of_differen
              for side, (scale, stated) in (("front", front), ("back", back))}
     row = measured(**files, dpi="", capture_source="photo", status="ok", batch="box01", position="1")
     app_cards.measure_centering(tmp_path, [row])
-    app.write_catalogue(tmp_path, list(row), [row])
-    app.save_settings(tmp_path, {"auto": False, "notify": False})
-    api = app.CardApp(tmp_path)
     for side in ("front", "back"):
-        found = api.inspect_boundary("one", side, with_defects=True)["defects"]
-        assert str(found["ceiling"]) == row["scan_grade"]
+        assert str(inspected(tmp_path, row, side)["defects"]["ceiling"]) == row["scan_grade"]
+
+
+def test_the_inspector_measures_the_limit_of_a_photo_at_the_scale_of_the_scan_beside_it(tmp_path):
+    """The tip is 0.41 mm short at the scale of the front, a 6, and 0.40 mm on the photo as it is, a 7."""
+    (tmp_path / "images").mkdir()
+    front = drawn(tmp_path, "images/front.png", dpi=300)["front_file"]
+    back = drawn(tmp_path, "images/back.png", 3)["back_file"]
+    with Image.open(tmp_path / back) as photo:
+        ImageDraw.Draw(photo).polygon([(2289, 42), (2272.5, 42), (2289, 58.5)], (198, 207, 215))
+        photo.save(tmp_path / back)
+    row = measured(front_file=front, back_file=back, dpi="", capture_source="photo", status="ok", batch="box01",
+                   position="1")
+    app_cards.measure_centering(tmp_path, [row])
+    for side in ("front", "back"):
+        found = inspected(tmp_path, row, side)
+        report = found["defects"]
+        assert str(report["ceiling"]) == row["scan_grade"] == "6"
+        assert report["limiters"] == [{"side": "back", "metric": "wear", "location": "top-right"}]
+    # what is marked on the photo is measured on the photo
+    assert (found["width"], found["height"]) == (2334, 3234) and found["corners"]["tr"]["wear_mm"] < .4
+    assert report["corners"]["tr"]["without_wear"] == 9
+    assert [entry["region"] for entry in report["evidence"]["review"]] == ["tr"]
 
 
 @pytest.mark.parametrize(("worst", "shape", "limits", "binding"), [

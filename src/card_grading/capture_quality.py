@@ -13,7 +13,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from card_grading import capture, duplicates, identity_drafts, match_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
@@ -51,9 +51,10 @@ def decode_image(encoded: object, label: str) -> bytes:
         raise ApiError(f"{label}: invalid base64 image data") from error
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            normalized = ImageOps.exif_transpose(img).convert("RGB")
             dpi = scans.stated_dpi(img)
-            return jpeg(normalized, dpi=(dpi, dpi) if dpi else None)
+            img.load()
+            capture.turn_as_held(img)
+            return jpeg(img.convert("RGB"), dpi=(dpi, dpi) if dpi else None)
     except Image.DecompressionBombError as error:
         raise ApiError(f"The {label} is too large to open. Choose a smaller image.") from error
     except (OSError, ValueError) as error:

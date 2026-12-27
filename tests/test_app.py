@@ -437,10 +437,14 @@ def test_assess_on_a_library_from_before_the_sides_column_keeps_its_shape(server
     assert {row["sides"] for row in rows} == {"checked"}
 
 
-def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server, library):
+def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server, library, monkeypatch, capsys):
     (library / "images/box01/box01-0001_front.jpg").unlink()
     status, answer = call(server + "/api/card/box01-0001/rotate", {"side": "front", "degrees": 180})
     assert status == 500 and "FileNotFoundError" in answer["error"]
+    # ... and so is one that meets a mistake of the app: without an answer, the queue of an app never gets past it
+    monkeypatch.setattr(app.CardApp, "state", lambda self: object().encode)
+    assert call(server + "/api/state") == (500, {"error": "AttributeError: 'object' object has no attribute 'encode'"})
+    assert "Traceback" in capsys.readouterr().err
     # refused before it is read: what the request says of its own length is enough
     assert call(server + "/api/card/box01-0002", {"note": "x"}, {"Content-Length": "2000000"})[0] == 413
     assert call(server + "/api/card/box01-0002", {"note": "x"}, {"Content-Length": "-1"})[0] == 413
@@ -1114,9 +1118,12 @@ def test_a_scan_that_is_in_the_library_is_not_added_a_second_time(server, librar
 
     with pytest.raises(SystemExit, match=f"^{capture.ALREADY_ADDED}$"):
         capture.main(["--library", str(library), "--batch", "box02", "--from_folder", str(folder / saved["name"])])
-    assert call(server + "/api/failed_scans/retry", {"name": saved["name"]})[0] == 200
-    job = wait_for_job(server, "scan")
-    assert (job["state"], job["message"]) == ("done", capture.ALREADY_ADDED)
+    # (page and app have the cards checked before they are added: nobody is asked about "possible duplicates" here)
+    for path, options in (("/api/import", {"batch": "box02", "folder": str(folder / saved["name"])}),
+                          ("/api/failed_scans/retry", {"name": saved["name"], "check_before_add": True})):
+        assert call(server + path, options)[0] == 200
+        job = wait_for_job(server, "scan")
+        assert (job["state"], job["message"], job.get("quality_review")) == ("done", capture.ALREADY_ADDED, None)
     assert [row["card_id"] for row in app.read_catalogue(library)[1]] == cards
     assert call(server + "/api/failed_scans")[1] == [] and not folder.exists()
 

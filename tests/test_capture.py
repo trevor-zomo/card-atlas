@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import backup, capture, catalogue  # noqa: E402
+from card_grading import backup, capture, capture_quality, catalogue  # noqa: E402
 
 BACKGROUND = (25, 25, 28)
 BORDER = (245, 245, 238)
@@ -103,11 +103,22 @@ def test_names_that_say_their_side_tell_which_side_is_missing():
     assert paired(files) == [
         ("front1.jpg", "back1.jpg"), ("back2.jpg", None), ("front3.jpg", "back3.jpg"), ("back10.jpg", None)]
     assert paired(files, single_sided=True) == [("front1.jpg", None), ("front3.jpg", None)]
-    # files that all show the same side are of a card each
-    for files in (["front1.jpg", "front2.jpg", "front10.jpg"], ["back1.jpg", "back2.jpg", "back10.jpg"]):
-        assert paired(files) == paired(files, single_sided=True) == [(file, None) for file in files]
+    # files that all show the front are of a card each
+    files = ["front1.jpg", "front2.jpg", "front10.jpg"]
+    assert paired(files) == paired(files, single_sided=True) == [(file, None) for file in files]
     # names of which only some say so tell nothing: these are pages in their order
     assert paired(["page 1 back in town.jpg", "page 2.jpg"]) == [("page 1 back in town.jpg", "page 2.jpg")]
+    files = ["page 1 front.jpg", "page 2 front.jpg", "page 3.jpg"]
+    assert paired(files) == [(files[0], files[1]), (files[2], None)]
+    assert paired(files, single_sided=True) == [(file, None) for file in files]
+
+
+@pytest.mark.parametrize("name", ["throwback_{:03}.jpg", "Back room {}.jpg", "quarterback{}.png", "back{}.jpg"])
+def test_a_name_with_back_in_it_that_all_pages_share_says_no_side(name):
+    """Nobody scans the backs alone. Every page came in as a card of its own, with its back missing."""
+    files = [name.format(number) for number in range(1, 6)]
+    assert paired(files) == [(files[0], files[1]), (files[2], files[3]), (files[4], None)]
+    assert paired(files, single_sided=True) == [(file, None) for file in files]
 
 
 def test_a_side_that_is_missing_by_its_name_is_not_a_page_that_the_feeder_lost(tmp_path):
@@ -250,7 +261,9 @@ def camera_note(*tags):
     # how it was held can be read, and the resolution is a text where a number belongs
     (camera_note((0x0112, 3, 1, b"\6"), (0x011A, 2, 4, b"72")), 90),
     (camera_note((0x0112, 3, 1, b"\x08"), (0x011A, 2, 4, b"72")), 270),
-], ids=["unreadable", "held to the left", "held to the right"])
+    # the maker of the camera is a number
+    (camera_note((0x010F, 11, 1, struct.pack("<f", 1.5)), (0x0112, 3, 1, b"\6")), 90),
+], ids=["unreadable", "held to the left", "held to the right", "a number for a text"])
 def test_a_damaged_note_beside_one_picture_does_not_keep_the_cards_out(tmp_path, note, held):
     card = make_card((200, 40, 40))
     card.paste((40, 60, 200), (40, 525, 710, 1010))                             # red above, blue below
@@ -262,9 +275,11 @@ def test_a_damaged_note_beside_one_picture_does_not_keep_the_cards_out(tmp_path,
     page.write_bytes(jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(block) + 2) + block + jpeg[2:])
     rows = capture.import_folder(folder, library, "photos")
     assert len(rows) == 2 and all(row["front_file"] and row["back_file"] for row in rows)
-    with Image.open(library / rows[1]["front_file"]) as front:
-        assert front.size == (750, 1050)
-        assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
+    uploaded = capture_quality.decode_image(base64.b64encode(page.read_bytes()).decode(), "front")
+    for added in (library / rows[1]["front_file"], io.BytesIO(uploaded)):
+        with Image.open(added) as front:
+            assert front.size == (750, 1050)
+            assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
 
 
 def test_a_card_has_a_resolution_in_the_catalogue_when_both_of_its_sides_state_it(tmp_path):
@@ -1172,6 +1187,41 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     assert saved == [kept.name] and capture.failed_batch(kept.name) == "retry01"
     rows = capture.import_folder(kept, tmp_path, "retry01")
     assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"
+
+
+def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from card_grading import sane_client
+
+    def parameters(_, answer):
+        answer._obj.format, answer._obj.depth = sane_client.SANE_FRAME_RGB, 8
+        answer._obj.pixels_per_line, answer._obj.bytes_per_line, answer._obj.lines = 2, 6, -1
+        return sane_client.SANE_STATUS_GOOD
+
+    def lines(_, data, size, length):
+        length._obj.value = 18
+        return sane_client.SANE_STATUS_EOF
+
+    good = lambda *_: sane_client.SANE_STATUS_GOOD  # noqa: E731
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda *_: SimpleNamespace(
+        sane_init=good, sane_open=good, sane_start=good, sane_get_parameters=parameters, sane_read=lines,
+        sane_cancel=good, sane_close=good, sane_exit=good, sane_strstatus=lambda _: b""))
+    monkeypatch.setattr(sane_client, "_read_options", lambda *_: {})
+    monkeypatch.setattr(sane_client, "_set_option", lambda lib, handle, options, *_, **__: options)
+    whole = Image.Image.save
+
+    def save(image, path, **options):
+        if list(tmp_path.glob("page_*.tif")):
+            path.write_bytes(b"II*")
+            raise OSError(28, "No space left on device")
+        whole(image, path, **options)
+
+    monkeypatch.setattr(Image.Image, "save", save)
+    assert sane_client.main(["scan", "--device", "epsonds:net:192.0.2.1", "--output-dir", str(tmp_path)]) != 0
+    assert [page.name for page in tmp_path.glob("*.tif")] == ["page_0001.tif"]
+    with Image.open(tmp_path / "page_0001.tif") as page:
+        assert page.size == (2, 3)
 
 
 def test_scanner_parsing_and_wifi_sane_client_helpers(tmp_path, monkeypatch):

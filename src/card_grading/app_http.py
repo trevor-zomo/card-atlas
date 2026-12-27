@@ -14,6 +14,7 @@ import signal
 import sqlite3
 import threading
 import time
+import traceback
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
@@ -236,6 +237,10 @@ def make_handler(app: CardApp, check_host: bool = True,
                            else HTTPStatus.INTERNAL_SERVER_ERROR)
             except (OSError, sqlite3.Error) as error:   # a file of the library that is missing or cannot be
                 # written, or one of its databases (the catalogue's, the prices') that is busy or damaged
+                self._json({"error": f"{type(error).__name__}: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            except Exception as error:   # noqa: BLE001 - whatever it is: an app that gets no answer takes the server
+                # for one that is out of reach, and sends the same again before anything else
+                traceback.print_exc()
                 self._json({"error": f"{type(error).__name__}: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_GET(self) -> None:   # noqa: N802 - the name is BaseHTTPRequestHandler's

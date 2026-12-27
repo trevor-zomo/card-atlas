@@ -207,7 +207,9 @@ def assess(view: dict, repeats: list[dict], linked: int) -> dict:
         if limit["side"] != view["side"] or metric not in ("wear", "marks", "edge"):
             continue
         code = name if metric == "edge" else "".join(s[0] for s in name.split("-"))
-        detail = report["edges"][code] if metric == "edge" else report["corners"][code]
+        detail = report["edges" if metric == "edge" else "corners"].get(code)
+        if detail is None:   # (seen at the scale of the limit only)
+            continue
         entries = [r for r in regions[code] if r.get("metric") == metric]
         without = detail["without_wear" if metric == "wear" else "without_marks"]
         reasons = {r["support"] for r in entries}

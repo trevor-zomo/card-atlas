@@ -204,7 +204,8 @@ def _sides_by_name(ordered: list[Path]) -> list[tuple[Path | None, Path | None]]
     """The front and the back of every card, going by names that say so (front1.jpg, back1.jpg).
 
     A card may have one of them alone. None when the names do not tell which two are of one card: some say no
-    side, or no card has both, which is so when they count the pages (scan1_front.jpg, scan2_back.jpg).
+    side, none says front (throwback_001.jpg: the name of the stack), or no card has both, which is so when they
+    count the pages (scan1_front.jpg, scan2_back.jpg).
     """
     sides: dict[str, dict[str, Path]] = {"front": {}, "back": {}}
     for path in ordered:
@@ -213,7 +214,7 @@ def _sides_by_name(ordered: list[Path]) -> list[tuple[Path | None, Path | None]]
             return None
         sides[side][card] = path
     fronts, backs = sides["front"], sides["back"]
-    if fronts and backs and not fronts.keys() & backs.keys():
+    if not fronts or (backs and not fronts.keys() & backs.keys()):
         return None
     cards = sorted(fronts | backs, key=lambda card: _natural_key(Path(f"{card}.jpg")))
     return [(fronts.get(card), backs.get(card)) for card in cards]
@@ -248,20 +249,21 @@ def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
         return pairs
 
     ordered = sorted(paths, key=_natural_key)
-    said = [_said_side(path) for path in ordered]
+    said = [side[0] if (side := _said_side(path)) else "" for path in ordered]
+    known = "front" in said and "" not in said   # whether the names say which side each picture shows
     if single_sided:
-        fronts = [path for path, side in zip(ordered, said, strict=True) if side and side[0] == "front"]
-        return [CardScan(front, None) for front in (fronts if None not in said and fronts else ordered)]
+        return [CardScan(path, None) for path, side in zip(ordered, said, strict=True)
+                if side == "front" or not known]
     cards = _sides_by_name(ordered)
     if cards:   # (a back without its front is a card of its own, as with FastFoto's names)
         return [CardScan(front, back) if front else CardScan(back, None) for front, back in cards]
     pairs = [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
              for i in range(0, len(ordered), 2)]
     for pair, one, other in zip(pairs, said[::2], said[1::2], strict=False):
-        if None not in said and one[0] == other[0]:
+        if known and one == other:
             raise CaptureError(
                 f"{pair.front.name} and {pair.back.name} would be put together as one card, and both names say "
-                f"{one[0]}. Add the picture that is missing, or give the two sides of a card the same name "
+                f"{one}. Add the picture that is missing, or give the two sides of a card the same name "
                 "(front1.jpg and back1.jpg). Nothing was added")
     return pairs
 
@@ -1242,6 +1244,12 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                              Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order, load_id)
 
 
+def turn_as_held(image: Image.Image) -> None:
+    """Turn a picture the way the camera was held, which is noted beside it. A note that is damaged says nothing."""
+    with contextlib.suppress(SyntaxError, TypeError, ValueError, KeyError, AttributeError, struct.error):
+        ImageOps.exif_transpose(image, in_place=True)
+
+
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                stop_event: threading.Event | None, *, portrait: bool = True, photo: bool = False) -> tuple:
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
@@ -1259,9 +1267,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
         with Image.open(source) as image:
             dpi = scans.stated_dpi(image)
             image.load()
-            # as it was held, which a camera notes beside the picture. (A note that is damaged says nothing of it)
-            with contextlib.suppress(SyntaxError, TypeError, ValueError, KeyError, struct.error):
-                ImageOps.exif_transpose(image, in_place=True)
+            turn_as_held(image)
             if not dpi and fallback_dpi:
                 dpi = fallback_dpi
                 image.info["dpi"] = (dpi, dpi)
@@ -1282,6 +1288,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                  on_check: Callable | None = None, by_order: bool = False, load_id: str = "") -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
+    if load_id and any(row.get("load_id") == load_id for row in read_catalogue(library / CATALOGUE_FILE)[1]):
+        return []   # (nobody is to be asked about them. Under the lock it is looked at again)
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
     pages = [(index, side, source) for index, card_scan in enumerate(card_scans)

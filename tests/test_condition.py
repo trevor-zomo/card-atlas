@@ -602,6 +602,19 @@ def test_the_other_face_and_missing_edges_constrain_the_preview():
     assert front_view["limiters"] == back_view["limiters"]
     assert {cap["side"] for cap in front_view["limiters"]} == {"back"}
     assert not back_view["edges"] and all("marks" not in tip for tip in back_view["corners"].values())
+    # the limits may be those of another scale, where the tips measure a little less or more
+    limiters = [{"side": side, "metric": "wear", "location": name}
+                for side, name in (("back", "top-left"), ("back", "top-right"), ("front", "top-left"))]
+    limits = {"ceiling": 5, "without_shadows": 5, "limiters": limiters, "edges": {},
+              "corners": {"tl": {"without_wear": 7}, "tr": {"without_wear": 6}}}
+    there = defects.inspect(back.crop((14, 0, back.width, back.height)), 600, "back", True, scan, limits_of=limits)
+    report = there["defects"]
+    assert {key: report[key] for key in ("ceiling", "without_shadows", "limiters")} == {
+        key: limits[key] for key in ("ceiling", "without_shadows", "limiters")}
+    assert {code: tip["without_wear"] for code, tip in report["corners"].items()} == {"tr": 6, "br": 5}
+    assert there["corners"]["tr"] == defects.inspect(
+        back.crop((14, 0, back.width, back.height)), 600, "back", True, scan)["corners"]["tr"]
+    assert [(entry["region"], entry["without"]) for entry in report["evidence"]["review"]] == [("tr", 6)]
     clipped = defects.inspect(scan.crop((14, 0, scan.width, scan.height)), 600, "front", cut_off=True)
     assert clipped["cut_edge"] == "left"
     assert not ({"tl", "bl"} & clipped["defects"]["corners"].keys())
