@@ -129,7 +129,10 @@ def _not_raw(view, day, graded):
     view.update(worth_grading=False, long_shot=False, closer_look="",
                 location=view["location"] | {"title": f"{place} · {view['location']['title']}"},
                 review_summary=view["review_summary"] | {"recommendation": place, "reason": reason})
-    if not graded:
+    if graded:
+        view["set_aside"] = "; ".join(why for why in view["set_aside"].split("; ")
+                                      if not why.removeprefix("could be ").startswith("worth grading: about "))
+    else:
         view.update(set_aside="", triage="" if view["triage"] == "submit" else view["triage"])
 
 

@@ -311,6 +311,8 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
                                  "reason": reason, "candidates": candidates, "facts": match_evidence.facts(row)})
             continue
+        if view.get("grading_status") == "submitted":   # it is at PSA: nobody can pull it
+            continue
         review = view["grade_review"]
         record = records.get(cid, {})
         if record.get("stamp") == row.get("scanned_at"):
@@ -320,6 +322,8 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
                         requested=True)
             grade_explanation.requested_rescan(review, record)
             view["review_summary"].update(recommendation="Rescan recommended", reason=record["reason"])
+        elif view.get("grading_status"):   # it is back in a holder that no scanner takes
+            continue
         elif review["action"] == "rescan" or (review["action"] == "optional" and view["closer_look"]):
             urgent = review["edge_status"] in ("sensitive", "incomplete") or not review["front_corners"]
             item.update(priority=2 if urgent else 3 if review["conflict"] or view["closer_look"] else 5,

@@ -187,7 +187,7 @@ Open **Cards → Card history** (web or Apple app):
 - When you physically ship a copy, select **Record PSA submission**. CardAtlas freezes the current estimate, model ID, scan measurements, and image hashes, removes the copy from the shortlist, and makes no external request to PSA.
 - When it returns, select **Record returned grade** and verify the certificate and grade against the slab or PSA grade report. Comparisons always evaluate against the frozen submission snapshot even if you re-measured later.
 - Filter by **At PSA** or **Returned from PSA** on the web, or check the submission queue on Apple devices.
-- While a copy is at PSA it is not listed as worth grading, the pull list does not ask for it, and it cannot be queued again. Its place reads **At PSA**, and once you record the return, the PSA grade and certificate.
+- While a copy is at PSA it is not listed as worth grading, neither the pull list nor the Rescan Center asks for it, and it cannot be queued again. Its place reads **At PSA**, and once you record the return, the PSA grade and certificate.
 
 > [!IMPORTANT]
 > Permanent copy UUIDs and PSA grading history live in `cards.db` and are omitted from CSV exports. Always back up the full library database alongside your scans. See [Private Research & Source Permissions](research.md#grading-history-in-the-personal-library) for full provenance rules.

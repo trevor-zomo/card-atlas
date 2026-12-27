@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from card_grading import activity, app, backup, catalogue, scanner_reference, specimens
+from card_grading import activity, app, backup, catalogue, prices, scanner_reference, specimens
 from card_grading.app_settings import ApiError
 
 
@@ -139,10 +139,18 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     def pulled():
         return [p["card_id"] for p in api.state()["home"]["storage"]["pulls"]]
 
+    def to_rescan():
+        return [i["card_id"] for i in api.state()["rescan_center"] if i["kind"] == "capture"]
+
     for cid in ("c0", "c2"):
         api.update_card(cid, {"price_ungraded": "20", "price_psa9": "150"})
-    assert card()["worth_grading"] and card()["set_aside"] and "c0" in pulled()
+        catalogue.upsert_card(api.library, {   # three corners of its front do not show
+            "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
+            "back_corners_seen": "4", "feed_edge_ceilings": "[]"})
+    assert card()["worth_grading"] and "worth grading: about" in card()["set_aside"] and "c0" in pulled()
+    assert to_rescan() == ["c0", "c2"]
     submit(api)
+    assert to_rescan() == ["c2"]
     away = card()
     assert not (away["worth_grading"] or away["long_shot"] or away["closer_look"] or away["set_aside"])
     assert away["location"]["title"] == "At PSA · box · Position 0"
@@ -167,6 +175,13 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     assert back["grading_status"] == "returned" and not back["worth_grading"]
     assert back["location"]["title"] == "PSA 8 · box · Position 0"
     assert back["review_summary"]["recommendation"] == "PSA 8" and "01234567" in back["review_summary"]["reason"]
+    # nothing asks to grade it again, or to feed its holder to the scanner
+    assert back["set_aside"] == "sells for about $20 as it is" and to_rescan() == ["c2"]
+    catalogue.upsert_card(api.library, {"card_id": "c0", "own_grade": "", "ai_grade": "", "condition_grade": "",
+                                        "centering_worst": "", "price_psa8": "120"})
+    row = app.read_catalogue(api.library)[1][0]
+    assert any("could be worth grading" in reason for reason in prices.set_aside_reasons(row))
+    assert card()["set_aside"] == back["set_aside"]
     assert api.set_triage({"card_ids": ["c0"], "triage": "evaluate"})["changed"] == 1
 
 
