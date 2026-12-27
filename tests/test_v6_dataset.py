@@ -240,8 +240,12 @@ def test_a_photo_that_was_cut_off_on_the_way_is_not_kept(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fetch_cc, "CACHE", tmp_path)
     monkeypatch.setattr(fetch_cc.time, "sleep", lambda seconds: None)
-    for left in (len(whole) // 2, len(whole) - 100):
-        assert download(whole[:left]) != "ok"
+    drawing = io.BytesIO()
+    Image.effect_noise((400, 600), 90).save(drawing, "PNG")
+    parts = drawing.getvalue().split(b"IDAT")
+    broken = b"IDAT".join(parts[:2]) + bytes(4) + b"IDAT".join(parts[2:])
+    for damaged in (whole[:len(whole) // 2], whole[:-100], broken):
+        assert download(damaged) != "ok"
         assert not list(tmp_path.iterdir())   # so that the next run asks for it again
     assert download(whole) == "ok"
     assert [path.read_bytes() for path in tmp_path.iterdir()] == [whole]

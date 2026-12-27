@@ -74,7 +74,9 @@ LOT_RE = re.compile(r"\blots?\b|\blot\(|\(\d+\)\s*(?:cards?|different)|\bcomplet
 QUALIFIER_RE = re.compile(r"\(\s*(?:OC|ST|PD|OF|MK|MC)\s*\)|(?-i:\b(?:OC|ST|PD|OF|MK|MC)\b)", re.I)
 # Why the images of a card are not to be had. After any other failure the next run asks again
 FINAL_RE = re.compile(r"front (too small|not a JPEG \(b.(?!<)|HTTP 404|HTTP 410|gone)|no large image")
-FORBIDDEN = "refused with HTTP 403"
+# What some hosts answer for an image that they do not have, and others to whatever they are asked too fast
+NOT_GIVEN = ("refused with HTTP 403", "refused with a page")
+MAX_MISSING = 50   # cards in a row that are not given while others are: there may be gaps in an archive
 STOP = threading.Event()
 
 
@@ -187,7 +189,7 @@ def fetch_image(url: str, dest: Path) -> dict[str, Any]:
                 data = resp.read()
             size = jpeg_size(data)
             if size is None and data.lstrip().startswith(b"<"):
-                return {"error": "refused with a page"}
+                return {"error": NOT_GIVEN[1]}
             if size is None:
                 return {"error": f"not a JPEG ({data[:8]!r}, {len(data)} bytes)"}
             tmp = dest.with_suffix(".part")
@@ -199,7 +201,7 @@ def fetch_image(url: str, dest: Path) -> dict[str, Any]:
             if err.code in (404, 410):
                 break
             if err.code == 403:
-                return {"error": FORBIDDEN}
+                return {"error": NOT_GIVEN[0]}
             told = err.headers.get("Retry-After") or ""
             wait = int(told) if told.isdigit() else wait
             last = "refused with HTTP 429" if err.code == 429 else last
@@ -253,6 +255,7 @@ class Collector:
         self.done_keys: set[str] = set()                 # cert (or sale id) of every card in the manifest
         self.failed: dict[str, str] = {}                 # sale id -> why its images are not to be had
         self.refused = 0                                 # cards in a row that the image host turned away
+        self.missing = 0                                 # and that it did not give although it gave others
         self.had: dict[str, str] = {}                    # an image of each host that it gave before
         self.asking = threading.Lock()
         self.taken_keys: set[str] = set()                # keys of taken sales, so a card sold twice is taken once
@@ -303,12 +306,14 @@ class Collector:
         if state.exists():
             self.state = json.loads(state.read_text())
             if "whole" not in self.state:
-                # Earlier versions took a page without an answer for the last one: such queries are asked again
+                # Earlier versions took a page without an answer for the last one: such queries are asked again when
+                # none of the sales can be of their last page. (One that was cut listed none itself)
                 listed = collections.Counter(rec["slice"] for rec in self.records.values())
                 self.state["slices"] = {
                     key: walked for key, walked in self.state["slices"].items()
-                    if listed[key] + PAGE > min(walked["total"], MAX_ROWS)}   # (one that was cut listed none itself)
+                    if listed[key] > (min(walked["total"], MAX_ROWS) - 1) // PAGE * PAGE}
         self.state["whole"] = True
+        self.refused_before = set(self.state.setdefault("refused", []))
         if self.records:
             log(f"resuming: {len(self.records)} sales listed, {len(self.done_keys)} cards complete, "
                 f"{len(self.state['slices'])} queries finished")
@@ -355,8 +360,9 @@ class Collector:
                 self.unanswered += 1
             self.skips["images: " + why.split(" (")[0].split(":")[0]] += 1
             self.refused = self.refused + 1 if "refused" in why else 0
-            if self.refused == 5:
-                log("the image host refused five cards in a row: stopping")
+            self.missing += "not given" in why
+            if self.refused == 5 or self.missing == MAX_MISSING:
+                log(f"the image host refused {'five' if self.refused == 5 else MAX_MISSING} cards in a row: stopping")
                 STOP.set()
 
     def _gives_others(self, host: str) -> bool:
@@ -376,13 +382,16 @@ class Collector:
             return given
 
     def _image(self, url: str, dest: Path) -> dict[str, Any]:
-        """``fetch_image``, but some hosts say 403 for an image that they do not have: that one is gone."""
+        """``fetch_image``. One that is refused while others are given is gone when the next run is refused it too."""
         host = urllib.parse.urlparse(url).netloc
         got = fetch_image(url, dest)
-        if got.get("error") == FORBIDDEN and self._gives_others(host):
+        if got.get("error") in NOT_GIVEN and self._gives_others(host):
             got = fetch_image(url, dest)
-            if got.get("error") == FORBIDDEN:
-                return {"error": "gone (HTTP 403)"}
+            if got.get("error") in NOT_GIVEN:
+                if url in self.refused_before:
+                    return {"error": "gone"}
+                self.state["refused"].append(url)
+                return {"error": "not given"}
         if "error" not in got:
             self.had[host] = url
         return got
@@ -421,7 +430,7 @@ class Collector:
                 self.f_manifest.write(json.dumps(line) + "\n")
                 self.f_manifest.flush()
                 self.done_keys.add(row["key"])
-                self.refused = 0
+                self.refused = self.missing = 0
                 self.by_grade[row["grade"]] += 1
                 self.bytes += front["bytes"] + (back or {}).get("bytes", 0)
         except Exception as err:   # never let one card stop the run

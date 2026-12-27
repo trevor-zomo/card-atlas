@@ -14,10 +14,14 @@ from card_grading import app
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# the NAS: a container that is busy with $JOBS, or none when that says "gone". Once the library was sent, with $LATER
+# the NAS: a container that is busy with $JOBS, or none when that says "gone". Once the library was sent, with $LATER.
+# $BROKEN is what it is asked without an answer
 NAS = '''echo "$*" >> "$CALLS"
+grep -q ^rsync "$CALLS" && JOBS="$LATER"
+[ -n "$BROKEN" ] && [[ "$*" == *"$BROKEN"* ]] && exit 255
 case "$*" in
-  *"docker exec"*) grep -q ^rsync "$CALLS" && JOBS="$LATER"; [ "$JOBS" = gone ] && exit 1; echo "$JOBS" ;;
+  *"docker ps"*) [ "$JOBS" = gone ] || echo 0123456789ab ;;
+  *"docker exec"*) echo "$JOBS" ;;
   *"mktemp -d"*) echo /data/apps/card-grading/.library.Ab12 ;;
   *"ip -4"*) echo 10.0.0.7 ;;
 esac'''
@@ -54,6 +58,14 @@ def test_a_new_version_does_not_end_what_the_app_is_doing(tmp_path, jobs, force,
     assert calls.count("docker compose build") == 1 and "--build" not in calls   # that much can be done meanwhile
     assert ("docker compose up" in calls) == started == (result.returncode == 0), result.stderr
     assert started or "The app is busy (Scan batch 4)" in result.stderr
+
+
+@pytest.mark.parametrize("question", ["docker ps", "docker exec"])
+def test_a_question_that_does_not_get_through_is_no_sign_that_the_app_is_idle(tmp_path, question):
+    result, calls = run("scripts/deploy_nas.sh", tmp_path / "bin", {"ssh": NAS, "curl": "", "sleep": ""},
+                        JOBS="Scan batch 4", BROKEN=question)
+    assert result.returncode == 1 and "docker compose up" not in calls
+    assert "The app is busy (" in result.stderr and "FORCE=1" in result.stderr
 
 
 @pytest.mark.parametrize(("before", "after"), [("Scan batch 4", ""), ("", "Scan batch 4"), ("", "")])

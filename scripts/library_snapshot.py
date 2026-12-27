@@ -96,10 +96,11 @@ def prepare(library, destination):
     for path in target.glob("*.csv"):
         os.utime(path, (int(path.stat().st_mtime),) * 2)
     specimens.registry(target, read_catalogue(target)[1])
-    try:
-        pricedb.ensure_synced(target)
-    except pricedb.PriceDbError as error:   # the app leaves such a file alone as well, and keeps the prices it has
-        print(f"Note: {str(error).replace(str(target), str(library))}")
+    for other in ("sync_guide", "sync_checklist"):   # each list by itself, as the app takes them in
+        try:
+            pricedb.ensure_synced(target, **{other: False})
+        except pricedb.PriceDbError as error:   # the app leaves such a file alone as well, and keeps the prices it has
+            print(f"Note: {str(error).replace(str(target), str(library))}")
     settle(target)
     (target / MANIFEST).write_text(json.dumps(revision(target), sort_keys=True))
     verify(target)

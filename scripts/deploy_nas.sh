@@ -43,7 +43,11 @@ ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- sh -c 'cd /opt/card-grading && docker
 
 # What the app has been asked to do and has not finished, or that it does not say. Nothing when no app runs there.
 running_jobs() {
-  ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- docker exec -i card-grading-backend python -" 2>/dev/null <<'PY' || true
+  local docker="sudo pct exec ${CT_ID} -- docker" container
+  container="$(ssh "$NAS_HOST" "$docker ps -q --filter name=card-grading-backend --filter status=running")" \
+    || { echo "the NAS does not say whether it runs"; return; }
+  [[ -n "$container" ]] || return 0
+  ssh "$NAS_HOST" "$docker exec -i card-grading-backend python -" <<'PY' || echo "it could not be asked"
 import json, os, urllib.request
 token = os.environ.get("CARD_GRADING_APP_TOKEN", "")
 question = urllib.request.Request("http://127.0.0.1:8765/api/jobs", headers={"Authorization": "Bearer " + token})

@@ -8,7 +8,7 @@ Supports:
 
 Saves full-resolution verified JPEGs atomically under:
   <out_dir>/raw/psa<grade>/<lot_id>/front.jpg (and back.jpg when present)
-alongside resumable manifest.jsonl, seen_lots.txt, and status.json.
+alongside resumable manifest.jsonl, seen_lots.txt, refused_images.txt, and status.json.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import requests
 from PIL import Image
 
 USER_AGENT = "card-grading-research/1.0"
+MAX_MISSING = 50  # images in a row that a host refuses while it gives others: there may be gaps in an archive
 # The page of a bot check, which may come with status 200 in place of the one that was asked for
 CHALLENGE_RE = re.compile(r"<title>\s*Just a moment|_cf_chl_opt|captcha-delivery\.com|_Incapsula_Resource", re.I)
 
@@ -173,15 +174,23 @@ class PoliteClient:
         self.delay = max(0.0, delay)
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
-        self.refusals: Counter[tuple[str, bool]] = Counter()  # in a row, by host, of pages and of its images
+        # in a row, by host, of pages and of its images, and whether they were a 403 for an image, which may be gone
+        self.refusals: Counter[tuple[str, bool, bool]] = Counter()
         self.had: dict[str, str] = {}  # an image of each host that it gave before
+        self.refused_before: set[str] = set()  # images that an earlier run was refused while others were given
+        self.refused_now: list[str] = []
+        self.missing: Counter[str] = Counter()  # of these, in a row, by host
         self.unanswered = 0
         self._asking = threading.Lock()
         self._last_html_ts = 0.0
 
     def _go_on(self, host: str, image: bool) -> None:
-        if self.refusals[host, image] >= 5 and not (image and self._gives_others(host)):
+        if self.refusals[host, image, False] >= 5 or (
+            self.refusals[host, image, True] >= 5 and not self._gives_others(host)
+        ):
             raise RuntimeError(f"Aborting: {host} refused 5 requests in a row")
+        if self.missing[host] >= MAX_MISSING:
+            raise RuntimeError(f"Aborting: {host} refused {MAX_MISSING} new images in a row")
 
     def _gives_others(self, host: str) -> bool:
         """Whether a host that refuses an image still gives one that was had from it before."""
@@ -195,7 +204,7 @@ class PoliteClient:
             except requests.RequestException:
                 given = False
             if given:
-                self.had[host], self.refusals[host, True] = known, 0
+                self.had[host], self.refusals[host, True, True] = known, 0
             return given
 
     def _get(self, url: str, attempts: int, pause: float, image: bool = False) -> tuple[requests.Response | None, str]:
@@ -214,7 +223,7 @@ class PoliteClient:
                 page = resp.text if "html" in resp.headers.get("Content-Type", "") else ""
                 problem = "a bot check" if CHALLENGE_RE.search(page) else f"HTTP {resp.status_code}"
                 if problem in ("HTTP 403", "HTTP 429", "a bot check"):
-                    self.refusals[host, image] += 1
+                    self.refusals[host, image, image and problem == "HTTP 403"] += 1
                     self._go_on(host, image)
                     told = resp.headers.get("Retry-After", "")
                     wait = int(told) if told.isdigit() else 3.0 * 2**attempt
@@ -222,7 +231,7 @@ class PoliteClient:
                         time.sleep(wait)
                         break
                 elif resp.status_code < 500:
-                    self.refusals[host, image] = 0
+                    self.refusals[host, image, True] = self.refusals[host, image, False] = 0
                     return resp, ""
             if attempt < attempts - 1:
                 time.sleep(wait)
@@ -247,16 +256,21 @@ class PoliteClient:
         """An image, b"" when the site has none there, or None when it did not answer."""
         host = urllib.parse.urlsplit(url).netloc
         resp, problem = self._get(url, attempts=3, pause=1.0, image=True)
-        if problem == "HTTP 403" and self._gives_others(host):  # some stores say so for an image that they do not have
+        if problem == "HTTP 403" and self._gives_others(host):
             resp, problem = self._get(url, attempts=1, pause=1.0, image=True)
             if problem == "HTTP 403":
-                return b""
+                # Some stores say so for an image that they do not have, others when they are asked too fast:
+                # it is gone when the next run is refused it as well
+                if url in self.refused_before:
+                    return b""
+                self.refused_now.append(url)
+                self.missing[host] += 1
         if resp is None:
             self.unanswered += 1
             return None
         if resp.status_code >= 400:
             return b""
-        self.had[host] = url
+        self.had[host], self.missing[host] = url, 0
         return resp.content
 
 
@@ -589,6 +603,7 @@ class AuctionCollector:
         self.manifest_path = self.out_dir / "manifest.jsonl"
         self.seen_path = self.out_dir / "seen_lots.txt"
         self.status_path = self.out_dir / "status.json"
+        self.refused_path = self.out_dir / "refused_images.txt"
 
         self.client = PoliteClient(delay=args.delay)
         self.seen_lots: set[str] = set()
@@ -603,6 +618,8 @@ class AuctionCollector:
         self._load_resume_state()
 
     def _load_resume_state(self) -> None:
+        if self.refused_path.is_file():
+            self.client.refused_before.update(self.refused_path.read_text().splitlines())
         if self.seen_path.is_file():
             with self.seen_path.open() as f:
                 for line in f:
@@ -799,6 +816,9 @@ class AuctionCollector:
                                     unanswered.add(item["lot_path"])
 
                 self._record_seen([lp for lp in newly_seen if lp not in unanswered])
+                with self.refused_path.open("a") as f:
+                    while self.client.refused_now:
+                        f.write(self.client.refused_now.pop() + "\n")
                 self._write_status(free_gb, label)
                 if blocked:
                     raise blocked
