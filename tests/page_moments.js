@@ -46,6 +46,7 @@ function drawer({page, getElementById: $, lists}) {
     return Object.assign(input, {
       tagName: "INPUT", type: "text", dataset: {field: name}, labels: [], closest: () => input,
       addEventListener(type, action) { if (type === "change") changed = action; },
+      submit() { entered = input.value; changed(); },   // (Enter: the field keeps the keyboard)
       enter(typed) {
         page.document.activeElement = input;
         entered = input.value;
@@ -164,6 +165,16 @@ module.exports = {
       $("retry-edits").onclick();
       await settled();
       check(card.note === "soft corner, crease, stain" && $("unsaved").hidden, "Apply my edits did not save the note");
+      // Enter saves what is in the field, and the typing goes on there. A decision comes in between
+      note.enter("soft corner, crease");
+      note.submit();
+      await settled();
+      card.triage = "submit";
+      renew(card);
+      note.value = "soft corner";
+      note.submit();
+      await settled();
+      check(card.note === "soft corner" && $("unsaved").hidden, "the second of two edits in a row was refused: " + card.note);
       return wrong;
     };
   },
@@ -307,6 +318,42 @@ module.exports = {
     };
   },
 
+  // In a dialog, the second half of a double-click falls on the same step of the next card, which nobody has looked at
+  stepping({page, timers, getElementById: $, settled, run}) {
+    const heard = [], ordinary = page.document.addEventListener;
+    page.document.addEventListener = (type, action) => type === "click" ? heard.push(action) : ordinary(type, action);
+    const button = (inside, text) => inside.children?.includes(text) ? inside :
+      (inside.children || []).reduce((found, child) => found || button(child, text), null);
+    return async () => {
+      const {wrong, check} = wrongs(), sent = [];
+      serve(page, {"/api/": body => body && (sent.push(body), {refused: 409, error: "This card changed."})});
+      for (const name of ["cleanup", "grading", "identity", "inbox", "quick", "center"]) $(name + "-dialog").open = true;
+      const steps = {
+        "Skip for now": () => run('changeCleanup({version: "1"}, "skip")'),
+        "a change of the grading plan": () => run('gradingRequest("plan")'),
+        "Review later": () => run('idReview.data = {card_id: "demo-0005", version: "1"}; identityDecision("later")'),
+        "a step of the inbox": () => run('saveFlow(reviewFlow, () => api("/api/review", {}), () => "")'),
+        "Mark match": () => run(`Object.assign(quick, {page: "card", ready: true, index: 0,
+          data: {items: [{card_id: "demo-0004"}]}}); quickChoose("confirm")`),
+        "Apply": () => button($("center-content"), "Apply").onclick(),
+      };
+      run(`drawRun({id: "1", label: "Review", created: "2026-12-01T10:00:00", pending: 1,
+        changes: [{card_id: "demo-0001", state: "pending", player: "NOLAN RYAN", old: 7, new: 8}]})`);
+      for (const [name, step] of Object.entries(steps)) {
+        sent.length = 0;
+        for (const action of heard) action({target: $("nothing"), detail: 2, pointerType: "mouse", timeStamp: 0,
+          clientX: 0, clientY: 0, stopPropagation() {}, preventDefault() {}});
+        const over = timers.at(-1);
+        await step();
+        check(!sent.length, "the second half of a double-click was taken for " + name);
+        over();
+        await step();
+        check(sent.length === 1, name + " did nothing after a double-click");
+      }
+      return wrong;
+    };
+  },
+
   // A button is held down while the library is read again, an edit is answered and a job goes on
   pressing({page, state, getElementById: $, lists, timers, settled, run}) {
     const {value} = drawer({page, getElementById: $, lists}), heard = {}, ordinary = page.document.addEventListener;
@@ -394,6 +441,8 @@ module.exports = {
     const library = hold(), waits = [], sent = [], later = page.setTimeout, list = $("resolution"), chosen = [];
     list.addEventListener = (type, action) => { if (type === "change") chosen.push(action); };
     page.setTimeout = (action, delay) => { waits.push([delay, action]); return later(action); };
+    page.localStorage.setItem("cards.folder", "/scans/box02");
+    page.localStorage.setItem("cards.backupto", "/Volumes/Backup");
     serve(page, {"/api/state": async () => { await library.until; },
       "/api/capture/check": () => ({items: []}), "/api/upload": body => { sent.push(body); return {number: 1}; }});
     Object.assign(page, {crypto: require("crypto").webcrypto, URL: {createObjectURL: () => "blob:1", revokeObjectURL() {}},
@@ -402,7 +451,9 @@ module.exports = {
       const {wrong, check} = wrongs();
       const notice = () => $("connection-notice").hidden ? "" : $("connection-status").textContent;
       for (const [delay, action] of waits) if (delay === 400) action();
-      check(notice() === "Opening your library…", "the page did not say what it waits for: " + notice());
+      check(notice() === "Opening your library…" && $("reconnect").hidden, "the page did not say what it waits for: " + notice());
+      check($("folder").value === "/scans/box02" && $("backupto").value === "/Volumes/Backup", "the folders of last time are not there");
+      $("folder").value = $("backupto").value = "/scans/box03";
       run('setPhotos([{front: {name: "card.jpg", size: 9, type: "image/jpeg"}}])');
       list.value = "600";
       for (const action of chosen) action();
@@ -410,8 +461,41 @@ module.exports = {
       await settled();
       check(notice() === "", "the notice stayed: " + notice());
       check(list.value === "600", "the resolution that was chosen meanwhile was set back to " + list.value);
+      check($("folder").value === "/scans/box03" && $("backupto").value === "/scans/box03", "a folder that was typed meanwhile was set back");
       const refused = await run('uploadPhotos("box02")').then(() => "", error => error.message);
       check(sent.length === 1 && sent[0].library_key === state.home.source.key, "the photos were not added: " + refused);
+      return wrong;
+    };
+  },
+
+  // The same, and in the end the library cannot be read
+  refused({page, getElementById: $, settled}) {
+    const library = hold(), waits = [], later = page.setTimeout;
+    page.setTimeout = (action, delay) => { waits.push([delay, action]); return later(action); };
+    serve(page, {"/api/state": async () => { await library.until; return {refused: 503, error: "The library is locked."}; }});
+    return async () => {
+      const {wrong, check} = wrongs();
+      for (const [delay, action] of waits) if (delay === 400) action();
+      library.release();
+      await settled();
+      const said = $("connection-notice").hidden ? "" : $("connection-status").textContent;
+      check(said.startsWith("Can’t reach your library") && !$("reconnect").hidden, "the page went on waiting: " + said);
+      return wrong;
+    };
+  },
+
+  // What is said of cards that were marked together while some are at PSA, and of a grader that has been tested
+  telling({page, state, getElementById: $, run}) {
+    return async () => {
+      const {wrong, check} = wrongs();
+      serve(page, {"/api/triage": () => ({changed: 1, at_psa: 2})});
+      await run('bulkTriage(["demo-0001", "demo-0002", "demo-0003"], "submit")');
+      check($("toast").textContent.startsWith("1 card updated") && $("toast").textContent.endsWith("2 already at PSA"),
+        "two cards were left out without a word: " + $("toast").textContent);
+      state.grader = {reachable: true, best_val_mae: 0.274};
+      await run("refresh()");
+      run('renderModelStatus("grader", "AI grader")');
+      check($("grader-info-text").textContent.startsWith("off by 0.27 of a grade"), "the grader: " + $("grader-info-text").textContent);
       return wrong;
     };
   },

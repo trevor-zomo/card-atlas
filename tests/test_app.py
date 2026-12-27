@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import signal
@@ -183,6 +184,19 @@ def test_a_failed_job_says_why(server, tmp_path):
     assert call(server + "/api/import", {"batch": "box02", "folder": str(tmp_path / "missing")})[0] == 400
 
 
+def test_a_job_that_finds_the_catalogue_unusable_repeats_what_it_says(library):
+    api = app.CardApp(library, url=NO_READER)
+
+    def work(job):
+        (library / "cards.csv").write_text("no,cards\n1,2\n")
+        app.read_catalogue(library)
+
+    api.start("Assess", work)
+    job = api.jobs["work"]
+    wait_until(lambda: job.state != "running")
+    assert job.state == "failed" and job.message.startswith(str(library / "cards.csv")) and not job.log
+
+
 def test_legacy_train_endpoint_is_removed(server):
     status, state = call(server + "/api/state")
     assert status == 200
@@ -297,7 +311,7 @@ def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve
         assert call(server + "/api/card/box01-0002", {"own_grade": "8"})[0] == 200
         (event,) = [item for item in call(server + "/api/activity")[1]["items"] if item["kind"] == "notice"]
         assert event["title"] == "Rebuilt the damaged card database" and event["count"] == 3
-        assert not event["can_undo"]
+        assert not event["can_undo"] and event["status"] == "Old file kept"
         columns, rows = app.read_catalogue(library)
         assert [row.pop("own_grade") for row in rows] == ["", "8", ""]
         assert [{key: row[key] for key in before[0]} for row in rows] == before[1]
@@ -307,6 +321,15 @@ def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve
         damage(library / "cards.db")
         assert call(server + "/api/card/box01-0003", {"own_grade": "7"})[0] == 200
     assert [row["own_grade"] for row in app.read_catalogue(library)[1]] == ["", "8", "7"]
+
+
+def test_a_library_that_cannot_be_read_ends_the_app_with_a_sentence(library):
+    damage(library / "cards.db")
+    (library / "cards.csv").write_text("no,cards\n1,2\n")
+    with pytest.raises(SystemExit) as ended:
+        app.main(["--library", str(library), "--port", "0", "--no_browser"])
+    said = str(ended.value)
+    assert said.startswith(str(library / "cards.db")) and said.endswith("Restore the library from a backup")
 
 
 def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(library, monkeypatch):
@@ -1154,8 +1177,11 @@ def test_failed_scans_list_retry_and_delete(server, library):
     extra.mkdir(parents=True)
     make_card((40, 120, 160)).save(extra / "page_0001.tif", dpi=(300, 300))
 
-    status, listed = call(server + "/api/failed_scans")
-    assert status == 200 and {item["name"] for item in listed} == {kept.name, extra.name}
+    for newer, older in ((extra, kept), (kept, extra)):
+        for folder, day in ((older, 1), (newer, 2)):
+            os.utime(folder, (day * 86400,) * 2)
+        status, listed = call(server + "/api/failed_scans")
+        assert status == 200 and [item["name"] for item in listed] == [newer.name, older.name]
     assert call(server + "/api/failed_scans/delete", {"name": "../images"})[0] == 400
 
     status, deleted = call(server + "/api/failed_scans/delete", {"name": extra.name})
@@ -2253,6 +2279,9 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     assert (cedeno["long_grade"], cedeno["long_gain"], cedeno["long_shot"]) == ("9", "1467.62", True)
     assert cedeno["grading_note"] == "the guide has no PSA 8 price, the grade a card of before 1980 is judged by"
     assert [rung["mark"] for rung in cedeno["ladder"]] == ["", "", "", "", "long", ""]
+    rows[1]["value"] = "0"   # given by its owner, whatever the guide says
+    app.write_catalogue(library, columns, rows)
+    assert call(server + "/api/state")[1]["cards"][1]["worth"] == ""
     assert (unsure["unread"], unsure["needs_look"], unsure["corners_seen"]) == (False, True, "")
     assert call(server + "/api/card/box01-0003", {"note": "x"})[1]["needs_look"]      # a changed card is sent whole
 

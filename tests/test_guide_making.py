@@ -108,7 +108,7 @@ def test_a_card_that_waits_for_a_decision_does_not_make_the_library_wait(library
     assert api.state()["home"]["cleanup"]["current"]["clue"] == ROSE
 
 
-def test_lists_that_come_in_are_not_a_change_on_another_screen(library, slow):
+def test_lists_that_come_in_are_not_a_change_on_another_screen(library, slow, monkeypatch):
     api, (go_on, _) = library, slow
     app.write_catalogue(api.library, [], [
         CONFLICT | dict(card_id="box-0001", front_file="a.jpg", back_file="b.jpg", read_front="CINCINNATI REDS"),
@@ -125,9 +125,16 @@ def test_lists_that_come_in_are_not_a_change_on_another_screen(library, slow):
                            library_key=first["source"]["key"]))
     # and what was put off stays put off while the lists are made again
     go_on.clear()
-    after = app.CardApp(api.library).state()
+    api = app.CardApp(api.library)
+    after = api.state()
     assert after["guide_version"] == ""
     assert [item["later"] for item in after["home"]["inbox"]["items"]] == [False, True]
+    # nor does a step that is taken meanwhile wait for them
+    monkeypatch.setattr(api, "guide", lambda: pytest.fail("waits for the lists"))
+    assert cleanup.update(api, dict(action="skip", version=after["home"]["cleanup"]["version"]))["cleanup"]["skipped"]
+    put_off = after["home"]["inbox"]["items"][1]
+    inbox.update(api, dict(action="resume", card_id=put_off["card_id"], version=put_off["version"],
+                           library_key=first["source"]["key"]))
 
 
 @pytest.mark.parametrize("apart_from", [1, 10**9])

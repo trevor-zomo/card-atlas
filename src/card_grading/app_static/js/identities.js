@@ -151,7 +151,6 @@ async function showIdentity(preferred = "") {
       centerText(left ? "Your decisions are saved. Choose another list to continue." : "Every card in the library has an identity."),
       left ? centerButton(later ? "Review set-aside cards" : "Show remaining cards", action, "primary")
         : centerButton("Done", () => identityDialog.close(), "primary")));
-    holdFocus(identityDialog);
     return;
   }
   const card = centerCards().get(item.card_id);
@@ -162,7 +161,6 @@ async function showIdentity(preferred = "") {
   next.disabled = index === items.length - 1;
   nav.replaceChildren(prev, h("span", {}, (index + 1) + " of " + items.length), next);
   host.replaceChildren(centerText("Loading " + item.card_id + "…"));
-  holdFocus(identityDialog);
   try {
     const data = await api("/api/identities?card_id=" + encodeURIComponent(item.card_id));
     if (serial !== idReview.serial || !identityDialog.open) return;

@@ -172,11 +172,18 @@ async function checkLibraryChanges(expectedLibrary) {
   await openQuick(state.home.loads[0].id);
   click("#quick-dialog","Up to 25");
   await until(() => quick.ready, "Quick Review did not open again");
+  const answered = window.fetch;
+  window.fetch = () => new Promise((_, lost) => setTimeout(() => lost(new TypeError("No answer")), 300));
+  press("#quick-actions","Mark match");
+  await until(() => !quick.busy && $("quick-note").innerText.includes("Reload"), "A mark without an answer went unnoticed");
+  window.fetch = answered;
+  check(quickDialog.contains(document.activeElement), "Quick Review lost the keyboard when there was no answer");
   press("#quick-actions","Mark match");
   await until(() => quick.page === "summary" && !quick.busy, "Could not mark the match again");
   check(quickDialog.contains(document.activeElement), "Quick Review lost the keyboard after a decision");
-  click("#quick-actions","Back to scans");
+  press("#quick-actions","Back to scans");
   await until(() => quick.ready, "Could not go back to the scans");
+  check(quickDialog.contains(document.activeElement), "Quick Review lost the keyboard on the way back");
   click("#quick-body","Clear mark");
   await until(() => !quick.busy && quick.ready && !quickMarked().length, "Could not clear the mark again");
   $("quick-close").click();
@@ -198,18 +205,24 @@ async function checkLibraryChanges(expectedLibrary) {
   $("identity-close").click();
   check(versions() === original, "Marks and cards for later changed the inventory");
 
-  // The strip of a running job is drawn anew every second
-  const idle = lanes.scan;
+  // The strip of the running jobs is drawn anew every second
+  const idle = lanes;
   const running = done => {
-    lanes.scan = {lane:"scan",number:0,kind:"scan",name:"Scan",state:"running",step:"scan",cancellable:true,done,total:0,log:[],message:""};
+    const job = {state:"running",cancellable:true,done,total:0,log:[],message:""};
+    lanes = {scan:{...job,lane:"scan",number:0,kind:"scan",name:"Scan",step:"scan"},
+      work:{...job,lane:"work",number:1,kind:"backup",name:"Backup",step:"",log:["Copied " + done]}};
     renderActivity();
-    return [...document.querySelectorAll("#activity button")].find(b => b.textContent === "Stop");
+    return [...document.querySelectorAll("#activity .lane button")].filter(b => b.textContent === "Stop");
   };
-  const stop = running(1);
-  stop.focus();
-  running(2);
-  check(document.activeElement === stop && $("activity").textContent.includes("2 cards"), "Stop lost the keyboard");
-  lanes.scan = idle;
+  for (const lane of [0,1]) {
+    const stop = running(1)[lane];
+    stop.focus();
+    const both = running(2);
+    check(document.activeElement === stop && both.length === 2 && both[lane] === stop, "Stop lost the keyboard");
+    const said = [...$("activity").children].map(row => row.innerText);
+    check(said[0].includes("2 cards") && said[1].includes("Copied 2"), "The strip shows the wrong jobs: " + said.join(" | "));
+  }
+  lanes = idle;
   renderActivity();
 
   // A second client writes directly to the server. Only the normal idle poll can update this page.

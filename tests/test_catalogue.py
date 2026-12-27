@@ -492,6 +492,23 @@ def test_saves_go_on_in_the_file_while_the_database_is_busy(tmp_path: Path, monk
             assert capture.read_catalogue(csv_path)[1] == rows
     assert catalogue.get_card(tmp_path, "box01-0002")["ai_grade"] == "5"
 
+    with monkeypatch.context() as patch:
+        patch.setattr(catalogue, "_replace_db_contents", locked)
+        for grade in ("4", "3"):             # nor do two in a row need a look at the file in between
+            rows[1]["ai_grade"] = grade
+            capture.write_catalogue(csv_path, cols, rows)
+        # an edit from outside is what the next save goes on from
+        csv_path.write_text(csv_path.read_text().replace("Nolan Ryan", "Nolan Ryan Jr"))
+        columns, current = capture.read_catalogue(csv_path)
+        current[1]["ai_grade"] = "2"
+        capture.write_catalogue(csv_path, columns, current)
+        # and one that nobody has read is not written over
+        csv_path.write_text(csv_path.read_text().replace("Nolan Ryan Jr", "Lynn Nolan Ryan"))
+        with pytest.raises(catalogue.CatalogueChanged):
+            capture.write_catalogue(csv_path, columns, current)
+    first, second = capture.read_catalogue(csv_path)[1]
+    assert (first["player"], second["ai_grade"]) == ("Lynn Nolan Ryan", "2")
+
 
 def _files(folder: Path) -> dict[str, bytes]:
     return {str(path.relative_to(folder)): path.read_bytes() for path in folder.rglob("*") if path.is_file()}

@@ -213,9 +213,16 @@ def test_a_card_whose_images_were_not_answered_is_fetched_by_the_next_run(sales,
     first = sales(lambda kind, number: answer if kind == where else None)
     assert first.cards == 0 and "run again to carry on" in first.said
     assert ("refused five cards in a row" in first.said) == (answer not in (503,))
+    assert (600 in first.waits) == (where != "item" and answer in (429, 503))   # (as the host had asked)
     second = sales()
     assert (second.cards, second.backs) == (6, 6)
     assert "every query was walked to its end" in second.said
+
+
+def test_cards_that_are_refused_now_and_then_do_not_end_the_run(sales):
+    first = sales(lambda kind, number: 429 if kind == "front" and number % 4 else None, cards=12, workers=1)
+    assert first.cards == 3 and "refused five cards in a row" not in first.said
+    assert sales(cards=12).cards == 12
 
 
 def test_only_what_is_final_is_never_asked_for_again(sales, tmp_path):
@@ -286,6 +293,17 @@ def test_a_query_that_was_cut_is_done_when_all_of_its_parts_are(sales):
     second = sales(lambda kind, page: trouble(kind, page, ()))
     assert second.cards == 6 and "every query was walked to its end" in second.said
     assert ((1953, 1953), 0) in first.asked and ((1953, 1953), 0) not in second.asked
+
+
+def test_a_stretch_with_too_many_sales_is_cut_until_every_year_was_asked_for(sales):
+    def trouble(kind, page):
+        return 1001 if isinstance(kind, tuple) and kind[0] != kind[1] >= 1860 else None
+
+    first = sales(trouble)
+    years = {kind[0] for kind, _ in first.asked if isinstance(kind, tuple) and kind[0] == kind[1]}
+    assert years == {*range(1860, 2031)}
+    assert first.cards == 6 and "every query was walked to its end" in first.said
+    assert sales(lambda *_: pytest.fail("asked again")).cards == 6
 
 
 @pytest.mark.parametrize("status", [403, 429])

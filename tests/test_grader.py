@@ -1,4 +1,5 @@
 import base64
+import http.client
 import io
 import json
 import threading
@@ -181,6 +182,18 @@ def test_grader_client_transport_downscaling_and_errors(tmp_path):
 
     with pytest.raises(grader.GraderError):
         grader.grade_card_images(tmp_path / "missing.jpg", url=url)
+
+
+def test_an_answer_that_breaks_off_is_a_problem_of_the_grader(tmp_path, monkeypatch):
+    class Answer(io.BytesIO):
+        def read(self, *_):
+            raise http.client.IncompleteRead(b'{"grade": 8')
+
+    _make_scan(tmp_path / "front.jpg")
+    monkeypatch.setattr(grader.urllib.request, "urlopen", lambda *_, **__: Answer())
+    with pytest.raises(grader.GraderError, match="Could not reach AI grader"):
+        grader.grade_card_images(tmp_path / "front.jpg")
+    assert grader.check_grader()[0] is False
 
 
 def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):

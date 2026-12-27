@@ -222,8 +222,7 @@ def test_refinement_requires_matching_stock_behind_both_clip_ends():
     assert refine(paper, edges(paper))[1] == [0, 0, 0, 0]
 
 
-@pytest.mark.parametrize("announced", [True, False])
-def test_a_photo_that_was_cut_off_on_the_way_is_not_kept(tmp_path, monkeypatch, announced):
+def test_a_photo_that_was_cut_off_on_the_way_is_not_kept(tmp_path, monkeypatch):
     import fetch_cc
     from PIL import Image
 
@@ -232,8 +231,6 @@ def test_a_photo_that_was_cut_off_on_the_way_is_not_kept(tmp_path, monkeypatch, 
     whole = photo.getvalue()
 
     class Answer(io.BytesIO):
-        headers = {"Content-Length": str(len(whole))} if announced else {}
-
         def geturl(self):
             return "https://arweave.net/a"
 
@@ -243,7 +240,8 @@ def test_a_photo_that_was_cut_off_on_the_way_is_not_kept(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(fetch_cc, "CACHE", tmp_path)
     monkeypatch.setattr(fetch_cc.time, "sleep", lambda seconds: None)
-    assert download(whole[:len(whole) // 2]) != "ok"
-    assert not list(tmp_path.iterdir())   # so that the next run asks for it again
+    for left in (len(whole) // 2, len(whole) - 100):
+        assert download(whole[:left]) != "ok"
+        assert not list(tmp_path.iterdir())   # so that the next run asks for it again
     assert download(whole) == "ok"
     assert [path.read_bytes() for path in tmp_path.iterdir()] == [whole]

@@ -144,7 +144,8 @@ def test_reference_images_require_direct_copy_decision_and_current_pair(tmp_path
     def refs(**options):
         return list(Reader()._printed_copies([original, peer | options], original, "hash"))
 
-    assert refs(duplicate="copy")[0][0] == peer["card_id"]
+    for sides in ("checked", "by hand"):
+        assert refs(duplicate="copy", sides=sides)[0][0] == peer["card_id"]
     for changes in ({"duplicate": "rescan"}, {"card_number": "51"}, {"status": "review"}, {"sides": ""},
                     {"front_file": "images/../unavailable.png"}):
         assert not refs(**({"duplicate": "copy"} | changes))

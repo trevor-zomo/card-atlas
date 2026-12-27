@@ -1,5 +1,6 @@
 import base64
 import csv
+import io
 import os
 import struct
 import threading
@@ -109,6 +110,16 @@ def test_names_that_say_their_side_tell_which_side_is_missing():
     assert paired(["page 1 back in town.jpg", "page 2.jpg"]) == [("page 1 back in town.jpg", "page 2.jpg")]
 
 
+def test_a_side_that_is_missing_by_its_name_is_not_a_page_that_the_feeder_lost(tmp_path):
+    folder, library = tmp_path / "scans", tmp_path / "library"
+    # (the third lay the other way up, as every card does from a lost page on)
+    for number, name in enumerate(("front1", "front2", "back3", "front3", "back1")):
+        save(photo_card(number) if name in ("front1", "front2", "back3") else print_card(), folder / f"{name}.png")
+    rows = capture.import_folder(folder, library, "named")
+    assert [(bool(row["back_file"]), row["status"], row["note"]) for row in rows] == [
+        (True, "ok", ""), (False, "needs_review", "no back image"), (True, "ok", "")]
+
+
 def test_names_that_count_the_pages_go_in_their_order_and_are_never_two_fronts():
     files = ["scan_1_front.jpg", "scan_2_back.jpg", "scan_3_front.jpg", "scan_4_back.jpg"]
     assert paired(files) == [(files[0], files[1]), (files[2], files[3])]
@@ -193,6 +204,23 @@ def test_what_a_photo_says_of_its_print_does_not_say_how_large_the_card_is(tmp_p
     assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
     with Image.open(library / row["front_file"]) as front:
         assert front.size == pytest.approx((1700, 2380), abs=16)
+
+
+def test_photos_that_are_sent_from_a_phone_are_cropped_to_their_cards(tmp_path, monkeypatch):
+    from card_grading import app
+
+    api = app.CardApp(tmp_path)
+    monkeypatch.setattr(api, "start", lambda name, work, **kw: work(app.Job(name, **kw)))
+    monkeypatch.setattr(api, "_go_on", lambda: None)
+    data = io.BytesIO()                                     # (no note of a camera: only that it is 14 inches wide)
+    on_table(make_card((200, 40, 40), size=(1700, 2380)), (2800, 4200), (500, 900)).save(data, "JPEG", dpi=(200, 200))
+    side = base64.b64encode(data.getvalue()).decode()
+    api.upload_cards({"cards": [{"front": side, "back": side}], "batch": "phone"})
+    (row,) = app.read_catalogue(tmp_path)[1]
+    assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
+    for file in (row["front_file"], row["back_file"]):
+        with Image.open(tmp_path / file) as image:
+            assert image.size == pytest.approx((1700, 2380), abs=16)
 
 
 @pytest.mark.parametrize("orientation, held", [(3, 180), (6, 90), (8, 270)])
@@ -765,7 +793,7 @@ def test_two_fronts_that_differ_as_a_front_and_a_back_do_are_no_card():
     assert capture._mispaired_from(load) == 2
 
 
-def test_two_pages_that_are_missing_hold_the_load(tmp_path):
+def test_two_pages_that_are_missing_hold_the_load(tmp_path, monkeypatch):
     from card_grading import app, capture_quality
 
     folder, library = tmp_path / "pages", tmp_path / "library"
@@ -777,11 +805,17 @@ def test_two_pages_that_are_missing_hold_the_load(tmp_path):
     assert len(rows) == 7 and {row["status"] for row in rows} == {"needs_review"}
     assert all("a page of this feeder load is missing" in row["note"] for row in rows)
 
-    # the same is said before the cards of a folder on another computer are added
+    # the same is said before the cards of a folder on another computer are added, and of the cards themselves
     encoded = [base64.b64encode(capture_quality.jpeg(page, dpi=(300, 300))).decode() for page in pages]
     cards = [{"front": front, "back": back} for front, back in zip(encoded[::2], encoded[1::2], strict=True)]
-    checked = capture_quality.check(app.CardApp(library), {"cards": cards, "scan_pairing": "alternating"})
+    api = app.CardApp(library)
+    checked = capture_quality.check(api, {"cards": cards, "scan_pairing": "alternating"})
     assert all(any(w["code"] == "pair" for w in item["issues"]) for item in checked["items"])
+    monkeypatch.setattr(api, "start", lambda name, work, **kw: work(app.Job(name, **kw)))
+    monkeypatch.setattr(api, "_go_on", lambda: None)
+    api.upload_cards({"cards": cards, "scan_pairing": "alternating", "batch": "sent"}, scan_folder=True)
+    sent = [row for row in app.read_catalogue(library)[1] if row["batch"] == "sent"]
+    assert len(sent) == 7 and all(capture_quality.pair_flagged(row) for row in sent)
 
 
 def test_remote_folder_checks_odd_sequences_before_and_after_queuing(tmp_path, monkeypatch):

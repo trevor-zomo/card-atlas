@@ -14,6 +14,7 @@ from card_grading import (
     grading_plan,
     prices,
     specimens,
+    storage,
 )
 
 CLEAR = dict.fromkeys(grading_plan.CHECKS, "ok")
@@ -124,6 +125,23 @@ def test_budget_proposal_queue_and_undo_include_exact_postage_and_preserve_previ
     restored = act(api)
     assert restored["plan"] == draft["plan"]
     assert [e["card_id"] for e in restored["items"] if e["queued"]] == ["d"]
+
+
+def test_a_drafted_card_that_was_pulled_and_put_back_before_is_to_be_pulled_again(api):
+    def pull():
+        return next(p for p in api.state()["home"]["storage"]["pulls"] if p["card_id"] == "a")
+
+    api.set_triage({"card_ids": ["a"], "triage": "submit"})
+    for action in ("pull", "return"):
+        version = next(card["edit_version"] for card in api.state()["cards"] if card["card_id"] == "a")
+        storage.mark(api, dict(card_id="a", card_ids=["a"], _versions={"a": version}, action=action,
+                               kinds=pull()["kinds"], version=pull()["version"],
+                               library_key=dashboard.source(api.library)["key"]))
+    assert pull()["state"] == "returned"
+    api.set_triage({"card_ids": ["a"], "triage": ""})
+    view = act(api, inspect(api, act(api)), "costs", budget=100000, shipping=0, insurance=0)
+    act(api, act(api, view, "propose", card_ids=["a"]), "queue", confirmed=True, card_ids=["a"])
+    assert pull()["state"] == "waiting"
 
 
 def test_a_queued_draft_comes_back_whatever_was_changed_on_the_desk_since(api):

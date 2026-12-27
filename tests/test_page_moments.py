@@ -22,7 +22,8 @@ def sample(tmp_path_factory):
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: the page's scripts cannot be run")
 @pytest.mark.parametrize("moment", [
-    "delete", "typing", "undo", "leaving", "gone", "keys", "twice", "pressing", "broken", "opening", "copying"])
+    "delete", "typing", "undo", "leaving", "gone", "keys", "twice", "stepping", "pressing", "broken", "opening",
+    "refused", "telling", "copying"])
 def test_the_page_when_two_things_happen_at_once(sample, moment):
     done = subprocess.run(
         [NODE, ROOT / "tests/page_harness.js", ROOT / "src/card_grading/app_static", sample, "--moment", moment],

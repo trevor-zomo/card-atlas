@@ -51,7 +51,7 @@ def run(script, folder, stand_ins, *arguments, **variables):
 def test_a_new_version_does_not_end_what_the_app_is_doing(tmp_path, jobs, force, started):
     result, calls = run("scripts/deploy_nas.sh", tmp_path / "bin", {"ssh": NAS, "curl": "", "sleep": ""},
                         JOBS=jobs, FORCE=force)
-    assert "docker compose build" in calls   # that much can be done meanwhile
+    assert calls.count("docker compose build") == 1 and "--build" not in calls   # that much can be done meanwhile
     assert ("docker compose up" in calls) == started == (result.returncode == 0), result.stderr
     assert started or "The app is busy (Scan batch 4)" in result.stderr
 

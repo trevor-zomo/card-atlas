@@ -553,7 +553,7 @@ def undo(app, options: dict) -> dict:
 
         with media(library, saved["images"]):
             _restore(library, saved["originals"])
-            update = (columns, rows) if saved["originals"] or any(c["values"] for c in cards.values()) else None
+            update = (columns, rows) if any(c["values"] for c in cards.values()) else None
             catalogue.commit_review(library, save, update)
         if saved["images"]:
             with app._thumbnails_lock:

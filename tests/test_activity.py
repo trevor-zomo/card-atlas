@@ -172,6 +172,16 @@ def test_an_ai_grade_that_came_by_itself_does_not_stop_undo(library):
     assert after[A] == before[A] and (after[B]["same_as"], after[B]["duplicate"]) == (A, "rescan")
 
 
+def test_the_ai_grade_of_a_turned_picture_goes_with_it_when_no_measurement_changed(library):
+    api = library
+    api.rotate_card(C, "front", 90)   # (measured now: the next turn measures the same)
+    before = read(api)
+    api.rotate_card(C, "front", 90)
+    graded_by_itself(api, C)
+    undo(api, latest(api))
+    assert read(api) == before
+
+
 def test_an_ai_estimate_and_the_entries_of_earlier_versions_can_be_undone(library, monkeypatch):
     api = library
     graded_by_itself(api, A)
@@ -401,6 +411,11 @@ def test_what_was_decided_on_a_later_scan_goes_on_with_the_card(library):
     decided = {"own_grade": "9", "value": "50.00", "triage": "submit", "kept_apart": "yes", "storage_box": "Keepers",
                "storage_row": "1", "storage_slot": "3"}
     assert after[A].items() >= decided.items() and not decided.keys() & after[B].keys()
+    cards = activity.detail(api.library, latest(api)["id"])["cards"]
+    shown = {change["field"] for card in cards for change in card["changes"]}
+    assert shown > {*decided, "duplicate"}
+    # (a note that the app makes for itself)
+    assert "rescan_moved" not in shown and not any("rescan_moved" in card for card in api.state()["cards"])
     undo(api, latest(api))
     assert read(api) == before
     # what the card has already stays
