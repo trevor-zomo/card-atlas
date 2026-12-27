@@ -95,6 +95,14 @@ def test_a_second_pass_that_was_cut_and_tilted_differently_is_lined_up_all_the_s
     assert defect_evidence.artwork_turns(first, Image.new("RGB", first.size, (150, 40, 40))) is None
 
 
+def test_what_only_the_limit_has_seen_is_nothing_to_look_at_in_the_picture():
+    # The limit of a photo's back is taken at another scale than its picture, in which a corner can be out of sight
+    limits = [{"metric": metric, "side": "back", "location": place}
+              for metric, place in (("wear", "top-left"), ("edge", "left"))]
+    view = {"side": "back", "defects": {"corner_analysis": {}, "corners": {}, "edges": {}, "limiters": limits}}
+    assert defect_evidence.assess(view, [], 0)["review"] == []
+
+
 def test_bad_or_mixed_repeats_never_supply_a_confident_match():
     original = scan(radius=20)
     repeat = scan(radius=20, variant=1)

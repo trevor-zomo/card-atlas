@@ -96,6 +96,13 @@ def test_an_unread_rescan_is_held_again_when_its_original_has_a_different_identi
     assert not duplicates.mark_same_codes(rows)
 
 
+@pytest.mark.parametrize("changed", ["x", "5", '["box01-0001"]'])
+def test_a_note_of_what_moved_that_somebody_changed_in_the_file_is_dropped(changed):
+    rows = [{"card_id": "box01-0001", "own_grade": "9"}, {"card_id": "box01-0002", duplicates.MOVED_COLUMN: changed}]
+    duplicates.take_back(rows)
+    assert rows == [{"card_id": "box01-0001", "own_grade": "9"}, {"card_id": "box01-0002", duplicates.MOVED_COLUMN: ""}]
+
+
 def test_the_scan_is_kept_before_an_image_is_turned(tmp_path):
     library = tmp_path / "library"
     add_cards(tmp_path, library, "one", [picture_card(1)])

@@ -606,6 +606,14 @@ module.exports = {
       check(decided(), "a library that was asked for before the decision was saved took it back afterwards");
       await arrive();
       check(decided() && card.triage === "submit", "the decision is not there in the end");
+      // (once it is saved, what is decided on another device shows here again)
+      for (const [elsewhere, shown] of [["", false], ["submit", true]]) {
+        card.triage = elsewhere;
+        renew(card);
+        run("refresh()");
+        await arrive();
+        check(decided() === shown, "a decision that was saved long ago covers what came from another device");
+      }
       // one that is refused goes back to what was there, and not only on the page as it was then
       atPsa = true;
       decision.again();
