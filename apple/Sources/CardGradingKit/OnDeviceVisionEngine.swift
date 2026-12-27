@@ -138,8 +138,23 @@ public enum OnDeviceVisionError: Error, LocalizedError, Sendable {
 
 // MARK: - On-Device Neural Engine Vision Engine
 
+/// A thread of its own for whatever reads text with Vision.
+///
+/// Vision waits there for work that needs one of the few threads which Swift shares among all tasks. Called on those
+/// themselves, it stops the app for good as soon as every one of them waits like that.
+@globalActor
+public actor VisionActor {
+    public static let shared = VisionActor()
+    private let thread = DispatchSerialQueue(label: "CardAtlas.Vision", qos: .userInitiated)
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
+}
+
 /// Offline Apple Vision + Neural Engine card matcher and OCR engine for iOS and macOS.
 public actor OnDeviceVisionEngine {
+    private let thread = DispatchSerialQueue(label: "CardAtlas.VisionEngine", qos: .userInitiated)
+    /// Not one of the threads that all tasks share, for the reason that ``VisionActor`` gives.
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
+
     private struct ArchivedRecord: Codable {
         var frontFile: String
         var observationData: Data

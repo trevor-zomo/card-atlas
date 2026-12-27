@@ -102,6 +102,7 @@ struct OnDeviceCardReaderTests {
     // MARK: - Orientation Detection (Real Apple Vision OCR)
 
     @Test("Detects exact clockwise fix rotation across 0, 90, 180, and 270 degree scans via Apple Vision")
+    @VisionActor
     func detectsAllFourOrientations() {
         let lines = ["1975 TOPPS", "320 PETE ROSE", "CINCINNATI REDS", "OUTFIELD", "BATTING RECORD"]
         for storedCW in [0, 90, 180, 270] {
@@ -114,6 +115,23 @@ struct OnDeviceCardReaderTests {
             #expect(joined.contains("PETE ROSE"))
             #expect(joined.contains("320"))
         }
+    }
+
+    @Test("More cards can be read at once than there are processors")
+    func readsManyCardsAtOnce() async {
+        let png = Self.makeRenderedCardPNG(lines: ["1975 TOPPS", "320 PETE ROSE", "CINCINNATI REDS"], storedRotatedCW: 0)
+        let many = ProcessInfo.processInfo.activeProcessorCount + 1
+        let read = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<many {
+                group.addTask {
+                    let reading = await OnDeviceCardReader.readCard(frontData: png, backData: nil, matcher: nil, visionEngine: nil,
+                                                                    cards: [], ownedSets: [], deviceName: "Test")
+                    return reading.year == "1975" && reading.brand.uppercased() == "TOPPS"
+                }
+            }
+            return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
+        }
+        #expect(read == many)
     }
 
     // MARK: - Checklist & General OCR Interpretation

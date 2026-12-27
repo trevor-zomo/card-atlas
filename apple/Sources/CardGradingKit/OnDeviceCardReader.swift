@@ -242,6 +242,7 @@ public enum OnDeviceCardReader {
 
     /// Reads one scanned card's front and/or back images using Apple Vision OCR, optional FeaturePrint
     /// set-likeness, `GuideMatcher`, and general OCR fallback.
+    @VisionActor
     public static func readCard(
         frontData: Data?,
         backData: Data?,
