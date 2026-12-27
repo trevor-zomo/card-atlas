@@ -14,7 +14,7 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, cleanup, duplicates, measurement_review, rescan_center
+from card_grading import catalogue, cleanup, duplicates, measurement_review, rescan_center, specimens
 from card_grading.app_cards import card_view, finest_scans
 from card_grading.app_settings import SCAN_LANE, ApiError, read_catalogue
 
@@ -39,6 +39,7 @@ def _start(app, rows: list[dict], ids: list[str]) -> dict:
     selected = [cards[cid] for cid in ids if cid in cards]
     finest, settings = finest_scans(rows), app.settings()
     views = [card_view(row, settings, finest=finest) for row in selected]
+    specimens.enrich(app.library, rows, views)
     items = rescan_center.center(selected, views, measurement_review.queue_records(app.library), catalogue_rows=rows)
     if len(items) != len(ids):
         raise ApiError("The pull list changed. Refresh and select the cards again.", HTTPStatus.CONFLICT)

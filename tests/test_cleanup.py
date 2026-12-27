@@ -3,7 +3,17 @@
 import pytest
 from PIL import Image
 
-from card_grading import activity, app, capture, catalogue, cleanup, guided, identity_review, measurement_review
+from card_grading import (
+    activity,
+    app,
+    capture,
+    catalogue,
+    cleanup,
+    guided,
+    identity_review,
+    measurement_review,
+    specimens,
+)
 
 FIELDS = dict(year="1971", brand="TOPPS", card_number="690", player="BOB MOOSE")
 
@@ -38,6 +48,12 @@ def view(api):
 
 def act(api, state, action):
     return cleanup.update(api, dict(action=action, version=state["version"]))["cleanup"]
+
+
+def test_a_card_that_was_sent_to_psa_is_no_step(library, monkeypatch):
+    monkeypatch.setattr(specimens, "sent_in", lambda *_: {"corners"})
+    state = act(library, view(library), "start")
+    assert (state["total"], state["counts"]) == (2, dict(pair=1, identity=1, rescan=0))
 
 
 def test_order_skip_resume_and_finish_only_save_progress(library):

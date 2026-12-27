@@ -431,6 +431,10 @@ def chosen(api, *ids):
                 _versions={c["card_id"]: c["edit_version"] for c in state["cards"] if c["card_id"] in ids})
 
 
+def separate(api, cid):
+    rescan_center.resolve(api, {"card_id": cid, "decision": "separate", "stamp": read(api)[cid]["scanned_at"]})
+
+
 @pytest.mark.parametrize("ends", ["undo on its page", "another copy", "another copy, of several", "it is another card",
                                   "the first one is another card"])
 def test_what_was_decided_on_a_later_scan_returns_when_the_link_ends(library, ends):
@@ -459,8 +463,43 @@ def test_what_was_decided_on_a_later_scan_returns_when_the_link_ends(library, en
         api.confirm_duplicates(chosen(api, B) | {"duplicate": "copy"})
     else:
         api.update_card(B if ends == "it is another card" else A, {"card_number": "2", "player": "ROBIN YOUNT"})
+        separate(api, B)
     assert decided() == before | {A: {"value": "60.00", "kept_apart": "yes"}}
     assert not read(api)[B].get("rescan_moved")
+
+
+def test_a_card_keeps_what_was_decided_on_it_while_its_second_scan_is_in_question(library):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(own_grade="")
+    rows[1].update(CARD, card_code=rows[0]["card_code"], same_as=A, identify_note="")
+    app.write_catalogue(api.library, columns, rows)
+    decided = {"own_grade": "9", "value": "50.00", "triage": "submit"}
+
+    def of(cid):
+        return {field: value for field, value in read(api)[cid].items() if field in decided}
+
+    api.update_card(B, decided)
+    api.update_card(B, {"duplicate": "rescan"})
+    # a digit was read wrongly on both scans, and one of them is put right first. The other one waits for an answer
+    api.update_card(A, {"card_number": "3"})
+    assert read(api)[B]["second_look"] == "review" and A.encode() in api.submission_csv()
+    assert (of(A), of(B)) == (decided, {})
+    in_question = read(api)
+    for gone, stays in ((B, A), (A, B)):
+        api.delete_card(gone)
+        assert of(stays) == decided
+        undo(api, latest(api))
+        assert read(api) == in_question
+
+    # linked once more, they go back to the later scan when that link ends
+    api.update_card(B, {"card_number": "3"})
+    first, later = (read(api)[cid] for cid in (A, B))
+    rescan_center.resolve(api, {"card_id": B, "decision": "link", "target_id": A, "code": later["card_code"],
+                                "stamp": later["scanned_at"], "target_stamp": first["scanned_at"]})
+    assert (of(A), of(B)) == (decided, {})
+    api.update_card(B, {"duplicate": ""})
+    assert (of(A), of(B)) == ({}, decided)
 
 
 def test_the_scan_that_stays_keeps_what_was_decided_on_the_card(library):

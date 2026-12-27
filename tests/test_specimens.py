@@ -6,7 +6,17 @@ import sqlite3
 
 import pytest
 
-from card_grading import activity, app, backup, catalogue, prices, scanner_reference, specimens
+from card_grading import (
+    activity,
+    app,
+    backup,
+    catalogue,
+    guided,
+    measurement_review,
+    prices,
+    scanner_reference,
+    specimens,
+)
 from card_grading.app_settings import ApiError
 
 
@@ -142,15 +152,30 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     def to_rescan():
         return [i["card_id"] for i in api.state()["rescan_center"] if i["kind"] == "capture"]
 
+    def asked_for():   # by the lists for what is urgent
+        home = api.state()["home"]
+        step = home["cleanup"]["current"] or {}
+        return ([i["card_id"] for i in home["inbox"]["items"] if i["kind"] == "rescan"],
+                [step["card_id"]] if step.get("kind") == "rescan" else [])
+
+    def feed(*ids):
+        guided.update(api, {"action": "start", "card_ids": list(ids)})
+
     for cid in ("c0", "c2"):
         api.update_card(cid, {"price_ungraded": "20", "price_psa9": "150"})
         catalogue.upsert_card(api.library, {   # three corners of its front do not show
             "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
-            "back_corners_seen": "4", "feed_edge_ceilings": "[]"})
+            "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
     assert card()["worth_grading"] and "worth grading: about" in card()["set_aside"] and "c0" in pulled()
     assert to_rescan() == ["c0", "c2"]
+    asked = {"stamp": "2026-01-01", "reason": "A corner is hidden.", "priority": 0}
+    catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, "c0", asked))
+    assert [i["requested"] for i in api.state()["rescan_center"] if i["card_id"] == "c0"] == [True]
+    assert asked_for() == (["c0"], ["c0"])
     submit(api)
-    assert to_rescan() == ["c2"]
+    assert to_rescan() == ["c2"] and asked_for() == ([], [])
+    with pytest.raises(ApiError, match="pull list changed"):   # on a page that was open before
+        feed("c0", "c2")
     away = card()
     assert not (away["worth_grading"] or away["long_shot"] or away["closer_look"] or away["set_aside"])
     assert away["location"]["title"] == "At PSA · box · Position 0"
@@ -176,7 +201,7 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     assert back["location"]["title"] == "PSA 8 · box · Position 0"
     assert back["review_summary"]["recommendation"] == "PSA 8" and "01234567" in back["review_summary"]["reason"]
     # nothing asks to grade it again, or to feed its holder to the scanner
-    assert back["set_aside"] == "sells for about $20 as it is" and to_rescan() == ["c2"]
+    assert back["set_aside"] == "sells for about $20 as it is" and to_rescan() == ["c2"] and asked_for() == ([], [])
     catalogue.upsert_card(api.library, {"card_id": "c0", "own_grade": "", "ai_grade": "", "condition_grade": "",
                                         "centering_worst": "", "price_psa8": "120"})
     row = app.read_catalogue(api.library)[1][0]

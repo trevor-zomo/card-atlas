@@ -52,7 +52,8 @@ def take_back(rows: list[dict], gone: Iterable[dict] = ()) -> None:
     """Scans that are linked no longer get back what moved to the first scan with the link.
 
     What was put on the first scan since stays there. One that is deleted (``gone``) leaves the card's own grade,
-    value, place and so on as they are now to the scan that stays.
+    value, place and so on as they are now to the scan that stays. While a link is only in question (see ``hold``),
+    the card keeps them: on a scan that waits for an answer they would count nowhere.
     """
     ended = [row for row in rows if row.get(MOVED_COLUMN) and row.get(DUPLICATE_COLUMN) != RESCAN]
     if not ended:
@@ -61,8 +62,10 @@ def take_back(rows: list[dict], gone: Iterable[dict] = ()) -> None:
     for row in ended:
         try:
             target, moved = json.loads(row[MOVED_COLUMN])
-        except ValueError:   # somebody changed it in cards.csv
+        except (ValueError, TypeError):   # somebody changed it in cards.csv
             target, moved = "", []
+        if pending(row) and target in first:
+            continue
         row[MOVED_COLUMN] = ""
         for values in moved:
             if target in deleted:

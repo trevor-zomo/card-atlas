@@ -52,8 +52,8 @@ def _verify(db: Path) -> None:
             raise BackupError(f"Snapshot verification failed for {db.name}")
 
 
-def _scans(rows: list[dict]) -> set[tuple]:
-    return {(row.get("card_id"), row.get("scanned_at")) for row in rows}
+def _scans(rows: list[dict]) -> dict[tuple, dict]:
+    return {(row.get("card_id"), row.get("scanned_at")): row for row in rows}
 
 
 def _told(rows: list[dict]) -> list[dict]:
@@ -63,7 +63,14 @@ def _told(rows: list[dict]) -> list[dict]:
     return [row for row in told if row]
 
 
-def _require_same_library(target: Path, rows: list[dict]) -> None:
+def _goes_on_from(library: Path, copy: Path) -> bool:
+    """Whether the library knows the last thing that the owner did in the copy: then it was made of it since."""
+    newest = catalogue_store.review_data(
+        copy, "SELECT id FROM activity WHERE kind != 'prices' ORDER BY seq DESC LIMIT 1")
+    return bool(newest and catalogue_store.review_data(library, "SELECT 1 FROM activity WHERE id = ?", newest[0]))
+
+
+def _require_same_library(library: Path, target: Path, rows: list[dict]) -> None:
     """Refuse to write over the backup of another library, whose folder has the same name, and over cards that
     were changed in the backup itself: the app opens it like any other library."""
     if not catalogue_store.catalogue_exists(target):
@@ -73,7 +80,7 @@ def _require_same_library(target: Path, rows: list[dict]) -> None:
     except (OSError, sqlite3.Error):
         return   # a backup that cannot be read is replaced by one that can
     there = _scans(cards)
-    if there and not there & _scans(rows):
+    if there and not there.keys() & _scans(rows).keys():
         raise BackupError(f"{target} is the backup of another library: none of its {len(there)} card(s) is in this "
                           "one. Choose another folder")
     here, last = _told(cards), None
@@ -85,10 +92,16 @@ def _require_same_library(target: Path, rows: list[dict]) -> None:
                 return
             last = listed if last is None else last
     if last is not None:
-        before = {row.get("card_id"): row for row in last}
-        changed = [row for row in here if before.pop(row.get("card_id"), None) != row]
-        raise BackupError(f"{len(changed) + len(before)} card(s) were changed in {target} itself since the last "
-                          "backup, which would be lost. Choose another folder, or move this one away first")
+        before, known = _scans(last), _scans(_told(rows))
+        lost = {scan for scan, row in _scans(here).items() if before.pop(scan, None) != row and known.get(scan) != row}
+        if _goes_on_from(library, target):   # all that the library may still lack are new scans: Activity has none
+            lost -= known.keys()
+        else:
+            lost |= before.keys() & known.keys()
+        if lost:
+            cards = len({card_id for card_id, _ in lost})
+            raise BackupError(f"{cards} card(s) were changed in {target} itself since the last backup, which would "
+                              "be lost. Choose another folder, or move this one away first")
 
 
 def _require_closed(target: Path) -> None:
@@ -128,7 +141,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         if not csv.exists():
             catalogue_store.export_csv(library)
         _require_closed(target)
-        _require_same_library(target, expected[1])
+        _require_same_library(library, target, expected[1])
         sources = sorted(library.rglob("*"))
         # the pages of a scan that runs are on their way into the library: in the backup they would stay for good
         passing = {folder for folder in library.glob(f"{FAILED_SCANS_DIR}/*") if not is_saved_scan(folder)}

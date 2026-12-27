@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import os
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -171,11 +172,21 @@ def test_a_library_of_the_database_alone_has_a_catalogue(tmp_path: Path, monkeyp
         assert str(error) == "reached"
 
 
-def test_a_damaged_database_is_set_aside_and_made_anew(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cards_alone", [False, True])
+def test_a_damaged_database_is_set_aside_and_made_anew(tmp_path: Path, cards_alone) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()
     capture.write_catalogue(csv_path, cols, rows)
-    _corrupt(tmp_path / "cards.db")
+    if cards_alone:         # what the database says of itself can be read, and the cards cannot
+        with contextlib.closing(sqlite3.connect(str(tmp_path / "cards.db"))) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            page, size = [conn.execute(query).fetchone()[0] for query in (
+                "SELECT rootpage FROM sqlite_master WHERE name='cards'", "PRAGMA page_size")]
+        with open(tmp_path / "cards.db", "r+b") as f:
+            f.seek((page - 1) * size)
+            f.write(b"damaged!" * (size // 8))
+    else:
+        _corrupt(tmp_path / "cards.db")
 
     # reading goes on from cards.csv, and the save that follows is not lost and does not fail
     assert capture.read_catalogue(csv_path) == (cols, rows)
@@ -349,6 +360,25 @@ def test_an_edit_from_outside_is_listed_in_activity_and_can_be_undone(tmp_path: 
     _save_outside(csv_path, cols, [third, *rows[::-1]])   # it was sorted, and nothing else
     assert capture.read_catalogue(csv_path)[1] == [*rows, third]
     assert activity.history(tmp_path)["items"] == events
+
+
+def test_a_card_that_comes_back_with_an_earlier_file_stands_in_its_place(tmp_path: Path) -> None:
+    csv_path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    first = dict(rows[0], card_code="1981-FLEER-57-RYAN", same_as="", duplicate="")
+    copy = dict(first, card_id="box01-0003", same_as="box01-0001", duplicate="copy")
+    cards = [first, dict(rows[1], card_code="1981-FLEER-650-JACKSON", same_as="", duplicate=""), copy]
+    capture.write_catalogue(csv_path, list(first), cards)
+    app.save_settings(tmp_path, {"auto": False, "notify": False})
+    library = app.CardApp(tmp_path)
+    library.delete_card("box01-0001")
+    _save_outside(csv_path, list(first), cards)     # a spreadsheet still had it, or a backup was copied back
+
+    assert [row["card_id"] for row in capture.read_catalogue(csv_path)[1]] == [row["card_id"] for row in cards]
+    # behind its copy, it would pass for the copy, and the next correction would forget what was decided of the two
+    library.update_card("box01-0002", {"player": "R. Jackson"})
+    kept = catalogue.get_card(tmp_path, "box01-0003")
+    assert (kept["same_as"], kept["duplicate"]) == ("box01-0001", "copy")
 
 
 @pytest.mark.parametrize("spoil", [
@@ -616,6 +646,39 @@ def test_a_backup_that_was_worked_in_is_not_written_over(tmp_path: Path, monkeyp
     with pytest.raises(backup.BackupError, match=r"2 card\(s\) were changed in .*library itself"):
         backup.back_up(library, copies)
     assert _files(copies) == before
+    # once the library has the same, nothing would be lost
+    app.CardApp(library).update_card("box01-0002", {"note": "corrected in the copy"})
+    app.CardApp(library).delete_card("box01-0001")
+    backup.back_up(library, copies)
+
+
+def test_a_backup_that_was_brought_back_as_the_library_is_brought_up_to_date(tmp_path: Path) -> None:
+    cols, rows = _sample_rows()
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    capture.write_catalogue(library / "cards.csv", cols, rows)
+    backup.back_up(library, copies)
+    copy = copies / "library"
+    app.CardApp(copy).update_card("box01-0002", {"note": "corrected in the copy"})
+    app.CardApp(copy).delete_card("box01-0001")
+    shutil.rmtree(library)
+    shutil.copytree(copy, library)
+    app.CardApp(library).update_card("box01-0002", {"note": "and once more in the library"})
+    backup.back_up(library, copies)
+    assert catalogue.get_card(copy, "box01-0002")["note"] == "and once more in the library"
+    # what the app does by itself in a copy that is open, it does in the library as well
+    columns, cards = capture.read_catalogue(copy / "cards.csv")
+    activity.commit(copy, "Updated prices", ([*columns, "price_ungraded"], [cards[0] | {"price_ungraded": "3.00"}]),
+                    kind="prices")
+    backup.back_up(library, copies)
+
+    # (a scan has no entry in Activity: the two folders may each have got a card of their own since)
+    cards = capture.read_catalogue(library / "cards.csv")[1]
+    for folder, scanned in ((copy, "2026-12-01T10:00:00"), (library, "2026-12-01T11:00:00")):
+        added = dict(rows[0], card_id="box01-0003", scanned_at=scanned)
+        capture.write_catalogue(folder / "cards.csv", [*cards[0], "scanned_at"], [*cards, added])
+    with pytest.raises(backup.BackupError, match=r"1 card\(s\) were changed in .*library itself"):
+        backup.back_up(library, copies)
 
 
 def test_a_backup_is_made_of_what_an_earlier_version_took_from_a_spreadsheet(tmp_path: Path) -> None:

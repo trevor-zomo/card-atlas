@@ -380,10 +380,11 @@ class CardApp(CardOpsMixin, PipelineMixin):
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
+        requests = measurement_review.requests(self.library, rows)
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places)
         waiting = self.waiting(rows)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
-        home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, records, home["loads"])
+        home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, requests, home["loads"])
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)

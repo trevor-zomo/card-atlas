@@ -504,7 +504,9 @@ def _import_csv(csv_path: Path, columns: list[str], rows: list[dict], sig: tuple
         if not rows:
             raise CatalogueError(f"{csv_path} has no cards, and the library has {held}")
         place = dict(conn.execute("SELECT card_id, seq FROM cards"))
-        rows.sort(key=lambda row: place.get(row.get("card_id"), float("inf")))   # new cards go last
+        known = [place[row["card_id"]] for row in rows if row.get("card_id") in place]
+        if known != sorted(known):   # sorted in a spreadsheet. (If not, a card that comes back stands in its place)
+            rows.sort(key=lambda row: place.get(row.get("card_id"), float("inf")))   # new cards go last
         from card_grading import activity  # that module builds on this one
         activity.commit(csv_path.parent, f"Edited {CATALOGUE_FILE} outside the app", (columns, rows),
                         store=lambda library, save, update: _replace_db_contents(

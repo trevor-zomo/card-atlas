@@ -249,6 +249,8 @@ def resolve(app, options: dict) -> dict:
         earlier = next(r for r in rows if r["card_id"] == target)
         if options.get("target_stamp") != earlier.get("scanned_at", ""):
             raise ApiError("The original changed. Compare the scans again.", HTTPStatus.CONFLICT)
+        row["second_look"] = ""
+        duplicates.take_back(rows)   # what moved with a link that came into question goes along with this one
         _link(row, earlier)
         row["rescan_suggestion"] = ""
         result = commit_links(app, columns, rows, {cid})
@@ -311,7 +313,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
                                  "reason": reason, "candidates": candidates, "facts": match_evidence.facts(row)})
             continue
-        if view.get("grading_status") == "submitted":   # it is at PSA: nobody can pull it
+        if view.get("grading_status"):   # it is at PSA, or back in a holder that no scanner takes
             continue
         review = view["grade_review"]
         record = records.get(cid, {})
@@ -322,8 +324,6 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
                         requested=True)
             grade_explanation.requested_rescan(review, record)
             view["review_summary"].update(recommendation="Rescan recommended", reason=record["reason"])
-        elif view.get("grading_status"):   # it is back in a holder that no scanner takes
-            continue
         elif review["action"] == "rescan" or (review["action"] == "optional" and view["closer_look"]):
             urgent = review["edge_status"] in ("sensitive", "incomplete") or not review["front_corners"]
             item.update(priority=2 if urgent else 3 if review["conflict"] or view["closer_look"] else 5,
