@@ -1,5 +1,7 @@
 import csv
 import datetime
+import http.client
+import io
 import json
 import sqlite3
 import threading
@@ -369,15 +371,50 @@ def test_a_newer_list_neither_loses_an_import_nor_its_lower_grades(tmp_path):
 
 
 def test_a_newer_list_does_not_hide_another_printing_or_player(tmp_path):
-    import_1971(tmp_path, "2026-06-01", ("Graig Nettles #87", 0.5, "", 8))
+    import_1971(tmp_path, "2026-06-01", ("Graig Nettles #87", 0.5, "", 8),
+                ("Graig Nettles [Craig on Back] #87", 10, "", 90))
     write_lists(tmp_path, (87, "GRAIG NETTLES (CRAIG ON BACK)", 11.42, "", "2026-07-01"))
     row = {"year": "1971", "brand": "TOPPS", "card_number": "87", "player": "GRAIG NETTLES", "card_code": "x"}
     prices.price_row(row, tmp_path)
     assert (row["price_ungraded"], row["price_psa8"], row["price_dearest"]) == ("0.50", "8.00", "11.42")
     assert row["price_note"].startswith("2 variations")
+    import_1971(tmp_path, "2026-06-01", ("Graig Nettles #87", 0.5, "", 8))
     write_lists(tmp_path, (87, "REGGIE JACKSON", 20, 90, "2026-07-01"))   # a number that was typed wrong
     prices.price_row(row, tmp_path)
     assert (row["price_ungraded"], row["price_note"]) == ("0.50", "")
+
+
+def test_an_older_line_goes_to_its_own_printing_of_the_newer_list(tmp_path):
+    nettles = (87, "GRAIG NETTLES (CRAIG ON BACK)", 11, 95, "2026-01-10")
+    write_lists(tmp_path, (1, "CHAMPIONS", 5, 40, "2026-01-10"), nettles)
+    import_1971(tmp_path, "2026-06-01", ("Graig Nettles #87", 0.5, "", ""),
+                ("Graig Nettles [Craig on Back] #87", 10, "", ""))
+    printings = [("GRAIG NETTLES", 0.5, 0, 0), ("GRAIG NETTLES (CRAIG ON BACK)", 10, 0, 95)]
+    assert lines_of(tmp_path, "87") == printings
+    write_lists(tmp_path, (1, "CHAMPIONS", 6, 40, "2026-01-10"), nettles)   # the older line comes back
+    assert lines_of(tmp_path, "87") == printings
+
+
+def test_a_card_that_two_lists_name_differently_is_one_card(tmp_path):
+    library = make_library(tmp_path, [{"card_id": "box01-0001", "batch": "box01", "position": "1", "year": "1971",
+                                       "brand": "TOPPS", "card_number": "201", "player": "1963 MVP'S",
+                                       "card_code": "1971-TOPPS-201-MVP'S"}])
+    mvps = (201, "1963 MVP'S (E. HOWARD S. KOUFAX)", 2, 45, "2026-01-10")
+    write_lists(library, (1, "CHAMPIONS", 5, 40, "2026-01-10"), mvps)
+    import_1971(library, "2026-06-01", ("1963 MVP's #201", 4, "", ""))
+    assert lines_of(library, "201") == [("1963 MVP'S", 4, 0, 45)]
+    # another line of the file is corrected: this one comes back with it
+    write_lists(library, (1, "CHAMPIONS", 6, 40, "2026-01-10"), mvps)
+    assert lines_of(library, "201") == [("1963 MVP'S", 4, 0, 45)]
+    summary, = pricedb.set_breakdown(library)
+    assert [(told["guide_rows"], told["psa8_rows"]) for told in (summary, pricedb.stats(library))] == [(2, 2)] * 2
+
+    product = {"status": "success", "console-name": "Baseball Cards 1971 Topps", "product-name": "1963 MVP's #201",
+               "loose-price": 1234}
+    pricedb.sync_from_api(library, token="t", redo=True, fetch=lambda *_: product, pause=0)
+    prices.price_library(library)
+    row, = catalogue(library)
+    assert (row["price_ungraded"], row["price_psa8"], row["price_note"]) == ("12.34", "45.00", "")
 
 
 @pytest.mark.parametrize("old, new", [("2025-07-05", "2026-06-01"), ("7/5/2025", "6/1/2026"), ("7/5/25", "6/2/26"),
@@ -399,6 +436,10 @@ def test_an_import_takes_lower_grades_from_the_newer_list_and_the_same_printing(
     import_1971(tmp_path, "2026-08-01", ("Thurman Munson #5", 34, "", ""))
     with pricedb.SqliteGuide(tmp_path) as guide:
         assert guide.cards[("1971", "topps", "5")][0]["source"] == "export of 2026-08-01; PSA 8: export of 2026-06-01"
+    # of the two printings of an earlier export, the later one names one
+    import_1971(tmp_path, "2026-09-01", ("Thurman Munson #5", 34, "", ""), ("Thurman Munson [Error] #5", 80, "", ""))
+    import_1971(tmp_path, "2026-10-01", ("Thurman Munson [Error] #5", 81, "", ""))
+    assert lines_of(tmp_path) == [("THURMAN MUNSON (ERROR)", 81, 0, 0)]
 
 
 def test_what_is_usual_for_a_grade_9_is_of_the_newer_list_only(tmp_path):
@@ -480,6 +521,18 @@ def test_prices_of_the_api_pass_the_checks_of_the_guide(tmp_path):
     assert rows["right"]["price_ungraded"] == "1.00"
     assert rows["right"]["price_psa9"] == rows["right"]["price_psa10"] == ""
     assert "$400.00 is left out" in rows["right"]["price_note"]
+
+
+def test_a_download_that_breaks_off_is_said_in_a_sentence(tmp_path, monkeypatch):
+    class Broken(io.BytesIO):
+        def read(self, *_):
+            raise http.client.IncompleteRead(b"console-name,product-na", 9000)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: Broken())
+    with pytest.raises(pricedb.PriceDbError, match="Could not download CSV .*IncompleteRead"):
+        pricedb.import_pricecharting_csv(tmp_path, "https://example.org/prices.csv?t=secret")
+    with pytest.raises(pricedb.PriceDbError, match="could not be reached .*IncompleteRead"):
+        pricedb.fetch_product("1971 Topps 5", "secret")
 
 
 def test_the_api_finds_a_traded_card_by_its_number():

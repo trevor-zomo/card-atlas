@@ -19,6 +19,7 @@ and the REST API, where CSV values are in dollars and API values are in integer 
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import csv
 import datetime
@@ -335,10 +336,15 @@ def _printing(line: dict) -> tuple[str, set[str]]:
     return _surname(re.sub(r"[(\[][^)\]]*[)\]]", " ", name)), remarks - {"ROOKIE CARD", ROOKIE_REMARK}
 
 
-def _same_printing(line: dict, other: dict) -> bool:
-    """Whether two lines of one card number are of the same player and the same printing."""
+def _same_printing(line: dict, other: dict, *, alone: bool) -> bool:
+    """Whether two lines of one card number are of the same player and the same printing.
+
+    When each is the only line that its list has for the number (``alone``), a remark tells no printings apart: one
+    list says "IN ACTION", or who is on the card, and the other does not.
+    """
     (player, remarks), (other_player, other_remarks) = _printing(line), _printing(other)
-    return remarks == other_remarks and (not player or not other_player or _nearly_equal(player, other_player))
+    return ((alone or remarks == other_remarks)
+            and (not player or not other_player or _nearly_equal(player, other_player)))
 
 
 def keep_lower_prices(entry: dict, previous: dict) -> None:
@@ -366,13 +372,15 @@ def _newest_lines(lines: list[dict]) -> list[dict]:
         numbers.setdefault((line["year"], line["brand_key"], line["number_key"]), []).append(line)
     older = set()
     for listed in numbers.values():
-        if len({line["origin"] for line in listed}) < 2:
+        of = collections.Counter(line["origin"] for line in listed)
+        if len(of) < 2:
             continue
         listed = sorted(listed, reverse=True,
                         key=lambda line: (_day(line["as_of"]), line["origin"] == "csv", line["origin"] == "api"))
         for index, line in enumerate(listed):
-            newer = next((other for other in listed[:index] if other["origin"] != line["origin"]
-                          and other["id"] not in older and _same_printing(line, other)), None)
+            newer = next((other for other in listed[:index]
+                          if other["origin"] != line["origin"] and other["id"] not in older and _same_printing(
+                              line, other, alone=of[line["origin"]] == of[other["origin"]] == 1)), None)
             if newer is None:
                 continue
             older.add(line["id"])
@@ -828,8 +836,10 @@ def stats(library: Path) -> dict:
         return {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": has_token,
                 "last_import": ""}
     with contextlib.closing(_connect(library)) as conn:
-        guide_rows = conn.execute("SELECT COUNT(*) FROM guide").fetchone()[0]
-        psa8_rows = conn.execute("SELECT COUNT(*) FROM guide WHERE price_psa8 != ''").fetchone()[0]
+        # (two lists may name the same card)
+        guide_rows, psa8_rows = (conn.execute(
+            f"SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key, number_key FROM guide {those})").fetchone()[0]
+            for those in ("", "WHERE price_psa8 != ''"))
         guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
         checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
         checklist_sets = conn.execute(
@@ -854,8 +864,8 @@ def set_breakdown(library: Path) -> list[dict]:
         guide = {
             (row["year"], row["brand_key"]): dict(row)
             for row in conn.execute(
-                """SELECT year, brand_key, MAX(brand) AS brand, COUNT(*) AS guide_rows,
-                          SUM(CASE WHEN price_psa8 != '' THEN 1 ELSE 0 END) AS psa8_rows
+                """SELECT year, brand_key, MAX(brand) AS brand, COUNT(DISTINCT number_key) AS guide_rows,
+                          COUNT(DISTINCT CASE WHEN price_psa8 != '' THEN number_key END) AS psa8_rows
                    FROM guide GROUP BY year, brand_key"""
             )
         }
@@ -1093,9 +1103,13 @@ def import_pricecharting_csv(
                     conn.executemany("DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
                                      [line[:3] for line in checklist_batch])
                     guide_batch = []
-                    for entry in sets_guide.get(set_key, []):
-                        num_key = entry["card_number"].strip().lstrip("#").lower()
-                        previous = next((row for row in prior.get(num_key, []) if _same_printing(row, entry)), None)
+                    entries = [(entry["card_number"].strip().lstrip("#").lower(), entry)
+                               for entry in sets_guide.get(set_key, [])]
+                    lines_of = collections.Counter(num_key for num_key, _ in entries)
+                    for num_key, entry in entries:
+                        earlier = prior.get(num_key, [])
+                        previous = next((row for row in earlier if _same_printing(
+                            row, entry, alone=len(earlier) == lines_of[num_key] == 1)), None)
                         if previous:
                             keep_lower_prices(entry, previous)
                         if entry["price_psa8"]:

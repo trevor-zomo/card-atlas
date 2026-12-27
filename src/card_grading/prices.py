@@ -553,7 +553,7 @@ def main(argv: list[str] | None = None) -> None:
                 source_label=args.source, sport=args.sport, say=print)
         if args.db_stats:
             summary = pricedb.stats(args.library)
-            print(f"prices.db: {summary['guide_rows']} priced lines across {summary['sets']} set(s), "
+            print(f"prices.db: {summary['guide_rows']} priced cards across {summary['sets']} set(s), "
                   f"{summary['checklist_rows']} checklist cards, {summary['psa8_rows']} with PSA 8")
             for item in pricedb.set_breakdown(args.library):
                 print(f"  {item['year']} {item['brand'].title():<20s}  guide: {item['guide_rows']:4d}  "
