@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import errno
+import io
 import os
 import shutil
 import sqlite3
@@ -227,6 +229,22 @@ def test_a_backup_that_is_being_copied_back_is_not_taken_for_a_damaged_database(
     os.utime(db_path, (time.time() - catalogue.COPYING_SECONDS - 1,) * 2)
     assert [event["title"] for event in activity.history(tmp_path)["items"]] == ["Rebuilt the damaged card database"]
     assert capture.read_catalogue(csv_path)[1] == rows
+
+
+@pytest.mark.parametrize("start, copying", [(b"\xff" * 100, False), (b"SQLite format 3\0" + b"\xff" * 84, True)],
+                         ids=["no database", "no such length"])
+def test_a_damaged_database_may_name_any_length(tmp_path: Path, monkeypatch, start, copying) -> None:
+    """Linux refuses to go to a place beyond the largest file of its disk, where macOS goes without a word."""
+    class Disk(io.FileIO):
+        def seek(self, place, whence=os.SEEK_SET):
+            if place > 1 << 44:
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return super().seek(place, whence)
+
+    path = tmp_path / "cards.db"
+    path.write_bytes(start + bytes(8192))
+    monkeypatch.setattr(catalogue, "open", lambda name, mode: io.BufferedReader(Disk(name)), raising=False)
+    assert catalogue._being_copied(path) is copying
 
 
 def test_a_database_that_cannot_be_written(tmp_path: Path, monkeypatch) -> None:

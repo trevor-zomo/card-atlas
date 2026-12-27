@@ -227,14 +227,17 @@ def _being_copied(db_path: Path) -> bool:
     first page is there and says how long it is, its end is not there yet, and it was written to just now.
     """
     with open(db_path, "rb") as file:
-        first, changed = file.read(100), os.fstat(file.fileno()).st_mtime
+        first, state = file.read(100), os.fstat(file.fileno())
+        if not first.startswith(b"SQLite format 3") or time.time() - state.st_mtime >= COPYING_SECONDS:
+            return False
         page = int.from_bytes(first[16:18], "big")
         page = 65536 if page == 1 else page
-        file.seek(max(int.from_bytes(first[28:32], "big") - 1, 0) * page)
-        last = file.read(page)
-    # (some programs give the file its length first, and fill it in after that)
-    return (first.startswith(b"SQLite format 3") and time.time() - changed < COPYING_SECONDS
-            and (len(last) < page or not any(last)))
+        end = max(int.from_bytes(first[28:32], "big"), 1) * page
+        if state.st_size < end:   # (a damaged file may name any length, and Linux refuses to go to a place that far)
+            return True
+        # some programs give the file its length first, and fill it in after that
+        file.seek(end - page)
+        return not any(file.read(page))
 
 
 def _set_aside(db_path: Path) -> None:
