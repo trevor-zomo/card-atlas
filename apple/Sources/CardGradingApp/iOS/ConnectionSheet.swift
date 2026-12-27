@@ -194,6 +194,8 @@ struct ConnectionSheet: View {
     }
 
     private func connect(to address: String) async {
+        let token = store.token(picking: address, inPlaceOf: manualURL, entered: manualToken)
+        if token != manualToken { (manualToken, filledToken) = (token, token) }
         manualURL = address
         await connectManual()
     }

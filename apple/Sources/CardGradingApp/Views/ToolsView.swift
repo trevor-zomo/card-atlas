@@ -1382,7 +1382,10 @@ struct ToolsView: View {
                                 }
                                 Spacer()
                                 Button("Use") {
-                                    remoteURLDraft = found.url.absoluteString
+                                    let address = found.url.absoluteString
+                                    let token = store.token(picking: address, inPlaceOf: remoteURLDraft, entered: remoteTokenDraft)
+                                    if token != remoteTokenDraft { (remoteTokenDraft, remoteTokenFilled) = (token, token) }
+                                    remoteURLDraft = address
                                     Task { await testAndConnectRemote() }
                                 }
                                 .buttonStyle(.tonal)

@@ -462,9 +462,15 @@ struct GuideMatcherTests {
         #expect(misread.confidence != .unsure && misread.candidates.first?.id == "1975|topps|442")
         let proof = lists.faceEvidence(front: team, back: back("A. MESSERSMITH"), match: lists.match(sides: [team, back("A. MESSERSMITH")]))
         #expect(proof.front == "CALIFORNIA ANGELS" && proof.back == "CALIFORNIA ANGELS" && proof.warning.isEmpty)
-        // a player on the front does not
-        let player = lists.match(sides: [[line("ANDY MESSERSMITH", 0.10, 0.90, 0.40, 0.04)], back("A. MESSERSMITH")])
-        #expect(player.confidence == .unsure && player.conflictingFaces)
+        // (also when the number of the team's card is only one of many)
+        let unnumbered = lists.match(sides: [topps75Back(number: "GG2", name: "CALIFORNIA ANGELS")
+            + [line("ANDY MESSERSMITH", 0.10, 0.25, 0.30, 0.03), line("442", 0.60, 0.60, 0.04, 0.02)]])
+        #expect(unnumbered.confidence == .likely && unnumbered.candidates.first?.id == "1975|topps|442", "\(unnumbered.note)")
+        // a player on the front does not, though it names his team
+        for others in [[], [line("CALIFORNIA ANGELS", 0.10, 0.05, 0.60, 0.06)]] {
+            let player = lists.match(sides: [others + [line("ANDY MESSERSMITH", 0.10, 0.90, 0.40, 0.04)], back("A. MESSERSMITH")])
+            #expect(player.confidence == .unsure && player.conflictingFaces)
+        }
     }
 
     @Test("A player whom the story mentions does not take the place of the player of the card")
@@ -518,6 +524,55 @@ struct GuideMatcherTests {
         }
     }
 
+    @Test("A name that the lists spell in several ways, or with initials, is the card's own")
+    func namesWithInitials() {
+        func set(_ year: String, _ names: [String]) -> GuideSet {
+            GuideSet(year: year, brand: "TOPPS", cards: names.enumerated().map { card("\($0 + 34)", $1) })
+        }
+        let lists = GuideMatcher(guide: OfflineGuide(version: "test", sets: [
+            set("1975", ["U. L. WASHINGTON", "IVAN DE JESUS", "J. R. RICHARD"]),
+            set("1979", ["U.L. WASHINGTON", "IVAN DEJESUS", "J. R. RICHARD"]), set("1980", ["U.L. WASHINGTON", "IVAN DEJESUS", "J. R. RICHARD"]),
+        ]))
+        for (number, name) in [("34", "U.L. WASHINGTON"), ("34", "U L WASHINGTON"), ("35", "IVAN DE JESUS"), ("36", "J. R. RICHARD")] {
+            let match = lists.match(sides: [[line(name, 0.10, 0.90, 0.40, 0.04)], topps75Back(number: number, name: name)])
+            #expect(match.confidence == .sure && match.candidates.first?.id == "1975|topps|\(number)", "\(name): \(match.note)")
+        }
+        #expect(!lists.isOtherCard(year: "1975", brand: "TOPPS", number: "36", player: "J. R. RICHARD"))
+        #expect(!GuideMatcher.title("J. R. RICHARD", names: "K. RICHARD"))
+    }
+
+    @Test("A title that names nobody: its own people belong to it, and the front of another card does not")
+    func theTitleOfARookieCard() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "test", sets: [
+            GuideSet(year: "1974", brand: "TOPPS", cards: [card("509", "BOB STRAMPE"), card("300", "PETE ROSE")]),
+            GuideSet(year: "1975", brand: "TOPPS", cards: [card("604", "1975 ROOKIE PITCHERS"), card("91", "PETE ROSE")]),
+        ]))
+        let men = ["JESSE JEFFERSON", "DENNIS O'TOOLE", "BOB STRAMPE"].enumerated().map { line($1, 0.10, 0.80 + 0.05 * Double($0), 0.40, 0.04) }
+        let back = topps75Back(number: "604", name: "1975 ROOKIE PITCHERS") + men
+        for title in ["1975 ROOKIE PITCHERS", "1975 ROOKIE PITCHERS - RHP"] {
+            let rookies = lists.match(sides: [[line(title, 0.10, 0.03, 0.70, 0.05)] + men, back])
+            #expect(rookies.confidence == .sure && rookies.candidates.first?.id == "1975|topps|604", "\(title): \(rookies.note)")
+        }
+        let mixed = lists.match(sides: [[line("PETE ROSE", 0.10, 0.90, 0.40, 0.04)], back])
+        #expect(mixed.confidence == .unsure && mixed.conflictingFaces)
+    }
+
+    @Test("The number of a team's card is misread when the whole name of a player stands on the back")
+    func theNumberOfATeam() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "test", sets: [GuideSet(year: "1971", brand: "TOPPS", cards: [
+            card("563", "SAN FRANCISCO GIANTS"), card("573", "ED KRANEPOOL"), card("621", "RON BRYANT"),
+        ])]))
+        let kranepool = topps71Back(name: "ED KRANEPOOL", number: "563").filter { !$0.text.contains("GIANTS") } + [
+            line("NEW YORK METS 1ST BASE", 0.554, 0.146, 0.399, 0.030), line("hit .500 against the Giants", 0.552, 0.4, 0.4, 0.03),
+        ]
+        // or it stands among the statistics of a player of that very team, whose own number cannot be read
+        let bryant = topps71Back(innings: "563", number: "GG2")
+        for (name, back) in [("Ed Kranepool", kranepool), ("Ron Bryant", bryant)] {
+            let match = lists.match(sides: [back])
+            #expect(match.confidence == .unsure && match.candidates.first?.card.player == name.uppercased(), "\(name): \(match.note)")
+        }
+    }
+
     @Test("Whether the lists have a number as somebody else's card")
     func isOtherCard() {
         #expect(matcher.isOtherCard(year: "1981", brand: "FLEER", number: "194", player: "TOM UNDERWOOD"))
@@ -560,6 +615,9 @@ struct GuideMatcherTests {
             let match = lists.match(sides: [topps71Back(innings: innings)])
             #expect(match.confidence == .sure && match.readYear == "1971", "\(innings) innings")
             #expect(match.candidates.first?.id == "1971|topps|621" && match.candidates.first?.evidence.year == .fits)
+            // (one line with the figure of the next column)
+            let joined = lists.match(sides: [topps71Back(innings: innings + " 126")])
+            #expect(joined.confidence == .sure && joined.readYear == "1971", "\(innings) innings and 126")
             // nor does it take the place of a season that was not read
             #expect(lists.match(sides: [topps71Back(season: nil, innings: innings)]).readYear.isEmpty)
         }

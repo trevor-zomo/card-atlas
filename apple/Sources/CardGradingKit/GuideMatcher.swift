@@ -448,7 +448,7 @@ public struct GuideMatcher: Sendable {
 
     /// Whether two first names can be one: "BOB" and "BOBBY", "MIKE" and "MICHAEL".
     static func sameFirstName(_ a: String, _ b: String) -> Bool {
-        if a.hasPrefix(b) || b.hasPrefix(a) { return min(a.count, b.count) >= 2 }
+        if a.hasPrefix(b) || b.hasPrefix(a) { return a == b || min(a.count, b.count) >= 2 }
         return a.count >= 3 && b.count >= 3 && a.prefix(3) == b.prefix(3)
     }
 
@@ -690,7 +690,7 @@ public struct GuideMatcher: Sendable {
         // that was misread stands alone: "1989" among 1968 to 1974). It begins its row or is one of a column of
         // years: any other figure is a total of the career ("2014" innings in the row of LIFE).
         let sorted = Set(seasons.filter { year, line in
-            guard upright, Self.isFigure(line.text) else { return true }
+            guard upright, line.text.split(separator: " ").allSatisfy({ Self.isFigure(String($0)) }) else { return true }
             return !lines.contains { $0.x < line.x - 0.01 && Self.inOneRow($0, line) }
                 || seasons.contains { $0.year != year && abs($0.year - year) <= 3 && abs($0.line.x - line.x) <= 0.03 }
         }.map(\.year)).sorted()
@@ -751,12 +751,13 @@ public struct GuideMatcher: Sendable {
 
     private func singlePlayer(on side: Side) -> String? {
         let named = players(on: side)
-        return named.count == 1 ? named[0] : nil
+        return named.count == 1 ? named[0].name : nil
     }
 
-    /// The players whose whole names stand on a side.
-    private func players(on side: Side) -> [String] {
-        var names: [String: [String]] = [:]   // (one name can be spelled in two ways: "STEVE & CARLTON" in a list)
+    /// The players whose whole names stand on a side, each with the cards that the lists have by that name.
+    private func players(on side: Side) -> [(name: String, entries: Set<Int>)] {
+        // (one name can be spelled in several ways: "STEVE & CARLTON" in a list, "U. L." and "U.L. WASHINGTON")
+        var names: [String: [(name: String, entry: Int)]] = [:]
         for (index, level) in side.names {
             guard level == .exact, entries[index].isPerson else { continue }
             let entry = entries[index]
@@ -765,11 +766,12 @@ public struct GuideMatcher: Sendable {
             // Team headings can look like two-word names alongside the manager's name.
             guard let name = guide.sets[entry.set].cards[entry.card].names.first,
                   Self.clubs.isDisjoint(with: Self.words(name)) else { continue }
-            names[Self.words(name).joined(), default: []].append(name)
+            names[Self.words(name).joined(), default: []].append((name, index))
         }
         return names.values.compactMap { spelled in
-            Dictionary(grouping: spelled) { $0 }.max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }?.key
-        }.sorted()
+            Dictionary(grouping: spelled, by: \.name).max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }
+                .map { ($0.key, Set(spelled.map(\.entry))) }
+        }.sorted { $0.name < $1.name }
     }
 
     /// Whether the lists have a set's card of this number as somebody else's.
@@ -1038,12 +1040,21 @@ public struct GuideMatcher: Sendable {
         // on its front the manager, and a title such as "ROOKIE PITCHERS" does not say who they are.
         let ofATeam = top.card.names.contains(where: Self.isTeam)
         let ofOnePlayer = entryIsPerson(top) && !ofATeam
+        let own = Set((byNumber[GuideSet.numberKey(top.card.number)] ?? []).filter { entries[$0].setId == top.setId })
         func stranger(on side: Side) -> String? {
             let named = players(on: side)
-            guard ofOnePlayer || named.count == 1 && !side.hasOtherTitle && !(ofATeam && (side.isBack || side.hasManager)),
-                  !named.contains(where: { name in top.card.names.contains { Self.title($0, names: name) } })
-            else { return nil }
-            return named.first
+            if !ofOnePlayer {
+                // (the back of a player has the name of his team beside his position: that is no title)
+                let titled = own.contains { index in
+                    side.nameHeadings.contains(index) || side.names[index] == .close || !ofATeam && side.names[index] == .exact
+                }
+                if named.count != 1 || side.hasOtherTitle || ofATeam && side.hasManager { return nil }
+                if titled && (side.isBack || !ofATeam) { return nil }
+            }
+            let ofTheCard = named.contains { name, entries in
+                !own.isDisjoint(with: entries) || top.card.names.contains { Self.title($0, names: name) }
+            }
+            return ofTheCard ? nil : named.first?.name
         }
 
         // The whole name of another player was read: "JOHN STARKS" is not Duane Starks, and "RAMON AVILES" is

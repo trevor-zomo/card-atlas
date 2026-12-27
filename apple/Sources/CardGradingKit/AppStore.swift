@@ -413,6 +413,14 @@ public final class AppStore: ObservableObject {
         entered == filled ? token(for: server) : entered
     }
 
+    /// The access token to try a server with that was picked from a list, while a form shows another address and what was
+    /// entered for that one: the token that is kept for the picked server or, when there is none, what was entered.
+    public func token(picking server: String, inPlaceOf shown: String, entered: String) -> String {
+        let kept = token(for: server)
+        let isShown = CaptureDestination.endpoint(server) == CaptureDestination.endpoint(shown)
+        return isShown || kept.isEmpty ? entered : kept
+    }
+
     private func resetLibraryWork() {
         keptClient = nil
         aiGradingCardIds = []

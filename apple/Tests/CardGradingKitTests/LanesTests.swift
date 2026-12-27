@@ -333,6 +333,11 @@ struct LanesTests {
         // what was typed counts for the address that was typed with it, an emptied field too
         #expect(reopened.token(for: "http://third.local", entered: "third-token", filled: shown) == "third-token")
         #expect(reopened.token(for: "http://home.local:8765", entered: "", filled: shown) == "")
+        // a server that is picked from a list gets its own, not what was typed for the address that was there before
+        let home = "http://home.local:8765", other = "http://other.local:8765"
+        #expect(reopened.token(picking: other, inPlaceOf: home, entered: "typed") == "other-token")
+        #expect(reopened.token(picking: "http://third.local", inPlaceOf: home, entered: "typed") == "typed")
+        #expect(reopened.token(picking: other, inPlaceOf: "OTHER.local:8765/", entered: "typed") == "typed")
         // one that was taken out is gone for good
         reopened.authToken = ""
         _ = await reopened.connect(to: "http://other.local:8765")
