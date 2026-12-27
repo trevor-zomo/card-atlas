@@ -1358,14 +1358,15 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                         card = card.rotate(180)
                     card.save(image_dir / file_name, quality=95, **({"dpi": (dpi, dpi)} if dpi else {}))
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
-                if dpi and not row["dpi"]:
-                    row["dpi"] = round(dpi)
                 if not note or note == NOTE_CUT_OFF:
                     row[SIZE_COLUMN] = row[SIZE_COLUMN] or size
                 if note == NOTE_CUT_OFF:
                     cut_off = True
                 elif note:
                     notes.append(f"{side}: {note}")
+            # (a scan with a photo as its other side has no one resolution: see ``app_cards.card_dpi``)
+            stated = {round(side[2]) if side[2] else "" for side in sides if side is not None and side[0] is not None}
+            row["dpi"] = stated.pop() if len(stated) == 1 else ""
             if not split_odd and mispaired is not None and index >= mispaired:
                 notes.append(f"{MISSING_PAGE}: from this card on, the front and the back "
                              "may be of different cards")

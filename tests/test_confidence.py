@@ -5,7 +5,7 @@ import json
 import pytest
 from PIL import Image, ImageDraw
 
-from card_grading import app_cards, capture, centering, condition, confidence, grader, prices
+from card_grading import app, app_cards, capture, centering, condition, confidence, grader, prices
 
 
 def measured(**changes):
@@ -201,6 +201,42 @@ def test_a_picture_that_states_no_resolution_is_measured_by_the_card_it_shows(tm
     with Image.open(tmp_path / "clean.png") as image:
         assert app_cards.card_dpi({}, image) == (4312 / 3.5, False)
         assert app_cards.card_dpi({"brand": "Topps Mini"}, image) == (4312 / 3.125, False)
+        # a scan of the other side is a better ruler: cards of other sizes are not 3.5 inches long
+        for length, dpi in ((1125, 300), (2250, 600)):
+            other = Image.new("RGB", (length * 2 // 3, length))
+            assert app_cards.card_dpi({}, image, other) == (4312 / 3.5, False)
+            other.info["dpi"] = (dpi, dpi)
+            assert app_cards.card_dpi({}, image, other) == (4312 / 3.75, False)
+            assert app_cards.card_dpi({}, other, image) == (dpi, True)
+
+
+@pytest.mark.parametrize("front, back, dpi", [
+    ((1, 300), (3, None), ""), ((1, 300), (3, None), "300"), ((3, None), (1, 300), ""), ((2, 600), (1, 300), "")])
+def test_a_photo_beside_a_scan_is_measured_at_its_own_scale(tmp_path, front, back, dpi):
+    """The limit of a card does not change when one of its sides is taken again with a phone."""
+    scans = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "scan.png", 1, worn=True, dpi=300), dpi="300"))
+    files = {f"{side}_file": drawn(tmp_path, f"{side}.png", scale, worn=True, dpi=stated)["front_file"]
+             for side, (scale, stated) in (("front", front), ("back", back))}
+    # (the catalogue may still have the resolution of the scan for both, from an upload of long ago)
+    found = app_cards.measured_row(tmp_path, measured(**files, dpi=dpi, capture_source="photo"))
+    assert prices.scan_grade(found) == prices.scan_grade(scans)
+    assert float(found["corner_wear"]) == pytest.approx(float(scans["corner_wear"]), abs=.03)
+    assert (found["corners_seen"], found["back_corners_seen"]) == ("4", "4")
+
+
+@pytest.mark.parametrize("front, back", [((2, None), (3, None)), ((3, None), (2, None)), ((1, 300), (3, None))])
+def test_the_inspector_shows_the_limit_that_is_saved_of_two_pictures_of_different_sizes(tmp_path, front, back):
+    (tmp_path / "images").mkdir()
+    files = {f"{side}_file": drawn(tmp_path, f"images/{side}.png", scale, worn=True, dpi=stated)["front_file"]
+             for side, (scale, stated) in (("front", front), ("back", back))}
+    row = measured(**files, dpi="", capture_source="photo", status="ok", batch="box01", position="1")
+    app_cards.measure_centering(tmp_path, [row])
+    app.write_catalogue(tmp_path, list(row), [row])
+    app.save_settings(tmp_path, {"auto": False, "notify": False})
+    api = app.CardApp(tmp_path)
+    for side in ("front", "back"):
+        found = api.inspect_boundary("one", side, with_defects=True)["defects"]
+        assert str(found["ceiling"]) == row["scan_grade"]
 
 
 @pytest.mark.parametrize(("worst", "shape", "limits", "binding"), [

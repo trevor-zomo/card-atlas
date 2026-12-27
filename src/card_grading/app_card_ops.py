@@ -37,7 +37,6 @@ from card_grading import (
     print_frame,
     rescan_center,
     scanner_bands,
-    scans,
     severity,
     specimens,
     storage,
@@ -50,7 +49,6 @@ from card_grading.app_cards import (
     KEPT_APART_COLUMN,
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
-    _dpi,
     card_dpi,
     card_view,
     clean_field,
@@ -177,8 +175,8 @@ class CardOpsMixin:
                 with suppress(ApiError, OSError, ValueError):
                     _, path = self._resolve_card_image(group, peer["card_id"], side)
                     with Image.open(path) as photo:
-                        dpi = _dpi(peer) or scans.stated_dpi(photo)
-                        if dpi and photo.getexif().get(274, 1) == 1:
+                        dpi, known = card_dpi(peer, photo)
+                        if known and photo.getexif().get(274, 1) == 1:
                             item = photo.convert("RGB"), dpi, capture.is_cut_off(peer)
             yield item
 
@@ -216,23 +214,15 @@ class CardOpsMixin:
         """Keep ordinary overlays single-sided. Only the defect inspector needs the opposing face."""
         _, rows = read_catalogue(self.library)
         row, path = self._resolve_card_image(rows, card_id, side)
-        dpi = _dpi(row)
-        known = bool(dpi)
-        # measured_row uses the resolution that the front states for both faces when the catalogue omits it.
-        # A missing front must still leave the back available for inspection.
-        if not dpi and side == "back" and row.get("front_file"):
-            with suppress(ApiError, OSError):
-                _, front = self._resolve_card_image(rows, card_id, "front")
-                with Image.open(front) as source:
-                    dpi = scans.stated_dpi(source) or 0
-                    known = bool(dpi)
         source = path.read_bytes()
         digest = hashlib.sha256(source).hexdigest()
-        with Image.open(io.BytesIO(source)) as image:
-            if not dpi:
-                dpi, known = card_dpi(row, image)
+        opposite = "back" if side == "front" else "front"
+        with ExitStack() as faces, Image.open(io.BytesIO(source)) as image:
+            beside = None   # (not read: its size and its resolution say how large the card is on this face)
+            with suppress(ApiError, OSError):
+                beside = faces.enter_context(Image.open(self._resolve_card_image(rows, card_id, opposite)[1]))
+            dpi, known = card_dpi(row, image, beside)
             if with_defects:
-                opposite = "back" if side == "front" else "front"
                 paired = bool(row.get(f"{opposite}_file"))
                 other = None
                 with ExitStack() as stack:
@@ -243,6 +233,12 @@ class CardOpsMixin:
                             candidate = stack.enter_context(Image.open(io.BytesIO(other_source)))
                             candidate.load()
                             other = candidate
+                            # at the scale of the face on screen, as measured_row has the back at that of the front
+                            resolution, stated = card_dpi(row, candidate, image)
+                            if side == "back":
+                                known = stated
+                            if abs((scale := dpi / resolution) - 1) > .03:
+                                other = candidate.resize([round(length * scale) for length in candidate.size])
                     suspect = "may be of different cards" in (row.get("note") or "")
                     if other is not None:
                         suspect = suspect or source == other_source

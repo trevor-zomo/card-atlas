@@ -239,6 +239,20 @@ def test_a_damaged_note_beside_one_picture_does_not_keep_the_cards_out(tmp_path,
         assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
 
 
+def test_a_card_has_a_resolution_in_the_catalogue_when_both_of_its_sides_state_it(tmp_path):
+    folder, library = tmp_path / "scans", tmp_path / "library"
+    front, back = make_card((200, 40, 40)), print_card()
+    for number, (one, other) in enumerate([(300, 300), (300, None), (None, 300), (None, None), (300, "none")], start=1):
+        for name, image, dpi in ((f"card{number}.jpg", front, one), (f"card{number}_b.jpg", back, other)):
+            folder.mkdir(exist_ok=True)
+            if dpi is None:                                 # a photo, taken from closer by than the scan is large
+                image.resize((image.width * 2, image.height * 2)).save(folder / name)
+            elif dpi != "none":
+                save(image, folder / name, dpi)
+    rows = capture.import_folder(folder, library, "mixed", photo=False)
+    assert [str(row["dpi"]) for row in rows] == ["300", "", "", "", "300"]
+
+
 def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
     folder, library = tmp_path / "photos", tmp_path / "library"
     for number in range(4):

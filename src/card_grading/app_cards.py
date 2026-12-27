@@ -115,15 +115,21 @@ def _dpi(row: dict) -> float:
         return 0.0
 
 
-def card_dpi(row: dict, image: Image.Image) -> tuple[float, bool]:
+def card_dpi(row: dict, image: Image.Image, other: Image.Image | None = None) -> tuple[float, bool]:
     """How many pixels an inch of the card takes in its image, and whether the catalogue or the file states it.
 
     When neither does (a phone photo, a scan that a program has saved again), the card is the ruler:
-    its image is cropped to it, and how long a card is, is known.
+    its image is cropped to it, and its ``other`` side, which is as long, may be a scan that states
+    its resolution. If not, how long a card is, is known. What the catalogue says of a card with a
+    photo is of the side that was scanned.
     """
-    stated = _dpi(row) or scans.stated_dpi(image)
-    if stated:
+    def stated_of(side: Image.Image) -> float | None:
+        return (row.get("capture_source") != "photo" and _dpi(row)) or scans.stated_dpi(side)
+
+    if stated := stated_of(image):
         return stated, True
+    if other is not None and (stated := stated_of(other)):
+        return stated * max(image.size) / max(other.size), False
     mini = row.get(capture.SIZE_COLUMN) == scans.MINI or (row.get("brand") or "").upper().endswith(sets.MINI_BRAND)
     return max(image.size) / scans.CARD_SIZES_INCHES[scans.MINI if mini else scans.STANDARD][1], False
 
@@ -391,15 +397,15 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                 if scan is row:
                     return {}
                 continue
-            front = Image.open(library / scan["front_file"])
+            front, back = Image.open(library / scan["front_file"]), None
             opened.append(front)
-            resolution, known = card_dpi(scan, front)
-            back = None
             if scan.get("back_file") and (library / scan["back_file"]).is_file():
                 back = Image.open(library / scan["back_file"])
                 opened.append(back)
-                scale = 1 if known else resolution / card_dpi(scan, back)[0]
-                if abs(scale - 1) > .03:   # two photos of a card, one taken from closer by than the other
+            resolution, known = card_dpi(scan, front, back)
+            if back is not None:
+                scale = resolution / card_dpi(scan, back, front)[0]
+                if abs(scale - 1) > .03:   # two photos, one taken from closer by, or a photo beside a scan
                     back = back.resize([round(side * scale) for side in back.size])
                 back = _same_way_up(first.setdefault("back", back), back)
             front = _same_way_up(first.setdefault("front", front), front)
