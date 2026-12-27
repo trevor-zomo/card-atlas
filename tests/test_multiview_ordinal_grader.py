@@ -43,6 +43,7 @@ def _load(path: Path, name: str) -> Any:
     return mod
 
 
+sys.path.insert(0, str(SCRIPT.parent))   # (it imports from v7 beside it, as when it is run)
 mv = _load(SCRIPT, "train_multiview_ordinal_grader")
 
 

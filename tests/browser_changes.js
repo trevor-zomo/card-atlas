@@ -247,17 +247,17 @@ async function checkLibraryChanges(expectedLibrary) {
   $("quick-close").click();
   await openIdentities();
   await until(() => idReview.data, "Identify did not open");
-  const first = idReview.data;
+  const postponed = idReview.data;
   press("#identity-review","Review later");
-  await until(() => !idReview.writing && idReview.data && idReview.data !== first &&
-    identityQueue().items.some(i => i.card_id === first.card_id && i.status === "later"), "Identify did not go on to the next card");
+  await until(() => !idReview.writing && idReview.data && idReview.data !== postponed &&
+    identityQueue().items.some(i => i.card_id === postponed.card_id && i.status === "later"), "Identify did not go on to the next card");
   check(identityDialog.contains(document.activeElement), "Identify lost the keyboard after a decision");
   await new Promise(closed => {
     identityDialog.addEventListener("close",closed,{once:true});
     $("identity-close").click();
   });
-  await openIdentities("later",first.card_id);
-  await until(() => idReview.data?.card_id === first.card_id, "The card was not kept for later");
+  await openIdentities("later",postponed.card_id);
+  await until(() => idReview.data?.card_id === postponed.card_id, "The card was not kept for later");
   click("#identity-review","Return to list");
   await until(() => !idReview.writing && !identityQueue().items.some(i => i.status === "later"), "The card did not return");
   $("identity-close").click();

@@ -32,3 +32,12 @@ def test_the_page_when_two_things_happen_at_once(sample, moment):
     report = json.loads(done.stdout)
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["wrong"] == []
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: the scripts cannot be read")
+@pytest.mark.parametrize("script", ["browser_changes.js", "browser_desk.js"])
+def test_the_scripts_of_the_browser_check_can_be_read(script):
+    """Only the check with Chrome runs them. A name that two branches gave to something merges without a conflict."""
+    done = subprocess.run([NODE, "--check", ROOT / "tests" / script],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
