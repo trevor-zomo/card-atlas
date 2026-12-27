@@ -223,7 +223,7 @@ When `--token` or `CARD_GRADING_APP_TOKEN` is set:
 ./scripts/deploy_nas.sh
 ```
 
-By default, it uploads source code only, rebuilds the container inside CT 107 on port `8765`, and verifies `/api/ping`. While the app is scanning or busy with another job it was asked to do, the running container is left alone and the script stops (`FORCE=1` ends the job).
+By default, it uploads source code only, rebuilds the container inside CT 107 on port `8765`, and verifies `/api/ping`. While the app is scanning or busy with another job it was asked to do, or does not say what it is doing, the running container is left alone and the script stops (`FORCE=1` ends the job). With `--sync-library` it asks before the library is sent and again before the switch, and removes the copy it sent when it has to stop there.
 
 > [!WARNING]
 > Only pass `--sync-library` when intentionally replacing the NAS library from a verified local backup. It builds and checks a staged snapshot, briefly stops the backend, verifies the destination against its last sync baseline, and performs an atomic directory switch on Linux (rolling back automatically if startup fails). Keep the printed previous-library staging path until you have verified the active copy. A non-empty destination without a matching baseline requires manual reconciliation.

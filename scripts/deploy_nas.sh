@@ -41,6 +41,35 @@ ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- sh -c 'rm -rf /opt/card-grading/src &
 echo "==> Building the image inside CT ${CT_ID}..."
 ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- sh -c 'cd /opt/card-grading && docker compose build'"
 
+# What the app has been asked to do and has not finished, or that it does not say. Nothing when no app runs there.
+running_jobs() {
+  ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- docker exec -i card-grading-backend python -" 2>/dev/null <<'PY' || true
+import json, os, urllib.request
+token = os.environ.get("CARD_GRADING_APP_TOKEN", "")
+question = urllib.request.Request("http://127.0.0.1:8765/api/jobs", headers={"Authorization": "Bearer " + token})
+try:
+    jobs = json.load(urllib.request.urlopen(question, timeout=15))
+    lanes = [jobs[lane] or {} for lane in ("scan", "work")]
+    print(", ".join(job["name"] for job in lanes if job.get("state") == "running" and not job.get("automatic")))
+except Exception as error:
+    if not isinstance(getattr(error, "reason", None), ConnectionRefusedError):
+        print(f"it does not say: {error!r}")
+PY
+}
+
+# A new container ends what the old one does: a scan would stop halfway through its stack
+stop_if_busy() {
+  local jobs
+  jobs="$(running_jobs)"
+  [[ -n "$jobs" && "${FORCE:-0}" != 1 ]] || return 0
+  echo "The app is busy ($jobs). The new version is built but not started." >&2
+  echo "Run this again when that has finished, or with FORCE=1 to end it now." >&2
+  [[ -z "$stage" ]] || ssh "$NAS_HOST" "sudo rm -rf '$stage'"   # the copy of the library that was just sent
+  exit 1
+}
+
+stage=""
+stop_if_busy
 if [[ "$SYNC_LIBRARY" -eq 1 ]]; then
   echo "==> Staging a verified snapshot on the NAS..."
   parent=/data/apps/card-grading
@@ -50,29 +79,7 @@ if [[ "$SYNC_LIBRARY" -eq 1 ]]; then
     --exclude='*-wal' --exclude='*-shm' --exclude='*-journal' --rsync-path="sudo rsync" \
     "$TEMP/my_cards/" "$NAS_HOST:$stage/"
   ssh "$NAS_HOST" "sudo chown -R 100000:100000 '$stage'"
-fi
-
-# What the app has been asked to do and has not finished. Nothing when no app runs there or it does not answer.
-running_jobs() {
-  ssh "$NAS_HOST" "sudo pct exec ${CT_ID} -- docker exec -i card-grading-backend python -" 2>/dev/null <<'PY' || true
-import json, os, urllib.request
-token = os.environ.get("CARD_GRADING_APP_TOKEN", "")
-question = urllib.request.Request("http://127.0.0.1:8765/api/jobs", headers={"Authorization": "Bearer " + token})
-jobs = json.load(urllib.request.urlopen(question, timeout=15)).values()
-print(", ".join(job["name"] for job in jobs
-                if isinstance(job, dict) and job.get("state") == "running" and not job.get("automatic")))
-PY
-}
-
-# A new container ends what the old one does: a scan would stop halfway through its stack
-jobs="$(running_jobs)"
-if [[ -n "$jobs" && "${FORCE:-0}" != 1 ]]; then
-  echo "The app is busy ($jobs). The new version is built but not started." >&2
-  echo "Run this again when that has finished, or with FORCE=1 to end it now." >&2
-  exit 1
-fi
-
-if [[ "$SYNC_LIBRARY" -eq 1 ]]; then
+  stop_if_busy   # (sending the library takes a while)
   echo "==> Verifying the staged restore before switching. Previous library will remain at $stage"
   ssh "$NAS_HOST" "sudo python3 - activate '$stage' '$parent/my_cards' --ct $CT_ID" < "$SCRIPT_DIR/library_snapshot.py"
 else

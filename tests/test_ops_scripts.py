@@ -14,10 +14,11 @@ from card_grading import app
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# the NAS: a container that is busy with $JOBS, or none when that says "gone"
+# the NAS: a container that is busy with $JOBS, or none when that says "gone". Once the library was sent, with $LATER
 NAS = '''echo "$*" >> "$CALLS"
 case "$*" in
-  *"docker exec"*) [ "$JOBS" = gone ] && exit 1; echo "$JOBS" ;;
+  *"docker exec"*) grep -q ^rsync "$CALLS" && JOBS="$LATER"; [ "$JOBS" = gone ] && exit 1; echo "$JOBS" ;;
+  *"mktemp -d"*) echo /data/apps/card-grading/.library.Ab12 ;;
   *"ip -4"*) echo 10.0.0.7 ;;
 esac'''
 # a Spark: runs what it is told, and answers for its services as systemctl(1) says: `enable` fails when one of
@@ -31,7 +32,7 @@ done
 case "$verb" in enable) exit $down ;; is-active) exit $up ;; esac'''
 
 
-def run(script, folder, stand_ins, **variables):
+def run(script, folder, stand_ins, *arguments, **variables):
     """What a script does on a computer where ``stand_ins`` take the place of the programs of those names."""
     folder.mkdir(exist_ok=True)
     for name, text in stand_ins.items():
@@ -39,9 +40,9 @@ def run(script, folder, stand_ins, **variables):
         (folder / name).chmod(0o755)
     calls = folder / "calls.txt"
     calls.write_text("")
-    result = subprocess.run(["bash", str(ROOT / script)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                            timeout=60, env={**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}",
-                                             "CALLS": str(calls), **variables})
+    path = f"{folder}{os.pathsep}{os.environ['PATH']}"
+    result = subprocess.run(["bash", str(ROOT / script), *arguments], stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=60, env={**os.environ, "PATH": path, "CALLS": str(calls), **variables})
     return result, calls.read_text()
 
 
@@ -55,6 +56,28 @@ def test_a_new_version_does_not_end_what_the_app_is_doing(tmp_path, jobs, force,
     assert started or "The app is busy (Scan batch 4)" in result.stderr
 
 
+@pytest.mark.parametrize(("before", "after"), [("Scan batch 4", ""), ("", "Scan batch 4"), ("", "")])
+def test_the_library_is_not_sent_to_a_busy_app_and_no_copy_of_it_is_left_behind(tmp_path, before, after):
+    checkout = tmp_path / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    (checkout / ".venv/bin").mkdir(parents=True)
+    for name in ("Dockerfile", ".dockerignore", "docker-compose.yml", "pyproject.toml", "README.md", "LICENSE", "src",
+                 "scripts/library_snapshot.py"):
+        (checkout / name).symlink_to(ROOT / name)
+    shutil.copy(ROOT / "scripts/deploy_nas.sh", checkout / "scripts")
+    python = checkout / ".venv/bin/python"   # (library_snapshot.py prepare LIBRARY FOLDER has tests of its own)
+    python.write_text('#!/bin/bash\nmkdir "$4/my_cards"\n')
+    python.chmod(0o755)
+    stand_ins = {"ssh": NAS, "rsync": 'echo "rsync $*" >> "$CALLS"', "curl": "", "sleep": ""}
+    result, calls = run(checkout / "scripts/deploy_nas.sh", tmp_path / "bin", stand_ins, "--sync-library",
+                        JOBS=before, LATER=after)
+    copy = "/data/apps/card-grading/.library.Ab12"
+    assert (f"/my_cards/ nas:{copy}/" in calls) == (not before)
+    assert (f"sudo rm -rf '{copy}'" in calls) == bool(after)
+    assert (f"activate '{copy}'" in calls) == (result.returncode == 0) == (not before and not after)
+    assert result.returncode == 0 or "The app is busy (Scan batch 4)" in result.stderr
+
+
 def test_the_deploy_script_asks_the_app_for_the_jobs_that_somebody_started(serve_library, tmp_path):
     question = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", (ROOT / "scripts/deploy_nas.sh").read_text(), re.S)[1]
     with serve_library(tmp_path / "box", token="secret") as (api, address):
@@ -65,13 +88,16 @@ def test_the_deploy_script_asks_the_app_for_the_jobs_that_somebody_started(serve
                                   env={**os.environ, "CARD_GRADING_APP_TOKEN": token})
 
         assert answer().stdout.strip() == ""
-        api.jobs["work"] = app.Job("Prices", False, automatic=True)
+        api.jobs["work"] = app.Job("Label and score", False, kind="pipeline", automatic=True)
         assert answer().stdout.strip() == ""   # the app takes that up again by itself
         api.jobs["scan"] = app.Job("Scan batch 4", True, lane="scan", kind="scan")
         assert answer().stdout.strip() == "Scan batch 4"
-        assert answer("wrong").returncode
-        api.jobs["scan"].state = "done"
+        api.jobs["work"].automatic = False   # Run all steps
+        assert answer().stdout.strip() == "Scan batch 4, Label and score"
+        api.jobs["scan"].state = api.jobs["work"].state = "done"
         assert answer().stdout.strip() == ""
+        assert answer("wrong").stdout.startswith("it does not say: ")   # that is no reason to go on
+    assert answer().stdout.strip() == ""   # nobody listens there any more
 
 
 @pytest.mark.parametrize("name", ["CARD_READER_URL", "CARD_GRADER_URL"])

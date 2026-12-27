@@ -32,6 +32,21 @@ def test_snapshot_detects_modified_destination_and_broken_transfer(tmp_path):
         snapshot.verify(stage)
 
 
+def test_a_price_list_that_cannot_be_read_goes_along_as_it_is(tmp_path, capsys):
+    source, out = tmp_path / "box", tmp_path / "staging"
+    out.mkdir()
+    capture.write_catalogue(source / "cards.csv", ["card_id"], [{"card_id": "a"}])
+    in_latin = "year,brand,card_number,player\n1975,TOPPS,1,JOS\u00c9\n".encode("latin-1")
+    (source / pricedb.GUIDE_FILE).write_bytes(in_latin)
+    snapshot.prepare(source, out)
+    assert f"{source / pricedb.GUIDE_FILE} cannot be read" in capsys.readouterr().out
+    assert (out / "box" / pricedb.GUIDE_FILE).read_bytes() == in_latin
+    # and the app that opens the copy changes nothing of it
+    app.CardApp(out / "box", "", "").state()
+    snapshot.settle(out / "box")
+    assert snapshot.revision(out / "box") == json.loads((out / "box" / snapshot.MANIFEST).read_text())
+
+
 def test_cancelled_start_rolls_back_both_directories(tmp_path, monkeypatch):
     source = tmp_path / "box"
     out = tmp_path / "staging"
