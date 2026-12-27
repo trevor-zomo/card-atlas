@@ -82,17 +82,18 @@ def decision(card, issue, check, copies, fee, target, in_focus):
                 queued=card["triage"] == "submit", copies=copies)
 
 
-def scenarios(card, raw, cost):
-    """Never substitute a neighboring grade for a missing quote, even below the limit."""
+def scenario(card: dict, grade: int | None, raw: int | None, cost: int) -> dict:
+    """Price one outcome in cents, without substituting a nearby grade or the scan limit."""
     limit = card["grade_review"]["ceiling"]
-    ladder = []
-    for grade in range(6, 11):
-        price = quote(card, prices.GRADED_FIELDS[grade])
-        net = price - cost if price is not None else None
-        gain = net - raw if raw is not None and net is not None else None
-        ladder.append(dict(grade=grade, price=price, net=net, gain=gain,
-                           above_limit=limit is not None and grade > limit))
-    return ladder
+    price = quote(card, prices.GRADED_FIELDS[grade]) if grade in prices.GRADED_FIELDS else None
+    net = price - cost if price is not None else None
+    gain = net - raw if raw is not None and net is not None else None
+    return dict(grade=grade, price=price, net=net, gain=gain,
+                above_limit=limit is not None and grade is not None and grade > limit)
+
+
+def scenarios(card, raw, cost):
+    return [scenario(card, grade, raw, cost) for grade in prices.display_grades(card)]
 
 
 def _first_grade(ladder, minimum):

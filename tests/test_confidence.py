@@ -304,6 +304,18 @@ def test_why_explains_each_source_and_evidence_independently():
     assert "unlikely" in review()["explanation"]["outlook"]
 
 
+@pytest.mark.parametrize(("face", "name", "code"), [
+    ("front", "top-left", "tl"), ("front", "bottom-right", "br"),
+    ("back", "top-right", "tr"), ("back", "bottom-left", "bl"),
+])
+def test_grade_links_the_recorded_corner_not_a_second_or_unknown_finding(face, name, code):
+    note = f"{face} {name} corner worn back 0.17 mm; back top-left corner discoloured"
+    factor = review(condition_note=note)["explanation"]["factors"][1]
+    assert (factor["side"], factor["corner"]) == (face, code)
+    assert "corner" not in review(condition_note="back unknown corner discoloured")["explanation"]["factors"][1]
+    assert "corner" not in review(condition_grade="10", condition_note=note)["explanation"]["factors"][1]
+
+
 def test_incomplete_corner_limit_opens_the_face_that_needs_inspection():
     old = review(condition_grade="9", condition_note="only 2 of the front's 4 corners were seen",
                  corners_seen="2", back_corners_seen="", feed_edge_ceilings="")

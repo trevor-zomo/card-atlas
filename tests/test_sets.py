@@ -1,10 +1,11 @@
 import csv
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("cv2")
 
-from card_grading import capture, identify, prices, sets  # noqa: E402
+from card_grading import capture, identify, offline, prices, sets  # noqa: E402
 
 LIST = """Reggie Jackson #650|1.86|31.00|166.71
 Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
@@ -25,6 +26,13 @@ Complete Set|29.98||
 RETAIL BOX #n/a|||""".splitlines()
 
 
+def test_set_names_keep_league_initials_and_possessives():
+    assert sets._brand_label("BOWMAN'S BEST FOOTBALL") == "Bowman's Best Football"
+    assert sets._brand_label("TOPPS USFL FOOTBALL") == "Topps USFL Football"
+    assert sets._brand_label("SPX (SPX1-SPX50) BASKETBALL") == "SPx (SPX1-SPX50) Basketball"
+    assert sets._brand_label("BE A PLAYER HOCKEY") == "Be a Player Hockey"
+
+
 def card(number, player, card_id="box01-0001", **more):
     code = identify.card_code("1981", "FLEER", number, player)
     return {"card_id": card_id, "batch": "box01", "position": card_id[-1], "year": "1981", "brand": "FLEER",
@@ -41,6 +49,197 @@ def make_library(tmp_path, rows):
 def read(path):
     with open(path, newline="") as f:
         return list(csv.DictReader(f))
+
+
+def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path):
+    library = make_library(tmp_path, [card("1", "TEST PLAYER", year="1976", brand="TOPPS FOOTBALL")])
+    sets.add_set(library, "1976", "Topps", ["Baseball Player #1|4.50||"], "baseball")
+    listing = tmp_path / "football.txt"
+    listing.write_text("Test Player #1|2|40|80|15|10|6|Raw and graded guides\n"
+                       "Second Player #2||||7|||Grade 8 guide\n")
+    args = ["--library", str(library), "--sport", "football"]
+    sets.main([*args, "--add", "1976", "Topps", "--list", str(listing), "--source", "football"])
+    guide = read(library / prices.GUIDE_FILE)
+    assert len(guide) == 3
+    baseball, first, second = guide
+    assert baseball["brand"] == "TOPPS" and baseball["price_ungraded"] == "4.50"
+    assert first["brand"] == second["brand"] == "TOPPS FOOTBALL"
+    assert [first[k] for k in prices.PRICE_FIELDS] == ["2.00", *([""] * 5), "6.00", "10.00", "15.00", "40.00", "80.00"]
+    assert first["source"] == "Raw and graded guides"
+    assert second["price_psa8"] == "7.00" and not second["price_ungraded"]
+    assert sets.load_checklist(library).cards[("1976", "toppsfootball", "1")]["source"] == "football"
+    sets.main([*args, "--missing", "1976", "Topps Football", "--output", str(tmp_path / "missing.csv")])
+    assert [entry["card_number"] for entry in read(tmp_path / "missing.csv")] == ["2"]
+    listing.write_text("Test Player #1|3|44|88\nOther Player #2|2||\n")
+    sets.main([*args, "--add", "1976", "Topps Football", "--list", str(listing), "--source", "new"])
+    _, first, second = read(library / prices.GUIDE_FILE)
+    assert first["price_psa6"] == "6.00" and first["price_psa8"] == "15.00" and "graded guides" in first["source"]
+    assert not second["price_psa8"] and second["source"] == "new"
+
+
+def test_vintage_prices_round_trip_through_free_lists_sqlite_catalogue_and_offline_guide(tmp_path):
+    library = make_library(tmp_path, [card("1", "TEST PLAYER", ai_grade="3")])
+    sets.add_set(library, "1981", "Fleer", ["Test Player #1|2|90|100|80|70|60|Sales|50|40|30|20|10"])
+    assert prices.price_library(library) == (1, 1)
+    row, = read(library / "cards.csv")
+    assert prices.judged_grade(row) == (3, 30)
+    assert [row[f"price_psa{n}"] for n in range(1, 11)] == [f"{n}0.00" for n in range(1, 11)]
+    exported = offline.guide_export(library)["sets"][0]["cards"][0]
+    assert exported["psa1"] == "10.00" and exported["psa5"] == "50.00"
+    sets.add_set(library, "1981", "Fleer", ["Test Player #1|3|99|111"], source="Refresh")
+    kept, = read(library / prices.GUIDE_FILE)
+    assert kept["price_psa3"] == "30.00" and "Sales" in kept["source"]
+    sets.add_set(library, "1981", "Fleer", ["Other Player #1|4"])
+    assert not read(library / prices.GUIDE_FILE)[0]["price_psa3"]
+
+
+def test_partial_list_only_fills_missing_prices_and_rejects_changed_printings_atomically(tmp_path):
+    library = tmp_path / "library"
+    sets.add_set(library, "1971", "Topps", ["Test Player #1|4|30|95", "Different Player #2|10"], "Original")
+    checklist = (library / sets.CHECKLIST_FILE).read_bytes()
+    listing = tmp_path / "prices.txt"
+    args = ["--library", str(library), "--add", "1971", "Topps", "--list", str(listing), "--source", "New",
+            "--fill-prices"]
+    listing.write_text("Test Player #1|5|200||||9||7|6|5")
+    sets.main(args)
+    guide = library / prices.GUIDE_FILE
+    kept, other = read(guide)
+    assert (kept["price_ungraded"], kept["price_psa9"], kept["price_psa10"]) == ("4.00", "30.00", "95.00")
+    assert (kept["price_psa3"], kept["price_psa4"], kept["price_psa6"]) == ("5.00", "6.00", "9.00")
+    assert "New" in kept["source"] and "Original" in kept["source"]
+    assert other["price_ungraded"] == "10.00" and not other["price_psa3"]
+    first = guide.read_bytes()
+    sets.main(args)
+    assert guide.read_bytes() == first
+    listing.write_text("Test Player #1||||25\nDifferent Player [Blue] #2||||50")
+    with pytest.raises(SystemExit, match="No exact guide entry"):
+        sets.main(args)
+    assert guide.read_bytes() == first and (library / sets.CHECKLIST_FILE).read_bytes() == checklist
+
+
+def test_several_lists_are_merged_once_with_separate_prices_and_sources(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    sets.add_set(library, "1990", "Upper Deck", ["Baseball Player #1|3"])
+    sets.add_set(library, "1990", "Upper Deck Hockey", ["First Player #1|4|||12", "Removed Player #2|1"])
+    files = [tmp_path / name for name in ("ud.txt", "pro.txt")]
+    files[0].write_text("First Player #1|5\n")
+    files[1].write_text("First Player #1|2\nSecond Player #2|1\n")
+    args = ["--library", str(library), "--sport", "hockey", "--add", "1990-91", "Upper Deck", "--list",
+            str(files[0]), "--add", "1990", "Pro Set", "--list", str(files[1])]
+    checks = []
+    monkeypatch.setattr(sets, "check_rows", lambda *a, **kw: checks.append(1) or 0)
+    sets.main([*args, "--source", "ud", "--source", "pro"])
+    assert checks == [1]
+    guide = read(library / prices.GUIDE_FILE)
+    assert [(r["brand"], r["source"], r["price_ungraded"], r["price_psa8"]) for r in guide] == [
+        ("PRO SET HOCKEY", "pro", "2.00", ""), ("PRO SET HOCKEY", "pro", "1.00", ""),
+        ("UPPER DECK", "", "3.00", ""), ("UPPER DECK HOCKEY", "ud", "5.00", "12.00")]
+    sets.main([*args, "--source", "shared"])
+    assert [r["source"] for r in read(library / sets.CHECKLIST_FILE)] == ["shared", "shared", "", "shared"]
+    assert not (library / "cards.csv").exists()
+
+
+def test_a_bad_batch_does_not_replace_any_existing_list(tmp_path):
+    sets.add_set(tmp_path, "1991", "Upper Deck Basketball", ["Original Player #1|3"])
+    before = {name: (tmp_path / name).read_bytes() for name in (sets.CHECKLIST_FILE, prices.GUIDE_FILE)}
+    first = tmp_path / "ud.txt"
+    first.write_text("New Player #1|2")
+    args = ["--library", str(tmp_path), "--sport", "basketball", "--add", "1991-92", "Upper Deck",
+            "--list", str(first)]
+    other = tmp_path / "other.txt"
+    for extra, message in [
+        (["--add", "1992", "Topps"], "--list"),
+        (["--add", "1992", "Topps", "--list", str(other)], "Cannot read"),
+        (["--add", "1991", "Upper-Deck Basketball", "--list", str(first)], "More than one"),
+        (["--source", "one", "--source", "two"], "--source"),
+    ]:
+        with pytest.raises(SystemExit, match=message):
+            sets.main([*args, *extra])
+    other.write_text("A box without a number")
+    with pytest.raises(SystemExit, match="no line"):
+        sets.main([*args, "--add", "1992", "Topps", "--list", str(other)])
+    assert all((tmp_path / name).read_bytes() == data for name, data in before.items())
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("blocked", [sets.CHECKLIST_FILE, prices.GUIDE_FILE])
+def test_batch_restores_both_files_if_replacement_fails(tmp_path, monkeypatch, existing, blocked):
+    checklist = tmp_path / sets.CHECKLIST_FILE
+    guide = tmp_path / prices.GUIDE_FILE
+    if existing:
+        sets.add_set(tmp_path, "1991", "Upper Deck Basketball", ["Original Player #1|3"])
+    original = {p: p.read_bytes() for p in (checklist, guide) if p.exists()}
+    replace = Path.replace
+
+    def reject_file(path, target):
+        if target == tmp_path / blocked:
+            if target == guide:
+                assert "NEW PLAYER" in checklist.read_text()
+            raise PermissionError("file is busy")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", reject_file)
+    with pytest.raises(PermissionError, match="file is busy"):
+        sets.add_sets(tmp_path, [
+            ("1991", "Upper Deck Basketball", ["New Player #1|2"], "one"),
+            ("1992", "Topps Basketball", ["Another Player #1|4"], "two"),
+        ])
+    assert {p: p.read_bytes() for p in (checklist, guide) if p.exists()} == original
+    assert not any(p.is_dir() for p in tmp_path.iterdir())
+
+
+def test_updating_a_private_guide_keeps_it_private(tmp_path):
+    sets.add_set(tmp_path, "1991", "Upper Deck", ["Original Player #1|3"])
+    paths = [tmp_path / name for name in (sets.CHECKLIST_FILE, prices.GUIDE_FILE)]
+    for path in paths:
+        path.chmod(0o600)
+    sets.add_set(tmp_path, "1991", "Upper Deck", ["New Player #1|2"])
+    assert all(path.stat().st_mode & 0o077 == 0 for path in paths)
+
+
+def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
+    listing = tmp_path / "guide.txt"
+    missing = tmp_path / "missing.csv"
+    args = ["--library", str(tmp_path), "--sport", "basketball"]
+    listing.write_text("East Player #67E|1\nWest Player #67 [West]|2\nMidwest Player #MW67|3\n")
+    sets.main([*args, "--add", "1981-82", "Topps Basketball", "--list", str(listing)])
+    sets.main([*args, "--missing", "1981", "Topps", "--output", str(missing)])
+    assert [r["card_number"] for r in read(missing)] == ["E67", "M67", "W67"]
+    with pytest.raises(sets.SetError, match="region"):
+        sets.add_set(tmp_path, "1981", "Topps Basketball", ["East Player #67|4", "West Player #67|5"])
+    listing.write_text("One Player / Two Player / Three Player #34-174-139|25\n")
+    sets.main([*args, "--add", "1980", "Topps", "--list", str(listing)])
+    guide = read(tmp_path / prices.GUIDE_FILE)
+    for year, number, expected in [("1981", "E67", "1.00"), ("1981", "67W", "2.00"), ("1981", "67", ""),
+                                   ("1980", "34-174-139", "25.00"), ("1980", "34", ""), ("1980", "139-174-34", "")]:
+        card = {"year": year, "brand": "TOPPS BASKETBALL", "card_number": number}
+        assert prices.guide_prices(card, guide)["price_ungraded"] == expected
+    with pytest.raises(SystemExit, match="year"):
+        sets.main([*args, "--add", "1981-85", "Topps", "--list", str(listing)])
+    with pytest.raises(SystemExit, match="maker"):
+        sets.main([*args, "--add", "1981", "Topps Hockey", "--list", str(listing)])
+
+
+def test_decimal_subset_numbers_keep_separate_prices(tmp_path):
+    sets.add_set(tmp_path, "1996", "Pinnacle", ["Paul Molitor #305.3|1", "Jeff Bagwell #305.6|2"])
+    guide = read(tmp_path / prices.GUIDE_FILE)
+    assert {r["card_number"] for r in read(tmp_path / "checklist.csv")} == {"305.3", "305.6"}
+    for number, expected in [("305.3", "1.00"), ("305.6", "2.00"), ("305", ""), ("3053", "")]:
+        card = {"year": "1996", "brand": "Pinnacle", "card_number": number}
+        assert prices.guide_prices(card, guide)["price_ungraded"] == expected
+    assert not sets.parse_list(["Batting average #.305", "Unrelated value #305.34"])
+
+
+def test_missing_football_can_be_exported_before_the_first_scan(tmp_path):
+    sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #2|2||"])
+    sets.add_set(tmp_path, "1976", "Topps Football", ["Football Player #10|3||", "Another Player #2|1||"])
+    assert not (tmp_path / "cards.csv").exists()
+    out = tmp_path / "want.csv"
+    sets.main(["--library", str(tmp_path), "--sport", "football", "--missing", "1976", "Topps",
+               "--output", str(out)])
+    assert read(out) == [{"card_number": "2", "player": "ANOTHER PLAYER"},
+                         {"card_number": "10", "player": "FOOTBALL PLAYER"}]
+    assert not (tmp_path / "cards.csv").exists()
 
 
 def test_a_list_of_a_set_fills_the_checklist_and_the_price_guide(tmp_path):

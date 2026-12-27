@@ -12,6 +12,7 @@ for backwards compatibility.
 from __future__ import annotations
 
 # ruff: noqa: F401 - re-exports public symbols from split app_* modules for compatibility
+import gzip
 import hashlib
 import json
 import shutil
@@ -46,6 +47,7 @@ from card_grading import (
     inbox,
     load_history,
     measurement_review,
+    miscut,
     offline,
     pricedb,
     prices,
@@ -91,7 +93,7 @@ from card_grading.app_cards import (
     submission,
     worth,
 )
-from card_grading.app_http import _read_static_asset, main, make_handler, make_server
+from card_grading.app_http import main, make_handler, make_server
 from card_grading.app_pipeline import PipelineMixin
 from card_grading.app_settings import (
     _UPLOAD_ID_RE,
@@ -197,7 +199,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # the set lists and prices as the phone keeps them (see ``guide``): what they were made from, the
         # answer and its version
         self._guide: tuple[tuple, bytes, str] | None = None
+        self._guide_gzip: bytes | None = None
         self._guide_lock = threading.Lock()
+        self._price_stats = pricedb.StatsCache()
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
@@ -276,7 +280,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     # ---- what the phone keeps for when the Mac is out of reach
 
-    def guide(self) -> tuple[bytes, str]:
+    def guide(self, *, compressed: bool = False) -> tuple[bytes, str]:
         """The set lists with their prices as the phone keeps them (see ``offline.guide_export``), and their version.
 
         They are made again only when a file that they come from has changed: the app's state
@@ -291,6 +295,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 if self._guide is None or self._guide[0] != made_from:
                     export = offline.guide_export(self.library, sync=False)
                     self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
+                    self._guide_gzip = None
+                if compressed:
+                    # Only a download needs gzip. Version checks and local searches use the original JSON.
+                    if self._guide_gzip is None:
+                        self._guide_gzip = gzip.compress(self._guide[1], compresslevel=1, mtime=0)
+                    return self._guide_gzip, self._guide[2]
                 return self._guide[1], self._guide[2]
         except (pricedb.PriceDbError, prices.PriceError) as error:
             raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
@@ -378,7 +388,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except sets.SetError:
             held = []
         try:
-            db_stats = pricedb.stats(self.library)
+            db_stats = pricedb.stats(self.library, cache=self._price_stats)
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
@@ -455,8 +465,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
-            STEP_GRADE: [row for row in rows if row.get("front_file")
-                         and duplicates.original(row)
+            STEP_GRADE: [row for row in rows if grader.batch_eligible(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }
@@ -479,10 +488,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         counts = {step: len(cards) for step, cards in waiting.items()}
         cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
         blocked = []
-        reader, grader_now = self.reader_state(), self.grader_state()
-        if counts[STEP_READ] and reader["reachable"] is False:
+        # Polling /api/jobs only needs the services with work waiting for them.
+        if counts[STEP_READ] and self.reader_state()["reachable"] is False:
             blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
-        if counts[STEP_GRADE] and grader_now["reachable"] is False:
+        if counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
             blocked.append({"step": STEP_GRADE, "reason": "the AI grader does not answer"})
         job = self.running(WORK_LANE)
         at_work = job is not None and job.kind == "pipeline"

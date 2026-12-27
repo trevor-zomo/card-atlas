@@ -57,6 +57,7 @@ from card_grading.capture import (
     is_cut_off,
     keep_original,
     read_catalogue,
+    rotate_saved,
     write_catalogue,
 )
 from card_grading.loads import load_key
@@ -368,12 +369,7 @@ def _turn_file(library: Path, file: str, rotation: int) -> Image.Image:
     The image as it was scanned is kept (see ``capture.keep_original``).
     """
     keep_original(library, file)
-    path = library / file
-    with Image.open(path) as image:
-        dpi = image.info.get("dpi")
-        turned = image.rotate(rotation, expand=True)
-    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
-    return turned
+    return rotate_saved(library / file, -rotation)
 
 
 def _as_read(library: Path, row: dict, ways: dict[str, tuple[int, str]] | None) -> dict[str, int]:
@@ -412,6 +408,17 @@ def _words(text: str) -> list[str]:
     return re.findall(r"[A-Z0-9']+", text.upper().replace(".", ""))
 
 
+def paired_name(row: dict) -> list[str]:
+    """The full name on both faces while a draft or saved identity agrees with the printed number."""
+    number = (row.get("read_number") or "").strip().lstrip("#").lower()
+    if not number or number != (row.get("card_number") or "").strip().lstrip("#").lower():
+        return []
+    name = _words(row.get("player") or "")
+    if len(name) < 2 or any(_words(row.get(face) or "") != name for face in ("read_front", "read_back")):
+        return []
+    return name
+
+
 def _title(text: str) -> str:
     """Title case, except for abbreviations such as DH."""
     return " ".join(word.upper() if len(word) <= 2 else word.capitalize() for word in text.split())
@@ -446,6 +453,11 @@ POSITION_PATTERNS = (
 # says that the text is none ("Home Run King", "Pitcher of the Year")
 POSITION_FILLERS = {"ROOKIE", "ROOKIES", "AND"}
 POSITIONS_SEPARATOR = " / "
+# Full labels emitted by the device reader. Single letters like P and C
+# are ambiguous across sports, so keep those abbreviations baseball-only.
+OTHER_POSITIONS = {"Quarterback", "Running Back", "Wide Receiver", "Tight End", "Linebacker",
+                   "Defensive End", "Defensive Tackle", "Cornerback", "Safety", "Punter", "Tackle", "Center",
+                   "Point Guard", "Shooting Guard", "Small Forward", "Power Forward"}
 
 
 def team_name(text: str) -> str:
@@ -486,6 +498,9 @@ def is_team_card(title: str) -> bool:
 def position_name(text: str) -> str:
     """The name that a card's position is kept under: every position in full, with " / " between several
     ("Second Base / Third Base" for "2B-3B"). Empty for a text that is no position ("Home Run King")."""
+    label = _title(" ".join(text.split()))
+    if label in OTHER_POSITIONS:
+        return label
     found = text.upper().replace(".", "")
     for pattern, short in POSITION_PATTERNS:
         found = re.sub(pattern, short, found)
@@ -549,7 +564,7 @@ def identity(front: dict, back: dict) -> dict:
 
     front_player, back_player = text(front, "player").upper(), text(back, "player").upper()
     year = re.search(r"(18|19|20)\d\d", text(back, "year"))
-    number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?)", text(back, "card_number"))
+    number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?|\d{1,3}\.\d)", text(back, "card_number"))
     # the maker's name ends where "Corp.", a comma or the year begins: "FLEER CORP., PHILA. PA" is FLEER
     brand_words = _words(re.split(r"[,(]", text(back, "brand"))[0])
     if brand_words[:1] == ["THE"]:   # "THE TOPPS COMPANY, INC." is TOPPS

@@ -184,11 +184,13 @@ struct GuideResultCard: View {
     }
 
     private func priceStrip(_ card: GuideCard) -> some View {
-        HStack(spacing: 6) {
+        let grades = (1...10).filter { $0 >= 8 || !card.price(at: $0).isEmpty }
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: grades.count > 3 ? 3 : 4)
+        return LazyVGrid(columns: columns, spacing: 6) {
             priceCell("Raw", card.ungraded)
-            priceCell("PSA 8", card.psa8)
-            priceCell("PSA 9", card.psa9)
-            priceCell("PSA 10", card.psa10)
+            ForEach(grades, id: \.self) { grade in
+                priceCell("PSA \(grade)", card.price(at: grade))
+            }
         }
     }
 
@@ -212,12 +214,11 @@ struct GuideResultCard: View {
 
     /// The prices of a card in one line: "$1.07 raw, PSA 9 $31".
     private func priceLine(_ card: GuideCard) -> String {
-        let parts: [String] = [
-            CardLogic.amount(card.ungraded).map { "\(CollectorStyle.compactMoney($0)) raw" },
-            CardLogic.amount(card.psa8).map { "PSA 8 \(CollectorStyle.compactMoney($0))" },
-            CardLogic.amount(card.psa9).map { "PSA 9 \(CollectorStyle.compactMoney($0))" },
-            CardLogic.amount(card.psa10).map { "PSA 10 \(CollectorStyle.compactMoney($0))" },
-        ].compactMap { $0 }
+        let parts = (0...10).compactMap { grade -> String? in
+            guard let value = CardLogic.amount(card.price(at: grade)) else { return nil }
+            let money = CollectorStyle.compactMoney(value)
+            return grade == 0 ? "\(money) raw" : "PSA \(grade) \(money)"
+        }
         return parts.isEmpty ? "no prices" : parts.joined(separator: ", ")
     }
 

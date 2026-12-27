@@ -581,6 +581,7 @@ module.exports = {
       check(card.value === "31" && queue() === button, "the button was replaced while it was being pressed");
       // the decision, while the library is read time and again: each says what it was when it was asked for
       const reads = [], decided = () => queue()["aria-pressed"] === "true";
+      const saving = () => queue().disabled && !decided();
       const arrive = async () => { for (const read of reads.splice(0)) read.release(); await settled(); };
       serve(page, {"/api/state": async () => {
         const door = hold(), was = JSON.parse(JSON.stringify(state));
@@ -593,10 +594,10 @@ module.exports = {
       pointer("click");
       button.onclick();
       await later();
-      check(decided(), "the answer to the edit took the decision back");
+      check(saving(), "a decision on its way does not say so after the answer to an edit");
       run("refresh()");
       await arrive();
-      check(decided(), "a library that was read before the decision was saved took it back");
+      check(saving(), "a decision on its way does not say so after a library that was read before");
       run("refresh()");
       const late = reads.splice(0);
       decision.release();
@@ -620,7 +621,7 @@ module.exports = {
       $("triagebar").children.find(other => other.className.includes("t-pass")).onclick();
       run("refresh()");
       await arrive();
-      check(!decided(), "a decision on its way is not shown");
+      check(queue().disabled && decided(), "a decision on its way is shown before it is saved");
       decision.release();
       await settled();
       check(decided(), "a decision that was refused is still shown");
@@ -633,8 +634,9 @@ module.exports = {
       decision.release();
       await settled();
       await arrive();
-      check(card.triage === "pass" && evaluate()["aria-pressed"] === "true", "the answer to one decision took the next one back");
+      check(card.triage === "pass" && !evaluate().disabled, "a second decision was taken while the first was on its way");
       second.release();
+      evaluate().onclick();
       await settled();
       await arrive();
       check(card.triage === "evaluate" && evaluate()["aria-pressed"] === "true", "the second of two decisions is not there in the end");

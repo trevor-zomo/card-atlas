@@ -1,0 +1,12 @@
+{
+  "name": "cardatlas-web",
+  "private": true,
+  "packageManager": "bun@1.5.0",
+  "scripts": {
+    "build": "bun frontend/build.mjs",
+    "dev": "bun frontend/dev.mjs",
+    "typecheck": "bun check --no-script -p frontend/tsconfig.json",
+    "test": "bun frontend/build.mjs --check && bun tests/page_harness.js",
+    "test:node": "node tests/page_harness.js"
+  }
+}

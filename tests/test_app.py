@@ -1,4 +1,5 @@
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -913,6 +914,8 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     assert call(url)[1]["session"] == "new"
     for invalid in ({"edge": "C"}, {"session": "../other"}, {"profile": "invalid"}):
         assert call(url, options | invalid)[0] == 400
+    for invalid in [None, "100", {"detail": 1}, {"double_feed": []}, {"quality": 100}, {"detail": True}]:
+        assert call(url, options | {"capture_options": invalid})[0] == 400
     assert not started.is_set()
     assert call(url, options)[0] == 200 and started.wait(5)
     assert call(url, options)[0] == 409
@@ -929,11 +932,25 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
         assert response.headers["Content-Type"] == "image/tiff" and response.read() == originals[0]
     with urllib.request.urlopen(base + "saved_2.png") as response:
         assert response.headers["Content-Type"] == "image/png"
+    with urllib.request.urlopen(base + "source_1.png") as response:
+        assert response.headers["Content-Type"] == "image/png"
+        with Image.open(io.BytesIO(response.read())) as view:
+            assert 1050 < view.width < 1296 and 750 < view.height < 1181
+    assert call(base + "source_3.png")[0] == 404
+    assert call(base + "source_01.png")[0] == 404
+    status, review = call(base + "edges.json")
+    assert status == 200 and review["channels"] == report["channels"]
+    assert call(base + "report.json")[1] == report
     assert call(base + "request.json")[0] == 404 and call(base + "..%2Fcards.csv")[0] == 404
     sample = library / "calibration" / report["session"] / report["id"] / "crop_1.jpg"
     sample.unlink()
     sample.symlink_to(library / "cards.csv")
     assert call(base + sample.name)[0] == 404
+    tiff = sample.with_name("page_0001.tif")
+    tiff.unlink()
+    tiff.symlink_to(sample.with_name("page_0002.tif"))
+    assert call(base + "source_1.png")[0] == 404
+    assert call(base + "edges.json")[0] == 404
 
 
 def test_bulk_kept_apart(server, library):
@@ -1219,6 +1236,26 @@ def test_update_card_looks_up_local_price_db(server, library):
     assert (card["price_ungraded"], card["price_psa9"], card["price_psa10"]) == ("12.00", "50.00", "363.64")
 
 
+def test_reader_receives_the_original_jpeg_when_the_scan_fits(server, library):
+    relative = "images/box01/box01-0001_front.jpg"
+    url = server + "/image/" + relative
+    original = (library / relative).read_bytes()
+    with urllib.request.urlopen(url) as response:
+        source_tag = response.headers["ETag"]
+        assert response.read() == original
+    for width in (750, 1600):
+        with urllib.request.urlopen(f"{url}?w={width}") as response:
+            assert response.headers["ETag"] == source_tag
+            assert response.read() == original
+    with urllib.request.urlopen(url + "?w=360") as response:
+        assert response.headers["ETag"] != source_tag
+        assert Image.open(response).size == (360, 504)
+    # A tall scan must still respect the maximum height.
+    Image.new("RGB", (100, 600)).save(library / relative)
+    with urllib.request.urlopen(url + "?w=100") as response:
+        assert Image.open(response).size == (50, 300)
+
+
 def test_image_etag_304_not_modified(server):
     url = server + "/image/images/box01/box01-0001_front.jpg?w=120"
     with urllib.request.urlopen(url) as response:
@@ -1266,7 +1303,8 @@ def test_assess_is_cancellable_and_supports_batch_scope(server, library, tmp_pat
 def _web_ui_source() -> str:
     """All web UI assets (HTML, CSS, and split JS modules) concatenated for contract checks."""
     root = app.STATIC_DIR
-    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*")) if p.is_file()]
+    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*"))
+             if p.suffix in {".js", ".ts", ".html", ".css", ".svg"}]
     return "\n".join(parts)
 
 
@@ -1292,53 +1330,141 @@ def test_index_html_api_and_field_contract():
 
 def test_static_assets_and_traversal_guard(server):
     types = {".css": "text/css", ".svg": "image/svg+xml", ".js": "application/javascript"}
-    assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', app.INDEX_FILE.read_text())
-    assert assets and len(assets) == len(set(assets))
+    with urllib.request.urlopen(server + "/") as page:
+        html = page.read().decode()
+        assert "data-revision" not in html
+        assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
+    assert sorted(Path(asset).suffix for asset in assets) == sorted(types)
     for asset in assets:
         mime = types[Path(asset).suffix]
         req = urllib.request.Request(server + asset)
         with urllib.request.urlopen(req) as resp:
             assert resp.status == 200
             assert mime in resp.headers.get("Content-Type", "")
-            assert len(resp.read()) > 100
-    assert call(server + "/static/../app.py")[0] == 404
-    assert call(server + "/static/does_not_exist.js")[0] == 404
+            data = resp.read()
+            assert len(data) > 100
+            if asset != "/static/cards.svg":
+                assert asset == f"/static/app.{hashlib.sha256(data).hexdigest()[:16]}{Path(asset).suffix}"
+    for name in ("../app.py", "%2e%2e/app.py", "js/core.js", "js/progress.ts", "app.js", "styles.css",
+                 "js/recovery.js", "precision.css", "js/severity.js",
+                 "compiled/manifest.json", "compiled/app.css.gz", "app.0000000000000000.js", "cards.svg/.."):
+        assert call(server + "/static/" + name)[0] == 404
 
 
-def _load_page(server, tmp_path, *flags):
+def test_web_assets_revalidate_and_negotiate_compression(server):
+    with urllib.request.urlopen(server + "/") as response:
+        paths = re.findall(r'(?:src|href)="(/static/[^"]+)"', response.read().decode())
+    for path in ["/", *paths]:
+        url = server + path
+        immutable = path.endswith((".js", ".css"))
+        cache = "public, max-age=31536000, immutable" if immutable else "no-cache"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept-Encoding": "gzip;q=0"})) as plain:
+            body = plain.read()
+            tag = plain.headers["ETag"]
+            assert tag == f'W/"{hashlib.sha256(body).hexdigest()}"'
+            assert plain.headers["Cache-Control"] == cache
+            assert "Content-Encoding" not in plain.headers
+        headers = {"Accept-Encoding": "br, GZip; q=0.8"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as encoded:
+            packed = encoded.read()
+            assert int(encoded.headers["Content-Length"]) == len(packed)
+            assert encoded.headers["ETag"] == tag and encoded.headers["Cache-Control"] == cache
+            if path.endswith(".svg"):
+                assert packed == body and "Content-Encoding" not in encoded.headers
+            else:
+                assert encoded.headers["Content-Encoding"] == "gzip"
+                assert encoded.headers["Vary"] == "Accept-Encoding"
+                assert gzip.decompress(packed) == body and len(packed) < len(body)
+        headers["If-None-Match"] = f'"old", {tag.removeprefix("W/")}'
+        with pytest.raises(urllib.error.HTTPError) as unchanged:
+            urllib.request.urlopen(urllib.request.Request(url, headers=headers))
+        with unchanged.value as response:
+            assert response.code == 304 and response.read() == b""
+            assert response.headers["ETag"] == tag and response.headers["Cache-Control"] == cache
+            if not path.endswith(".svg"):
+                assert response.headers["Vary"] == "Accept-Encoding"
+
+
+def _load_page(js_runtime, server, tmp_path, *flags):
     """What comes of loading the page's scripts against the state of ``server`` (see page_harness.js)."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed: the page's scripts cannot be run")
+    return _run_page(js_runtime, tmp_path, call(server + "/api/state")[1], *flags)
+
+
+def _run_page(js_runtime, tmp_path, state, *flags):
     state_file = tmp_path / "state.json"
-    state_file.write_text(json.dumps(call(server + "/api/state")[1]))
+    state_file.write_text(json.dumps(state))
     done = subprocess.run(
-        [node, str(Path(__file__).with_name("page_harness.js")), str(app.INDEX_FILE.parent), str(state_file), *flags],
+        [js_runtime, Path(__file__).with_name("page_harness.js"), app.STATIC_DIR, state_file, *flags],
         capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 0, done.stderr or done.stdout
     return json.loads(done.stdout)
 
 
-def test_the_page_loads_and_shows_the_cards(server, tmp_path):
-    report = _load_page(server, tmp_path)
+def test_the_page_loads_and_shows_the_cards(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
-    # The harness loads scripts in HTML order. Every module must be included once.
-    scripts = [f"js/{p.name}" for p in (app.INDEX_FILE.parent / "js").glob("*.js")]
-    assert sorted(report["scripts"]) == sorted(scripts)
-    assert report["scripts"][0] == "js/core.js" and report["scripts"][-1] == "js/jobs.js"
+    assert report["scripts"] == ["app.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
 
 
-def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
-    report = _load_page(server, tmp_path, "--browse")
+def test_progress_display_uses_server_job_fields(js_runtime, server, tmp_path):
+    state = call(server + "/api/state")[1]
+    job = app.Job("Scan", True, lane=app.SCAN_LANE, kind="scan")
+    job.at("scan")
+    samples = [job.as_dict()]
+    job.at("scan", 1)
+    samples.append(job.as_dict())
+    work = app.Job("Grade", True)
+    work.say("Reading 3 of 10\nMore details")
+    samples.append(work.as_dict())
+    work.at(app.STEP_GRADE, 4, 12)
+    samples.append(work.as_dict())
+    state["progressSamples"] = samples
+    state["queue"].update(waiting={app.STEP_GRADE: 0, app.STEP_READ: 2},
+                          blocked=[{"step": app.STEP_GRADE}, {"step": app.STEP_READ}])
+    result = _run_page(js_runtime, tmp_path, state, "--progress")
+    assert result["progress"] == [["Starting the feeder …", None], ["1 card through the feeder so far", None],
+                                  ["Reading 3 of 10", [3, 10]], ["AI grading 4 of 12", [4, 12]]]
+    assert result["blocked"] == ["card reader"]
+
+
+def test_gallery_and_home_keep_scan_sides_with_their_own_copy(js_runtime, server, tmp_path):
+    data = _load_page(js_runtime, server, tmp_path, "--sides")["sides"]
+    assert data["count"] == 3 and data["empty"]
+    assert data["backs"] == ["/image/images/box01/box01-0001_back.jpg", "/image/images/box01/box01-0003_back.jpg"]
+    assert data["filtered"] == ["box01-0002"]
+    assert data["front"] == ["/image/images/box01/box01-0002_front.jpg"]
+    assert data["retained"] == ["missingback", "box01", "true"]
+    assert data["restored"] == [3, True]
+    assert data["single"] == data["backOnly"] == ["IMG", True]
+    assert data["flipped"] and not (data["other"] or data["replaced"] or data["switched"])
+
+
+def test_browse_large_collection_and_scope_older_measurements(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--browse")
     assert report["errors"] == []
     result = report["browse"]
+    assert result["revalidation"] == [["", 1, False], ["a", 1, False], ["a", 2, False], ["", 3, False]]
     assert result["order"] == ["1975", "1981", "1968"]
     assert result["filter"] == ["1975 O-Pee-Chee"]
     assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
+    assert result["guide"] == {
+        "makers": ["Topps USFL", "SPx (SPX1-SPX50)", "Be a Player", "Bowman's Best", "NBA Hoops"],
+        "titles": ["1979–80 O-Pee-Chee Hockey", "1979–80 Topps Hockey"],
+        "baseball": ["1979 Topps Baseball", "1981 Topps Baseball"],
+        "both": ["1.99", "3.25"], "issuer": ["1.99"], "one": ["3.25"],
+        "panel": "34-174-139", "region": "M67", "ambiguous": 0, "partial": 0,
+        "aliases": [["M67"], ["M67"], ["W67"], ["W67", "67W"], ["W67"]],
+        "plain": ["O-PEE-CHEE HOCKEY"],
+        "updates": [["27"], ["U-27"], ["U-27"], ["U-1"], ["SPX1"], []],
+        "decimals": [["305.3"], []],
+        "triples": [["136A", "136B", "136C"], ["136C"], ["136C"]],
+        "quotes": [["$0.20", "NM ask"], ["$8.00"], ["—"]],
+        "pairs": [["57A", "57B", "57"], ["57B"], ["57B"], []],
+    }
     assert result["first"] == [48, 52, False] and result["more"] == [52, 52, True]
     assert result["last"] == ["item-51"]
     assert result["collapsed"] == ["52 cards", 0] and result["preview"] == 6
@@ -1383,25 +1509,28 @@ def test_bulk_actions_reject_wrong_library_incomplete_or_stale_selection_before_
         assert (library / card["front_file"]).exists() and (library / card["back_file"]).exists()
 
 
-def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(server, tmp_path):
-    report = _load_page(server, tmp_path, "--bulk")
+def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--bulk")
     assert not report["errors"]
     outcome = report["bulk"]
+    assert outcome["indexed"] and outcome["removed"]
     assert outcome["stale"] and outcome["conflict"] and outcome["verified"] and outcome["success"]
     assert outcome["legacy"] == 0 and len(outcome["calls"]) == 2
 
 
-def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server, tmp_path):
-    report = _load_page(server, tmp_path, "--sync")
+def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--sync")
     assert not report["errors"]
     result = report["sync"]
     assert result["external"] and result["advance"] and result["pending"] and result["recovered"]
     assert result["table"] and result["writes"] == 2
     assert result["destination"] and result["held"] and result["reconnected"]
+    assert result["locked"] and result["stayed"] and result["sameVisit"]
+    assert result["repeatsBlocked"] and result["gradeBlocked"]
 
 
-def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_path):
-    report = _load_page(server, tmp_path, "--workspace")
+def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--workspace")
     assert not report["errors"]
     result = report["workspace"]
     assert result["matches"] == result["confirmed"] == 1 and result["typingSafe"]
@@ -1419,8 +1548,8 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
     assert result["scan"]["check_before_add"]
 
 
-def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_path):
-    report = _load_page(server, tmp_path, "--cleanup")
+def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--cleanup")
     assert not report["errors"], report["errors"]
     result = report["cleanup"]
     assert result["actions"] == [dict(action="start", version="first"), dict(action="skip", version="started"),
@@ -1430,14 +1559,14 @@ def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_p
     assert result["saved"] == "box01-0002" and result["revisited"] == "box01-0001"
 
 
-def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
-    report = _load_page(server, tmp_path, "--collection")
+def test_web_checks_before_saving_and_opens_the_right_review(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--collection")
     assert not report["errors"], report["errors"]
     result = report["collection"]
     assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
     assert result["sameSession"] == result["lastVisit"] and result["newSource"] == result["newPosition"] == ""
     assert result["resume"] == ["review", "box01-0002"]
-    assert result["session"] == "session"
+    assert result["bookmark"] and result["rescanPhoto"] and result["session"] == "session"
     assert result["filtered"] == [["box01-0002"], ["box01-0003"]]
     assert result["currentFaces"]
     assert result["preview"] and result["manualCheck"] and result["undo"]
@@ -1474,12 +1603,39 @@ def test_http_recovery_and_activity_receipts(server):
     assert state["home"]["boxes"] == original["home"]["boxes"]
 
 
-def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server, tmp_path):
-    report = _load_page(server, tmp_path, "--review")
+def test_grading_desk_keeps_each_measurement_with_its_face(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--desk")
+    assert not report["errors"]
+    desk = report["desk"]
+    assert desk["coverage"] == ["4/4 front · 0/4 back", "Check tips", "0/4 back"]
+    assert desk["front"] == [["front", "back"], "Front corners", "Saved · 4 of 4 measured"]
+    assert desk["back"] == [["front", "back"], True, "Back corners", "Saved · 0 of 4 measured", True]
+    assert desk["single"] == ["back"] and desk["surface"] == "front"
+    assert desk["limiting"] == dict(side="back", available=True, limit=8, limitSide="back")
+    assert desk["locations"] == [None, {"side": "back", "code": "tr"}, None, None, None]
+    assert desk["tipLabels"] == ["This scan 2/4 · Saved result 4/4 · 300 dpi", "This back scan · 0 of 4 measured"]
+    assert "Back · limit 8" in desk["measured"] and "Max wear 0.25 mm" in desk["measured"]
+    assert "Limit 8" in desk["unknown"] and "Back · limit" not in desk["unknown"] and "mm" not in desk["unknown"]
+    assert "Your grade" in desk["owner"] and "AI estimate 7" in desk["owner"]
+    held, limit = desk["held"]
+    assert "Check the scan pair" in held and "Your grade" not in held and "$" not in held and limit is None
+    assert desk["miscut"] == ["card", None]
+    assert desk["missing"] == [["front"], False, "DIV"]
+    assert desk["backOnly"] == [["back"], "card", False]
+    assert desk["empty"] == ["No scan available", 0, True, 0, "card"]
+
+
+def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--review")
     assert not report["errors"]
     review = report["review"]
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
+    assert "Saved estimate 8 · Mean 8.07" in review["archive"] and "probabilities weren’t saved" in review["archive"]
+    assert "If grade 4 $12.00" in review["comparison"] and "Grading fee $25.00" in review["comparison"]
+    assert "After fee −$13.00" in review["comparison"] and "Gain vs. raw −$17.25" in review["comparison"]
+    assert "If PSA 4 $12.00" in review["quickPrice"] and "vs. raw −$17.25" in review["quickPrice"]
+    assert "Break-even sale $29.25" in review["unpriced"] and "If grade" not in review["unpriced"]
     assert review["marks"] == "13%"
     assert "3 of 4 front corners" in review["coverage"] and "used 2 of 4" in review["coverage"]
     assert "Measure scans" in review["coverage"] and "saved limit" not in review["coverage"]
@@ -1503,8 +1659,8 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     assert "Printed detail" not in review["cleared"] and "Limits grade" in review["cleared"] and review["closed"]
 
 
-def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path):
-    report = _load_page(server, tmp_path, "--rescan")
+def test_prepared_rescan_applies_to_one_box_source_and_capture(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--rescan")
     assert not report["errors"]
     rescan = report["rescan"]
     assert rescan["prepared"] == ["600", False, True, False]
@@ -1529,8 +1685,8 @@ def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path)
     assert rescan["photo"] == ["300", True, False, True] and rescan["promptHidden"]
 
 
-def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tmp_path):
-    report = _load_page(server, tmp_path, "--center")
+def test_web_rescan_center_records_pull_and_only_previews_older_cards(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--center")
     assert not report["errors"]
     assert report["center"]["faces"] == ["Scan limit 7 · 2/4 front corners", "Scan limit 7 · 0/4 back corners"]
     result = report["center"]
@@ -1538,6 +1694,9 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert result["turn"] and result["alignment"].endswith(f"card_id=again&target_id={card['card_id']}")
     assert "/front/tl" in result["corners"][0] and "/front/br" in result["corners"][1]
     assert "/front/tl" in result["reset"][1]
+    assert result["measurements"] == 2  # changing the displayed region reuses the two scan readings
+    assert result["beforeTurn"][0] in ("Measured", "0.27 mm") and result["beforeTurn"][1] == "Feed edge"
+    assert result["afterTurn"] == [result["beforeTurn"][0]] * 2
     assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
     assert result["pulled"] and result["preview"] == {"scope": "stale"}
     assert result["inOrder"] and result["synced"]
@@ -1557,8 +1716,8 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert "Moderate confidence" in undone["more"][1] and protected["facts"] == undone["facts"]
 
 
-def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):
-    report = _load_page(server, tmp_path, "--first-card")
+def test_first_card_can_be_paired_and_retried_without_a_scanner(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--first-card")
     assert report["errors"] == [] and report["toast"] == ""
     assert report["shown"] == ["scan"]
     first = report["first"]
@@ -1573,8 +1732,8 @@ def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path
     assert attempt["cards"] == [{"front": "data:image/jpeg;base64,front", "back": "data:image/jpeg;base64,back"}]
 
 
-def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path):
-    report = _load_page(server, tmp_path, "--edits")
+def test_card_edits_keep_the_latest_input_and_the_failed_draft(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--edits")
     assert report["errors"] == []
     edits = report["edits"]
     assert edits["inFlight"] == 1
@@ -1586,8 +1745,8 @@ def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path)
     assert edits["conflict"] and edits["confirmed"]
 
 
-def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
-    report = _load_page(server, tmp_path, "--library")
+def test_card_search_and_attention_use_the_cards_they_claim(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--library")
     assert report["errors"] == []
     result = report["library"]
     assert result["number"] == ["box01-0001"] and result["suffix"] == ["box01-0003"]
@@ -1600,7 +1759,7 @@ def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
                                        ["/api/prices/box", {"batch": "A", "redo": False}]]
 
 
-def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, tmp_path, monkeypatch):
+def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
 
     plugin = tmp_path / "test-plugin.so"
@@ -1623,23 +1782,63 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, 
                        "edge": "A", "issues": [], "usable": True, "pages": []}])
     history = tmp_path / "history.json"
     history.write_text(json.dumps(data))
-    report = _load_page(server, tmp_path, "--inspection", str(history))
+    report = _load_page(js_runtime, server, tmp_path, "--inspection", str(history))
     assert not report["errors"]
     inspection = report["inspection"]
     assert inspection["offline"] and inspection["blocked"]
     assert inspection["posts"] == [["/api/calibration/inspect", {"device": device}]]
     assert inspection["choices"] == ["default", "fast"]
     assert "Fast" in inspection["choice"] and "Edge B" in inspection["choice"]
-    assert inspection["progress"] == "1 of 4 completed"
+    assert inspection["progress"] == "One pass at a time"
 
 
-def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):
+def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
+        js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    device = "epsonds:net:127.0.0.1"
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    monkeypatch.setattr(capture, "inspect_scanner", lambda selected: {
+        "model": "FF-680W", "scanner_id": None, "speeds": [], "overscan": selected != device,
+        "formats": ["JPEG"], "jpeg_range": [1, 100], "double_feed": ["low", "very-low"],
+        "crop_overscan": selected == device, "paper_end": selected != device,
+        "positions": {key: card_driver._position(b"", b"") for key in ("front", "back", "origin")}, "warning": "",
+    })
+    check = calibration.inspect_hardware(library, device)
+    calibration.inspect_hardware(library, "epsonds:libusb:001:002")
+    data = call(server + "/api/calibration")[1]
+    session = "c" * 32
+    setup = dict(session=session, profile="300-software-overscan", edge="A", device=device, card_count=1,
+                 feed="short", flipped=False)
+    pages = [dict(number=n, status="contact", pixels=[1296, 1080], corners=2, tight_mm={"leading": gap})
+             for n, gap in ((1, 0.12), (2, 0.0))]
+    driver = dict(backend="epsonds-card-v1", mode="software-overscan", overscan_requested=True,
+                  verified_window_px=[625, 0, 1296, 1181], pages=[])
+    data.update(session=session, sessions=[dict(id=session, started=check["checked_at"], device=device)],
+                runs=[dict(**setup, id="d" * 32, captured=check["checked_at"], pages=pages, driver=driver,
+                           issues=[], usable=True)])
+    history = tmp_path / "borders.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--borders", str(history))
+    assert not ui["errors"]
+    result = ui["borders"]
+    assert result["firstBorder"] and not result["firstEnd"] and result["otherEnd"]
+    assert "0.00 mm on page 2" in result["summary"] and "confirmed Extra border" in result["summary"]
+    assert result["savedOnly"] and result["attempts"] == 0
+    assert result["sensitivity"] == ["default", "low", "very-low"] and result["qualityBlocked"]
+    assert result["reset"] and "JPEG 100" in result["optionsLabel"] and "Low sensitivity" in result["optionsLabel"]
+    request = setup | {"capture_options": {"detail": True, "double_feed": "low"}}
+    assert result["posts"] == [["/api/calibration", request]]
+
+
+def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(js_runtime, server, library, tmp_path):
     scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
     scan.crop((14, 0, scan.width, scan.height)).save(library / "images/box01/box01-0001_back.jpg", quality=95)
     path = "/api/card/box01-0001/boundary?side="
     responses = tmp_path / "boundary.json"
     responses.write_text(json.dumps({side: call(server + path + side)[1] for side in ("front", "back")}))
-    report = _load_page(server, tmp_path, "--boundary", str(responses))
+    report = _load_page(js_runtime, server, tmp_path, "--boundary", str(responses))
     assert not report["errors"]
     view = report["boundary"]
     assert view["requests"] == [path + "front", path + "back"]
@@ -1649,8 +1848,8 @@ def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, libra
     assert view["brFrame"] == "596 910 168 168" and view["brPins"] == 1
 
 
-def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(server, tmp_path):
-    report = _load_page(server, tmp_path, "--fail-first")
+def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--fail-first")
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["offline"] and report["retry"] == "Retry"
     assert report["shown"] == ["scan"]          # (every tab starts hidden: one is shown all the same)
@@ -2381,6 +2580,71 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert "the other long edge goes in first" in html
 
 
+@pytest.mark.parametrize("encoding", ["identity", "gzip;q=0, *;q=1", "br, gzip; q=0.000", "xgzip", "gzip;q=bad"])
+def test_clients_can_decline_compression(server, encoding):
+    for path in ("/api/state", "/api/guide"):
+        request = urllib.request.Request(server + path, headers={"Accept-Encoding": encoding})
+        with urllib.request.urlopen(request) as response:
+            assert response.headers["Vary"] == "Accept-Encoding"
+            assert "Content-Encoding" not in response.headers
+            assert json.load(response)
+
+
+def test_compressed_downloads_follow_guide_edits_and_live_state(server, library, monkeypatch):
+    from card_grading import sets
+
+    def download(path):
+        request = urllib.request.Request(server + path, headers={"Accept-Encoding": "br, GZip; q=0.8"})
+        with urllib.request.urlopen(request) as response:
+            assert response.headers["Content-Encoding"] == "gzip"
+            assert response.headers["Vary"] == "Accept-Encoding"
+            body = response.read()
+            assert int(response.headers["Content-Length"]) == len(body)
+            return json.loads(gzip.decompress(body))
+
+    compressed = []
+    original = gzip.compress
+
+    def track(data, **kwargs):
+        compressed.append(len(data))
+        return original(data, **kwargs)
+
+    monkeypatch.setattr(gzip, "compress", track)
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|1"])
+    plain = call(server + "/api/guide")[1]
+    assert not compressed
+    assert download("/api/guide") == download("/api/guide") == plain
+    assert len(compressed) == 1
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|2"])
+    guide = download("/api/guide")
+    assert len(compressed) == 2
+    assert guide == call(server + "/api/guide")[1] and guide["version"] != plain["version"]
+    assert guide["sets"][0]["cards"][0]["ungraded"] == "2.00"
+    state = download("/api/state")
+    assert state["guide_version"] == guide["version"]
+    assert call(server + "/api/card/box01-0001", {"note": "edited"})[0] == 200
+    assert download("/api/state")["cards"][0]["note"] == "edited"
+
+
+def test_reopening_the_same_guide_skips_the_body_and_still_checks_the_library(server, library):
+    from card_grading import sets
+
+    with urllib.request.urlopen(server + "/api/guide") as response:
+        tag = response.headers["ETag"]
+        assert tag and "private" in response.headers["Cache-Control"]
+    headers = {"If-None-Match": f'"earlier", {tag}', "Accept-Encoding": "gzip"}
+    request = urllib.request.Request(server + "/api/guide", headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as unchanged:
+        urllib.request.urlopen(request)
+    assert unchanged.value.code == 304 and unchanged.value.headers["ETag"] == tag
+    assert unchanged.value.read() == b""
+    assert call(server + "/api/guide", headers=headers | {"X-Card-Library": "other"})[0] == 409
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|1"])
+    with urllib.request.urlopen(request) as changed:
+        assert changed.status == 200 and changed.headers["ETag"] != tag
+        assert json.loads(gzip.decompress(changed.read()))["cards"] == 1
+
+
 def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, library):
     from card_grading import sets
 
@@ -2414,7 +2678,9 @@ def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, l
         # a price that changes is another version, which the next look at the state names
         sets.add_set(library, "1981", "Fleer", ["Reggie Jackson #650|2.10|31.00|166.71"], "a price list")
         changed = call(server + "/api/state")[1]["guide_version"]
-        assert changed not in (version, empty["version"]) and made
+        assert changed not in (version, empty["version"]) and made == [library]
+        assert call(server + "/api/guide")[1]["version"] == changed
+        assert made == [library]
     finally:
         app.offline.guide_export = original
     assert call(server + "/api/guide")[1]["sets"][0]["cards"] == [
@@ -2666,6 +2932,27 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
             "To set aside: card 2 of 3 Dave Frost #275, card 3 of 3 Dave Frost #275"]
 
 
+def test_empty_and_held_batches_skip_the_grader_health_check(server, library, monkeypatch):
+    calls = []
+
+    def offline(*args, **kwargs):
+        calls.append(args)
+        raise grader.GraderError("unreachable grader")
+
+    monkeypatch.setattr(grader, "fetch_health", offline)
+    columns, rows = app.read_catalogue(library)
+    rows[0]["miscut"] = "review"
+    rows[1]["miscut"] = "marked"
+    rows[2].update(ai_grade="7", ai_probs=grader.format_probs({7: 1.0}))
+    app.write_catalogue(library, columns, rows)
+    for options in ({"batch": "empty"}, {"card_ids": [rows[0]["card_id"], rows[1]["card_id"]]}, {}):
+        assert call(server + "/api/ai_grade", options)[0] == 200
+        job = wait_for_job(server, "work")
+        assert job["state"] == "done" and not job["problem"]
+        assert ("possible miscuts" in job["message"]) == ("batch" not in options)
+    assert calls == []
+
+
 def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
     sent = []
 
@@ -2889,7 +3176,7 @@ def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
         state.close()
 
 
-@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader"])
+@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader", "miscut", "rescan"])
 def test_background_grader_discards_late_changes(library, monkeypatch, change):
     state = app.CardApp(library)
     key = "box01-0002"
@@ -2903,6 +3190,11 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
             make_card((1, 2, 3)).save(library / row["back_file"])
         elif change == "delete":
             state.delete_card(key)
+        elif change in ("miscut", "rescan"):
+            columns, rows = app.read_catalogue(library)
+            edited = next(r for r in rows if r["card_id"] == key)
+            edited.update({"miscut": "marked"} if change == "miscut" else {"duplicate": "rescan"})
+            app.write_catalogue(library, columns, rows)
         else:
             monkeypatch.setattr(state, "settings", lambda: {app.GRADER_URL: "http://127.0.0.1:1"})
         return {"grade": 9, "expected_grade": 9.0, "probs": {str(i): float(i == 9) for i in range(1, 11)}}
@@ -2916,58 +3208,78 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
         state.close()
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
-def test_browser_session_covers_refresh_and_images(library, serve_library):
-    """Run the shipped sign-in code against a real local server with a minimal form and cookie jar."""
-    if int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"])) < 18:
-        pytest.skip("requires Node.js fetch")
-    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (_, base):
+@pytest.mark.parametrize("change", ["miscut", "second_look", "swap", "grader"])
+def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, change):
+    state = app.CardApp(library)
+    _, rows = app.read_catalogue(library)
+    requested = {"url": state.settings()[app.GRADER_URL]}
+    sent = []
+
+    def grade(front, *args, **kwargs):
+        sent.append(front)
+        if len(sent) == 1:
+            if change == "swap":
+                state.swap_card(rows[1]["card_id"])
+            elif change == "grader":
+                app.save_settings(library, {app.GRADER_URL: "http://127.0.0.1:1"})
+            else:
+                columns, edited = app.read_catalogue(library)
+                edited[1][change] = "review"
+                app.write_catalogue(library, columns, edited)
+        return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "grade_card_images", grade)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), rows, requested)
+        expected = [rows[0]] if change == "grader" else [rows[0], rows[2]]
+        assert sent == [library / row["front_file"] for row in expected]
+        assert count == (0 if change == "grader" else 2) and problems
+        assert not app.read_catalogue(library)[1][1].get("ai_grade")
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_only_model_failures_stop_a_grading_batch(library, monkeypatch, damaged):
+    capture.import_folder(library.parent / "scans", library, "box02")
+    _, rows = app.read_catalogue(library)
+    state = app.CardApp(library)
+    requested = {"url": state.settings()[app.GRADER_URL]}
+    sent = []
+    if damaged:
+        for row in rows[:3]:
+            (library / row["back_file"]).write_bytes(b"corrupt image")
+
+    def request(url, payload, timeout):
+        sent.append(set(payload))
+        if not damaged:
+            raise grader.GraderError("inference failed")
+        return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "_request_grade", request)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), rows, requested)
+        assert sent == [{"front_b64", "back_b64"}] * 3
+        assert count == (3 if damaged else 0)
+        assert ("left for later" in problems[-1]) is not damaged
+        waiting = state.waiting(app.read_catalogue(library)[1])[app.STEP_GRADE]
+        assert len(waiting) == (0 if damaged else 6)
+    finally:
+        state.close()
+
+
+def test_browser_session_covers_refresh_and_images(js_runtime, library, serve_library, tmp_path):
+    """Use the actual compiled page against a loopback server with a minimal form and cookie jar."""
+    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (api, base):
         with urllib.request.urlopen(base + "/") as page:
-            assert b'id="sign-in-form"' in page.read()
-        with urllib.request.urlopen(base + "/static/js/core.js") as script:
-            code = script.read().decode()
-        api = code[code.index("let signingIn;"):code.index("function toast(")]
-        subprocess.run(["node", "-", base], input="const originalFetch = globalThis.fetch; {\n" + api + """
-const assert = require("node:assert/strict");
-let cookie = "", prompts = 0, state = {};
-const deadline = setTimeout(() => process.exit(1), 7000);
-const input = {focus() {}};
-const form = {reset() { input.value = ""; }};
-const dialog = {close() {}, showModal() {
-    prompts++;
-    input.value = "fixture-token";
-    queueMicrotask(() => form.onsubmit({preventDefault() {}}));
-}};
-const elements = {"server-token": input, "sign-in-form": form, "sign-in": dialog, "sign-in-error": {}, later: {}};
-const $ = id => elements[id];
-async function fetch(path, opts={}) {
-    const headers = {...opts.headers, Origin: process.argv[2]};
-    if (cookie) headers.Cookie = cookie;
-    const response = await originalFetch(process.argv[2] + path, {...opts, headers});
-    const session = response.headers.get("set-cookie");
-    if (session) cookie = session.split(";")[0];
-    return response;
-}
-(async () => {
-    state = await api("/api/state");
-    assert.equal(state.cards.length, 3);
-    // The first read can build the local price index and advance the revision.
-    const jobs = await api("/api/jobs");
-    assert.ok(jobs.revision);
-    assert.equal(jobs.revision, (await api("/api/state")).jobs.revision);
-    assert.equal(input.value, "");
-    assert.ok(cookie.startsWith("cards_session="));
-    assert.equal((await api("/api/state")).cards.length, 3);
-    const image = await fetch("/image/" + state.cards[0].front_file);
-    assert.equal(image.status, 200);
-    assert.equal(image.headers.get("content-type"), "image/jpeg");
-    assert.equal(prompts, 1);
-    cookie = "";  // the session expired, but the tab still has the original library open
-    assert.equal((await api("/api/jobs")).revision, jobs.revision);
-    assert.equal(prompts, 2);
-    clearTimeout(deadline);
-})().catch(e => {console.error(e); process.exit(1);});
-}\n""", text=True, check=True, timeout=12)
+            html = page.read().decode()
+        assert 'id="sign-in-form"' in html
+        script, = re.findall(r'<script src="(/static/[^"]+)"', html)
+        with urllib.request.urlopen(base + script) as response:
+            assert response.read() == gzip.decompress((app.STATIC_DIR / "compiled/app.js.gz").read_bytes())
+        report = _run_page(js_runtime, tmp_path, api.state(), "--session", base)
+        assert not report["errors"]
+        assert report["session"] == {"cards": 3, "prompts": 2, "image": "image/jpeg", "refreshed": True}
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -3147,3 +3459,57 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     assert call(server + "/api/state")[1]["rescan_center"] == []
     assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1
     assert call(server + "/api/state")[1]["rescan_center"][0] == first
+
+
+def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_out_of_the_library(
+        js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    device = "epsonds:net:127.0.0.1"
+    options = {"session": "new", "device": device, "card_count": 10, "feed": "short", "flipped": True,
+               "profile": "300-card", "edge": "A"}
+    url = server + "/api/calibration"
+    calls = []
+    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+
+    def scanner(folder, **kwargs):
+        calls.append(kwargs)
+        paths = []
+        for n in range(1, 21):
+            path = folder / f"page_{n:04d}.tif"
+            path.write_bytes(str(n).encode())
+            paths.append(path)
+            kwargs["on_pages"](n)
+        return paths
+
+    def measure(folder, dpi, position):
+        return [dict(number=n, pixels=[1296, 1182], status="clear", feed="short", corners=4, reasons={},
+                     fingerprint=hashlib.sha256(f"A{n}".encode()).hexdigest(),
+                     rotated=hashlib.sha256(f"B{n}".encode()).hexdigest()) for n in (position * 2 - 1, position * 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": device, "preferred": True}])
+    monkeypatch.setattr(calibration, "analyse_pair", measure)
+    for invalid in ({"card_count": 2}, {"card_count": True}, {"flipped": "true"}, {"feed": "auto"},
+                    {"device": ""}, {"device": "airscan:dummy"}):
+        assert call(url, options | invalid)[0] == 400
+    assert not calls
+    data = call(url)[1]
+    data["test_device"] = device
+    history = tmp_path / "new_stack.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--stack", str(history))
+    assert not ui["errors"]
+    assert ui["stack"]["posts"] == [["/api/calibration", options]]
+    assert ui["stack"]["feed"] == "short" and ui["stack"]["blocked"]
+    assert call(url, options)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    assert len(calls) == 1 and calls[0]["calibration_cards"] == 10 and calls[0]["duplex"]
+    report, = call(url)[1]["runs"]
+    assert report["usable"] and report["summary"]["clear_cards"] == 10
+    base = url + f"/{report['session']}/{report['id']}/"
+    with urllib.request.urlopen(base + "page_0020.tif") as response:
+        assert response.read() == b"20"
+    assert call(base + "page_0021.tif")[0] == 404
+    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert call(server + "/api/jobs")[1]["work"] is None

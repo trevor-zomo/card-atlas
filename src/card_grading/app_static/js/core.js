@@ -25,6 +25,7 @@ const TRIAGE_OPTIONS = [
 ];
 const FILTER_CHIPS = [
   { key: "", label: "All", tone: "" },
+  { key: "missingback", label: "No back", tone: "" },
   { key: "aside", label: "Set aside", tone: "crimson" },
   { key: "submit", label: "PSA queue", tone: "" },
   { key: "closer", label: "Closer look", tone: "amber" },
@@ -40,16 +41,30 @@ const CORNERS = [
 const PAGE = 48;
 
 let state = { cards: [], sets: [], failed_scans: [], defaults: {} };
+// All views share one lookup per snapshot. replaceCard updates individual entries after an edit.
+let indexedCards, cardsById;
+function centerCards() {
+  if (indexedCards !== state.cards) {
+    cardsById = new Map();
+    for (const card of state.cards) cardsById.set(card.card_id, card);
+    indexedCards = state.cards;
+  }
+  return cardsById;
+}
 let view = [];
 let detailList = [];
 let activeSet = null;
 let shown = PAGE;
 let selected = null;
-let displayMode = remember("viewmode", "grid") === "table" ? "table" : "grid";
+const galleryMode = mode => ["backs", "table"].includes(mode) ? mode : "grid";
+let displayMode = galleryMode(remember("viewmode", "grid"));
 let selectMode = false;
 const selectedIds = new Set();
 let lastSelectedId = null;
-let autoNext = remember("autonext", "0") === "1";
+// Starting a review opts into moving through the pending cards. Opening a
+// single card is manual. An explicit Auto-next preference wins in both cases.
+const advancePreference = remember("autonext", null);
+let autoNext = advancePreference === null ? null : advancePreference === "1";
 let searchTimer = null;
 let lastSidesKey = "";
 let lastLoupeKey = "";
@@ -76,6 +91,8 @@ let aiGradingCard = false;
 
 // ``keep`` is false for a tab that nobody chose: the one that is shown while the server does not answer
 function showTab(name, keep = true) {
+  // A calibration-only launch hides the tab bar. Leave the usual landing tab intact.
+  if (location.search === "?calibration=1") { name = "scan"; keep = false; }
   name = TABS.includes(name) ? name : "home";
   if (keep) store("tab", name);
   if (keep && location.hash.slice(1) !== name) {
@@ -150,12 +167,18 @@ async function api(path, body, method) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
+  return requestJSON(path, opts);
+}
+async function requestJSON(path, opts, cache = null) {
   // Only the state request can select a new library. A poll for a different
   // library must not finish an upload, rescan or review from this tab.
   const key = state.home?.source?.key;
   if (key && path !== "/api/state") {
     opts.headers = {...opts.headers, "X-Card-Library": key};
   }
+  const previous = cache?.entry;
+  const revalidate = key && previous?.library === key && previous.path === path;
+  if (revalidate) opts.headers = {...opts.headers, "If-None-Match":previous.tag};
   const checkLibrary = () => {
     if (key && path !== "/api/state" && key !== state.home?.source?.key)
       throw new Error("The library changed while this request was in progress.");
@@ -167,6 +190,10 @@ async function api(path, body, method) {
     checkLibrary();
     response = await fetch(path, opts);
   }
+  if (response.status === 304 && revalidate) {
+    checkLibrary();
+    return previous.data;
+  }
   const data = await response.json().catch(() => ({ error: response.statusText }));
   checkLibrary();
   // The answer broke off on its way. Its remains must not pass for a library, nor for a change that was confirmed
@@ -174,6 +201,10 @@ async function api(path, body, method) {
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
   if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText),
     {status:response.status, card:data?.card});
+  if (cache) {
+    const tag = response.headers?.get("ETag");
+    cache.entry = key && tag ? {library:key, path, tag, data} : null;
+  }
   return data;
 }
 function toast(text) {
@@ -248,7 +279,7 @@ const STAGE_MODES = [
   { key: "card", label: "Card" },
   { key: "findings", label: "Findings" },
   { key: "centering", label: "Centering" },
-  { key: "boundary", label: "Boundaries" }
+  { key: "boundary", label: "Outline" }
 ];
 
 // ---- card helpers ----
@@ -317,6 +348,7 @@ const FILTER_TESTS = {
   review: needsLook,
   unread: isUnread,
   unidentified: card => !card.card_code,
+  missingback: card => !card.back_file,
   alert: card => !!watched(card),
   ungraded: card => !card.own_grade,
   graded: card => !!card.own_grade,
@@ -339,9 +371,6 @@ const FILTER_TESTS = {
 
 // Polling and edits can both fetch the library. An older response must never undo a newer save.
 let stateRequest = 0, appliedRequest = 0;
-// Decisions that are on their way to the server. The page shows them already, whatever else comes in meanwhile
-const deciding = new Map();
-const showDecision = card => { if (deciding.has(card.card_id)) card.triage = deciding.get(card.card_id); };
 // Only use after the server acknowledged a write. A failed read is safe to retry.
 async function refreshAfterSave(message = "Saved") {
   appliedRequest = ++stateRequest;   // (what was asked for before does not show the change yet)
@@ -380,7 +409,6 @@ async function refresh() {
   }
   libraryChanged = false;
   state = snapshot;
-  state.cards?.forEach(showDecision);
   rememberVisit();
   pollErrors = 0;
   awaitingState = opening = false;

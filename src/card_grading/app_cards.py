@@ -18,6 +18,7 @@ from card_grading import (
     duplicates,
     grader,
     identify,
+    miscut,
     prices,
     scans,
     sets,
@@ -31,7 +32,7 @@ from card_grading.app_settings import (
     ApiError,
     _app_attr,
 )
-from card_grading.centering import Centering, combined, scan_start
+from card_grading.centering import combined, scan_start
 from card_grading.centering import measure_centering as measure_centering_of
 from card_grading.defect_evidence import artwork_turns
 from card_grading.loads import load_key
@@ -46,7 +47,8 @@ SUBMISSION_COLUMNS = [
 ]
 CODE_FIELDS = identify.CODE_FIELDS
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
-                   "category", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN, *prices.PRICE_FIELDS)
+                   "category", "miscut", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN,
+                   *prices.PRICE_FIELDS)
 
 
 def is_unread(row: dict) -> bool:
@@ -83,7 +85,8 @@ def worth(row: dict) -> float:
 
 def needs_look(row: dict) -> bool:
     """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
-    return row.get("status") == capture.STATUS_REVIEW or (not row.get("card_code") and not is_unread(row))
+    return (row.get("miscut") == miscut.REVIEW or row.get("status") == capture.STATUS_REVIEW
+            or (not row.get("card_code") and not is_unread(row)))
 
 
 def ladder(row: dict, fee: float) -> list[dict]:
@@ -94,16 +97,20 @@ def ladder(row: dict, fee: float) -> list[dict]:
     ``prices.judged_grade`` and ``prices.long_shot``); ``ruled_out`` marks a grade that what was
     measured on its scans does not allow.
     """
-    judged, shot, allowed = prices.judged_grade(row), prices.long_shot(row), prices.ruled_out_above(row)
-    has_direct_grade = prices.own_grade(row) is not None or prices.ai_grade(row) is not None
-    ungraded = prices._price(row, "price_ungraded")
+    return _ladder(prices.GradingOutlook(row, fee))
+
+
+def _ladder(outlook: prices.GradingOutlook) -> list[dict]:
+    row, ungraded, fee = outlook.row, outlook.raw, outlook.fee
+    judged, shot = outlook.judged, outlook.shot
+    allowed = 10 if prices.own_grade(row) or prices.ai_grade(row) else prices.ruled_out_above(row)
     rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
-    for grade in sorted(prices.GRADED_FIELDS):
+    for grade in prices.display_grades(row):
         price = prices._price(row, prices.GRADED_FIELDS[grade])
         mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
         rungs.append({"grade": str(grade), "price": money(price or None),
                       "net": money(price - ungraded - fee) if price else "", "mark": mark,
-                      "ruled_out": False if has_direct_grade else grade > allowed})
+                      "ruled_out": grade > allowed})
     return rungs
 
 
@@ -155,15 +162,18 @@ def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
     That is a card that grading could pay for (it is worth grading as it is judged, or as its
     long shot: see ``card_view``), whose scans leave that grade open and have not shown enough
     to rest it on: fewer than four corners of its front, or nothing at ``condition.FINE_DPI`` or
-    more. A second look at 600 dpi, with the other long edge first, shows the rest. The card is
+    more. A second look at 600 dpi with the opposite edge first can show the rest. The card is
     off the list once its scans show all four corners at such a resolution, or rule the grade
     out so that grading no longer pays. A rescan is no card of its own, and is never on it.
     """
+    return _closer_look(prices.GradingOutlook(row, settings["fee"]), settings["min_gain"], finest_dpi)
+
+
+def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: float) -> str:
+    row = outlook.row
     if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
         return ""
-    fee, min_gain = settings["fee"], settings["min_gain"]
-    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
-    if not any(earned is not None and earned >= min_gain for earned in (gain, long_gain)):
+    if not any(earned is not None and earned >= min_gain for earned in (outlook.gain, outlook.long_gain)):
         return ""
     seen = (row.get("corners_seen") or "").strip()
     reasons = []
@@ -199,38 +209,46 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
+    if miscut.held(row):
+        # Keep the measurements available if review clears the flag. A standard
+        # centering ratio or learned grade is misleading on a split design.
+        view.update(dict.fromkeys((*assess.CENTERING_COLUMNS, "condition_grade", "condition_note",
+                                   "corner_wear", "border_marks", *grader.AI_GRADE_COLUMNS), ""))
+        prices.forget_prices(view)
+        view["price_note"] = miscut.PRICE_NOTE
     # New libraries acquire this column on the first image edit. Both clients
     # should receive the same shape before and after that edit.
     view["image_revision"] = row.get("image_revision") or ""
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
-    view["worth"] = money(worth(row) or None)
-    judged, centring = prices.judged_grade(row), prices.centring_grade(row)
+    outlook = prices.GradingOutlook(row, fee)
+    view["worth"] = money(outlook.worth or None)
+    judged, centring = outlook.judged, prices.centring_grade(row)
     view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
     view["centring_grade"] = "" if centring is None else str(centring)
     # the highest grade that nothing seen on the scans rules out: by the centring, the corners and the border
     scanned = prices.scan_grade(row)
     view["scan_grade"] = "" if scanned is None else str(scanned)
-    shot = prices.long_shot(row)
+    shot = outlook.shot
     view["long_grade"], view["long_price"] = (str(shot[0]), f"{shot[1]:.2f}") if shot else ("", "")
     # what grading earns in the grade that the card is judged by, and in the higher one that it may reach
-    gain, long_gain = prices.grading_gain(row, fee), prices.long_shot_gain(row, fee)
+    gain, long_gain = outlook.gain, outlook.long_gain
     view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
     view["worth_grading"] = gain is not None and gain >= min_gain
     view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
-    view["grading_note"] = prices.grading_note(row)
-    view["ladder"] = ladder(row, fee)
-    view["set_aside"] = "; ".join(set_aside(row, effective_settings))
+    view["grading_note"] = outlook.note()
+    view["ladder"] = _ladder(outlook)
+    view["set_aside"] = "; ".join(outlook.set_aside(min_gain, effective_settings["keep_value"]))
     dpi = (finest or {}).get(row.get("card_id"), _dpi(row))
-    view["closer_look"] = closer_look(row, effective_settings, dpi)
+    view["closer_look"] = _closer_look(outlook, min_gain, dpi)
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
     # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
     view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
     # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since
     # that is counted)
     view.setdefault("corners_seen", "")
-    ai_probs = grader.parse_probs(row.get("ai_probs"))
+    ai_probs = grader.parse_probs(view.get("ai_probs"))
     view.setdefault("ai_grade", "")
     view.setdefault("ai_expected", "")
     view.setdefault("ai_probs", "")
@@ -283,6 +301,8 @@ def clean_field(field: str, value: object) -> str:
         return amount
     if field == "year" and not re.fullmatch(r"(18|19|20)\d\d", text):
         raise ApiError("year: four digits, such as 1981")
+    if field == "miscut" and text not in (miscut.REVIEW, miscut.MARKED):
+        raise ApiError("Choose review, marked or a standard cut.")
     if field == "status" and text not in (capture.STATUS_OK, capture.STATUS_REVIEW):
         raise ApiError("status: ok or needs_review")
     if field == duplicates.DUPLICATE_COLUMN and text not in (duplicates.RESCAN, duplicates.COPY):
@@ -316,15 +336,12 @@ def is_stale(row: dict) -> bool:
         row.get(column) for column in MEASURE_COLUMNS)
 
 
-def _front_centring(front: Image.Image, cut_off: bool) -> Centering | None:
-    return measure_centering_of(front, scan_start(front) if cut_off else "")
-
-
 def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, float]], dpi: float) -> dict:
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
+    assessed = condition.assess_scans([(front, back, cut, None, resolution)
+                                       for front, back, cut, resolution in images], dpi)
     card_scans, centrings = [], []
-    for front, back, cut_off, resolution in images:
-        centring = _front_centring(front, cut_off)
+    for (front, back, cut_off, resolution), centring in zip(images, assessed.front_centrings, strict=True):
         if centring:
             centrings.append(centring.scaled(dpi / resolution))
         card_scans.append((front, back, cut_off, centring, resolution))
@@ -332,7 +349,6 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
-    assessed = condition.assess_scans(card_scans, dpi)
     columns.update(assessed.columns())
     columns["measured_sites"] = "|".join(assessed.observed)
     columns[confidence.EDGE_COLUMN] = confidence.check_edges(card_scans, dpi, prices.scan_grade(columns))

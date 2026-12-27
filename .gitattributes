@@ -1,0 +1,8 @@
+# Keep input fingerprints and compiled bytes reproducible across checkouts.
+frontend/*.mjs text eol=lf
+frontend/*.json text eol=lf
+src/card_grading/app_static/js/*.js text eol=lf
+src/card_grading/app_static/js/*.ts text eol=lf
+src/card_grading/app_static/*.css text eol=lf
+src/card_grading/app_static/compiled/*.gz binary linguist-generated=true
+src/card_grading/app_static/compiled/manifest.json text eol=lf linguist-generated=true

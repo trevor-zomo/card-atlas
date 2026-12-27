@@ -35,7 +35,7 @@ function drawPage() {
   for (const id of [...selectedIds]) if (!validIds.has(id)) selectedIds.delete(id);
   if (selected) detailList = detailList.filter(id => validIds.has(id));
 
-  renderHome();
+  renderHome(kept);
   refreshInbox();
   refreshStorage();
   renderCenterEntry();
@@ -176,7 +176,7 @@ function renderLastLoad() {
   const latest = state.home?.loads?.find(item => item.card_ids.length);
   $("review-last").hidden = !latest;
   if (latest) $("review-last").onclick = () => openInbox("receipt", latest.id);
-  const newest = (latest && state.cards.find(c => c.card_id === latest.card_ids[0])) || (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
+  const newest = (latest && centerCards().get(latest.card_ids[0])) || (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
   $("lastload").hidden = !newest;
   if (!newest) return;
   const cards = latest ? cardsFor(latest.card_ids) :
@@ -207,10 +207,8 @@ async function keptApart(cards, value) {
 
 // ---- Cards gallery, table view & multi-select ----
 function setDisplayMode(mode) {
-  displayMode = mode === "table" ? "table" : "grid";
+  displayMode = galleryMode(mode);
   store("viewmode", displayMode);
-  for (const btn of document.querySelectorAll("#viewmode button"))
-    btn.setAttribute("aria-pressed", String(btn.dataset.mode === displayMode));
   renderGrid();
 }
 
@@ -325,8 +323,10 @@ async function bulkDelete(btn, ids) {
 function renderFilterChips(pool) {
   const active = $("filter").value;
   $("filterchips").replaceChildren(...FILTER_CHIPS.map(chip => {
+    if (chip.key === "missingback" && displayMode !== "backs" && active !== chip.key) return null;
     const cnt = chip.key ? pool.filter(FILTER_TESTS[chip.key]).length : pool.length;
-    return h("button", {
+    if (chip.key === "missingback" && !cnt && active !== chip.key) return null;
+    const button = h("button", {
       type: "button",
       className: "fchip " + chip.tone,
       onclick: () => {
@@ -335,10 +335,9 @@ function renderFilterChips(pool) {
         renderGrid();
       }
     }, chip.label, cnt > 0 && h("span", { className: "fc-n" }, String(cnt)));
-  }));
-  // set aria-pressed accurately
-  const buttons = $("filterchips").querySelectorAll("button");
-  FILTER_CHIPS.forEach((chip, i) => buttons[i] && buttons[i].setAttribute("aria-pressed", String(active === chip.key)));
+    button.setAttribute("aria-pressed", String(active === chip.key));
+    return button;
+  }).filter(Boolean));
 }
 
 function renderGrid() {
@@ -346,6 +345,7 @@ function renderGrid() {
   const batch = $("fbatch").value, filter = $("filter").value;
   const hasCards = state.cards.length > 0;
   $("card-toolbar").hidden = $("filterchips").hidden = !hasCards;
+  $("viewmode").hidden = $("selecttoggle").hidden = $("count").hidden = !hasCards;
   const filtersOn = Boolean(batch || filter || activeSet);
   $("filter-toggle").classList.toggle("active", filtersOn);
   $("filter-toggle").textContent = filtersOn ? "Filtered" : "Filters";
@@ -452,6 +452,18 @@ function renderGrid() {
   const slice = view.slice(0, shown);
   renderSelectBar();
 
+  // Freeze the current sort and filters for the run, even if marking a card
+  // takes it out of the gallery. Reopening a run skips completed decisions.
+  const review = $("review-stack");
+  review.hidden = !viewIds.length || selectMode;
+  if (!review.hidden) {
+    const pending = view.filter(card => !card.triage).map(card => card.card_id);
+    const stack = pending.length ? pending : viewIds;
+    review.textContent = pending.length ? "Review " + pending.length.toLocaleString() : "Review again";
+    review.title = pending.length ? "Review cards without a decision in this view" : "Review this stack again";
+    review.onclick = () => openDetail(stack[0], stack, displayMode === "backs" ? "back" : "front", pending.length > 0);
+  }
+
   for (const btn of document.querySelectorAll("#viewmode button"))
     btn.setAttribute("aria-pressed", String(btn.dataset.mode === displayMode));
 
@@ -466,7 +478,8 @@ function renderGrid() {
     $("tablewrap").replaceChildren();
     $("grid").hidden = view.length === 0;
     $("grid").classList.toggle("selecting", selectMode || selectedIds.size > 0);
-    $("grid").replaceChildren(...slice.map(card => tile(card, viewIds, true)));
+    const face = displayMode === "backs" ? "back" : "front";
+    $("grid").replaceChildren(...slice.map(card => tile(card, viewIds, true, face)));
   }
 
   const more = view.length - shown;
@@ -479,6 +492,7 @@ function renderGrid() {
       aside: "There are no cards to set aside right now.",
       attention: "All caught up. No scans or possible duplicates need your attention.",
       worth: "No cards meet your grading gain target. You can adjust it under Grading rules in Tools.",
+      missingback: "Every card has a back scan.",
       review: "No scans need review right now.",
       undecided: "There are no possible duplicates to check.",
       closer: "No cards need a closer look right now."
@@ -595,7 +609,7 @@ function renderTable(slice, viewIds) {
 }
 
 // A tile of the gallery: the card on a clean stage, its grade at the top right, and at most two badges
-function tile(card, listIds, selectable = true) {
+function tile(card, listIds, selectable = true, face = "front") {
   const review = card.grade_review;
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
@@ -647,11 +661,13 @@ function tile(card, listIds, selectable = true) {
         toggleCardSelection(card.card_id, event.shiftKey);
         return;
       }
-      openDetail(card.card_id, listIds);
+      openDetail(card.card_id, listIds, face);
     }
   },
   h("div", { className: "thumb-stage" },
-    card.front_file ? h("img", { className: "thumb", loading: "lazy", alt: "", src: imageUrl(card, "front", 380) }) : h("span", { className: "no-art" }, "No scan"),
+    card[face + "_file"]
+      ? h("img", { className: "thumb", loading: "lazy", alt: face === "back" ? "Back scan" : "Front scan", src: imageUrl(card, face, 380) })
+      : h("span", { className: "no-art" }, collectionIcon("scan"), "No " + face + " scan"),
     floatLeft,
     floatGrade),
   h("div", { className: "info" },

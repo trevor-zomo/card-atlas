@@ -97,7 +97,7 @@ extension AppStore {
         switch step {
         case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
         case "read": return cards.filter(\.unread).count
-        case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.hasAIGrade }.count
+        case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.hasCutFlag && !$0.hasAIGrade }.count
         default: return 0
         }
     }

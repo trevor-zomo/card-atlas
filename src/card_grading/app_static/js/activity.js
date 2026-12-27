@@ -2,10 +2,18 @@
 function collectionIcon(name) {
   const paths = {
     measure:"M3 6h18v12H3zM7 6v4m5-4v6m5-6v4",
+    adjust:"M3 6h3m4 0h11M3 18h9m4 0h5M6 4h4v4H6zM12 16h4v4h-4z",
     history:"M3 11a9 9 0 1 1 2.5 7.2M3 5v6h6M12 7v5l3.5 2",
     undo:"m9 5-6 6 6 6M3 11h12a6 6 0 0 1 6 6v2",
     check:"M21 12a9 9 0 1 1-9-9M8 11l4 4 9-10",
     compare:"M3 5h7v14H3zM14 5h7v14h-7z",
+    flip:"M8 4h8v16H8zM4 8c-4 2-3 6 1 7m15-7c4 2 3 6-1 7m0-3v3h3",
+    inbox:"m3 13 4-9h10l4 9v7H3zm0 0h6a3 3 0 0 0 6 0h6",
+    folder:"M3 20V5h7l2 3h9v12zm0-9h18",
+    quick:"M13 2 4 14h7l-1 8 10-13h-8z",
+    grade:"M5 10a7 7 0 1 1 14 0 7 7 0 1 1-14 0m3 6-1 6 5-2 5 2-1-6M9 10l2 2 4-4",
+    pulls:"M10 6h11M10 12h11M10 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2",
+    cleanup:"M3 6h18M6 12h8m-5 6h3m3-2 2 2 5-6",
     scan:"M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M2 12h20",
     search:"M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6",
     library:"m3 7 9-4 9 4v11l-9 4-9-4zM3 7l9 4 9-4m-9 4v11M7 5l9 4",
@@ -64,7 +72,7 @@ async function activityList(before = 0) {
   if (before) activityBody.append(loading);
   else {
     activityBody.replaceChildren(tabs);
-    const row = card && state.cards.find(r => r.card_id === card);
+    const row = card && centerCards().get(card);
     if (row?.specimen_id) {
       const host = h("section", {className:"change-group psa-panel"}, centerText("Loading grading history…"));
       activityBody.append(host);
@@ -131,7 +139,7 @@ async function showChange(id) {
     if (event.status === "Newer changes")
       activityBody.append(centerText("Undo the later changes to these cards first."));
     for (const group of event.cards) {
-      const card = state.cards.find(r => r.card_id === group.card_id);
+      const card = centerCards().get(group.card_id);
       const heading = card ? centerButton(centerCardLabel(card), () => {
         activityDialog.close();
         openDetail(group.card_id, event.cards.map(c => c.card_id).filter(k => centerCards().has(k)));

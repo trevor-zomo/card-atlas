@@ -31,8 +31,11 @@ EPSON_SCAN_TCP_PORT = 1865
 
 SANE_STATUS_GOOD = 0
 SANE_STATUS_CANCELLED = 2
+SANE_STATUS_DEVICE_BUSY = 3
 SANE_STATUS_EOF = 5
+SANE_STATUS_JAMMED = 6
 SANE_STATUS_NO_DOCS = 7
+SANE_STATUS_IO_ERROR = 9
 
 SANE_TYPE_BOOL = 0
 SANE_TYPE_INT = 1
@@ -162,7 +165,7 @@ def _strstatus(lib: ctypes.CDLL, code: int) -> str:
     return raw.decode("utf-8", errors="replace") if raw else f"status {code}"
 
 
-def discover_epson_wifi_ips(timeout: float = 0.35) -> list[str]:
+def discover_epson_wifi_ips(timeout: float = 1.5) -> list[str]:
     """Broadcast an Epson ENPC discovery query on UDP 3289 and return responder IPs."""
     found: list[str] = []
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -381,8 +384,16 @@ def _cmd_inspect(device: str) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
-    if args.card_speed != "default" and not args.card_driver:
-        print("Speed selection requires the private calibration driver", file=sys.stderr)
+    if args.calibration_cards != 1 and (not args.calibration or not card_driver.selected_device(device)):
+        print("Stack calibration requires a selected Epson", file=sys.stderr)
+        return 1
+    if args.calibration and (args.source != "ADF Duplex" or args.mode != "Color"
+                             or args.driver_crop or args.extra_option):
+        print("Calibration needs an uncropped duplex color scan without extra options", file=sys.stderr)
+        return 1
+    card_options = card_driver.Options(args.card_detail, args.double_feed)
+    if (args.card_speed != "default" or card_options) and not args.card_driver:
+        print("Feed and quality options require the private calibration driver", file=sys.stderr)
         return 1
     if args.card_driver:
         # Direct backend calls omit the SANE dispatcher prefix. Never open the default device.
@@ -454,7 +465,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 raise RuntimeError("The scanner did not accept the requested resolution")
             diagnostics = {"settings": settings, "pages": []}
             if args.card_driver:
-                diagnostics = card_driver.prepare(lib, handle, args.card_driver, settings, args.card_speed)
+                diagnostics = card_driver.prepare(
+                    lib, handle, args.card_driver, settings, args.card_speed, card_options)
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -469,12 +481,22 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     print(f"sane_start: {_strstatus(lib, rc)}", file=sys.stderr)
                     return rc
                 return 0
+            if args.card_driver:
+                scanning_started = rc == SANE_STATUS_GOOD
+                if rc == SANE_STATUS_JAMMED:
+                    raise RuntimeError("FF-680W reported a jam or double feed. Check the feeder and separate cards.")
+                card_driver.record_window(lib, handle, diagnostics, scanning_started)
             if rc != SANE_STATUS_GOOD:
                 print(f"sane_start (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
                 return rc
             scanning_started = True
             if args.card_driver:
-                card_driver.receive_pair(lib, handle, output_dir, args.resolution, diagnostics, requested, started)
+                # One ESC/I-2 transfer contains the whole load. A second sane_start
+                # would hand the next card to the stock decoder and lose its origin.
+                for _ in range(args.calibration_cards):
+                    if stop_requested:
+                        return SANE_STATUS_CANCELLED
+                    card_driver.receive_pair(lib, handle, output_dir, args.resolution, diagnostics, requested, started)
                 return SANE_STATUS_CANCELLED if stop_requested else 0
 
             params = _SaneParameters()
@@ -533,7 +555,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     "expected_lines": params.lines, "received_lines": len(raw) // params.bytes_per_line,
                 })
                 (output_dir / "sane.json").write_text(json.dumps(diagnostics, indent=2))
-                if page_num == 2:
+                if page_num == 2 * args.calibration_cards:
                     return 0
             if feeder_done:
                 return 0
@@ -568,9 +590,12 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--height-mm", type=float, default=None)
     scan_p.add_argument("--driver-crop", action="store_true")
     scan_p.add_argument("--calibration", action="store_true",
-                        help="Read one duplex pair and record driver settings and host timings")
+                        help="Read a bounded duplex test and record driver settings and host timings")
+    scan_p.add_argument("--calibration-cards", type=int, choices=card_driver.CALIBRATION_COUNTS, default=1)
     scan_p.add_argument("--card-driver", choices=card_driver.MODES, help="Use the private FF-680W calibration backend")
     scan_p.add_argument("--card-speed", choices=["default", *card_driver.SPEEDS], default="default")
+    scan_p.add_argument("--card-detail", action="store_true", help="Require confirmed JPEG quality 100")
+    scan_p.add_argument("--double-feed", choices=card_driver.DOUBLE_FEED, default="default")
     scan_p.add_argument("--extra-option", action="append", default=[])
     args = parser.parse_args(argv)
     if args.command == "list":

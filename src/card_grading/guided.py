@@ -64,7 +64,7 @@ def _current(library, rows, session) -> dict:
         return current | {"phase": "changed", "message": "The original changed. Set it aside and check the card."}
     captures = [r for r in rows if r.get("rescan_step") == session["step"]]
     if not captures:
-        return current | {"phase": "ready", "message": "Feed the opposite long edge first. Include both sides."}
+        return current | {"phase": "ready", "message": "Feed the opposite edge first. Include both sides."}
     paired = [r for r in captures if r.get("duplicate") == duplicates.RESCAN and r.get("same_as") == cid]
     pending = [r for r in captures if duplicates.pending(r)]
     if len(paired) > 1 or (len(paired) + len(pending) > 1):

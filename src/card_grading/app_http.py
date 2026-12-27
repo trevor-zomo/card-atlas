@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -46,45 +47,25 @@ from card_grading import (
 from card_grading.app_settings import (
     APP_TOKEN_ENV,
     DEFAULT_PORT,
-    INDEX_FILE,
     LOCAL_HOSTS,
     MAX_REQUEST_BYTES,
     MAX_UPLOAD_BYTES,
-    STATIC_DIR,
     ApiError,
     list_failed_scans,
 )
+from card_grading.web_assets import web_assets
 
 if TYPE_CHECKING:
     from card_grading.app import CardApp
 
-STATIC_MIME_TYPES = {
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".html": "text/html; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".json": "application/json; charset=utf-8",
-    ".png": "image/png",
-}
 
-
-def _read_static_asset(relative: str) -> tuple[bytes, str]:
-    """Read a file under ``app_static/`` safely, rejecting traversal and unknown types."""
-    cleaned = urllib.parse.unquote(relative).lstrip("/")
-    if not cleaned or ".." in cleaned.split("/"):
-        raise ApiError("Not found", HTTPStatus.NOT_FOUND)
-    root = STATIC_DIR.resolve()
-    candidate = (root / cleaned).resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError as error:
-        raise ApiError("Not found", HTTPStatus.NOT_FOUND) from error
-    if not candidate.is_file():
-        raise ApiError("Not found", HTTPStatus.NOT_FOUND)
-    content_type = STATIC_MIME_TYPES.get(candidate.suffix.lower())
-    if not content_type:
-        raise ApiError("Not found", HTTPStatus.NOT_FOUND)
-    return candidate.read_bytes(), content_type
+def _accepts_gzip(header: str) -> bool:
+    """Use gzip only when the client explicitly accepts it with a positive weight."""
+    for item in header.split(","):
+        match = re.fullmatch(r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I)
+        if match:
+            return float(match[1] or "1") > 0
+    return False
 
 
 def make_handler(app: CardApp, check_host: bool = True,
@@ -151,16 +132,72 @@ def make_handler(app: CardApp, check_host: bool = True,
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-cache")
-            for name, value in (headers or {}).items():
+            for name, value in ({"Cache-Control": "no-cache"} | (headers or {})).items():
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
         def _json(self, data: object, status: HTTPStatus = HTTPStatus.OK) -> None:
-            self._send(json.dumps(data).encode(), "application/json", status)
+            self._send(json.dumps(data, separators=(",", ":")).encode(), "application/json", status)
+
+        def _unchanged(self, tag: str, headers: dict[str, str]) -> bool:
+            headers["ETag"] = "W/" + tag
+            for field in self.headers.get_all("If-None-Match", []):
+                if any(item.strip().removeprefix("W/") in (tag, "*") for item in field.split(",")):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    return True
+            return False
+
+        def _web(self, path: str) -> None:
+            asset = web_assets().get(path)
+            if asset is None:
+                raise ApiError("Not found", HTTPStatus.NOT_FOUND)
+            headers = {"Cache-Control": "no-cache"}
+            if asset.immutable:
+                headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            if asset.compressed is not None:
+                headers["Vary"] = "Accept-Encoding"
+            if self._unchanged(f'"{asset.digest}"', headers):
+                return
+            body = asset.body
+            if asset.compressed is not None and _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", []))):
+                body = asset.compressed
+                headers["Content-Encoding"] = "gzip"
+            self._send(body, asset.mime, headers=headers)
+
+        def _snapshot(self, *, guide: bool) -> None:
+            """Compress large library responses for the phone without caching mutable card state."""
+            compressed = _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", [])))
+            headers = {"Vary": "Accept-Encoding", "Cache-Control": "private, no-cache"}
+            if guide:
+                body, version = app.guide(compressed=compressed)
+                # The same guide may be re-exported with a different timestamp or encoding.
+                if self._unchanged(f'"guide-{version}"', headers):
+                    return
+            else:
+                body = json.dumps(app.state(), separators=(",", ":")).encode()
+                if compressed:
+                    body = gzip.compress(body, compresslevel=1, mtime=0)
+            if compressed:
+                headers["Content-Encoding"] = "gzip"
+            self._send(body, "application/json", headers=headers)
 
         def _calibration_file(self, session: str, run: str, name: str) -> None:
+            if name == "edges.json":
+                review = calibration.review_edges(app.library, session, run)
+                if review is None:
+                    raise ApiError("Could not verify the original calibration pages", HTTPStatus.NOT_FOUND)
+                self._json(review)
+                return
+            if view := re.fullmatch(r"source_([1-9]|1\d|20)\.png", name):
+                image = calibration.source_view(app.library, session, run, int(view[1]))
+                if image is None:
+                    raise ApiError("No such source view", HTTPStatus.NOT_FOUND)
+                self._send(image, "image/png", headers={"Cache-Control": "private, no-store"})
+                return
             path = calibration.artifact(app.library, session, run, name)
             if path is None:
                 raise ApiError("No such calibration file", HTTPStatus.NOT_FOUND)
@@ -247,15 +284,12 @@ def make_handler(app: CardApp, check_host: bool = True,
             url = urllib.parse.urlsplit(self.path)
 
             def respond() -> None:
-                if url.path == "/":
-                    self._send(INDEX_FILE.read_bytes(), "text/html; charset=utf-8")
-                elif url.path.startswith("/static/"):
-                    body, ctype = _read_static_asset(url.path[len("/static/"):])
-                    self._send(body, ctype)
+                if url.path == "/" or url.path.startswith("/static/"):
+                    self._web(url.path)
                 elif url.path == "/api/ping":
                     self._json(app.ping(auth_required=expected_token is not None))
                 elif url.path == "/api/state":
-                    self._json(app.state())
+                    self._snapshot(guide=False)
                 elif url.path == "/api/grading":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(specimens.detail(app, args.get("card_id", [""])[0]))
@@ -287,7 +321,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.jobs_view() | {"queue": app.queue_state()})
                 elif url.path == "/api/guide":
                     # the set lists and prices for the phone to keep (see ``offline``)
-                    self._send(app.guide()[0], "application/json")
+                    self._snapshot(guide=True)
                 elif url.path == "/api/reader":
                     # with ?refresh=1 the card reader is asked now; without, this is what was found last
                     asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
@@ -414,8 +448,7 @@ def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT
     card_app = CardApp(library, url, grader_url=grader_url)
 
     class Server(ThreadingHTTPServer):
-        # Browsers request the stylesheet and scripts together. The default backlog
-        # of five can drop the calibration and jobs scripts during a local page load.
+        # A library view can request many thumbnails and API responses at once.
         request_queue_size = 32
 
         def server_close(self) -> None:

@@ -5,6 +5,7 @@ and ``8002`` as well), and they are busy. So no test asks a real reader whether 
 test that forgets to stand in for the model gets a refusal instead of an answer from it.
 """
 
+import shutil
 import threading
 import urllib.error
 import urllib.parse
@@ -15,6 +16,12 @@ import pytest
 
 READER_PORTS = (8001, 8002)
 _urlopen = urllib.request.urlopen
+
+
+@pytest.fixture(params=[name for name in ("bun", "node") if shutil.which(name)])
+def js_runtime(request):
+    """Run each web contract on every available runtime, including the independent Node CI check."""
+    return request.param
 
 
 def _local_only(request, *args, **kwargs):

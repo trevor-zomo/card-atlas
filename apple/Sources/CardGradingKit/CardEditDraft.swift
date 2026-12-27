@@ -36,6 +36,11 @@ public struct CardEditDraft {
             ("status", "Scan", \.status),
             ("note", "Notes", \.note),
             ("price_ungraded", "Ungraded", \.priceUngraded),
+            ("price_psa1", "PSA 1", \.pricePsa1),
+            ("price_psa2", "PSA 2", \.pricePsa2),
+            ("price_psa3", "PSA 3", \.pricePsa3),
+            ("price_psa4", "PSA 4", \.pricePsa4),
+            ("price_psa5", "PSA 5", \.pricePsa5),
             ("price_psa6", "PSA 6", \.pricePsa6),
             ("price_psa7", "PSA 7", \.pricePsa7),
             ("price_psa8", "PSA 8", \.pricePsa8),
@@ -44,6 +49,7 @@ public struct CardEditDraft {
             ("value", "My own value", \.value),
             ("rarity", "Rarity", \.rarity),
             ("category", "Category", \.category),
+            ("miscut", "Physical cut", \.miscut),
         ]
         return fields.compactMap { key, label, path in
             let trimmed = values[keyPath: path].trimmingCharacters(in: .whitespacesAndNewlines)

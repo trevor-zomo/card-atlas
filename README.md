@@ -7,15 +7,29 @@ CardAtlas is a local-first sports card collection manager for the **web**, **mac
 [Try the Demo](#1-try-the-live-demo-30-seconds-no-hardware) · [Setup](#setup) · [What You Need](#what-you-need-and-whats-optional) · [Architecture](#architecture) · [Documentation](#documentation) · [FAQ](#faq--troubleshooting)
 
 <p align="center">
-  <img src="docs/images/demo-desktop-home.png" alt="CardAtlas Home dashboard on desktop" width="68%" />
+  <img src="docs/images/demo-desktop-home.png" alt="Next card to review and the latest import on Home" width="68%" />
   &nbsp;
-  <img src="docs/images/demo-mobile-cards.png" alt="CardAtlas Cards grid on phone" width="27%" />
+  <img src="docs/images/demo-mobile-cards.png" alt="Back scans in scan order on a phone" width="27%" />
 </p>
 
 <details>
-<summary>More screenshots: Desktop Cards browser</summary>
+<summary>Review a stack and check the evidence</summary>
 <p align="center">
-  <img src="docs/images/demo-desktop-cards.png" alt="CardAtlas Cards view on desktop" width="90%" />
+  <img src="docs/images/demo-desktop-desk.png" alt="A selected scan, its grade evidence and nearby cards on desktop" width="68%" />
+  &nbsp;
+  <img src="docs/images/demo-mobile-desk.png" alt="A card, its grade and decision controls on a phone" width="27%" />
+</p>
+
+Use **Review** in the filtered gallery to work through undecided cards in order. [Follow a grade to the limiting corner](docs/user-guide.md#inspect-and-grade-a-card), compare rescans and check grading costs before deciding. The examples use fictional cards, demo prices and a simulated grader.
+
+</details>
+
+<details>
+<summary>Browse fronts and set up the scanner</summary>
+<p align="center">
+  <img src="docs/images/demo-desktop-cards.png" alt="Front scans with collection filters on desktop" width="68%" />
+  &nbsp;
+  <img src="docs/images/demo-mobile-scanner.png" alt="Feeder orientation and scanner settings on a phone" width="27%" />
 </p>
 </details>
 
@@ -47,7 +61,7 @@ You do **not** need GPUs, AI servers, or a dedicated scanner to use CardAtlas. S
 
 ## Architecture
 
-CardAtlas runs one local Python HTTP server per library (`cards.db` + synchronized `cards.csv` mirror + `prices.db`) that serves both the zero-build browser UI and the native SwiftUI apps. External AI services and scanner hardware are optional.
+CardAtlas runs one local Python HTTP server per library (`cards.db` + synchronized `cards.csv` mirror + `prices.db`). It serves the prebuilt web app and the API used by the SwiftUI apps. External AI services and scanner hardware are optional.
 
 ```mermaid
 flowchart LR
@@ -106,7 +120,7 @@ pip install -e ".[vision]"
 
 **Optional system tools:**
 - **Direct USB/Wi-Fi duplex scanning:** SANE (`brew install sane-backends` on macOS, or `sane-backends` on Linux). Not needed for photos or folder imports.
-- **Browser script checks (`scripts/check.py`):** Node.js (CI uses Node 22).
+- **Web development** uses Bun 1.5. The independent browser check in `scripts/check.py` uses Node.js (Node 22 in CI). Running CardAtlas needs neither runtime.
 - **Quick Review printed-text highlights:** Tesseract OCR on the library host.
 
 ---
@@ -196,7 +210,7 @@ Browse the full [Documentation Index](docs/README.md) or jump directly to a guid
 | **[Mac, iPhone & iPad Apps](docs/apple-apps.md)** | Building `CardAtlas.app` & Xcode iOS app, guided camera capture, offline Card Show Mode, upload queue, and 1,047-card Apple Vision benchmark |
 | **[Scanning & Hardware](docs/scanning-and-hardware.md)** | Duplex feeder setup (FF-680W), folder import, sleeve extraction, `Calibrate Scanner.command` A/B calibration, and experimental FF-680W driver ([`drivers/ff680w/`](drivers/ff680w/README.md)) |
 | **[Identification, Grading & Pricing](docs/grading-and-pricing.md)** | Day-1 checklists & prices, VLM reader (`vLLM` / `Qwen2.5-VL`), AI grader notes, `scan_grade` & centring rules, confidence, Rescan Center, Grading Center & PSA returns, `settings.json`, and `cards.csv` schema |
-| **[Inspection & Diagnostics Workbench](docs/inspection-and-diagnostics.md)** | Boundaries view, Corner workbench & straightening, Defect overlays, and offline audit CLIs (sensitivity, edge recovery, print frame, severity, black borders, lines, texture, shading, consistency, calibration) |
+| **[Inspection & Diagnostics Workbench](docs/inspection-and-diagnostics.md)** | Outline view, Corner workbench & straightening, Defect overlays, and offline audit CLIs (sensitivity, edge recovery, print frame, severity, black borders, lines, texture, shading, consistency, calibration) |
 | **[Development, Testing & Deployment](docs/development.md)** | Backend/web/Swift architecture, `scripts/check.py`, browser harness & Chromium screenshot tests, Swift contract checks, Docker deployment, and CI jobs |
 
 ### Author's Homelab & Private ML Research
@@ -210,11 +224,21 @@ Browse the full [Documentation Index](docs/README.md) or jump directly to a guid
 
 ## Development
 
-Install development dependencies (`pip install -e ".[dev]"`) and Node.js, then run the fast local check (Ruff + Node browser harness + 14 core workflow tests; requires no scanner, model server, or personal library):
+Install development dependencies (`pip install -e ".[dev]"`) and Node.js. Run the fast check against a temporary library with simulated hardware.
 
 ```bash
 python scripts/check.py
 ```
+
+For the web UI, install Bun 1.5 and use the following commands from the repository root. There are no packages to install with Bun.
+
+```bash
+bun run dev       # local demo on port 8770 with live updates
+bun run build     # type-check and rebuild the shipped script and stylesheet
+bun run test      # check for stale assets and exercise the compiled page
+```
+
+Commit the generated files in `src/card_grading/app_static/compiled/` with source changes. See the [frontend development guide](docs/development.md#web-frontend-srccard_gradingapp_static) for the build order, caching and checks.
 
 Before committing, pass targeted pytest files or node IDs (and relevant Swift test filters on macOS):
 
@@ -248,7 +272,7 @@ Dockerfile                  container image for card-grading-app (with SANE for 
 docker-compose.yml          host-networked Docker service configuration
 src/card_grading/
   app*.py                   local HTTP server, settings, card ops, and two-lane background pipeline
-  app_static/               single-page browser UI (index.html, modular CSS, 25 JS modules)
+  app_static/               web template, CSS, JavaScript, TypeScript and compiled assets
   capture.py, sane_client.py, card_driver.py, scans.py, calibration.py, pairing.py
                             SANE duplex scanning, folder import, cropping, sizing, and calibration
   centering.py, condition.py, confidence.py, boundary.py, defects.py, ...
@@ -260,10 +284,11 @@ src/card_grading/
                             collector workflows, physical storage, PSA tracking, and undoable history
 apple/                      native SwiftUI macOS & iOS/iPadOS apps (CardGradingKit, CardGradingApp, SelfTest)
 docs/                       user guides, inspection workbench docs, developer docs, screenshots, and ML docs
-drivers/ff680w/             experimental private SANE epsonds build script and read-only inspect patch
+drivers/ff680w/             private SANE epsonds build, read-only inspection and verified overscan tests
 ops/                        author's homelab auto-start systemd units and Docker Compose setups
 scripts/                    check.py, pretend_server.py, page_shot.py, deploy_nas.sh, v6/v7 ML pipelines
-tests/                      Python unit/integration suites and Node.js browser script harness
+frontend/                   Bun build, script and style order, type checks and live reload
+tests/                      Python unit/integration suites and Bun/Node browser harness
 ```
 
 ---
@@ -272,6 +297,6 @@ tests/                      Python unit/integration suites and Node.js browser s
 
 CardAtlas is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`)—free for personal, hobby, educational, and noncommercial use; commercial use is prohibited without separate written permission.
 
-The optional private scanner driver files in [`drivers/ff680w/`](drivers/ff680w/README.md) (`card-inspect.h` and `epsonds-card.patch`) patch SANE's `epsonds` backend and are separately licensed under **`GPL-2.0-only`**.
+The C headers and `epsonds-card.patch` in [`drivers/ff680w/`](drivers/ff680w/README.md) extend SANE's `epsonds` backend and are separately licensed under **`GPL-2.0-only`**.
 
 CardAtlas was inspired by [Brian Miller and Sean Wendlandt's baseball card grading capstone](https://github.com/BrianMillerS/trading_card_grading_capstone), which explored using convolutional neural networks to estimate card grades from images. We thank them for the original inspiration.

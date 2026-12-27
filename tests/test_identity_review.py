@@ -255,6 +255,42 @@ def test_mismatched_faces_cannot_be_confirmed_by_a_shortcut_or_an_old_client(wor
     assert action(api, review.detail(api, "A"), "confirm", fields=CARD, checked_pair=True)["confirmed"]
 
 
+def test_matching_faces_exclude_another_player_and_pause_prices_in_cut_review(workspace):
+    api = workspace
+    api.update_card("A", {"miscut": "review"})
+    # Same number and last name as the local listing, different full name.
+    other = CARD | dict(player="OTHER ROSE")
+    proof = dict(front="Other Rose", back="OTHER ROSE", number="320", warning="Check this set.")
+    action(api, review.detail(api, "A"), "stage", reading=other | dict(evidence=proof), suggestions=[])
+    detail = review.detail(api, "A")
+    assert not detail["candidates"] and not detail["clue"] and not detail["quick"]
+    assert detail["fields"] == other
+    search = review.detail(api, "A", "#320")["candidates"]
+    assert search and all(item["player"] == "PETE ROSE" and not item["ungraded"] for item in search)
+    assert review.detail(api, "B", "#320")["candidates"][0]["ungraded"] == "2.50"
+    assert not action(api, detail, "confirm", fields=other)["price"]
+    cleared = api.update_card("A", {"miscut": ""})
+    assert cleared["player"] == "OTHER ROSE" and not cleared["price_ungraded"]
+    assert "sport" in cleared["price_note"]
+
+
+def test_both_faces_can_qualify_a_football_draft_before_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    sets.add_set(tmp_path, "1976", "Topps", ["Dodgers Team #46|5||"], "baseball")
+    sets.add_set(tmp_path, "1976", "Topps Football", ["Neil Clabo #46|1||"], "football")
+    app.write_catalogue(tmp_path, [], [dict(card_id="A", status="ok", batch="test")])
+    api = app.CardApp(tmp_path)
+    proof = dict(front="Neil Clabo", back="NEIL CLABO", number="46", warning="")
+    reading = dict(year="1976", brand="TOPPS", card_number="46", player="NEIL CLABO", evidence=proof)
+    action(api, review.detail(api, "A"), "stage", reading=reading, suggestions=[])
+    item = review.detail(api, "A")
+    assert item["fields"]["brand"] == "TOPPS FOOTBALL"
+    assert [c["player"] for c in item["candidates"]] == ["NEIL CLABO"]
+    action(api, item, "confirm", fields=item["fields"])
+    _, (row,) = app.read_catalogue(tmp_path)
+    assert row["price_ungraded"] == "1.00" and row["card_code"] == "1976-TOPPSFOOTBALL-46-CLABO"
+
+
 def test_device_draft_and_defer_across_restart(workspace):
     api = workspace
     draft = dict(reading=CARD | {"evidence": dict(front="PETE ROSE", number="320", warning="Compare the back.")},

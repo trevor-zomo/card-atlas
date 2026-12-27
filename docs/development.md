@@ -12,6 +12,7 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
   - [Native Apple Apps (`apple/`)](#native-apple-apps-apple)
   - [Storage Model](#storage-model)
 - [Fast Local Verification](#fast-local-verification)
+  - [Timing the library and checklist](#timing-the-library-and-checklist)
 - [Browser Script & Visual UI Checks](#browser-script--visual-ui-checks)
   - [Interactive Pretend Server](#interactive-pretend-server)
 - [Swift Tests & Python-Swift Contract Verification](#swift-tests--python-swift-contract-verification)
@@ -41,14 +42,24 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 | **Collector workflows** | `dashboard.py`, `inbox.py`, `quick_review.py`, `identity_review.py`, `identity_drafts.py`, `guided.py`, `cleanup.py`, `repairs.py`, `rescan_center.py`, `grading_center.py`, `grading_plan.py`, `storage.py`, `activity.py`, `specimens.py`, `catalogue.py`, `backup.py` |
 | **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
 | **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |
-| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
+| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `checklist_search.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
-A zero-build, single-page HTML/CSS/JS app (`index.html` + modular CSS files + 25 focused ES/script modules under `js/`):
+The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled script, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
 
-- Uses neutral grey surfaces and a single indigo accent defined via `:root` design tokens in `index.html`.
-- Verified headlessly via Node.js (`tests/page_harness.js`) and real Chromium screenshots (`scripts/page_shot.py`).
+Install the Python development dependencies below and Bun 1.5. The build uses Bun's built-in tools and has no third-party JavaScript dependencies. From the repository root, run `bun run dev` and open `http://127.0.0.1:8770`. Choose another port with `bun run dev --port 8771`.
+
+The development command starts a loopback-only copy of the pretend server with fictional cards, simulated scanner and models, and automatic jobs off. Set `PYTHON` to select a different interpreter from the repository's virtual environment. CSS edits keep the current page and form inputs. Script, template and icon changes reload the page. A failed build prints diagnostics and keeps the last working build. Ctrl+C removes the temporary library and build files.
+
+1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each new script or stylesheet once in `frontend/entries.json`. Scripts share a browser scope and run in the listed order. The first typed helpers in `js/progress.ts` consume scan and work progress from Python.
+2. Run `bun run typecheck` for a quick TypeScript check. Run `bun run build` to type-check, minify and precompress both assets. The development server builds in a temporary folder, so this step is needed to update the shipped files.
+3. Run `bun run test` to reproduce the build in memory, compare the outputs and load the compiled page against the demo. Run `bun run test:node` for the independent Node check. The Python browser tests exercise both runtimes when available.
+4. Include the two `.gz` files and `manifest.json` in `app_static/compiled/` with any source changes that affect them. The Node harness checks the source fingerprint in CI. Restart an ordinary Python server to pick up a new build.
+
+The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. Gzip-capable clients receive compressed HTML, JavaScript and CSS. The Python server can also send the original bytes.
+
+The precision, recovery and severity report exporters also embed their own scripts and styles into standalone HTML. Keep those files in the Python package. The web server exposes only the compiled bundles, icon and page.
 
 ### Native Apple Apps (`apple/`)
 
@@ -81,7 +92,7 @@ python scripts/check.py
 
 `scripts/check.py` runs:
 1. `ruff check .`
-2. `node tests/page_harness.js` (loads every browser script against a temporary sample library)
+2. `node tests/page_harness.js` (checks the source fingerprint and loads the compiled page against a temporary sample library)
 3. A fast regression selection covering intake, editing, Quick Review, scan repair, and Grading Center.
 
 No scanner, model server, or personal library is required.
@@ -100,6 +111,41 @@ python -m pytest
 swift test --package-path apple   # on macOS
 ```
 
+### Timing Epson processing and grade preparation
+
+Run this on one finished calibration folder containing consecutive duplex pages from `page_0001.tif` onward. Use the same folder, machine and dependency versions for both revisions.
+
+```bash
+python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3
+```
+
+Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats.
+
+The JSON reports median milliseconds per batch. Compare `source_sha256`, pair counts and the four output fingerprints before comparing speed. Hashing and the initial file checks are outside the timings.
+
+- `import` includes pairing, crop selection, JPEG encoding and catalogue writes. The `crops` fingerprint covers both saved images and capture flags.
+- `assess` measures the saved pairs. Its fingerprint covers the centering, wear, coverage and edge-confidence columns.
+- `standard` and `v7` render alternative requests for the same eligible pairs. The v7 renderer takes native front corners before resizing. Add just the renderer advertised by the grader when estimating local processing time. Network transfer, inference, identification and pricing are separate.
+
+Replay uses the automatic flags produced by a fresh import. It cannot recover a manual review decision from a different library. A matching fingerprint confirms repeatability of the inputs to grading. It does not verify the model's accuracy.
+
+### Timing the library and checklist
+
+Run the first command for a self-contained smoke test. Use the second on the same idle library before and after a change to measure a realistic workload.
+
+```bash
+python scripts/pretend_server.py --benchmark
+python scripts/pretend_server.py --benchmark --library ./my_cards
+```
+
+The benchmark copies the library into a temporary directory, stubs the scanner and model services, and exits without starting an HTTP server. Allow space for a copy on filesystems without cloning. The JSON includes counts and a guide version so you can check that two runs used the same data.
+
+- `first_state` measures the first call to `CardApp.state()` in a new app instance. It includes any pending CSV synchronization and the offline guide export. The OS file cache may already be warm.
+- `repeat_state` and the three searches report median milliseconds over seven calls. Searches use a loaded index. The queries exercise an exact number, a maker and a single letter.
+- Copying the library, encoding the state for HTTP and drawing the UI are outside the timings. Compare several fresh runs on the same machine. Keep machine-specific time thresholds out of unit tests.
+
+When changing these paths, verify that checklist ranking and price selection agree with the saved scans. The database counts use a committed revision, so write price changes through `pricedb._price_transaction`. Build a new `prices.GradingOutlook` for every edited card or fee change. The collection ladder can show a lower quoted grade while the exact-grade comparison leaves a missing price blank.
+
 ---
 
 ## Browser Script & Visual UI Checks
@@ -109,17 +155,17 @@ swift test --package-path apple   # on macOS
 Run the base load check or individual workflow scenarios (each exits nonzero on failure):
 
 ```bash
-node tests/page_harness.js
-node tests/page_harness.js --first-card
-node tests/page_harness.js --browse
-node tests/page_harness.js --sync
-node tests/page_harness.js --bulk
-node tests/page_harness.js --cleanup
-node tests/page_harness.js --review
-node tests/page_harness.js --edits
-node tests/page_harness.js --rescan
-node tests/page_harness.js --collection
-node tests/page_harness.js --center
+bun tests/page_harness.js
+bun tests/page_harness.js --first-card
+bun tests/page_harness.js --browse
+bun tests/page_harness.js --sync
+bun tests/page_harness.js --bulk
+bun tests/page_harness.js --cleanup
+bun tests/page_harness.js --review
+bun tests/page_harness.js --edits
+bun tests/page_harness.js --rescan
+bun tests/page_harness.js --collection
+bun tests/page_harness.js --center
 ```
 
 ### Automated Screenshot & Layout Checks

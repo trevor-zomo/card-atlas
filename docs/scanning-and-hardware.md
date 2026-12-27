@@ -12,7 +12,8 @@ CardAtlas works with handheld photos, folders of existing scans (such as Epson F
   - [Interpreting Calibration Results](#interpreting-calibration-results)
 - [Experimental FF-680W Card Driver](#experimental-ff-680w-card-driver)
   - [Inspecting Hardware Settings Without Feeding](#inspecting-hardware-settings-without-feeding)
-  - [Comparing Overscan & Feed Speed Passes](#comparing-overscan--feed-speed-passes)
+  - [Testing one card](#testing-one-card)
+  - [Comparing image detail and feeding](#comparing-image-detail-and-feeding)
   - [Building the Private Driver on macOS](#building-the-private-driver-on-macos)
 
 ---
@@ -34,16 +35,12 @@ card-grading-split-scan --help
 
 ### Key Scanning Behaviors
 
-- **Orientation & feeding:** Load cards **sideways (long edge first)** with feeder guides snug against the stack. Face-up vs. face-down does not matter—CardAtlas distinguishes fronts from backs automatically per card using image texture and color.
-- **Resolution & scan area:**
-  - Default: **300 dpi** over a centred `110 × 100 mm` window (~0.5 s/card on an Epson FF-680W).
-  - High-detail: `--resolution 600` (~2 s/card) enables finer corner wear measurements and is required (≥ 500 dpi) for a scan ceiling of PSA 10.
-  - Tall or sleeved cards: pass `--full_area` (or enable **Full scan area** in the UI).
-- **Extraction, borders & sizes:**
-  - Each page is straightened and cropped with a calibrated surround margin (~0.35 mm of light feeder backing where present) so dark-bordered issues (like 1971 Topps) retain clean physical edges.
-  - Sleeve-aware fallback isolation handles penny-sleeved cards when bright glare fuses sleeve and border.
-  - Standard (`2.5 × 3.5"`) and vintage mini (`2.25 × 3.125"`, e.g. 1975 Topps Mini) dimensions are detected automatically and saved in `card_size`.
-- **Leading edge & second look:** Before cropping, CardAtlas checks whether either face touches the very start of the incoming page. If clipped, the pair is flagged so grading excludes the inferred leading edge on both faces—a wider crop cannot recover pixels the scanner never delivered. Use [Closer look](grading-and-pricing.md#closer-look) and feed the **opposite long edge first** to capture the missing end.
+- Start with standard paper cards **vertical, short edge first**, at **300 dpi**. Set the guides so they just touch the stack. Keep the same face up across passes. CardAtlas estimates which side is the front from the images.
+- The centered `110 × 100 mm` window accommodates both orientations. Use `--resolution 600` for finer wear detail and `--full_area` for tall or sleeved cards. Higher resolution increases detail per millimeter but does not guarantee more room around the card.
+- CardAtlas straightens each feeder page and keeps up to **0.5 mm** of the actual backing at each edge, about 6 pixels at 300 dpi or 12 pixels at 600 dpi. It checks the tilted tips and excludes white filler at the end of Epson pages. Standard and vintage mini sizes are recorded in `card_size`. A separate extraction step handles bright reflections on sleeves.
+- A narrow corner can reach the first row even when the middle of the edge is clear. When either face reaches that row, corner checks exclude the leading edge of both faces. The saved JPEG records the feed edge so it follows rotations. Older scans still use an estimate.
+- For a [second look](grading-and-pricing.md#closer-look), turn the stack **180° flat on the table**. Keep the same face up and feed the other short edge first, or the other long edge if the first pass was sideways. Check that the faces match before combining scans.
+- A **possible miscut** is a separate review. A narrow band of extra print outside a paper gap on both faces can flag a copy when the trailing edge and its backing are visible. Inspect the physical cut. In the web card view, choose **Mark as miscut** or **Clear flag**. You can also use **Edit → Physical cut**. Identification and the saved images remain available. Standard grade estimates and guide prices pause while the flag is set. Your own grade, price and category are preserved. A scan cannot authenticate a factory cut or establish a premium.
 - **Originals & jam recovery:**
   - The first time an image is rotated, the untouched scan is archived in `<library>/originals/`.
   - If a jam or disk error interrupts a load, or the app is closed during it, the pages captured so far and their metadata (DPI, flip/duplex settings) stay in `<library>/failed_scans/` and can be retried from **Add cards** without re-feeding.
@@ -64,48 +61,69 @@ Calibration never imports cards or triggers identification, pricing, or AI gradi
 
 ### Running the A/B Calibration Procedure
 
-1. Choose one inexpensive card with a distinctive photo and load **only that card** sideways into the feeder. Pick one long edge as **A** and note which face is up. Select your scanner and press **Scan one test card**.
-2. For pass **B**, rotate the card **180° on the table** (keeping the same face up) so the opposite long edge enters first, and scan again. CardAtlas compares the printed image against pass A to catch a missed rotation.
-3. Repeat **A** and **B** at **600 dpi**. These four passes compare 300 vs. 600 dpi at the standard `110 × 100 mm` area.
-4. If coverage is poor, repeat at **Full scan area** (note: a full-area duplex pass at 600 dpi can exceed 200 MB).
-5. The panel automatically resumes your last test card. Use **New test card** to switch cards, or select any completed pass to inspect or repeat it (the latest pass per setting/direction counts; older passes stay accessible under **Saved pass**).
+1. Select an Epson device and **New 10-card stack** or **New test card**. Load exactly the selected number of separate, inexpensive cards. For a stack, choose distinctive, same-size cards with varied years, sports and borders. Keep track of the order and confirm each card feeds separately. The page limit cannot prevent a mechanical double feed.
+2. Select **Vertical · Short edge first**, **Original face** and the standard 300 dpi setting. Pick a physical edge **A**. Press **Scan 10 cards** or **Scan one test card** once. Each press starts one pass.
+3. For **B**, rotate the stack 180° flat, keeping the same face up. Run the opposite edge first. Reordered pairs can be matched by artwork. Check the last front and back as well as the count. A ten-pair count alone cannot rule out two cards feeding together.
+4. Compare **Horizontal · Long edge first**, 600 dpi or an optional full-area pass using the same cards. Keep A and B consistent for each feed axis. Select **Opposite face** if deliberately flipping the stack over. A full-area stack at 600 dpi can exceed 2 GB.
+5. Reopen a session or choose **Saved pass** to inspect individual positions. Each completed pass keeps its own report. Partial captures stay on disk. Repeat with a fresh session if the stack changes.
 
 ### Interpreting Calibration Results
 
-- **Magnified edge strips:** Leading-edge margin is the 5th percentile of backing depth across the leading edge (in mm). It measures visible backing—a `0` means no visible backing, not how much card stock was clipped.
-- **Incoming backing (mm):** Reports all four edges in feed orientation (trailing excludes post-card white padding; a dash means insufficient evidence). Compare against the saved crop before changing settings.
-- **Incoming edge shading:** On a light, plain front border with sufficient leading backing, compares A vs. B (180° turn, same face up) to check whether a dark band stays fixed to the scanner page edge or moves with the card. Records fitted edge midpoint and perpendicular shift (large shifts weaken a fixed-scanner-position explanation). Does not alter coverage ranking.
-- **Leading-edge status labels:**
-  - **At page start:** Incoming page already touches the card; widening the app's crop margin cannot recover missing pixels.
-  - **Tight crop:** Incoming page had backing, but too little survived extraction.
-  - **Clear:** Describes that single edge; verify corner counts as well.
-- **Corner coverage & ranking:** A leading-edge warning on either face causes normal grading rules to exclude the inferred leading edge on both faces. One duplex pass has 8 possible corners (16 across A + B). Comparing two settings requires usable A and B passes for each, clear leading edges, and at least one measurable corner on all four pages. CardAtlas ranks by the least-complete page first, then total corner coverage, and reports ties. Test multiple card designs before changing production stack settings.
-- **Timing notes:** The direct SANE client records driver capabilities and host-side elapsed transfer times per page; these cannot measure the exact instant the physical feeder sensor triggered.
+- **Incoming page** and **Saved crop** show the tighter end of the leading edge. The four-edge table reports the tightest continuous half millimeter of backing in feed coordinates, ignoring isolated specks. The report also retains the fifth percentile for older comparisons. A dash means unknown. Zero means no visible backing at that location. It cannot tell how much stock was lost.
+- **At page start** means there is no confirmed gap at the first row. A shadow or a clipped tip can both cause this warning. **Narrow margin** indicates less than 0.5 mm of raw clearance on an edge. **Tight crop** signals too little saved backing despite adequate raw clearance. **Clear** requires all four edges to have enough backing both before and after extraction.
+- **Duplex channels** groups pages by the scanner's first and second images. Artwork may swap channels when the stack is flipped. A and B label the two physical feed edges. Each channel reports the number of measured pages with zero clean gap at the start and end, and how many meet the margin target at both ends. This last count covers only the two feed edges.
+- **Check saved edges** reopens older TIFFs locally. It checks for a smooth darkening and rebound across more than half of 21 sections near a gap of zero. A printed band can resemble a shadow. The reported distance locates the darkest part of the band. It cannot establish paper clearance, recover missing pixels or release excluded corners. Original reports and grades stay unchanged.
+- **View as scanned** opens a lossless view at the original angle. The view includes up to 2 mm beyond the tilted card's bounding box, stopping at the available pixels before white filler. Use this to check the tips against **View crop**. A fitted rectangle can project beyond the page and show black triangles after straightening. The projected distance describes the fit and cannot measure missing stock.
+- **Page skew** gives the difference in height between the two fitted leading corners. To allow 0.5 mm at the nearer tip of a straight edge, the midpoint needs 0.5 mm plus half this difference. That geometric target does not account for shadows or prove either tip is intact.
+- **Corner coverage** counts eight distinct physical corners per duplex card across A and B. A corner visible in both counts once. The report lists incomplete cards. A possible miscut gets a review prompt independently of the feed measurements.
+- **Setting comparisons** use the latest usable result for each matching setting, feed axis, face and edge. A newer failed pass disqualifies its slot. A complete A/B pair can rank when every side is clear and at least one corner is measurable on each side. Rankings prioritize the least complete page, then the total count. A stack that changed faces can show combined coverage separately when all twenty sides match and confirm the turn.
+- **Edge shading** compares visible bands on a sufficiently clear, plain front border. After a half turn, a band can stay fixed to the scanner page or move with the card. The measurement includes the fitted midpoint and perpendicular shift. These checks do not affect coverage ranking.
+- **Timing** records elapsed time on the host. The scanner’s physical trigger time is unknown.
 
 ---
 
 ## Experimental FF-680W Card Driver
 
-CardAtlas includes an optional private SANE `epsonds` driver module under [`drivers/ff680w/`](../drivers/ff680w/) for inspecting FF-680W hardware capabilities and running single-card overscan/feed-speed experiments during calibration.
+CardAtlas includes an optional private SANE `epsonds` driver module under [`drivers/ff680w/`](../drivers/ff680w/) for inspecting FF-680W hardware capabilities and comparing overscan, image detail and feeder settings on one or ten cards during calibration.
 
 > [!NOTE]
-> This driver runs **only** for individual calibration passes. Regular stack scanning, system scanner drivers, firmware, and NAS deployments are completely unchanged. Keep only **one card** in the feeder and switch back to **Standard driver** for normal tests.
+> The private driver runs only during calibration. It leaves regular scanning, system drivers and firmware unchanged. Load the exact count selected in the session. Overscan is a request, so check the incoming margins even if the scanner advertises support.
 
 ### Inspecting Hardware Settings Without Feeding
 
 1. With the private driver built and the feeder **empty**, connect the FF-680W over Wi-Fi or USB and click **Refresh**.
 2. Select the scanner and click **Check scanner** (available even when **Standard driver** is selected).
-3. The tool queries device capabilities and read-only front/back start positions, origin, and supported ranges without feeding or modifying settings. If the scanner declines the maintenance query, available capabilities are still shown.
-4. Positions are signed device codes (`0` is a real reading; `—` means unavailable). Overscan dimensions reported are nominal—always verify actual capture with test passes.
+3. The tool queries transfer formats, JPEG quality range, double-feed sensitivities and other capabilities. It also reads front/back start positions, origin and supported ranges without feeding or modifying settings. If the scanner declines the maintenance query, the other capabilities are still shown.
+4. Positions are signed device codes. A zero is a real reading and a dash means unavailable. The scanner's nominal overscan dimensions can differ from the backing visible in a scan.
 5. Results save to `<library>/calibration/hardware/` as JSON. **Download readings** bundles the latest check plus the earliest complete baseline for the same scanner (matched across USB and Wi-Fi by a hash of the serial number).
 
-### Comparing Overscan & Feed Speed Passes
+### Testing one card
 
-Under **Calibration driver**, select **FF-680W card driver · experimental** and use one inexpensive, distinctive card for all 300 dpi passes:
+New calibration sessions start with **Vertical · Short edge first**. To refresh the displayed options after updating the driver, use **Check scanner** with the feeder empty. Choose **New test card** and **FF-680W card driver · experimental**. Choose 300 dpi **Card native** and **Select A**. Load one inexpensive card and press **Scan one test card** once. Edge B is optional.
 
-1. **Card native (A, then 180° B):** Baseline using scanner-reported page dimensions; preserves native scanner JPEGs where available with no blank-row padding.
-2. **Card overscan (A, then 180° B):** Requests optional feeder overscan within the `110 × 100 mm` window (stops before feeding if the scanner does not advertise support). Verify actual extra margin using the incoming edge strips and **Scan details and timing**.
-3. **Feed speed (optional):** If **Feed speed for test passes** appears, baseline with **Device default**, then repeat A/B at an advertised speed. Results stay separated by speed, resolution, and overscan mode. Repeat at 600 dpi if needed.
+| Setting | What the scanner is asked to do |
+| --- | --- |
+| Card native | Capture the baseline at the scanner's reported page length. White filler from the scanner is excluded from margin measurements. |
+| Card overscan | Request ordinary feeder overscan. |
+| Extra border | Request extra backing for CardAtlas to crop. Automatic cropping and skew correction on the Epson stay off. |
+| Overscan + paper end | Request ordinary overscan with paper end detection. Check the trailing edge as well as the leading edge. |
+
+The two additional settings appear when the selected scanner advertises the necessary options. Each overscan pass checks the scanner's active mode and `110 × 100 mm` window before feeding. If the scanner cannot confirm both, the pass stops. You can still select **Card native** explicitly. Saved passes remain available for review if a setting later becomes unavailable.
+
+**Saved pass** shows the smallest leading gap and the page where it occurred. A confirmed scan window can still produce a zero gap. Look for at least **0.5 mm of real backing** on all four incoming edges of both faces, then check the saved crops and corners. **Scan details and timing** includes the confirmed pixel origin when available. Older passes show that overscan was requested without a saved confirmation.
+
+When the 600 dpi window already starts at row zero, extra height only extends the trailing end. The [standalone FF-680W experiment and recovery instructions](../drivers/ff680w/README.md#standalone-600-dpi-start-position-experiment) describe a separate one-card test of the two device-wide start positions. The app cannot change those positions.
+
+**Overscan + paper end** can return extra backing after the scanner's paper-end marker. The private driver keeps these rows when the full JPEG matches the confirmed window and the strip matches the feeder backing. This only helps the trailing edge. If a shadow reaches the first row, turn the card 180° flat on the table, keep the same face up and repeat with edge B at the same settings. Check the combined corner count. Each duplex pass can contribute the two trailing corners on each face.
+
+### Comparing image detail and feeding
+
+1. Start with the native transfer and **Device default** double-feed setting. Record the first and second channels' leading and trailing margins. Inspect the actual corners with **View as scanned**.
+2. Keep the same card, face up, edge, resolution and feeder mode. Change only **Image transfer** to **Fine detail · JPEG 100**. This requests less compression. It cannot increase optical resolution or move the paper sensor. Compare small lettering and border texture at the same zoom, along with scan time. The scanner JPEG remains available separately from the deskewed crop.
+3. Compare **Overscan + paper end** at the same quality if available. Inspect all four margins. A zero nominal overscan size provides no guarantee of extra rows. Repeat at 600 dpi only if the additional detail is useful and both ends remain visible.
+4. For a separate test with loose paper cards, try **Low** double-feed sensitivity if offered. The scanner can stop on thick or layered material. Check the actual front/back pairs even if the sensor reports no warning. A jam or double feed stops the pass and preserves completed pages. There is no automatic retry.
+
+Either optional control requires the scanner to confirm the feeder settings, window, color, resolution on both axes, transfer format and applicable JPEG quality before feeding. The report also checks the JPEG quantization tables against quality 90 and 100 references. An unrecognized table is inconclusive. A detail pass without a quality 100 table match stays available for review and is excluded from rankings. A and B must have identical capture options to form a comparison.
 
 ### Building the Private Driver on macOS
 
@@ -116,6 +134,6 @@ Install Xcode Command Line Tools plus Homebrew packages `pkgconf`, `jpeg-turbo`,
 .venv/bin/python -m pytest -q tests/test_card_driver.py tests/test_calibration.py
 ```
 
-- [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies [`epsonds-card.patch`](../drivers/ff680w/epsonds-card.patch) and [`card-inspect.h`](../drivers/ff680w/card-inspect.h) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.
+- [`drivers/ff680w/build.py`](../drivers/ff680w/build.py) downloads and SHA-256 verifies the SANE 1.4.0 source tarball, applies the [private driver patch and headers](../drivers/ff680w/README.md) to the GPL-2.0-only `epsonds` backend, and compiles only the local binary `src/card_grading/_epsonds_card_v1.so`.
 - Rebuild after modifying files in `drivers/ff680w/`. You can remove `_epsonds_card_v1.so` whenever the app is closed.
 - Unit tests run against synthetic images and a loopback simulator—they do not exercise physical feeder hardware.

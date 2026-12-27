@@ -6,8 +6,9 @@ import struct
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 pytest.importorskip("cv2")
 
@@ -459,6 +460,40 @@ def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp
     assert len(commands) == 2
 
 
+def test_ten_card_calibration_is_explicit_and_capped_even_on_scanimage(tmp_path, monkeypatch):
+    run, commands = fake_scanimage([make_card((170, 60, 40))] * 2)
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    device = "epsonds:libusb:001:004"
+    for count in (0, 2, 11, 10.0, True, "10"):
+        with pytest.raises(capture.CaptureError, match="one or ten"):
+            capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=count)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, device=device, calibration_cards=10)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, calibration=True, calibration_cards=10)
+    capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=10)
+    command, = commands
+    assert "--batch-count=20" in command and "ADF Duplex" in command
+
+
+def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
+    from card_grading import sane_client
+
+    monkeypatch.setattr(capture, "_configured_epsonds_ips", lambda extra: ["192.0.2.1"])
+    monkeypatch.setattr(sane_client, "discover_epson_wifi_ips", lambda: ["192.0.2.2", "192.0.2.2"])
+    probes = []
+
+    def check(hosts, timeout):
+        probes.append((hosts, timeout))
+        return [ip for ip in hosts if ip.endswith(".2") and timeout >= 1]
+
+    monkeypatch.setattr(sane_client, "filter_reachable_tcp", check)
+    with capture._epsonds_sane_env(filter_reachable=True, discover_wifi=True) as env:
+        conf = (Path(env["SANE_CONFIG_DIR"]) / "epsonds.conf").read_text()
+        assert "192.0.2.1" not in conf and conf.count("net 192.0.2.2") == 1
+    assert probes == [(["192.0.2.1", "192.0.2.2"], 1.5)]
+
+
 def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)
@@ -521,6 +556,17 @@ def test_batch_name_is_checked_before_the_scanner_runs(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="batch name"):
         capture.main(["--library", str(tmp_path), "--batch", "my box"])
     assert calls == []
+
+
+@pytest.mark.parametrize("shape", [(1, 3), (21, 37), (160, 117)])
+def test_front_colour_count_agrees_with_the_original_filter_at_the_edges(shape):
+    pixels = np.random.default_rng(5).integers(0, 256, (*shape, 3), dtype=np.uint8)
+    small = Image.fromarray(pixels)
+    steps = capture.SIDE_COLOUR_STEPS
+    reference = small.filter(ImageFilter.MedianFilter(capture.SIDE_TYPE_SIZE))
+    levels = np.asarray(reference, dtype=int) * steps // 256
+    counts = np.bincount((levels * (steps ** 2, steps, 1)).sum(axis=2).ravel())
+    assert capture._colour_count(small) == (counts >= capture.SIDE_COLOUR_SHARE * counts.sum()).sum()
 
 
 def photo_card(seed):
@@ -873,7 +919,9 @@ def test_a_card_with_narrow_borders_keeps_them(monkeypatch):
     for border in (22, 24, 26, 40):
         width, height = cropped(border)
         assert abs(width - 750) <= 12 and abs(height - 1050) <= 12
-    monkeypatch.setattr(capture, "LARGER_CARD_FACTOR", float("inf"))            # as it was
+    # Reproduce the generic crop, without a second candidate from the feeder mask.
+    mask = capture.feeder_card_mask
+    monkeypatch.setattr(capture, "feeder_card_mask", lambda scan, found: mask(scan, found) * 0)
     assert min(cropped(border)[0] for border in (22, 24, 26)) < 730
 
 
@@ -1025,7 +1073,15 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
     assert [row["status"] for row in rows] == ["ok", "ok", "ok", "ok"]
     assert capture.is_cut_off(rows[3]) and not capture.is_cut_off(rows[0])
     with Image.open(library / rows[3]["front_file"]) as seen:                       # cropped to what there is of it
-        assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= seen.height <= 938
+        # Exclude actual trailing backing when checking the height of the remaining stock.
+        end = seen.height
+        while end:
+            pixel = seen.getpixel((seen.width // 2, end - 1))
+            if max(abs(v - b) for v, b in zip(pixel, BACKING, strict=True)) >= 20:
+                break
+            end -= 1
+        assert 2 <= seen.height - end <= 7
+        assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= end <= 938
 
 
 def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch):
@@ -1256,3 +1312,87 @@ def test_scanner_parsing_and_wifi_sane_client_helpers(tmp_path, monkeypatch):
     img = sane_client._frame_to_image(params, row * 3)
     assert img is not None and img.size == (2, 3)
     assert img.getpixel((0, 0)) == (255, 0, 0) and img.getpixel((1, 2)) == (0, 255, 0)
+
+
+@pytest.mark.parametrize("angle", [-5, 5])
+def test_a_tilted_tip_can_be_cut_even_with_a_gap_at_the_other_end(angle):
+    import numpy as np
+
+    card = make_card((175, 58, 68)).rotate(-90, expand=True)
+    for lost, expected in [(3, capture.NOTE_CUT_OFF), (-3, "")]:
+        page = fed_short_edge_first(card, angle=angle, lost=lost)
+        page.info["dpi"] = (300, 300)
+        crop, note = capture.isolate_card(page)
+        assert note == expected
+        if lost < 0:
+            # A real sliver of backing must not turn into a black wedge during straightening.
+            assert np.asarray(crop).max(axis=2).min() > 25
+
+
+def test_a_few_dirty_pixels_at_the_start_do_not_flag_a_whole_card():
+    page = as_fed(make_card((175, 58, 68)), angle=0)
+    page.info["dpi"] = (300, 300)
+    page.paste((0, 0, 0), (301, 0, 303, 9))
+    assert capture.isolate_card(page)[1] == ""
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_a_worn_tip_connected_to_the_card_reaches_row_zero(scale):
+    import numpy as np
+
+    scan = np.full((80 * scale, 140 * scale, 3), BACKING, dtype=np.uint8)
+    mask = np.zeros(scan.shape[:2], dtype=np.uint8)
+    scan[12 * scale:, 15 * scale:125 * scale] = 15
+    mask[12 * scale:, 15 * scale:125 * scale] = 255
+    # A strip of worn stock has strong contrast for the first rows,
+    # then the same colour as the backing at several points.
+    tip = slice(15 * scale, 23 * scale)
+    scan[:12 * scale, tip] = (184, 166, 132)
+    scan[7 * scale:9 * scale, tip] = BACKING
+    mask[:12 * scale, tip] = 255
+    assert capture._cut_off(scan, mask, 300 * scale)
+    mask[7 * scale:9 * scale, tip] = 0  # A detached mark
+    assert not capture._cut_off(scan, mask, 300 * scale)
+    mask[:12 * scale, tip] = 255
+    scan[:scale, tip] = BACKING  # A real gap
+    assert not capture._cut_off(scan, mask, 300 * scale)
+
+
+def test_jpeg_noise_where_the_feeder_pads_the_tail_is_not_real_backing():
+    import numpy as np
+
+    page = as_fed(make_card((160, 35, 50)), angle=0)
+    page.paste((248, 248, 249), (200, 780, 1060, 784))
+    _, padding = capture._backing(np.asarray(page))
+    assert not padding[:780].any() and padding[780:].all()
+
+
+@pytest.mark.parametrize("long_first,start,turned", [(False, "top", "bottom"), (True, "right", "left")])
+def test_leading_edge_follows_the_jpeg_through_orientation_and_side_changes(tmp_path, long_first, start, turned):
+    from card_grading import centering, scans
+
+    def fed(card):
+        if long_first:
+            card = card.transpose(Image.Transpose.ROTATE_270)
+        return fed_short_edge_first(card, angle=1, lost=12)
+
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    save(fed(photo_card(1)), folder / "page_01.tif")
+    save(fed(print_card()), folder / "page_02.tif")
+    row, = capture.import_cards(capture.pair_scans(sorted(folder.glob("*.tif"))), library, "box",
+                                turned_sides=("front",))
+    assert capture.is_cut_off(row)
+    for side, edge in [("front", turned), ("back", start)]:
+        with Image.open(library / row[side + "_file"]) as image:
+            assert scans.feed_edge(image) == edge
+            assert centering.scan_start_candidates(image) == (edge,)
+    capture.swap_sides(library, row)
+    path = library / row["front_file"]
+    clockwise = "bottom" if long_first else "right"
+    capture.rotate_saved(path, 90)
+    with Image.open(path) as image:
+        assert centering.scan_start_candidates(image) == (clockwise,)
+    capture.rotate_saved(path, -90)
+    with Image.open(path) as image:
+        assert scans.feed_edge(image) == start
+        assert scans.stated_dpi(image) == 300

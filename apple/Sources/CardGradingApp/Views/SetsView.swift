@@ -10,6 +10,7 @@ import UIKit
 struct SetsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var missingSet: SetInventory?
+    @State private var showsGuide = false
     @State private var query = ""
     @State private var order = SetInventory.Order.owned
 
@@ -24,6 +25,11 @@ struct SetsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                Button { showsGuide = true } label: {
+                    Label("Browse checklists and prices", systemImage: "books.vertical")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.tonal)
                 if store.state.sets.isEmpty {
                     SectionCard {
                         ContentUnavailableView {
@@ -73,6 +79,7 @@ struct SetsView: View {
         .sheet(item: $missingSet) { set in
             MissingCardsSheet(set: set)
         }
+        .sheet(isPresented: $showsGuide) { ChecklistSheet() }
     }
 
     private var searchAndSort: some View {
@@ -248,6 +255,154 @@ struct SetsView: View {
                 }
             }
         }
+    }
+}
+
+private struct ChecklistSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if let guide = store.guideMatcher?.guide, !guide.sets.isEmpty {
+                    if !store.connectionStatus.isOnline || store.guideIsCurrent == false {
+                        Text(store.isFetchingGuide ? "Updating saved prices…" : "Showing the saved guide")
+                            .font(.note).foregroundStyle(AppColors.muted)
+                    }
+                    ChecklistResults(guide: guide, selected: nil).id(guide.version)
+                } else if store.isFetchingGuide {
+                    ProgressView("Loading checklists…")
+                } else {
+                    ContentUnavailableView {
+                        Label("No checklists available", systemImage: "books.vertical")
+                    } description: {
+                        Text(store.guideNote.isEmpty
+                             ? (store.connectionStatus.isOnline ? "This library has no checklists yet." : "Connect to download the guide.")
+                             : store.guideNote)
+                    } actions: {
+                        Button("Try again") { Task { await store.fetchGuide(notify: true) } }
+                            .buttonStyle(.tonal)
+                    }
+                }
+            }
+            .navigationTitle("Checklists and prices")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .task {
+            if store.connectionStatus.isOnline, store.guideMatcher == nil || store.guideIsCurrent == false {
+                await store.fetchGuide()
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 500, idealWidth: 640, minHeight: 480, idealHeight: 650)
+        #endif
+    }
+}
+
+private struct ChecklistResults: View {
+    let guide: OfflineGuide
+    let selected: String?
+    @State private var query = ""
+    @State private var grade = 0
+    @State private var results: OfflineGuide.Results?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(AppColors.muted)
+                TextField(selected == nil ? "Player, #number, year or sport" : "Player or #number", text: $query)
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("Clear search")
+                }
+            }
+            .fieldSurface()
+            .padding(12)
+            switch results {
+            case .index(let sets):
+                summary(sets, index: true)
+                List(sets) { set in
+                    NavigationLink {
+                        ChecklistResults(guide: guide, selected: set.id)
+                            .navigationTitle(set.checklistTitle)
+                    } label: {
+                        HStack {
+                            Text(set.checklistTitle).font(.item.weight(.medium))
+                            Spacer()
+                            Text("\(set.cards.count) cards").foregroundStyle(AppColors.muted).font(.note)
+                        }
+                        .padding(.vertical, 5)
+                    }
+                }
+            case .cards(let sets) where sets.isEmpty:
+                ContentUnavailableView.search(text: query)
+            case .cards(let sets):
+                summary(sets, index: false)
+                List {
+                    ForEach(sets) { set in
+                        Section {
+                            ForEach(set.cards, id: \.number) { card in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text("#\(card.number)  \(CardLogic.nice(card.player))").font(.item)
+                                    Spacer()
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text(price(card)).font(.item.weight(.semibold).monospacedDigit())
+                                        if grade == 0, !card.ungraded.isEmpty, !card.askCondition.isEmpty {
+                                            Text("\(card.askCondition) ask").font(.note).foregroundStyle(AppColors.muted)
+                                                .accessibilityLabel("Sportlots asking price, \(card.askCondition)")
+                                        }
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.vertical, 5)
+                            }
+                        } header: {
+                            if selected == nil { Text(set.checklistTitle).textCase(nil) }
+                        }
+                    }
+                }
+                .id(query)
+            case nil:
+                ProgressView().frame(maxHeight: .infinity)
+            }
+        }
+        .task(id: query) {
+            let text = query
+            let matches = await Task.detached(priority: .userInitiated) { [guide, selected] in
+                guide.browse(text, inSet: selected)
+            }.value
+            if !Task.isCancelled { results = matches }
+        }
+    }
+
+    private func summary(_ sets: [GuideSet], index: Bool) -> some View {
+        let count = sets.reduce(0) { $0 + $1.cards.count }
+        let cards = "\(count.formatted()) " + (count == 1 ? "card" : "cards")
+        let title = "\(sets.count) " + (sets.count == 1 ? "set" : "sets")
+        return HStack {
+            Text(index ? "\(title) · \(cards)" : "\(cards) · USD")
+                .font(.note.monospacedDigit()).foregroundStyle(AppColors.muted)
+            Spacer()
+            if !index {
+                Picker("Guide price", selection: $grade) {
+                    Text("Raw").tag(0)
+                    ForEach(1...10, id: \.self) { Text("PSA \($0)").tag($0) }
+                }
+                .labelsHidden().pickerStyle(.menu).fixedSize()
+            }
+        }
+        .padding(.horizontal, 16).padding(.bottom, 8)
+    }
+
+    private func price(_ card: GuideCard) -> String {
+        let value = card.price(at: grade)
+        return CardLogic.amount(value).map(CardLogic.formatMoney) ?? "—"
     }
 }
 

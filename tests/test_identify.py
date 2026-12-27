@@ -41,6 +41,8 @@ def test_readings_are_tidied_into_a_code():
     assert identify.card_code("1975", "TOPPS", "560", "TONY P\u00c9REZ") == "1975-TOPPS-560-PEREZ"
     assert identify.card_code("1989", "UPPER DECK", "1", "KEN GRIFFEY JR.") == "1989-UPPERDECK-1-GRIFFEY"
     assert identify.card_code("1989", "UPPER DECK", "", "KEN GRIFFEY JR.") == ""
+    assert identify.identity(FRONT, BACK | {"card_number": "#305.3"})["card_number"] == "305.3"
+    assert not identify.identity(FRONT, BACK | {"card_number": ".305"})["card_number"]
 
 
 def test_names_of_the_two_sides_are_compared():

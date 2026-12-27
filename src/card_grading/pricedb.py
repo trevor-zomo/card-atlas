@@ -10,7 +10,7 @@ SportsCardsPro / PriceCharting column mapping for sports cards (used by both CSV
 and the REST API, where CSV values are in dollars and API values are in integer cents):
 
 - ``loose-price`` (or ``ungraded-price``)   -> ``price_ungraded``
-- ``grade-6-price`` (or ``psa-6-price``)    -> ``price_psa6`` (Grade 6)
+- ``grade-N-price`` (or ``psa-N-price``)    -> ``price_psaN`` (Grades 1 through 6)
 - ``cib-price`` (or ``grade-7-price``)      -> ``price_psa7`` (Grade 7)
 - ``new-price`` (or ``grade-8-price``)      -> ``price_psa8`` (Grade 8 / 8.5)
 - ``graded-price`` (or ``grade-9-price``)   -> ``price_psa9`` (Grade 9)
@@ -35,8 +35,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 
+from card_grading import miscut
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import _nearly_equal, _surname, _words
 
@@ -45,11 +48,22 @@ DB_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal")
 GUIDE_FILE = "price_guide.csv"
 CHECKLIST_FILE = "checklist.csv"
 
-PRICE_FIELDS = ("price_ungraded", "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10")
+GRADED_FIELDS = {n: f"price_psa{n}" for n in range(10, 0, -1)}
+PRICE_FIELDS = ("price_ungraded", *reversed(GRADED_FIELDS.values()))
+PRICE_LABELS = {"price_ungraded": "ungraded", **{col: f"PSA {n}" for n, col in GRADED_FIELDS.items()}}
 PRICE_COLUMNS = [*PRICE_FIELDS, "price_dearest", "price_product", "price_note", "priced_at"]
-GUIDE_COLUMNS = ["year", "brand", "card_number", "player", *PRICE_FIELDS, "source", "as_of"]
 GUIDE_KEY_COLUMNS = ["year", "brand", "card_number"]
-CHECKLIST_COLUMNS = ["year", "brand", "card_number", "player", "source", "as_of"]
+# Keep all legacy CSV fields in place. Older exports simply omit the final five columns.
+GUIDE_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "price_ungraded",
+                 *(GRADED_FIELDS[g] for g in range(6, 11)), "source", "as_of",
+                 *(GRADED_FIELDS[g] for g in range(1, 6))]
+# Use the same ordered fields for every import and query, including migrated databases
+# whose physical columns may be in a different order.
+_GUIDE_FIELDS = ", ".join(GUIDE_COLUMNS)
+_INSERT_COLUMNS = [*GUIDE_COLUMNS, "brand_key", "number_key", "origin"]
+_INSERT_GUIDE = (f"INSERT INTO guide ({', '.join(_INSERT_COLUMNS)}) "
+                 f"VALUES ({', '.join(':' + name for name in _INSERT_COLUMNS)})")
+CHECKLIST_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "source", "as_of"]
 BY_HAND = "entered by hand"
 
 NAMES_SEPARATOR = " | "
@@ -78,8 +92,12 @@ GRADE9_MIN_LINES = 30
 #   Graig Nettles [Craig on Back] #87
 #   Fernando Valenzuela #140 [RC]
 #   1978 Rookie Pitchers #703 /8 [RC]
+#   Three players #34-174-139 (intact 1980 Topps basketball panel, in printed order)
+#   Fingers / Perry #A (lettered 1984 Donruss card)
+#   Paul Molitor #305.3 (1996 Pinnacle .300 Series)
 LIST_LINE = re.compile(
-    r"(?P<name>[^\[]+?)\s*(?P<before>(?:\[[^\]]*\]\s*)*)#(?P<number>[A-Za-z]{0,3}-?\d+[A-Za-z]?)"
+    r"(?P<name>[^\[]+?)\s*(?P<before>(?:\[[^\]]*\]\s*)*)#"
+    r"(?P<number>[A-Za-z]{0,3}-?\d+(?:[A-Za-z]|[Mm][Ww])?|\d{1,3}-\d{1,3}-\d{1,3}|\d{1,3}\.\d|[A-Za-z])"
     r"(?:\s*/\d+)?\s*(?P<after>(?:\[[^\]]*\]\s*)*)$"
 )
 
@@ -94,16 +112,22 @@ API_SAVE_EVERY = 10
 # Column aliases accepted in SportsCardsPro / PriceCharting CSV downloads and JSON API responses
 CSV_PRICE_ALIASES: dict[str, tuple[str, ...]] = {
     "price_ungraded": ("loose-price", "ungraded-price", "ungraded", "price_ungraded"),
-    "price_psa6": ("grade-6-price", "psa-6-price", "grade 6", "psa 6", "price_psa6"),
+    **{f"price_psa{n}": (f"grade-{n}-price", f"psa-{n}-price", f"grade {n}", f"psa {n}", f"price_psa{n}")
+       for n in range(1, 7)},
     "price_psa7": ("cib-price", "grade-7-price", "psa-7-price", "grade 7", "psa 7", "price_psa7"),
     "price_psa8": ("new-price", "grade-8-price", "psa-8-price", "grade 8", "psa 8", "price_psa8"),
     "price_psa9": ("graded-price", "grade-9-price", "psa-9-price", "grade 9", "psa 9", "price_psa9"),
     "price_psa10": ("manual-only-price", "psa-10-price", "grade-10-price", "psa 10", "price_psa10"),
 }
 
-# Non-baseball categories to skip when importing a full multi-category PriceCharting CSV dump
+QUALIFIED_SPORTS = ("football", "basketball", "hockey")
+SPORTS = ("baseball", *QUALIFIED_SPORTS)
+_SPORT_LABEL = re.compile(r"\b(" + "|".join(SPORTS) + r")\b(?:\s+cards?\b)?", re.I)
+_SEASON = re.compile(r"\b((?:18|19|20)\d\d)(?:[-–/](\d\d(?:\d\d)?))?\b")
+
+# Other categories to skip when importing a full multi-category PriceCharting CSV dump
 _OTHER_CATEGORIES = (
-    "basketball", "football", "hockey", "soccer", "racing", "golf", "wrestling", "ufc", "mma",
+    "soccer", "racing", "golf", "wrestling", "ufc", "mma",
     "pokemon", "magic", "yugioh", "yu-gi-oh", "lorcana", "one piece", "digimon", "flesh and blood",
     "comic", "funko", "video game", "nintendo", "playstation", "xbox", "sega", "atari", "gameboy",
 )
@@ -146,6 +170,11 @@ CREATE TABLE IF NOT EXISTS guide (
     card_number TEXT NOT NULL,
     player TEXT NOT NULL,
     price_ungraded TEXT NOT NULL DEFAULT '',
+    price_psa1 TEXT NOT NULL DEFAULT '',
+    price_psa2 TEXT NOT NULL DEFAULT '',
+    price_psa3 TEXT NOT NULL DEFAULT '',
+    price_psa4 TEXT NOT NULL DEFAULT '',
+    price_psa5 TEXT NOT NULL DEFAULT '',
     price_psa6 TEXT NOT NULL DEFAULT '',
     price_psa7 TEXT NOT NULL DEFAULT '',
     price_psa8 TEXT NOT NULL DEFAULT '',
@@ -164,17 +193,58 @@ class PriceDbError(Exception):
     """The price database could not be read, synced, or updated."""
 
 
+_REGIONAL_TOPPS = {"toppsbasketball": 110, "toppshockey": 132}
+
+
+def set_number(year: str, brand_key: str, number: str, variation: str = "") -> str:
+    """Keep series and region letters, even when two guides punctuate them differently."""
+    if brand_key in {"fleerupdate", "collectorschoiceupdate"} and (match := re.fullmatch(r"[Uu][- ]?(\d+)", number)):
+        return "U-" + match[1]
+    if year == "1981" and brand_key in _REGIONAL_TOPPS:
+        printed = number.upper().replace("MW", "M")
+        if printed.isdigit() and variation in {"EAST", "WEST", "MIDWEST", "MID-WEST"}:
+            printed = variation[0] + printed
+        match = re.fullmatch(r"([EMW])[- ]?(\d{2,3})|(\d{2,3})[- ]?([EMW])", printed)
+        if match:
+            region, digits = match[1] or match[4], match[2] or match[3]
+            if (brand_key == "toppsbasketball" or region != "M") and 67 <= int(digits) <= _REGIONAL_TOPPS[brand_key]:
+                return region + digits
+    return number
+
+
+def import_number(year: str, brand_key: str, card: dict) -> str:
+    """Stop before replacing a guide if regional cards would collapse onto one number."""
+    number = set_number(year, brand_key, card["card_number"], card["variation"])
+    if (year == "1981" and brand_key in _REGIONAL_TOPPS and number.isdigit()
+            and 67 <= int(number) <= _REGIONAL_TOPPS[brand_key]):
+        raise PriceDbError(f"1981 Topps #{number} needs its region, for example E{number} or W{number}")
+    return number
+
+
+@lru_cache(maxsize=1024)
+def _brand_key(brand: str) -> str:
+    return "".join(re.findall(r"[a-z0-9]+", brand.lower()))
+
+
+def number_key(year: str, brand_key: str, number: str) -> str:
+    """Normalize a printed number using its set's regional and series rules."""
+    if number.isdecimal():  # Plain digits carry no region or series marker. Preserve leading zeros.
+        return number
+    return set_number(year, brand_key, number.strip().lstrip("#")).lower()
+
+
 def card_key(row: dict) -> tuple[str, str, str]:
     """Normalized ``(year, brand_key, number_key)`` lookup key for a card."""
-    return (
-        (row.get("year") or "").strip(),
-        "".join(re.findall(r"[a-z0-9]+", (row.get("brand") or "").lower())),
-        (row.get("card_number") or "").strip().lstrip("#").lower(),
-    )
+    year = (row.get("year") or "").strip()
+    maker = _brand_key(row.get("brand") or "")
+    return year, maker, number_key(year, maker, row.get("card_number") or "")
 
 
+@lru_cache(maxsize=2048)
 def parse_amount(text: str, allow_zero: bool = True) -> str:
     """Format a dollar amount as ``12.50``, or empty when blank/invalid."""
+    if not text:
+        return ""
     text = text.strip().lstrip("$").strip()
     if re.fullmatch(r"(\d+|\d{1,3}(\.\d{3})+),\d{1,2}", text):   # decimal comma: 12,50 and 1.234,50
         text = text.replace(".", "").replace(",", ".")
@@ -197,8 +267,10 @@ def grade9_multiple(entries: list[dict]) -> float | None:
     """
     multiples = []
     for entry in entries:
-        ungraded, grade9 = (float(parse_amount(entry.get(column) or "") or 0)
-                            for column in ("price_ungraded", "price_psa9"))
+        if not entry.get("price_psa9") or not entry.get("price_ungraded"):
+            continue
+        ungraded = float(parse_amount(entry["price_ungraded"]) or 0)
+        grade9 = float(parse_amount(entry["price_psa9"]) or 0)
         if ungraded > 0 and grade9 > 0:
             multiples.append(grade9 / ungraded)
     if len(multiples) < GRADE9_MIN_LINES:
@@ -225,6 +297,28 @@ def parse_product_name(title: str) -> dict | None:
     }
 
 
+def season_year(season: str) -> str:
+    """Index a split season by its start year. Refuse unrelated year ranges."""
+    match = _SEASON.fullmatch(season.strip())
+    if not match:
+        return ""
+    start, end = match.groups()
+    return start if not end or str(int(start) + 1).endswith(end) else ""
+
+
+def sport_brand(brand: str, sport: str) -> str:
+    """Keep the maker first for OCR and the bare maker for existing baseball sets."""
+    if any(label.lower() != sport for label in _SPORT_LABEL.findall(brand)):
+        return ""
+    name = " ".join(_SPORT_LABEL.sub(" ", brand).split()).strip(" -/").upper()
+    key = re.sub(r"[^A-Z]", "", name)
+    if sport in {"baseball", "hockey"} and key in {"OPC", "OPEECHEE"}:
+        name = "O-PEE-CHEE"
+    elif sport == "basketball" and key in {"HOOPS", "NBAHOOPS"}:
+        name = "NBA HOOPS"
+    return f"{name} {sport.upper()}" if name and sport != "baseball" else name
+
+
 def parse_console_name(console_name: str, genre: str = "", sport: str = "baseball") -> tuple[str, str] | None:
     """Parse a PriceCharting/SportsCardsPro ``console-name`` into ``(year, BRAND)``, or None to skip.
 
@@ -233,6 +327,7 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
         ``"Baseball Cards 1975 Topps Mini"`` -> ``("1975", "TOPPS MINI")``
         ``"1989 Upper Deck Baseball"`` -> ``("1989", "UPPER DECK")``
         ``"1981 Fleer"`` -> ``("1981", "FLEER")``
+        ``"Football Cards 1976 Topps"`` with sport="football" -> ``("1976", "TOPPS FOOTBALL")``
     """
     raw = " ".join(console_name.split())
     if not raw:
@@ -241,28 +336,34 @@ def parse_console_name(console_name: str, genre: str = "", sport: str = "basebal
     genre_lower = genre.strip().lower()
     sport_lower = (sport or "").strip().lower()
 
+    labels = {s.lower() for s in _SPORT_LABEL.findall(f"{raw} {genre}")}
+    if len(labels) > 1:
+        return None
     if sport_lower and sport_lower != "all":
+        if labels and sport_lower not in labels:
+            return None
         if genre_lower:
             if sport_lower not in genre_lower and not (
                 "sports" in genre_lower and sport_lower in lower
             ):
                 return None
         for other in _OTHER_CATEGORIES:
-            if other != sport_lower and (lower.startswith(other) or f" {other} " in f" {lower} "):
+            if other != sport_lower and re.search(rf"\b{re.escape(other)}\b", lower):
                 return None
 
     # Strip leading/trailing sport label ("Baseball Cards 1981 Fleer", "1981 Fleer Baseball")
     cleaned = re.sub(r"^(?:baseball|sports)\s+cards?\s+", "", raw, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s+(?:baseball|sports)(?:\s+cards?)?$", "", cleaned, flags=re.IGNORECASE).strip()
 
-    year_match = re.search(r"\b((?:18|19|20)\d\d)\b", cleaned)
-    if not year_match:
+    year_match = _SEASON.search(cleaned)
+    if not year_match or not (year := season_year(year_match[0])):
         return None
-    year = year_match.group(1)
-    # Remove the matched year (and any trailing "-YY" range like "1981-82" only if not a standalone year)
     before = cleaned[:year_match.start()].strip(" -/")
     after = cleaned[year_match.end():].strip(" -/")
     brand = " ".join(part for part in (before, after) if part).upper()
+    category = next(iter(labels), sport_lower)
+    if category in SPORTS:
+        brand = sport_brand(brand, category)
     if not brand:
         return None
     return year, brand
@@ -275,19 +376,11 @@ def _file_sig(path: Path) -> str:
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
-def _set_hash(rows: list[dict], columns: list[str]) -> str:
-    hasher = hashlib.sha256()
-    for row in rows:
-        hasher.update("\x1f".join((row.get(col) or "").strip() for col in columns).encode("utf-8"))
-        hasher.update(b"\x1e")
-    return hasher.hexdigest()
-
-
 def _init_db(conn: sqlite3.Connection) -> None:
     """Create schema tables and idempotently migrate legacy ``guide`` tables."""
     conn.executescript(_SCHEMA)
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(guide)")}
-    missing = [col for col in ("price_psa6", "price_psa7") if col not in existing]
+    missing = [col for col in PRICE_FIELDS if col not in existing]
     if missing:
         with conn:
             for col in missing:
@@ -345,16 +438,6 @@ def _same_printing(line: dict, other: dict, *, alone: bool) -> bool:
     (player, remarks), (other_player, other_remarks) = _printing(line), _printing(other)
     return ((alone or remarks == other_remarks)
             and (not player or not other_player or _nearly_equal(player, other_player)))
-
-
-def keep_lower_prices(entry: dict, previous: dict) -> None:
-    """Fill the grades 6 to 8 that a line has no price for from another line of the same printing."""
-    if previous["price_psa8"] and not entry["price_psa8"]:
-        source = previous["source"].rpartition("PSA 8: ")[2]
-        if source not in entry["source"]:
-            entry["source"] = f"{entry['source']}; PSA 8: {source}".strip("; ")
-    for column in ("price_psa6", "price_psa7", "price_psa8"):
-        entry[column] = entry[column] or previous[column]
 
 
 def _newest_lines(lines: list[dict]) -> list[dict]:
@@ -422,159 +505,107 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
 
-def _read_guide_csv(path: Path) -> list[dict]:
+def _csv_rows(path: Path, columns: list[str]) -> Iterator[list[str]]:
+    """Stream stripped fields in schema order, including legacy and reordered exports."""
     try:
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
-            missing = [column for column in GUIDE_KEY_COLUMNS if column not in reader.fieldnames]
-            if missing:
-                raise PriceDbError(
-                    f"{path} has no column {', '.join(missing)}: its first line has to be "
-                    f"{','.join(GUIDE_COLUMNS)}"
-                )
-            return [{column: (row.get(column) or "").strip() for column in GUIDE_COLUMNS} for row in reader]
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            reader = csv.reader(stream)
+            header = [field.strip() for field in next(reader, [])]
+            positions = {name: i for i, name in enumerate(header)}
+            if columns == GUIDE_COLUMNS:
+                missing = [name for name in GUIDE_KEY_COLUMNS if name not in positions]
+                if missing:
+                    raise PriceDbError(f"{path} has no column {', '.join(missing)}: its first line has to be "
+                                       f"{','.join(GUIDE_COLUMNS)}")
+            order = [positions.get(name) for name in columns]
+            direct = header == columns
+            for row in reader:
+                if not row:
+                    continue
+                if direct and len(row) == len(columns):
+                    yield list(map(str.strip, row))
+                else:
+                    yield [row[i].strip() if i is not None and i < len(row) else "" for i in order]
     except UnicodeDecodeError as error:
         raise PriceDbError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
 
 
-def _read_checklist_csv(path: Path) -> list[dict]:
-    try:
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
-            return [{column: (row.get(column) or "").strip() for column in CHECKLIST_COLUMNS} for row in reader]
-    except UnicodeDecodeError as error:
-        raise PriceDbError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
+def guide_rows(path: Path) -> Iterator[dict]:
+    """Read the same guide fields for direct CSV lookups and SQLite imports."""
+    for values in _csv_rows(path, GUIDE_COLUMNS):
+        yield dict(zip(GUIDE_COLUMNS, values, strict=True))
 
 
-def _sync_guide_csv(conn: sqlite3.Connection, library: Path) -> None:
-    path = library / GUIDE_FILE
-    sig = _file_sig(path)
-    if sig == _get_meta(conn, "guide_csv_sig"):
+_SetKey = tuple[str, str]
+_CsvEntry = tuple[_SetKey, list[str]]
+
+
+def _csv_digests(entries: Iterator[_CsvEntry]) -> tuple[dict[_SetKey, str], bool]:
+    """Hash rows in file order and detect sets split across multiple groups."""
+    hashes = {}
+    interleaved = False
+    last = None
+    for key, row in entries:
+        if key not in hashes:
+            hashes[key] = hashlib.sha256()
+        elif key != last:
+            interleaved = True
+        last = key
+        hashes[key].update("\x1f".join(row).encode("utf-8"))
+        hashes[key].update(b"\x1e")
+    return {key: h.hexdigest() for key, h in hashes.items()}, interleaved
+
+
+def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
+    """Hash each set in file order, then stream only changed sets into the same transaction.
+
+    Standard exports group rows by set, so only a digest per set is kept in memory.
+    For interleaved input, retain the historical first-seen order of sets and variations.
+    """
+    kind = "guide" if guide else "checklist"
+    path = library / (GUIDE_FILE if guide else CHECKLIST_FILE)
+    columns = GUIDE_COLUMNS if guide else CHECKLIST_COLUMNS
+    signature = _file_sig(path)
+    signature_key = f"{kind}_csv_sig"
+    if signature == _get_meta(conn, signature_key):
         return
 
-    grouped: dict[tuple[str, str], list[dict]] = {}
-    if path.is_file():
-        for row in _read_guide_csv(path):
-            key = card_key(row)
-            if not key[0] or not key[1]:
-                continue
-            grouped.setdefault(key[:2], []).append(row)
+    def entries() -> Iterator[_CsvEntry]:
+        if not signature:
+            return  # Removing the CSV removes the sets it supplied.
+        for row in _csv_rows(path, columns):
+            year, brand, number = row[:3]
+            maker = _brand_key(brand)
+            if year and maker and (guide or number.lstrip("#")):
+                yield (year, maker), row
 
-    prev = {
-        (row["year"], row["brand_key"]): row["content_hash"]
-        for row in conn.execute("SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = 'guide'")
-    }
-    curr = {set_key: _set_hash(rows, GUIDE_COLUMNS) for set_key, rows in grouped.items()}
+    current, interleaved = _csv_digests(entries())
+    previous = {(r["year"], r["brand_key"]): r["content_hash"] for r in conn.execute(
+        "SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = ?", (kind,)
+    )}
+    changed = {key: digest for key, digest in current.items() if previous.get(key) != digest}
+    removed = previous.keys() - current.keys()
+    conn.executemany(f"DELETE FROM {kind} WHERE year = ? AND brand_key = ? AND origin = 'csv'",
+                     removed | changed.keys())
+    conn.executemany("DELETE FROM csv_sets WHERE kind = ? AND year = ? AND brand_key = ?",
+                     ((kind, year, maker) for year, maker in removed))
 
-    # Sets removed from the CSV (only remove rows that originated from CSV)
-    for year, brand_key in set(prev) - set(curr):
-        conn.execute(
-            "DELETE FROM guide WHERE year = ? AND brand_key = ? AND origin = 'csv'",
-            (year, brand_key),
-        )
-        conn.execute(
-            "DELETE FROM csv_sets WHERE kind = 'guide' AND year = ? AND brand_key = ?",
-            (year, brand_key),
-        )
+    if changed:
+        rows = ((key, row) for key, row in entries() if key in changed)
+        if interleaved:
+            order = {key: i for i, key in enumerate(changed)}
+            rows = sorted(rows, key=lambda item: order[item[0]])
+        fields = [*columns, "brand_key", "number_key", "origin"]
+        conn.executemany(f"INSERT OR REPLACE INTO {kind} ({', '.join(fields)}) "
+                         f"VALUES ({', '.join('?' for _ in fields)})",
+                         ((year, row[1].upper(), *row[2:], maker, number_key(year, maker, row[2]), "csv")
+                          for (year, maker), row in rows))
+        conn.executemany("INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES (?, ?, ?, ?)",
+                         ((kind, *key, digest) for key, digest in changed.items()))
 
-    # New or changed sets in the CSV replace only CSV-origin rows for that set (preserving API / SportsCardsPro imports)
-    for set_key, digest in curr.items():
-        if prev.get(set_key) == digest:
-            continue
-        year, brand_key = set_key
-        conn.execute("DELETE FROM guide WHERE year = ? AND brand_key = ? AND origin = 'csv'", (year, brand_key))
-        conn.executemany(
-            """INSERT INTO guide (year, brand_key, number_key, brand, card_number, player,
-                                  price_ungraded, price_psa6, price_psa7, price_psa8, price_psa9, price_psa10,
-                                  source, as_of, origin)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'csv')""",
-            [
-                (
-                    row["year"],
-                    brand_key,
-                    card_key(row)[2],
-                    row["brand"].upper(),
-                    row["card_number"],
-                    row["player"],
-                    row["price_ungraded"],
-                    row["price_psa6"],
-                    row["price_psa7"],
-                    row["price_psa8"],
-                    row["price_psa9"],
-                    row["price_psa10"],
-                    row["source"],
-                    row["as_of"],
-                )
-                for row in grouped[set_key]
-            ],
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES ('guide', ?, ?, ?)",
-            (year, brand_key, digest),
-        )
-    _set_meta(conn, "guide_csv_sig", sig)
-
-
-def _sync_checklist_csv(conn: sqlite3.Connection, library: Path) -> None:
-    path = library / CHECKLIST_FILE
-    sig = _file_sig(path)
-    if sig == _get_meta(conn, "checklist_csv_sig"):
-        return
-
-    grouped: dict[tuple[str, str], list[dict]] = {}
-    if path.is_file():
-        for row in _read_checklist_csv(path):
-            key = card_key(row)
-            if not all(key):
-                continue
-            grouped.setdefault(key[:2], []).append(row)
-
-    prev = {
-        (row["year"], row["brand_key"]): row["content_hash"]
-        for row in conn.execute("SELECT year, brand_key, content_hash FROM csv_sets WHERE kind = 'checklist'")
-    }
-    curr = {set_key: _set_hash(rows, CHECKLIST_COLUMNS) for set_key, rows in grouped.items()}
-
-    for year, brand_key in set(prev) - set(curr):
-        conn.execute(
-            "DELETE FROM checklist WHERE year = ? AND brand_key = ? AND origin = 'csv'",
-            (year, brand_key),
-        )
-        conn.execute(
-            "DELETE FROM csv_sets WHERE kind = 'checklist' AND year = ? AND brand_key = ?",
-            (year, brand_key),
-        )
-
-    for set_key, digest in curr.items():
-        if prev.get(set_key) == digest:
-            continue
-        year, brand_key = set_key
-        conn.execute("DELETE FROM checklist WHERE year = ? AND brand_key = ? AND origin = 'csv'", (year, brand_key))
-        conn.executemany(
-            """INSERT OR REPLACE INTO checklist
-               (year, brand_key, number_key, brand, card_number, player, source, as_of, origin)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'csv')""",
-            [
-                (
-                    row["year"],
-                    brand_key,
-                    card_key(row)[2],
-                    row["brand"].upper(),
-                    row["card_number"],
-                    row["player"],
-                    row["source"],
-                    row["as_of"],
-                )
-                for row in grouped[set_key]
-            ],
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES ('checklist', ?, ?, ?)",
-            (year, brand_key, digest),
-        )
-    _set_meta(conn, "checklist_csv_sig", sig)
+    if _file_sig(path) != signature:
+        raise PriceDbError(f"{path} changed during import. Try again when the file is saved.")
+    _set_meta(conn, signature_key, signature)
 
 
 def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool = True) -> bool:
@@ -599,9 +630,9 @@ def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool =
         with contextlib.closing(_connect(library)) as conn:
             with _price_transaction(conn):
                 if sync_guide:
-                    _sync_guide_csv(conn, library)
+                    _sync_csv(conn, library, guide=True)
                 if sync_checklist:
-                    _sync_checklist_csv(conn, library)
+                    _sync_csv(conn, library, guide=False)
     return True
 
 
@@ -690,7 +721,7 @@ class _SqliteView:
 
 
 class SqliteGuide(_SqliteView):
-    """SQLite-backed price guide with the same ``.cards`` and ``.sets`` interface as ``prices._Guide``."""
+    """SQLite-backed price guide with the same ``.cards`` and ``.sets`` interface as ``prices.PriceGuide``."""
 
     def __init__(self, library: Path):
         super().__init__(library)
@@ -722,8 +753,9 @@ class SqliteGuide(_SqliteView):
             return None
         with self._lock:
             if key not in self._cache_cards:
-                self._cache_cards[key] = _newest_lines(self._query(
+                chosen = _newest_lines(self._query(
                     "SELECT * FROM guide WHERE year = ? AND brand_key = ? AND number_key = ? ORDER BY id", key))
+                self._cache_cards[key] = [{name: line[name] for name in GUIDE_COLUMNS} for line in chosen]
             return self._cache_cards[key] or None
 
     def _has_set(self, set_key: tuple[str, str]) -> bool:
@@ -812,48 +844,81 @@ class SqliteChecklist(_SqliteView):
             return self._cache_numbered[number_key] or None
 
 
-def all_lines(library: Path, sync: bool = True) -> tuple[list[dict], list[dict]]:
-    """Every line of the checklist and of the price guide, as ``prices.db`` holds them: for all sets at once.
+def set_lines(library: Path, sync: bool = True) -> Iterator[tuple[list[dict], list[dict]]]:
+    """Read one set at a time from a single snapshot, preserving the same variation order as SqliteGuide.
 
-    Both are empty for a library that has neither. The guide's lines come in the order in which
-    a look-up of one card gets them (see ``SqliteGuide``). Without ``sync`` changed CSV files are not
-    taken in, which needs the library's lock (see ``offline.guide_export``).
+    Without ``sync`` changed CSV files are not taken in, which needs the library's lock (see ``offline.guide_export``).
     """
     if not (ensure_synced(library) if sync else (library / DB_FILE).is_file()):
-        return [], []
+        return
     with contextlib.closing(_connect(library)) as conn:
-        checklist = [dict(row) for row in conn.execute(
-            "SELECT year, brand, card_number, player FROM checklist ORDER BY year, brand_key, rowid")]
-        guide = _newest_lines([dict(row) for row in conn.execute("SELECT * FROM guide ORDER BY id")])
+        conn.execute("BEGIN")
+        # The column order is explicit. Avoid a name lookup per field on each SQLite row.
+        conn.row_factory = None
+        fields = (*GUIDE_COLUMNS, "id", "origin", "brand_key", "number_key")
+        keys = conn.execute("""SELECT year, brand_key FROM checklist UNION
+                               SELECT year, brand_key FROM guide ORDER BY year, brand_key""")
+        for key in keys:
+            checklist = [{"year": year, "brand": brand, "card_number": number, "player": player}
+                         for year, brand, number, player in conn.execute(
+                             """SELECT year, brand, card_number, player FROM checklist
+                                WHERE year = ? AND brand_key = ? ORDER BY rowid""", key)]
+            chosen = _newest_lines([dict(zip(fields, row, strict=True)) for row in conn.execute(
+                f"""SELECT {_GUIDE_FIELDS}, id, origin, brand_key, number_key
+                   FROM guide WHERE year = ? AND brand_key = ? ORDER BY id""", key)])
+            guide = [{name: line[name] for name in GUIDE_COLUMNS} for line in chosen]
+            yield checklist, guide
+
+
+def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
+    """Return all checklists and prices for callers that need to keep the whole guide in memory."""
+    checklist, guide = [], []
+    for cards, prices in set_lines(library):
+        checklist.extend(cards)
+        guide.extend(prices)
     return checklist, guide
 
 
-def stats(library: Path) -> dict:
+def _counts(conn: sqlite3.Connection) -> dict:
+    # (two lists may name the same card)
+    guide_rows, psa8_rows = (conn.execute(
+        f"SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key, number_key FROM guide {those})").fetchone()[0]
+        for those in ("", "WHERE price_psa8 != ''"))
+    guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
+    checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
+    checklist_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM checklist)").fetchone()[0]
+    return {"sets": max(guide_sets, checklist_sets), "guide_rows": guide_rows, "checklist_rows": checklist_rows,
+            "psa8_rows": psa8_rows, "last_import": _get_meta(conn, "last_import")}
+
+
+class StatsCache:
+    """Keep one app's counts until the next committed guide or checklist change."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._revision = ""
+        self._counts: dict = {}
+
+    def read(self, conn: sqlite3.Connection) -> dict:
+        with self._lock:
+            # The revision and counts must come from the same SQLite snapshot.
+            revision = _get_meta(conn, "revision")
+            if not revision or revision != self._revision:
+                self._counts = _counts(conn)
+                self._revision = revision
+            return self._counts.copy()
+
+
+def stats(library: Path, *, cache: StatsCache | None = None) -> dict:
     """Summary of the library's SQLite price & checklist database."""
-    has_db = ensure_synced(library, sync_guide=True, sync_checklist=True)
-    has_token = bool(os.environ.get(TOKEN_VARIABLE))
-    if not has_db:
-        return {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": has_token,
-                "last_import": ""}
-    with contextlib.closing(_connect(library)) as conn:
-        # (two lists may name the same card)
-        guide_rows, psa8_rows = (conn.execute(
-            f"SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key, number_key FROM guide {those})").fetchone()[0]
-            for those in ("", "WHERE price_psa8 != ''"))
-        guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
-        checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
-        checklist_sets = conn.execute(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM checklist)"
-        ).fetchone()[0]
-        last_import = _get_meta(conn, "last_import")
-    return {
-        "sets": max(guide_sets, checklist_sets),
-        "guide_rows": guide_rows,
-        "checklist_rows": checklist_rows,
-        "psa8_rows": psa8_rows,
-        "has_token": has_token,
-        "last_import": last_import,
-    }
+    if ensure_synced(library):
+        with contextlib.closing(_connect(library)) as conn:
+            conn.execute("BEGIN")
+            summary = cache.read(conn) if cache else _counts(conn)
+    else:
+        summary = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "last_import": ""}
+    summary["has_token"] = bool(os.environ.get(TOKEN_VARIABLE))
+    return summary
 
 
 def set_breakdown(library: Path) -> list[dict]:
@@ -929,6 +994,21 @@ def _open_csv_source(source: str | Path) -> tuple[io.TextIOBase, str]:
         raise PriceDbError(f"Could not open {path}: {error}") from error
 
 
+def keep_lower_prices(entry: dict, previous: dict) -> None:
+    """Fill gaps in grades 1–8 for the same printing, keeping the previous attribution."""
+    kept = []
+    for grade in range(8, 0, -1):
+        key = GRADED_FIELDS[grade]
+        if not entry[key] and (price := parse_amount(previous.get(key, ""), allow_zero=False)):
+            entry[key] = price
+            kept.append(str(grade))
+    if kept and previous.get("source"):
+        # (the list that they were in to begin with, however many without them came after it)
+        source = re.split(r"PSA [\d/]+: ", previous["source"])[-1]
+        if source not in entry["source"]:
+            entry["source"] = f"{entry['source']}; PSA {'/'.join(kept)}: {source}".strip("; ")
+
+
 def import_pricecharting_csv(
     library: Path,
     source: str | Path,
@@ -942,16 +1022,25 @@ def import_pricecharting_csv(
 ) -> dict:
     """Import a SportsCardsPro / PriceCharting CSV (single set or full bulk catalog) into ``prices.db``.
 
-    Populates both the ``guide`` table (ungraded, PSA 6, PSA 7, PSA 8, PSA 9, PSA 10) and the ``checklist``
+    Populates both the ``guide`` table (ungraded and grades 1–10) and the ``checklist``
     table for every imported set, replacing existing entries for those sets while keeping
     other sets untouched. A card of those sets that the file does not name keeps its entries: the file may
     have been cut off or filtered, and may lack a card that ``checklist.csv`` has.
     """
+    override_year = season_year(year) if year else ""
+    if year and not override_year:
+        raise PriceDbError("Supply a year or consecutive season, for example 1979 or 1979-80")
+    override_brand = (brand or "").strip().upper()
+    category = (sport or "").strip().lower()
+    if category in ("", "all") and (label := _SPORT_LABEL.search(override_brand)):
+        category = label[1].lower()
+    if override_brand and category in SPORTS:
+        override_brand = sport_brand(override_brand, category)
+        if not override_brand:
+            raise PriceDbError("Supply a maker that matches the selected sport")
     stream, default_label = _open_csv_source(source)
     as_of = as_of or datetime.date.today().isoformat()
     label = source_label.strip() or f"SportsCardsPro CSV ({default_label})"
-    override_year = (year or "").strip()
-    override_brand = (brand or "").strip().upper()
 
     sets_guide: dict[tuple[str, str], list[dict]] = {}
     sets_names: dict[tuple[str, str], dict[str, list[str]]] = {}
@@ -989,40 +1078,33 @@ def import_pricecharting_csv(
 
             for raw_row in reader:
                 total_rows += 1
-                if not console_col:
-                    row_year, row_brand = override_year, override_brand
-                else:
-                    parsed_set = parse_console_name(
-                        raw_row.get(console_col) or "",
-                        raw_row.get(genre_col or "") or "",
-                        sport=sport,
-                    )
-                    if parsed_set is None:
-                        skipped_category += 1
-                        continue
-                    row_year, row_brand = parsed_set
-                    if override_year and row_year != override_year:
-                        skipped_category += 1
-                        continue
-                    if override_brand and card_key({"brand": row_brand})[1] != card_key({"brand": override_brand})[1]:
-                        skipped_category += 1
-                        continue
+                # A single-set export can still carry a conflicting sport in its genre column.
+                console = raw_row.get(console_col) if console_col else f"{override_year} {override_brand}"
+                parsed_set = parse_console_name(console or "", raw_row.get(genre_col or "") or "", sport=sport)
+                if parsed_set is None:
+                    skipped_category += 1
+                    continue
+                row_year, row_brand = parsed_set
+                if override_year and row_year != override_year:
+                    skipped_category += 1
+                    continue
+                if override_brand and card_key({"brand": row_brand})[1] != card_key({"brand": override_brand})[1]:
+                    skipped_category += 1
+                    continue
 
                 parsed_card = parse_product_name(raw_row.get(product_col) or "")
                 if parsed_card is None:
                     skipped_non_card += 1
                     continue
 
-                ungraded = parse_amount(raw_row.get(price_cols["price_ungraded"] or "") or "", allow_zero=False)
-                psa6 = parse_amount(raw_row.get(price_cols["price_psa6"] or "") or "", allow_zero=False)
-                psa7 = parse_amount(raw_row.get(price_cols["price_psa7"] or "") or "", allow_zero=False)
-                psa8 = parse_amount(raw_row.get(price_cols["price_psa8"] or "") or "", allow_zero=False)
-                psa9 = parse_amount(raw_row.get(price_cols["price_psa9"] or "") or "", allow_zero=False)
-                psa10 = parse_amount(raw_row.get(price_cols["price_psa10"] or "") or "", allow_zero=False)
+                amounts = {key: parse_amount(raw_row.get(col or "") or "", allow_zero=False)
+                           for key, col in price_cols.items()}
+                psa9, psa10 = amounts["price_psa9"], amounts["price_psa10"]
                 if cap_psa10 and psa10 and (not psa9 or float(psa10) > MAX_PSA10_FACTOR * float(psa9)):
-                    psa10 = ""
+                    amounts["price_psa10"] = ""
 
                 set_key = (row_year, card_key({"brand": row_brand})[1])
+                parsed_card["card_number"] = import_number(*set_key, parsed_card)
                 sets_display_brand[set_key] = row_brand
 
                 known = sets_names.setdefault(set_key, {}).setdefault(parsed_card["card_number"], [])
@@ -1030,7 +1112,7 @@ def import_pricecharting_csv(
                 if not any(name == existing or existing.startswith(name) for existing in known):
                     known[:] = [existing for existing in known if not name.startswith(existing)] + [name]
 
-                if ungraded or psa6 or psa7 or psa8 or psa9 or psa10:
+                if any(amounts.values()):
                     display_player = (
                         name
                         + (f" ({parsed_card['variation']})" if parsed_card["variation"] else "")
@@ -1041,12 +1123,7 @@ def import_pricecharting_csv(
                         "brand": row_brand,
                         "card_number": parsed_card["card_number"],
                         "player": display_player,
-                        "price_ungraded": ungraded,
-                        "price_psa6": psa6,
-                        "price_psa7": psa7,
-                        "price_psa8": psa8,
-                        "price_psa9": psa9,
-                        "price_psa10": psa10,
+                        **amounts,
                         "source": label,
                         "as_of": as_of,
                     })
@@ -1114,29 +1191,9 @@ def import_pricecharting_csv(
                             keep_lower_prices(entry, previous)
                         if entry["price_psa8"]:
                             psa8_inserted += 1
-                        guide_batch.append((
-                            set_year,
-                            brand_key,
-                            num_key,
-                            display_brand,
-                            entry["card_number"],
-                            entry["player"],
-                            entry["price_ungraded"],
-                            entry["price_psa6"],
-                            entry["price_psa7"],
-                            entry["price_psa8"],
-                            entry["price_psa9"],
-                            entry["price_psa10"],
-                            entry["source"],
-                            as_of,
-                        ))
-                    conn.executemany(
-                        """INSERT INTO guide (year, brand_key, number_key, brand, card_number, player,
-                                              price_ungraded, price_psa6, price_psa7, price_psa8,
-                                              price_psa9, price_psa10, source, as_of, origin)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sportscardspro')""",
-                        guide_batch,
-                    )
+                        guide_batch.append(dict(entry, brand_key=brand_key, number_key=num_key,
+                                                origin="sportscardspro"))
+                    conn.executemany(_INSERT_GUIDE, guide_batch)
                     guide_inserted += len(guide_batch)
 
                 _set_meta(conn, "last_import", f"{label} ({as_of})")
@@ -1198,6 +1255,8 @@ def is_api_match(row: dict, product: dict) -> bool:
     set_words = [w.lower() for w in _words(set_name)]
     year = (row.get("year") or "").strip()
     brand_words = [w.lower() for w in _words(row.get("brand") or "")]
+    if any(s in set_words and s not in brand_words for s in QUALIFIED_SPORTS):
+        return False
     if not year or year not in set_words or not brand_words or not all(w in set_words for w in brand_words):
         return False
     # A parallel set has the plain set's numbers and players at other prices: 1984 Topps Tiffany is not 1984 Topps
@@ -1210,10 +1269,10 @@ def is_api_match(row: dict, product: dict) -> bool:
     wants_mini = "mini" in brand_words or (row.get("card_size") or "").strip().lower() == "mini"
     if wants_mini != ("mini" in set_words):
         return False
-    number = (row.get("card_number") or "").strip().lstrip("#").lower()
+    _, maker, number = card_key(row)
     if number:
-        found_numbers = [n.lower() for n in re.findall(r"#\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?)", name)]
-        if number not in found_numbers:
+        parsed = parse_product_name(name)
+        if not parsed or number != set_number(year, maker, parsed["card_number"], parsed["variation"]).lower():
             return False
     player = (row.get("player") or "").strip()
     if player:
@@ -1251,7 +1310,7 @@ def fetch_product(query: str, token: str) -> dict | None:
 
 
 def extract_api_prices(product: dict) -> dict[str, str]:
-    """Extract ungraded and PSA 6-10 prices (dollars) from a PriceCharting API response."""
+    """Extract ungraded and PSA 1–10 prices (dollars) from a PriceCharting API response."""
     extracted = {}
     for field, aliases in CSV_PRICE_ALIASES.items():
         value = ""
@@ -1283,47 +1342,15 @@ def _upsert_api_entry(library: Path, row: dict, product: dict, amounts: dict[str
                     "SELECT * FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
                     (year, brand_key, num_key))])
                 if len(existing) == 1:
+                    updates = ", ".join(f"{col} = ?" for col in PRICE_FIELDS)
                     conn.execute(
-                        """UPDATE guide
-                           SET price_ungraded = ?, price_psa6 = ?, price_psa7 = ?,
-                               price_psa8 = ?, price_psa9 = ?, price_psa10 = ?,
-                               source = ?, as_of = ?, origin = 'api'
-                           WHERE id = ?""",
-                        (
-                            amounts["price_ungraded"] or existing[0]["price_ungraded"],
-                            amounts["price_psa6"] or existing[0]["price_psa6"],
-                            amounts["price_psa7"] or existing[0]["price_psa7"],
-                            amounts["price_psa8"] or existing[0]["price_psa8"],
-                            amounts["price_psa9"] or existing[0]["price_psa9"],
-                            amounts["price_psa10"] or existing[0]["price_psa10"],
-                            source,
-                            as_of,
-                            existing[0]["id"],
-                        ),
+                        f"UPDATE guide SET {updates}, source = ?, as_of = ?, origin = 'api' WHERE id = ?",
+                        (*(amounts[col] or existing[0][col] for col in PRICE_FIELDS), source, as_of, existing[0]["id"]),
                     )
                 elif not existing:
-                    conn.execute(
-                        """INSERT INTO guide (year, brand_key, number_key, brand, card_number, player,
-                                              price_ungraded, price_psa6, price_psa7, price_psa8,
-                                              price_psa9, price_psa10, source, as_of, origin)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'api')""",
-                        (
-                            year,
-                            brand_key,
-                            num_key,
-                            brand,
-                            card_number,
-                            player,
-                            amounts["price_ungraded"],
-                            amounts["price_psa6"],
-                            amounts["price_psa7"],
-                            amounts["price_psa8"],
-                            amounts["price_psa9"],
-                            amounts["price_psa10"],
-                            source,
-                            as_of,
-                        ),
-                    )
+                    conn.execute(_INSERT_GUIDE, dict(amounts, year=year, brand=brand, brand_key=brand_key,
+                                                     number_key=num_key, card_number=card_number, player=player,
+                                                     source=source, as_of=as_of, origin="api"))
 
 
 def _leave_out_freak_sale(library: Path, set_key: tuple[str, str], amounts: dict[str, str]) -> str:
@@ -1376,7 +1403,7 @@ def sync_from_api(
     for row in rows:
         if batch and row.get("batch") != batch:
             continue
-        if row.get("price_product") == BY_HAND and not redo:
+        if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
             continue
         key = card_key(row)
         if not all(key) or not row.get("card_code"):
@@ -1407,7 +1434,7 @@ def sync_from_api(
             columns, current = read_catalogue(catalogue_path)
             changed = False
             for row in current:
-                if row.get("price_product") == BY_HAND and not redo:
+                if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
                     continue
                 product, patch = updates.get(card_key(row), ({}, {}))
                 # a misread number puts another player's card under the same key
@@ -1449,15 +1476,7 @@ def sync_from_api(
                     say(
                         f"{looked_up} of {len(todo)}: {sample.get('card_code')} — "
                         + " / ".join(
-                            f"{name} ${amounts[col]}"
-                            for name, col in (
-                                ("raw", "price_ungraded"),
-                                ("PSA 6", "price_psa6"),
-                                ("PSA 7", "price_psa7"),
-                                ("PSA 8", "price_psa8"),
-                                ("PSA 9", "price_psa9"),
-                                ("PSA 10", "price_psa10"),
-                            )
+                            f"{PRICE_LABELS[col]} ${amounts[col]}" for col in PRICE_FIELDS
                             if amounts[col]
                         )
                     )

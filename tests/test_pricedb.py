@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import datetime
 import http.client
@@ -29,15 +30,39 @@ def catalogue(library):
         return list(csv.DictReader(f))
 
 
+def test_csv_grade_quotes_below_six_are_preserved_only_on_the_same_printing(tmp_path):
+    source = tmp_path / "guide.csv"
+    source.write_text("product-name,grade-3-price,psa-5-price,price_psa1\nTest Player #10,3.25,7.50,1\n")
+    pricedb.import_pricecharting_csv(tmp_path, source, year="1971", brand="Topps")
+    row, = pricedb.all_lines(tmp_path)[1]
+    assert (row["price_psa1"], row["price_psa3"], row["price_psa5"]) == ("1.00", "3.25", "7.50")
+    assert not row["price_ungraded"] and not row["price_psa4"]
+    source.write_text("product-name,loose-price\nTest Player #10,4\nTest Player [Other] #10,5\n")
+    pricedb.import_pricecharting_csv(tmp_path, source, year="1971", brand="Topps")
+    same, variant = pricedb.all_lines(tmp_path)[1]
+    assert same["price_psa3"] == "3.25" and not variant["price_psa3"]
+
+
 def test_parse_console_name_and_product_name():
     assert pricedb.parse_console_name("Baseball Cards 1981 Fleer") == ("1981", "FLEER")
     assert pricedb.parse_console_name("Baseball Cards 1975 Topps Mini") == ("1975", "TOPPS MINI")
     assert pricedb.parse_console_name("1989 Upper Deck Baseball") == ("1989", "UPPER DECK")
+    assert pricedb.parse_console_name("1989-90 Hoops Basketball", sport="basketball") == (
+        "1989", "NBA HOOPS BASKETBALL")
+    assert pricedb.parse_console_name("1989 OPC Baseball") == ("1989", "O-PEE-CHEE")
     assert pricedb.parse_console_name("1975 Topps") == ("1975", "TOPPS")
     assert pricedb.parse_console_name("Basketball Cards 1986 Fleer") is None
     assert pricedb.parse_console_name("Pokemon Base Set 1999") is None
     assert pricedb.parse_console_name("NES") is None
-    assert pricedb.parse_console_name("Basketball Cards 1986 Fleer", sport="all") == ("1986", "BASKETBALL CARDS FLEER")
+    assert pricedb.parse_console_name("Basketball Cards 1986 Fleer", sport="all") == ("1986", "FLEER BASKETBALL")
+    football = ("1976", "TOPPS FOOTBALL")
+    assert pricedb.parse_console_name("Football Cards 1976 Topps", sport="football") == football
+    assert pricedb.parse_console_name("1976 Topps Football", sport="all") == football
+    assert pricedb.parse_console_name("1976 Topps", "Football Cards", sport="all") == football
+    assert pricedb.parse_console_name("1976 Topps Football") is None
+    assert pricedb.parse_console_name("1976 Topps Baseball", sport="football") is None
+    assert pricedb.parse_console_name("1976 Fleer Team Action", sport="football") == (
+        "1976", "FLEER TEAM ACTION FOOTBALL")
 
     parsed = pricedb.parse_product_name("Graig Nettles [Craig on Back] #87")
     assert parsed == {"card_number": "87", "name": "GRAIG NETTLES", "variation": "CRAIG ON BACK", "rookie": False}
@@ -45,6 +70,101 @@ def test_parse_console_name_and_product_name():
     assert rookie == {"card_number": "140", "name": "FERNANDO VALENZUELA", "variation": "", "rookie": True}
     assert pricedb.parse_product_name("Complete Set #1-660") is None
     assert pricedb.parse_product_name("Wax Box") is None
+    assert pricedb.parse_product_name("Wax Box #NNO") is None
+
+
+def test_plain_numbers_preserve_padding_without_losing_set_specific_prefixes():
+    assert pricedb.number_key("1981", "toppsbasketball", "067") == "067"
+    assert pricedb.number_key("1981", "toppsbasketball", " #067 ") == "067"
+    assert pricedb.number_key("1981", "toppsbasketball", "67-MW") == "m67"
+    assert pricedb.number_key("1984", "fleerupdate", "27") == "27"
+    assert pricedb.number_key("1984", "fleerupdate", "U27") == "u-27"
+    assert pricedb.number_key("1984", "fleer", "U27") == "u27"
+
+
+def test_lettered_donruss_and_update_numbers_stay_distinct(tmp_path):
+    sets.add_sets(tmp_path, [
+        ("1984", "Donruss", ["A Player #A|2", "B Player #B|3"], "lettered"),
+        ("1984", "Fleer", ["Base Player #27|4"], "base"),
+        ("1984", "Fleer Update", ["Update Player #U27|5", "Other Player #U-3|1"], "update"),
+        ("1986", "Topps Traded", ["Traded Player #11T|6"], "traded"),
+        ("1997", "Collector's Choice Update", ["Update Player #U1|7"], "update"),
+    ])
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        def price(year, maker, number):
+            return prices.guide_prices({"year": year, "brand": maker, "card_number": number}, guide)["price_ungraded"]
+
+        assert price("1984", "Donruss", "#A") == "2.00"
+        assert price("1984", "Donruss", "B") == "3.00"
+        assert price("1984", "Fleer", "27") == "4.00"
+        assert price("1984", "Fleer Update", "U-27") == price("1984", "Fleer Update", "u27") == "5.00"
+        assert price("1984", "Fleer Update", "27") == price("1984", "Fleer", "U27") == ""
+        assert price("1986", "Topps Traded", "11T") == "6.00"
+        assert price("1986", "Topps Traded", "11") == ""
+        assert price("1997", "Collector's Choice Update", "u1") == "7.00"
+        assert price("1997", "Collectors Choice Update", "U-1") == "7.00"
+        assert price("1997", "Collectors Choice Update", "1") == ""
+
+
+@pytest.mark.parametrize(("season", "maker", "sport", "brand"), [
+    ("1979-80", "Topps", "basketball", "TOPPS BASKETBALL"),
+    ("1979/80", "Topps Hockey", "hockey", "TOPPS HOCKEY"),
+    ("1979–1980", "O-Pee-Chee", "hockey", "O-PEE-CHEE HOCKEY"),
+    ("1979", "OPC", "hockey", "O-PEE-CHEE HOCKEY"),
+])
+def test_seasons_keep_the_start_year_and_sport(tmp_path, season, maker, sport, brand):
+    assert pricedb.parse_console_name(f"{season} {maker}", sport=sport) == ("1979", brand)
+    assert pricedb.parse_console_name(f"{sport} Cards {season} {maker}", sport="all") == ("1979", brand)
+    assert pricedb.parse_console_name(f"{season} {maker}", f"{sport} cards", sport="all") == ("1979", brand)
+    assert pricedb.parse_console_name(f"{season} {maker}", "baseball", sport=sport) is None
+    assert pricedb.parse_console_name("1979-81 Topps", sport=sport) is None
+    assert pricedb.parse_console_name("1979 Topps Hockey", "Basketball", sport="all") is None
+    source = tmp_path / "prices.csv"
+    source.write_text("genre,product-name,loose-price\n"
+                      f"{sport},Test Player #18,21\nBaseball,Baseball Player #18,8\n")
+    imported = pricedb.import_pricecharting_csv(tmp_path, source, year=season, brand=maker, sport=sport)
+    assert imported["guide_rows"] == imported["checklist_rows"] == 1
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        key = pricedb.card_key(dict(year="1979", brand=brand, card_number="18"))
+        assert guide.cards[key][0]["price_ungraded"] == "21.00"
+    with pytest.raises(pricedb.PriceDbError):
+        pricedb.import_pricecharting_csv(tmp_path, source, year="1979-80", brand="Topps Football", sport=sport)
+
+
+def test_import_and_product_match_keep_sport_number_and_region(tmp_path):
+    source = tmp_path / "sports.csv"
+    source.write_text("console-name,product-name,loose-price\n"
+                      "Baseball Cards 1981 Topps,First Player #67,1\n"
+                      "1981-82 Topps Basketball,Second Player #67E,2\n"
+                      "Hockey Cards 1981 Topps,Third Player #W67,3\n"
+                      "Football Cards 1981 Topps,Fourth Player #67,4\n")
+    imported = pricedb.import_pricecharting_csv(tmp_path, source, sport="all")
+    assert imported["guide_rows"] == imported["checklist_rows"] == 4
+    source.write_text("console-name,product-name,loose-price\nHockey Cards 1981 Topps,Third Player #67,55\n")
+    with pytest.raises(pricedb.PriceDbError, match="region"):
+        pricedb.import_pricecharting_csv(tmp_path, source, sport="hockey")
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        for i, (brand, n) in enumerate([("topps", "67"), ("toppsbasketball", "e67"),
+                                        ("toppshockey", "w67"), ("toppsfootball", "67")], 1):
+            row, = guide.cards[("1981", brand, n)]
+            assert row["card_number"] == n.upper() and row["price_ungraded"] == f"{i}.00"
+    other = {"console-name": "1981 Topps Hockey", "product-name": "Third Player #67"}
+    assert not pricedb.is_api_match(dict(year="1981", brand="TOPPS", card_number="67"), other)
+    assert not pricedb.is_api_match(dict(year="1981", brand="TOPPS HOCKEY", card_number="E67"), other)
+
+
+@pytest.mark.parametrize("console", [True, False])
+def test_football_export_never_replaces_baseball_in_the_same_year(tmp_path, console):
+    sets.add_set(tmp_path, "1976", "Topps", ["Baseball Player #500|5||"], "original")
+    source = tmp_path / "football.csv"
+    source.write_text(("console-name," if console else "") + "genre,product-name,loose-price\n"
+                      + ("Football Cards 1976 Topps," if console else "") + "Football,Football Player #500,3\n"
+                      + ("Baseball Cards 1976 Topps," if console else "") + "Baseball,Baseball Player #500,8\n")
+    result = pricedb.import_pricecharting_csv(tmp_path, source, year="1976", brand="Topps", sport="football")
+    assert result["guide_rows"] == result["checklist_rows"] == 1
+    with pricedb.SqliteGuide(tmp_path) as guide:
+        assert guide.cards[("1976", "topps", "500")][0]["price_ungraded"] == "5.00"
+        assert guide.cards[("1976", "toppsfootball", "500")][0]["price_ungraded"] == "3.00"
 
 
 def test_import_sportscardspro_csv_fills_psa8_checklist_and_preserves_across_csv_edits(tmp_path):
@@ -364,7 +484,7 @@ def test_a_newer_list_neither_loses_an_import_nor_its_lower_grades(tmp_path):
     row = {"year": "1971", "brand": "TOPPS", "card_number": "5", "player": "THURMAN MUNSON", "card_code": "x"}
     prices.price_row(row, tmp_path)
     assert (row["price_psa8"], row["price_note"]) == ("450.00", "")
-    assert "(list; PSA 8: export of 2026-06-01, 2026-06-01)" in row["price_product"]
+    assert "(list; PSA 8/7: export of 2026-06-01, 2026-06-01)" in row["price_product"]
     # taken out of the file again, the import counts
     write_lists(tmp_path, (1, "CHAMPIONS", 5, "", "2026-06-01"))
     assert lines_of(tmp_path) == [("THURMAN MUNSON (ROOKIE CARD)", 30, 150, 450)]
@@ -435,7 +555,7 @@ def test_an_import_takes_lower_grades_from_the_newer_list_and_the_same_printing(
     # where a carried price is from is said once, however many exports without one follow
     import_1971(tmp_path, "2026-08-01", ("Thurman Munson #5", 34, "", ""))
     with pricedb.SqliteGuide(tmp_path) as guide:
-        assert guide.cards[("1971", "topps", "5")][0]["source"] == "export of 2026-08-01; PSA 8: export of 2026-06-01"
+        assert guide.cards[("1971", "topps", "5")][0]["source"] == "export of 2026-08-01; PSA 8/7: export of 2026-06-01"
     # of the two printings of an earlier export, the later one names one
     import_1971(tmp_path, "2026-09-01", ("Thurman Munson #5", 34, "", ""), ("Thurman Munson [Error] #5", 80, "", ""))
     import_1971(tmp_path, "2026-10-01", ("Thurman Munson [Error] #5", 81, "", ""))
@@ -588,7 +708,7 @@ def test_legacy_db_schema_migrates_idempotently_and_maps_mid_grades(tmp_path):
     conn = sqlite3.connect(str(db_path))
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(guide)")}
-        assert {"price_psa6", "price_psa7"} <= cols
+        assert set(pricedb.PRICE_FIELDS) <= cols
         preserved = conn.execute("SELECT player, price_psa9, price_psa6, price_psa7 FROM guide").fetchall()
         assert preserved == [("HANK AARON", "3125.01", "", "")]
     finally:
@@ -669,3 +789,80 @@ def test_many_threads_can_look_cards_up_at_once(tmp_path):
     checklist.close()
     guide.close()
     assert not failures, failures[:3]
+
+
+def test_csv_sync_preserves_variation_order_and_legacy_fields_across_interleaved_sets(tmp_path):
+    guide = tmp_path / pricedb.GUIDE_FILE
+    guide.write_text(
+        "\ufeff player , brand , year , card_number , price_psa3 ,source\n"
+        'FIRST PLAYER (RED),Topps,1971,5, 4.00 ,"Line one,\nline two"\n'
+        "SECOND PLAYER,Fleer Update,1984,U15,1.00\n"
+        "\n"
+        "FIRST PLAYER (BLUE),TOPPS,1971,5,5.00,other,extra\n"
+    )
+    direct = prices.load_guide(tmp_path)
+    assert direct[0]["source"] == "Line one,\nline two"
+    assert direct[1]["source"] == "" and direct[0]["price_psa3"] == "4.00"
+    with pricedb.SqliteGuide(tmp_path) as database:
+        assert database.cards["1984", "fleerupdate", "u-15"][0] == direct[1] | {"brand": "FLEER UPDATE"}
+        assert database.cards["1971", "topps", "5"] == [direct[0] | {"brand": "TOPPS"}, direct[2]]
+    with contextlib.closing(sqlite3.connect(tmp_path / pricedb.DB_FILE)) as db:
+        ordered = db.execute("SELECT player FROM guide ORDER BY id").fetchall()
+    assert [name for name, in ordered] == [direct[i]["player"] for i in (0, 2, 1)]
+
+
+def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatch):
+    sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
+    original = pricedb.all_lines(tmp_path)
+    revision = pricedb.revision(tmp_path)
+    sets.add_set(tmp_path, "1971", "Topps", ["Second Player #20|25", "Third Player #30|35"])
+    reader = pricedb._csv_rows
+
+    def editing(path, columns):
+        yield from reader(path, columns)
+        if path.name == pricedb.CHECKLIST_FILE:
+            with path.open("a") as out:
+                out.write("\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pricedb, "_csv_rows", editing)
+        with pytest.raises(pricedb.PriceDbError, match="changed during import"):
+            pricedb.ensure_synced(tmp_path)
+        assert pricedb.revision(tmp_path) == revision
+        patch.setattr(pricedb, "ensure_synced", lambda *args, **kw: True)
+        assert pricedb.all_lines(tmp_path) == original
+    check, lines = pricedb.all_lines(tmp_path)
+    assert [row["card_number"] for row in check] == [row["card_number"] for row in lines] == ["20", "30"]
+
+
+def test_database_counts_refresh_on_commits_and_do_not_cache_token_or_mutable_result(tmp_path, monkeypatch):
+    cache = pricedb.StatsCache()
+    count = pricedb._counts
+    reads = []
+
+    def counted(conn):
+        reads.append(1)
+        return count(conn)
+
+    monkeypatch.setattr(pricedb, "_counts", counted)
+    monkeypatch.delenv(pricedb.TOKEN_VARIABLE, raising=False)
+    assert pricedb.stats(tmp_path, cache=cache)["sets"] == 0
+    sets.add_set(tmp_path, "1971", "Topps", ["Player #1|2"])
+    first = pricedb.stats(tmp_path, cache=cache)
+    assert first["guide_rows"] == 1 and not first["has_token"]
+    first["guide_rows"] = 999
+    monkeypatch.setenv(pricedb.TOKEN_VARIABLE, "test")
+    second = pricedb.stats(tmp_path, cache=cache)
+    assert second["guide_rows"] == 1 and second["has_token"]
+    assert len(reads) == 1
+
+    imported = tmp_path / "import.csv"
+    imported.write_text("product-name,loose-price,new-price\nNew Player #2,3,5\n")
+    pricedb.import_pricecharting_csv(tmp_path, imported, year="1972", brand="Topps")
+    updated = pricedb.stats(tmp_path, cache=cache)
+    assert updated["sets"] == 2 and updated["psa8_rows"] == 1 and updated["last_import"]
+    assert len(reads) == 2
+
+    (tmp_path / pricedb.GUIDE_FILE).unlink()
+    assert pricedb.stats(tmp_path, cache=cache)["guide_rows"] == 1
+    assert len(reads) == 3

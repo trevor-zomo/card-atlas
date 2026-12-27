@@ -98,7 +98,12 @@ public struct SetInventory: Codable, Sendable, Equatable, Identifiable {
 
     /// A set as it is named: its year and its maker ("1975 Topps Mini").
     public static func title(year: String, brand: String) -> String {
-        "\(year) \(CardLogic.nice(brand))".trimmingCharacters(in: .whitespaces)
+        let label = CardLogic.nice(brand)
+            .replacing(#/\b(Nba|Nhl|Nfl|Mlb|Usfl|Ud|Sp|Spx\d+)\b/#) { $0.1.uppercased() }
+            .replacing(#/\bSpx\b/#, with: "SPx")
+            .replacing(#/\bSkybox\b/#, with: "SkyBox")
+            .replacing("Be A Player", with: "Be a Player")
+        return "\(year) \(label)".trimmingCharacters(in: .whitespaces)
     }
 
     public enum Order: String, CaseIterable, Sendable {

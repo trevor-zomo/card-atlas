@@ -1,27 +1,8 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
-const cardsOf = count => `${Number(count).toLocaleString()} ${Number(count) === 1 ? "card" : "cards"}`;
-const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the prices up", grade: "AI grading",
-  crop: "Cropping", check:"Checking scans", review:"Check scans before adding" };
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
   "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];
 
-// how far a job is: counted by the server, else read off its last line ("12 of 40")
-function progressOf(job) {
-  if (job.total > 0) return [job.done, job.total];
-  const found = (job.log[job.log.length - 1] || "").match(/(\d+) of (\d+)/);
-  return found ? [Number(found[1]), Number(found[2])] : null;
-}
-function stepLine(job) {
-  // (how many cards are in the feeder is not known: only how many have come out of it)
-  if (job.step === "scan") return job.done ? `${cardsOf(job.done)} through the feeder so far` : "Starting the feeder \u2026";
-  if (STEP_DOING[job.step]) return STEP_DOING[job.step] + (job.total > 0 ? ` ${job.done.toLocaleString()} of ${job.total.toLocaleString()}` : " …");
-  return (job.log[job.log.length - 1] || "Starting …").split("\n")[0];
-}
-function blockedSteps(q) {
-  return (q.blocked || []).filter(entry => q.waiting?.[entry.step]).map(entry =>
-    entry.step === "read" ? "card reader" : entry.step === "grade" ? "AI grader" : entry.step);
-}
 function waitingNote() {
   const q = queue;
   if (!q || !q.cards || busy("work")) return null;
@@ -380,6 +361,7 @@ $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked))
 $("aside").ontoggle = renderAside;
 $("closer").ontoggle = renderCloser;
 for (const [button, icon] of Object.entries({
+  inbox:"inbox", quick:"quick", grading:"grade", loads:"folder", storage:"library", pulls:"pulls", cleanup:"cleanup",
   identities:"search", center:"scan", repairs:"compare", activity:"history", history:"measure"
 })) $("tool-" + button).prepend(collectionIcon(icon));
 const tabButtons = Array.from(document.querySelectorAll("#tabs button"));
@@ -469,15 +451,22 @@ document.addEventListener("keydown", event => {
     return;
   }
   if ($("missing").open) return;
-  if (!selected || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!selected || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (event.key === "Escape") typing ? document.activeElement.blur() : closeDetail();
   // (a box that was ticked with the mouse keeps the keyboard, but nothing is typed in it)
   else if (typing && document.activeElement.type !== "checkbox") return;
   else if (event.key === "ArrowLeft" || event.key === "k") step(-1);
   else if (event.key === "ArrowRight" || event.key === "j") step(1);
-  else if (/^[0-9]$/.test(event.key)) save({ own_grade: event.key === "0" ? "10" : event.key });
-  else if (event.key === "s" || event.key === "e" || event.key === "p") {
+  // Navigation may repeat. A held key must not record a decision on the
+  // next card when Auto-next moves focus after a successful save.
+  else if (event.repeat) return;
+  else if (/^[0-9]$/.test(event.key)) {
+    const card = current();
+    if (!card) return;
+    if (card.grade_review?.action === "verify") return toast("Check the scan pair before setting a grade.");
+    save({ own_grade: event.key === "0" ? "10" : event.key });
+  } else if (event.key === "s" || event.key === "e" || event.key === "p") {
     const map = { s: "submit", e: "evaluate", p: "pass" };
     const card = current();
     // A key that is held down must not decide on the cards that Auto-next brings up

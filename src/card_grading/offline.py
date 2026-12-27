@@ -13,7 +13,7 @@ by set and in the order of the card numbers:
                           "psa10": "920.68", "dearest": "23.00", "dearest_name": "GRAIG NETTLES (CRAIG ON BACK)"}]}]}
 
 - The prices are the ones that the library gives a card of that number and name (see
-  ``prices.guide_lookup``): of the cheapest variation, without a grade 9 price that is one freak
+  ``prices.PriceGuide.checklist_quote``): of the cheapest variation, without a grade 9 price that is one freak
   sale. A price that is not known is left out. ``dearest`` and ``dearest_name`` say what the
   dearest variation of the card sells for ungraded, and which one that is.
 - ``twin`` names the maker under which the same year has the set in its other size ("TOPPS MINI"
@@ -46,9 +46,11 @@ FORMAT = 1
 # from this size of ``prices.db`` on (bytes) the export is about a second's work or more (see ``guide_export``)
 APART_BYTES = 10_000_000
 # the prices of a card, as the export names them
-PRICES = {"ungraded": "price_ungraded", "psa8": "price_psa8", "psa9": "price_psa9", "psa10": "price_psa10"}
+PRICES = {field: field.removeprefix("price_") for field in prices.PRICE_FIELDS}
 # what the guide says of a variation behind a name, in brackets: "GRAIG NETTLES (CRAIG ON BACK)"
 REMARKS = re.compile(r"\s*\([^)]*\)")
+# Only publish a known asking condition. The source field itself can contain private notes.
+SPORTLOTS_ASK = re.compile(r"^Raw Sportlots (EX/NM|NM|EX|VG|Good)(?=\s|$)")
 
 
 def signature(library: Path) -> tuple:
@@ -59,51 +61,48 @@ def signature(library: Path) -> tuple:
             pricedb._file_sig(library / pricedb.GUIDE_FILE), pricedb.revision(library))
 
 
-def _card(year: str, brand: str, number: str, player: str, guide: prices._Guide) -> dict:
-    """A card of a set as the export has it: its number, its name and what it sells for."""
-    found: dict = {}
-    dearest = None
-    for name in player.split(sets.NAMES_SEPARATOR):
-        # as a card that was read with certainty is priced: the name has to be the one that the guide has
-        found, dearest = prices.guide_lookup(
-            {"year": year, "brand": brand, "card_number": number, "player": name, "card_code": "listed"}, guide)
-        if found["price_product"]:
-            break
+def _card(set_key: tuple[str, str], number: str, player: str, guide: prices.PriceGuide) -> dict:
+    """Export only the fields the phone needs. Keep source notes private."""
     card = {"number": number, "player": player}
-    card |= {name: found[column] for name, column in PRICES.items() if found.get(column)}
-    if dearest is not None and found.get("price_dearest"):
-        card |= {"dearest": found["price_dearest"], "dearest_name": dearest["player"]}
+    quote = guide.checklist_quote(set_key, number, player)
+    if quote is None:
+        return card
+    for column, amount in quote.amounts.items():
+        card[PRICES[column]] = amount
+    if "ungraded" in card and (ask := SPORTLOTS_ASK.match(quote.entry.get("source") or "")):
+        card["ask_condition"] = ask[1]
+    if quote.dearest is not None:
+        card["dearest"] = pricedb.parse_amount(quote.dearest["price_ungraded"])
+        card["dearest_name"] = quote.dearest["player"]
     return card
 
 
 def _export(library: Path) -> dict:
     """The lists of the library's sets with their prices, as the phone keeps them (see the module's text)."""
-    checklist, lines = pricedb.all_lines(library, sync=False)
-    guide = prices._Guide(lines)
+    made_at = datetime.datetime.now()
     held: dict[tuple[str, str], dict] = {}
-    for entry in checklist:
-        key = prices._key(entry)
-        of_set = held.setdefault(key[:2], {"year": entry["year"], "brand": entry["brand"].upper(), "cards": {}})
-        of_set["cards"][key[2]] = (entry["card_number"], entry["player"])
-    listed = set(held)
-    for key, entries in guide.cards.items():   # a set without a list: the cards that the guide names
-        if all(key) and key[:2] not in listed:
-            of_set = held.setdefault(key[:2], {"year": entries[0]["year"], "brand": entries[0]["brand"].upper(),
-                                               "cards": {}})
-            of_set["cards"].setdefault(key[2], (entries[0]["card_number"],
-                                                REMARKS.sub("", entries[0]["player"]).strip()))
+    for checklist, lines in pricedb.set_lines(library, sync=False):
+        guide = prices.PriceGuide(lines)
+        if not checklist:   # a set without a list: the first variation at each number names the card
+            checklist = [entries[0] | {"player": REMARKS.sub("", entries[0]["player"]).strip()}
+                         for key, entries in guide.cards.items() if all(key)]
+        if not checklist:
+            continue
+        year, brand = checklist[0]["year"], checklist[0]["brand"].upper()
+        set_key = pricedb.card_key(checklist[0])[:2]
+        cards = [_card(set_key, entry["card_number"], entry["player"], guide)
+                 for entry in sorted(checklist, key=lambda row: sets._number_order(row["card_number"]))]
+        held[set_key] = {"year": year, "brand": brand, "twin": "", "cards": cards}
 
-    exported = []
-    for set_key, of_set in sorted(held.items()):
+    for set_key, of_set in held.items():
         brand = of_set["brand"]
         other = brand[:-len(sets.MINI_BRAND)] if brand.endswith(sets.MINI_BRAND) else brand + sets.MINI_BRAND
-        twin = other if (set_key[0], prices._key({"brand": other})[1]) in held else ""
-        cards = [_card(of_set["year"], brand, number, player, guide)
-                 for number, player in sorted(of_set["cards"].values(), key=lambda card: sets._number_order(card[0]))]
-        exported.append({"year": of_set["year"], "brand": brand, "twin": twin, "cards": cards})
+        if (set_key[0], pricedb.card_key({"brand": other})[1]) in held:
+            of_set["twin"] = other
+    exported = list(held.values())
     content = json.dumps({"format": FORMAT, "sets": exported}, sort_keys=True, separators=(",", ":"))
     return {"format": FORMAT, "version": hashlib.sha256(content.encode()).hexdigest()[:16],
-            "made_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "made_at": made_at.isoformat(timespec="seconds"),
             "cards": sum(len(of_set["cards"]) for of_set in exported), "sets": exported}
 
 

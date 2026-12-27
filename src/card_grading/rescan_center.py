@@ -17,8 +17,10 @@ from card_grading import (
     identify,
     match_evidence,
     measurement_review,
+    miscut,
+    prices,
 )
-from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
+from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 from card_grading.storage import COLUMNS as STORAGE_COLUMNS
 
@@ -117,6 +119,16 @@ def _link(row: dict, first: dict) -> None:
 
 
 def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:
+    # An opposite-edge pass may be the first view of adjacent artwork. Only
+    # a linked physical copy can inherit that evidence, never a matching code.
+    groups = same_card(rows)
+    for cid in ids:
+        scans = groups.get(cid, ())
+        if any(miscut.held(row) for row in scans):
+            status = (miscut.MARKED if any(row.get("miscut") == miscut.MARKED for row in scans)
+                      else miscut.REVIEW)
+            for row in scans:
+                prices.set_cut(row, status, app.library)
     _, result = measurement_review.measure(app, rows, ids, "Combined scans", preview=False, linked=(columns, rows))
     return result
 
@@ -319,6 +331,8 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         record = records.get(cid, {})
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
+        if miscut.held(row):
+            continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),
                         requested=True)

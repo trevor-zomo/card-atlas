@@ -1,24 +1,22 @@
 """Exercise the shipped JavaScript with synthetic events and a local request recorder."""
-import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import spark_monitor_app as monitor  # noqa: E402
 
-pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
 
-
-def test_dashboard_auto_and_manual_selection():
+def test_dashboard_auto_and_manual_selection(js_runtime):
     html = monitor.build_index_html("http://localhost")
     source = html.split("<script>", 1)[1].split("</script>", 1)[0]
-    subprocess.run(["node", "--check"], input=source, text=True, check=True)
+    # Bare Bun and 'bun --check' do not parse JavaScript from stdin like Node.
+    parse = [js_runtime, "-e", 'new (require("node:vm").Script)(require("node:fs").readFileSync(0, "utf8"))']
+    subprocess.run(parse, input=source, text=True, check=True)
+    assert subprocess.run(parse, input="const = 1", text=True, capture_output=True).returncode != 0
     functions = source[source.index("function primaryRunName"):source.index("let poolMode")]
-    subprocess.run(["node"], input=functions + """
+    subprocess.run([js_runtime, "-"], input=functions + """
 const assert = require("node:assert/strict");
 let selectedRun = "";
 const runs = {"spark2_dinov2_v5_multisource": {loss:[{wall: 10}]}, "v7-123/convnext": {loss:[{wall: 20}]}};
@@ -34,7 +32,7 @@ assert.equal(chosenRun(runs), "v7-123/dino_control");
 """, text=True, check=True)
 
 
-def test_v7_comparison_uses_best_epoch_and_leaves_missing_scores_blank():
+def test_v7_comparison_uses_best_epoch_and_leaves_missing_scores_blank(js_runtime):
     source = monitor.build_index_html("http://localhost")
     helpers = [
         source[source.index("function esc("):source.index("function el(")],
@@ -42,7 +40,7 @@ def test_v7_comparison_uses_best_epoch_and_leaves_missing_scores_blank():
         source[source.index("function lastPt("):source.index("function applyTheme(")],
         source[source.index("const v7Names ="):source.index("function gpuRow(")],
     ]
-    subprocess.run(["node"], input="\n".join(helpers) + r"""
+    subprocess.run([js_runtime, "-"], input="\n".join(helpers) + r"""
 const assert = require("node:assert/strict");
 const id = "v7-20261212-2228";
 const scores = (a, b) => [{step:1,val:a}, {step:2,val:b}];
@@ -60,10 +58,10 @@ assert.ok(!firstRow().includes("%"));
 """, text=True, check=True)
 
 
-def test_authenticated_web_requests_retry_once_after_login():
+def test_authenticated_web_requests_retry_once_after_login(js_runtime):
     source = (ROOT / "src/card_grading/app_static/js/core.js").read_text()
     api = source[source.index("async function api("):source.index("function toast(")]
-    subprocess.run(["node"], input=api + """
+    subprocess.run([js_runtime, "-"], input=api + """
 const assert = require("node:assert/strict");
 const state = {home:{source:{key:"the-original-library"}}};
 let signedIn = false, attempts = 0;
@@ -88,10 +86,10 @@ api("/api/settings", {auto:false}).then(async value => {
 """, text=True, check=True)
 
 
-def test_pricing_display_without_exact_prices():
+def test_pricing_display_without_exact_prices(js_runtime):
     source = (ROOT / "src/card_grading/app_static/js/detail.js").read_text()
     panel = source[source.index("function renderAiPanel("):source.index("function renderLadder(")]
-    subprocess.run(["node"], input=panel + """
+    subprocess.run([js_runtime, "-"], input=panel + """
 const assert = require("node:assert/strict");
 const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String, amount = Number;
 let result;

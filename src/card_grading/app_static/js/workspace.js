@@ -1,7 +1,7 @@
 // The server owns every session and decision. Local state only remembers where to look.
 function comparisonImage(card, side, region, label, turned) {
   const corner = region && region !== "detail", detail = region === "detail";
-  const code = turned ? {tl:"br", tr:"bl", bl:"tr", br:"tl"}[region] : region;
+  const code = corner && comparisonCorner(region, turned);
   const source = corner ? cornerUrl(card, side, code) : imageUrl(card, side);
   const caption = centerCardLabel(card) + " · " + side;
   const image = h("img", {alt:label + " " + side, src:corner || detail ? source : imageUrl(card, side, 780)});

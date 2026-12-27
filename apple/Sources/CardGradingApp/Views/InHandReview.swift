@@ -161,7 +161,7 @@ struct PrepareCopyRescan: View {
             } message: { copy in
                 let previous = store.preparedRescanID
                 let warning = previous.map { $0 == copy.id ? "" : " This replaces the setup for \($0)." } ?? ""
-                Text("\(copy.rescanTitle) · \(copy.id). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite long edge first.\(warning)")
+                Text("\(copy.rescanTitle) · \(copy.id). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite edge first.\(warning)")
             }
     }
 }

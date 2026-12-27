@@ -22,7 +22,7 @@ number that was misread would otherwise get the prices of another card.
 
 The catalogue gets, per card:
 
-- ``price_ungraded``, ``price_psa8``, ``price_psa9``, ``price_psa10``: prices in dollars
+- ``price_ungraded`` and ``price_psa1`` through ``price_psa10``: prices in dollars
 - ``price_product``: where the prices are from, so that a wrong match can be seen
 - ``price_note``: why a card has no prices
 - ``priced_at``: the day the guide was applied
@@ -41,14 +41,15 @@ import csv
 import datetime
 import re
 from pathlib import Path
+from typing import NamedTuple
 
-from card_grading import identity_drafts, pricedb
+from card_grading import identity_drafts, miscut, pricedb
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
-from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words
+from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
 
 PRICE_FIELDS = pricedb.PRICE_FIELDS
 # the graded prices, the highest grade first
-GRADED_FIELDS = {10: "price_psa10", 9: "price_psa9", 8: "price_psa8", 7: "price_psa7", 6: "price_psa6"}
+GRADED_FIELDS = pricedb.GRADED_FIELDS
 # ``price_dearest``: what the dearest variation of the card sells for ungraded, when the card has variations
 PRICE_COLUMNS = pricedb.PRICE_COLUMNS
 
@@ -95,20 +96,21 @@ def load_guide(library: Path) -> list[dict]:
                     csv.DictWriter(f, fieldnames=GUIDE_COLUMNS).writeheader()
                 temporary.replace(path)
     try:
-        # "utf-8-sig": a spreadsheet may save the guide with a mark before its first column's name
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            reader.fieldnames = [(name or "").strip() for name in reader.fieldnames or []]
-            missing = [column for column in GUIDE_KEY_COLUMNS if column not in reader.fieldnames]
-            if missing:   # every card would be taken for a card of a set that the guide does not cover
-                raise PriceError(f"{path} has no column {', '.join(missing)}: its first line has to be "
-                                 f"{','.join(GUIDE_COLUMNS)}")
-            return [{column: (row.get(column) or "").strip() for column in GUIDE_COLUMNS} for row in reader]
-    except UnicodeDecodeError as error:
-        raise PriceError(f"{path} cannot be read ({error}): save it as CSV in UTF-8") from error
+        return list(pricedb.guide_rows(path))
+    except pricedb.PriceDbError as error:
+        raise PriceError(str(error)) from error
 
 
-class _Guide:
+class GuideQuote(NamedTuple):
+    """Only known prices for one matched printing, before catalogue-specific annotations."""
+
+    entry: dict
+    amounts: dict[str, str]
+    dearest: dict | None
+    omitted: str
+
+
+class PriceGuide:
     """A price guide, with its cards by their key and the sets (year and maker) that it covers."""
 
     def __init__(self, entries: list[dict]):
@@ -117,6 +119,16 @@ class _Guide:
             self.cards.setdefault(_key(entry), []).append(entry)
         self.sets = {key[:2] for key in self.cards}
         self._multiples: dict[tuple[str, str], float | None] = {}
+
+    def checklist_quote(self, set_key: tuple[str, str], number: str, player: str) -> GuideQuote | None:
+        """Use the first printed name with a price-guide match, as for a confirmed identity."""
+        key = (*set_key, pricedb.number_key(*set_key, number))
+        listed = self.cards.get(key)
+        if listed:
+            for name in player.split(pricedb.NAMES_SEPARATOR):
+                if matches := _named(listed, name):
+                    return _quote(self, set_key, matches)
+        return None
 
     def grade9_multiple(self, set_key: tuple[str, str]) -> float | None:
         """What a card of a set usually sells for in grade 9, as a multiple of ungraded (as the database has it)."""
@@ -138,6 +150,8 @@ def _same_player(card: str, listed: str) -> bool:
     entry may name a variation or several players: the surname of the one has to be among the
     words of the other. An empty name says nothing.
     """
+    if card == listed:
+        return True
     ours, theirs = _words(card), _words(listed)
     if not ours or not theirs or _nearly_equal("".join(ours), "".join(theirs)):
         return True
@@ -153,73 +167,109 @@ def _cheapest(listed: list[dict]) -> dict:
 
     They are compared in the highest grade that all of them have a price for.
     """
+    if len(listed) == 1:
+        return listed[0]
     for column in (*GRADED_FIELDS.values(), "price_ungraded"):
         if all(_amount(entry.get(column) or "") for entry in listed):
             return min(listed, key=lambda entry: float(_amount(entry.get(column) or "")))
-    return min(listed, key=lambda entry: max([float(_amount(entry.get(column) or "") or 0) for column in PRICE_FIELDS]))
+    return min(listed, key=lambda entry: max(float(_amount(entry.get(column) or "") or 0) for column in PRICE_FIELDS))
 
 
-def guide_prices(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) -> dict:
+def _named(listed: list[dict], player: str) -> list[dict]:
+    if len(listed) == 1 and player == listed[0]["player"]:
+        return listed
+    return [entry for entry in listed if _same_player(player, entry["player"])]
+
+
+def _match_printing(row: dict, listed: list[dict]) -> tuple[list[dict], str]:
+    """Return eligible variations and any identity warning for this card number."""
+    if printed := paired_name(row):
+        # A different sport can have the same number and surname. Trust two agreeing faces.
+        matches = [entry for entry in listed
+                   if _words(entry["player"].partition("(")[0].partition("[")[0]) == printed]
+        if not matches:
+            return [], "The guide lists a different player at this number. Check the sport and set before pricing."
+        return matches, ""
+    if not row.get("card_code"):
+        return listed, NOTE_BY_NUMBER
+    if matches := _named(listed, row.get("player") or ""):
+        return matches, ""
+    others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
+    return [], (f"the price guide has {others} as #{listed[0]['card_number']} of this set, not {row.get('player')}: "
+                "the card number or the name was misread, so no prices were filled in")
+
+
+def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], listed: list[dict]) -> GuideQuote:
+    """Use one printing and the same outlier rule for the catalogue and the phone."""
+    entry = _cheapest(listed)
+    amounts = {column: amount for column in PRICE_FIELDS
+               if (value := entry.get(column)) and (amount := _amount(value))}
+    dearest = None
+    if len(listed) > 1:
+        other = max(listed, key=lambda row: _price(row, "price_ungraded"))
+        if _price(other, "price_ungraded") > _price(entry, "price_ungraded"):
+            dearest = other
+
+    omitted = ""
+    if "price_psa9" in amounts and "price_ungraded" in amounts:
+        ungraded, grade9 = _price(amounts, "price_ungraded"), _price(amounts, "price_psa9")
+        usual = guide.grade9_multiple(set_key) if ungraded > 0 and grade9 > 0 else None
+        if usual and grade9 / ungraded > pricedb.MAX_GRADE9_FACTOR * usual:
+            omitted = (f"the guide's grade 9 price of ${grade9:,.2f} is left out"
+                       + (f", and its PSA 10 price of ${_price(amounts, 'price_psa10'):,.2f} with it"
+                          if "price_psa10" in amounts else "")
+                       + f": it is {grade9 / ungraded:,.0f} times the ungraded price (${ungraded:,.2f}), where a card "
+                         f"of this set sells for {usual:,.0f} times in the middle")
+            del amounts["price_psa9"]
+            amounts.pop("price_psa10", None)
+    return GuideQuote(entry, amounts, dearest, omitted)
+
+
+def guide_prices(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide) -> dict:
     """The price columns of a card, from a price guide."""
     return guide_lookup(row, guide)[0]
 
 
-def guide_lookup(row: dict, guide: list[dict] | _Guide | pricedb.SqliteGuide) -> tuple[dict, dict | None]:
+def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide, *,
+                 priced_at: str | None = None, include_source: bool = False) -> tuple[dict, dict | None]:
     """The price columns of a card from a price guide, and the guide's line of its dearest variation.
 
     The line is ``None`` unless the card has variations of which one sells for more ungraded than
-    the one whose prices are taken (see ``price_dearest``): it says which variation that is.
+    the one whose prices are taken (see ``price_dearest``): it says which variation that is. Callers
+    may also request the source of the chosen price without parsing the display description.
     """
-    guide = guide if isinstance(guide, (_Guide, pricedb.SqliteGuide)) else _Guide(guide)
-    result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": datetime.date.today().isoformat()}
+    result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": priced_at or datetime.date.today().isoformat()}
+    if miscut.held(row):
+        return result | {"price_note": miscut.PRICE_NOTE}, None
+    guide = guide if isinstance(guide, (PriceGuide, pricedb.SqliteGuide)) else PriceGuide(guide)
     key = _key(row)
     listed = guide.cards.get(key, [])
     if not listed:
         return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}, None
 
-    # a card without a code was not read with certainty: its name is not held against the guide's
-    certain = bool(row.get("card_code"))
-    if certain:
-        named = [entry for entry in listed if _same_player(row.get("player") or "", entry["player"])]
-        if not named:
-            others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
-            return result | {"price_note": f"the price guide has {others} as #{listed[0]['card_number']} of this "
-                                           f"set, not {row.get('player')}: the card number or the name was "
-                                           "misread, so no prices were filled in"}, None
-        listed = named
+    listed, identity_note = _match_printing(row, listed)
+    if not listed:
+        return result | {"price_note": identity_note}, None
 
-    # a card number that is listed more than once has variations that a scan is not told apart by:
-    # the one that sells for the least is taken
-    entry = _cheapest(listed)
-    result |= {column: _amount(entry.get(column) or "") for column in PRICE_FIELDS}
+    entry, amounts, dearest, omitted = _quote(guide, key[:2], listed)
+    result.update(amounts)
+    if include_source:
+        result["source"] = entry["source"]
     source = ", ".join(part for part in (entry["source"], entry["as_of"]) if part)
     result["price_product"] = f"price guide: {entry['player'] or row.get('player', '')} #{entry['card_number']}" + (
         f" ({source})" if source else "")
     notes = []
-    dearest = None
     if len(listed) > 1:
         notes.append(f"{len(listed)} variations of this card are listed: the prices are of the cheapest")
-        dearest = max(listed, key=lambda other: _price(other, "price_ungraded"))
-        if _price(dearest, "price_ungraded") > _price(entry, "price_ungraded"):
+        if dearest is not None:
             result["price_dearest"] = _amount(dearest["price_ungraded"])
             notes.append(f"the dearest is {dearest['player']}, ${result['price_dearest']} ungraded")
-        else:
-            dearest = None
-    elif not any(result[column] for column in PRICE_FIELDS):
+    elif not amounts:
         notes.append(NOTE_NO_PRICES)
-    if not certain:
-        notes.append(NOTE_BY_NUMBER)
-    # A grade 9 price far beyond what a 9 sells for in this set is one freak sale, not what the card is worth:
-    # it is not applied (see ``pricedb.MAX_GRADE9_FACTOR``). The guide keeps its line, and the note the figures
-    ungraded, grade9 = _price(result, "price_ungraded"), _price(result, "price_psa9")
-    usual = guide.grade9_multiple(key[:2]) if ungraded > 0 and grade9 > 0 else None
-    if usual and grade9 / ungraded > pricedb.MAX_GRADE9_FACTOR * usual:
-        notes.append(f"the guide's grade 9 price of ${grade9:,.2f} is left out"
-                     + (f", and its PSA 10 price of ${_price(result, 'price_psa10'):,.2f} with it"
-                        if result["price_psa10"] else "")
-                     + f": it is {grade9 / ungraded:,.0f} times the ungraded price (${ungraded:,.2f}), where a card "
-                       f"of this set sells for {usual:,.0f} times in the middle")
-        result["price_psa9"] = result["price_psa10"] = ""
+    if identity_note:
+        notes.append(identity_note)
+    if omitted:
+        notes.append(omitted)
     result["price_note"] = "; ".join(notes)
     return result, dearest
 
@@ -233,20 +283,41 @@ def forget_prices(row: dict) -> None:
         row.update(dict.fromkeys(PRICE_COLUMNS, ""))
 
 
+def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = True) -> None:
+    """Change one copy’s cut review without losing the owner’s grade or prices."""
+    was_held = miscut.held(row)
+    row["miscut"] = status
+    if was_held != miscut.held(row):
+        row[SCAN_GRADE_COLUMN] = str(scan_grade(row) or "")
+        forget_prices(row)
+        if refresh_prices:
+            price_row(row, library)
+
+
 def _price(row: dict, column: str) -> float:
+    if column != "value" and miscut.held(row) and row.get("price_product") != BY_HAND:
+        return 0
     return float(_amount(row.get(column) or "") or 0)
+
+
+def display_grades(row: dict) -> list[int]:
+    """Keep the usual 6–10 ladder compact. Include lower quotes and the collector's or AI's exact grade."""
+    selected = {own_grade(row), ai_grade(row)}
+    return [g for g in reversed(GRADED_FIELDS) if g >= 6 or g in selected or _price(row, GRADED_FIELDS[g]) > 0]
 
 
 def best_grade(row: dict) -> tuple[int, float] | None:
     """The highest grade that a card (or an entry of the guide) has a price for, and that price."""
     for grade, column in GRADED_FIELDS.items():
-        if _price(row, column) > 0:
-            return grade, _price(row, column)
+        if (amount := _price(row, column)) > 0:
+            return grade, amount
     return None
 
 
 def centring_grade(row: dict) -> int | None:
     """The highest grade that the centring of a card's front allows; ``None`` when it was not measured."""
+    if miscut.held(row):
+        return None
     try:
         worst = float(row.get("centering_worst") or "")
     except (TypeError, ValueError, OverflowError):
@@ -272,6 +343,8 @@ def condition_grade(row: dict) -> int | None:
 
     See ``condition.assess``. ``None`` when they were not looked at.
     """
+    if miscut.held(row):
+        return None
     grade = str(row.get("condition_grade") or "").strip()
     return int(grade) if grade.isdecimal() and len(grade) <= 2 and 1 <= int(grade) <= 10 else None
 
@@ -303,6 +376,8 @@ def own_grade(row: dict) -> int | None:
 
 def ai_grade(row: dict) -> int | None:
     """The AI grader's most likely PSA grade (1 to 10); ``None`` when not graded."""
+    if miscut.held(row):
+        return None
     text = str(row.get("ai_grade") or "").strip()
     if text.isdigit():
         value = int(text)
@@ -335,13 +410,13 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     set yet, falls back to the scan ceiling (PSA 9 at most, or 8 before 1980, capped by what was
     measured on its scans). Returns ``None`` when the guide has no price at or below that grade.
     """
-    explicit = own_grade(row)
-    if explicit is None:
-        explicit = ai_grade(row)
+    if miscut.held(row):
+        return None
+    explicit = own_grade(row) or ai_grade(row)
     reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
     for grade, column in GRADED_FIELDS.items():
-        if grade <= reachable and _price(row, column) > 0:
-            return grade, _price(row, column)
+        if grade <= reachable and (amount := _price(row, column)) > 0:
+            return grade, amount
     return None
 
 
@@ -352,95 +427,109 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     when priced. Without one, it is the lowest priced grade above ``max_judged_grade`` that the
     scan ceiling still allows. ``None`` when there is none.
     """
-    explicit = own_grade(row)
-    if explicit is None:
-        explicit = ai_grade(row)
+    if miscut.held(row):
+        return None
+    explicit = own_grade(row) or ai_grade(row)
     if explicit is not None:
         next_grade = explicit + 1
         column = GRADED_FIELDS.get(next_grade)
-        if column and _price(row, column) > 0:
-            return next_grade, _price(row, column)
+        if column and (amount := _price(row, column)) > 0:
+            return next_grade, amount
         return None
-    allowed = ruled_out_above(row)
-    for grade in sorted(GRADED_FIELDS):
-        if max_judged_grade(row) < grade <= allowed and _price(row, GRADED_FIELDS[grade]) > 0:
-            return grade, _price(row, GRADED_FIELDS[grade])
+    highest, allowed = max_judged_grade(row), ruled_out_above(row)
+    for grade in range(highest + 1, allowed + 1):
+        if (amount := _price(row, GRADED_FIELDS[grade])) > 0:
+            return grade, amount
     return None
 
 
+def _gain(quote: tuple[int, float] | None, raw: float, fee: float) -> float | None:
+    return None if quote is None else round(quote[1] - raw - fee, 2)
+
+
+class GradingOutlook:
+    """Share the same prices and gains across one card view. Discard after any edit.
+
+    These estimates support the collection's price ladder and set-aside alerts.
+    The exact-grade comparison in card_review never falls back to a lower grade.
+    """
+
+    def __init__(self, row: dict, fee: float):
+        self.row = row
+        self.fee = fee
+        self.raw = _price(row, "price_ungraded")
+        self.worth = raw_worth(row)
+        self.judged = judged_grade(row)
+        self.shot = long_shot(row)
+        self.gain = _gain(self.judged, self.raw, fee)
+        self.long_gain = _gain(self.shot, self.raw, fee)
+
+    def note(self) -> str:
+        """Explain a missing estimate when a card has prices."""
+        row = self.row
+        if miscut.held(row):
+            return miscut.PRICE_NOTE
+        if self.judged is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
+            return ""
+        if best_grade(row) is None:
+            return "the guide has only an ungraded price for this card"
+        if (own := own_grade(row)) is not None:
+            return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
+        if (ai := ai_grade(row)) is not None:
+            return f"the AI grade is PSA {ai}, and the guide has no price for that grade or a lower one"
+        highest, allowed = max_judged_grade(row), ruled_out_above(row)
+        if allowed < highest and any(_price(row, GRADED_FIELDS[g]) > 0 for g in range(1, highest + 1)):
+            return f"its scans allow a PSA {allowed} at most, and the guide has no price for that grade or a lower one"
+        if highest == MAX_JUDGED_GRADE_OLDER:
+            return f"the guide has no PSA {highest} price, the grade a card of before {OLDER_BEFORE_YEAR} is judged by"
+        return f"the guide has no PSA {highest} price, the highest grade that a card is judged by"
+
+    def set_aside(self, min_gain: float, keep_value: float) -> list[str]:
+        """Explain the reasons to separate this copy from the rest of its box."""
+        row = self.row
+        reasons = []
+        if miscut.held(row):
+            reasons.append("possible miscut, check both faces" if row["miscut"] == miscut.REVIEW
+                           else "marked as a miscut")
+        worth = self.worth
+        if worth >= keep_value > 0:
+            reasons.append(f"sells for about ${worth:,.0f} as it is")
+        gain = self.gain
+        if self.judged and gain is not None and gain >= min_gain:
+            graded = primary_grade(row) is not None
+            reasons.append(("could be " if not graded else "")
+                           + f"worth grading: about ${gain:,.0f} after the fee as a PSA {self.judged[0]}"
+                           + (", but its scan says nothing of its condition" if not graded else ""))
+        dearest = _price(row, "price_dearest")
+        if dearest >= keep_value > 0 and dearest > worth:
+            reasons.append(f"a variation of this card sells for ${dearest:,.0f}: see which one it is")
+        alerts = [part for part in (row.get("alert") or "").split("; ") if part]
+        named = [part for part in alerts if part != STARTER_REASON]
+        if named:
+            reasons.append("on the watchlist: " + "; ".join(named))
+        elif alerts and not row.get("price_product"):
+            reasons.append("a well-known player, and the price guide has no price for this card")
+        return reasons
+
+
 def grading_gain(row: dict, fee: float) -> float | None:
-    """What grading a card earns when it comes back in the grade that it is judged by (see ``judged_grade``).
-
-    That is its price in that grade, less the ungraded price and the fee. ``None`` when the card
-    has no price for such a grade. A card without an ungraded price counts as worth nothing
-    ungraded, so its gain is too high by what it sells for as it is.
-    """
-    judged = judged_grade(row)
-    return None if judged is None else round(judged[1] - _price(row, "price_ungraded") - fee, 2)
-
-
-def grading_note(row: dict) -> str:
-    """Why nothing is said of what grading a card earns, although the card has prices. Empty otherwise.
-
-    That is a card without a price in the grade that it is judged by, nor in a lower one (see
-    ``judged_grade``): the guide gives a card of before 1980 a grade 9 price only, say.
-    """
-    if judged_grade(row) is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
-        return ""
-    if best_grade(row) is None:
-        return "the guide has only an ungraded price for this card"
-    if (own := own_grade(row)) is not None:
-        return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
-    if (ai := ai_grade(row)) is not None:
-        return f"the AI grade is PSA {ai}, and the guide has no price for that grade or a lower one"
-    highest, allowed = max_judged_grade(row), ruled_out_above(row)
-    if allowed < highest and any(_price(row, GRADED_FIELDS[grade]) > 0 for grade in GRADED_FIELDS if grade <= highest):
-        return f"its scans allow a PSA {allowed} at most, and the guide has no price for that grade or a lower one"
-    if highest == MAX_JUDGED_GRADE_OLDER:
-        return f"the guide has no PSA {highest} price, the grade a card of before {OLDER_BEFORE_YEAR} is judged by"
-    return f"the guide has no PSA {highest} price, the highest grade that a card is judged by"
+    """Estimated gain at the judged grade. A missing raw quote counts as zero here."""
+    return _gain(judged_grade(row), _price(row, "price_ungraded"), fee)
 
 
 def long_shot_gain(row: dict, fee: float) -> float | None:
-    """What grading a card earns if it comes back in a higher grade than it is judged by (see ``long_shot``).
+    """What grading could earn at the higher grade returned by long_shot."""
+    return _gain(long_shot(row), _price(row, "price_ungraded"), fee)
 
-    ``None`` when it has no price for such a grade or its centring rules it out. The centring of
-    the front is all that a scan says about such a grade: a card that is centred well enough may
-    reach it, and few do.
-    """
-    shot = long_shot(row)
-    return None if shot is None else round(shot[1] - _price(row, "price_ungraded") - fee, 2)
+
+def grading_note(row: dict) -> str:
+    """Explain why a price is missing at or below the judged grade."""
+    return GradingOutlook(row, fee=0).note()
 
 
 def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep_value: float = 5.0) -> list[str]:
-    """Why a card is one to keep apart from the commons of its box; empty when it is not.
-
-    - it sells for ``keep_value`` or more as it is (what you gave as its value goes before the guide's price)
-    - grading it would earn ``min_gain`` or more in a grade that it can reach (see ``grading_gain``)
-    - a variation of it sells for ``keep_value`` or more: a scan does not tell which variation it is
-    - a rule of the watchlist names it; or it is of a well-known player, and nothing is known of its price
-
-    What a card would earn as a PSA 10 is no reason: that is a long shot for any card.
-    """
-    reasons = []
-    worth = raw_worth(row)
-    if worth >= keep_value > 0:
-        reasons.append(f"sells for about ${worth:,.0f} as it is")
-    gain = grading_gain(row, fee)
-    if gain is not None and gain >= min_gain:
-        graded = primary_grade(row) is not None
-        reasons.append(("could be " if not graded else "")
-                       + f"worth grading: about ${gain:,.0f} after the fee as a PSA {judged_grade(row)[0]}"
-                       + (", but its scan says nothing of its condition" if not graded else ""))
-    if _price(row, "price_dearest") >= keep_value > 0 and _price(row, "price_dearest") > worth:
-        reasons.append(f"a variation of this card sells for ${_price(row, 'price_dearest'):,.0f}: see which one it is")
-    alerts = [part for part in (row.get("alert") or "").split("; ") if part]
-    named = [part for part in alerts if part != STARTER_REASON]
-    if named:
-        reasons.append("on the watchlist: " + "; ".join(named))
-    elif alerts and not row.get("price_product"):
-        reasons.append("a well-known player, and the price guide has no price for this card")
-    return reasons
+    """Use the current value, judged gain, variations and watchlist. A long shot alone never qualifies."""
+    return GradingOutlook(row, fee).set_aside(min_gain, keep_value)
 
 
 def price_row(row: dict, library: Path, redo: bool = False) -> bool:
@@ -448,11 +537,13 @@ def price_row(row: dict, library: Path, redo: bool = False) -> bool:
 
     Leaves hand-entered prices alone unless ``redo`` is set. Returns whether ``row`` changed.
     """
-    if row.get("price_product") == BY_HAND and not redo:
+    if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
         return False
     key = _key(row)
     before = {col: row.get(col, "") for col in PRICE_COLUMNS}
-    if not all(key):
+    if miscut.held(row):
+        row.update(guide_prices(row, []))
+    elif not all(key):
         forget_prices(row)
     elif (library / GUIDE_FILE).is_file() or (library / pricedb.DB_FILE).is_file():
         try:
@@ -493,9 +584,12 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
             # A previous, disputed number can still be a valid key for a different player.
             if (batch is not None and row.get("batch") != batch) or row.get("card_id") in held:
                 continue
-            if row.get("price_product") == BY_HAND and not redo:
+            if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
                 continue
             key = _key(row)
+            if miscut.held(row):
+                row.update(guide_prices(row, []))
+                continue
             if not all(key):
                 if any(row.get(column) for column in PRICE_COLUMNS):
                     forget_prices(row)
@@ -506,9 +600,7 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
             if result["price_product"]:
                 if key not in found:
                     say(f"{row.get('card_code') or ' '.join(key)}: " + " / ".join(
-                        f"{name} ${result[column]}" for name, column in zip(
-                            ("ungraded", "PSA 6", "PSA 7", "PSA 8", "PSA 9", "PSA 10"),
-                            PRICE_FIELDS, strict=True) if result[column]))
+                        f"{pricedb.PRICE_LABELS[col]} ${result[col]}" for col in PRICE_FIELDS if result[col]))
                 found.add(key)
             elif result["price_note"] == NOTE_NO_GUIDE:
                 uncovered.add(f"{row.get('year')} {(row.get('brand') or '').title()}")

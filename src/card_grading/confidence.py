@@ -6,7 +6,7 @@ import json
 from itertools import product
 from math import prod
 
-from card_grading import centering, condition, grade_explanation, prices
+from card_grading import centering, condition, grade_explanation, miscut, prices
 
 # A single duplex scan has at most four plausible feed edges per face. Avoid exponential
 # work for repeated scans. Never label an incomplete search stable.
@@ -84,6 +84,15 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     predicted = prices.ai_grade(row)
     ceiling = prices.scan_grade(row)
     front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
+    if miscut.held(row):
+        advice = "Inspect the physical edges and look for part of another design on both faces."
+        basis, factors = grade_explanation.limits(row, front, back, ceiling, dpi)
+        return {"level": "unrated", "prediction": None, "ceiling": None, "within_one": None,
+                "limiter": basis, "warnings": [], "action": "inspect", "advice": advice,
+                "edge_status": "pending", "edge_ceilings": [], "conflict": False,
+                "front_corners": front, "back_corners": back, "dpi": dpi or None,
+                "explanation": {"basis": basis, "support": "Cut review", "factors": factors,
+                                "outlook": "A scan alone cannot establish whether a cut is original."}}
     edge, options = _edge_results(row.get(EDGE_COLUMN), ceiling)
     within = None
     if predicted is not None and probabilities:
@@ -131,7 +140,7 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
         action, advice = (("measure", "Measure both saved images to check the back.") if row.get("back_file")
                           else ("rescan", "Add a scan of the back so its wear can be checked."))
     elif scarce or (ceiling is None and front < 4):
-        action, advice = "rescan", "Scan both sides again at 600 dpi with the opposite long edge first."
+        action, advice = "rescan", "Scan both sides again at 600 dpi with the opposite edge first."
     elif front < 4 or back < 4 or dpi < condition.FINE_DPI:
         action, advice = "optional", "A 600 dpi scan with all edges visible could clarify wear."
     else:

@@ -115,3 +115,26 @@ def test_card_size_prefers_closest_fit_and_preserves_dpi(tmp_path):
     assert (saved, skipped) == (1, 0)
     with Image.open(out / "page_01.jpg") as card:
         assert round(card.info["dpi"][0]) == 300
+
+
+@pytest.mark.parametrize("angle", [-5, 5])
+def test_two_adjacent_margins_share_the_space_at_a_tilted_tip(angle):
+    import numpy as np
+
+    points = scans.ordered_corners(((300, 200), (350, 250), angle))
+    points[:, 1] -= points[:, 1].min() - 4.1
+    expanded = scans._with_margin(points, 600, 500, 6)
+    assert 0 <= expanded[:, 1].min() < 1
+    assert expanded[:, 1].max() > points[:, 1].max() + 5
+    assert np.linalg.norm(expanded[1] - expanded[0]) == pytest.approx(362, abs=0.01)
+
+
+@pytest.mark.parametrize("angle", [-1.6, 1.6])
+def test_clipped_tips_still_allow_real_backing_along_both_sides(angle):
+    import numpy as np
+
+    points = scans.ordered_corners(((1300, 762), (2120, 1520), angle))
+    assert points[:, 1].min() < 0 and points[:, 1].max() > 1524
+    expanded = scans._with_margin(points, 2600, 1525, 12)
+    assert np.allclose(expanded[:, 1], points[:, 1])
+    assert np.allclose(expanded[:, 0] - points[:, 0], [-12, 12, 12, -12], atol=.01)

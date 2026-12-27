@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from card_grading import condition, prices
+from card_grading import condition, miscut, prices
 
 
 def _split(row):
@@ -23,11 +23,10 @@ def _centering(row, cap):
     return f"The widest split is {split}. Grade {cap + 1} needs {threshold}/{100 - threshold} or closer to even."
 
 
-def _condition(row, cap, front, back, dpi, calibrated):
+def _condition(first, cap, front, back, dpi, calibrated):
     """Use the highest-priority saved finding. Raw wear alone cannot reconstruct
     a cap because assess_looks considers the other corners and missing edges too.
     """
-    first = (row.get("condition_note") or "").split(";")[0]
     side = "back" if first.startswith("back ") else "front"
     if cap is None:
         if front == 0:
@@ -58,15 +57,30 @@ def _condition(row, cap, front, back, dpi, calibrated):
 
 def limits(row, front, back, ceiling, dpi):
     """Explain the same minimum used by prices.scan_grade, including ties and partial evidence."""
+    if miscut.held(row):
+        return "A split design can make standard centering and grade estimates misleading.", [
+            {"name": "Front centering", "limit": None, "binding": False, "area": "centering", "side": "front",
+             "detail": "The visible border may include part of a neighboring card."},
+            {"name": "Condition", "limit": None, "binding": False, "area": "edges", "side": "",
+             "detail": "Check the physical edges before interpreting missing print as wear."},
+        ]
     center, shape = prices.centring_grade(row), prices.condition_grade(row)
     calibrated = dpi > 0 and row.get("capture_source") != "photo"
-    why, area, side = _condition(row, shape, front, back, dpi, calibrated)
+    first = (row.get("condition_note") or "").split(";")[0]
+    why, area, side = _condition(first, shape, front, back, dpi, calibrated)
     detail = why if shape is None or shape == 10 else why[0].upper() + why[1:] + "."
     factors = [
         {"name": "Front centering", "limit": center, "detail": _centering(row, center),
          "area": "centering", "side": "front"},
         {"name": "Condition", "limit": shape, "detail": detail, "area": area, "side": side},
     ]
+    # Only link a specific tip named by the saved assessment. A merged
+    # result and the open scan can have different worst or missing corners.
+    if area == "corners" and side:
+        for name in condition.CORNERS:
+            if first.startswith(f"{side} {name} corner "):
+                factors[1]["corner"] = "".join(word[0] for word in name.split("-"))
+                break
     for factor in factors:
         factor["binding"] = ceiling is not None and ceiling < 10 and factor["limit"] == ceiling
     if not row.get("front_file") and ceiling is None:
@@ -183,4 +197,4 @@ def require_pair(view):
                   advice="Compare both scans with the physical card before relying on these measurements.")
     review["explanation"].update(support="The images may show different cards. Treat this result as provisional.",
                                  outlook="Verify the pair first. Replacing just the incorrect side may be enough.")
-    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"])
+    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None)
