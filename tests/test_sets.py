@@ -695,3 +695,100 @@ def test_a_number_that_was_misread_by_a_digit_does_not_make_a_card_one_that_show
     assert checked("258", "ROD CAREW")["player"] == "1980 LEADERS: DON BAYLOR / ROD CAREW"
     assert checked("123", "MICKEY LOLICH")["player"] == "CHECKLIST 133-263"         # the first of its lines
     assert checked("123", "MICKEY LOLICH", player_position="Pitcher")["card_code"] == ""   # his own card
+
+
+BASEBALL = {"2": "DOCK ELLIS", "5": "THURMAN MUNSON", "10": "CLAUDE OSTEEN", "82": "CASEY COX", "588": "TOM BRADLEY",
+            "464": "AURELIO RODRIQUEZ", "117": "TED SIMMONS", "177": "CHRIS SPEIER"}
+FOOTBALL = {"1": "LEN DAWSON", "25": "JAN STENERUD", "59": "ALAN PAGE", "70": "BART STARR", "180": "GALE SAYERS"}
+MINIS = {"1": "HANK AARON", "20": "THURMAN MUNSON", "29": "DAVE PARKER", "223": "ROBIN YOUNT", "228": "GEORGE BRETT"}
+
+
+@pytest.fixture
+def lists(tmp_path):
+    """Sets of one maker, of which a year, a number or a name is easily taken for that of another card."""
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+
+    def numbered(cards):
+        return [f"{name} #{number}" for number, name in cards.items()]
+
+    for year, maker, names in (
+            ("1971", "Topps", [*numbered(BASEBALL), "Ed Spiezio #6", "Checklist 133-263 #167", "Carl Taylor #353a"]),
+            ("1971", "Topps Football", ["Joe Namath #250"]), ("1970", "Topps", ["Grant Jackson #6"]),
+            ("1970", "Topps Football", [*numbered(FOOTBALL), "Bobby Bell #205"]),
+            ("1975", "Topps Mini", [*numbered(MINIS), "1955 MVP's #193", "1958 MVP's #196", "Pete Rose #320"]),
+            ("1982", "Topps", ["Steve Carlton #6"])):
+        sets.add_set(library, year, maker, [name + "|1.00||" for name in names])
+    return sets.load_checklist(library)
+
+
+def both_faces(year, maker, number, name, **more):
+    """A card of which it is kept what each side said (a second look, or read on the phone): the same player."""
+    return card(number, name, year=year, brand=maker, card_code=identify.card_code(year, maker, number, name),
+                read_front=name, read_back=name, read_number=number) | more
+
+
+def test_a_card_that_both_faces_name_alike_is_that_players_own_card_when_little_was_misread(lists):
+    def checked(*read, **more):
+        row = both_faces(*read, **more)
+        now = row | sets.check_identity(row, lists)
+        assert sets.check_identity(now, lists).items() <= now.items()          # and the same the next time
+        return now["card_code"], now["identify_note"]
+
+    # older cards name the maker by its initials and print no year, and the lists may spell a name otherwise
+    for year, maker in (("1971", "TCG"), ("1971", "TCG PRTD IN USA"), ("1970", "TCG PRTD IN USA")):
+        assert checked(year, maker, "117", "TED SIMMONS") == ("1971-TOPPS-117-SIMMONS", "")
+    assert checked("1971", "TOPPS", "464", "AURELIO RODRIGUEZ") == ("1971-TOPPS-464-RODRIQUEZ", "")
+    # few sets have minis: the size of a card says more than its year
+    assert checked("1970", "TOPPS", "320", "PETE ROSE", card_size="mini") == ("1975-TOPPSMINI-320-ROSE", "")
+    # a number that is one digit off gives no code, whoever has it ...
+    for number, has in (("177", "CHRIS SPEIER"), ("167", "CHECKLIST 133-263"), ("118", "nobody")):
+        assert checked("1971", "TOPPS", number, "TED SIMMONS", identify_note="no team could be read") == ("", (
+            f"the set has {has} as #{number} and TED SIMMONS as #117: the number or the name was misread"
+            "; no team could be read"))
+    # ... and neither does a year that is easily taken for another one
+    assert checked("1970", "TOPPS", "6", "ED SPIEZIO") == ("", (
+        "the set has GRANT JACKSON as #6, and ED SPIEZIO is #6 of 1971 TOPPS: the year may have been misread"))
+    assert checked("1972", "TOPPS", "6", "ED SPIEZIO") == ("", (
+        "there is no list of 1972 TOPPS, and ED SPIEZIO is #6 of 1971 TOPPS: the year may have been misread"))
+    # (two cards of a set may be called alike but for a letter)
+    assert checked("1975", "TOPPS MINI", "193", "1958 MVP'S", card_size="mini")[0] == ""
+
+
+def test_a_card_that_both_faces_name_alike_keeps_what_was_read_when_the_lists_do_not_know_it(lists):
+    note = "Both faces agree on the player. Check the sport and set against the printed number."
+    # of another sport, or by a maker that no list names: not the card that a list has under that number or name.
+    # (A letter behind a number tells the cards apart that share it. No digit was misread)
+    for read in (("1971", "TOPPS", "6", "LEN DAWSON"), ("1971", "TOPPS", "167", "LEN DAWSON"),
+                 ("1971", "KELLOGGS", "117", "TED SIMMONS"), ("1971", "TOPPS", "353", "CARL TAYLOR")):
+        assert sets.check_identity(both_faces(*read), lists) == {"identify_note": note}
+    # of a set that the lists lack: nothing speaks against it
+    for maker in ("TOPPS", "TCG"):
+        assert sets.check_identity(both_faces("1969", maker, "5", "MICKEY MANTLE"), lists) == {}
+    named = sets.check_identity(both_faces("1971", "TOPPS", "250", "JOE NAMATH"), lists)
+    assert named["card_code"] == "1971-TOPPSFOOTBALL-250-NAMATH"
+
+
+def test_a_stack_tells_the_year_of_a_card_that_both_faces_name_alike_and_nothing_else(lists):
+    def with_stack(year, maker, cards, *strays, **more):
+        """The code and the note of cards that went through the scanner with a stack of one set."""
+        rows = [both_faces(*read, **more) | extra for *read, extra in (
+            *((year, maker, number, name, {}) for number, name in cards.items()), *strays)]
+        for place, row in enumerate(rows):
+            row.update(card_id=f"box03-{place:04d}", batch="box03")
+        sets.check_rows(rows, lists)
+        return [(row["card_code"], row["identify_note"]) for row in rows[len(cards):]]
+
+    # one year off, one that no list is of, and one that is no more like that of the stack than any other
+    assert with_stack("1971", "TOPPS", BASEBALL, *(
+        (year, "TOPPS", "6", "ED SPIEZIO", {}) for year in ("1970", "1972", "1982"))) == [
+            ("1971-TOPPS-6-SPIEZIO", "")] * 3
+    assert with_stack("1970", "TOPPS FOOTBALL", FOOTBALL, ("1971", "TOPPS", "205", "BOBBY BELL", {})) == [
+        ("1970-TOPPSFOOTBALL-205-BELL", "")]
+    # a football player, and a card by another maker that printed the numbers and names of the same set
+    strays = with_stack("1971", "TOPPS", BASEBALL, ("1971", "TOPPS", "82", "LEN DAWSON", {}),
+                        ("1971", "O-PEE-CHEE", "117", "TED SIMMONS", {}))
+    assert [code for code, _ in strays] == ["1971-TOPPS-82-DAWSON", "1971-OPEECHEE-117-SIMMONS"]
+    # and one that is no mini
+    (code, _), = with_stack("1975", "TOPPS MINI", MINIS, (
+        "1982", "TOPPS", "320", "PETE ROSE", {"card_size": "standard"}), card_size="mini")
+    assert code == "1982-TOPPS-320-ROSE"

@@ -149,8 +149,11 @@ class _Reading:
     def suggestions(self, index: Index) -> set[Key]:
         """Only automatic matches must agree with corroborated text on both scans."""
         if self.printed:
-            # A different sport can share the year, maker and number.
-            return {key for key in index.by_name.get(self.printed, ()) if key[2] == self.number}
+            # A different sport can share the year, maker and number. Only in the set that was read
+            # may it be the player's own card, with a digit of its number misread.
+            of_set = self.year, sets._in_full(self.maker or "")
+            return {key for key in index.by_name.get(self.printed, ()) if key[2] == self.number or (
+                (key[0], key[1].removesuffix(sets.MINI_SET)) == of_set and sets.a_digit_apart(key[2], self.number))}
 
         # A saved suggestion may belong to a set that has since been removed.
         keys = {key for key in self.listed if key in index}

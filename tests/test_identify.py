@@ -427,6 +427,31 @@ def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_sca
     assert original["own_grade"] == linked["own_grade"] == held["own_grade"] == "7"
 
 
+def test_a_rescan_finds_its_first_scan_when_the_back_names_the_maker_by_its_initials(tmp_path, monkeypatch):
+    from card_grading import app, rescan_center, sets
+
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    library, _ = make_library(tmp_path, cards=2)
+    fake_model(monkeypatch)
+    monkeypatch.setitem(BACK, "brand", "T.C.G. PRTD. IN U.S.A.")
+    monkeypatch.setitem(BACK, "year", "1971")
+    sets.add_set(library, "1971", "Topps", ["Steve Nicosia #371|1.00||"])
+    path = library / capture.CATALOGUE_FILE
+    columns, (first, again) = capture.read_catalogue(path)
+    first.update(card_code="1971-TOPPS-371-NICOSIA", year="1971", brand="TOPPS", card_number="371",
+                 player="STEVE NICOSIA")
+    again.update(second_look="yes", scanned_at="2026-12-27T10:00:00")
+    capture.write_catalogue(path, columns, [first, again])
+
+    identify.identify_library(library)
+    service = app.CardApp(library)
+    service._check_sets()
+    rescan_center.join(service, app.Job("Join", False))
+    first, again = read_catalogue(library)
+    assert (again["card_code"], again["brand"]) == ("1971-TOPPS-371-NICOSIA", "TOPPS")
+    assert (again["same_as"], again["duplicate"], again["second_look"]) == (first["card_id"], "rescan", "")
+
+
 def test_centring_is_measured_again_on_a_front_that_was_turned(tmp_path, monkeypatch):
     library, folder = tmp_path / "library", tmp_path / "scans"
     folder.mkdir()

@@ -115,6 +115,27 @@ def test_matching_faces_restrict_automatic_suggestions_but_leave_manual_search_o
     assert find(index, "#83", **row)[0]["card_number"] == "83"
 
 
+def test_matching_faces_are_offered_the_players_own_card_when_a_digit_of_its_number_was_misread():
+    name = "TED SIMMONS"
+    index = search.Index(guide(
+        ("1971", "TOPPS", [("117", name), ("177", "HAL MCRAE"), ("600", name)]),
+        ("1971", "TOPPS FOOTBALL", [("178", name)]), ("1972", "TOPPS", [("154", name), ("179", name)]),
+        ("1975", "TOPPS", [("75", name)]), ("1975", "TOPPS MINI", [("75", name)]),
+    ))
+
+    def offered(year, maker, number, size=""):
+        row = {"year": year, "brand": maker, "card_number": number, "player": name,
+               "read_front": name, "read_back": name, "read_number": number}
+        return search.candidates(index, row, {}, {}, size, "")
+
+    for maker in ("TOPPS", "T.C.G. PRTD. IN U.S.A."):
+        (card,) = offered("1971", maker, "177")
+        assert (card["year"], card["brand"], card["card_number"]) == ("1971", "TOPPS", "117")
+        assert card["reasons"][:3] == ["Name on front", "Name on back", "Year matches"]
+    # a mini prints what the standard card does: its size tells which of the two comes first
+    assert [card["brand"] for card in offered("1975", "TOPPS", "15", "mini")] == ["TOPPS MINI", "TOPPS"]
+
+
 def test_checklist_series_ignores_stale_suggestions_and_the_saved_athlete():
     index = search.Index(guide(("1971", "TOPPS", [("1", "FIRST ATHLETE"), ("2", "CHECKLIST SERIES TWO"),
                                                 ("3", "CHECKLIST SERIES THREE")])))
