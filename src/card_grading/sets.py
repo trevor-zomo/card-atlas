@@ -293,7 +293,7 @@ def _digit_off(row: dict, names: list[str], entry: dict, cards: list[dict]) -> d
     for name in dict.fromkeys(names):
         if all(any(identify._nearly_equal(word, titled) for titled in title) for word in identify._words(name)):
             continue
-        card = _card_named(name, cards)
+        card = _card_named(name, [entry, *cards])   # (a star may have two cards of a set, one after the other)
         if card is None or card is entry:
             continue
         number, was_read = prices._key(card)[2], prices._key(entry)[2]
@@ -371,38 +371,76 @@ def _mini_set(row: dict, checklist: Checklist) -> str | None:
 
 # the makers that a card names by their initials
 MAKER_INITIALS = {"tcg": "topps"}
+# what the lists put behind the maker, and a card does not print ("TOPPS FOOTBALL", "TOPPS MINI")
+KIND_OF_SET = re.compile(r"(?<=.)(football|basketball|hockey|mini)$")
+
+
+def _makers(entry: dict) -> tuple[str, str]:
+    """The maker of a card that is listed or known, as the lists name it and as the card prints it."""
+    maker = prices._key(entry)[1]
+    return maker, KIND_OF_SET.sub("", maker)
 
 
 def _listed_maker(row: dict, checklist: Checklist) -> str:
     """The maker that was read on a card, when it is one that the lists have a card of this number by: not
     initials, nor a name that was misread. Empty for any other."""
     _, maker, number = prices._key(row)
-    return maker if any(prices._key(entry)[1] == maker for entry in checklist.numbered.get(number, [])) else ""
+    return maker if any(maker in _makers(entry) for entry in checklist.numbered.get(number, [])) else ""
+
+
+def _listed_like(row: dict, checklist: Checklist, maker: str) -> list[dict]:
+    """The cards of the lists that have the number, the size and (but for a letter) a name that were read on a card.
+    Those of one maker, or of all when that is empty."""
+    names = ["".join(identify._words(name)) for name in _names_read(row)]
+    return [entry for entry in checklist.numbered.get(prices._key(row)[2], [])
+            if prices._key(entry)[1].endswith(MINI_SET) == _is_mini(row)   # a set of minis: cards of that size
+            and maker in ("", *_makers(entry))
+            and any(identify._nearly_equal(name, "".join(identify._words(listed)))
+                    for name in names for listed in entry["player"].split(NAMES_SEPARATOR))]
+
+
+def _of_a_near_year(row: dict, checklist: Checklist) -> dict | None:
+    """The card that was read in a set of its maker whose year is next to the one that was read, or one digit off.
+
+    That year may have been misread then: a back also prints the years of the player's seasons.
+    """
+    year, maker, _ = prices._key(row)
+    if not maker or not re.fullmatch(r"\d{4}", year):
+        return None
+    return next((entry for entry in _listed_like(row, checklist, maker) if re.fullmatch(r"\d{4}", entry["year"])
+                 and (abs(int(entry["year"]) - int(year)) == 1
+                      or sum(a != b for a, b in zip(entry["year"], year, strict=True)) == 1)), None)
+
+
+def is_less(read: dict, known: dict) -> bool:
+    """Whether a reading gives less of a card than is known of it, and nothing that is not known."""
+    year, maker, number = prices._key(read)
+    of_year, _, of_number = prices._key(known)
+    players = [name for name in (known.get("player") or "").split(NAMES_SEPARATOR) if name]
+    return (any(known.get(field) and not read.get(field) for field in identify.CODE_FIELDS)
+            and year in ("", of_year) and number in ("", of_number)
+            and MAKER_INITIALS.get(maker, maker) in ("", *_makers(known))
+            and all(any(_same_card_name(name, player) for player in players) for name in _names_read(read)))
 
 
 def _set_of(row: dict, checklist: Checklist) -> dict | None:
     """The card of the one set in which the number that was read belongs to the player that was read.
 
     For a card whose year or maker was not read, or was read as a set that the checklist does
-    not hold: older cards do not print the year, and name the maker by its initials. The name has
-    to be the set's, but for a letter; a year that was read narrows the sets down, and so does a
-    maker. A card of which both were read is of a set that the lists lack (the O-Pee-Chee cards
-    have the numbers and names of the Topps set), not of the one that they have such a card of.
-    Few sets have minis: the size of a card says more than the year and the maker that were read.
+    not hold: older cards do not print the year, and name the maker by its initials. A year that
+    was read narrows the sets down, and so does a maker. A card of which both were read is of a
+    set of that year and maker, under another sport ("O-PEE-CHEE HOCKEY"), or of one that the
+    lists lack: not of the one that they have such a card of (the O-Pee-Chee cards have the numbers
+    and names of the Topps set). Few sets have minis: the size of a card says more than the year
+    and the maker that were read.
     """
-    year, maker, number = prices._key(row)
+    year, maker, _ = prices._key(row)
     mini = _is_mini(row)
     listed_maker = _listed_maker(row, checklist)
-    if listed_maker and year and not mini:
-        return None
-    maker = "" if mini else listed_maker or MAKER_INITIALS.get(maker, "")
-    names = ["".join(identify._words(name)) for name in _names_read(row)]
-    cards = [entry for entry in checklist.numbered.get(number, [])
-             if prices._key(entry)[1].endswith(MINI_SET) == mini   # a set of minis: cards of that size
-             and maker in ("", prices._key(entry)[1])
-             and any(identify._nearly_equal(name, "".join(identify._words(listed)))
-                     for name in names for listed in entry["player"].split(NAMES_SEPARATOR))]
+    cards = _listed_like(row, checklist, "" if mini else listed_maker or MAKER_INITIALS.get(maker, ""))
     of_that_year = [entry for entry in cards if entry["year"] == year]
+    if not of_that_year and listed_maker and year and not mini:
+        return None
     cards = of_that_year or cards
     return cards[0] if len(cards) == 1 else None
 
@@ -425,7 +463,8 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
 
     A card whose year or maker was not read is of the one set that has its player under its
     number (see ``_set_of``). Nothing changes for a card of a set that the checklist does not
-    hold, or without a number.
+    hold, or without a number. But when the maker has that very card in a set of a year that is
+    easily taken for the one that was read (see ``_of_a_near_year``), it gets no code.
     """
     found = {}
     if _is_mini(row) and not prices._key(row)[1].endswith(MINI_SET):
@@ -436,21 +475,26 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
         found = {"brand": mini} if mini else {"year": of_set["year"], "brand": of_set["brand"]} if of_set else {}
         row = row | found
     key = prices._key(row)
-    if key[2] and key[:2] not in checklist.sets:
-        of_set = _set_of(row, checklist)
-        if of_set is None:
-            return {}
-        found |= {"year": of_set["year"], "brand": of_set["brand"]}
-        row = row | found
-        key = prices._key(row)
-    if key[:2] not in checklist.sets or not key[2]:
-        return {}
     notes = [note for note in (row.get("identify_note") or "").split("; ") if note]
     # what was remarked on besides (no team could be read), and what the two sides read: kept for the next time
     unread = {f"no {field.replace('_', ' ')} could be read" for field in identify.CODE_FIELDS}
     remarks = [note for note in notes if note.startswith(NOTE_READ_ON_DEVICE)
                or (note.endswith("could be read") and note not in unread)]
     sides = [note for note in notes if note.startswith(NOTE_NAME_DIFFERS)]
+    if key[2] and key[:2] not in checklist.sets:
+        of_set = _set_of(row, checklist)
+        if of_set is None:
+            near = _of_a_near_year(row, checklist)
+            if near is None:
+                return {}
+            problem = (f"there is no list of {row['year']} {row['brand']}, and {near['player']} is "
+                       f"#{near['card_number']} of {near['year']} {near['brand']}: the year may have been misread")
+            return {"card_code": "", "identify_note": "; ".join([problem, *sides, *remarks])}
+        found |= {"year": of_set["year"], "brand": of_set["brand"]}
+        row = row | found
+        key = prices._key(row)
+    if key[:2] not in checklist.sets or not key[2]:
+        return {}
     entry = checklist.cards.get(key)
     names = _names_read(row)
     cards = checklist.sets[key[:2]]
@@ -479,7 +523,7 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
         listing = lists_cards()
         if listing is not None:
             return listing
-        other = next((card for card in (_card_named(name, cards) for name in apart)
+        other = next((card for card in (_card_named(name, [entry, *cards]) for name in apart)
                       if card is not None and card is not entry), None)
         if agreed is not None and other is not None:
             problem = (f"the two sides name two cards of the set (#{entry['card_number']} {entry['player']} and "

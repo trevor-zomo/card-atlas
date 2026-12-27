@@ -574,6 +574,28 @@ def test_reading_again_takes_nothing_away_when_nothing_can_be_read(tmp_path, mon
     assert read_catalogue(library) == before and photos(library) == seen
 
 
+@pytest.mark.parametrize("unread", [
+    ("player", "team", "card_number", "year", "brand"), ("card_number",), ("brand",), ("year", "card_number")])
+def test_reading_less_the_second_time_takes_nothing_away(tmp_path, monkeypatch, unread):
+    library, _ = make_library(tmp_path)
+    fake_model(monkeypatch)
+    identify.identify_library(library)
+    before = read_catalogue(library)
+    for field in unread:
+        monkeypatch.setitem(BACK, field, "")
+    with Image.open(library / before[0]["front_file"]) as image:            # (one that would be turned otherwise)
+        image.rotate(180).save(library / before[0]["front_file"], dpi=(300, 300))
+    seen = photos(library)
+    rows, _ = identify.identify_library(library, redo=True)
+    assert read_catalogue(library) == before and photos(library) == seen
+    assert [row["card_code"] for row in rows] == [row["card_code"] for row in before]     # they count as read
+
+    # but what contradicts the known identity is not passed over
+    monkeypatch.setitem(BACK, "player", "MIKE SCHMIDT")
+    identify.identify_library(library, redo=True)
+    assert not any(row["card_code"] for row in read_catalogue(library))
+
+
 @pytest.mark.parametrize("name", ["\u5c71\u672c \u7531\u4f38", "-"])
 def test_a_card_whose_name_gives_no_code_is_read_once_and_then_waits_for_you(tmp_path, monkeypatch, name):
     library, _ = make_library(tmp_path, cards=1)

@@ -384,6 +384,90 @@ def test_a_card_that_was_read_in_full_is_not_taken_for_a_card_of_another_set(tmp
     assert sets.check_rows([*stack, misread], checklist) == 1 and misread["card_code"] == "1971-TOPPS-5-MUNSON"
 
 
+def test_a_card_of_another_sport_is_of_the_set_that_the_lists_name_by_its_sport(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    for year, maker, *cards in (
+            ("1972", "Topps Football", "Roger Staubach #200"), ("1972", "Topps", "Lou Brock #200", "Jim Fregosi #300"),
+            ("1978", "O-Pee-Chee Hockey", "Bobby Orr #300"), ("1980", "O-Pee-Chee", "Don Baylor #228"),
+            ("1975", "Topps", "Thurman Munson #300")):
+        sets.add_set(library, year, maker, [name + "|1.00||" for name in cards])
+    checklist = sets.load_checklist(library)
+
+    def checked(year, maker, number, name):
+        row = card(number, name) | {"year": year, "brand": maker, "card_code": identify.card_code(
+            year, maker, number, name)}
+        now = row | sets.check_identity(row, checklist)
+        return now["card_code"], now["identify_note"]
+
+    # a card prints the maker alone, whatever the sport: with its initials and no year, or both in full
+    assert checked("", "TCG", "200", "ROGER STAUBACH") == ("1972-TOPPSFOOTBALL-200-STAUBACH", "")
+    assert checked("", "TOPPS", "200", "ROGER STAUBACH") == ("1972-TOPPSFOOTBALL-200-STAUBACH", "")
+    assert checked("1978", "O PEE CHEE", "300", "BOBBY ORR") == ("1978-OPEECHEEHOCKEY-300-ORR", "")
+    # and one of a set that the lists lack is not of the Topps set, though that has him under the same number
+    assert checked("1975", "O PEE CHEE", "300", "THURMAN MUNSON") == ("1975-OPEECHEE-300-MUNSON", "")
+
+
+def test_a_year_that_is_easily_taken_for_another_one_is_yours_to_settle(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    sets.add_set(library, "1981", "Fleer", [name + "|1.00||" for name in (
+        "Carlton Fisk #224", "George Brett #28", "Pete Rose #1", "Larry Bowa #2", "Manny Trillo #3", "Bob Boone #4",
+        "Mike Schmidt #5")])
+    checklist = sets.load_checklist(library)
+
+    def was_read(year, number="224", name="CARLTON FISK", **more):
+        return card(number, name) | {"year": year, "card_code": identify.card_code(year, "FLEER", number, name),
+                                     "identify_note": "no team could be read"} | more
+
+    for year in ("1980", "1982", "1961", "1987"):
+        row = was_read(year)
+        row.update(sets.check_identity(row, checklist))
+        assert (row["card_code"], row["year"], row["identify_note"]) == ("", year, (
+            f"there is no list of {year} FLEER, and CARLTON FISK is #224 of 1981 FLEER: the year may have been misread"
+            "; no team could be read"))
+        assert sets.check_identity(row, checklist).items() <= row.items()          # and the same the next time
+    # a year that is not like that one, another number or another player: a card of a set that the lists lack
+    for row in (was_read("1973"), was_read("1980", "225"), was_read("1980", name="PETE ROSE")):
+        assert sets.check_identity(row, checklist) == {}
+    # its stack says which year it is
+    stack = [was_read("1981", number, name, card_id=f"box02-{number}", batch="box02") for number, name in (
+        ("1", "PETE ROSE"), ("2", "LARRY BOWA"), ("3", "MANNY TRILLO"), ("4", "BOB BOONE"), ("5", "MIKE SCHMIDT"))]
+    misread = was_read("1980", card_id="box02-a", batch="box02")
+    sets.check_rows([*stack, misread], checklist)
+    assert (misread["card_code"], misread["identify_note"]) == ("1981-FLEER-224-FISK", "no team could be read")
+
+
+def test_a_reading_that_gives_less_than_is_known():
+    known = {"year": "1971", "brand": "TOPPS", "card_number": "160", "player": "TOM SEAVER"}
+
+    def read(**fields):
+        return dict.fromkeys(known, "") | {"identify_note": ""} | fields
+
+    differs = "the name differs between front (TOM SEAVER) and back (NOLAN RYAN)"
+    for less in (read(), read(player="TOM SEAVER"), read(player="TOM SEAVR", year="1971"),
+                 read(brand="TCG", card_number="160", player="TOM SEAVER")):       # T.C.G. is Topps
+        assert sets.is_less(less, known)
+    for other in (read(**known), read(year="1970", player="TOM SEAVER"), read(card_number="161"), read(brand="FLEER"),
+                  read(player="NOLAN RYAN"), read(player="TOM SEAVER", identify_note=differs)):
+        assert not sets.is_less(other, known)
+    for maker in ("TOPPS FOOTBALL", "TOPPS MINI"):       # as the lists name what is printed as TOPPS
+        assert sets.is_less(read(brand="TOPPS"), known | {"brand": maker})
+    # what was not known before is no less
+    for field in ("year", "card_number", "player"):
+        assert not sets.is_less(read(**{field: known[field]}), known | {field: ""})
+
+
+def test_a_star_with_two_cards_in_a_row_is_known_by_the_number(tmp_path):
+    library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
+    sets.add_set(library, "1983", "Topps", [name + "|1.00||" for name in (
+        "Pete Rose #100", "Pete Rose #101", "Ron Cey #15")])
+    checklist = sets.load_checklist(library)
+    for number in ("100", "101"):
+        for front, back in (("PETE ROSE 1B", "PETE ROSE"), ("PETE ROSA", "PETE ROSE"), ("PETE ROSE", "PETE E. ROSE")):
+            read = identify.identity({"player": front, "team": "Phillies", "position": "First Base"}, {
+                "player": back, "team": "", "card_number": number, "year": "1983", "brand": "TOPPS"})
+            assert (read | sets.check_identity(read, checklist))["card_code"] == f"1983-TOPPS-{number}-ROSE"
+
+
 def test_a_number_that_was_misread_by_a_digit_does_not_make_a_card_one_that_shows_no_player(tmp_path):
     library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
     sets.add_set(library, "1981", "Fleer", [

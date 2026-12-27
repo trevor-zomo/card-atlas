@@ -758,9 +758,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     saved. ``say`` is told how far the
     run is, and ``stop`` is asked now and then whether to end it. ``progress`` is told after every
     card how many of the cards have been through a reader. ``redo`` reads cards again,
-    but not those that you put right yourself; a card of which nothing can be read this time keeps
-    what is known of it, and counts as one that was not read. With ``newest_first`` the cards of the feeder load
-    that was scanned last are read first: those are the cards that someone is waiting for.
+    but not those that you put right yourself; a card of which less can be read this time keeps
+    what is known of it. When nothing can, it counts as one that was not read. With ``newest_first``
+    the cards of the feeder load that was scanned last are read first: those are the cards that
+    someone is waiting for.
 
     The way that the cards lie is found in full for the first cards of every feeder load, and the
     others are only asked whether they lie as those do (see ``LOAD_SAMPLE`` and ``_identify_row``):
@@ -912,10 +913,11 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     continue
                 result, to_turn, problem = outcome
                 card_id = cards[card]["card_id"]
-                if (result is not None and not any(result.get(field) for field in CODE_FIELDS)
-                        and any(cards[card].get(field) for field in CODE_FIELDS)):
-                    # Nothing was read of a card that is known: that changes neither what is known nor its photos
-                    result, to_turn, problem = None, {}, result["identify_note"]
+                if result is not None and not verified(result) and sets.is_less(result, cards[card]):
+                    # Less was read of a card than is known of it: that changes neither what is known nor its photos.
+                    # (A card of which nothing was read counts as one that could not be read)
+                    anything = any(result.get(field) for field in CODE_FIELDS)
+                    result, to_turn, problem = {} if anything else None, {}, result["identify_note"]
                 if result is None:
                     unread.append(problem)
                     in_a_row += 1
