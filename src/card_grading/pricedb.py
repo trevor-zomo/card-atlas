@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue, write_catalogue
+from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import _nearly_equal, _surname, _words
 
 DB_FILE = "prices.db"
@@ -1380,11 +1380,13 @@ def sync_from_api(
 
     as_of = datetime.date.today().isoformat()
     updates: dict[tuple[str, str, str], tuple[dict, dict]] = {}
+    saved = ""   # the entry of this look-up in Activity
     looked_up = 0
     found = 0
     failure: Exception | None = None
 
     def flush() -> None:
+        nonlocal saved
         if not updates:
             return
         with catalogue_lock(library):
@@ -1399,8 +1401,9 @@ def sync_from_api(
                     row.update(patch)
                     changed = True
             if changed:
-                columns += [col for col in PRICE_COLUMNS if col not in columns]
-                write_catalogue(catalogue_path, columns, current)
+                from card_grading import activity
+                saved = activity.commit(library, "Updated prices", (columns + PRICE_COLUMNS, current), kind="prices",
+                                        after_record=activity.continues(saved)) or saved
         updates.clear()
 
     try:

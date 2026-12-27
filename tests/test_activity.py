@@ -242,6 +242,122 @@ def test_the_prices_of_a_correction_that_is_undone_go_with_it(library):
     assert read(api)[A] == before[A]
 
 
+def finish(api):
+    for _ in range(400):
+        if api.job.state != "running":
+            break
+        threading.Event().wait(0.05)
+    assert api.job.state == "done", api.job.log
+
+
+def undo_what_is_offered(api):
+    while offered := [event for event in activity.history(api.library)["items"] if event["can_undo"]]:
+        undo(api, offered[0])
+
+
+def test_a_price_that_was_undone_under_a_refresh_does_not_return(library):
+    api = library
+    before = priced_before(api, price_ungraded="2.40")
+    api.update_card(A, {"note": "from grandpa"})
+    api.update_card(A, {"price_ungraded": "1250"})   # a slip for 12.50
+    typed = latest(api)
+    prices.price_library(api.library, redo=True)
+    undo(api, typed)
+    undo_what_is_offered(api)
+    assert read(api) == before
+
+
+def test_a_refresh_keeps_the_cards_whose_prices_were_not_undone(library):
+    api = library
+    sets.add_set(api.library, "1977", "Topps", ["Johnny Bench #70|4.00|9|20"], "test")
+    columns, rows = app.read_catalogue(api.library)
+    rows[1].update(year="1977", brand="TOPPS", card_number="70", player="JOHNNY BENCH", identify_note="",
+                   card_code="1977-TOPPS-70-BENCH", price_ungraded="3.80")
+    app.write_catalogue(api.library, columns, rows)
+    before = priced_before(api, price_ungraded="2.40")
+    api.update_card(A, {"player": "HANK AARON", "card_number": "1"})
+    correction = latest(api)
+    guide = api.library / "price_guide.csv"
+    guide.write_text(guide.read_text().replace("5.00", "6.00"))
+    prices.price_library(api.library)
+    refresh = latest(api)
+    assert (refresh["kind"], refresh["count"], refresh["player"]) == ("prices", 2, "HANK AARON")
+    undo(api, correction)
+    left = next(event for event in activity.history(api.library)["items"] if event["id"] == refresh["id"])
+    assert (left["count"], left["card_id"], left["player"], left["can_undo"]) == (1, B, "JOHNNY BENCH", True)
+    assert [c["card_id"] for c in activity.detail(api.library, refresh["id"])["cards"]] == [B]
+    assert not any(event["id"] == refresh["id"] for event in activity.history(api.library, card_id=A)["items"])
+    undo(api, refresh)
+    assert read(api) == before
+
+
+def test_prices_that_were_fetched_are_one_entry_and_no_edit(library, monkeypatch):
+    api = library
+    names = "ADAMS BROCK CAREW DARK EVANS FOSTER GARVEY HISLE IRVIN JONES KUBEK LOPES".split()
+    columns, rows = app.read_catalogue(api.library)
+    app.write_catalogue(api.library, columns, rows + [
+        dict(card_id=f"more-{i:04d}", batch="more", position=str(i), status="ok", year="1977", brand="TOPPS",
+             card_number=str(i), player=f"JOE {name}", card_code=f"1977-TOPPS-{i}-{name}")
+        for i, name in enumerate(names, 401)])
+    api.update_card(A, {"price_ungraded": "12.50"})
+    api.update_card(C, {"note": "from grandpa"})
+    note, before = latest(api), read(api)
+    in_between = []
+
+    def fetch(query, token):
+        number = query.rpartition("#")[2]
+        if number == "412" and in_between:
+            in_between.pop()()
+        name = "Pete Rose" if number == "320" else "Joe " + names[int(number) - 401].title()
+        return {"status": "success", "console-name": f"Baseball Cards {query[:4]} Topps",
+                "product-name": f"{name} #{number}", "loose-price": 300, "graded-price": 2500}
+
+    monkeypatch.setattr(pricedb, "fetch_product", fetch)
+    monkeypatch.setattr(pricedb, "SECONDS_BETWEEN_CALLS", 0)
+    assert len(names) + 1 > pricedb.API_SAVE_EVERY   # it is saved in two parts
+    api.fetch_prices_api({"token": "t", "redo": True})
+    finish(api)
+    fetched = latest(api)
+    assert (fetched["kind"], fetched["count"], fetched["title"]) == ("prices", 13, "Updated prices")
+    assert read(api)[A]["price_ungraded"] == read(api)["more-0412"]["price_ungraded"] == "3.00"
+    assert len(activity.detail(api.library, fetched["id"])["cards"]) == 13
+    for cid in (A, "more-0401", "more-0412"):
+        assert activity.history(api.library, card_id=cid)["items"][0]["id"] == fetched["id"]
+    undo(api, note)   # nobody edited that card since
+    assert "note" not in read(api)[C]
+    undo(api, fetched)
+    assert read(api) == before | {C: {k: v for k, v in before[C].items() if k != "note"}}
+    # what is done while they are fetched stands between the two parts
+    in_between.append(lambda: api.update_card("more-0401", {"note": "bought twice"}))
+    api.fetch_prices_api({"token": "t", "redo": True})
+    finish(api)
+    first, edit, last = activity.history(api.library)["items"][2::-1]
+    assert (first["count"], edit["title"], last["count"]) == (10, "Edited card", 3)
+    for event in (edit, first, last):
+        undo(api, event)
+    assert read(api) == before | {C: {k: v for k, v in before[C].items() if k != "note"}}
+
+
+def test_the_mark_of_a_well_known_player_does_not_stop_undo(library):
+    api = library
+    sets.add_set(api.library, "1984", "Topps", ["Don Mattingly #8|12|55|400"], "test")
+    columns, rows = app.read_catalogue(api.library)
+    rows[2].update(year="1984", brand="TOPPS", card_number="8", player="DON MATTINGLY",
+                   card_code="1984-TOPPS-8-MATTINGLY")
+    app.write_catalogue(api.library, columns, rows)
+    api.prices({})
+    finish(api)
+    before = read(api)[C]
+    assert before["alert"] == "well-known player: check what this card sells for"
+    api.update_card(C, {"own_grade": "9"})
+    typed = latest(api)
+    api.prices({})
+    finish(api)
+    assert "alert" not in read(api)[C]   # its price is known now
+    undo(api, typed)
+    assert read(api)[C]["own_grade"] == before["own_grade"]
+
+
 def test_a_rescan_link_can_be_undone_once_its_measurement_was(library, monkeypatch):
     api = library
     corners = "|".join(f"{side} {place} corner" for side in ("front", "back")

@@ -15,6 +15,7 @@ import json
 import os
 import tempfile
 import uuid
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
@@ -190,11 +191,12 @@ def _links(rows) -> dict:
 
 
 def _guard(library, row, records, links, *, whole=False) -> str:
-    """How a change leaves a card, but for the AI grade: the grader fills that in by itself, which is no edit.
+    """How a change leaves a card, but for the AI grade and the watchlist's mark: they come and go by themselves.
 
-    ``whole`` counts the AI grade as well, as the entries of earlier versions did.
+    ``whole`` counts them as well, as the entries of earlier versions did.
     """
-    facts = {k: v for k, v in _sparse(row).items() if whole or k not in grader.AI_GRADE_COLUMNS}
+    facts = {k: v for k, v in _sparse(row).items()
+             if whole or k not in (*grader.AI_GRADE_COLUMNS, identify.ALERT_COLUMN)}
     return _hash([facts, identity_drafts.signature(library, row) if row else "", records, sorted(links)])
 
 
@@ -218,6 +220,45 @@ def _before_refreshes(library, seq, rows: dict) -> dict:
                 if cid in rows and (rows[cid].get(key) or "") == new:
                     rows[cid][key] = old
     return rows
+
+
+def _without(db, seq, cards: dict, ids: set, undo_id: str) -> None:
+    """Take cards out of the price refreshes after an entry: their prices went with what was undone."""
+    for later, first, raw in db.execute("SELECT seq, card_id, payload FROM activity WHERE kind='prices' "
+                                        "AND undone_by='' AND seq>?", (seq,)).fetchall():
+        payload = json.loads(raw)
+        if not (gone := ids & payload["cards"].keys()):
+            continue
+        payload["cards"] = {cid: change for cid, change in payload["cards"].items() if cid not in gone}
+        if first in gone and payload["cards"]:
+            first = next(iter(payload["cards"]))
+            db.execute("UPDATE activity SET card_id=?, player=? WHERE seq=?",
+                       (first, cards.get(first, {}).get("player") or "", later))
+        db.executemany("DELETE FROM activity_cards WHERE seq=? AND card_id=?", [(later, cid) for cid in gone])
+        db.execute("UPDATE activity SET payload=?, quantity=?, undone_by=? WHERE seq=?",
+                   (json.dumps(payload, separators=(",", ":")), len(payload["cards"]),
+                    "" if payload["cards"] else undo_id, later))
+
+
+def continues(event_id: str) -> Callable:
+    """Goes with ``commit`` as ``after_record``, for work that is saved a part at a time: its parts are one entry.
+
+    An edit that came between two parts keeps them apart, so that every entry stands where it happened.
+    """
+    def join(db, new_id):
+        parts = db.execute("SELECT seq, payload FROM activity WHERE id IN (?, ?) ORDER BY seq",
+                           (event_id, new_id)).fetchall()
+        if len(parts) < 2 or parts[1][0] != parts[0][0] + 1:
+            return
+        (before, earlier), (seq, latest) = ((number, json.loads(raw)) for number, raw in parts)
+        if earlier["cards"].keys() & latest["cards"].keys():
+            return
+        latest["cards"] = earlier["cards"] | latest["cards"]
+        db.execute("UPDATE activity SET payload=?, quantity=? WHERE seq=?",
+                   (json.dumps(latest, separators=(",", ":")), len(latest["cards"]), seq))
+        db.execute("UPDATE activity_cards SET seq=? WHERE seq=?", (seq, before))
+        db.execute("DELETE FROM activity WHERE seq=?", (before,))
+    return join
 
 
 def _event(db, event_id, kind, title, ids, first, player, payload, run_id=""):
@@ -501,6 +542,8 @@ def undo(app, options: dict) -> dict:
                 if "review" in change:
                     _restore_review(db, cid, change["review"])
             db.execute("UPDATE activity SET undone_by=? WHERE id=?", (undo_id, event["id"]))
+            _without(db, event["seq"], current, {cid for cid, change in cards.items() if change["values"].keys()
+                                                 & {*identify.CODE_FIELDS, *prices.PRICE_COLUMNS}}, undo_id)
             if saved["images"]:
                 db.execute("DELETE FROM image_recovery")
             count = sum("index" in change for change in cards.values())
