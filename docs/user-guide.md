@@ -108,7 +108,7 @@ Open **Home** in a browser or **Discover** on Mac, iPhone, or iPad. Check the li
 2. Select **Continue reviewing** inside the summary to stay scoped to that import. Verify printed details on both sides before confirming suggested names, or use **Check details** to edit. For conflicting scans, compare against the physical card and use **Verify identity** or repair the scans first.
 3. For possible duplicates, compare side by side:
    - Choose **Separate copy** if you own both physical cards.
-   - Choose **Same card** and confirm the rescan if you scanned one copy twice. Your own grade, value, PSA queue mark, and storage place on the later scan move to the original unless it has its own. When several originals match, compare them and pick the exact physical copy.
+   - Choose **Same card** and confirm the rescan if you scanned one copy twice. Your own grade, value, PSA queue mark, and storage place on the later scan move to the original unless it has its own, and return when the scans are separated again. When several originals match, compare them and pick the exact physical copy.
    - The next check opens automatically; **Undo** brings back the previous comparison.
 4. Return to **Import summary** to view total cards added, current value (linked rescans add no extra copy or value), set-aside count, and remaining checks. **Review complete** means no open checks remain, even if AI grading is still finishing.
 

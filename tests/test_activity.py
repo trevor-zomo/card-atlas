@@ -294,6 +294,61 @@ def test_what_was_decided_on_a_later_scan_goes_on_with_the_card(library):
     assert (after[A]["value"], after[B]["value"], after[A]["own_grade"]) == ("20.00", "50.00", "9")
 
 
+def chosen(api, *ids):
+    state = api.state()
+    return dict(library_key=state["home"]["source"]["key"], card_ids=list(ids),
+                _versions={c["card_id"]: c["edit_version"] for c in state["cards"] if c["card_id"] in ids})
+
+
+@pytest.mark.parametrize("ends", ["undo on its page", "another copy", "another copy, of several", "it is another card",
+                                  "the first one is another card"])
+def test_what_was_decided_on_a_later_scan_returns_when_the_link_ends(library, ends):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(own_grade="")
+    rows[1].update(CARD, card_code=rows[0]["card_code"], same_as=A, identify_note="")
+    app.write_catalogue(api.library, columns, rows)
+    api.update_card(B, {"own_grade": "9", "value": "50", "triage": "submit"})
+    storage.move(api, chosen(api, B) | {"location": {"box": "Keepers", "row": "1", "slot": "3"}})
+    fields = ("own_grade", "value", "triage", "kept_apart", *storage.COLUMNS)
+
+    def decided():
+        return {cid: {field: row[field] for field in fields if row.get(field)} for cid, row in read(api).items()}
+
+    before = decided()
+    api.update_card(B, {"duplicate": "rescan"})
+    assert decided()[A] == before[B] and not decided()[B]
+    # what the card was given since then stays where it is
+    api.update_card(A, {"value": "60", "kept_apart": "yes"})
+    if ends == "undo on its page":
+        api.update_card(B, {"duplicate": ""})
+    elif ends == "another copy":
+        api.update_card(B, {"duplicate": "copy"})
+    elif ends == "another copy, of several":
+        api.confirm_duplicates(chosen(api, B) | {"duplicate": "copy"})
+    else:
+        api.update_card(B if ends == "it is another card" else A, {"card_number": "2", "player": "ROBIN YOUNT"})
+    assert decided() == before | {A: {"value": "60.00", "kept_apart": "yes"}}
+    assert not read(api)[B].get("rescan_moved")
+
+
+def test_the_scan_that_stays_keeps_what_was_decided_on_the_card(library):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(own_grade="")
+    rows[1].update(CARD, card_code=rows[0]["card_code"], same_as=A, identify_note="")
+    app.write_catalogue(api.library, columns, rows)
+    api.update_card(B, {"own_grade": "9", "value": "50", "triage": "submit"})
+    api.update_card(B, {"duplicate": "rescan"})
+    api.update_card(A, {"value": "60", "triage": ""})
+    linked = read(api)
+    api.delete_card(A)   # the worse scan of the two
+    kept = read(api)[B]
+    assert (kept["own_grade"], kept["value"], kept.get("triage") or "") == ("9", "60.00", "")
+    undo(api, latest(api))
+    assert read(api) == linked
+
+
 def test_jobs_change_token_tracks_commits_not_reads_or_failed_writes(library, monkeypatch):
     api = library
     api.state()  # first use populates the price index and copy identities

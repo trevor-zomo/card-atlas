@@ -242,7 +242,7 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `front_file`, `back_file`, `dpi`, `scanned_at`, `card_size` | Relative image paths, scan DPI, timestamp, and `standard` / `mini` classification |
 | `sides`, `status`, `note` | Front/back verification (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
 | `fingerprint`, `same_as`, `duplicate`, `second_look` | Perceptual duplicate detection, copy/rescan link, and second-look pairing state |
-| `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason` | Targeted original ID, capture timestamp, identity, suggested match, and rescan reason |
+| `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason`, `rescan_moved` | Targeted original ID, capture timestamp, identity, suggested match, rescan reason, and the values that moved to the original (JSON) |
 | `rescan_step`, `rescan_sites`, `rescan_run` | Guided rescan step, requested inspection areas, and measurement review run ID |
 | `capture_source`, `read_source`, `read_front`, `read_back`, `read_number`, `read_size`, `read_warning` | Capture source, reader engine, and printed clues read from each side |
 | `measured_sites`, `measurement_revision` | Observed measurement sites and the review revision that last updated measurements |

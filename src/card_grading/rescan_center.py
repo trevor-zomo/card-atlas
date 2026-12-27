@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
@@ -99,14 +100,20 @@ def _candidates(row: dict, originals: dict[str, list[dict]]) -> list[str]:
 
 
 def _link(row: dict, first: dict) -> None:
-    """The two scans show one piece of cardboard: what was decided on the later one goes on with the card."""
+    """The two scans show one piece of cardboard: what was decided on the later one goes on with the card.
+
+    It returns when the link ends (see ``duplicates.take_back``).
+    """
     row.update(same_as=first["card_id"], duplicate=duplicates.RESCAN, second_look="",
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
+    moved = []
     for fields in (("own_grade",), ("value",), ("rarity",), ("category",), ("triage",), ("kept_apart",),
                    STORAGE_COLUMNS):
         if any(row.get(field) for field in fields) and not any(first.get(field) for field in fields):
-            first.update({field: row.get(field) or "" for field in fields})
+            moved.append({field: row.get(field) or "" for field in fields})
+            first.update(moved[-1])
             row.update(dict.fromkeys(fields, ""))
+    row[duplicates.MOVED_COLUMN] = json.dumps([first["card_id"], moved]) if moved else ""
 
 
 def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:

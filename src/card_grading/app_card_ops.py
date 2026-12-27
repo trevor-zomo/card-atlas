@@ -412,6 +412,8 @@ class CardOpsMixin:
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
             change(row)
+            queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
+            duplicates.take_back(rows)
             if new_code:
                 duplicates.mark_same_codes(rows)
             if request_link:
@@ -429,7 +431,6 @@ class CardOpsMixin:
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
-            queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
             change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
                                         review=storage.queued_again({card_id}) if queued else None)
             return self._card_result(row, rows) | {"activity_id": change_id}
@@ -774,6 +775,7 @@ class CardOpsMixin:
                 if other.get(duplicates.SAME_AS_COLUMN) in wanted:
                     other[duplicates.SAME_AS_COLUMN] = ""
                     other[duplicates.DUPLICATE_COLUMN] = ""
+            duplicates.take_back(remaining, removed)
             duplicates.mark_same_codes(remaining)
             after = same_card(remaining)
             affected = [other for other in remaining
@@ -845,6 +847,7 @@ class CardOpsMixin:
                 before = same_card(rows)
                 for row in changed:
                     row[duplicates.DUPLICATE_COLUMN] = decision
+                duplicates.take_back(rows)
                 after = same_card(rows)
                 again = [row for row in rows if row["card_id"] in together
                          and [other["card_id"] for other in before.get(row["card_id"], [])]

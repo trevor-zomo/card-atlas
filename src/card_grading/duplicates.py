@@ -15,6 +15,8 @@ card differ by less than two scans of one copy do.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,8 @@ SAME_AS_COLUMN = "same_as"
 DUPLICATE_COLUMN = "duplicate"
 DUPLICATE_COLUMNS = [FINGERPRINT_COLUMN, SAME_AS_COLUMN, DUPLICATE_COLUMN]
 RESCAN, COPY = "rescan", "copy"
+# What moved to the first scan when this one was linked to it: that scan's ID, and the values (see ``take_back``)
+MOVED_COLUMN = "rescan_moved"
 SECOND_LOOK_COLUMN = "second_look"
 SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW, SECOND_LOOK_NONE = "yes", "review", "none"
 
@@ -42,6 +46,32 @@ def original(row: dict) -> bool:
 def hold(row: dict, reason: str) -> None:
     """An unresolved second scan is never a duplicate suggestion that bulk actions can accept."""
     row.update(second_look=SECOND_LOOK_REVIEW, same_as="", duplicate="", rescan_reason=reason)
+
+
+def take_back(rows: list[dict], gone: Iterable[dict] = ()) -> None:
+    """Scans that are linked no longer get back what moved to the first scan with the link.
+
+    What was put on the first scan since stays there. One that is deleted (``gone``) leaves the card's own grade,
+    value, place and so on as they are now to the scan that stays.
+    """
+    ended = [row for row in rows if row.get(MOVED_COLUMN) and row.get(DUPLICATE_COLUMN) != RESCAN]
+    if not ended:
+        return
+    first, deleted = ({row["card_id"]: row for row in scans} for scans in (rows, gone))
+    for row in ended:
+        try:
+            target, moved = json.loads(row[MOVED_COLUMN])
+        except ValueError:   # somebody changed it in cards.csv
+            target, moved = "", []
+        row[MOVED_COLUMN] = ""
+        for values in moved:
+            if target in deleted:
+                values = {field: deleted[target].get(field) or "" for field in values}
+            elif target in first and all((first[target].get(field) or "") == value for field, value in values.items()):
+                first[target].update(dict.fromkeys(values, ""))
+            if not any(row.get(field) for field in values):
+                row.update(values)
+
 
 # A fingerprint has a bit for every pair of neighbours in a grid of FINGERPRINT_SIZE rows: whether
 # the right one is the lighter of the two
@@ -182,6 +212,7 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
             row[SAME_AS_COLUMN] = ""
         if not row.get(SAME_AS_COLUMN):
             row[DUPLICATE_COLUMN] = ""
+    take_back(rows)
     return detached
 
 
