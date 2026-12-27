@@ -369,13 +369,20 @@ public enum OnDeviceCardReader {
         let player = bestPlayerName([frontParsed.player, backParsed.player, guideMatch?.readName ?? "", combinedParsed.player])
 
         // A figure of the statistics is not the number of a card whose number could not be read. And when
-        // the lists have this player's card of the year and maker under another number, that one was misread.
+        // the lists have this player's card of the year and maker under another number, that one was misread;
+        // when they have it under this number in another year only, the year was.
         let numbered = isCardNumber(number, front: front.lines, back: back.lines)
-        let listed = (guideMatch?.candidates ?? []).filter {
-            $0.evidence.name == .exact && $0.evidence.year != .conflict && $0.evidence.maker != .conflict
-        }
-        let agrees = listed.isEmpty || listed.contains { GuideSet.numberKey($0.card.number) == GuideSet.numberKey(number) }
-        let complete = numbered && agrees && !year.isEmpty && !brand.isEmpty && !player.isEmpty
+        let named = (guideMatch?.candidates ?? []).filter { $0.evidence.name == .exact && $0.evidence.maker != .conflict }
+        let listed = named.filter { $0.evidence.year != .conflict }
+        let agrees = listed.isEmpty ? !named.contains { $0.evidence.number == .printed }
+            : listed.contains { GuideSet.numberKey($0.card.number) == GuideSet.numberKey(number) }
+        // And a number that is somebody else's in the lists of that very set comes from another card's back, or
+        // with a misread year. Only a player whom both sides name and no set of the brand knows can be of another
+        // sport, whose sets have the same maker and year.
+        let otherSport = back.lines.contains { GuideMatcher.title($0.text, names: frontParsed.player) }
+            && !named.contains { GuideSet.makerKey($0.brand) == GuideSet.makerKey(brand) }
+        let another = !otherSport && matcher?.isOtherCard(year: year, brand: brand, number: number, player: player) ?? false
+        let complete = numbered && agrees && !another && !year.isEmpty && !brand.isEmpty && !player.isEmpty
         var reading = DeviceCardReading(
             confidence: complete ? .ocrOnly : .unreadable,
             year: year,
@@ -419,10 +426,7 @@ public enum OnDeviceCardReader {
     /// else in the statistics says nothing.
     static func isCardNumber(_ number: String, front: [ReadLine], back: [ReadLine]) -> Bool {
         guard !number.isEmpty else { return false }
-        let marked = "(?:#|(?<![A-Z])NO\\.?)\\s*" + NSRegularExpression.escapedPattern(for: number) + "(?![A-Z0-9])"
-        if (front + back).contains(where: { $0.text.uppercased().range(of: marked, options: .regularExpression) != nil }) {
-            return true
-        }
+        if (front + back).contains(where: { OnDeviceVisionEngine.markedCardNumber(in: $0.text) == number }) { return true }
         let heading = back.filter { $0.y <= 0.25 && GuideMatcher.isFigure($0.text) }
         return back.indices.contains { index in
             let text = back[index].text.trimmingCharacters(in: .whitespaces)

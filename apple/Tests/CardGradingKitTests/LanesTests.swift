@@ -324,6 +324,15 @@ struct LanesTests {
         #expect(reopened.authToken == "home-token")
         #expect(LaneServer.tokensSeen["home.local"] == ["Bearer home-token"])
         #expect(LaneServer.tokensSeen["other.local"] == ["", "Bearer other-token"])
+        // a connect form shows the token in use: with the address of another server, that one's is taken
+        let shown = reopened.authToken
+        #expect(shown == "home-token")
+        #expect(reopened.token(for: "http://other.local:8765", entered: shown, filled: shown) == "other-token")
+        #expect(reopened.token(for: "http://third.local", entered: shown, filled: shown) == "")
+        #expect(reopened.token(for: "http://home.local:8765/", entered: shown, filled: shown) == "home-token")
+        // what was typed counts for the address that was typed with it, an emptied field too
+        #expect(reopened.token(for: "http://third.local", entered: "third-token", filled: shown) == "third-token")
+        #expect(reopened.token(for: "http://home.local:8765", entered: "", filled: shown) == "")
         // one that was taken out is gone for good
         reopened.authToken = ""
         _ = await reopened.connect(to: "http://other.local:8765")

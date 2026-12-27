@@ -407,6 +407,12 @@ public final class AppStore: ObservableObject {
         return isCurrentServer(server) ? authToken : keptTokens[endpoint] ?? ""
     }
 
+    /// The access token to try an address with: what was entered or, while the field still holds what the app
+    /// filled in itself, the token of that very server.
+    public func token(for server: String, entered: String, filled: String) -> String {
+        entered == filled ? token(for: server) : entered
+    }
+
     private func resetLibraryWork() {
         keptClient = nil
         aiGradingCardIds = []

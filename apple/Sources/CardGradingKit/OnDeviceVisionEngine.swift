@@ -660,7 +660,7 @@ public actor OnDeviceVisionEngine {
             let upper = line.uppercased()
 
             // Priority 3: Explicit `#` or `NO.` prefix (e.g. "#57", "NO. 1", "#US175", "#228A")
-            if let explicit = extractExplicitCardNumber(from: upper), !isValidCardYear(explicit), !isBase(explicit) {
+            if let explicit = markedCardNumber(in: line), !isValidCardYear(explicit), !isBase(explicit) {
                 if 3 > numberPriority {
                     numberPriority = 3
                     detectedNumber = explicit
@@ -696,6 +696,15 @@ public actor OnDeviceVisionEngine {
             cardNumber: detectedNumber,
             brand: detectedBrand
         )
+    }
+
+    /// The number that a line marks as the card's: "#57", "No. 12", "Card No. 228 of 660". In a sentence the same
+    /// mark says something else: "ranked No. 3 in NL", "No. 1 pick of the draft".
+    static func markedCardNumber(in line: String) -> String? {
+        guard let mark = line.range(of: #"^[^A-Za-z0-9]*(?i:card\s+)?(?:#|(?i:no)\.?)\s*[A-Za-z0-9-]+"#, options: .regularExpression),
+              line[mark.upperBound...].range(of: #"\b(?!of\b)[a-z]{2,}|\b(?i:draft|pick|choice|round)\b"#,
+                                             options: .regularExpression) == nil else { return nil }
+        return extractExplicitCardNumber(from: line.uppercased())
     }
 
     /// "2B" in the heading "# 2B 3B HR" of a record, and the position "OF-1B", are no card numbers.

@@ -11,6 +11,7 @@ struct ConnectionSheet: View {
 
     @State private var manualURL: String = ""
     @State private var manualToken: String = ""
+    @State private var filledToken: String = ""
     @State private var testing: Bool = false
     @State private var statusBanner: String?
     @State private var statusIsError: Bool = false
@@ -183,6 +184,7 @@ struct ConnectionSheet: View {
             .onAppear {
                 manualURL = store.serverURLString
                 manualToken = store.authToken
+                filledToken = manualToken
                 discovery.start()
             }
             .onDisappear {
@@ -191,9 +193,7 @@ struct ConnectionSheet: View {
         }
     }
 
-    /// Connects to a server that was tapped. The access token of the server in use stays with that one.
     private func connect(to address: String) async {
-        if manualToken == store.authToken { manualToken = store.token(for: address) }
         manualURL = address
         await connectManual()
     }
@@ -202,15 +202,19 @@ struct ConnectionSheet: View {
         testing = true
         statusBanner = nil
         defer { testing = false }
+        // The access token of the server in use stays with that one, whether another was tapped or typed.
+        let token = store.token(for: manualURL, entered: manualToken, filled: filledToken)
+        if token != manualToken { (manualToken, filledToken) = (token, token) }
         do {
-            let ping = try await store.testConnection(urlString: manualURL, token: manualToken)
-            guard !ping.authRequired || !manualToken.isEmpty else {
+            let ping = try await store.testConnection(urlString: manualURL, token: token)
+            guard !ping.authRequired || !token.isEmpty else {
                 statusIsError = true
                 statusBanner = "Enter the server\u{2019}s access token."
                 return
             }
-            let ok = await store.connect(to: manualURL, token: manualToken)
+            let ok = await store.connect(to: manualURL, token: token)
             if ok {
+                filledToken = token
                 statusIsError = false
                 statusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
             } else {

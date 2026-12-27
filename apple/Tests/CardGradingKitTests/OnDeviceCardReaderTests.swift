@@ -324,6 +324,25 @@ struct OnDeviceCardReaderTests {
         #expect(OnDeviceCardReader.isCardNumber("228", front: [], back: heading + [ReadLine("Card No. 228 of 660")]))
     }
 
+    @Test("A number is one that a line begins with: not a rank, a draft pick or a figure of the story")
+    func numbersOfTheStory() {
+        let marked = OnDeviceVisionEngine.markedCardNumber
+        #expect(marked("No. 549") == "549" && marked("#57 John Smith") == "57" && marked("Card No. 228 of 660") == "228")
+        #expect(marked("CARD NO. 12") == "12")
+        for text in ["A, 1968, & ranked No. 3 in NL", "No. 3 in the NL", "Wears No. 5", "No. 1 pick of the draft in 1977.", "#1 DRAFT PICK", "1968"] {
+            #expect(marked(text) == nil, "\(text)")
+        }
+
+        let story = Self.back("JIM BREWER", number: "549", copyright: "© 1968 TOPPS CHEWING GUM, INC.", seasons: ["1966", "1967"]).lines
+            + [ReadLine("A, 1967, & ranked No. 3 in NL", x: 0.10, y: 0.80, width: 0.60, height: 0.03)]
+        #expect(!OnDeviceCardReader.isCardNumber("3", front: [], back: story))
+        for lists in [GuideMatcher(guide: Self.makeGuide()), nil] {
+            let brewer = OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine("JIM BREWER")]),
+                                                      back: SideOCRResult(lines: story), matcher: lists)
+            #expect(brewer.isIdentifiable && brewer.cardNumber == "549" && brewer.year == "1968")
+        }
+    }
+
     @Test("A number that contradicts the lists is not saved, one that several sets share is")
     func listedPlayerUnderAnotherNumber() {
         let front = SideOCRResult(lines: [ReadLine("PETE ROSE")])
@@ -337,6 +356,42 @@ struct OnDeviceCardReaderTests {
                                                   matcher: GuideMatcher(guide: guide))
         #expect(shared.confidence == .ocrOnly && shared.isIdentifiable && shared.suggestions.count >= 2)
         #expect([shared.year, shared.brand, shared.cardNumber] == ["1975", "TOPPS", "320"])
+    }
+
+    @Test("A year that contradicts the lists is not saved: the player has this very number in another year")
+    func listedPlayerInAnotherYear() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        func read(_ number: String) -> DeviceCardReading {
+            OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine("PETE ROSE")]),
+                                         back: Self.back("PETE ROSE", number: number, copyright: "© 1978 TOPPS CHEWING GUM, INC.",
+                                                         seasons: ["1976", "1977"]), matcher: matcher)
+        }
+        let misread = read("320")
+        #expect(!misread.isIdentifiable && misread.suggestions.first?.card.number == "320")
+        // under another number it is a card of a set that is not in the lists
+        let unlisted = read("20")
+        #expect(unlisted.confidence == .ocrOnly && [unlisted.year, unlisted.cardNumber] == ["1978", "20"])
+    }
+
+    @Test("A number that the set's list has for somebody else is saved only for a player of another sport")
+    func numberOfSomebodyElse() {
+        func read(_ back: String, _ brand: String = "Topps", front: String = "WALTER PAYTON") -> DeviceCardReading {
+            let guide = OfflineGuide(version: "test-2", sets: [
+                GuideSet(year: "1975", brand: brand, cards: [GuideCard(number: "228", player: "GEORGE BRETT")]),
+                GuideSet(year: "1974", brand: "Topps", cards: [GuideCard(number: "7", player: "CATFISH HUNTER")]),
+            ])
+            return OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine(front)]),
+                                                back: Self.back(back, number: "228"), matcher: GuideMatcher(guide: guide))
+        }
+        #expect(!read("KANSAS CITY").isIdentifiable)
+        // a card of another sport has the maker and the year of the listed set, and its own player on both sides
+        let payton = read("WALTER PAYTON")
+        #expect(payton.confidence == .ocrOnly && payton.cardNumber == "228" && payton.player == "WALTER PAYTON")
+        #expect(read("WALTER JERRY PAYTON • RB").isIdentifiable)
+        // of a player whom the lists know from another year of this set, the year was misread
+        #expect(!read("CATFISH HUNTER", front: "CATFISH HUNTER").isIdentifiable)
+        // and of a set that is not listed nothing is known
+        #expect(read("KANSAS CITY", "Topps Football").isIdentifiable)
     }
 
     @Test("Without a copyright line the card is of the year after its last season, not of a season")

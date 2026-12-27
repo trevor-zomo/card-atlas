@@ -33,7 +33,7 @@ open apple/build/CardAtlas.app
 ### Connecting & Adding Cards on Mac
 
 - **Server connection:** The Mac app defaults to connecting to a network server (such as a NAS). Open **Tools → Server** to enter a server address or select **This Mac** to run the embedded local Python engine. If a server that the app did not start already answers on that port, the panel says **Started outside the app**: the folder, access token, and Wi-Fi setting apply only after you stop that server and press **Restart the server**.
-- **Access tokens:** Each server keeps the token you entered for it. Connecting to another address never sends it along.
+- **Access tokens:** Each server keeps the token you entered for it. When you pick or type the address of another server, the form takes the token of that one, or none, and never sends the first along.
 - **Single photos:** Open **Add cards → Add from a card photo**, inspect the card in Card Show Mode, and select **Add to Library**. Dropping a single image never pulls in the rest of its folder.
 - **Folder imports:** Choose or drop one folder, verify the path and pairing order, and confirm. When sending a Mac folder to a remote server, update the server first—the Mac app transmits scanner files along with their pairing order so the server can detect skipped sides and apply calibrated physical dimensions when DPI is reliable.
 - **Rescans:** Opening photo or folder import from a prepared rescan keeps the chosen target physical copy attached.
@@ -76,9 +76,9 @@ At a card show or whenever your Mac/NAS is unreachable, the iPhone app works com
 - **Honest confidence:** Most card fronts display a player name and team without a year or card number, and the same player can appear in up to a dozen sets. Card Show Mode ranks every matching set best-first so you can tap the right one. Narrowing tools:
   - Set **Looking through** to the set of the box in front of you.
   - Visual likeness against your own scanned cards of a set (when offline prints are built).
-  - **Add a Photo of the Back**—only a matching card number *together* with the player name is marked *sure*. When the back or the front names another player in full, the card is never *sure* or *likely*.
+  - **Add a Photo of the Back**—only a matching card number *together* with the player name is marked *sure*. When the front names another player in full, or the back does and only part of the match was read, the card is never *sure* or *likely*. The two people of one card, a team's manager and the players on a team's back count as its own.
   - `1975 Topps` and `1975 Topps Mini` are always shown together because they differ only in physical size, which a handheld photo cannot reliably measure.
-- **Reading scanned cards on the device:** **Read on iPhone** (or **Mac**) uses the same matching for cards of the library. It saves an identity only with a card number that is printed as one (marked with `#` or `No.`, or larger than the statistics) and that does not contradict the lists. Any other card stays as it is, for the library's reader or for you, with the closest cards as suggestions.
+- **Reading scanned cards on the device:** **Read on iPhone** (or **Mac**) uses the same matching for cards of the library. It saves an identity only with a card number that is printed as one (marked with `#` or `No.` at the start of its line, or larger than the statistics) and when number and year do not contradict the lists: the same player under another number, the same number in another year, or somebody else's number. Any other card stays as it is, for the library's reader or for you, with the closest cards as suggestions.
 
 ### Offline Upload Queue & Library Safety
 

@@ -36,6 +36,7 @@ struct ToolsView: View {
     @StateObject private var macDiscovery = BonjourDiscovery()
     @State private var remoteURLDraft: String = ""
     @State private var remoteTokenDraft: String = ""
+    @State private var remoteTokenFilled: String = ""
     @State private var testingRemote: Bool = false
     @State private var remoteStatusBanner: String?
     @State private var remoteStatusIsError: Bool = false
@@ -154,6 +155,7 @@ struct ToolsView: View {
             #if os(macOS)
             remoteURLDraft = server.remoteServerURL
             remoteTokenDraft = server.remoteToken
+            remoteTokenFilled = server.remoteToken
             if server.backendMode == .remote {
                 macDiscovery.start()
             }
@@ -1380,9 +1382,7 @@ struct ToolsView: View {
                                 }
                                 Spacer()
                                 Button("Use") {
-                                    let address = found.url.absoluteString
-                                    if remoteTokenDraft == server.remoteToken { remoteTokenDraft = store.token(for: address) }
-                                    remoteURLDraft = address
+                                    remoteURLDraft = found.url.absoluteString
                                     Task { await testAndConnectRemote() }
                                 }
                                 .buttonStyle(.tonal)
@@ -1496,15 +1496,19 @@ struct ToolsView: View {
         testingRemote = true
         remoteStatusBanner = nil
         defer { testingRemote = false }
+        // The access token of the server in use stays with that one, whether another was picked or typed.
+        let token = store.token(for: remoteURLDraft, entered: remoteTokenDraft, filled: remoteTokenFilled)
+        if token != remoteTokenDraft { (remoteTokenDraft, remoteTokenFilled) = (token, token) }
         do {
-            let ping = try await store.testConnection(urlString: remoteURLDraft, token: remoteTokenDraft)
-            guard !ping.authRequired || !remoteTokenDraft.isEmpty else {
+            let ping = try await store.testConnection(urlString: remoteURLDraft, token: token)
+            guard !ping.authRequired || !token.isEmpty else {
                 remoteStatusIsError = true
                 remoteStatusBanner = "Enter the server\u{2019}s access token."
                 return
             }
-            let ok = await server.connectRemote(url: remoteURLDraft, token: remoteTokenDraft, store: store)
+            let ok = await server.connectRemote(url: remoteURLDraft, token: token, store: store)
             if ok {
+                remoteTokenFilled = token
                 remoteStatusIsError = false
                 remoteStatusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
             } else {

@@ -406,6 +406,18 @@ public struct GuideMatcher: Sendable {
         return trimmed.contains(where: \.isNumber) && trimmed.allSatisfy { $0.isNumber || $0 == "." || $0 == "-" }
     }
 
+    /// Whether two lines of an upright side stand at the same height.
+    private static func inOneRow(_ a: ReadLine, _ b: ReadLine) -> Bool {
+        min(a.y + a.height, b.y + b.height) - max(a.y, b.y) >= 0.5 * min(a.height, b.height)
+    }
+
+    /// Whether a line with a year names nothing but the maker: "O 1981 FLEER CO." is a copyright line whose © and
+    /// CORP. were misread.
+    private static func namesOnlyTheSet(_ words: [String], _ makers: Set<String>) -> Bool {
+        words.contains { $0 != "O" && makers.contains($0) }
+            && words.allSatisfy { makers.contains($0) || ["O", "C", "CO", "INC", "GUM", "COMPANY"].contains($0) }
+    }
+
     /// How large a piece of text is printed, whichever way it runs: from the room that each of its characters takes.
     static func printSize(_ line: ReadLine) -> Double {
         let characters = line.text.filter { !$0.isWhitespace }.count
@@ -440,6 +452,23 @@ public struct GuideMatcher: Sendable {
         return a.count >= 3 && b.count >= 3 && a.prefix(3) == b.prefix(3)
     }
 
+    /// Whether the title of a card names a person: "KEN BRETT" is Kenny Brett, and "GUIDRY / TOMMY JOHN" names
+    /// Tommy John and Ron Guidry.
+    static func title(_ title: String, names person: String) -> Bool {
+        let person = words(person)
+        guard let first = person.first, let last = surname(of: person) else { return false }
+        return title.split(whereSeparator: { "/&,:;()".contains($0) }).map { words(String($0)) }.contains { part in
+            part.contains { lettersApart(Array($0.utf8), Array(last.utf8), limit: 1) != nil }
+                && (part.count == 1 || part.dropLast().contains { sameFirstName($0, first) })
+        }
+    }
+
+    /// Whether a title is that of a team's card: "CALIFORNIA ANGELS", "REDS TEAM", but not "VIDA BLUE".
+    private static func isTeam(_ title: String) -> Bool {
+        guard let last = words(title).last(where: { $0 != "TEAM" && $0 != "CARD" }) else { return false }
+        return last != "BLUE" && clubs.contains(last)
+    }
+
     /// What one photographed side says.
     private struct Side {
         var isBack = false
@@ -464,6 +493,7 @@ public struct GuideMatcher: Sendable {
         var nameLine = ""
         /// The side has a title of a card of several players ("'74 VICTORY LEADERS", "MOST VALUABLE PLAYERS").
         var hasOtherTitle = false
+        var hasManager = false
         var titleWords: Set<String> = []
 
         func showsTitle(_ name: String) -> Bool {
@@ -488,8 +518,7 @@ public struct GuideMatcher: Sendable {
         var headings: [ReadLine] = []
         // the lines that name a card, or the surname of one, with the number that they begin with
         var naming: [(line: ReadLine, entries: Set<Int>, leading: String?)] = []
-        var seasons: [Int] = []
-        var hasManager = false
+        var seasons: [(year: Int, line: ReadLine)] = []
         var clubWords: [String] = []
         var bestNameLine: (text: String, rank: Int) = ("", 0)
         let upright = lines.filter { $0.text.count >= 4 && $0.width > $0.height }.count * 2 >= lines.filter { $0.text.count >= 4 }.count
@@ -532,7 +561,7 @@ public struct GuideMatcher: Sendable {
                 || words.contains("PRTD") || words.contains("PRINTED") || words.contains("CHEWING")
                 || words.contains("CORP")
             if isCopyright { marks += 2 }
-            if words.contains("MGR") || words.contains("MANAGER") { hasManager = true }
+            if words.contains("MGR") || words.contains("MANAGER") { side.hasManager = true }
             if words.contains(where: Self.titlesOfOtherCards.contains) { side.hasOtherTitle = true }
             if words.count <= 2, let last = words.last, Self.clubs.contains(last) { clubWords.append(last) }
 
@@ -540,7 +569,7 @@ public struct GuideMatcher: Sendable {
             for word in words {
                 if word == "TCG" || word == "TOPPS" {
                     if makers.contains("TOPPS") || side.maker.isEmpty { side.maker = "TOPPS" }
-                } else if makers.contains(word), isCopyright || words.count <= 3 {
+                } else if makers.contains(word), word != "O" || words.contains("PEE"), isCopyright || words.count <= 3 {
                     side.maker = word
                 } else if let other = Self.otherMakers[word], isCopyright || words.count <= 2 {
                     side.otherMaker = other
@@ -549,14 +578,14 @@ public struct GuideMatcher: Sendable {
             if words.joined(separator: " ").contains("UPPER DECK") { side.otherMaker = "Upper Deck" }
             let years = Self.years(in: text)
             if let latest = years.max() {
-                if isCopyright {
+                if isCopyright || Self.namesOnlyTheSet(words, makers) {
                     side.copyrightYear = max(side.copyrightYear ?? 0, latest)
                 } else if !words.contains("BORN") {   // a birthday says nothing of the set's year
                     side.years.formUnion(years)
                     // a season of the record: a line that is a year, or begins with one ("1974 PIRATES")
                     let first = text.trimmingCharacters(in: .whitespaces).prefix(4)
                     if let season = Int(first), first.count == 4, years.contains(season), text.count <= 24 {
-                        seasons.append(season)
+                        seasons.append((season, line))
                     }
                 }
             }
@@ -651,15 +680,20 @@ public struct GuideMatcher: Sendable {
         side.isBack = figures >= Self.figuresOfABack || marks >= 2 || !side.headingNumbers.isEmpty
 
         // a team's own card names its manager and the team: "Earl Weaver, Mgr." above ORIOLES
-        if hasManager {
+        if side.hasManager {
             for club in clubWords {
                 for hit in teamCards[club] ?? [] where side.names[hit] == nil { side.names[hit] = .team }
             }
         }
 
         // the last season of the record: the latest year that stands in a run of seasons (a year
-        // that was misread stands alone: "1989" among 1968 to 1974)
-        let sorted = Set(seasons).sorted()
+        // that was misread stands alone: "1989" among 1968 to 1974). It begins its row or is one of a column of
+        // years: any other figure is a total of the career ("2014" innings in the row of LIFE).
+        let sorted = Set(seasons.filter { year, line in
+            guard upright, Self.isFigure(line.text) else { return true }
+            return !lines.contains { $0.x < line.x - 0.01 && Self.inOneRow($0, line) }
+                || seasons.contains { $0.year != year && abs($0.year - year) <= 3 && abs($0.line.x - line.x) <= 0.03 }
+        }.map(\.year)).sorted()
         side.latestSeason = sorted.last { year in sorted.count == 1 || sorted.contains { $0 < year && year - $0 <= 3 } }
             ?? sorted.last
 
@@ -716,17 +750,35 @@ public struct GuideMatcher: Sendable {
     // MARK: - Matching
 
     private func singlePlayer(on side: Side) -> String? {
-        let names = Set(side.names.compactMap { index, level -> String? in
-            guard level == .exact, entries[index].isPerson else { return nil }
+        let named = players(on: side)
+        return named.count == 1 ? named[0] : nil
+    }
+
+    /// The players whose whole names stand on a side.
+    private func players(on side: Side) -> [String] {
+        var names: [String: [String]] = [:]   // (one name can be spelled in two ways: "STEVE & CARLTON" in a list)
+        for (index, level) in side.names {
+            guard level == .exact, entries[index].isPerson else { continue }
             let entry = entries[index]
             if side.isBack && !side.nameHeadings.contains(index) && !side.numberBesideName.contains(index)
-                && !side.printedNumbers.contains(entry.numberKey) { return nil }
+                && !side.printedNumbers.contains(entry.numberKey) { continue }
             // Team headings can look like two-word names alongside the manager's name.
             guard let name = guide.sets[entry.set].cards[entry.card].names.first,
-                  Self.clubs.isDisjoint(with: Self.words(name)) else { return nil }
-            return name
-        })
-        return names.count == 1 ? names.first : nil
+                  Self.clubs.isDisjoint(with: Self.words(name)) else { continue }
+            names[Self.words(name).joined(), default: []].append(name)
+        }
+        return names.values.compactMap { spelled in
+            Dictionary(grouping: spelled) { $0 }.max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }?.key
+        }.sorted()
+    }
+
+    /// Whether the lists have a set's card of this number as somebody else's.
+    func isOtherCard(year: String, brand: String, number: String, player: String) -> Bool {
+        let set = GuideSet.id(year: year, brand: brand)
+        let cards = (byNumber[GuideSet.numberKey(number)] ?? []).filter { entries[$0].setId == set }
+        return !cards.isEmpty && !cards.contains { index in
+            guide.sets[entries[index].set].cards[entries[index].card].names.contains { Self.title($0, names: player) }
+        }
     }
 
     /// Examine the designated front and back independently. A name taken from the back
@@ -741,7 +793,7 @@ public struct GuideMatcher: Sendable {
         let indices = (byNumber[number] ?? []).filter { entries[$0].setId == top.setId }
         let name = top.card.names.first ?? top.card.player
         let title = face.showsTitle(name)
-        if indices.contains(where: { face.names[$0] == .exact }) { evidence.front = name }
+        if indices.contains(where: { face.names[$0] == .exact || face.names[$0] == .team }) { evidence.front = name }
         if title { evidence.front = name }
         if indices.contains(where: { reverse.names[$0] == .exact }) { evidence.back = name }
         if reverse.isBack && (reverse.printedNumbers.contains(number)
@@ -982,15 +1034,44 @@ public struct GuideMatcher: Sendable {
             return match
         }
 
+        // Somebody whom a side names, and nobody of the card: on the back of a team's card stand its players and
+        // on its front the manager, and a title such as "ROOKIE PITCHERS" does not say who they are.
+        let ofATeam = top.card.names.contains(where: Self.isTeam)
+        let ofOnePlayer = entryIsPerson(top) && !ofATeam
+        func stranger(on side: Side) -> String? {
+            let named = players(on: side)
+            guard ofOnePlayer || named.count == 1 && !side.hasOtherTitle && !(ofATeam && (side.isBack || side.hasManager)),
+                  !named.contains(where: { name in top.card.names.contains { Self.title($0, names: name) } })
+            else { return nil }
+            return named.first
+        }
+
         // The whole name of another player was read: "JOHN STARKS" is not Duane Starks, and "RAMON AVILES" is
-        // not the Kansas City Chiefs. A surname with a number, or a number with a year, is no answer then.
-        if top.evidence.name == .surname || top.evidence.name == GuideEvidence.Name.none,
-           let other = read.filter({ !$0.hasOtherTitle }).compactMap({ singlePlayer(on: $0) }).first(where: { name in
-               let first = Self.words(name).first ?? ""
-               return !top.card.names.contains { Self.sameFirstName(Self.words($0).first ?? "", first) }
-           }) {
+        // not the Kansas City Chiefs. A surname with a number, or a number with a year, is no answer then, and
+        // neither is a player of the story whose number is among the statistics.
+        let halfRead = switch top.evidence.name {
+        case .surname, .close, .none: true
+        case .exact: top.evidence.number == .seen
+        default: false
+        }
+        if halfRead, let other = read.compactMap(stranger).first {
             match.confidence = .unsure
-            match.note = "\(CardLogic.nice(other)) was read, and no card of that name in your lists fits the back."
+            let own = candidates.filter { candidate in
+                candidate.evidence.year != .conflict && candidate.evidence.maker != .conflict
+                    && candidate.card.names.contains { Self.title($0, names: other) }
+            }
+            if own.isEmpty {
+                match.note = "\(CardLogic.nice(other)) was read, and no card of that name in your lists fits the back."
+            } else {
+                match.candidates = own + candidates.filter { !own.contains($0) }
+                match.note = "The card number could not be read on the back."
+            }
+            return match
+        }
+        if read.contains(where: { !$0.isBack && stranger(on: $0) != nil }) {
+            match.confidence = .unsure
+            match.conflictingFaces = true
+            match.note = "The names on the front and back differ. Check both images."
             return match
         }
 
