@@ -72,6 +72,11 @@ PAGE = 50
 LOT_RE = re.compile(r"\blots?\b|\blot\(|\(\d+\)\s*(?:cards?|different)|\bcomplete set\b|\bpartial set\b", re.I)
 # "PSA 3 MK", "PSA 8 NM-MT (OC)", "PSA 1(mc) PR": a grade with a qualifier is not a plain grade
 QUALIFIER_RE = re.compile(r"\(\s*(?:OC|ST|PD|OF|MK|MC)\s*\)|(?-i:\b(?:OC|ST|PD|OF|MK|MC)\b)", re.I)
+# Why the images of a card are not to be had. After any other failure the next run asks again
+FINAL_RE = re.compile(r"front (too small|not a JPEG \(b.(?!<)|HTTP 404|HTTP 410|gone)|no large image")
+# What some hosts answer for an image that they do not have, and others to whatever they are asked too fast
+NOT_GIVEN = ("refused with HTTP 403", "refused with a page")
+MAX_MISSING = 50   # cards in a row that are not given while others are: there may be gaps in an archive
 STOP = threading.Event()
 
 
@@ -89,10 +94,12 @@ class Api:
         self.answered = 0
         self.calls = 0
         self.refused = 0
+        self._refusals = 0   # in a row
         self._ok_run = 0
         self._last = 0.0
 
     def get(self, path: str = "", params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """The answer, ``{}`` when the API knows of no such thing, or None when it does not answer."""
         url = API + path + ("?" + urllib.parse.urlencode(params, safe=",") if params else "")
         attempt = 0
         while not STOP.is_set():
@@ -105,6 +112,7 @@ class Api:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
                 with urllib.request.urlopen(req, timeout=45) as resp:
                     data = json.loads(resp.read())
+                self._refusals = 0
                 self._ok_run += 1
                 self.answered += 1
                 if self.answered % 1500 == 0:   # a refusal is not held against the API for ever
@@ -116,8 +124,10 @@ class Api:
             except urllib.error.HTTPError as err:
                 code = err.code
                 if code in (400, 404):
-                    return None
+                    self._refusals = 0
+                    return {}
                 reason = f"HTTP {code}"
+                told = err.headers.get("Retry-After") or ""
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError, OSError) as err:
                 code = 0
                 reason = f"{type(err).__name__}: {err}"
@@ -125,9 +135,14 @@ class Api:
             self._ok_run = 0
             if code in (403, 429):   # refused: the API is saying "slower"
                 self.refused += 1
+                self._refusals += 1
+                if self._refusals == 5:
+                    log(f"the API refused five requests in a row ({reason}): stopping")
+                    STOP.set()
+                    return None
                 self.floor = max(self.floor, min(10.0, self.interval * 1.1))   # never again as fast as this
                 self.interval = min(15.0, self.interval * 1.35)
-                pause = min(900, 90 * attempt)
+                pause = int(told) if told.isdigit() else min(900, 90 * attempt)
             else:
                 pause = min(300, 15 * attempt)
             log(f"API {reason}; waiting {pause}s (request interval now {self.interval:.2f}s)")
@@ -167,11 +182,14 @@ def fetch_image(url: str, dest: Path) -> dict[str, Any]:
     for attempt in range(4):
         if attempt and STOP.is_set():
             return {"error": "stopped"}
+        wait = 5 * (attempt + 1)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=120) as resp:
                 data = resp.read()
             size = jpeg_size(data)
+            if size is None and data.lstrip().startswith(b"<"):
+                return {"error": NOT_GIVEN[1]}
             if size is None:
                 return {"error": f"not a JPEG ({data[:8]!r}, {len(data)} bytes)"}
             tmp = dest.with_suffix(".part")
@@ -182,9 +200,14 @@ def fetch_image(url: str, dest: Path) -> dict[str, Any]:
             last = f"HTTP {err.code}"
             if err.code in (404, 410):
                 break
+            if err.code == 403:
+                return {"error": NOT_GIVEN[0]}
+            told = err.headers.get("Retry-After") or ""
+            wait = int(told) if told.isdigit() else wait
+            last = "refused with HTTP 429" if err.code == 429 else last
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
             last = f"{type(err).__name__}: {err}"
-        STOP.wait(5 * (attempt + 1))
+        STOP.wait(wait)
     return {"error": last}
 
 
@@ -230,7 +253,11 @@ class Collector:
         self.records: dict[str, dict[str, Any]] = {}     # sale id -> what was written to records.jsonl
         self.items: dict[str, dict[str, Any]] = {}       # sale id -> item answer
         self.done_keys: set[str] = set()                 # cert (or sale id) of every card in the manifest
-        self.failed: dict[str, str] = {}                 # sale id -> why its images were not had
+        self.failed: dict[str, str] = {}                 # sale id -> why its images are not to be had
+        self.refused = 0                                 # cards in a row that the image host turned away
+        self.missing = 0                                 # and that it did not give although it gave others
+        self.had: dict[str, str] = {}                    # an image of each host that it gave before
+        self.asking = threading.Lock()
         self.taken_keys: set[str] = set()                # keys of taken sales, so a card sold twice is taken once
         self.by_grade: collections.Counter[str] = collections.Counter()
         self.bytes = 0
@@ -270,11 +297,23 @@ class Collector:
             self.done_keys.add(row["key"])
             self.by_grade[row["grade"]] += 1
             self.bytes += row["front"]["bytes"] + (row.get("back") or {}).get("bytes", 0)
+            url = self.items.get(row["id"], {}).get("largeImage1") or ""
+            self.had[urllib.parse.urlparse(url).netloc] = url
         for row in lines("failed.jsonl"):
-            self.failed[row["id"]] = row["why"]
+            if FINAL_RE.match(row["why"]):
+                self.failed[row["id"]] = row["why"]
         state = self.out / "state.json"
         if state.exists():
             self.state = json.loads(state.read_text())
+            if "whole" not in self.state:
+                # Earlier versions took a page without an answer for the last one: such queries are asked again when
+                # none of the sales can be of their last page. (One that was cut listed none itself)
+                listed = collections.Counter(rec["slice"] for rec in self.records.values())
+                self.state["slices"] = {
+                    key: walked for key, walked in self.state["slices"].items()
+                    if listed[key] > (min(walked["total"], MAX_ROWS) - 1) // PAGE * PAGE}
+        self.state["whole"] = True
+        self.refused_before = set(self.state.setdefault("refused", []))
         if self.records:
             log(f"resuming: {len(self.records)} sales listed, {len(self.done_keys)} cards complete, "
                 f"{len(self.state['slices'])} queries finished")
@@ -313,16 +352,55 @@ class Collector:
 
     def _fail(self, row: dict[str, Any], why: str) -> None:
         with self.lock:
-            self.failed[row["id"]] = why
-            self.f_failed.write(json.dumps({"id": row["id"], "key": row["key"], "why": why}) + "\n")
-            self.f_failed.flush()
+            if FINAL_RE.match(why):
+                self.failed[row["id"]] = why
+                self.f_failed.write(json.dumps({"id": row["id"], "key": row["key"], "why": why}) + "\n")
+                self.f_failed.flush()
+            else:
+                self.unanswered += 1
             self.skips["images: " + why.split(" (")[0].split(":")[0]] += 1
+            self.refused = self.refused + 1 if "refused" in why else 0
+            self.missing += "not given" in why
+            if self.refused == 5 or self.missing == MAX_MISSING:
+                log(f"the image host refused {'five' if self.refused == 5 else MAX_MISSING} cards in a row: stopping")
+                STOP.set()
+
+    def _gives_others(self, host: str) -> bool:
+        """Whether a host that refuses an image still gives one that was had from it before."""
+        with self.asking:
+            known = self.had.pop(host, "")   # (when that is refused too, it is not asked for again)
+            if not known:
+                return False
+            try:
+                with urllib.request.urlopen(urllib.request.Request(known, headers={"User-Agent": USER_AGENT}),
+                                            timeout=60) as resp:
+                    given = resp.read(2) == b"\xff\xd8"
+            except OSError:
+                given = False
+            if given:
+                self.had[host] = known
+            return given
+
+    def _image(self, url: str, dest: Path) -> dict[str, Any]:
+        """``fetch_image``. One that is refused while others are given is gone when the next run is refused it too."""
+        host = urllib.parse.urlparse(url).netloc
+        got = fetch_image(url, dest)
+        if got.get("error") in NOT_GIVEN and self._gives_others(host):
+            got = fetch_image(url, dest)
+            if got.get("error") in NOT_GIVEN:
+                if url in self.refused_before:
+                    return {"error": "gone"}
+                self.state["refused"].append(url)
+                return {"error": "not given"}
+        if "error" not in got:
+            self.had[host] = url
+        return got
 
     def _download(self, row: dict[str, Any], item: dict[str, Any]) -> None:
         try:
             folder = self.out / "images" / grade_dir(row["grade"])
             folder.mkdir(parents=True, exist_ok=True)
-            front = fetch_image(item["largeImage1"], folder / f"{row['key']}_front.jpg")
+            front = self._image(item["largeImage1"], folder / f"{row['key']}_front.jpg")
             if "error" in front:
                 if front["error"] == "stopped":
                     return None   # not a failure: the next run fetches it
@@ -332,8 +410,13 @@ class Collector:
                 return self._fail(row, f"front too small ({front['width']}x{front['height']})")
             back = None
             if item.get("largeImage2"):
-                back = fetch_image(item["largeImage2"], folder / f"{row['key']}_back.jpg")
-                if "error" in back:
+                back = self._image(item["largeImage2"], folder / f"{row['key']}_back.jpg")
+                problem = back.get("error", "")
+                if problem == "stopped":
+                    return None
+                if problem and not FINAL_RE.match("front " + problem):
+                    return self._fail(row, "back " + problem)
+                if problem:   # there is none
                     back = None
             host = urllib.parse.urlparse(item["largeImage1"]).netloc
             rel = "images/" + grade_dir(row["grade"])
@@ -347,6 +430,7 @@ class Collector:
                 self.f_manifest.write(json.dumps(line) + "\n")
                 self.f_manifest.flush()
                 self.done_keys.add(row["key"])
+                self.refused = self.missing = 0
                 self.by_grade[row["grade"]] += 1
                 self.bytes += front["bytes"] + (back or {}).get("bytes", 0)
         except Exception as err:   # never let one card stop the run
@@ -375,43 +459,48 @@ class Collector:
 
     # ---- the queries -----------------------------------------------------------------------
     def _query(self, grade: str, years: tuple[int, int], sort: str, page: int) -> tuple[list[dict[str, Any]], int]:
+        """The sales of a page and how many the query has, -1 when it is not answered."""
         answer = self.api.get(params={
             "gradingService": "PSA", "grades": grade, "category": ",".join(SPORTS),
             "yearMin": years[0], "yearMax": years[1], "page": page, "size": PAGE, "sort": sort})
-        if answer is None:
+        if answer is None or not (answer or page):   # (a page after the last one may be unknown to the API)
             return [], -1
         return ((answer.get("_embedded") or {}).get("SalesRecords") or [],
                 int((answer.get("page") or {}).get("totalElements") or 0))
 
-    def _slice(self, grade: str, years: tuple[int, int], cap: int | None) -> None:
-        """Take the sales of one grade and one stretch of card years; cut the stretch when it holds too many."""
-        key = f"{grade}|{years[0]}-{years[1]}"
-        if self.state["slices"].get(key, {}).get("done") or STOP.is_set():
-            return
-        rows, total = self._query(grade, years, SORTS[0], 0)
-        if STOP.is_set():
-            return
-        if total < 0:
+    def _ask_later(self, grade: str, years: tuple[int, int]) -> bool:
+        if not STOP.is_set():
             log(f"PSA {grade}, {years[0]}-{years[1]}: the query was not answered; it is asked again by the next run")
             self.unanswered += 1
-            return
+        return False
+
+    def _slice(self, grade: str, years: tuple[int, int], cap: int | None) -> bool:
+        """Take the sales of one grade and one stretch of card years; cut the stretch when it holds too many.
+
+        True when all of it was listed, now or by an earlier run."""
+        key = f"{grade}|{years[0]}-{years[1]}"
+        if self.state["slices"].get(key, {}).get("done"):
+            return True
+        if STOP.is_set():
+            return False
+        rows, total = self._query(grade, years, SORTS[0], 0)
+        if total < 0 or STOP.is_set():
+            return self._ask_later(grade, years)
         if total > MAX_ROWS and cap is None and years[0] != years[1]:
             log(f"PSA {grade}, {years[0]}-{years[1]}: {total} sales, cutting by year")
             first = max(years[0], 1860)
-            if years[0] < first:
-                self._slice(grade, (years[0], first - 1), cap)
+            parts = [(years[0], first - 1)] if years[0] < first else []
             span = years[1] - first + 1
             if span > 10:
                 mid = first + span // 2
-                self._slice(grade, (first, mid - 1), cap)
-                self._slice(grade, (mid, years[1]), cap)
+                parts += [(first, mid - 1), (mid, years[1])]
             else:
-                for year in range(first, years[1] + 1):
-                    self._slice(grade, (year, year), cap)
-            if not STOP.is_set():
+                parts += [(year, year) for year in range(first, years[1] + 1)]
+            done = all([self._slice(grade, part, cap) for part in parts])
+            if done:
                 self.state["slices"][key] = {"done": True, "total": total, "cut": True}
                 self._save_state()
-            return
+            return done
         want = total if cap is None else min(cap, total)
         taken = sum(1 for r in self.records.values() if r["slice"] == key and r["taken"])
         sorts = SORTS if (cap is None and total > MAX_ROWS) else SORTS[:1]
@@ -419,7 +508,9 @@ class Collector:
             page = 0
             while not STOP.is_set() and taken < want and page * PAGE < MAX_ROWS:
                 if not (sort == SORTS[0] and page == 0):
-                    rows, _ = self._query(grade, years, sort, page)
+                    rows, answered = self._query(grade, years, sort, page)
+                    if answered < 0:
+                        return self._ask_later(grade, years)
                 if not rows:
                     break
                 for rec in rows:
@@ -438,13 +529,14 @@ class Collector:
                 page += 1
                 self._status()
             if STOP.is_set():
-                return
+                return False
         if cap is None and total > MAX_ROWS:
             log(f"PSA {grade}, {years[0]}: {total} sales; the API lets through about {len(SORTS) * MAX_ROWS} of them")
         self.state["slices"][key] = {"done": True, "total": total, "taken": taken}
         self._save_state()
         log(f"PSA {grade}, {years[0]}-{years[1]}: {total} sales listed, {taken} taken"
             + (f" (cap {cap})" if cap is not None else ""))
+        return True
 
     def _status(self, force: bool = False) -> None:
         now = time.time()

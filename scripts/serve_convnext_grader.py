@@ -37,6 +37,8 @@ from transformers import ConvNextV2Config, ConvNextV2Model
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 CORNER_FRAC = 0.22
+# How build_v2_multisource_dataset.py stores a card: the longest side of a face, the side of a corner, the JPEG quality.
+STORED_FACE, STORED_CORNER, STORED_QUALITY = 1024, 320, 92
 MAX_BODY_BYTES = 32 * 1024 * 1024
 HFLIP_CORNER_ORDER = (1, 0, 3, 2)
 CONVNEXT_TTA_BRIGHTNESS = (0.95, 1.05)
@@ -66,6 +68,16 @@ def extract_corner_crops(
         name: front_portrait.crop(box).resize((out_size, out_size), Image.Resampling.LANCZOS)
         for name, box in boxes.items()
     }
+
+
+def as_stored(im: Image.Image) -> Image.Image:
+    """A view as the training set keeps it. Some measurements depend on its size and its compression."""
+    scale = min(1.0, STORED_FACE / max(im.size))
+    if scale < 1:
+        im = im.resize([max(1, round(n * scale)) for n in im.size], Image.Resampling.LANCZOS)
+    file = io.BytesIO()
+    im.save(file, "JPEG", quality=STORED_QUALITY)
+    return Image.open(file).convert("RGB")
 
 
 def pil_to_norm_tensor(im: Image.Image, mean: tuple[float, ...], std: tuple[float, ...]) -> torch.Tensor:
@@ -260,7 +272,7 @@ class GraderService:
         self.std = tuple(float(x) for x in (ckpt.get("std") or IMAGENET_STD))
         self.temperature = float(ckpt.get("temperature") or 1.0)
         self.epoch = int(ckpt.get("epoch") or 0)
-        self.best_val_mae = float(ckpt.get("best_val_mae") or 0.0)
+        self.best_val_mae: float | None = ckpt.get("best_val_mae")
 
         if device_str == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -293,7 +305,7 @@ class GraderService:
             "device": str(self.device),
             "temperature": round(self.temperature, 4),
             "epoch": self.epoch,
-            "best_val_mae": round(self.best_val_mae, 4),
+            "best_val_mae": None if self.best_val_mae is None else round(self.best_val_mae, 4),
             "full_hw": [self.full_h, self.full_w],
             "corner_size": self.corner_size,
             "tta": self.use_tta,
@@ -386,6 +398,11 @@ class EnsembleGraderService:
         self.fusion_model: dict[str, Any] = json.loads(fusion_model_path.read_text(encoding="utf-8"))
         if {"convnext", "dino_control", "dino_pairs"} & set(self.fusion_model.get("model_names", [])):
             raise ValueError("Load a frozen v7 decision with --v7-run and --validation-dir")
+        # The weights belong to these names, in whatever order the fusion was trained.
+        self.members = {name: name.startswith("dino")
+                        for name in self.fusion_model.get("model_names") or ["convnext_v3", "dinov2_v4"]}
+        if len(set(self.members.values())) != len(self.members):
+            raise ValueError(f"Expected one ConvNeXt and one DINO member at most, got {list(self.members)}")
         self.temperature = float(self.fusion_model.get("vision", {}).get("temperature", 1.0))
 
         # 1. ConvNeXt-V2 member (convnext_v3)
@@ -424,32 +441,24 @@ class EnsembleGraderService:
 
         self.backbone_name = f"{self.convnext_backbone} + {self.dino_backbone} + cv_fusion"
         self.epoch = max(self.convnext_epoch, self.dino_epoch)
-        self.best_val_mae = self._read_eval_mae(fusion_model_path, cnx_ckpt)
+        self.best_val_mae = self._read_eval_mae(fusion_model_path)
         self._lock = threading.Lock()
         self._warmup()
 
     @staticmethod
-    def _read_eval_mae(fusion_model_path: Path, fallback_ckpt: dict[str, Any]) -> float:
-        for candidate in (
-            fusion_model_path.parent / "ensemble_v4_eval_report.json",
-            fusion_model_path.parent / "fusion_report.json",
-        ):
-            if not candidate.is_file():
-                continue
+    def _read_eval_mae(fusion_model_path: Path) -> float | None:
+        """The error of the two networks together, from the reports beside the fusion.
+        None when they do not tell. The error of one network alone is not the answer."""
+        folder = fusion_model_path.parent
+        for report in (*sorted(folder.glob("ensemble_*_eval_report.json")), folder / "fusion_report.json"):
             try:
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-                for key in ("mae_cont", "val_mae", "best_val_mae"):
-                    if isinstance(data.get(key), (int, float)):
-                        return float(data[key])
-                for block in ("overall", "test", "oof"):
-                    sub = data.get(block)
-                    if isinstance(sub, dict):
-                        for key in ("mae_cont", "fused_mae", "mae"):
-                            if isinstance(sub.get(key), (int, float)):
-                                return float(sub[key])
-            except Exception:
+                data = json.loads(report.read_text(encoding="utf-8"))
+                if "selected_variant" in data:
+                    data = data["test"][data["selected_variant"]]
+                return float(data["mae_cont"])
+            except (OSError, ValueError, KeyError, TypeError):
                 continue
-        return float(fallback_ckpt.get("best_val_mae") or 0.0)
+        return None
 
     def _warmup(self) -> None:
         with torch.inference_mode():
@@ -474,12 +483,12 @@ class EnsembleGraderService:
             "device": str(self.device),
             "temperature": round(self.temperature, 4),
             "epoch": self.epoch,
-            "best_val_mae": round(self.best_val_mae, 4),
+            "best_val_mae": None if self.best_val_mae is None else round(self.best_val_mae, 4),
             "full_hw": [self.convnext_full_h, self.convnext_full_w],
             "corner_size": self.convnext_corner_size,
             "tta": self.use_tta,
             "ensemble": True,
-            "members": list(self.fusion_model.get("model_names") or ["convnext_v3", "dinov2_v4"]),
+            "members": list(self.members),
             "use_cv_fusion": bool(self.fusion_model.get("use_cv_fusion", False)),
         }
 
@@ -538,13 +547,14 @@ class EnsembleGraderService:
             dim=0,
         ).unsqueeze(0)
 
-        # Extract 23 full-res CV features (matches extract_card_cv_features.py)
+        # The measurements of extract_card_cv_features.py, from the views that the fusion was fitted on
         cv_feats: dict[str, float] | None = None
         if self.fusion_model.get("use_cv_fusion"):
+            loupes = extract_corner_crops(front_portrait, frac=CORNER_FRAC, out_size=STORED_CORNER)
             cv_feats = self._extract_features(
-                front_portrait,
-                back_portrait if has_back else None,
-                cnx_corners,
+                as_stored(front_portrait),
+                as_stored(back_portrait) if has_back else None,
+                {name: as_stored(im) for name, im in loupes.items()},
                 already_cropped=True,
                 back_already_cropped=True,
             )
@@ -587,14 +597,7 @@ class EnsembleGraderService:
 
         cnx_probs_np = cnx_probs_t.numpy()
         dino_probs_np = dino_probs_t.numpy()
-        member_names = list(self.fusion_model.get("model_names") or ["convnext_v3", "dinov2_v4"])
-        if len(member_names) == 1:
-            dino_only = member_names[0].startswith("dino")
-            prob_map = {member_names[0]: dino_probs_np if dino_only else cnx_probs_np}
-        elif len(member_names) == 2:
-            prob_map = dict(zip(member_names, (cnx_probs_np, dino_probs_np), strict=True))
-        else:
-            raise ValueError("Unsupported member list")
+        prob_map = {name: dino_probs_np if dino else cnx_probs_np for name, dino in self.members.items()}
         if cv_feats is not None and self.fusion_model.get("requires_feature_validity"):
             from extract_card_cv_features import feature_validity
             cv_feats = {"features": cv_feats, "feature_validity": feature_validity(cv_feats)}

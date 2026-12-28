@@ -179,12 +179,9 @@ public enum CardLogic {
     }
 
     public static func bestPricedGrade(_ card: Card) -> Int? {
-        if let p = Double(card.pricePsa10), p > 0 { return 10 }
-        if let p = Double(card.pricePsa9), p > 0 { return 9 }
-        if let p = Double(card.pricePsa8), p > 0 { return 8 }
-        if let p = Double(card.pricePsa7), p > 0 { return 7 }
-        if let p = Double(card.pricePsa6), p > 0 { return 6 }
-        return nil
+        let prices = [card.pricePsa1, card.pricePsa2, card.pricePsa3, card.pricePsa4, card.pricePsa5,
+                      card.pricePsa6, card.pricePsa7, card.pricePsa8, card.pricePsa9, card.pricePsa10]
+        return prices.lastIndex { (Double($0) ?? 0) > 0 }.map { $0 + 1 }
     }
 
     public static func triageStatus(of card: Card) -> TriageStatus {
@@ -239,6 +236,7 @@ public enum CardLogic {
         if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
             return own
         }
+        guard !card.hasCutFlag else { return nil }
         if let ai = card.aiGradeNumber, (1 ... 10).contains(ai) {
             return ai
         }
@@ -249,7 +247,7 @@ public enum CardLogic {
     }
 
     public static func scanEstimateLabel(_ card: Card) -> String? {
-        guard let n = Int(card.scanGrade) else { return nil }
+        guard !card.hasCutFlag, let n = Int(card.scanGrade) else { return nil }
         return "ceiling \(n)"
     }
 

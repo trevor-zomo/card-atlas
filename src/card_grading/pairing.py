@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from card_grading import capture, identify, identity_drafts, identity_review, prices
+from card_grading import capture, checklist_search, identify, identity_drafts, identity_review, prices
 from card_grading.app_settings import ApiError
 
 # Bound the amount of image data held by a reversible repair. Never truncate a longer chain.
@@ -14,7 +14,7 @@ MAX_GROUP = 12
 def _faces(app, row, records, index):
     record = identity_drafts.current(app.library, row, records)
     reading = identity_review._reading(row, record)
-    front, back = (identity_review._name(reading.get("read_" + side) or "") for side in ("front", "back"))
+    front, back = (checklist_search.name_key(reading.get("read_" + side) or "") for side in ("front", "back"))
     year, brand, _ = prices._key(reading)
     number = str(reading.get("read_number") or "").strip().lstrip("#").lower()
     keys = [key for key in index.by_name.get(front, ()) if key[:2] == (year, brand)]
@@ -27,7 +27,7 @@ def _faces(app, row, records, index):
               or row.get("read_by") == identify.BY_HAND or row.get("price_product") == prices.BY_HAND
               or record.get("confirmed"))
     return {"front": front, "back": back, "number": number, "expected": expected,
-            "listed": index.by_key.get(expected), "set": (year, brand), "locked": bool(locked)}
+            "listed": index.get(expected), "set": (year, brand), "locked": bool(locked)}
 
 
 def _match(front, source):
@@ -47,7 +47,7 @@ def suggest(app, load, cid, records, places, protected_ids):
     if not load:
         return None
     try:
-        index = identity_review._index(app.guide()[0])
+        index = checklist_search.index(app.guide()[0])
     except (ApiError, OSError):
         return _advice("Compare the physical card", "A local checklist is needed to suggest a repair.")
     rows = {r["card_id"]: r for r in load}

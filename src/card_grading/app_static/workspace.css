@@ -1,6 +1,4 @@
 /* Review sessions share the library's panels, type scale and focus colour. */
-.review-entries { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(315px,100%),1fr)); gap:14px; }
-.review-entries .center-entry { min-width:0; }
 .guided-start, .session-heading, .session-outcome, .identity-label, #identity-progress, #identity-nav {
   display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;
 }

@@ -11,6 +11,7 @@ struct ConnectionSheet: View {
 
     @State private var manualURL: String = ""
     @State private var manualToken: String = ""
+    @State private var filledToken: String = ""
     @State private var testing: Bool = false
     @State private var statusBanner: String?
     @State private var statusIsError: Bool = false
@@ -56,8 +57,7 @@ struct ConnectionSheet: View {
                     } else {
                         ForEach(discovery.servers) { server in
                             Button {
-                                manualURL = server.url.absoluteString
-                                Task { await connectManual() }
+                                Task { await connect(to: server.url.absoluteString) }
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -115,8 +115,7 @@ struct ConnectionSheet: View {
 
                     if manualURL != AppStore.defaultNASServerURL {
                         Button("Use the NAS (\(AppStore.defaultNASServerURL))") {
-                            manualURL = AppStore.defaultNASServerURL
-                            Task { await connectManual() }
+                            Task { await connect(to: AppStore.defaultNASServerURL) }
                         }
                         .font(.note)
                     }
@@ -185,6 +184,7 @@ struct ConnectionSheet: View {
             .onAppear {
                 manualURL = store.serverURLString
                 manualToken = store.authToken
+                filledToken = manualToken
                 discovery.start()
             }
             .onDisappear {
@@ -193,14 +193,30 @@ struct ConnectionSheet: View {
         }
     }
 
+    private func connect(to address: String) async {
+        let token = store.token(picking: address, inPlaceOf: manualURL, entered: manualToken)
+        if token != manualToken { (manualToken, filledToken) = (token, token) }
+        manualURL = address
+        await connectManual()
+    }
+
     private func connectManual() async {
         testing = true
         statusBanner = nil
         defer { testing = false }
+        // The access token of the server in use stays with that one, whether another was tapped or typed.
+        let token = store.token(for: manualURL, entered: manualToken, filled: filledToken)
+        if token != manualToken { (manualToken, filledToken) = (token, token) }
         do {
-            let ping = try await store.testConnection(urlString: manualURL, token: manualToken)
-            let ok = await store.connect(to: manualURL, token: manualToken)
+            let ping = try await store.testConnection(urlString: manualURL, token: token)
+            guard !ping.authRequired || !token.isEmpty else {
+                statusIsError = true
+                statusBanner = "Enter the server\u{2019}s access token."
+                return
+            }
+            let ok = await store.connect(to: manualURL, token: token)
             if ok {
+                filledToken = token
                 statusIsError = false
                 statusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
             } else {

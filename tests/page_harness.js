@@ -1,10 +1,10 @@
-// Loads the web page's scripts as a browser does (one after the other, in one global scope) against a
+// Loads the production bundle in a single browser scope against a
 // stand-in for the page, and reports what came of it as JSON. Used by tests/test_app.py: no test opened the
 // page before, and a script that stopped while it loaded went unnoticed.
 //
-//   node tests/page_harness.js                  (temporary sample library, no server required)
-//   node page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
+//   bun tests/page_harness.js                  (temporary sample library, no server required)
+//   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
+//       [--cleanup] [--desk] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -67,7 +67,7 @@ const VIEWS = ["home", "scan", "cards", "sets", "tools"];
 // (as index.html has them: every view starts hidden)
 const views = VIEWS.map(name => Object.assign(getElementById("view-" + name), { hidden: true }));
 const tabs = VIEWS.map(name => element("", { tagName: "BUTTON", dataset: { tab: name } }));
-const modes = ["grid", "table"].map(mode => element("", { tagName: "BUTTON", dataset: { mode } }));
+const modes = ["grid", "backs", "table"].map(mode => element("", { tagName: "BUTTON", dataset: { mode } }));
 const lists = { ".view": views, "#tabs button": tabs, "#viewmode button": modes };
 
 const kept = {};
@@ -86,7 +86,7 @@ const page = {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
     createElement: tag => element("", { tagName: String(tag).toUpperCase() }),
     createElementNS: (space, tag) => element("", { tagName: String(tag) }),
-    querySelectorAll: selector => lists[selector] || [], querySelector: () => null, querySelector: () => null,
+    querySelectorAll: selector => lists[selector] || [], querySelector: () => null,
     addEventListener(type, fn) { if (type === "keydown") keyHandlers.push(fn); },
   },
   location: { hash: "" },
@@ -108,23 +108,112 @@ const page = {
 };
 page.window = page;
 vm.createContext(page);
+// (``--moment <name>`` plays one of the scenes of page_moments.js)
+const moment = flags.includes("--moment") && require("./page_moments.js")[flags[flags.indexOf("--moment") + 1]]({
+  page, state, getElementById, lists, timers, keyHandlers, settled: () => settled(), run: script => vm.runInContext(script, page)});
 process.on("unhandledRejection", error => errors.push("unhandled: " + (error && error.stack || error)));
 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
+const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
 const settled = () => new Promise(resolve => setTimeout(resolve, 60));
 
 (async () => {
+  if (sample) (await import("../frontend/build.mjs")).checkSources();
   const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
   const scripts = [...html.matchAll(/<script src="\/static\/([^"]+)"/g)].map(match => match[1]);
+  if (scripts.length !== 1 || scripts[0] !== "app.js") throw Error("Expected one compiled CardAtlas script");
   for (const script of scripts) {
     try {
-      vm.runInContext(fs.readFileSync(path.join(staticDir, script), "utf8"), page, { filename: script });
+      const packed = fs.readFileSync(path.join(staticDir, "compiled", script + ".gz"));
+      vm.runInContext(require("node:zlib").gunzipSync(packed).toString("utf8"), page, { filename: script });
     } catch (error) {
       errors.push(`${script}: ${error && error.stack || error}`);
     }
   }
   await settled();
   const report = { scripts, shown: shown(), toast: getElementById("toast").textContent, cards: null };
+  if (flags.includes("--progress") && !errors.length) {
+    report.progress = vm.runInContext("state.progressSamples.map(job => [stepLine(job), progressOf(job)])", page);
+    report.blocked = vm.runInContext("blockedSteps(state.queue)", page);
+  }
+  if (flags.includes("--sides") && !errors.length) {
+    getElementById("filter").selectedOptions = [{textContent: "No back scan"}];
+    page.tileText = words;
+    report.sides = vm.runInContext(`(() => {
+      const [both, single, other] = state.cards;
+      single.back_file = "";
+      const result = {};
+      const photos = () => $("grid").querySelectorAll("img").map(img => img.src.split("?")[0]);
+      const chip = () => $("filterchips").children.find(button => button.children[0] === "No back");
+      showCards("", "", "box01", "scan");
+      setDisplayMode("backs");
+      result.backs = photos();
+      result.count = $("grid").children.length;
+      result.empty = tileText($("grid").children[1]).includes("No back scan");
+      chip().onclick();
+      result.filtered = view.map(c => c.card_id);
+      setDisplayMode("grid");
+      result.front = photos();
+      result.retained = [$("filter").value, $("fbatch").value, chip()["aria-pressed"]];
+      showCards("");
+      result.restored = [view.length, !chip()];
+      const hand = card => cardFan([card]).children[0];
+      const singleFace = hand(single);
+      result.single = [singleFace.tagName, singleFace.src === imageUrl(single, "front", 480)];
+      const backOnly = hand({...single, front_file:"", back_file:"back.jpg"});
+      result.backOnly = [backOnly.tagName, backOnly.src.includes("/image/back.jpg?")];
+      const isBack = card => hand(card).children[0].src === imageUrl(card, "back", 480);
+      hand(both).onclick();
+      result.flipped = isBack(both);
+      result.other = isBack(other);
+      hand(both).onclick();
+      result.replaced = isBack({...both, image_revision:"new-scan"});
+      hand(both).onclick();
+      state.home.source.key = "new-library";
+      result.switched = isBack(both);
+      return result;
+    })()`, page);
+  }
+  if (flags.includes("--session") && !errors.length) {
+    const base = flags[flags.indexOf("--session") + 1];
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) throw Error("Expected a loopback test server");
+    const assert = require("node:assert/strict");
+    const input = getElementById("server-token"), form = getElementById("sign-in-form");
+    let cookie = "", prompts = 0;
+    form.reset = () => { input.value = ""; };
+    getElementById("sign-in").showModal = () => {
+      prompts++;
+      input.value = "fixture-token";
+      queueMicrotask(() => form.onsubmit({preventDefault() {}}));
+    };
+    page.fetch = async (path, opts = {}) => {
+      const headers = { ...opts.headers, Origin: base };
+      if (cookie) headers.Cookie = cookie;
+      const response = await fetch(base + path, { ...opts, headers, redirect: "error" });
+      const session = response.headers.get("set-cookie");
+      if (session) cookie = session.split(";")[0];
+      return response;
+    };
+    const run = code => vm.runInContext(code, page);
+    const deadline = setTimeout(() => process.exit(1), 7000);
+    const library = await run('api("/api/state")');
+    assert.equal(input.value, "");
+    assert.ok(cookie.startsWith("cards_session="));
+    const jobs = await run('api("/api/jobs")');
+    assert.ok(jobs.revision);
+    const refreshed = await run('api("/api/state")');
+    assert.equal(refreshed.cards.length, 3);
+    assert.equal(refreshed.jobs.revision, jobs.revision);
+    const image = await page.fetch("/image/" + library.cards[0].front_file);
+    assert.equal(image.status, 200);
+    await image.arrayBuffer();
+    assert.equal(prompts, 1);
+    cookie = "";
+    const retry = await run('api("/api/jobs")');
+    report.session = { cards: library.cards.length, prompts, image: image.headers.get("content-type"),
+      refreshed: retry.revision === jobs.revision };
+    clearTimeout(deadline);
+  }
   if (failFirst && !errors.length) {
     report.offline = !getElementById("connection-notice").hidden && getElementById("import").disabled;
     report.retry = getElementById("reconnect").textContent;
@@ -158,6 +247,50 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       $("missing-search").value = "#58b";
       $("missing-search").oninput();
       result.noExport = $("missingcopy").disabled && $("missingsave").disabled;
+      const lists = [
+        {year:"1979", brand:"TOPPS", cards:[{number:"18", player:"BASEBALL PLAYER"}]},
+        {year:"1979", brand:"O-PEE-CHEE HOCKEY", cards:[{number:"18", player:"SAME PLAYER", ungraded:"1.99"}]},
+        {year:"1979", brand:"TOPPS HOCKEY", cards:[{number:"18", player:"SAME PLAYER", ungraded:"3.25"},
+          {number:"180", player:"SAME PLAYER"}]},
+        {year:"1980", brand:"TOPPS BASKETBALL", cards:[{number:"34-174-139", player:"THREE PLAYERS"}]},
+        {year:"1981", brand:"TOPPS BASKETBALL", cards:[{number:"M67", player:"MIDWEST PLAYER"}]},
+        {year:"1981", brand:"TOPPS HOCKEY", cards:[{number:"W67", player:"WEST PLAYER"}]},
+        {year:"1981", brand:"TOPPS", cards:[{number:"67W", player:"BASEBALL PLAYER"}]},
+        {year:"1981", brand:"O-PEE-CHEE HOCKEY", cards:[{number:"67", player:"HOCKEY PLAYER"}]},
+      ];
+      const prices = (term, selected) => browseGuide(lists, term, selected).rows.map(r => r.card.ungraded);
+      const updates = [
+        {year:"1984", brand:"FLEER", cards:[{number:"27", player:"BASE PLAYER"}]},
+        {year:"1984", brand:"FLEER UPDATE", cards:[{number:"U-27", player:"UPDATE PLAYER"}]},
+        {year:"1997", brand:"COLLECTOR'S CHOICE UPDATE", cards:[{number:"U-1", player:"UPDATE PLAYER"}]},
+        {year:"1997", brand:"SPX", cards:[{number:"SPX1", player:"SPX PLAYER"}]},
+        {year:"1986", brand:"TOPPS", cards:[{number:"57A", player:"FIRST"}, {number:"57B", player:"SECOND"}]},
+        {year:"1986", brand:"FLEER", cards:[{number:"57", player:"BASE"}, {number:"57A", player:"OTHER"}]},
+        {year:"1996", brand:"PINNACLE", cards:[{number:"305.3", player:"FIRST"}, {number:"305.6", player:"SECOND"}]},
+        {year:"1996", brand:"TOPPS FINEST BASKETBALL", cards:[
+          {number:"136A", player:"HORNACEK"}, {number:"136B", player:"LAETTNER"}, {number:"136C", player:"EWING"}]},
+      ];
+      const ask = {ungraded:"0.20", ask_condition:"NM", psa9:"8.00"};
+      result.guide = {
+        makers:["TOPPS USFL", "SPX (SPX1-SPX50)", "BE A PLAYER", "BOWMAN'S BEST", "NBA HOOPS"]
+          .map(brand => setTitle({year:"", brand})),
+        quotes:["ungraded", "psa9", "psa8"].map(grade =>
+          guidePrice(ask, grade).children.map(child => typeof child === "string" ? child : child.children[0])),
+        decimals:["#305.3", "#305"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
+        triples:["#136", "#136C", "ewing #136"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
+        updates:["#27", "#u27", "U-27", "#U1", "#spx1", "#1"].map(term => browseGuide(updates, term).rows.map(row => row.card.number)),
+        pairs:["#57", "second #57", "#57b", "#57 #58"].map(term =>
+          browseGuide(updates, term).rows.map(row => row.card.number)),
+        titles:browseGuide(lists, "1979-80 hockey").rows.map(guideTitle),
+        baseball:browseGuide(lists, "baseball").rows.map(guideTitle),
+        both:prices("same #18"), issuer:prices("OPC same #18"), one:prices("#18", lists[2]),
+        panel:browseGuide(lists, "basketball #34-174-139").rows[0].card.number,
+        region:browseGuide(lists, "#m67").rows[0].card.number,
+        aliases:["MW67", "#67MW", "hockey #67-W", "#67W", "#W67"].map(term =>
+          browseGuide(lists, term).rows.map(row => row.card.number)),
+        ambiguous:prices("1981 Topps #67").length, partial:prices("#34").length,
+        plain:browseGuide(lists, "1981 hockey #67").rows.map(r => r.set.brand),
+      };
       state.cards = Array.from({length:52}, (_, i) => ({...state.cards[0], card_id:"item-" + i,
         batch:"box", card_number:String(i), set_aside:"test", kept_apart:"", duplicate:"", same_as:"",
         load_place:i+1, load_size:52}));
@@ -194,6 +327,28 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       result.noOlder = $("stalenote").hidden;
       return result;
     })()`, page);
+    const ordinary = page.fetch;
+    report.browse.revalidation = await vm.runInContext(`(async () => {
+      const original = state.home, results = [];
+      for (const [library, tag, count] of [["one","a",1], ["one","a",1], ["one","b",2], ["two","b",3]]) {
+        state.home = {source:{key:library}};
+        let sent;
+        window.fetch = async (path, opts) => {
+          sent = opts.headers["If-None-Match"] || "";
+          if (sent === tag) return {status:304, ok:false};
+          return {status:200, ok:true, headers:{get:() => tag},
+            json:async () => ({sets:Array(count).fill({year:"1980", brand:"Topps", cards:[]})})};
+        };
+        $("guide").open = true;
+        await openGuide();
+        results.push([sent, $("guide-list").children.length, $("guide-search").disabled]);
+        $("guide").open = false;
+        $("guide").onclose();
+      }
+      state.home = original;
+      return results;
+    })()`, page);
+    page.fetch = ordinary;
   }
   if (flags.includes("--bulk") && !errors.length) {
     const run = script => vm.runInContext(script, page);
@@ -201,6 +356,16 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const ordinary = page.fetch;
     const ids = state.cards.slice(0, 2).map(c => c.card_id);
     const $ = getElementById;
+    result.indexed = run(`(() => {
+      const first = state.cards[0], id = first.card_id, lookup = centerCards();
+      const original = freezeCards([id]);
+      const edited = {...first, edit_version:"edited"};
+      replaceCard(edited);
+      const changed = centerCards() === lookup && lookup.get(id) === edited &&
+        freezeCards([id])._versions[id] === "edited" && !sameSelection(original, [id]);
+      replaceCard(first);
+      return changed && sameSelection(original, [id]);
+    })()`);
     page.fetch = async (url, options) => {
       if (options?.method === "DELETE") result.legacy++;
       if (url === "/api/cards/delete") {
@@ -227,6 +392,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await click();
     await click();
     result.success = run("selectedIds.size") === 0 && result.calls[1]?._versions[ids[1]] === "other device";
+    result.removed = ids.every(id => !run("centerCards()").has(id));
     result.verified = result.calls.every(body => body.library_key === state.home.source.key &&
       body.card_ids.length === 2 && ids.every(id => !!body._versions[id]));
     page.fetch = ordinary;
@@ -262,7 +428,18 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await run("tick()");
     result.external = run('state.cards[0].value === "42.00"') && result.reads === 1;
     run('selected = state.cards[0].card_id; detailList = state.cards.map(c => c.card_id); autoNext = true');
-    for (const press of keyHandlers) press({key:"s",target:page.document.activeElement,preventDefault(){}});
+    const pressKey = (key, repeat = false) => {
+      for (const press of keyHandlers) press({key,repeat,target:page.document.activeElement,preventDefault(){}});
+    };
+    pressKey("p", true);
+    pressKey("7", true);
+    result.repeatsBlocked = !result.writes && run("!cardEdits.size && !savingTriage.size");
+    const held = run("current()"), originalReview = held.grade_review;
+    held.grade_review = {...originalReview, action:"verify"};
+    pressKey("8");
+    result.gradeBlocked = run("!cardEdits.size") && $("toast").textContent.includes("scan pair");
+    held.grade_review = originalReview;
+    pressKey("s");
     await settled();
     result.advance = run("selected") === second.card_id;
     result.pending = run('refreshPending && state.cards[0].triage === "submit"') && $("toast").textContent.includes("Refreshing");
@@ -282,6 +459,26 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     state.home.source.key = key;
     await run("tick()");
     result.reconnected = getElementById("connection-notice").hidden && run("!disconnected()");
+    let releaseDecision, attempts = 0;
+    page.fetch = (url, options) => {
+      if (url !== "/api/triage") return ordinary(url, options);
+      attempts++;
+      return new Promise(resolve => { releaseDecision = resolve; });
+    };
+    run('openDetail(state.cards[0].card_id, state.cards.map(c => c.card_id))');
+    const rejected = run('setTriage(selected, "pass", true)');
+    await run('setTriage(selected, "submit", true)');
+    result.locked = attempts === 1 && $("triagebar").children.every(b => b.disabled);
+    releaseDecision({ok:false, status:503, json:async()=>({error:"Save failed"})});
+    await rejected;
+    result.stayed = run('selected === state.cards[0].card_id && current().triage === "evaluate"') &&
+      $("saved").textContent === "Not saved" && $("triagebar").children.every(b => !b.disabled);
+    const accepted = run('setTriage(selected, "pass", true)');
+    run('step(1); step(-1)');
+    first.triage = "pass";
+    releaseDecision({ok:true, json:async()=>({changed:1})});
+    await accepted;
+    result.sameVisit = attempts === 2 && run('selected === state.cards[0].card_id && current().triage === "pass"');
     run('selected = null; showCards("")');
     page.fetch = ordinary;
   }
@@ -348,7 +545,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const result = report.collection = {choices:[], checks:0, uploads:0};
     const all = node => node && typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
     const control = (name, text) => all(getElementById(name)).find(b => b.tagName === "BUTTON" && b.children[0] === text);
-    for (const name of ["repair-dialog", "activity-history", "load-review"]) {
+    for (const name of ["repair-dialog", "activity-history", "load-review", "identity-review", "scan-center"]) {
       const dialog = getElementById(name);
       dialog.showModal = () => { dialog.open = true; };
       dialog.close = () => { dialog.open = false; };
@@ -357,21 +554,29 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const item = (card_id, status, check_pair = false) => ({card_id,status,check_pair});
     state.identity_queue = {items:[item(first,"suggested"),item(second,"review"),item(third,"review",true)]};
     state.scan_repairs = [{card_id:third, kind:"pair", reason:"Check both sides"}];
-    state.home.tasks = ["suggested","review","pairs"].map((kind,i) => ({kind,count:1,card_id:state.cards[i].card_id}));
+    Object.assign(state.home.inbox, {items:[{kind:"pair",card_id:third},{kind:"identity",card_id:second}],
+      resume_group:"identity", resume_card:second});
     state.home.source.key = "test";
     state.activity = {cursor:2, added:2, edits:1, items:[]};
     run('store("last-visit.test", JSON.stringify({cursor:0,added:0,edits:0}))');
     await run("refresh()");
     result.lastVisit = run('visits.get("last-visit.test")');
     run('store(identityKey(), state.cards[1].card_id)');
-    result.resume = run('[homeTasks()[0].kind,homeTasks()[0].card_id]');
+    await run("openIdentities()");
+    result.resume = run('[identityItems().find(i => i.card_id === idReview.card).status, idReview.card]');
+    run("identityDialog.close()");
+    const featured = () => all(getElementById("home-content")).find(node => node.className === "cover-scan")?.src;
+    result.bookmark = featured() === run('imageUrl(state.cards[1],"front",480)');
     result.filtered = run('["review", "pairs"].map(filter => {idReview.filter=filter;return identityItems().map(i=>i.card_id)})');
-    state.home.tasks.unshift({kind:"session",card_id:first,count:1});
-    state.rescan_session = {current:{card_id:first, message:"Scan"}, done:0, total:3};
+    state.rescan_session = {current:{card_id:first, message:"Scan", phase:"scan"}, done:0, total:3,
+      accepted:0, aside:0, skipped:0};
     state.activity.edits++;
     await run("refresh()");
     result.sameSession = run('visits.get("last-visit.test")');
-    result.session = run("homeTasks()[0].kind");
+    result.rescanPhoto = featured() === run('imageUrl(state.cards[0],"front",480)');
+    control("home-content", "Resume rescan").onclick();
+    result.session = run("centerState.page");
+    run("centerDialog.close()");
     state.home.source.key = "new";
     await run("refresh()");
     result.newSource = run('visits.get("last-visit.new")');
@@ -513,26 +718,107 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await getElementById("prices").onclick();
     page.fetch = standard;
   }
+  if (flags.includes("--desk") && !errors.length) {
+    page.deskText = words;
+    report.desk = vm.runInContext(`(() => {
+      const card = state.cards[0], result = {};
+      selected = card.card_id;
+      const factor = {area:"corners", name:"Condition", side:"back", binding:true, limit:8};
+      card.grade_review = {action:"inspect", front_corners:4, back_corners:0, dpi:600,
+        explanation:{factors:[factor]}};
+      card.corner_wear = "0.25";
+      const faces = () => $("sides").children.map(node => node.dataset.face);
+      showBoth = true;
+      renderInspection(card);
+      const first = $("sides").children[0];
+      result.coverage = [cornerCoverage(card), cornerCoverage({}), cornerCoverage({grade_review:{back_corners:0}})];
+      result.front = [faces(), $("loupe-title").textContent, $("loupe-meta").textContent];
+      result.limiting = inspectionTarget(card, "corners", "front");
+      result.locations = [limitingTip(card)];
+      factor.corner = "tr";
+      result.locations.push(limitingTip(card));
+      result.tipLabels = [
+        tipCoverage({side:"front",corners_seen:2,dpi:300},4,true),
+        tipCoverage({side:"back",corners_seen:0,dpi:300},0,false)
+      ];
+      setLoupeSide("back");
+      result.back = [faces(), first === $("sides").children[0], $("loupe-title").textContent,
+        $("loupe-meta").textContent, $("loupe-grid").querySelectorAll("img").every(
+          (img,i) => img.src === cornerUrl(card,"back",CORNERS[i][0]))];
+      result.surface = inspectionTarget(card, "surface", "back").side;
+      showBoth = false;
+      renderInspection(card);
+      result.single = faces();
+      card.miscut = "review";
+      setStageMode("centering");
+      result.miscut = [stageMode, inspectionTarget(card, "corners", "front").limit];
+      result.locations.push(limitingTip(card));
+      card.miscut = "";
+      card.review_summary = {source:"owner", grade:9, comparison:{grade:9, raw:12300, fee:2500}};
+      card.ai_grade = "7";
+      renderCardReview(card);
+      result.owner = deskText($("review-summary"));
+      result.measured = deskText($("condition-overview"));
+      factor.side = "";
+      card.grade_review.dpi = null;
+      renderCardReview(card);
+      result.unknown = deskText($("condition-overview"));
+      factor.side = "back";
+      card.grade_review.action = "verify";
+      renderCardReview(card);
+      result.held = [deskText($("review-summary")), inspectionTarget(card,"corners","front").limit];
+      result.locations.push(limitingTip(card));
+      card.grade_review.action = "inspect";
+      const back = card.back_file;
+      card.back_file = "";
+      renderInspection(card);
+      result.missing = [faces(), inspectionTarget(card, "corners", "front").available, gradeFactor(card,factor).tagName];
+      result.locations.push(limitingTip(card));
+      card.front_file = "";
+      card.back_file = back;
+      renderInspection(card);
+      setStageMode("centering");
+      result.backOnly = [faces(), stageMode, inspectionTarget(card,"surface","back").available];
+      card.back_file = "";
+      renderInspection(card);
+      setStageMode("boundary");
+      result.empty = [deskText($("sides")), $("scan-tools").children.length, $("loupe-panel").hidden,
+        $("loupe-grid").children.length, stageMode];
+      return result;
+    })()`, page);
+  }
   if (flags.includes("--review") && !errors.length) {
     const run = script => vm.runInContext(script, page);
-    const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
     const result = report.review = {posts: []};
     run("selected = state.cards[0].card_id");
     run('renderCardReview({...current(), review_summary: {source:"scan",grade:7,reason:"Check the corners."}})');
     result.limit = words(getElementById("review-summary"));
     run('renderCardReview({...current(), review_summary: {source:"ai",grade:8,interval:{low:7,high:9,share:.86}}})');
     result.estimate = words(getElementById("review-summary"));
+    run('renderAiPanel({...current(), grade_review:{action:"optional"}, ai_grade:"8", ai_expected:"8.07", ai_prob_map:null})');
+    result.archive = words(getElementById("ai-panel"));
+    run(`renderCardReview({...current(), review_summary: {source:"ai",grade:4, recommendation:"Keep raw",
+        comparison:{grade:4,raw:425,price:1200,fee:2500,net:-1300,gain:-1725,break_even:2925}}})`);
+    result.comparison = words(getElementById("price-summary"));
+    result.quickPrice = words(getElementById("value-preview"));
+    run(`renderCardReview({...current(), review_summary: {source:"scan",grade:8,
+        comparison:{grade:null,raw:425,fee:2500,break_even:2925}}})`);
+    result.unpriced = words(getElementById("price-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
     run('renderGradeReview(current())');
     result.evidence = words(getElementById("grade-review"));
     result.coverage = run('findingComparison({scan_grade:"9",grade_review:{action:"measure",front_corners:2,back_corners:4}}, {side:"front",ceiling:9,corners_seen:3})');
     result.sameBack = run('findingComparison({scan_grade:"9",grade_review:{front_corners:2,back_corners:4}}, {side:"back",ceiling:9,corners_seen:4})');
-    const inspect = page.inspectArea;
-    result.areas = [];
-    page.inspectArea = (...args) => result.areas.push(args);
-    run(`gradeFactor({front_file:"f"},{name:"Front centering",area:"centering",limit:6,binding:true}).onclick();
-      gradeFactor({front_file:"f",back_file:"b"},{name:"Condition",area:"corners",side:"back",limit:8}).onclick()`);
-    page.inspectArea = inspect;
+    // Replace the binding inside the VM. Assigning to the host object alone leaves Bun's binding unchanged.
+    result.areas = run(`(() => {
+      const inspect = inspectArea, areas = [];
+      try {
+        inspectArea = (...args) => areas.push(args);
+        gradeFactor({front_file:"f"},{name:"Front centering",area:"centering",limit:6,binding:true}).onclick();
+        gradeFactor({front_file:"f",back_file:"b"},{name:"Condition",area:"corners",side:"back",limit:8}).onclick();
+        return areas;
+      } finally { inspectArea = inspect; }
+    })()`);
     run(`renderCardReview({...current(),grade_review:{action:"verify",advice:"Compare both faces"}});
       renderAiPanel({...current(),ai_grade:"",grade_review:{action:"verify"}})`);
     result.verify = words(getElementById("condition-overview"));
@@ -649,6 +935,13 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const card = state.cards[0], cardID = card.card_id;
     const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
     page.fetch = async (url, options) => {
+      if (url.endsWith("/boundary?side=front")) {
+        result.measurements = (result.measurements ?? 0) + 1;
+        const tip = {point:[11,7], wear_mm:.27};
+        const clipped = {point:null, reason:"leading_edge", wear_mm:null};
+        return {ok:true, json:async () => ({side:"front",corners_seen:2,
+          corners:{tl:tip,tr:tip,bl:clipped,br:clipped}})};
+      }
       if (url.startsWith("/api/rescans/alignment?")) {
         result.alignment = url;
         return {ok:true, json:async () => ({half_turn:["front"]})};
@@ -707,8 +1000,14 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     region.onchange();
     const sources = node => !node?.children ? [] : node.tagName === "IMG" ? [node.src] : node.children.flatMap(sources);
     result.corners = sources(pair);
+    const reading = () => pair.children.find(n => n.className === "pair-measurements")
+      .children[0].children[1].children[0].children.slice(1).map(cell => cell.textContent);
+    await settled();
+    result.beforeTurn = reading();
     controls.children.find(node => node.tagName === "BUTTON").onclick();
     result.reset = sources(pair);
+    await settled();
+    result.afterTurn = reading();
     run('openCenter()');
     await getElementById("remeasureall").onclick();
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
@@ -846,6 +1145,27 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.confirmed = state.cards[0].value === "17.28" && getElementById("unsaved").hidden;
     page.fetch = ordinaryFetch;
   }
+  if (flags.includes("--stack") && !errors.length) {
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--stack") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (options.method === "POST") {
+        posts.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
+          name: "Calibrate scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    page.scanner = { device: data.test_device, preferred: true, label: "Test scanner" };
+    await vm.runInContext('detectedScanners = [scanner]; $("calibration").open = true; loadCalibration("new-stack")', page);
+    const feed = getElementById("cal-feed").value, face = getElementById("cal-face");
+    face.value = "flipped";
+    face.onchange();
+    const button = getElementById("cal-start");
+    await button.onclick();
+    await button.onclick();
+    report.stack = { posts, feed, blocked: button.disabled };
+  }
   if (flags.includes("--inspection") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--inspection") + 1], "utf8"));
     const posts = [];
@@ -869,6 +1189,59 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await button.onclick();
     report.inspection = { offline, choices, posts, blocked: getElementById("cal-start").disabled,
       progress: getElementById("cal-progress").textContent, choice: getElementById("cal-choice").textContent };
+  }
+  if (flags.includes("--borders") && !errors.length) {
+    const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--borders") + 1], "utf8"));
+    const posts = [];
+    page.fetch = async (url, options) => {
+      if (options.method === "POST") {
+        posts.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
+          name: "Calibrate scanner", log: [] }) };
+      }
+      return { ok: true, json: async () => data };
+    };
+    page.devices = Object.keys(data.inspections).map(device => ({ device, preferred: true, label: "Test Epson" }));
+    await vm.runInContext('detectedScanners = devices; $("calibration").open = true; loadCalibration()', page);
+    const start = getElementById("cal-start"), picker = getElementById("cal-device");
+    const select = label => getElementById("cal-grid").children.find(b =>
+      b.tagName === "BUTTON" && b.ariaLabel.startsWith("300 dpi · " + label + ", edge A"));
+    const first = picker.value, check = data.inspections[first].latest;
+    const content = node => typeof node === "string" ? node : [node.textContent, ...node.children.map(content)].join(" ");
+    const result = report.borders = { posts, summary: content(getElementById("cal-report")),
+      firstEnd: !!select("Overscan + paper end"), firstBorder: !!select("Extra border") };
+    const quality = getElementById("cal-quality"), dfd = getElementById("cal-double-feed");
+    result.sensitivity = dfd.children.map(o => o.value);
+    quality.value = "100";
+    quality.onchange();
+    dfd.value = "low";
+    dfd.onchange();
+    result.optionsLabel = getElementById("cal-choice").textContent;
+    const previous = check.jpeg_range;
+    check.jpeg_range = [1, 90];
+    quality.onchange();
+    result.qualityBlocked = start.disabled;
+    check.jpeg_range = previous;
+    picker.value = page.devices.find(d => d.device !== first).device;
+    picker.onchange();
+    result.reset = quality.value === "default" && dfd.value === "default";
+    result.otherEnd = !!select("Overscan + paper end");
+    const modes = check.card_modes;
+    check.card_modes = ["native"];
+    picker.value = first;
+    picker.onchange();
+    select("Extra border").onclick();
+    result.savedOnly = start.disabled && getElementById("cal-hint").textContent.includes("review only");
+    await start.onclick();
+    result.attempts = posts.length;
+    check.card_modes = modes;
+    picker.onchange();
+    quality.value = "100";
+    dfd.value = "low";
+    quality.onchange();
+    select("Extra border").onclick();
+    await start.onclick();
+    await start.onclick();
   }
   if (flags.includes("--boundary") && !errors.length) {
     // Switch faces before the first response arrives. The delayed front must never paint over the back.
@@ -896,6 +1269,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
       brFrame: br.children[0].viewBox, brPins: br.children.length - 1,
     };
   }
+  if (moment && !errors.length) report.wrong = await moment();
   report.tiles = getElementById("grid").children.length;
   report.errors = errors;
   if (errors.length) process.exitCode = 1;

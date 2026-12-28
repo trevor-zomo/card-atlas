@@ -110,6 +110,36 @@ def test_one_pull_per_copy_walk_resume_and_undo(api):
     assert api.state()["home"]["storage"]["pulls"][-1]["state"] == "pulled"
 
 
+def test_a_card_that_goes_on_the_queue_again_is_to_be_pulled_again(api):
+    def state(cid="c"):
+        return next((p["state"] for p in api.state()["home"]["storage"]["pulls"] if p["card_id"] == cid), None)
+
+    def queue(cid, triage):
+        api.set_triage({"card_ids": [cid], "triage": triage})
+
+    def one_by_one(cid, triage):
+        api.update_card(cid, {"triage": triage})
+
+    for change in (queue, one_by_one):
+        for _ in range(2):   # weeks later it is queued once more
+            change("c", "submit")
+            assert state() == "waiting"
+            storage.mark(api, mark(api.state(), "c", "pull"))
+            storage.mark(api, mark(api.state(), "c", "return"))
+            assert state() == "returned"
+            change("c", "submit")   # (that is where it is already)
+            assert state() == "returned"
+            change("c", "")
+            assert state() is None
+    # taking it off the queue by mistake asks for no second walk
+    queue("c", "submit")
+    storage.mark(api, mark(api.state(), "c", "pull"))
+    storage.mark(api, mark(api.state(), "c", "return"))
+    queue("c", "")
+    activity.undo(api, {"id": activity.history(api.library)["items"][0]["id"]})
+    assert state() == "returned"
+
+
 def test_personal_pull_and_best_measured_copy_ignore_linked_scans(api):
     state = api.state()
     assert state["home"]["storage"]["copies"] == [

@@ -33,8 +33,8 @@ struct UploadIntegrityTests {
         #expect(remaining.count == original.count)
     }
 
-    private func encodedImage(_ type: UTType = .jpeg) throws -> Data {
-        let context = try #require(CGContext(data: nil, width: 80, height: 120, bitsPerComponent: 8,
+    private func encodedImage(_ type: UTType = .jpeg, width: Int = 80) throws -> Data {
+        let context = try #require(CGContext(data: nil, width: width, height: 120, bitsPerComponent: 8,
                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         let image = try #require(context.makeImage())
@@ -73,6 +73,39 @@ struct UploadIntegrityTests {
         let converted = try #require(cards[0].back)
         let source = try #require(CGImageSourceCreateWithData(converted as CFData, nil))
         #expect(CGImageSourceGetType(source) as String? == UTType.jpeg.identifier)
+    }
+
+    @Test func folderNeverMakesACardOfTwoFronts() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let jpeg = try encodedImage()
+        for name in ["scan_1_front", "scan_2_back", "scan_3_front", "scan_5_front", "scan_6_back"] {
+            try jpeg.write(to: folder.appendingPathComponent(name + ".jpg"))
+        }
+        #expect { _ = try ScanFolder.read(folder, singleSided: false) } throws: { error in
+            ["scan_3_front.jpg", "scan_5_front.jpg", "both names say front"].allSatisfy(error.localizedDescription.contains)
+        }
+        try jpeg.write(to: folder.appendingPathComponent("scan_4_back.jpg"))
+        let cards = try ScanFolder.read(folder, singleSided: false)
+        #expect(cards.count == 3 && cards.allSatisfy { $0.back != nil && $0.scanPairing == .alternating })
+    }
+
+    @Test func aPictureInBothFormsIsOnePicture() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let sides = try [encodedImage(), encodedImage(width: 90)]
+        for (number, side) in zip(1..., sides) {
+            try side.write(to: folder.appendingPathComponent("img_\(number).jpg"))
+            try encodedImage(.heic).write(to: folder.appendingPathComponent("IMG_\(number).HEIC"))
+        }
+        let (card, more) = try (#require(ScanFolder.read(folder, singleSided: false).first), ScanFolder.read(folder, singleSided: true))
+        #expect([card.front, card.back] == sides && more.map(\.front) == sides)
+        // without a copy it is read itself
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("img_2.jpg"))
+        let read = try ScanFolder.read(folder, singleSided: false)
+        #expect(read.count == 1 && read[0].front == sides[0] && read[0].back != nil && read[0].back != sides[1])
     }
 
     @Test func alternatingScansSurviveReviewRelaunchAndChunking() async throws {

@@ -1,15 +1,18 @@
 import base64
 import csv
+import io
 import os
+import struct
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import capture  # noqa: E402
+from card_grading import backup, capture, capture_quality, catalogue  # noqa: E402
 
 BACKGROUND = (25, 25, 28)
 BORDER = (245, 245, 238)
@@ -70,6 +73,73 @@ def test_alternating_pages_are_paired_in_page_order():
     assert names(capture.pair_scans(paths, single_sided=True))[1] == ("page_2.png", None)
 
 
+@pytest.mark.parametrize("files", [
+    ["Scan.jpeg", "Scan 1.jpeg", "Scan 2.jpeg", "Scan 3.jpeg", "Scan 10.jpeg", "Scan 11.jpeg"],    # Image Capture
+    ["Scan.jpg", "Scan (2).jpg", "Scan (3).jpg", "Scan (4).jpg"],
+    ["Card.tif", "Card-1.tif", "Card-2.tif", "Card-3.tif"],
+    ["front1.jpg", "back1.jpg", "front2.jpg", "back2.jpg", "front10.jpg", "back10.jpg"],
+    ["box 1 Front.png", "box 1 Back.png", "box 2 Front.png", "box 2 Back.png"],
+    ["1 frontside.png", "1 backside.png", "2 frontside.png", "2 backside.png"],
+    # words that only begin like a side say nothing: the side stands beside them, or these are pages in their order
+    ["Backman_front.jpg", "Backman_back.jpg", "Frontier_front.jpg", "Frontier_back.jpg"],
+    ["Frontier 1.jpg", "Frontier 2.jpg", "Frontier 3.jpg", "Frontier 4.jpg"],
+])
+def test_names_that_scanning_programs_give_pair_every_front_with_its_back(files):
+    paths = [Path(name) for name in files]
+    pairs = list(zip(files[::2], files[1::2], strict=True))
+    assert names(capture.pair_scans(sorted(paths))) == pairs
+    assert names(capture.pair_scans(paths[::-1])) == pairs
+
+
+def paired(files, **options):
+    return names(capture.pair_scans([Path(name) for name in files], **options))
+
+
+def test_names_that_say_their_side_tell_which_side_is_missing():
+    files = ["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"]
+    assert paired(files) == [("front1.jpg", "back1.jpg"), ("front2.jpg", None), ("front3.jpg", "back3.jpg")]
+    assert paired(files, single_sided=True) == [("front1.jpg", None), ("front2.jpg", None), ("front3.jpg", None)]
+    # a back without its front is a card of its own, where it lay in the stack
+    files = ["front1.jpg", "front3.jpg", "back1.jpg", "back2.jpg", "back3.jpg", "back10.jpg"]
+    assert paired(files) == [
+        ("front1.jpg", "back1.jpg"), ("back2.jpg", None), ("front3.jpg", "back3.jpg"), ("back10.jpg", None)]
+    assert paired(files, single_sided=True) == [("front1.jpg", None), ("front3.jpg", None)]
+    # files that all show the front are of a card each
+    files = ["front1.jpg", "front2.jpg", "front10.jpg"]
+    assert paired(files) == paired(files, single_sided=True) == [(file, None) for file in files]
+    # names of which only some say so tell nothing: these are pages in their order
+    assert paired(["page 1 back in town.jpg", "page 2.jpg"]) == [("page 1 back in town.jpg", "page 2.jpg")]
+    files = ["page 1 front.jpg", "page 2 front.jpg", "page 3.jpg"]
+    assert paired(files) == [(files[0], files[1]), (files[2], None)]
+    assert paired(files, single_sided=True) == [(file, None) for file in files]
+
+
+@pytest.mark.parametrize("name", ["throwback_{:03}.jpg", "Back room {}.jpg", "quarterback{}.png", "back{}.jpg"])
+def test_a_name_with_back_in_it_that_all_pages_share_says_no_side(name):
+    """Nobody scans the backs alone. Every page came in as a card of its own, with its back missing."""
+    files = [name.format(number) for number in range(1, 6)]
+    assert paired(files) == [(files[0], files[1]), (files[2], files[3]), (files[4], None)]
+    assert paired(files, single_sided=True) == [(file, None) for file in files]
+
+
+def test_a_side_that_is_missing_by_its_name_is_not_a_page_that_the_feeder_lost(tmp_path):
+    folder, library = tmp_path / "scans", tmp_path / "library"
+    # (the third lay the other way up, as every card does from a lost page on)
+    for number, name in enumerate(("front1", "front2", "back3", "front3", "back1")):
+        save(photo_card(number) if name in ("front1", "front2", "back3") else print_card(), folder / f"{name}.png")
+    rows = capture.import_folder(folder, library, "named")
+    assert [(bool(row["back_file"]), row["status"], row["note"]) for row in rows] == [
+        (True, "ok", ""), (False, "needs_review", "no back image"), (True, "ok", "")]
+
+
+def test_names_that_count_the_pages_go_in_their_order_and_are_never_two_fronts():
+    files = ["scan_1_front.jpg", "scan_2_back.jpg", "scan_3_front.jpg", "scan_4_back.jpg"]
+    assert paired(files) == [(files[0], files[1]), (files[2], files[3])]
+    assert paired(files, single_sided=True) == [(files[0], None), (files[2], None)]
+    with pytest.raises(capture.CaptureError, match=r"^scan_3_front\.jpg and scan_5_front\.jpg .* both names say front"):
+        paired([*files[:3], "scan_5_front.jpg", "scan_6_back.jpg"])
+
+
 def test_image_of_exactly_one_card_is_only_turned_upright():
     upright = make_card((200, 40, 40))
     upright.info["dpi"] = (300, 300)
@@ -110,6 +180,142 @@ def test_card_with_scanner_background_around_it_is_cropped_and_straightened():
     assert note == ""
     assert abs(card.width - 750) <= 8 and abs(card.height - 1050) <= 8
     assert max(abs(a - b) for a, b in zip(card.getpixel((375, 12)), BORDER, strict=True)) < 40
+
+
+def on_table(card, size, at):
+    """The card as a phone or a camera sees it: lying on a table that is larger than the card."""
+    photo = Image.new("RGB", size, (120, 96, 70))
+    photo.paste(card, at)
+    return photo
+
+
+def test_a_photo_that_is_as_wide_to_high_as_a_phone_takes_it_is_cropped_to_the_card():
+    photo = on_table(make_card((200, 40, 40)), (1500, 2000), (370, 460))        # 3:4: nearly what a card is
+    card, note = capture.isolate_card(photo, portrait=False)
+    assert note == "" and card.size == pytest.approx((750, 1050), abs=8)
+
+
+def test_what_a_photo_says_of_its_print_does_not_say_how_large_the_card_is(tmp_path):
+    photo = on_table(make_card((200, 40, 40), size=(1700, 2380)), (2800, 4200), (500, 900))
+    photo.info["dpi"] = (300, 300)                                              # 14 inches of table, on paper
+    card, note, dpi = capture.isolate_photo(photo)
+    assert note == "" and card.size == pytest.approx((1700, 2380), abs=16) and dpi is None
+    # the page of a scanner says how large its card is, and that stands
+    page = on_scanner_background(make_card((40, 160, 60)))
+    page.info["dpi"] = (300, 300)
+    assert capture.isolate_photo(page, portrait=True)[1:] == ("", 300)
+
+    # among the files of a folder, a camera's are told by what the camera noted of the picture
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x829A] = 0.01                                         # ExposureTime
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    folder.mkdir()
+    for number in (1, 2):
+        photo.save(folder / f"DSC_{number}.jpg", dpi=(300, 300), exif=exif)
+    (row,) = capture.import_folder(folder, library, "photos")
+    assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
+    with Image.open(library / row["front_file"]) as front:
+        assert front.size == pytest.approx((1700, 2380), abs=16)
+
+
+def test_photos_that_are_sent_from_a_phone_are_cropped_to_their_cards(tmp_path, monkeypatch):
+    from card_grading import app
+
+    api = app.CardApp(tmp_path)
+    monkeypatch.setattr(api, "start", lambda name, work, **kw: work(app.Job(name, **kw)))
+    monkeypatch.setattr(api, "_go_on", lambda: None)
+    data = io.BytesIO()                                     # (no note of a camera: only that it is 14 inches wide)
+    on_table(make_card((200, 40, 40), size=(1700, 2380)), (2800, 4200), (500, 900)).save(data, "JPEG", dpi=(200, 200))
+    side = base64.b64encode(data.getvalue()).decode()
+    api.upload_cards({"cards": [{"front": side, "back": side}], "batch": "phone"})
+    (row,) = app.read_catalogue(tmp_path)[1]
+    assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
+    for file in (row["front_file"], row["back_file"]):
+        with Image.open(tmp_path / file) as image:
+            assert image.size == pytest.approx((1700, 2380), abs=16)
+
+
+@pytest.mark.parametrize("orientation, held", [(3, 180), (6, 90), (8, 270)])
+def test_photos_in_a_folder_are_added_the_way_they_were_held(tmp_path, orientation, held):
+    card = make_card((200, 40, 40))
+    card.paste((40, 60, 200), (40, 525, 710, 1010))                             # red above, blue below
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    folder.mkdir()
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    for number in (1, 2):
+        on_table(card, (1500, 2200), (370, 560)).rotate(held, expand=True).save(folder / f"IMG_{number}.jpg", exif=exif)
+    (row,) = capture.import_folder(folder, library, "photos")
+    with Image.open(library / row["front_file"]) as front:
+        assert front.size == pytest.approx((750, 1050), abs=8)
+        assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
+
+
+def camera_note(*tags):
+    """What a camera notes beside a picture: the number, the type, the count and the value of each."""
+    return b"II*\0\x08\0\0\0" + struct.pack("<H", len(tags)) + b"".join(
+        struct.pack("<HHI4s", *tag) for tag in tags) + bytes(4)
+
+
+@pytest.mark.parametrize("note, held", [
+    (b"garbage of an old program" * 3, 0),
+    # how it was held can be read, and the resolution is a text where a number belongs
+    (camera_note((0x0112, 3, 1, b"\6"), (0x011A, 2, 4, b"72")), 90),
+    (camera_note((0x0112, 3, 1, b"\x08"), (0x011A, 2, 4, b"72")), 270),
+    # the maker of the camera is a number
+    (camera_note((0x010F, 11, 1, struct.pack("<f", 1.5)), (0x0112, 3, 1, b"\6")), 90),
+], ids=["unreadable", "held to the left", "held to the right", "a number for a text"])
+def test_a_damaged_note_beside_one_picture_does_not_keep_the_cards_out(tmp_path, note, held):
+    card = make_card((200, 40, 40))
+    card.paste((40, 60, 200), (40, 525, 710, 1010))                             # red above, blue below
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    for number in range(1, 5):
+        save(card.rotate(held if number == 3 else 0, expand=True), folder / f"IMG_{number}.jpg", dpi=72)
+    page, block = folder / "IMG_3.jpg", b"Exif\0\0" + note
+    jpeg = page.read_bytes()
+    page.write_bytes(jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(block) + 2) + block + jpeg[2:])
+    rows = capture.import_folder(folder, library, "photos")
+    assert len(rows) == 2 and all(row["front_file"] and row["back_file"] for row in rows)
+    uploaded = capture_quality.decode_image(base64.b64encode(page.read_bytes()).decode(), "front")
+    for added in (library / rows[1]["front_file"], io.BytesIO(uploaded)):
+        with Image.open(added) as front:
+            assert front.size == (750, 1050)
+            assert front.getpixel((375, 200))[0] > 150 and front.getpixel((375, 850))[2] > 150
+
+
+def test_a_card_has_a_resolution_in_the_catalogue_when_both_of_its_sides_state_it(tmp_path):
+    folder, library = tmp_path / "scans", tmp_path / "library"
+    front, back = make_card((200, 40, 40)), print_card()
+    for number, (one, other) in enumerate([(300, 300), (300, None), (None, 300), (None, None), (300, "none")], start=1):
+        for name, image, dpi in ((f"card{number}.jpg", front, one), (f"card{number}_b.jpg", back, other)):
+            folder.mkdir(exist_ok=True)
+            if dpi is None:                                 # a photo, taken from closer by than the scan is large
+                image.resize((image.width * 2, image.height * 2)).save(folder / name)
+            elif dpi != "none":
+                save(image, folder / name, dpi)
+    rows = capture.import_folder(folder, library, "mixed", photo=False)
+    assert [str(row["dpi"]) for row in rows] == ["300", "", "", "", "300"]
+
+
+def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
+    folder, library = tmp_path / "photos", tmp_path / "library"
+    for number in range(4):
+        save(photo_card(number) if number % 2 == 0 else print_card(), folder / f"IMG_{number + 1}.jpg")
+    # what a Mac leaves beside every file on a disk of another system is no picture
+    (folder / "._IMG_1.jpg").write_bytes(b"\0\5\x16\7")
+    (folder / "IMG_2.jpg").rename(folder / "IMG_2.HEIC")
+    with pytest.raises(capture.CaptureError, match=r"IMG_2\.HEIC.*Nothing was added"):
+        capture.import_folder(folder, library, "phone")
+    assert not capture.catalogue_exists(library)
+    (folder / "IMG_2.HEIC").rename(folder / "IMG_2.jpg")
+    # and what lies beside its own copy as JPEG is no picture that is missing
+    for number in (1, 2, 3, 4):
+        (folder / f"img_{number}.heic").write_bytes(b"as the phone took it")
+    assert [row["status"] for row in capture.import_folder(folder, library, "phone")] == ["ok", "ok"]
+    (folder / "IMG_5.HEIC").write_bytes(b"without a copy")
+    with pytest.raises(capture.CaptureError, match=r"^1 picture.* here: IMG_5\.HEIC\. Save"):
+        capture.import_folder(folder, library, "phone")
+    assert len(read_catalogue(library)) == 2
 
 
 def test_image_without_a_recognisable_card_is_kept_and_flagged():
@@ -254,6 +460,40 @@ def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp
     assert len(commands) == 2
 
 
+def test_ten_card_calibration_is_explicit_and_capped_even_on_scanimage(tmp_path, monkeypatch):
+    run, commands = fake_scanimage([make_card((170, 60, 40))] * 2)
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    device = "epsonds:libusb:001:004"
+    for count in (0, 2, 11, 10.0, True, "10"):
+        with pytest.raises(capture.CaptureError, match="one or ten"):
+            capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=count)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, device=device, calibration_cards=10)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, calibration=True, calibration_cards=10)
+    capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=10)
+    command, = commands
+    assert "--batch-count=20" in command and "ADF Duplex" in command
+
+
+def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
+    from card_grading import sane_client
+
+    monkeypatch.setattr(capture, "_configured_epsonds_ips", lambda extra: ["192.0.2.1"])
+    monkeypatch.setattr(sane_client, "discover_epson_wifi_ips", lambda: ["192.0.2.2", "192.0.2.2"])
+    probes = []
+
+    def check(hosts, timeout):
+        probes.append((hosts, timeout))
+        return [ip for ip in hosts if ip.endswith(".2") and timeout >= 1]
+
+    monkeypatch.setattr(sane_client, "filter_reachable_tcp", check)
+    with capture._epsonds_sane_env(filter_reachable=True, discover_wifi=True) as env:
+        conf = (Path(env["SANE_CONFIG_DIR"]) / "epsonds.conf").read_text()
+        assert "192.0.2.1" not in conf and conf.count("net 192.0.2.2") == 1
+    assert probes == [(["192.0.2.1", "192.0.2.2"], 1.5)]
+
+
 def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)
@@ -316,6 +556,17 @@ def test_batch_name_is_checked_before_the_scanner_runs(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="batch name"):
         capture.main(["--library", str(tmp_path), "--batch", "my box"])
     assert calls == []
+
+
+@pytest.mark.parametrize("shape", [(1, 3), (21, 37), (160, 117)])
+def test_front_colour_count_agrees_with_the_original_filter_at_the_edges(shape):
+    pixels = np.random.default_rng(5).integers(0, 256, (*shape, 3), dtype=np.uint8)
+    small = Image.fromarray(pixels)
+    steps = capture.SIDE_COLOUR_STEPS
+    reference = small.filter(ImageFilter.MedianFilter(capture.SIDE_TYPE_SIZE))
+    levels = np.asarray(reference, dtype=int) * steps // 256
+    counts = np.bincount((levels * (steps ** 2, steps, 1)).sum(axis=2).ravel())
+    assert capture._colour_count(small) == (counts >= capture.SIDE_COLOUR_SHARE * counts.sum()).sum()
 
 
 def photo_card(seed):
@@ -489,6 +740,68 @@ def test_pages_are_kept_when_they_cannot_be_added_to_the_library(tmp_path, monke
     assert sorted(page.name for page in kept.iterdir()) == ["page_0001.tif", "page_0002.tif"]
 
 
+def feeder(monkeypatch, pages, error=""):
+    """Stands in for the scanner: the pages that it feeds, and what it says at the end when it stops halfway."""
+    def scan_pages(folder, *args, **options):
+        for number, page in enumerate(pages, start=1):
+            page.save(folder / f"page_{number:04d}.tif")
+        if error:
+            raise capture.CaptureError(error)
+        return sorted(folder.glob("page_*.tif"))
+    monkeypatch.setattr(capture, "scan_pages", scan_pages)
+
+
+def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, monkeypatch):
+    pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card())]
+    del pages[3]                                                                # the back of the second card
+    feeder(monkeypatch, pages)
+    rows = capture.scan_into_library(tmp_path, "gap01")
+    assert [row["status"] for row in rows] == ["ok", "needs_review", "needs_review", "needs_review"]
+    for row in rows[1:]:
+        assert '"pair"' in row["capture_checks"] and "same card" in row["identify_note"]
+
+
+def test_the_pages_before_a_jam_are_kept_and_can_be_imported(tmp_path, monkeypatch):
+    feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2)], error="Paper jam")
+    with pytest.raises(capture.CaptureError, match=r"Paper jam.*3 page\(s\) scanned so far were kept"):
+        capture.scan_into_library(tmp_path, "jam01")
+    (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    assert len(capture.import_folder(kept, tmp_path, "jam01")) == 2
+
+
+@pytest.mark.parametrize("options", [
+    {"flip": True}, {"single_sided": True},
+    {"rescan": {"second_look": "yes", "rescan_target": "box01-0001", "rescan_stamp": "today", "rescan_code": "X"}}])
+def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path, monkeypatch, options):
+    feeder(monkeypatch, [page.resize((1500, 2100)) for page in (photo_card(1), print_card())])
+    done, failed = tmp_path / "done", tmp_path / "failed"
+    straight = capture.scan_into_library(done, "box02", resolution=600, **options)
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "write_catalogue", full_disk)
+        with pytest.raises(capture.CaptureError, match="kept in"):
+            capture.scan_into_library(failed, "box02", resolution=600, **options)
+    (kept,) = (failed / capture.FAILED_SCANS_DIR).iterdir()
+    for path in (failed / "images").rglob("*.jpg"):
+        path.unlink()
+    retried = capture.import_folder(kept, failed, "box02")
+    fields = ("card_id", "status", "note", "dpi", "front_file", "back_file", "second_look", "rescan_target")
+    assert [{k: r.get(k) for k in fields} for r in retried] == [{k: r.get(k) for k in fields} for r in straight]
+    for row in straight:
+        for name in filter(None, (row["front_file"], row["back_file"])):
+            assert (failed / name).read_bytes() == (done / name).read_bytes()
+
+
+def test_two_cards_for_one_rescan_are_held(tmp_path, monkeypatch):
+    feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2), print_card()])
+    rows = capture.scan_into_library(tmp_path, "box02", rescan={"second_look": "yes", "rescan_target": "box01-0001"})
+    assert [row["second_look"] for row in rows] == ["review", "review"]
+    assert "Several scans" in rows[0]["rescan_reason"]
+
+
 def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
     folder, library = tmp_path / "pages", tmp_path / "library"
     pages = [side for number in range(4) for side in (photo_card(number), print_card())]
@@ -508,6 +821,62 @@ def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
         path.unlink()
     rows = capture.import_folder(folder, library, "gap03")
     assert [row["note"] for row in rows] == ["", "no back image"]
+
+
+FRONT, BACK = 27.0, 8.0   # how much the two sides of a card look like a front (see picture_score)
+
+
+def scores_of(sides):
+    """The scores of a load, from the sides that its pages show in their order ("fb" for a card)."""
+    pages = [{"f": FRONT, "b": BACK}.get(side, side) for side in sides]
+    return [(front, back) for front, back in zip(pages[::2], [*pages[1::2], *[None] * (len(pages) % 2)], strict=True)]
+
+
+@pytest.mark.parametrize("sides, begins", [
+    ("fb" * 6, None), ("bf" * 6, None),                                         # nothing is missing
+    ("fb" * 3 + "bf" + "fb" * 2, None), ("fb" * 3 + "bf" * 3, None),            # a card, and a pile, that was turned
+    ("fb" * 2 + "bb" + "fb" * 3, None),                                         # a card with small print on both sides
+    ("fb" * 2 + "f" + "fb" * 3, 2),                                             # the back of the third card
+    ("fb" * 4 + "f" + "fb", 4),                                                 # ... and that of the last but one
+    # the front of the third card: that leaves no pair of two fronts, so the second card may be such a pair
+    ("fb" * 2 + "b" + "fb" * 3, 1),
+    ("b" + "fb" * 5, 0),                                                        # the first page of all
+    ("fb" * 2 + "f" + "fb" * 3 + "f" + "fb" * 2, 0),                            # two backs: nobody knows how many cards
+    ("fb" * 5 + "f", None),                                                     # the last back, which leaves no doubt
+])
+def test_where_the_pages_of_a_load_stop_being_of_one_card(sides, begins):
+    assert capture._mispaired_from(scores_of(sides), odd=len(sides) % 2 == 1) == begins
+
+
+def test_two_fronts_that_differ_as_a_front_and_a_back_do_are_no_card():
+    # the third card lost its back, and the front of the fourth has little on it
+    load = [(FRONT, BACK), (FRONT, BACK), (FRONT, 12.0), (BACK, FRONT), (BACK, FRONT), (BACK, None)]
+    assert capture._mispaired_from(load) == 2
+
+
+def test_two_pages_that_are_missing_hold_the_load(tmp_path, monkeypatch):
+    from card_grading import app, capture_quality
+
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    pages = [side for number in range(8) for side in (photo_card(number), print_card())]
+    del pages[11], pages[3]                                                     # the backs of cards 2 and 6
+    for number, page in enumerate(pages, start=1):
+        save(page, folder / f"page_{number:03d}.png")
+    rows = capture.import_folder(folder, library, "gap01")
+    assert len(rows) == 7 and {row["status"] for row in rows} == {"needs_review"}
+    assert all("a page of this feeder load is missing" in row["note"] for row in rows)
+
+    # the same is said before the cards of a folder on another computer are added, and of the cards themselves
+    encoded = [base64.b64encode(capture_quality.jpeg(page, dpi=(300, 300))).decode() for page in pages]
+    cards = [{"front": front, "back": back} for front, back in zip(encoded[::2], encoded[1::2], strict=True)]
+    api = app.CardApp(library)
+    checked = capture_quality.check(api, {"cards": cards, "scan_pairing": "alternating"})
+    assert all(any(w["code"] == "pair" for w in item["issues"]) for item in checked["items"])
+    monkeypatch.setattr(api, "start", lambda name, work, **kw: work(app.Job(name, **kw)))
+    monkeypatch.setattr(api, "_go_on", lambda: None)
+    api.upload_cards({"cards": cards, "scan_pairing": "alternating", "batch": "sent"}, scan_folder=True)
+    sent = [row for row in app.read_catalogue(library)[1] if row["batch"] == "sent"]
+    assert len(sent) == 7 and all(capture_quality.pair_flagged(row) for row in sent)
 
 
 def test_remote_folder_checks_odd_sequences_before_and_after_queuing(tmp_path, monkeypatch):
@@ -550,7 +919,9 @@ def test_a_card_with_narrow_borders_keeps_them(monkeypatch):
     for border in (22, 24, 26, 40):
         width, height = cropped(border)
         assert abs(width - 750) <= 12 and abs(height - 1050) <= 12
-    monkeypatch.setattr(capture, "LARGER_CARD_FACTOR", float("inf"))            # as it was
+    # Reproduce the generic crop, without a second candidate from the feeder mask.
+    mask = capture.feeder_card_mask
+    monkeypatch.setattr(capture, "feeder_card_mask", lambda scan, found: mask(scan, found) * 0)
     assert min(cropped(border)[0] for border in (22, 24, 26)) < 730
 
 
@@ -569,6 +940,18 @@ def test_a_swap_that_was_interrupted_is_finished_and_not_begun_again(tmp_path):
     os.replace(back, front)
     capture.swap_sides(library, row)
     assert (front.read_bytes(), back.read_bytes(), spare.exists()) == (was_front, was_back, False)
+
+
+def test_swapped_sides_take_their_originals_with_them(tmp_path):
+    library = tmp_path / "library"
+    (row,) = add_cards(tmp_path, library, "box01")
+    kept = []
+    for side in ("front_file", "back_file"):
+        capture.keep_original(library, row[side])
+        kept.append(library / capture.ORIGINALS_DIR / Path(row[side]).relative_to("images"))
+    front, back = (path.read_bytes() for path in kept)
+    capture.swap_sides(library, row)
+    assert [path.read_bytes() for path in kept] == [back, front] != [front, back]
 
 
 def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeypatch):
@@ -604,6 +987,43 @@ def test_the_catalogue_is_held_by_one_at_a_time(tmp_path):
             assert thread.is_alive() and entered == []
     thread.join(5)
     assert entered == ["other"]
+
+
+def test_another_program_waits_while_the_library_is_changed_or_copied(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+
+    def free():
+        """Whether another program, which opens the lock file itself, could have the library now."""
+        with open(library / capture.LOCK_FILE, "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    with capture.catalogue_lock(library):
+        assert not free()
+    assert free()
+    seen = []
+
+    def watch(module, name):
+        real = getattr(module, name)
+
+        def watched(*args, **options):
+            seen.append((name, free()))
+            return real(*args, **options)
+        monkeypatch.setattr(module, name, watched)
+
+    # an import reads which positions are taken and saves its cards, and a backup copies them, all in one go
+    watch(capture, "read_catalogue")
+    watch(capture, "write_catalogue")
+    watch(catalogue, "backup_database")
+    add_cards(tmp_path, library, "box01")
+    backup.back_up(library, copies)
+    assert dict(seen) == {"read_catalogue": False, "write_catalogue": False, "backup_database": False}
+    assert not any(was_free for _, was_free in seen)
 
 
 def fed_short_edge_first(card, angle=1.5, lost=85):
@@ -653,7 +1073,15 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
     assert [row["status"] for row in rows] == ["ok", "ok", "ok", "ok"]
     assert capture.is_cut_off(rows[3]) and not capture.is_cut_off(rows[0])
     with Image.open(library / rows[3]["front_file"]) as seen:                       # cropped to what there is of it
-        assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= seen.height <= 938
+        # Exclude actual trailing backing when checking the height of the remaining stock.
+        end = seen.height
+        while end:
+            pixel = seen.getpixel((seen.width // 2, end - 1))
+            if max(abs(v - b) for v, b in zip(pixel, BACKING, strict=True)) >= 20:
+                break
+            end -= 1
+        assert 2 <= seen.height - end <= 7
+        assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= end <= 938
 
 
 def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch):
@@ -817,6 +1245,41 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"
 
 
+def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from card_grading import sane_client
+
+    def parameters(_, answer):
+        answer._obj.format, answer._obj.depth = sane_client.SANE_FRAME_RGB, 8
+        answer._obj.pixels_per_line, answer._obj.bytes_per_line, answer._obj.lines = 2, 6, -1
+        return sane_client.SANE_STATUS_GOOD
+
+    def lines(_, data, size, length):
+        length._obj.value = 18
+        return sane_client.SANE_STATUS_EOF
+
+    good = lambda *_: sane_client.SANE_STATUS_GOOD  # noqa: E731
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda *_: SimpleNamespace(
+        sane_init=good, sane_open=good, sane_start=good, sane_get_parameters=parameters, sane_read=lines,
+        sane_cancel=good, sane_close=good, sane_exit=good, sane_strstatus=lambda _: b""))
+    monkeypatch.setattr(sane_client, "_read_options", lambda *_: {})
+    monkeypatch.setattr(sane_client, "_set_option", lambda lib, handle, options, *_, **__: options)
+    whole = Image.Image.save
+
+    def save(image, path, **options):
+        if list(tmp_path.glob("page_*.tif")):
+            path.write_bytes(b"II*")
+            raise OSError(28, "No space left on device")
+        whole(image, path, **options)
+
+    monkeypatch.setattr(Image.Image, "save", save)
+    assert sane_client.main(["scan", "--device", "epsonds:net:192.0.2.1", "--output-dir", str(tmp_path)]) != 0
+    assert [page.name for page in tmp_path.glob("*.tif")] == ["page_0001.tif"]
+    with Image.open(tmp_path / "page_0001.tif") as page:
+        assert page.size == (2, 3)
+
+
 def test_scanner_parsing_and_wifi_sane_client_helpers(tmp_path, monkeypatch):
     from card_grading import sane_client
 
@@ -849,3 +1312,87 @@ def test_scanner_parsing_and_wifi_sane_client_helpers(tmp_path, monkeypatch):
     img = sane_client._frame_to_image(params, row * 3)
     assert img is not None and img.size == (2, 3)
     assert img.getpixel((0, 0)) == (255, 0, 0) and img.getpixel((1, 2)) == (0, 255, 0)
+
+
+@pytest.mark.parametrize("angle", [-5, 5])
+def test_a_tilted_tip_can_be_cut_even_with_a_gap_at_the_other_end(angle):
+    import numpy as np
+
+    card = make_card((175, 58, 68)).rotate(-90, expand=True)
+    for lost, expected in [(3, capture.NOTE_CUT_OFF), (-3, "")]:
+        page = fed_short_edge_first(card, angle=angle, lost=lost)
+        page.info["dpi"] = (300, 300)
+        crop, note = capture.isolate_card(page)
+        assert note == expected
+        if lost < 0:
+            # A real sliver of backing must not turn into a black wedge during straightening.
+            assert np.asarray(crop).max(axis=2).min() > 25
+
+
+def test_a_few_dirty_pixels_at_the_start_do_not_flag_a_whole_card():
+    page = as_fed(make_card((175, 58, 68)), angle=0)
+    page.info["dpi"] = (300, 300)
+    page.paste((0, 0, 0), (301, 0, 303, 9))
+    assert capture.isolate_card(page)[1] == ""
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_a_worn_tip_connected_to_the_card_reaches_row_zero(scale):
+    import numpy as np
+
+    scan = np.full((80 * scale, 140 * scale, 3), BACKING, dtype=np.uint8)
+    mask = np.zeros(scan.shape[:2], dtype=np.uint8)
+    scan[12 * scale:, 15 * scale:125 * scale] = 15
+    mask[12 * scale:, 15 * scale:125 * scale] = 255
+    # A strip of worn stock has strong contrast for the first rows,
+    # then the same colour as the backing at several points.
+    tip = slice(15 * scale, 23 * scale)
+    scan[:12 * scale, tip] = (184, 166, 132)
+    scan[7 * scale:9 * scale, tip] = BACKING
+    mask[:12 * scale, tip] = 255
+    assert capture._cut_off(scan, mask, 300 * scale)
+    mask[7 * scale:9 * scale, tip] = 0  # A detached mark
+    assert not capture._cut_off(scan, mask, 300 * scale)
+    mask[:12 * scale, tip] = 255
+    scan[:scale, tip] = BACKING  # A real gap
+    assert not capture._cut_off(scan, mask, 300 * scale)
+
+
+def test_jpeg_noise_where_the_feeder_pads_the_tail_is_not_real_backing():
+    import numpy as np
+
+    page = as_fed(make_card((160, 35, 50)), angle=0)
+    page.paste((248, 248, 249), (200, 780, 1060, 784))
+    _, padding = capture._backing(np.asarray(page))
+    assert not padding[:780].any() and padding[780:].all()
+
+
+@pytest.mark.parametrize("long_first,start,turned", [(False, "top", "bottom"), (True, "right", "left")])
+def test_leading_edge_follows_the_jpeg_through_orientation_and_side_changes(tmp_path, long_first, start, turned):
+    from card_grading import centering, scans
+
+    def fed(card):
+        if long_first:
+            card = card.transpose(Image.Transpose.ROTATE_270)
+        return fed_short_edge_first(card, angle=1, lost=12)
+
+    folder, library = tmp_path / "pages", tmp_path / "library"
+    save(fed(photo_card(1)), folder / "page_01.tif")
+    save(fed(print_card()), folder / "page_02.tif")
+    row, = capture.import_cards(capture.pair_scans(sorted(folder.glob("*.tif"))), library, "box",
+                                turned_sides=("front",))
+    assert capture.is_cut_off(row)
+    for side, edge in [("front", turned), ("back", start)]:
+        with Image.open(library / row[side + "_file"]) as image:
+            assert scans.feed_edge(image) == edge
+            assert centering.scan_start_candidates(image) == (edge,)
+    capture.swap_sides(library, row)
+    path = library / row["front_file"]
+    clockwise = "bottom" if long_first else "right"
+    capture.rotate_saved(path, 90)
+    with Image.open(path) as image:
+        assert centering.scan_start_candidates(image) == (clockwise,)
+    capture.rotate_saved(path, -90)
+    with Image.open(path) as image:
+        assert scans.feed_edge(image) == start
+        assert scans.stated_dpi(image) == 300

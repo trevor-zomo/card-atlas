@@ -26,7 +26,7 @@ function gradeNavigate(fn) {
   $("grading-note").append(centerButton("Discard changes",() => {grading.dirty=false; fn();}));
 }
 async function gradingRequest(action, fields = {}, after, message = "") {
-  if (grading.busy) return;
+  if (grading.busy || secondClick) return;
   grading.busy = true;
   const controls = [...gradingDialog.querySelectorAll("button:enabled,input:enabled,select:enabled,textarea:enabled")];
   controls.forEach(c => c.disabled = true);
@@ -105,11 +105,17 @@ function gradeQueueButton() {
 function gradeRow(item, cards = centerCards()) {
   const id = item.card_id, card = cards.get(id);
   const label = [card && cardTitle(card),card?.year,card && nice(card.brand)].filter(Boolean).join(" · ");
+  const summary = card?.review_summary, quote = summary?.comparison;
+  const showQuote = quote?.grade != null && !["hold", "recorded", "rescan"].includes(item.group) &&
+    card.edit_version === item.edit_version;
   return h("button",{type:"button",className:"change-row grade-row",onclick:() => gradeGo("card",id)},
     card?.front_file ? h("img",{src:imageUrl(card,"front",140),alt:"",loading:"lazy"}) : collectionIcon("library"),
     h("span",{className:"change-copy"}, h("strong",{},label || id),
       h("small",{},[id, gradeGroups[item.group], item.queued && "Queued",grading.data.plan.ids.includes(id) && "In draft"].filter(Boolean).join(" · ")),
-      h("small",{},item.reason)), collectionIcon("next"));
+      showQuote && h("small",{},[gradeNames[summary.source] + " " + quote.grade,
+        quote.above_limit ? "Scan limit " + card.scan_grade : quote.price == null ? "No quote" : gradeCash(quote.price),
+        !quote.above_limit && quote.gain != null && gradeGain(quote.gain) + " vs. raw after fee"].filter(Boolean).join(" · ")),
+      h("small",{},showQuote && quote.above_limit && card.grade_review?.limiter || item.reason)), collectionIcon("next"));
 }
 function gradeList() {
   const items = grading.data.items, cards = centerCards();
@@ -215,7 +221,11 @@ function gradeCard(id) {
     if (storageDialog.open) storageDialog.close();
     if (inboxDialog.open) inboxDialog.close();
     openDetail(id,[id]);
-    if (item.group === "price") { $("edit-details").open = true; $("f_price_ungraded").focus(); }
+    if (item.group === "price") {
+      selectReviewPanel("details");
+      $("edit-details").open = true;
+      $("f_price_ungraded").focus();
+    }
   });
   gradingBody.append(h("div",{className:"decision-title"},
     h("div",{}, h("h3",{},cardTitle(card)), centerText([card.year,nice(card.brand),id].filter(Boolean).join(" · "))),

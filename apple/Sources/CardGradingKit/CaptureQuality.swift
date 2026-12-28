@@ -90,7 +90,8 @@ enum LocalCaptureQuality {
         if missingCorner(pixels, width: w, height: h) {
             warn("corner", "A corner may be missing", "Show all four corners before taking the picture.")
         }
-        if highlight(&clipped, pixels, width: w, height: h) {
+        let white = clipped
+        if highlight(&clipped, pixels, width: w, height: h) || lamp(white, pixels, width: w, height: h) {
             warn("glare", "Possible glare", "Move the light to one side or tilt the sleeve away from it.")
         }
         return result
@@ -156,24 +157,22 @@ enum LocalCaptureQuality {
         return highlight(&clipped, pixels, width: w, height: h, live: true)
     }
 
+    /// Background instead of the corner between two margins that match, as the server looks for it.
     private static func missingCorner(_ pixels: [UInt8], width w: Int, height h: Int) -> Bool {
         let n = min(w, h)
         guard n >= 100 else { return false }
+        // The margins are read beyond the reach of a large missing piece.
+        let depth = n * 15 / 1000 ..< n * 40 / 1000, along = n * 23 / 100 ..< n * 28 / 100
         for (x, y, dx, dy) in [(0, 0, 1, 1), (w-1, 0, -1, 1), (0, h-1, 1, -1), (w-1, h-1, -1, -1)] {
-            func patch(_ ox: Int, _ oy: Int) -> (Int, Int) {
-                var low = 255, high = 0
-                for j in 0 ..< n / 45 {
-                    for i in 0 ..< n / 45 {
-                        let value = Int(pixels[(y + (oy + j) * dy) * w + x + (ox + i) * dx])
-                        low = min(low, value)
-                        high = max(high, value)
-                    }
-                }
-                return (low, high)
+            func values(_ columns: Range<Int>, _ rows: Range<Int>) -> [Double] {
+                rows.flatMap { row in columns.map { Double(pixels[(y + row * dy) * w + x + $0 * dx]) } }
             }
-            let tip = patch(n/60, n/60), a = patch(n/10, n/60), b = patch(n/60, n/10)
-            let low = min(a.0, b.0), high = max(a.1, b.1)
-            if high - low < 32, tip.1 - tip.0 < 36, low - tip.1 > 58 || tip.0 - high > 58 { return true }
+            func spread(_ values: [Double]) -> (mean: Double, deviation: Double) {
+                let mean = values.reduce(0, +) / Double(values.count)
+                return (mean, (values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count)).squareRoot())
+            }
+            let tip = spread(values(depth, depth)), margins = spread(values(along, depth) + values(depth, along))
+            if tip.deviation < 18, margins.deviation < 16, abs(tip.mean - margins.mean) > 62 { return true }
         }
         return false
     }
@@ -207,33 +206,93 @@ enum LocalCaptureQuality {
         return length >= 2 * breadth && count >= 0.70 * length * breadth
     }
 
+    /// Everything that hangs together with one white pixel. It is taken out of the picture.
+    private static func takeArea(_ start: Int, from bright: inout [Bool], width w: Int, height h: Int) -> [Int] {
+        var area = [start], next = 0
+        bright[start] = false
+        while next < area.count {
+            let x = area[next] % w, y = area[next] / w
+            next += 1
+            for row in max(0, y-1)...min(y+1, h-1) {
+                for col in max(0, x-1)...min(x+1, w-1) where bright[row*w + col] {
+                    bright[row*w + col] = false
+                    area.append(row*w + col)
+                }
+            }
+        }
+        return area
+    }
+
+    /// The brightness going outwards from a white area, in rings of a hundredth of the card.
+    /// This share of each ring is darker, in percent.
+    private static func around(_ area: [Int], _ p: [UInt8], share: Int, start: Int = 0,
+                               width w: Int, height h: Int) -> [Int] {
+        var seen = [Bool](repeating: false, count: w * h)
+        for i in area { seen[i] = true }
+        let step = max(2, (min(w, h) + 48) / 96)
+        var edge = area, values = [UInt8](), rings = [Int]()
+        for distance in 1...(start + 7 * step) {
+            var further = [Int]()
+            for i in edge {
+                let x = i % w, y = i / w
+                for row in max(0, y-1)...min(y+1, h-1) {
+                    for col in max(0, x-1)...min(x+1, w-1) where !seen[row*w + col] {
+                        seen[row*w + col] = true
+                        further.append(row*w + col)
+                    }
+                }
+            }
+            edge = further
+            guard distance > start else { continue }
+            for i in further { values.append(p[i]) }
+            if (distance - start) % step == 0, !values.isEmpty {
+                rings.append(Int(values.sorted()[values.count * share / 100]))
+                values.removeAll(keepingCapacity: true)
+            }
+        }
+        return rings
+    }
+
+    /// A large white area that no printed edge ends: the light falls evenly until the print shows again.
+    private static func lamp(_ white: [Bool], _ p: [UInt8], width w: Int, height h: Int) -> Bool {
+        guard min(w, h) >= 100 else { return false }
+        // White lines and letters that touch the light are no part of it. What counts is the middle
+        // of white squares. Here is the size of the largest one that ends at each pixel.
+        let reach = min(w, h) / 64
+        var size = [Int](repeating: 0, count: w * h), solid = [Bool](repeating: false, count: w * h)
+        for y in 1..<h {
+            for i in (y*w + 1)..<(y*w + w) where white[i] {
+                size[i] = 1 + min(size[i-1], size[i-w], size[i-w-1])
+                if size[i] > 2 * reach { solid[i - reach*w - reach] = true }
+            }
+        }
+        for start in solid.indices where solid[start] {
+            let area = takeArea(start, from: &solid, width: w, height: h)
+            guard area.count * 25 >= w * h else { continue }
+            // A light as wide as the card has white margins beside it. The darker third is the print.
+            let rings = around(area, p, share: 30, start: reach, width: w, height: h)
+            if rings.count > 3, rings[0] >= 200, rings[0] - rings[rings.count - 1] >= 25,
+               zip(rings, rings.dropFirst()).allSatisfy({ $1 <= $0 + 5 }) { return true }
+        }
+        return false
+    }
+
     /// Test entire highlights. A white patch inside a printed statistics table or jersey
     /// can look solid locally while the larger shape contains text, holes and dark outlines.
     private static func highlight(_ bright: inout [Bool], _ p: [UInt8], width w: Int, height h: Int,
                                   live: Bool = false) -> Bool {
         guard min(w, h) >= 100 else { return false }
         let contrast: UInt8 = live ? 230 : 206
-        var component = [Int]()
         for start in bright.indices where bright[start] {
-            component.removeAll(keepingCapacity: true)
-            component.append(start)
-            bright[start] = false
-            var x0 = w, y0 = h, x1 = 0, y1 = 0, next = 0
-            while next < component.count {
-                let position = component[next]
-                next += 1
+            let component = takeArea(start, from: &bright, width: w, height: h)
+            guard component.count * 1000 >= 15 * w * h else { continue }
+            var x0 = w, y0 = h, x1 = 0, y1 = 0
+            for position in component {
                 let x = position % w, y = position / w
                 x0 = min(x0, x); x1 = max(x1, x)
                 y0 = min(y0, y); y1 = max(y1, y)
-                for row in max(0, y-1)...min(y+1, h-1) {
-                    for col in max(0, x-1)...min(x+1, w-1) {
-                        let i = row*w + col
-                        if bright[i] { bright[i] = false; component.append(i) }
-                    }
-                }
             }
-            guard component.count * 1000 >= 15 * w * h,
-                  x0 > w/28, w-x1 > w/28, y0 > h/28, h-y1 > h/28,
+            guard x0 > w/28, w-x1 > w/28, y0 > h/28, h-y1 > h/28,
                   component.count * 100 >= 70 * (x1-x0+1) * (y1-y0+1) ||
                     isDiagonalStreak(component, width: w) else { continue }
             var left = [Int](repeating: w, count: h), right = [Int](repeating: 0, count: h)
@@ -251,7 +310,9 @@ enum LocalCaptureQuality {
             }
             guard component.count * 100 >= 93 * area else { continue }
             let samples = 2 * (y1 - y0 + 1)
-            if dark * 2 > samples { return true }
+            // Past the dark line around a white panel the card is just as bright again.
+            if dark * 2 > samples, live || !around(component, p, share: 50, width: w, height: h)
+                .dropFirst(2).prefix(4).contains(where: { $0 >= 225 }) { return true }
             // A thin reflection can cross a white uniform. In the lower-resolution preview,
             // require a solid elongated shape before accepting a third of the outline as contrast.
             if live && dark * 3 > samples && isDiagonalStreak(component, width: w) { return true }

@@ -43,7 +43,7 @@ function flowNote(flow, text, id) {
 }
 
 async function saveFlow(flow, write, success) {
-  if (flow.busy) return;
+  if (flow.busy || secondClick) return;
   if (disconnected()) return flowNote(flow,"Reconnect to save changes.");
   flow.busy = true;
   const dialog = $(flow.name + "-dialog");

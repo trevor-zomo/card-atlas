@@ -31,7 +31,7 @@ public enum ScanFolder {
         ) else {
             throw ReadError("Couldn’t open \(folderURL.lastPathComponent). Choose the folder again.")
         }
-        let imageURLs = entries.filter { url in
+        var imageURLs = entries.filter { url in
             guard allowedExts.contains(url.pathExtension.lowercased()),
                   let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
             return values.isRegularFile == true && values.isSymbolicLink != true
@@ -39,10 +39,21 @@ public enum ScanFolder {
         guard !imageURLs.isEmpty else {
             throw ReadError("No JPEG, PNG, TIFF or HEIC images in \(folderURL.lastPathComponent).")
         }
+        // IMG_1.HEIC beside its own copy IMG_1.jpg is not the other side of the card.
+        let converted = Set(imageURLs.filter { !isHEIC($0) }.map { stem($0).lowercased() })
+        imageURLs.removeAll { isHEIC($0) && converted.contains(stem($0).lowercased()) }
 
         // Pair by filename before decoding. Skipping a bad page would attach every subsequent
         // back to the wrong front. Queue the whole selection atomically; UploadQueue splits it.
         let (pairs, pairing) = layout(imageURLs, singleSided: singleSided)
+        if pairing == .alternating, namesSayTheSide(imageURLs) {
+            for (front, back) in pairs {
+                guard let back, let side = saidSide(front)?.side, saidSide(back)?.side == side else { continue }
+                throw ReadError("\(front.lastPathComponent) and \(back.lastPathComponent) would become one card, and both names "
+                    + "say \(side). Add the missing image, or give both sides of a card the same name (front1.jpg and "
+                    + "back1.jpg). No cards were added.")
+            }
+        }
         var cards: [CapturedCard] = []
         for pair in pairs {
             guard let front = Self.jpegData(from: pair.front) else {
@@ -90,9 +101,44 @@ public enum ScanFolder {
         layout(urls, singleSided: singleSided).0
     }
 
+    private static func stem(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+    private static func isHEIC(_ url: URL) -> Bool { url.pathExtension.lowercased() == "heic" }
+
+    /// Which side of a card the name of a file says that it shows, and the rest of the name: that of the card.
+    private static func saidSide(_ url: URL) -> (side: String, card: String)? {
+        // Frontier and Backman are not sides.
+        stem(url).lowercased().wholeMatch(of: /(.*)(front|back)((?:side)?(?![a-z]).*)/)
+            .map { (String($0.2), String($0.1 + $0.3)) }
+    }
+
+    /// Whether the names say which side each picture shows. If none says front, "back" is a part of the name
+    /// that they share (throwback_001.jpg).
+    private static func namesSayTheSide(_ urls: [URL]) -> Bool {
+        let sides = urls.compactMap { saidSide($0)?.side }
+        return sides.count == urls.count && sides.contains("front")
+    }
+
+    /// The front and the back of every card, going by names that say so (front1.jpg, back1.jpg). A card may have one
+    /// of them alone. Nil when the names do not tell which two are of one card: some say no side, none says front, or
+    /// no card has both, which is so when they count the pages (scan1_front.jpg, scan2_back.jpg).
+    private static func sidesByName(_ sorted: [URL]) -> [(front: URL?, back: URL?)]? {
+        var fronts: [String: URL] = [:], backs: [String: URL] = [:]
+        for url in sorted {
+            guard let (side, card) = saidSide(url) else { return nil }
+            let other = side == "front" ? fronts.updateValue(url, forKey: card) : backs.updateValue(url, forKey: card)
+            guard other == nil else { return nil }
+        }
+        let cards = Set(fronts.keys).union(backs.keys)
+        if fronts.isEmpty || (!backs.isEmpty && cards.count == fronts.count + backs.count) { return nil }
+        return cards.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { (fronts[$0], backs[$0]) }
+    }
+
     private static func layout(_ urls: [URL], singleSided: Bool) -> ([(front: URL, back: URL?)], ScanPairing) {
-        let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        func stem(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+        // The names without their extension come first, so that Scan.jpeg stands before Scan 1.jpeg.
+        let sorted = urls.sorted {
+            let order = stem($0).localizedStandardCompare(stem($1))
+            return order == .orderedSame ? $0.pathExtension < $1.pathExtension : order == .orderedAscending
+        }
         let byName = Dictionary(grouping: sorted, by: stem)
         let copies = Set(byName.keys.filter { name in
             (name.hasSuffix("_a") || name.hasSuffix("_b")) && byName[String(name.dropLast(2))] != nil
@@ -105,9 +151,19 @@ public enum ScanFolder {
             }
             return (named, singleSided ? .fronts : .named)
         }
-        let pages = stride(from: 0, to: sorted.count, by: singleSided ? 1 : 2).map { index -> (URL, URL?) in
-            (sorted[index], !singleSided && index + 1 < sorted.count ? sorted[index + 1] : nil)
+        if singleSided {
+            let known = namesSayTheSide(sorted)
+            return (sorted.filter { !known || saidSide($0)?.side == "front" }.map { ($0, nil) }, .fronts)
         }
-        return (pages, singleSided ? .fronts : .alternating)
+        if let cards = sidesByName(sorted) {
+            // A back without its front is a card of its own, as with FastFoto's names.
+            return (cards.compactMap { card in
+                card.front.map { ($0, card.back) } ?? card.back.map { ($0, nil) }
+            }, .named)
+        }
+        let pages = stride(from: 0, to: sorted.count, by: 2).map { index -> (URL, URL?) in
+            (sorted[index], index + 1 < sorted.count ? sorted[index + 1] : nil)
+        }
+        return (pages, .alternating)
     }
 }

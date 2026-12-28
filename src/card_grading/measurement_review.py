@@ -11,7 +11,7 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import activity, capture, catalogue, condition, confidence, duplicates, prices
+from card_grading import activity, capture, catalogue, condition, confidence, duplicates, prices, specimens
 from card_grading.app_cards import MEASURE_COLUMNS, cards_of, finest_scans, is_stale, measure_centering, same_card
 from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogue
 
@@ -179,6 +179,12 @@ def active(row: dict, record: dict) -> bool:
 def queue_records(library: Path) -> dict[str, dict]:
     return {cid: json.loads(data) for cid, data in catalogue.review_data(library, "SELECT card_id, record "
                                                                                 "FROM rescan_queue")}
+
+
+def requests(library: Path, rows: list[dict]) -> dict[str, dict]:
+    """The records that ask for a card to be scanned: not of one at PSA, or back in a holder that no scanner takes."""
+    sent = specimens.sent_in(library, rows)
+    return {cid: record for cid, record in queue_records(library).items() if cid not in sent}
 
 
 def save_record(db, cid: str, record: dict) -> None:

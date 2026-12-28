@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import shutil
+import contextlib
 import threading
 import time
 import traceback
@@ -17,11 +16,13 @@ from card_grading import (
     capture,
     capture_quality,
     card_driver,
+    catalogue,
     duplicates,
     grader,
     identify,
     identity_drafts,
     measurement_review,
+    miscut,
     pricedb,
     prices,
     rescan_center,
@@ -90,7 +91,8 @@ class PipelineMixin:
                 job.at("stopped")
                 job.ended("done", str(stopped))
             except (capture.CaptureError, identify.IdentifyError, prices.PriceError, pricedb.PriceDbError,
-                    backup.BackupError, sets.SetError, grader.GraderError, ApiError) as error:
+                    backup.BackupError, sets.SetError, grader.GraderError, catalogue.CatalogueError,
+                    ApiError) as error:
                 job.ended("failed", str(error))
             except Exception as error:   # shown in the app instead of ending the thread silently
                 job.say(traceback.format_exc())
@@ -109,9 +111,7 @@ class PipelineMixin:
         if not job or job.state != "running" or not (job.process is not None or job.stoppable):
             raise ApiError("Nothing is running that can be stopped")
         job.cancelled = True
-        job.stop.set()
-        if job.process is not None:
-            job.process.terminate()
+        job.interrupt()
         return job.as_dict()
 
     def _added(self, job: Job, rows: list[dict]) -> str:
@@ -161,16 +161,19 @@ class PipelineMixin:
             self._watcher.start()
 
     def close(self) -> None:
-        """End what ``watch`` started."""
+        """End what ``watch`` started, and what runs: a scanner would go on feeding with nobody to take its cards."""
         self._closed.set()
         self._wake.set()
+        for job in filter(None, map(self.running, LANES)):
+            job.interrupt()
 
     def _watch(self) -> None:
         """Start a go at the cards that wait whenever there is reason to: see ``_go_on``."""
         while not self._closed.is_set():
             with self._pipeline_lock:
                 pause = None if self._retry_at is None else max(0.0, self._retry_at - time.monotonic())
-            self._wake.wait(pause)
+            # (nothing is started while the lane is taken: its job wakes this when it ends)
+            self._wake.wait(None if self.running(WORK_LANE) is not None else pause)
             self._wake.clear()
             if self._closed.is_set():
                 break
@@ -340,8 +343,14 @@ class PipelineMixin:
         ``give_way`` is asked before every card whether to leave the rest for later.
         """
         total, graded, in_a_row = len(todo), 0, 0
-        pending: dict[str, tuple] = {}
+        # Rotating an image or swapping sides can replace a file without changing its name.
+        revisions = {row["card_id"]: grader.image_revision(self.library, row) for row in todo}
+        pending: dict[str, dict] = {}
         problems: list[str] = []
+
+        def still_current(row: dict | None) -> bool:
+            return (row is not None and grader.batch_eligible(row)
+                    and grader.image_revision(self.library, row) == revisions[row["card_id"]])
 
         def save() -> None:
             nonlocal graded
@@ -352,10 +361,10 @@ class PipelineMixin:
                 current = {row["card_id"]: row for row in rows}
                 same_grader = self.settings()[GRADER_URL] == state["url"]
                 accepted = 0
-                for key, (revision, result) in pending.items():
+                for key, result in pending.items():
                     row = current.get(key)
-                    if not row or not same_grader or grader.image_revision(self.library, row) != revision:
-                        problems.append(f"{key}: images or grader changed, discarded stale grade")
+                    if not same_grader or not still_current(row):
+                        problems.append(f"{key}: card, review status or grader changed, discarded stale grade")
                         continue
                     grader.apply_grade_to_row(row, result)
                     accepted += 1
@@ -366,22 +375,35 @@ class PipelineMixin:
 
         job.at(STEP_GRADE, 0, total)
         try:
-            for index, row in enumerate(todo, start=1):
+            for index, key in enumerate(revisions, start=1):
                 if job.stop.is_set() or give_way():
                     break
-                front = self.library / row["front_file"]
-                back = self.library / row["back_file"] if row.get("back_file") else None
+                # A scan or review can arrive during the previous prediction. Recheck just the
+                # queued card, then release the library lock before processing pixels or sending.
+                with self.lock:
+                    if self.settings()[GRADER_URL] != state["url"]:
+                        problems.append("The grader changed. Further requests were stopped.")
+                        break
+                    current = catalogue.get_card(self.library, key)
+                    if not still_current(current):
+                        problems.append(f"{key}: card or review status changed, skipped before grading")
+                        job.at(STEP_GRADE, index, total)
+                        continue
+                    front = self.library / current["front_file"]
+                    back = self.library / current["back_file"] if current.get("back_file") else None
                 try:
-                    revision = grader.image_revision(self.library, row)
                     result = grader.grade_for_model(
                         front, back if back is not None and back.is_file() else None, state)
-                    pending[row["card_id"]] = revision, result
+                    pending[key] = result
                     in_a_row = 0
+                except grader.ScanPreparationError as error:
+                    # A damaged file is a local failure. Leave it for a manual retry and
+                    # keep processing the other cards even after several bad scans.
+                    problems.append(f"{key}: {error}")
+                    self._gave_up[STEP_GRADE].add(key)
                 except grader.GraderError as error:
-                    problems.append(f"{row['card_id']}: {error}")
+                    problems.append(f"{key}: {error}")
                     in_a_row += 1
-                    if not front.is_file():   # nothing to grade it on: it does not wait for the grader again
-                        self._gave_up[STEP_GRADE].add(row["card_id"])
                 job.at(STEP_GRADE, index, total)
                 if len(pending) >= GRADE_SAVE_EVERY:
                     save()
@@ -490,8 +512,20 @@ class PipelineMixin:
         profile, edge = str(options.get("profile", "")), str(options.get("edge", ""))
         session = str(options.get("session", "new"))
         selected = str(options.get("device") or "")
+        count, feed = options.get("card_count", 1), options.get("feed", "long")
+        flipped = options.get("flipped", False)
+        if not calibration.valid_setup(count, feed, flipped):
+            raise ApiError("Choose one or ten cards and a long or short edge first")
+        if count == 10 and not card_driver.selected_device(selected):
+            raise ApiError("Select an Epson scanner for ten-card calibration")
         if not calibration.available(profile) or edge not in calibration.EDGES:
             raise ApiError("Choose a calibration setting and feed edge A or B")
+        try:
+            card_options = card_driver.Options.from_request(options)
+        except ValueError as error:
+            raise ApiError(str(error)) from error
+        if card_options and profile not in calibration.CARD_MODES:
+            raise ApiError("Choose the FF-680W card driver to test capture options")
         if session != "new" and not calibration.ID.fullmatch(session):
             raise ApiError("Invalid calibration session")
 
@@ -501,14 +535,16 @@ class PipelineMixin:
             device = self._calibration_device(selected)
             if job.stop.is_set():
                 raise ApiError("Calibration stopped")
-            job.at("scan")
+            job.at("scan", 0, count)
             report = calibration.scan_pass(
-                self.library, session, profile, edge, device,
+                self.library, session, profile, edge, device, card_count=count, feed=feed, flipped=flipped,
+                card_options=card_options,
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
-                on_measure=lambda: job.at("measure"))
+                on_progress=job.at)
             if report["issues"]:
                 job.went_wrong(" ".join(report["issues"]))
-            return f"Calibration saved for edge {edge}. Both original pages are available under Scanner calibration."
+            return (f"Calibration saved for {cards_of(count)}, {feed} edge {edge} first. "
+                    f"All {count * 2} original pages are under Scanner calibration.")
 
         return self.start("Calibrate scanner", work, writes_catalogue=False, lane=SCAN_LANE, kind="calibration")
 
@@ -527,7 +563,7 @@ class PipelineMixin:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            return self._added(job, rows)
+            return self._added(job, rows) if rows else capture.ALREADY_ADDED
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -538,25 +574,9 @@ class PipelineMixin:
         folder = (root / cleaned).resolve()
         if not folder.is_relative_to(root) or folder == root or not folder.is_dir():
             raise ApiError(f"Saved scan folder not found: {cleaned}", HTTPStatus.NOT_FOUND)
+        if not capture.is_saved_scan(folder):
+            raise ApiError(f"{cleaned} is still being scanned", HTTPStatus.CONFLICT)
         return folder
-
-    def _remove_failed_meta(self, folder_name: str) -> None:
-        meta_path = self.library / capture.FAILED_META_FILE
-        if not meta_path.is_file():
-            return
-        try:
-            stored = json.loads(meta_path.read_text())
-        except (OSError, ValueError):
-            return
-        if isinstance(stored, dict) and folder_name in stored:
-            stored.pop(folder_name, None)
-            try:
-                if stored:
-                    meta_path.write_text(json.dumps(stored, indent=2) + "\n")
-                else:
-                    meta_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def retry_failed_scan(self, options: dict) -> dict:
         def work(job: Job) -> str:
@@ -566,9 +586,10 @@ class PipelineMixin:
                 folder, self.library, batch, bool(options.get("single_sided")),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            summary = self._added(job, rows)
-            shutil.rmtree(folder, ignore_errors=True)
-            self._remove_failed_meta(folder.name)
+            # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
+            summary = self._added(job, rows) if rows else capture.ALREADY_ADDED
+            with contextlib.suppress(OSError):
+                capture.discard_saved_scan(self.library, folder)
             return summary
         # Resolve the folder and reserve the lane under the same lock as discard. The worker
         # can then wait for a quality decision without holding the catalogue lock.
@@ -586,8 +607,7 @@ class PipelineMixin:
                 raise ApiError("Wait for the current scan or import to finish before discarding pages.",
                                HTTPStatus.CONFLICT)
             folder = self._failed_scan_folder(options.get("name") or "")
-            shutil.rmtree(folder)
-            self._remove_failed_meta(folder.name)
+            capture.discard_saved_scan(self.library, folder)
             return {"deleted": folder.name}
 
     @staticmethod
@@ -840,26 +860,24 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
-            state = self.grader_state(refresh=True)
-            if not state["reachable"]:
-                raise grader.GraderError(f"The AI grader does not answer ({state['detail']})")
             _, rows = read_catalogue(self.library)
             scoped = [row for row in rows
                       if (batch is None or row["batch"] == batch)
-                      and (wanted_ids is None or row["card_id"] in wanted_ids)
-                      and duplicates.original(row)
-                      and row.get("front_file") and (self.library / row["front_file"]).is_file()]
-            todo = (
-                scoped
-                if (redo or wanted_ids is not None)
-                else [row for row in scoped if not (row.get("ai_grade") and row.get("ai_probs"))]
-            )
+                      and (wanted_ids is None or row["card_id"] in wanted_ids)]
+            # An explicit selection requests a fresh grade. Skip file and network checks
+            # for completed cards when only outstanding work was requested.
+            todo = [row for row in scoped if grader.batch_eligible(row)
+                    and (redo or wanted_ids is not None or not (row.get("ai_grade") and row.get("ai_probs")))
+                    and (self.library / row["front_file"]).is_file()]
             if not todo:
-                # (of a selection every card is graded, graded already or not: none left means none can be)
+                if any(miscut.held(row) for row in scoped):
+                    return "No cards are ready for AI grading. Standard grades are paused for possible miscuts."
                 if wanted_ids is not None:
-                    return ("None of the selected cards can be graded: "
-                            "a card needs the scan of its front, and a rescan is left out")
-                return "Every scanned card has an AI grade already"
+                    return "None of the selected cards can be graded. Choose an original card with a front scan."
+                return "No eligible cards with a front scan need an AI grade."
+            state = self.grader_state(refresh=True)
+            if not state["reachable"]:
+                raise grader.GraderError(f"The AI grader does not answer ({state['detail']})")
             job.say(f"AI grading {cards_of(len(todo))} ...")
             graded, problems = self._grade_cards(job, todo, state)
             job.at("")
@@ -895,6 +913,9 @@ class PipelineMixin:
             looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), batch=batch,
                                                     say=self._price_remarks(job))
             if not looked_up:
+                _, rows = read_catalogue(self.library)
+                if any(miscut.held(row) and (batch is None or row["batch"] == batch) for row in rows):
+                    return "No standard prices to look up. Copies flagged for miscuts are set aside."
                 return "No identified cards to look up: identify the cards first"
             return f"Prices found for {found} of {looked_up} different cards"
         return self.start(f"Prices ({batch})" if batch else "Prices", work)

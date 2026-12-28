@@ -65,7 +65,9 @@ def _issues(library, rows, identities, checks, records):
         kind, reason = task
         target = (row.get("same_as") or "") if kind == "duplicate" else ""
         # A new scan, changed suggestion or different problem must become visible again.
-        issue = _digest([cid, row.get("scanned_at"), row.get("load_id"), kind, reason, target,
+        # What the set lists add to a pair check comes in after the cards do, and is no other problem.
+        problem = "Check both sides" if kind == "pair" else reason
+        issue = _digest([cid, row.get("scanned_at"), row.get("load_id"), kind, problem, target,
                          row.get("image_revision"), identity.get("version"), row.get("measurement_revision")])
         later = identity.get("status") == "later" or deferred.get(cid) == issue
         version = _digest([activity.version(row), issue, later])
@@ -150,9 +152,9 @@ def update(app, options):
             raise ApiError("Choose a review action.")
         cid = _safe_card_id(options.get("card_id"))
         focus = [r for r in rows if r["card_id"] == cid]
-        identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide)
+        identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide_at_hand)
         checks = repairs.queue(focus, identities)
-        current = next(_issues(library, focus, identities, checks, measurement_review.queue_records(library)), None)
+        current = next(_issues(library, focus, identities, checks, measurement_review.requests(library, rows)), None)
         if not current or current[0]["version"] != options.get("version") or current[0]["later"] == (action == "later"):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         _, key, identity = current

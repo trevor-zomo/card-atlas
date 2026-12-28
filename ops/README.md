@@ -37,6 +37,8 @@ On Spark #2 (`~/card-grading/ops/`), set the new checkpoint paths in `.env` and 
 ```bash
 docker compose -f ~/card-grading/ops/docker-compose.yml up -d card-grader
 ```
+Copy the reports (`fusion_report.json`, `ensemble_*_eval_report.json`) along with `fusion_model.json`: the
+average error shown in Tools comes from them, and without them none is shown.
 
 ## Router DHCP Reservations
 Pin these 4 MACs in your router so neither IPs nor mDNS ever drift across reboots:

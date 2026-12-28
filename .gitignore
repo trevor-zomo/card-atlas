@@ -165,6 +165,7 @@ cython_debug/
 # Local logs and caches
 logs/
 .ruff_cache/
+node_modules/
 
 # card libraries scanned locally
 my_cards/

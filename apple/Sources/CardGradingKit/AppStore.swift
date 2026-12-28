@@ -73,7 +73,11 @@ public final class AppStore: ObservableObject {
 
     @Published public var serverURLString: String {
         didSet {
-            if CaptureDestination.endpoint(serverURLString) != CaptureDestination.endpoint(oldValue) {
+            let server = CaptureDestination.endpoint(serverURLString), last = CaptureDestination.endpoint(oldValue)
+            if server != last {
+                // each server gets the access token that was entered for it, and never that of another
+                if let last { keptTokens[last] = authToken.isEmpty ? nil : authToken }
+                authToken = server.flatMap { keptTokens[$0] } ?? ""
                 leaveServer()
             }
             defaults.set(serverURLString, forKey: Keys.serverURL)
@@ -266,10 +270,13 @@ public final class AppStore: ObservableObject {
     var deviceReadTask: Task<Void, Never>?
     var pollErrors: Int = 0
     var pollTicks: Int = 0
+    /// How long an app that is offline waits before it looks for the server again (seconds).
+    var offlinePause: Double = 30
 
     private enum Keys {
         static let serverURL = "cardgrading.serverURL"
         static let authToken = "cardgrading.authToken"
+        static let keptTokens = "cardgrading.keptTokens"
         static let scanBatch = "cardgrading.scanBatch"
         static let scanResolution = "cardgrading.scanResolution"
         static let selectedDevice = "cardgrading.selectedDevice"
@@ -387,6 +394,32 @@ public final class AppStore: ObservableObject {
     }
 
     // MARK: - Boot, Connection & Core Refresh
+
+    /// The access tokens of the servers that the app was set to before, by their address.
+    private var keptTokens: [String: String] {
+        get { defaults.dictionary(forKey: Keys.keptTokens) as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: Keys.keptTokens) }
+    }
+
+    /// The access token that was entered for a server; "" when the app has none for it.
+    public func token(for server: String) -> String {
+        guard let endpoint = CaptureDestination.endpoint(server) else { return "" }
+        return isCurrentServer(server) ? authToken : keptTokens[endpoint] ?? ""
+    }
+
+    /// The access token to try an address with: what was entered or, while the field still holds what the app
+    /// filled in itself, the token of that very server.
+    public func token(for server: String, entered: String, filled: String) -> String {
+        entered == filled ? token(for: server) : entered
+    }
+
+    /// The access token to try a server with that was picked from a list, while a form shows another address and what was
+    /// entered for that one: the token that is kept for the picked server or, when there is none, what was entered.
+    public func token(picking server: String, inPlaceOf shown: String, entered: String) -> String {
+        let kept = token(for: server)
+        let isShown = CaptureDestination.endpoint(server) == CaptureDestination.endpoint(shown)
+        return isShown || kept.isEmpty ? entered : kept
+    }
 
     private func resetLibraryWork() {
         keptClient = nil
@@ -557,6 +590,7 @@ public final class AppStore: ObservableObject {
             connectionStatus = .offline(msg)
             await restoreSnapshot()
             guard generation == refreshGeneration else { return }
+            watchJobs()   // looks again until the server is back
             if hasCapturesToSend {
                 uploadNote = Self.outOfReachNote
                 scheduleUploadRetry()

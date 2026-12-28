@@ -2,7 +2,7 @@
 
 [← Project README](../README.md) · [Documentation Index](README.md)
 
-CardAtlas includes an interactive read-only computer-vision inspection suite inside the web app (**Cards → Boundaries → Inspect defects**) along with reproducible offline CLI studies for auditing measurement precision, edge recovery, print-frame alignment, severity rules, black-border wear, creases, surface texture, cross-load scanner shading, consistency, and physical calibration.
+CardAtlas includes an interactive read-only computer-vision inspection suite inside the web app (**Cards → Inspect → Outline → Inspect defects**) along with reproducible offline CLI studies for auditing measurement precision, edge recovery, print-frame alignment, severity rules, black-border wear, creases, surface texture, cross-load scanner shading, consistency, and physical calibration.
 
 > [!NOTE]
 > All inspection overlays, "what-if" previews, and offline reports described on this page are **diagnostic and read-only**—they never mutate saved scans, catalogue grades, AI scores, or training labels unless you explicitly trigger **Re-measure** or export a separate review file.
@@ -11,9 +11,9 @@ CardAtlas includes an interactive read-only computer-vision inspection suite ins
 
 Most collectors only need the **Web App UI** columns below. The **Offline CLI** modules are read-only batch studies for power users and researchers auditing measurement rules across frozen scan samples.
 
-| Goal | Web App UI (`Cards → Boundaries`) | Offline CLI Module (`PYTHONPATH=src .venv/bin/python -m ...`) |
+| Goal | Web App UI (`Cards → Inspect → Outline`) | Offline CLI Module (`PYTHONPATH=src .venv/bin/python -m ...`) |
 | --- | --- | --- |
-| Physical edges, feed-edge ties, solid frames | **Boundaries** (`B`) | — |
+| Physical edges, feed-edge ties, solid frames | **Outline** (`B`) | — |
 | Manual corner placement & tilt straightening | **Boundary workbench** | — |
 | Corner wear, rounding/ding/chip/shadow overlays | **Inspect defects** | — |
 | Corner fit stability & borderline rescan list | **Corner wear by location** | `card_grading.precision_review` |
@@ -31,7 +31,7 @@ Most collectors only need the **Web App UI** columns below. The **Offline CLI** 
 
 ## Contents
 
-- [Inspecting Physical Edges (`Boundaries`)](#inspecting-physical-edges-boundaries)
+- [Inspecting Physical Edges (`Outline`)](#inspecting-physical-edges-outline)
 - [Corner Workbench & Straightening Scans](#corner-workbench--straightening-scans)
   - [Images Sent to the AI Grader](#images-sent-to-the-ai-grader)
 - [Inspecting Defects (`Inspect defects`)](#inspecting-defects-inspect-defects)
@@ -48,22 +48,24 @@ Most collectors only need the **Web App UI** columns below. The **Offline CLI** 
 
 ---
 
-## Inspecting Physical Edges (`Boundaries`)
+## Inspecting Physical Edges (`Outline`)
 
-Open any card in the web app and choose **Boundaries** (shortcut `B`; press `F` to flip faces, `B` again to exit):
+Open a card and choose **Outline** to see the detected edges beside the grade. Select **Inspect → Outline** for the legend, clipping notes and workbench. Press `B` to toggle the outline or `F` to flip faces.
+
+The four corner tiles show the open image. If the saved coverage differs, **This scan** and **Saved result** appear together. Use **Compare rescans** to inspect the same tip across feeds. Changing the comparison region reuses the measurements for each scan.
 
 - **Green lines** trace physical edges with sufficient scanner backing (gaps mark missing or inconsistent evidence). **Green circles** mark fitted corner intersections with estimated wear in millimetres. **Amber diamonds** sit on the image frame where a corner could not be measured—select one to see why, or toggle **Hide guides** to inspect raw pixels.
 - **Solid digital frames:** If an export wrapped the scan in a solid border, CardAtlas locates the original image inside it before selecting the feed edge or measuring (rectangular frames strip without resampling; rotated frames require four matching seams). Ambiguous cases keep the original pixels.
 - **Rotation fill & dark ink:** Black fill left by a prior rotation cannot establish a visible corner—real captured backing is required. On warm paper backs, dark printed ink may count as stock inside a fitted corner without shifting the edge.
-- **Feed-edge ties:** When multiple edges tie, **Boundaries** and **Edge evidence** list the candidates and which edge was excluded. Rotating a scan can alter the choice; inspect the physical card or rescan with backing on all four edges.
+- **Feed-edge ties:** When multiple edges tie, **Outline** and **Edge evidence** list the candidates and which edge was excluded. Rotating a scan can alter the choice; inspect the physical card or rescan with backing on all four edges.
 - **Color transition check:** On standard or Mini scans with saturated borders, an extra check tests narrow ink-tinted backing strips along previously unmeasured corners with evidence on both sides. *Support* and *Local support* describe edge-fit agreement—neither predicts a grade.
-- After reviewing guides, use **Re-measure** on the card to refresh its saved catalogue measurements (excluding a dubious corner can raise the upper ceiling).
+- After reviewing guides, use **Details → Re-measure condition** on the card to refresh its saved catalogue measurements (excluding a dubious corner can raise the upper ceiling).
 
 ---
 
 ## Corner Workbench & Straightening Scans
 
-Open **Cards → Boundaries → Boundary workbench** on either face:
+Choose **Inspect → Outline → Boundary workbench** on either face.
 
 1. Toggle **Edges** (physical outline) or **Print frame** (estimated picture frame when all four borders are measurable). **Surface contrast** adjusts display only; **Original** hides overlays and rotation.
 2. Select a corner to zoom and drag the gold crosshair to the true intersection of the straight edges (`←/→/↑/↓` nudge by 1 source pixel; `Shift + Arrow` by 5). Use **Use detected**, **Not visible**, or **Clear**.
@@ -80,7 +82,7 @@ Before sending a card to the AI grader (`grader.py`), the client runs a four-edg
 
 ## Inspecting Defects (`Inspect defects`)
 
-Open **Cards → Boundaries → Inspect defects** (backed by the opt-in boundary endpoint `?side=front&defects=1`):
+Choose **Inspect → Outline → Inspect defects**. This view requests the extra defect evidence with `?side=front&defects=1`.
 
 - Select a corner or edge to zoom (**Fit** resets zoom; **Original** hides overlays; **Contour** traces the first 2 mm of each adjacent edge; **Review & straighten** jumps to manual placement).
 - **Overlay colors:**

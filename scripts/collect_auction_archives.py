@@ -8,7 +8,7 @@ Supports:
 
 Saves full-resolution verified JPEGs atomically under:
   <out_dir>/raw/psa<grade>/<lot_id>/front.jpg (and back.jpg when present)
-alongside resumable manifest.jsonl, seen_lots.txt, and status.json.
+alongside resumable manifest.jsonl, seen_lots.txt, refused_images.txt, and status.json.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.parse
 from collections import Counter
@@ -34,6 +35,9 @@ import requests
 from PIL import Image
 
 USER_AGENT = "card-grading-research/1.0"
+MAX_MISSING = 50  # images in a row that a host refuses while it gives others: there may be gaps in an archive
+# The page of a bot check, which may come with status 200 in place of the one that was asked for
+CHALLENGE_RE = re.compile(r"<title>\s*Just a moment|_cf_chl_opt|captcha-delivery\.com|_Incapsula_Resource", re.I)
 
 # Strict single-card sports PSA 1-10 filters
 QUAL_OR_AUTH_RE = re.compile(
@@ -170,73 +174,104 @@ class PoliteClient:
         self.delay = max(0.0, delay)
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
-        self.consecutive_blocks = 0
+        # in a row, by host, of pages and of its images, and whether they were a 403 for an image, which may be gone
+        self.refusals: Counter[tuple[str, bool, bool]] = Counter()
+        self.had: dict[str, str] = {}  # an image of each host that it gave before
+        self.refused_before: set[str] = set()  # images that an earlier run was refused while others were given
+        self.refused_now: list[str] = []
+        self.missing: Counter[str] = Counter()  # of these, in a row, by host
+        self.unanswered = 0
+        self._asking = threading.Lock()
         self._last_html_ts = 0.0
 
-    def get_html(self, url: str) -> str | None:
-        elapsed = time.monotonic() - self._last_html_ts
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
+    def _go_on(self, host: str, image: bool) -> None:
+        if self.refusals[host, image, False] >= 5 or (
+            self.refusals[host, image, True] >= 5 and not self._gives_others(host)
+        ):
+            raise RuntimeError(f"Aborting: {host} refused 5 requests in a row")
+        if self.missing[host] >= MAX_MISSING:
+            raise RuntimeError(f"Aborting: {host} refused {MAX_MISSING} new images in a row")
 
-        for attempt in range(4):
+    def _gives_others(self, host: str) -> bool:
+        """Whether a host that refuses an image still gives one that was had from it before."""
+        with self._asking:
+            known = self.had.pop(host, "")  # (when that is refused too, it is not asked for again)
+            if not known:
+                return False
+            try:
+                with self.session.get(known, timeout=(10, 30), stream=True) as resp:
+                    given = resp.status_code == 200 and "html" not in resp.headers.get("Content-Type", "")
+            except requests.RequestException:
+                given = False
+            if given:
+                self.had[host], self.refusals[host, True, True] = known, 0
+            return given
+
+    def _get(self, url: str, attempts: int, pause: float, image: bool = False) -> tuple[requests.Response | None, str]:
+        """The answer of the site, or None when it gives none for now, and what went wrong then.
+
+        A refusal is a 403, a 429 or a bot check."""
+        host, problem = urllib.parse.urlsplit(url).netloc, ""
+        for attempt in range(attempts):
+            self._go_on(host, image)
+            wait = pause * 2**attempt
             try:
                 resp = self.session.get(url, timeout=(10, 30))
             except requests.RequestException as err:
-                if attempt == 3:
-                    print(f"[WARN] GET failed ({url}): {err}", flush=True)
-                    return None
-                time.sleep(1.5 * (2**attempt))
-                continue
-            finally:
-                self._last_html_ts = time.monotonic()
+                problem = str(err)
+            else:
+                page = resp.text if "html" in resp.headers.get("Content-Type", "") else ""
+                problem = "a bot check" if CHALLENGE_RE.search(page) else f"HTTP {resp.status_code}"
+                if problem in ("HTTP 403", "HTTP 429", "a bot check"):
+                    self.refusals[host, image, image and problem == "HTTP 403"] += 1
+                    self._go_on(host, image)
+                    told = resp.headers.get("Retry-After", "")
+                    wait = int(told) if told.isdigit() else 3.0 * 2**attempt
+                    if resp.status_code != 429:  # a block is not to be got around: go on without this one
+                        time.sleep(wait)
+                        break
+                elif resp.status_code < 500:
+                    self.refusals[host, image, True] = self.refusals[host, image, False] = 0
+                    return resp, ""
+            if attempt < attempts - 1:
+                time.sleep(wait)
+        print(f"[WARN] No answer for {url}: {problem}", flush=True)
+        return None, problem
 
-            if resp.status_code in (403, 429):
-                self.consecutive_blocks += 1
-                if self.consecutive_blocks >= 5:
-                    raise RuntimeError(
-                        f"Aborting: {self.consecutive_blocks} consecutive HTTP {resp.status_code} responses"
-                    )
-                if resp.status_code == 403:
-                    # Do not try to bypass 403 blocks; pause briefly and let caller skip/abort
-                    time.sleep(3.0)
-                    return None
-                time.sleep(3.0 * (2**attempt))
-                continue
-
-            if resp.status_code >= 500:
-                if attempt == 3:
-                    print(f"[WARN] HTTP {resp.status_code} on {url}", flush=True)
-                    return None
-                time.sleep(1.5 * (2**attempt))
-                continue
-
-            if 400 <= resp.status_code < 500:
-                self.consecutive_blocks = 0
-                if resp.status_code != 404:
-                    print(f"[WARN] HTTP {resp.status_code} on {url}", flush=True)
-                return None
-
-            self.consecutive_blocks = 0
-            resp.raise_for_status()
-            return resp.text
-        return None
+    def get_html(self, url: str) -> str | None:
+        """A page, "" when the site has none there, or None when it did not answer."""
+        elapsed = time.monotonic() - self._last_html_ts
+        if elapsed < self.delay:
+            time.sleep(self.delay - elapsed)
+        resp, _ = self._get(url, attempts=4, pause=1.5)
+        self._last_html_ts = time.monotonic()
+        if resp is None:
+            self.unanswered += 1
+            return None
+        if resp.status_code not in (200, 404):
+            print(f"[WARN] HTTP {resp.status_code} on {url}", flush=True)
+        return resp.text if resp.status_code < 400 else ""
 
     def fetch_image_bytes(self, url: str) -> bytes | None:
-        for attempt in range(3):
-            try:
-                resp = self.session.get(url, timeout=(10, 30))
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(1.0 * (2**attempt))
-                    continue
-                if 400 <= resp.status_code < 500:
-                    return None
-                resp.raise_for_status()
-                return resp.content
-            except requests.RequestException:
-                if attempt == 2:
-                    return None
-                time.sleep(1.0 * (2**attempt))
-        return None
+        """An image, b"" when the site has none there, or None when it did not answer."""
+        host = urllib.parse.urlsplit(url).netloc
+        resp, problem = self._get(url, attempts=3, pause=1.0, image=True)
+        if problem == "HTTP 403" and self._gives_others(host):
+            resp, problem = self._get(url, attempts=1, pause=1.0, image=True)
+            if problem == "HTTP 403":
+                # Some stores say so for an image that they do not have, others when they are asked too fast:
+                # it is gone when the next run is refused it as well
+                if url in self.refused_before:
+                    return b""
+                self.refused_now.append(url)
+                self.missing[host] += 1
+        if resp is None:
+            self.unanswered += 1
+            return None
+        if resp.status_code >= 400:
+            return b""
+        self.had[host], self.missing[host] = url, 0
+        return resp.content
 
 
 def verify_and_decode_jpeg(raw: bytes) -> tuple[Image.Image, tuple[int, int]] | None:
@@ -568,6 +603,7 @@ class AuctionCollector:
         self.manifest_path = self.out_dir / "manifest.jsonl"
         self.seen_path = self.out_dir / "seen_lots.txt"
         self.status_path = self.out_dir / "status.json"
+        self.refused_path = self.out_dir / "refused_images.txt"
 
         self.client = PoliteClient(delay=args.delay)
         self.seen_lots: set[str] = set()
@@ -582,6 +618,8 @@ class AuctionCollector:
         self._load_resume_state()
 
     def _load_resume_state(self) -> None:
+        if self.refused_path.is_file():
+            self.client.refused_before.update(self.refused_path.read_text().splitlines())
         if self.seen_path.is_file():
             with self.seen_path.open() as f:
                 for line in f:
@@ -595,6 +633,7 @@ class AuctionCollector:
                         continue
                     rec = json.loads(line)
                     self.saved_ids.add(rec["id"])
+                    self.client.had[urllib.parse.urlsplit(rec["front_url"]).netloc] = rec["front_url"]
                     self.grade_counts[int(rec["grade"])] += 1
                     lot_url = rec.get("lot_url", "")
                     if lot_url:
@@ -633,7 +672,7 @@ class AuctionCollector:
             return "grade_capped", None
 
         f_bytes = self.client.fetch_image_bytes(item["front_url"])
-        if not f_bytes:
+        if f_bytes is None:
             return "front_dl_err", None
         f_dec = verify_and_decode_jpeg(f_bytes)
         if f_dec is None:
@@ -645,10 +684,11 @@ class AuctionCollector:
         back_url = item.get("back_url")
         if back_url:
             b_bytes = self.client.fetch_image_bytes(back_url)
-            if b_bytes:
-                b_dec = verify_and_decode_jpeg(b_bytes)
-                if b_dec is not None:
-                    b_im, b_size = b_dec
+            if b_bytes is None:
+                return "back_dl_err", None
+            b_dec = verify_and_decode_jpeg(b_bytes)
+            if b_dec is not None:
+                b_im, b_size = b_dec
 
         card_dir = self.raw_dir / f"psa{grade}" / lot_id
         save_image_atomic(f_im, card_dir / "front.jpg")
@@ -720,6 +760,7 @@ class AuctionCollector:
                     continue
 
                 newly_seen: list[str] = []
+                unanswered: set[str] = set()  # not on the seen list, so that the next run asks for them again
                 accepted_items: list[dict[str, Any]] = []
                 for lp in lot_paths:
                     if not replay_mode and lp in self.seen_lots:
@@ -735,6 +776,8 @@ class AuctionCollector:
                     self.lots_inspected += 1
                     if not lot_html:
                         self.skips["lot_http_err"] += 1
+                        if lot_html is None:
+                            unanswered.add(lp)
                         continue
                     item = lot_parser(lp, lot_html)
                     if item is None:
@@ -743,17 +786,25 @@ class AuctionCollector:
                     if self._grade_capped(item["grade"]):
                         self.skips["grade_capped"] += 1
                         continue
-                    accepted_items.append(item)
+                    accepted_items.append(item | {"lot_path": lp})
                     if (
                         self.args.max_lots
                         and sum(self.grade_counts.values()) + len(accepted_items) >= self.args.max_lots
                     ):
                         break
 
+                blocked = None
                 if accepted_items:
-                    results = list(pool.map(self._download_and_save_one, accepted_items))
+                    def attempt(item: dict[str, Any]) -> tuple[str, Any]:
+                        try:
+                            return self._download_and_save_one(item)
+                        except RuntimeError as error:  # the site refuses: what was had is written down first
+                            return "front_dl_err", error
+
+                    results = list(pool.map(attempt, accepted_items))
+                    blocked = next((rec for _, rec in results if isinstance(rec, RuntimeError)), None)
                     with self.manifest_path.open("a") as mf:
-                        for status, rec in results:
+                        for item, (status, rec) in zip(accepted_items, results, strict=True):
                             if status == "saved" and rec is not None:
                                 if not self._grade_capped(rec["grade"]):
                                     mf.write(json.dumps(rec) + "\n")
@@ -761,9 +812,16 @@ class AuctionCollector:
                                     self.grade_counts[int(rec["grade"])] += 1
                             else:
                                 self.skips[status] += 1
+                                if status in ("front_dl_err", "back_dl_err"):
+                                    unanswered.add(item["lot_path"])
 
-                self._record_seen(newly_seen)
+                self._record_seen([lp for lp in newly_seen if lp not in unanswered])
+                with self.refused_path.open("a") as f:
+                    while self.client.refused_now:
+                        f.write(self.client.refused_now.pop() + "\n")
                 self._write_status(free_gb, label)
+                if blocked:
+                    raise blocked
                 print(
                     f"[{self.args.source}] {label} | saved={sum(self.grade_counts.values())} "
                     f"grades={dict(sorted(self.grade_counts.items()))} free={free_gb:.0f}GB",
@@ -775,9 +833,11 @@ class AuctionCollector:
                     break
 
         free_gb = shutil.disk_usage(self.out_dir).free / float(1024**3)
-        self._write_status(free_gb, "completed")
+        missed = self.client.unanswered
+        ended = f"UNFINISHED ({missed} requests were not answered: run again)" if missed else "COMPLETE"
+        self._write_status(free_gb, "unfinished" if missed else "completed")
         print(
-            f"[{self.args.source}] COMPLETE saved={sum(self.grade_counts.values())} "
+            f"[{self.args.source}] {ended} saved={sum(self.grade_counts.values())} "
             f"grades={dict(sorted(self.grade_counts.items()))} skips={dict(self.skips.most_common(8))}",
             flush=True,
         )
@@ -802,7 +862,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--replay-seen-regex",
         default="",
-        help="Optional regex to replay unsaved paths from seen_lots.txt (e.g. previously capped PSA 8 lots)",
+        help="Optional regex to replay unsaved paths from seen_lots.txt (e.g. previously capped PSA 8 lots, or "
+             "lots that a run before December 2026 gave up although the site had only refused for a while)",
     )
     parser.add_argument("--min-free-gb", type=float, default=150.0, help="Stop cleanly below this free disk GB")
     parser.add_argument("--delay", type=float, default=0.4, help="Seconds between HTML requests")

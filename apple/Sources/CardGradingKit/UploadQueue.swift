@@ -145,6 +145,8 @@ public actor UploadQueue {
     public static let mostRequestBytes = 46_000_000
 
     private let folder: URL
+    /// The failures that could not be written down, for want of room on the device: they count until the app ends.
+    private var unwrittenFailures: [String: (reason: String, triedAt: Date?)] = [:]
     private static let describedIn = "capture.json"
     private static let unfinished = ".partial"
 
@@ -245,8 +247,12 @@ public actor UploadQueue {
                 continue
             }
             guard let data = try? Data(contentsOf: item.appendingPathComponent(Self.describedIn)),
-                  let capture = try? decoder.decode(QueuedCapture.self, from: data) else {
+                  var capture = try? decoder.decode(QueuedCapture.self, from: data) else {
                 continue
+            }
+            if let failure = unwrittenFailures[capture.id] {
+                capture.failure = failure.reason
+                capture.triedAt = failure.triedAt
             }
             found.append(capture)
         }
@@ -344,11 +350,13 @@ public actor UploadQueue {
         current.destination = destination
         current.failure = ""
         try write(current, in: directory(of: capture.id))
+        unwrittenFailures[capture.id] = nil
     }
 
     public func remove(_ id: String) {
         guard !id.isEmpty, !id.contains("/") else { return }
         try? FileManager.default.removeItem(at: directory(of: id))
+        unwrittenFailures[id] = nil
     }
 
     /// Notes why a try to upload a capture failed ("" when it is to be forgotten).
@@ -356,7 +364,12 @@ public actor UploadQueue {
         guard var capture = captures().first(where: { $0.id == id }) else { return }
         capture.failure = reason
         capture.triedAt = reason.isEmpty ? capture.triedAt : date
-        try? write(capture, in: directory(of: id))
+        do {
+            try write(capture, in: directory(of: id))
+            unwrittenFailures[id] = nil
+        } catch {
+            unwrittenFailures[id] = (capture.failure, capture.triedAt)
+        }
     }
 
     /// A photo of a waiting capture, by the name of its file.

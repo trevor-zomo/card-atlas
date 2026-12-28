@@ -275,6 +275,43 @@ struct UploadQueueTests {
         #expect(stop == .finished && kept.first?.failure == "Its photos are no longer on this device.")
     }
 
+    @Test("A capture that was refused is not sent again when the device has no room to note that")
+    func refusedOnAFullDevice() async throws {
+        let folder = emptyFolder()
+        let queue = UploadQueue(directory: folder)
+        let mac = FakeMac(queue: queue)
+        let kept = try await queue.add(batch: "box01", cards: [CapturedCard(front: photo())], singleSided: true,
+                                       secondLook: false, destination: .sample())
+        let id = try #require(kept.first?.id)
+        let capture = folder.appendingPathComponent(id).path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: capture)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: capture)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        for _ in 0 ..< 3 {
+            await mac.set(refuseNext: "The photo is damaged.")
+            #expect(await run(queue, mac) == .finished)
+        }
+        #expect(await mac.seen.sent == [id])
+        let waiting = try #require(await queue.captures().first)
+        #expect(waiting.failure.contains("The photo is damaged.") && waiting.triedAt != nil)
+        // (nothing was written: another start of the app tries once more)
+        #expect(await UploadQueue(directory: folder).captures().first?.failure == "")
+        // "Upload now" tries it again, and it leaves the queue
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: capture)
+        await mac.set(refuseNext: nil)
+        #expect(await run(queue, mac, retryFailed: true) == .finished)
+        #expect(await queue.captures().isEmpty)
+    }
+
+    @Test("A full capture has the time that it needs over a slow line")
+    func slowLine() {
+        let seconds = Double(UploadQueue.mostRequestBytes) * 8 / 500_000   // at half a megabit
+        #expect(APIClient.sessionConfiguration.timeoutIntervalForResource > seconds)
+        #expect(APIClient.sessionConfiguration.timeoutIntervalForRequest == 20)
+    }
+
     @Test("An upload whose answer was lost is sent again under its name, and is not added twice")
     func aRepeatedIdIsNotAddedTwice() async throws {
         let folder = emptyFolder()

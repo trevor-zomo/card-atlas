@@ -41,10 +41,10 @@ def download(task):
                 raise ValueError("too large")
             tmp.write_bytes(data)
             with Image.open(tmp) as im:
-                im.verify()
+                im.load()  # verify() does not notice that the end of a JPEG is missing
             tmp.replace(path)
             return [cid, side, "ok"]
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, SyntaxError) as exc:   # (what Pillow raises for some that are cut off)
             tmp.unlink(missing_ok=True)
             if attempt:
                 return [cid, side, str(exc)[:90]]

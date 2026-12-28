@@ -13,6 +13,8 @@ from math import atan, cos, degrees, sin
 import numpy as np
 from PIL import Image, ImageChops
 
+from card_grading import rgb
+
 # Search only the outer strip. A picture frame farther in is never a crop candidate.
 MAX_INSET = 0.05
 MIN_SIDE = 128
@@ -74,7 +76,7 @@ def _matte(strips: list[np.ndarray], short: int) -> list[Edge] | None:
     threshold = 0 if not noise.any() else max(6, float(np.percentile(noise, 98)) + 2)
     edges = []
     for strip in strips:
-        inside = np.abs(strip - colour).max(axis=2) > threshold
+        inside = rgb.maximum(np.abs(strip - colour)) > threshold
         share = inside.mean(axis=0)
         changed = np.flatnonzero(share > 0.08)
         if changed.size and share[changed[0]] >= 0.32:
@@ -111,19 +113,35 @@ def _scanner_edge(strip: np.ndarray, short: int, *, tilted: bool = False) -> Edg
     """
     step = max(2, round(short * 0.003))
     outer, inner = strip[:, :-step], strip[:, step:]
-    lo, hi = outer.min(axis=2), outer.max(axis=2)
-    backing = (hi - lo <= 28) & (outer[:, :, 0] - outer[:, :, 2] <= 8)
+    # The inner and outer windows overlap almost completely. Measure each pixel once.
+    lo, hi = rgb.minimum(strip), rgb.maximum(strip)
+    spread, warmth = hi - lo, strip[:, :, 0] - strip[:, :, 2]
+    backing = (spread[:, :-step] <= 28) & (warmth[:, :-step] <= 8)
     # Don't take the inside of a white or black printed frame for an outside edge.
-    backing &= (hi >= 24) & (lo <= 222)
-    stock = ((np.ptp(inner, axis=2) >= 35) | (inner[:, :, 0] - inner[:, :, 2] >= 12)
-             | (inner.max(axis=2) <= 55) | (inner.min(axis=2) >= 225))
-    contrast = np.abs(inner - outer).max(axis=2)
+    backing &= (hi[:, :-step] >= 24) & (lo[:, :-step] <= 222)
+    stock = ((spread[:, step:] >= 35) | (warmth[:, step:] >= 12)
+             | (hi[:, step:] <= 55) | (lo[:, step:] >= 225))
+    contrast = rgb.maximum(np.abs(inner - outer))
     candidates = backing & stock & (contrast >= 32)
     # A scan that starts on the card has no evidence of an edge on this side.
     candidates &= np.logical_and.accumulate(backing, axis=1)
     strength = np.where(candidates, contrast, 0)
     at = strength.argmax(axis=1)
     return _fit(np.where(strength.any(axis=1), at + (step + 1) / 2, np.nan), short, tilted=tilted)
+
+
+def backed_inset(pixels: np.ndarray, side: str) -> float | None:
+    """Confirm a paper edge independently of the print, allowing one missing feeder edge."""
+    short = min(pixels.shape[:2])
+    if short < MIN_SIDE:
+        return None
+    strips = _strips(pixels, round(short * MAX_INSET) + 2)
+    edges = {name: _scanner_edge(strip, short)
+             for name, strip in zip(("left", "top", "right", "bottom"), strips, strict=True)}
+    edge = edges[side]
+    if edge is None or min(edge.start, edge.end) < 2 or sum(e is not None for e in edges.values()) < 3:
+        return None
+    return edge.at(.5)
 
 
 @dataclass(frozen=True)
@@ -270,7 +288,18 @@ def detect_tilt(image: Image.Image, guard: int = 3) -> tuple[float | None, Align
     short = min(w, h)
     if short < MIN_SIDE or not 0.60 <= short / max(w, h) <= 0.88:
         return None, None
-    strips = _strips(np.asarray(image.convert("RGB") if image.mode != "RGB" else image), round(short * .22))
+    return _tilt_from_strips(_tilt_strips(image), image.size, guard)
+
+
+def _tilt_strips(image: Image.Image) -> list[np.ndarray]:
+    """Sample deeply enough to follow a rotated card past the usual crop inset."""
+    return _strips(rgb.pixels(image), round(min(image.size) * .22))
+
+
+def _tilt_from_strips(strips: list[np.ndarray], size: tuple[int, int],
+                      guard: int) -> tuple[float | None, Alignment | None]:
+    w, h = size
+    short = min(size)
     edges = []
     for strip in strips:
         edge = _scanner_edge(strip, short, tilted=True)
@@ -317,7 +346,8 @@ def _brown_stock_edge(strip: np.ndarray, short: int) -> Edge | None:
     """
     red, green, blue = strip.transpose(2, 0, 1)
     warmth = red - blue
-    rim = np.logical_and.accumulate((np.ptp(strip, axis=2) <= 28) & (warmth < 20), axis=1)
+    spread = rgb.maximum(strip) - rgb.minimum(strip)
+    rim = np.logical_and.accumulate((spread <= 28) & (warmth < 20), axis=1)
     at = rim.sum(axis=1)
     backing = (rim & (green > 110) & (green < 222) & (warmth < 10)).any(axis=1)
     paper = ((warmth >= 25) & (warmth <= 95) & (red > 80) & (red < 215)
@@ -361,14 +391,16 @@ def grading_view(image: Image.Image) -> Image.Image:
     short, long = sorted(image.size)
     if short < MIN_SIDE or not 0.63 <= short / long <= 0.81:
         return image
-    tilt, plan = detect_tilt(image, max(2, round(short * .002)))
+    strips = _tilt_strips(image)
+    tilt, plan = _tilt_from_strips(strips, image.size, max(2, round(short * .002)))
     if plan:
         return plan.apply(image)
     if tilt is not None:
         # A supported angle without enough room for a guard is preview-only.
         return image
-    # Allow a tilted line to extend past the search limit at one end.
-    strips = _strips(np.asarray(image), round(short * MAX_INSET * 1.5) + 2)
+    # Reuse the outer samples until a crop changes the frame of reference.
+    depth = round(short * MAX_INSET * 1.5) + 2
+    strips = [strip[:, :depth] for strip in strips]
     matte = _matte(strips, short)
     if matte:
         # A perfectly flat export frame can sit outside a second, uniform
@@ -376,7 +408,7 @@ def grading_view(image: Image.Image) -> Image.Image:
         flat = all(np.all(s[:, 0] == strips[0][0, 0]) for s in strips)
         image = _align(image, matte, guard=0)
         short = min(image.size)
-        strips = _strips(np.asarray(image), round(short * MAX_INSET * 1.5) + 2)
+        strips = _strips(rgb.pixels(image), round(short * MAX_INSET * 1.5) + 2)
         if (flat and all(e.start == e.end for e in matte)
                 and all(np.all(s[:, 0] == strips[0][0, 0]) for s in strips)):
             inner = _matte(strips, short)

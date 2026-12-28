@@ -12,6 +12,15 @@ public struct GuideCard: Codable, Sendable, Equatable {
     /// all their names, with " | " between them.
     public var player: String
     public var ungraded: String
+    /// Nonempty only when the raw quote is a seller's asking price at this condition.
+    public var askCondition: String
+    public var psa1: String
+    public var psa2: String
+    public var psa3: String
+    public var psa4: String
+    public var psa5: String
+    public var psa6: String
+    public var psa7: String
     public var psa8: String
     public var psa9: String
     public var psa10: String
@@ -20,7 +29,8 @@ public struct GuideCard: Codable, Sendable, Equatable {
     public var dearestName: String
 
     enum CodingKeys: String, CodingKey {
-        case number, player, ungraded, psa8, psa9, psa10, dearest
+        case number, player, ungraded, psa1, psa2, psa3, psa4, psa5, psa6, psa7, psa8, psa9, psa10, dearest
+        case askCondition = "ask_condition"
         case dearestName = "dearest_name"
     }
 
@@ -28,6 +38,14 @@ public struct GuideCard: Codable, Sendable, Equatable {
         number: String,
         player: String,
         ungraded: String = "",
+        askCondition: String = "",
+        psa1: String = "",
+        psa2: String = "",
+        psa3: String = "",
+        psa4: String = "",
+        psa5: String = "",
+        psa6: String = "",
+        psa7: String = "",
         psa8: String = "",
         psa9: String = "",
         psa10: String = "",
@@ -37,6 +55,14 @@ public struct GuideCard: Codable, Sendable, Equatable {
         self.number = number
         self.player = player
         self.ungraded = ungraded
+        self.askCondition = askCondition
+        self.psa1 = psa1
+        self.psa2 = psa2
+        self.psa3 = psa3
+        self.psa4 = psa4
+        self.psa5 = psa5
+        self.psa6 = psa6
+        self.psa7 = psa7
         self.psa8 = psa8
         self.psa9 = psa9
         self.psa10 = psa10
@@ -49,6 +75,14 @@ public struct GuideCard: Codable, Sendable, Equatable {
         number = GuideDecoding.text(c, .number)
         player = GuideDecoding.text(c, .player)
         ungraded = GuideDecoding.text(c, .ungraded)
+        askCondition = GuideDecoding.text(c, .askCondition)
+        psa1 = GuideDecoding.text(c, .psa1)
+        psa2 = GuideDecoding.text(c, .psa2)
+        psa3 = GuideDecoding.text(c, .psa3)
+        psa4 = GuideDecoding.text(c, .psa4)
+        psa5 = GuideDecoding.text(c, .psa5)
+        psa6 = GuideDecoding.text(c, .psa6)
+        psa7 = GuideDecoding.text(c, .psa7)
         psa8 = GuideDecoding.text(c, .psa8)
         psa9 = GuideDecoding.text(c, .psa9)
         psa10 = GuideDecoding.text(c, .psa10)
@@ -61,8 +95,25 @@ public struct GuideCard: Codable, Sendable, Equatable {
         player.components(separatedBy: " | ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    public func price(at grade: Int) -> String {
+        switch grade {
+        case 0: ungraded
+        case 1: psa1
+        case 2: psa2
+        case 3: psa3
+        case 4: psa4
+        case 5: psa5
+        case 6: psa6
+        case 7: psa7
+        case 8: psa8
+        case 9: psa9
+        case 10: psa10
+        default: ""
+        }
+    }
+
     public var hasPrice: Bool {
-        !(ungraded.isEmpty && psa8.isEmpty && psa9.isEmpty && psa10.isEmpty)
+        (0...10).contains { !price(at: $0).isEmpty }
     }
 }
 
@@ -77,6 +128,55 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     public var id: String { GuideSet.id(year: year, brand: brand) }
     public var title: String { SetInventory.title(year: year, brand: brand) }
+    private var checklistLabels: (season: String, sport: String) {
+        let label = brand.uppercased()
+        if (label.hasSuffix(" BASKETBALL") || label.hasSuffix(" HOCKEY")), year.count == 4, let start = Int(year) {
+            return (year + "–" + String(start + 1).suffix(2), "")
+        }
+        let named = GuideMatcher.sports.contains(where: { label.hasSuffix(" " + $0) }) || label.hasSuffix(" BASEBALL")
+        return (year, named ? "" : " Baseball")
+    }
+
+    /// Distinguish the original baseball lists from other sports by the same maker.
+    public var checklistTitle: String {
+        let labels = checklistLabels
+        return SetInventory.title(year: labels.season, brand: brand) + labels.sport
+    }
+
+    fileprivate var checklistKey: String {
+        // The display substitutions only change case for ASCII makers. Keep full
+        // title formatting for Unicode names whose capitalization can expand.
+        let labels = checklistLabels
+        let text = brand.utf8.allSatisfy { $0 < 128 } ? labels.season + brand + labels.sport : checklistTitle
+        let alias = Self.makerKey(brand).hasPrefix("opeechee") ? "opc" : ""
+        return Self.makerKey(text) + alias
+    }
+
+    /// A printed 67W or MW67 is a specific regional card. Never infer a region from 67 alone.
+    fileprivate func searchTerm(_ word: String) -> String {
+        if ["fleerupdate", "collectorschoiceupdate"].contains(Self.makerKey(brand)),
+           let number = GuideMatcher.seriesNumber(Self.numberKey(word)),
+           number.hasPrefix("u-") { return "#" + number }
+        guard year == "1981", ["toppsbasketball", "toppshockey"].contains(Self.makerKey(brand)),
+              let number = GuideMatcher.regionalNumber(Self.numberKey(word)) else { return word }
+        return "#" + number
+    }
+
+    /// When a printed number is shared, the checklist may distinguish the cards as 57A and 57B.
+    /// Prefer an exact match and never infer a series or a region from a plain number.
+    func numbered(_ number: String) -> [GuideCard] {
+        let numeric = number.allSatisfy(\.isNumber)
+        let a = number + "a", b = number + "b", c = number + "c"
+        var exact: [GuideCard] = [], shared: [GuideCard] = []
+        for card in cards {
+            let key = Self.numberKey(card.number)
+            if key == number { exact.append(card) }
+            else if numeric && (key == a || key == b || key == c) { shared.append(card) }
+        }
+        guard exact.isEmpty, shared.count >= 2 else { return exact }
+        let keys = Set(shared.map { Self.numberKey($0.number) })
+        return keys.contains(a) && keys.contains(b) ? shared : []
+    }
     /// The other size of this set, as the id of that set; `nil` when it has none.
     public var twinId: String? { twin.isEmpty ? nil : GuideSet.id(year: year, brand: twin) }
 
@@ -92,6 +192,7 @@ public struct GuideSet: Codable, Sendable, Equatable, Identifiable {
 
     /// A card number as cards are found by: without "#" and in small letters.
     public static func numberKey(_ number: String) -> String {
+        if number.utf8.allSatisfy({ (48...57).contains($0) }) { return number }
         var text = number.trimmingCharacters(in: .whitespaces)
         while text.hasPrefix("#") { text.removeFirst() }
         return text.lowercased()
@@ -123,6 +224,44 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
 
     public var cardCount: Int { sets.reduce(0) { $0 + $1.cards.count } }
 
+    public enum Results: Sendable, Equatable {
+        case index([GuideSet])
+        case cards([GuideSet])
+    }
+
+    /// A sport, season or maker narrows the index. Search player names and exact printed
+    /// numbers across sets, or just inside the chosen checklist. Preserve the original prices.
+    public func browse(_ search: String, inSet selected: String? = nil) -> Results {
+        let words = search.lowercased().split(whereSeparator: \.isWhitespace).filter { $0 != "#" }.map(String.init)
+        if words.isEmpty && selected == nil { return .index(sets) }
+        let needsTitle = selected == nil && words.contains { !$0.hasPrefix("#") }
+        let groups = sets.filter { selected == nil || $0.id == selected }.map { set in
+            let key = needsTitle ? set.checklistKey : ""
+            let terms = words.filter { !needsTitle || $0.hasPrefix("#") || !key.contains(GuideSet.makerKey($0)) }
+                .map(set.searchTerm)
+            return (set, terms)
+        }
+        if selected == nil {
+            let index = groups.compactMap { set, terms in terms.isEmpty ? set : nil }
+            if !index.isEmpty || groups.isEmpty { return .index(index) }
+        }
+        return .cards(groups.compactMap { set, terms in
+            if terms.isEmpty { return set }
+            var result = set
+            let numbers = Set(terms.filter { $0.hasPrefix("#") }.map(GuideSet.numberKey))
+            guard numbers.count <= 1 else { return nil }
+            let names = terms.filter { !$0.hasPrefix("#") }
+            if let number = numbers.first { result.cards = set.numbered(number) }
+            if !names.isEmpty {
+                result.cards = result.cards.filter { card in
+                    let title = (card.number + " " + card.player).lowercased()
+                    return names.allSatisfy { title.contains($0) }
+                }
+            }
+            return result.cards.isEmpty ? nil : result
+        })
+    }
+
     enum CodingKeys: String, CodingKey {
         case format, version, sets
         case madeAt = "made_at"
@@ -147,6 +286,7 @@ public struct OfflineGuide: Codable, Sendable, Equatable {
 enum GuideDecoding {
     /// A text of the export, read leniently: a number is taken as its text, anything else as "".
     static func text<Key: CodingKey>(_ c: KeyedDecodingContainer<Key>, _ key: Key) -> String {
+        guard c.contains(key) else { return "" }
         if let text = try? c.decodeIfPresent(String.self, forKey: key) { return text }
         if let whole = try? c.decodeIfPresent(Int.self, forKey: key) { return String(whole) }
         if let number = try? c.decodeIfPresent(Double.self, forKey: key) { return String(format: "%.2f", number) }

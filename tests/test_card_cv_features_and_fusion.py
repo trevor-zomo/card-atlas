@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import importlib
 import json
 import subprocess
 import sys
@@ -163,21 +165,26 @@ def _write_preds(path: Path, ids, grades, sources, probs, order=None):
     )
 
 
-def test_multi_model_ensemble_weights_and_no_cv_fallback(tmp_path):
+def _two_models(tmp_path, sharp, poor):
+    """The predictions of a model that knows the grades and of one that has them the wrong way round."""
     spec = []
-    for name in ("sharp", "poor"):
+    for name in (sharp, poor):
         paths = []
         for split in ("val", "test"):
             y = np.tile([4, 6, 7, 9, 10], 9)
             ids = [f"{split}-{i}" for i in range(len(y))]
-            p = 0.72 * np.eye(10)[(y if name == "sharp" else 11 - y) - 1] + 0.028
+            p = 0.72 * np.eye(10)[(y if name == sharp else 11 - y) - 1] + 0.028
             path = tmp_path / f"{name}-{split}.npz"
-            order = np.arange(len(y) - 1, -1, -1) if name == "poor" else None
+            order = np.arange(len(y) - 1, -1, -1) if name == poor else None
             _write_preds(path, ids, y, np.repeat("vault", len(y)), p, order)
             paths.append(path)
         spec.append(f"{name}:{paths[0]}:{paths[1]}")
+    return spec
+
+
+def test_multi_model_ensemble_weights_and_no_cv_fallback(tmp_path):
     output = tmp_path / "output"
-    report = fusion.train_fusion(spec, None, output)
+    report = fusion.train_fusion(_two_models(tmp_path, "sharp", "poor"), None, output)
     assert report["use_cv_fusion"] is False
     weights = report["vision"]["weights"]
     assert min(weights) >= 0 and sum(weights) == pytest.approx(1)
@@ -304,3 +311,86 @@ def test_rejects_val_test_id_overlap(tmp_path):
     _write_preds(path, ["one", "two"], [8, 10], ["a", "b"], np.eye(10)[[7, 9]])
     with pytest.raises(ValueError, match="disjoint"):
         fusion.train_fusion([f"vision:{path}:{path}"], None, tmp_path / "out")
+
+
+# =====================================================================================================
+# scripts/serve_convnext_grader.py: the service that grades with both networks
+# =====================================================================================================
+
+
+@pytest.fixture
+def start_service(tmp_path, monkeypatch):
+    """Starts the service with stand-ins for its networks: the ConvNeXt calls every card a 4, the DINO a 9."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from scripts import serve_convnext_grader as serve
+    monkeypatch.syspath_prepend(Path(serve.__file__).parent)
+
+    class Network(torch.nn.Module):
+        def __init__(self, grade, answer=lambda logits: logits):
+            super().__init__()
+            self.answer = answer(torch.tensor([[20.0 if k <= grade else -20.0 for k in range(2, 11)]]))
+
+        def forward(self, *views):
+            return self.answer
+
+    monkeypatch.setattr(serve, "MultiViewPsaOrdinalGrader", lambda backbone: Network(4))
+    monkeypatch.setattr(importlib.import_module("train_multiview_ordinal_grader"), "build_model_from_checkpoint",
+                        lambda checkpoint: Network(9, lambda logits: {"logits": logits}))
+    checkpoint = tmp_path / "network.pt"
+    torch.save({"state_dict": {}, "best_val_mae": 0.1, "full_hw": [64, 48], "corner_size": 32,
+                "sizes": {"full": [64, 48], "corner": [32, 32]}}, checkpoint)
+    return lambda model: serve.EnsembleGraderService(checkpoint, checkpoint, model, device_str="cpu")
+
+
+def _sent(path):
+    return base64.b64encode(path.read_bytes()).decode()
+
+
+@pytest.mark.parametrize("size", [(1500, 2100), (864, 1578), (600, 840)], ids=["600 dpi", "tobacco card", "small"])
+def test_service_measures_a_card_as_the_training_set_does(start_service, tmp_path, monkeypatch, size):
+    from scripts import build_v2_multisource_dataset as build
+    scans = [tmp_path / "front.png", tmp_path / "back.png"]
+    for seed, path in enumerate(scans):
+        card = np.asarray(make_card(60 + 9 * seed, 60, 60, 60, width=size[0], height=size[1]), dtype=float)
+        grain = np.random.default_rng(seed).normal(0, 5, (*card.shape[:2], 1))
+        Image.fromarray((card + grain).clip(0, 255).astype(np.uint8)).save(path)
+    monkeypatch.setattr(build, "crop_psa_pair", lambda front, back, **_: (front, back, "cut out"))
+    _, record, _ = build.process_one_card(
+        build.CardCandidate("one", "fc", "1", 9, "Baseball", 1990, "", *scans), tmp_path / "cards")
+    trained_on = extract._extract_row(record, tmp_path)["features"]
+
+    (tmp_path / "fusion_model.json").write_text(json.dumps({"use_cv_fusion": True}))
+    service, measured = start_service(tmp_path / "fusion_model.json"), []
+    service._predict_fusion = lambda model, probs, rows: (measured.extend(rows), (np.ones(1), np.eye(10)[:1]))[1]
+    service.grade(*map(_sent, scans))
+    assert measured == [trained_on]
+
+
+def test_each_network_keeps_its_weight_in_whatever_order_it_was_trained(start_service, tmp_path):
+    make_card().save(tmp_path / "card.png")
+    spec = _two_models(tmp_path, "dinov2_v5", "convnext_v5")
+    for folder, order in (("a", spec), ("b", spec[::-1])):
+        fusion.train_fusion(order, None, tmp_path / folder)
+        answer = start_service(tmp_path / folder / "fusion_model.json").grade(_sent(tmp_path / "card.png"))
+        assert answer["members"] == {"convnext_v5": 4, "dinov2_v5": 9}
+        assert answer["expected_grade"] == pytest.approx(9, abs=0.1)
+
+    (tmp_path / "fusion_model.json").write_text(json.dumps({"model_names": ["convnext_v3", "convnext_v5"]}))
+    with pytest.raises(ValueError, match="one ConvNeXt and one DINO"):
+        start_service(tmp_path / "fusion_model.json")
+
+
+def test_service_tells_the_error_of_the_fusion_and_never_that_of_one_network(start_service, tmp_path):
+    folder = tmp_path / "ensemble_v5"
+    report = fusion.train_fusion(_two_models(tmp_path, "dinov2_v5", "convnext_v5"), None, folder)
+
+    def told():
+        return start_service(folder / "fusion_model.json").health_payload()["best_val_mae"]
+
+    assert told() == round(report["test"][report["selected_variant"]]["mae_cont"], 4)
+    (folder / "ensemble_v5_eval_report.json").write_text(json.dumps({"n": 45, "mae_cont": 0.5678}))
+    assert told() == 0.5678
+    for path in folder.glob("*report.json"):
+        path.unlink()
+    assert told() is None

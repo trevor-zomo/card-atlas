@@ -2,11 +2,12 @@
 
 import base64
 import io
+import threading
 
 import pytest
 from PIL import Image
 
-from card_grading import activity, app, capture, identity_review, prices, printed_clues, quick_review, sets
+from card_grading import activity, app, capture, identity_review, offline, prices, printed_clues, quick_review, sets
 
 FIELDS = dict(year="1981", brand="FLEER", player="BOB SMITH", card_number="32")
 
@@ -74,6 +75,37 @@ def test_individual_marks_survive_relaunch_and_one_undo_restores_all(api):
         request(api, "finish", session, choices={"0": "confirm"})
     activity.undo(api, {"id": result["activity_id"]})
     assert catalog_values(api.state()["cards"]) == catalog_values(before) and not request(api, "open")["items"]
+
+
+@pytest.mark.parametrize("step", ["start", "open", "finish"])
+def test_a_group_that_waits_for_the_lists_does_not_hold_up_a_decision_on_another_card(api, monkeypatch, step):
+    session, asked, go_on, done, export = None, threading.Event(), threading.Event(), [], offline.guide_export
+    if step != "start":
+        session = request(api, "mark", request(api, "start", size=10), card_id="0", choice="confirm")
+    more = dict(start=dict(size=10), open={}, finish=dict(choices={"0": "confirm"}))[step]
+
+    def wait(*args, **how):
+        asked.set()
+        assert go_on.wait(30)
+        return export(*args, **how)
+
+    monkeypatch.setattr(offline, "guide_export", wait)
+    sets.add_set(api.library, "1982", "Fleer", ["Al Jones #1|1.00|2|3"], "fixture")   # they have to be made again
+    ask = threading.Thread(target=lambda: done.append(request(api, step, session, **more)), daemon=True)
+    decide = threading.Thread(target=api.update_card, args=("3", {"triage": "pass"}), daemon=True)
+    ask.start()
+    assert asked.wait(20)
+    decide.start()
+    decide.join(5)
+    waited = decide.is_alive()
+    go_on.set()
+    ask.join(20)
+    assert not waited and (done[0]["confirmed"] == ["0"] if step == "finish" else len(done[0]["items"]) == 3)
+
+
+def test_a_quick_review_without_a_group_does_not_wait_for_the_lists(api, monkeypatch):
+    monkeypatch.setattr(api, "guide", lambda: pytest.fail("waits for the lists"))
+    assert request(api, "open")["items"] == []
 
 
 def test_changed_evidence_cancels_whole_group_and_only_resets_affected_mark(api):

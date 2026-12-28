@@ -6,7 +6,7 @@ import Testing
 private final class LaneServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((String, String, [String: Any]) -> (Int, String))?
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any], library: String?)] = []
+    nonisolated(unsafe) private static var asked: [(method: String, path: String, body: [String: Any], library: String?, access: String)] = []
     typealias Reply = @Sendable (Int, String) -> Void
     nonisolated(unsafe) private static var delayed: (path: String, continuation: AsyncStream<Reply>.Continuation)?
 
@@ -22,6 +22,12 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
 
     static func destinations(for path: String) -> [String?] {
         lock.withLock { asked.filter { $0.path == path }.map(\.library) }
+    }
+
+    /// The servers that were asked something, each with the access tokens that it got to see.
+    static var tokensSeen: [String: Set<String>] {
+        lock.withLock { Dictionary(grouping: asked.map { $0.access.components(separatedBy: " ") }, by: { $0[0] })
+            .mapValues { Set($0.map { $0.dropFirst().joined(separator: " ") }) } }
     }
 
     static func forget() {
@@ -56,7 +62,8 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
         let method = request.httpMethod ?? "GET"
         let path = request.url?.path ?? ""
         Self.lock.lock()
-        Self.asked.append((method, path, body, request.value(forHTTPHeaderField: "X-Card-Library")))
+        Self.asked.append((method, path, body, request.value(forHTTPHeaderField: "X-Card-Library"),
+                           "\(request.url?.host ?? "") \(request.value(forHTTPHeaderField: "Authorization") ?? "")"))
         let pending = path == Self.delayed?.path ? Self.delayed?.continuation : nil
         if pending != nil { Self.delayed = nil }
         Self.lock.unlock()
@@ -176,7 +183,167 @@ struct LanesTests {
         #expect(manager.logLines.filter { $0.contains("Started ") }.count == 1)
         store.pollTask?.cancel()
     }
+
+    @Test("A local server that is slow to start is waited for, and one from outside the app is not said to be restarted")
+    @MainActor func slowAndForeignServer() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let manager = LocalServerManager(defaults: defaults)
+        defer {
+            manager.stop()
+            LaneServer.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let executable = folder.appendingPathComponent("fake-engine")
+        try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        manager.backendMode = .local
+        manager.executablePath = executable.path
+        manager.libraryPath = folder.appendingPathComponent("empty").path
+        manager.shareOnLAN = false
+        manager.answerPause = .milliseconds(2)
+        let store = AppStore(cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                             guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: LaneServer.session())
+        func answer(_ ready: @escaping @Sendable () -> Bool) {
+            LaneServer.handler = { _, path, _ in
+                guard ready() else { return (503, "{}") }
+                switch path {
+                case "/api/ping": return (200, #"{"ok":true,"library":"/data/my_cards"}"#)
+                case "/api/state": return (200, state(jobs: #"{"scan":null,"work":null}"#, queue: nil))
+                default: return (200, #"{"scan":null,"work":null}"#)
+                }
+            }
+        }
+        let opened = Counter()
+        answer { opened.value > 0 }
+        await manager.ensureRunning(store: store)
+        // the window opens with what this Mac keeps, and nothing is said to have failed
+        #expect(manager.status == .starting && manager.ownsServer && !store.connectionStatus.isOnline)
+        opened.add()
+        for _ in 0 ..< 500 where !store.connectionStatus.isOnline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(manager.status == .running(external: false) && store.connectionStatus.isOnline)
+        #expect(store.state.cards.count == 2 && !manager.isServerOfOthers)
+
+        // the same port, answered by a server that this app did not start
+        manager.stop()
+        #expect(manager.status == .stopped && !manager.ownsServer)
+        await manager.ensureRunning(store: store)
+        #expect(manager.isServerOfOthers && !manager.ownsServer && manager.statusText == "Started outside the app")
+        manager.lanToken = "new"
+        store.showToast("")
+        await manager.restart(store: store)
+        #expect(manager.isServerOfOthers && !manager.ownsServer)
+        #expect(store.toastMessage?.hasPrefix("Not restarted") == true)
+        #expect(manager.logLines.filter { $0.contains("Started ") }.count == 1)
+        store.pollTask?.cancel()
+    }
     #endif
+
+    @Test("An app that is opened while the server is away is online again by itself")
+    @MainActor func reconnects() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func makeStore() -> AppStore {
+            let store = AppStore(defaultServerURL: "http://first.local:8765",
+                                 cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                                 guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                                 uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                                 userDefaults: defaults, session: LaneServer.session())
+            store.offlinePause = 0.02
+            return store
+        }
+        // with lanes, and from before them: nothing is known of that while the server is away
+        for lanes in [#"{"scan":null,"work":null}"#, nil] {
+            let there: @Sendable (String, String, [String: Any]) -> (Int, String) = { _, path, _ in
+                switch path {
+                case "/api/state": return (200, state(jobs: lanes, queue: nil))
+                case "/api/jobs": return (lanes == nil ? 404 : 200, lanes ?? "{}")
+                case "/api/job": return (200, #"{"job":null}"#)
+                default: return (404, "{}")
+                }
+            }
+            LaneServer.handler = there
+            let visit = makeStore()
+            await visit.bootstrap()
+            #expect(visit.connectionStatus.isOnline)
+            visit.pollTask?.cancel()
+
+            LaneServer.handler = { _, _, _ in (503, "{}") }
+            let store = makeStore()
+            await store.bootstrap()
+            #expect(!store.connectionStatus.isOnline && store.state.cards.count == 2)
+            LaneServer.handler = there
+            for _ in 0 ..< 500 where !store.connectionStatus.isOnline { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(store.connectionStatus.isOnline)
+            store.pollTask?.cancel()
+        }
+    }
+
+    @Test("An access token goes to the server that it was entered for, and to no other")
+    @MainActor func tokenStaysWithItsServer() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            LaneServer.handler = nil
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func makeStore() -> AppStore {
+            AppStore(defaultServerURL: "http://home.local:8765",
+                     cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                     guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                     uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                     userDefaults: defaults, session: LaneServer.session())
+        }
+        LaneServer.handler = { _, path, _ in
+            path == "/api/state" ? (200, state(jobs: nil, queue: nil)) : (404, "{}")
+        }
+        LaneServer.forget()
+        let store = makeStore()
+        #expect(await store.connect(to: "http://home.local:8765", token: "home-token"))
+        #expect(await store.connect(to: "http://other.local:8765"))
+        #expect(store.authToken.isEmpty && store.token(for: "HOME.local:8765/") == "home-token")
+        #expect(LaneServer.tokensSeen == ["home.local": ["Bearer home-token"], "other.local": [""]])
+        // the other server gets a token of its own, and each is remembered for when the app comes back to it
+        #expect(await store.connect(to: "http://other.local:8765", token: "other-token"))
+        let reopened = makeStore()
+        #expect(reopened.authToken == "other-token" && reopened.token(for: "http://third.local") == "")
+        #expect(await reopened.connect(to: "http://home.local:8765"))
+        #expect(reopened.authToken == "home-token")
+        #expect(LaneServer.tokensSeen["home.local"] == ["Bearer home-token"])
+        #expect(LaneServer.tokensSeen["other.local"] == ["", "Bearer other-token"])
+        // a connect form shows the token in use: with the address of another server, that one's is taken
+        let shown = reopened.authToken
+        #expect(shown == "home-token")
+        #expect(reopened.token(for: "http://other.local:8765", entered: shown, filled: shown) == "other-token")
+        #expect(reopened.token(for: "http://third.local", entered: shown, filled: shown) == "")
+        #expect(reopened.token(for: "http://home.local:8765/", entered: shown, filled: shown) == "home-token")
+        // what was typed counts for the address that was typed with it, an emptied field too
+        #expect(reopened.token(for: "http://third.local", entered: "third-token", filled: shown) == "third-token")
+        #expect(reopened.token(for: "http://home.local:8765", entered: "", filled: shown) == "")
+        // a server that is picked from a list gets its own, not what was typed for the address that was there before
+        let home = "http://home.local:8765", other = "http://other.local:8765"
+        #expect(reopened.token(picking: other, inPlaceOf: home, entered: "typed") == "other-token")
+        #expect(reopened.token(picking: "http://third.local", inPlaceOf: home, entered: "typed") == "typed")
+        #expect(reopened.token(picking: other, inPlaceOf: "OTHER.local:8765/", entered: "typed") == "typed")
+        // one that was taken out is gone for good
+        reopened.authToken = ""
+        _ = await reopened.connect(to: "http://other.local:8765")
+        #expect(reopened.token(for: "http://home.local:8765") == "")
+        for store in [store, reopened] { store.pollTask?.cancel() }
+    }
 
     @Test("Offline photos survive relaunch and a server switch without entering the wrong library")
     @MainActor func captureDestinations() async throws {

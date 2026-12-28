@@ -6,7 +6,17 @@ import sqlite3
 
 import pytest
 
-from card_grading import activity, app, backup, catalogue, scanner_reference, specimens
+from card_grading import (
+    activity,
+    app,
+    backup,
+    catalogue,
+    guided,
+    measurement_review,
+    prices,
+    scanner_reference,
+    specimens,
+)
 from card_grading.app_settings import ApiError
 
 
@@ -96,6 +106,131 @@ def test_evidence_stale_writes_frozen_prediction_and_corrections(api):
     snapshot = json.loads(catalogue.review_data(api.library, "SELECT snapshot FROM grading_submissions")[0][0])
     assert "grade" not in snapshot and snapshot["ai_grade"] == "7"
     assert len(snapshot["hashes"]) == 2
+
+
+def test_a_scan_that_may_be_of_another_copy_is_not_sent_in(api):
+    def edit(cid, **fields):
+        columns, rows = app.read_catalogue(api.library)
+        row = next(r for r in rows if r["card_id"] == cid)
+        old = {key: row.get(key, "") for key in fields}
+        row.update(fields)
+        app.write_catalogue(api.library, columns, rows)
+        return old
+
+    for fields, reason in (({"duplicate": ""}, "resolve the copy decision"), ({"player": ""}, "Confirm the year"),
+                           ({"back_file": ""}, "Both scans")):
+        old = edit("c2", **fields)
+        assert reason in specimens.detail(api, "c2")["blocked"]
+        with pytest.raises(ApiError, match=reason):
+            submit(api, "c2")
+        edit("c2", **old)
+    # a scan whose match is still to be confirmed is not yet one of that copy
+    edit("c1", second_look="review")
+    links = specimens.registry(api.library, app.read_catalogue(api.library)[1])
+    assert links["c1"]["specimen_id"] != links["c0"]["specimen_id"]
+
+
+def test_a_grade_is_recorded_once_and_on_the_scan_that_was_sent(api):
+    first = submit(api)
+    with pytest.raises(ApiError, match="original submitted scan"):
+        specimens.record(api, returned(specimens.detail(api, "c1")))
+    with pytest.raises(ApiError, match="should be voided"):
+        specimens.record(api, returned(first, action="void", confirmed=False))
+    back = specimens.record(api, returned(first))
+    yesterday = str(dt.date.today() - dt.timedelta(days=1))
+    with pytest.raises(ApiError, match="must follow the previous return"):
+        specimens.record(api, dict(action="submit", submitted=yesterday, card_id="c0", version=back["version"]))
+
+
+def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
+    def card(cid="c0"):
+        return next(c for c in api.state()["cards"] if c["card_id"] == cid)
+
+    def pulled():
+        return [p["card_id"] for p in api.state()["home"]["storage"]["pulls"]]
+
+    def to_rescan():
+        return [i["card_id"] for i in api.state()["rescan_center"] if i["kind"] == "capture"]
+
+    def asked_for():   # by the lists for what is urgent
+        home = api.state()["home"]
+        step = home["cleanup"]["current"] or {}
+        return ([i["card_id"] for i in home["inbox"]["items"] if i["kind"] == "rescan"],
+                [step["card_id"]] if step.get("kind") == "rescan" else [])
+
+    def feed(*ids):
+        guided.update(api, {"action": "start", "card_ids": list(ids)})
+
+    for cid in ("c0", "c2"):
+        api.update_card(cid, {"price_ungraded": "20", "price_psa9": "150"})
+        catalogue.upsert_card(api.library, {   # three corners of its front do not show
+            "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
+            "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
+    assert card()["worth_grading"] and "worth grading: about" in card()["set_aside"] and "c0" in pulled()
+    assert to_rescan() == ["c0", "c2"]
+    asked = {"stamp": "2026-01-01", "reason": "A corner is hidden.", "priority": 0}
+    catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, "c0", asked))
+    assert [i["requested"] for i in api.state()["rescan_center"] if i["card_id"] == "c0"] == [True]
+    assert asked_for() == (["c0"], ["c0"])
+    submit(api)
+    assert to_rescan() == ["c2"] and asked_for() == ([], [])
+    with pytest.raises(ApiError, match="pull list changed"):   # on a page that was open before
+        feed("c0", "c2")
+    away = card()
+    assert not (away["worth_grading"] or away["long_shot"] or away["closer_look"] or away["set_aside"])
+    assert away["location"]["title"] == "At PSA · box · Position 0"
+    assert away["review_summary"]["recommendation"] == "At PSA"
+    assert "c0" not in pulled() and "c2" in pulled()
+
+    # it cannot be queued a second time, alone or with others
+    api.set_triage({"card_ids": ["c2"], "triage": ""})
+    with pytest.raises(ApiError, match="already at PSA") as refused:
+        api.set_triage({"card_ids": ["c0"], "triage": "submit"})
+    assert refused.value.status == 409
+    with pytest.raises(ApiError, match="already at PSA"):
+        api.update_card("c0", {"triage": "submit"})
+    assert api.set_triage({"card_ids": ["c0", "c2"], "triage": "submit"}) == {"changed": 1, "at_psa": 1}
+    # ... and one that was queued again before is not in the list to send
+    catalogue.upsert_card(api.library, {"card_id": "c0", "triage": "submit"})
+    assert card()["triage"] == "" and api.state()["submission"]["cards"] == 1
+    assert b"c2," in api.submission_csv() and b"c0," not in api.submission_csv()
+
+    specimens.record(api, returned(specimens.detail(api, "c0")))
+    back = card()
+    assert back["grading_status"] == "returned" and not back["worth_grading"]
+    assert back["location"]["title"] == "PSA 8 · box · Position 0"
+    assert back["review_summary"]["recommendation"] == "PSA 8" and "01234567" in back["review_summary"]["reason"]
+    # nothing asks to grade it again, or to feed its holder to the scanner
+    assert back["set_aside"] == "sells for about $20 as it is" and to_rescan() == ["c2"] and asked_for() == ([], [])
+    catalogue.upsert_card(api.library, {"card_id": "c0", "own_grade": "", "ai_grade": "", "condition_grade": "",
+                                        "centering_worst": "", "price_psa8": "120"})
+    row = app.read_catalogue(api.library)[1][0]
+    assert any("could be worth grading" in reason for reason in prices.set_aside_reasons(row))
+    assert card()["set_aside"] == back["set_aside"]
+    assert api.set_triage({"card_ids": ["c0"], "triage": "evaluate"})["changed"] == 1
+
+
+def test_a_scan_that_was_sent_in_before_it_was_linked_is_the_same_copy(api):
+    submit(api, "c2")   # taken for a second copy of c0
+    link = api.update_card("c2", {"duplicate": "rescan"})
+    card = next(c for c in api.state()["cards"] if c["card_id"] == "c0")
+    assert card["grading_status"] == "submitted" and card["location"]["title"].startswith("At PSA")
+    rows = app.read_catalogue(api.library)[1]
+    assert specimens.at_psa(api.library, rows) == specimens.sent_in(api.library, rows) == {"c0", "c1", "c2"}
+    with pytest.raises(ApiError, match="already at PSA"):
+        api.set_triage({"card_ids": ["c0"], "triage": "submit"})
+    with pytest.raises(ApiError, match="own PSA record"):
+        submit(api)
+    assert "separate grading history" in specimens.detail(api, "c2")["blocked"]
+    activity.undo(api, {"id": link["activity_id"]})
+    rows = app.read_catalogue(api.library)[1]
+    assert specimens.at_psa(api.library, rows) == {"c2"}
+    specimens.record(api, returned(specimens.detail(api, "c2")))
+    api.update_card("c2", {"duplicate": "rescan"})
+    rows = app.read_catalogue(api.library)[1]
+    assert not specimens.at_psa(api.library, rows) and "c0" in specimens.sent_in(api.library, rows)
+    card = next(c for c in api.state()["cards"] if c["card_id"] == "c0")
+    assert card["grading_status"] == "returned" and card["location"]["title"].startswith("PSA 8")
 
 
 def test_no_return_after_scan_replacement_even_on_refreshed_form(api):

@@ -11,6 +11,7 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
   - [Identify Cards Review Workspace](#identify-cards-review-workspace)
 - [AI Ordinal Grader (Optional)](#ai-ordinal-grader-optional)
 - [Condition & Centring Estimation](#condition--centring-estimation)
+  - [Reviewing a possible miscut](#reviewing-a-possible-miscut)
   - [Closer Look](#closer-look)
 - [Grade Evidence, Confidence & Measurement Reviews](#grade-evidence-confidence--measurement-reviews)
   - [Confidence Levels](#confidence-levels)
@@ -26,11 +27,13 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
 
 ## Populating Checklists & Prices on Day 1
 
-A brand-new library starts without set checklists or prices. You can still scan, crop, measure `scan_grade`, and enter card details by hand immediately; whenever you want automatic set matching, missing-card tracking, offline Card Show Mode lookups, and local valuations, populate your library's `checklist.csv` and `prices.db`:
+Open **Sets → Browse checklists and prices** to see the guides already in the library, even before scanning a card. Search for a season or sport to narrow the list, then choose a set to see its checklist. Search for `1979 Gretzky #18` to compare matching cards across sets. The `#` asks for the exact number, including any regional letter. Switch **Raw** to a PSA grade to see its reference prices in US dollars. A dash means there is no usable price at that grade. Browsing leaves your collection and its totals unchanged.
+
+A brand-new library starts without set checklists or prices. You can still scan, crop, measure `scan_grade`, and enter card details by hand. Adding checklists and prices enables automatic set matching, missing-card tracking, offline Card Show Mode lookups and local valuations.
 
 ### Option A: Add a Set from a Plain-Text List (`card-grading-sets --add`)
 
-Create a UTF-8 text file with one card (or variation) per line using pipe-delimited prices (`ungraded|psa9|psa10`, leaving unknown prices blank):
+Create a UTF-8 text file with one card (or variation) per line using pipe-delimited prices (`ungraded|psa9|psa10`, leaving unknown prices blank). A PSA 10 price is left out when there is no PSA 9 price beside it, or when it is more than 25 times that price:
 
 ```text
 Reggie Jackson #650|1.86|31.00|166.71
@@ -45,12 +48,51 @@ card-grading-sets --library ./my_cards --add 1981 Fleer --list fleer81.txt --sou
 card-grading-prices --library ./my_cards
 ```
 
+#### Baseball, football, basketball and hockey
+
+Use the same `--sport` for importing a set and listing its missing cards. CardAtlas keeps baseball under `TOPPS` and stores the other sports under `TOPPS FOOTBALL`, `TOPPS BASKETBALL` and `TOPPS HOCKEY`. A split season such as 1979–80 uses its starting year. O-Pee-Chee hockey has its own checklist and prices, even when the Topps card has the same year, number and player.
+
+```bash
+card-grading-sets --library ./my_cards --sport football --add 1976 Topps --list football76.txt --source "My football guide"
+card-grading-sets --library ./my_cards --sport football --add 1981 "Fleer Team Action" --list team81.txt --source "My Team Action guide"
+card-grading-sets --library ./my_cards --sport football --missing 1976 Topps
+card-grading-sets --library ./my_cards --sport basketball --add 1981-82 Topps --list basketball81.txt --source "My basketball guide"
+card-grading-sets --library ./my_cards --sport hockey --add 1979-80 O-Pee-Chee --list hockey79.txt --source "My hockey guide"
+card-grading-sets --library ./my_cards --sport hockey --missing 1979 O-Pee-Chee --output missing.csv
+```
+
+To import several seasons together, repeat `--add` and `--list` in the same order. Run one command per sport. Give a shared `--source` or one per file. CardAtlas checks every file before replacing any set, merges the two CSVs once, then checks existing cards once. Each file replaces the named set, so combine multiple series of the same set in one file.
+
+```bash
+card-grading-sets --library ./my_cards --sport basketball \
+  --add 1986-87 Fleer --list fleer86.txt --source "1986 Fleer list" \
+  --add 1991-92 "Upper Deck" --list upperdeck91.txt --source "1991 Upper Deck list"
+```
+
+For 1981–82 Topps, use `E67` or `W67` for the East and West cards and `M67` for a Midwest basketball card. Guide search and import also accept `67E` and `MW67`. The importer can read `#67 [West]` as well. A number alone cannot identify the region.
+
+For an intact 1980–81 Topps basketball panel, enter all three numbers in left-to-right order, such as `#34-174-139`. A separated player card has a different value. Keep separated cards in their own list under a distinct series name. When two different checklist cards share a printed number, use their checklist identifiers, such as `267A` and `267B` in 1975–76 O-Pee-Chee hockey.
+
+In the guide, `1986 Topps baseball #57` finds both `57A` and `57B` when the checklist has that pair and no plain `57`. Include a player name or a suffix to narrow it down. Keep the letter on a Traded or Update card. For example, search `#11T` or `#U-27`. Fleer Update also accepts `#U27`. A single letter such as `#A` is valid for lettered cards.
+
+The original three price columns still work. The full order is `name #number|raw|9|10|8|7|6|price source|5|4|3|2|1`. Leave missing quotes blank. A line's optional price source overrides the list source for that printing. When a full set is replaced, earlier prices for grades 1 through 8 can carry forward for the same player and variation. The offline guide carries all quoted grades.
+
+For a partial list, add `--fill-prices` to the usual `--add` command. This fills only empty cells in existing guide rows. Each printing must match the year, maker, number and full player or variation label exactly. An unknown or ambiguous printing stops the import before it writes. The original checklist and quotes stay in place. Each addition carries its own date and source. Run **Prices** again to refresh scanned cards.
+
+```sh
+card-grading-sets --library my_cards --add 1971 Topps --list missing-grades.txt --source "Sold listings" --fill-prices
+```
+
+For manual identification, choose the full set label. When a reader reports only the maker, CardAtlas can qualify the sport if both faces agree on the full name and the printed number selects a single matching sport for that maker and year. If the publisher is unclear, check the imprint on the back before choosing a set. A card held for physical cut review keeps its identity and stays out of standard pricing until the review is cleared.
+
 ### Option B: Import a SportsCardsPro / PriceCharting CSV (`card-grading-prices --import_csv`)
 
 ```bash
 card-grading-prices --library ./my_cards --import_csv ~/Downloads/price-guide.csv --sport baseball
 card-grading-prices --library ./my_cards --db_stats
 ```
+
+An import or fetch replaces the prices of the cards it names and leaves the other cards of the set alone, so a partial file is safe. After a later edit of `price_guide.csv`, a card takes its prices from whichever source has the later `as_of` date (`price_guide.csv` on a tie), and PSA 6–8 prices that this one lacks from the other.
 
 ---
 
@@ -71,8 +113,10 @@ card-grading-identify --library ./my_cards --url http://localhost:8001,http://lo
 
 - **Auto-orientation & extraction:** Detects upright fronts and backs (learning stack orientation from the first cards of a feeder load to cut VLM calls), extracts player, team, position, year, maker, and card number, and generates a canonical `card_code` (e.g., `1981-FLEER-371-NICOSIA`).
 - **Checklist cross-checking:** Reconciles OCR spellings against `checklist.csv` / `prices.db`, separates team/checklist cards, and routes `mini`-sized scans to `<MAKER> MINI` sets.
+- Two sports can share a year, maker and number. When both faces agree on a full name and the printed number matches the reading, CardAtlas keeps that identity for review, unless the lists have that very player's card and only a detail was read differently: a letter of the name, the maker's initials (`T.C.G.` is Topps) or the year of a mini are put right, and a number or a year that is slightly off waits for you with a note that names the card. A feeder load of the same maker can settle the year. Automatic suggestions require the matching name and number; only in the set that was read may one digit of the number differ. An unrelated listing cannot supply a price or count toward that checklist. You can still search the full checklist by hand.
 - **Stack-context disambiguation:** Older cards often omit the year or abbreviate the maker (e.g., `T.C.G.`), and team/rookie/leader/checklist cards lack a single player name. When at least 4 in 5 identified cards in the same feeder load belong to one set, CardAtlas checks that set's checklist for the matching card number if it agrees with what was read.
-- **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections.
+- **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections. A second reading that gives less than is known of a card, and nothing else, changes nothing.
+- **What the lists cannot settle stays with you:** A card whose front and back name two different players, or whose number is one digit off that player's own card, gets no identity until you have looked at it. A card of a set that the lists lack (1970s O-Pee-Chee, for example) keeps the year and maker that were read, even when a listed set has the same player under the same number, as long as the lists have a card of that number by its maker (of some other year). A maker that no list has one by counts as misread. Only when that is a set of the same maker, one year or one digit off, the year may have been misread and the card waits for you. The set of a feeder load is only used when at least 5 of its cards were identified as cards of that set.
 - **Resilient server health checks:** Configure reader URL(s) and model name in **Tools → Model servers**. Before sending requests, CardAtlas probes `/v1/models` (2 s timeout). If offline, measuring and pricing still run, unread cards stay queued, and they are processed automatically when the server returns.
 
 ### Identify Cards Review Workspace
@@ -107,7 +151,7 @@ Then pass `--grader-url http://127.0.0.1:8002` to `card-grading-app` (or set it 
 
 ## Condition & Centring Estimation
 
-Every measured card receives a **`scan_grade`**—the highest PSA grade that nothing measured on its scans rules out:
+When the scan supports an estimate, **`scan_grade`** gives the highest grade the measurements allow. A physical cut flag pauses this estimate.
 
 - **Centring:** Measures front and back borders across plain white/cream borders, two-tone **1975 Topps / 1975 Topps Mini** borders (calibrated to the asymmetric white inner frame), and dark **1971 Topps** black borders against PSA limits:
   - PSA 10: `60/40` · PSA 9: `65/35` · PSA 8: `70/30` · PSA 7: `75/25`
@@ -115,13 +159,23 @@ Every measured card receives a **`scan_grade`**—the highest PSA grade that not
 - **Corner visibility:** Depends on both physical edges meeting at each tip. Measurements use original pixels and exclude any leading edge flagged as clipped. Even when a printed border cannot be measured, visible corner wear can still cap a card at 8 or below; a clean-looking tip alone cannot earn a high grade.
 - **Only what was seen is graded:** `corners_seen` tracks how many front corners were measurable (0–4):
   - **PSA 10** requires all 4 front corners at **≥ 500 dpi**.
-  - **1–3 corners** seen, or a scan **< 500 dpi**, caps `scan_grade` at **9** at most.
+  - **1–3 corners** seen, or a scan **< 500 dpi**, caps `scan_grade` at **9** at most. The same goes for a picture that states no resolution, such as a phone photo: its millimetres are worked out from the size of the card it shows.
   - **0 front corners** leaves `scan_grade` unmeasured unless another measured defect (such as a worn back corner) already caps it at 8 or lower.
 - **Physical limits of scanning:** Flat scans cannot reliably detect surface gloss loss or hairline scratches. Use `scan_grade` to shortlist sharp candidates, then inspect them under angled light in hand.
 
+### Reviewing a possible miscut
+
+Keep the printed player and number as the identity. A manufacturing error can affect just one physical copy. If another design appears beyond the paper border, inspect the same edge on the back and check where the physical card ends. An image that simply ends at the first scan row provides too little evidence. The [PSA FAQ](https://www.psacard.com/support/faq) describes the distinction between a miscut and ordinary off-centering.
+
+CardAtlas can flag a **Possible miscut** when it sees a narrow band of extra print on both faces with scanner backing beyond it. This check can miss a cut, particularly at the leading edge. You can also flag it under **Edit → Physical cut**. Choose **Mark as miscut** after inspecting the card, or **Clear flag** to resume standard estimates. The flag follows linked rescans of that copy. Other copies with the same number keep their own status.
+
+While flagged, the card retains its scans, identity, personal grade, value and manual prices. Standard centering, automatic grades and ordinary guide quotes stay off the review screen. Compare similar miscuts individually. A scan alone cannot authenticate a factory cut or establish an error premium.
+
 ### Closer Look
 
-The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite long edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+The **Closer look** list highlights cards that could be worth grading yet have fewer than four measured front corners or lack a ≥ 500 dpi scan. Pull them by box and stack position, load the **opposite edge first**, and run **Scan feeder at 600 dpi as a second look** (or choose *Second look* under *More options* for a custom resolution). Verify uncertain matches in [Rescan Center](#rescan-center). Cards leave the list once all four front corners are measured at ≥ 500 dpi or a measured defect rules out grading.
+
+Linked scans are measured together, lined up by their print whichever edge went in first.
 
 ---
 
@@ -159,18 +213,26 @@ These rule-based review labels indicate evidence quality (they are not calibrate
 Open **Rescan Center** from Home, Add cards, or Tools:
 
 1. **Pull list:** Lists each rescan with its reason and affected corners/borders. Filter by **Flagged in review** for protected cards; sort by **Box order** or **Priority**. **Mark pulled** syncs across devices; resolved cards leave once saved.
-2. **Guided sessions:** **Start with urgent** begins with top-priority cards (or start from your active filter/sort). Feed one card at a time—opposite long edge first at 600 dpi—or capture photos / single-card folder imports. Compare proposed vs. saved limits and corner counts, then choose **Accept & continue**, **Scan again**, **Skip**, **Set aside**, or **End session**. **Done** saves session state in `cards.db` (offline captures stay bound to their step and hold if another device advances).
+2. **Guided sessions:** **Start with urgent** begins with top-priority cards (or start from your active filter/sort). Feed one card at a time—opposite edge first at 600 dpi—or capture photos / single-card folder imports. Compare proposed vs. saved limits and corner counts, then choose **Accept & continue**, **Scan again**, **Skip**, **Set aside**, or **End session**. **Done** saves session state in `cards.db` (offline captures stay bound to their step and hold if another device advances).
 3. **Compare cards & copies:** Search by player, box, or exact `#number`. For duplicates, **Compare copies** shows each physical copy's box location and measurements. **Prepare rescan** targets that exact copy at 600 dpi for that capture only (queued photos retain their target across restarts and upload retries).
 4. **Matches:** Unique, verified rescans can auto-link; ambiguous matches let you compare **Front** and **Back** (including **Print detail**, corner zoom, and **Turn right image** alignment without modifying files) and choose **Confirm same copy** or **Keep separate**. Linked rescans stay out of duplicate collection counts and preserve both scans.
 
 ---
+
+## Reading the card summary
+
+Open a card to compare its raw guide price with the price at your saved grade or, if you have no grade recorded, the AI estimate. The scan limit is the highest grade the measurements support. It cannot select a price by itself. A quote above the limit is hypothetical and triggers a grade check. A possible miscut pauses the standard comparison so you can look for copies with a similar cut.
+
+**After fee** subtracts the library's grading fee from the quoted sale price. **Gain vs. raw** also subtracts the ungraded price. **Break-even sale** adds the fee to the raw price. For example, a $12 quote, $25 fee and $4.25 raw value give −$13 after the fee, −$17.25 vs. raw and a $29.25 break-even sale. Shipping, insurance and selling expenses are excluded. A dash means an input is missing. An exact-grade quote never uses a neighboring grade.
+
+The recommendation also considers evidence quality and the range of likely grades. With gaps in the model's price coverage, CardAtlas can recommend **Keep raw** if every grade from the low end of the model range through the scan limit has a quote below break-even. It requires complete coverage to recommend paying for grading based on the model. Recording an owner grade selects the matching quote. Neither the estimate nor the recommendation queues the card.
 
 ## Grading Center & PSA Submissions
 
 Open **Grading center** from Home, Tools, or any card (**Cards** opens on grading opportunities; switch to **All copies** to search everything):
 
 1. **Inspect in hand:** Fix mismatched scans or uncertain identities first, and measure existing scans before rescanning. Under **In-hand inspection**, tilt both sides under light and log corners, edges, surface, scratches, creases, and gloss (partial checks and notes save as drafts).
-2. **Evaluate economics:** Compare raw value against PSA 6–10. **Net** deducts grading costs; **Vs. raw** also deducts raw value. Break-even and target-gain grades use available quotes within the measured ceiling (`—` means unknown).
+2. **Compare prices** across grades 1–10. **Net** deducts grading costs. **Vs. raw** also deducts raw value. Break-even and target-gain grades use available quotes within the measured ceiling (`—` means unknown).
 3. **Build a Draft:** Open **Draft**, enter total budget, round-trip shipping, and insurance (per-card fee and gain target come from library settings). Add copies manually or review budget-fitting suggestions. Shipping and insurance split across the exact selected copies down to the cent. Incomplete checks, modified copies, insufficient gain, or budget overruns block confirmation.
 4. **Shortlist to PSA queue:** Confirming updates your local **PSA queue** shortlist (reversible with **Undo**) without contacting PSA.
 5. **Track Returns:** **Returns** compares recorded PSA results against the prediction frozen at submission, flagging systematic high/low bias per model and keeping unscored returns separate from exact matches.
@@ -182,6 +244,7 @@ Open **Cards → Card history** (web or Apple app):
 - When you physically ship a copy, select **Record PSA submission**. CardAtlas freezes the current estimate, model ID, scan measurements, and image hashes, removes the copy from the shortlist, and makes no external request to PSA.
 - When it returns, select **Record returned grade** and verify the certificate and grade against the slab or PSA grade report. Comparisons always evaluate against the frozen submission snapshot even if you re-measured later.
 - Filter by **At PSA** or **Returned from PSA** on the web, or check the submission queue on Apple devices.
+- While a copy is at PSA it is not listed as worth grading, neither the pull list nor the Rescan Center asks for it, and it cannot be queued again. Its place reads **At PSA**, and once you record the return, the PSA grade and certificate.
 
 > [!IMPORTANT]
 > Permanent copy UUIDs and PSA grading history live in `cards.db` and are omitted from CSV exports. Always back up the full library database alongside your scans. See [Private Research & Source Permissions](research.md#grading-history-in-the-personal-library) for full provenance rules.
@@ -198,13 +261,14 @@ card-grading-prices --library ./my_cards --db_stats
 ```
 
 - **Local SQLite store:** `my_cards/prices.db` stays synced with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro / PriceCharting CSV records across edits. Everyday pricing is completely free and offline via local CSV/list imports; `--api` is strictly optional for users who already hold a personal `PRICECHARTING_TOKEN`.
-- **Grades & hand overrides:** Tracks ungraded and **PSA 6–10** prices. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
+- **Price overrides** work for raw and graded prices from 1 through 10. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
 - **Outlier protection:** If a card's PSA 9 price exceeds **10×** the set's typical PSA 9-to-raw multiple, neither the PSA 9 nor PSA 10 quote is applied to the card (preventing one freak sale from distorting grading advice; the price note explains the exclusion).
-- **Expected gain & price coverage:** Expected gain and profit chance use identical prices per grade outcome; missing graded prices fall back to the nearest lower grade, then raw value (grades below 6 also use raw value). When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.
+- **Expected gain** weights all outcomes by model probability. For this projection only, a missing price at grade 6 or higher uses the nearest quoted grade from 6 through the preceding grade, or raw if none exists. A missing grade below 6 uses raw. When exact-price probability coverage is incomplete, estimated gain is still shown while chance of profit is marked unknown.
 - **Grading verdict (`prices.py` & `condition.py`):**
-  - **Worth grading:** Price at the judged grade (at most PSA 9, or PSA 8 for pre-1980 cards, lowered by `scan_grade`), minus ungraded value and `fee`, is at least `min_gain`.
+  - **Worth grading:** Price at the judged grade (your own grade, else the AI estimate, else the scan ceiling, which counts as PSA 9 at most, or PSA 8 for pre-1980 cards), minus ungraded value and `fee`, is at least `min_gain`.
   - **Long shot (*Pays only in a top grade*):** Only clears `min_gain` at a grade higher than the judged grade.
   - **Set aside:** Flags cards to pull from storage based on raw value (`>= keep_value`), grading profit, a valuable variation, or watchlist membership.
+- **Small sets:** Outlier protection needs at least 30 cards of the set with both an ungraded and a PSA 9 price. In a set with fewer, check a PSA 9 price that looks too good yourself.
 
 ---
 
@@ -217,11 +281,11 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `fee` | `25` | Cost to grade one card ($) |
 | `min_gain` | `50` | Minimum net profit required to flag a card as worth grading ($) |
 | `keep_value` | `5` | Minimum raw value to flag a card as **Set aside** ($) |
-| `auto` | `true` | Automatically run background reading, set matching, pricing, and AI grading after scans (when `false`, new scans are only measured until **Run everything now**) |
+| `auto` | `true` | Automatically run background reading, set matching, pricing, and AI grading after scans (when `false`, new scans are only measured until **Run all steps**) |
 | `notify` | `true` | Send macOS desktop notifications when cards are flagged to set aside (ignored on headless servers) |
 | `reader_url` | CLI `--url` (`http://localhost:8001`) | VLM reader endpoint(s); comma-separated URLs share work |
 | `reader_model` | `card-reader` | Served model name for the VLM reader |
-| `grader_url` | CLI `--grader-url` | AI grader endpoint (ConvNeXt-V2 / ensemble returning PSA 1–10 probabilities) |
+| `grader_url` | CLI `--grader-url` (`http://192.168.4.213:8002`, the author's own) | AI grader endpoint (ConvNeXt-V2 / ensemble returning PSA 1–10 probabilities) |
 
 ---
 
@@ -234,8 +298,9 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `card_id`, `batch`, `position` | Unique scan ID (`box01-0042`), box/batch name, and stack sequence position |
 | `front_file`, `back_file`, `dpi`, `scanned_at`, `card_size` | Relative image paths, scan DPI, timestamp, and `standard` / `mini` classification |
 | `sides`, `status`, `note` | Front/back verification (`checked` / `by hand`), `ok` / `needs_review`, and scan notes |
+| `miscut` | Physical cut review for a copy. Blank means unflagged, `review` means possible miscut, and `marked` records the collector's assessment. |
 | `fingerprint`, `same_as`, `duplicate`, `second_look` | Perceptual duplicate detection, copy/rescan link, and second-look pairing state |
-| `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason` | Targeted original ID, capture timestamp, identity, suggested match, and rescan reason |
+| `rescan_target`, `rescan_stamp`, `rescan_code`, `rescan_suggestion`, `rescan_reason`, `rescan_moved` | Targeted original ID, capture timestamp, identity, suggested match, rescan reason, and the values that moved to the original (JSON) |
 | `rescan_step`, `rescan_sites`, `rescan_run` | Guided rescan step, requested inspection areas, and measurement review run ID |
 | `capture_source`, `read_source`, `read_front`, `read_back`, `read_number`, `read_size`, `read_warning` | Capture source, reader engine, and printed clues read from each side |
 | `measured_sites`, `measurement_revision` | Observed measurement sites and the review revision that last updated measurements |
@@ -245,7 +310,7 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | Condition ceiling, limiting notes, worst corner wear (mm), and border marks |
 | `corners_seen`, `back_corners_seen`, `scan_grade` | Measurable front/back corner counts (`0`–`4` or blank) and combined scan ceiling |
 | `feed_edge_ceilings` | JSON list of distinct ceilings across tied feed edges (primary first; `null` element = missing; `[]` = no tie; standalone `null` = too many combinations; blank = unchecked) |
-| `price_ungraded`, `price_psa6` … `price_psa10`, `price_dearest` | Applied local prices and dearest variation ungraded quote |
+| `price_ungraded`, `price_psa1` … `price_psa10`, `price_dearest` | Applied local prices and dearest variation ungraded quote |
 | `price_product`, `price_note`, `priced_at` | Price source product name, exclusion/missing-price note, and pricing date |
 | `own_grade`, `value`, `rarity`, `category` | Owner's personal grade, custom value, and collector tags |
 | `kept_apart`, `triage` | `yes` once pulled to set aside; triage decision (`evaluate`, `submit`, `pass`) |

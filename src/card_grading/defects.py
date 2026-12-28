@@ -234,8 +234,12 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             other: Image.Image | None = None, *, missing_pair: bool = False, suspect_pair: bool = False,
             rescans: Iterable[tuple[Image.Image, float, bool] | None] | None = None,
             profile: dict | None = None, copies: Iterable[tuple[str, Image.Image]] = (),
-            with_severity: bool = False, with_recovery: bool = False) -> dict:
-    """Explain a capture without changing grades or using rescans as the opposite face."""
+            with_severity: bool = False, with_recovery: bool = False, limits_of: dict | None = None) -> dict:
+    """Explain a capture without changing grades or using rescans as the opposite face.
+
+    ``limits_of`` is the report on the same faces at the scale that the saved limit is measured at, when that is
+    another one than that of ``image``: the limits are taken from it.
+    """
     if side != "front" or missing_pair or suspect_pair:
         profile = None
     checked = side == "front" and other is not None and not missing_pair and not suspect_pair
@@ -303,6 +307,12 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
         "limiters": _limiters(baseline, caps, centre, looks, dpi, cut_off),
         "edges": edges, "duplex": pairing,
     })
+    if limits_of is not None:
+        report.update({key: limits_of[key] for key in ("ceiling", "without_shadows", "limiters")})
+        for part in ("corners", "edges"):
+            for place, detail in report[part].items():
+                trials = limits_of[part].get(place, {})
+                detail.update({key: trials.get(key, report["ceiling"]) for key in detail if key.startswith("without_")})
     if checked and with_severity:
         report["severity"] = severity.explain(looks, centre, dpi, cut_off, pairing, baseline)
     if checked and (with_severity or with_recovery):

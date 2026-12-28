@@ -37,6 +37,20 @@ def test_tight_printed_border_is_not_a_matte(colour):
     assert boundary.grading_view(card) is card
 
 
+def test_grading_samples_the_same_canvas_only_once(monkeypatch):
+    samples = []
+    sample = boundary._strips
+
+    def count(pixels, depth):
+        samples.append(pixels.shape)
+        return sample(pixels, depth)
+
+    monkeypatch.setattr(boundary, "_strips", count)
+    card = _card((224, 52, 40))
+    assert boundary.grading_view(card) is card
+    assert samples == [(630, 450, 3)]
+
+
 def test_slight_skew_is_straightened_and_corner_marks_survive():
     card = _card((242, 238, 225))
     tilted = ImageOps.expand(card, 16, fill=BACKING).rotate(
@@ -131,7 +145,8 @@ def test_indeterminate_or_non_card_inputs_are_left_alone():
         assert boundary.grading_view(im) is im
 
 
-def test_grading_aligns_before_resizing_and_leaves_source_intact(tmp_path):
+def test_grading_aligns_before_resizing_and_leaves_source_intact(tmp_path, monkeypatch):
+    monkeypatch.setattr(grader, "MAX_SEND_SIDE", 320)
     card = _card((240, 230, 225))
     scan = ImageOps.expand(card, (10, 12, 8, 5), fill=BACKING)
     payloads = []
@@ -140,7 +155,7 @@ def test_grading_aligns_before_resizing_and_leaves_source_intact(tmp_path):
         path = tmp_path / f"{name}.png"
         im.save(path)
         original = path.read_bytes()
-        payloads.append(grader._encode_side(path, max_side=320))
+        payloads.append(grader.prepare_grade_images(path)["front_b64"])
         assert path.read_bytes() == original
     assert len(set(payloads)) == 1
     with Image.open(io.BytesIO(base64.b64decode(payloads[0]))) as sent:

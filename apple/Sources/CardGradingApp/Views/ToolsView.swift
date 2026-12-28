@@ -36,6 +36,7 @@ struct ToolsView: View {
     @StateObject private var macDiscovery = BonjourDiscovery()
     @State private var remoteURLDraft: String = ""
     @State private var remoteTokenDraft: String = ""
+    @State private var remoteTokenFilled: String = ""
     @State private var testingRemote: Bool = false
     @State private var remoteStatusBanner: String?
     @State private var remoteStatusIsError: Bool = false
@@ -59,7 +60,7 @@ struct ToolsView: View {
                             FlowLayout(spacing: 8) {
                                 if store.state.home?.inbox != nil {
                                     if store.state.home?.quickReview != nil {
-                                        Button("Quick Review", systemImage: "rectangle.stack.badge.checkmark") {
+                                        Button("Quick Review", systemImage: "checkmark.rectangle.stack") {
                                             collectionPage = .quick("")
                                         }
                                     }
@@ -154,6 +155,7 @@ struct ToolsView: View {
             #if os(macOS)
             remoteURLDraft = server.remoteServerURL
             remoteTokenDraft = server.remoteToken
+            remoteTokenFilled = server.remoteToken
             if server.backendMode == .remote {
                 macDiscovery.start()
             }
@@ -782,7 +784,7 @@ struct ToolsView: View {
                     if let grader, grader.reachable == true {
                         let facts = [
                             grader.model.isEmpty ? nil : grader.model,
-                            grader.bestValMae.map { "off by \(String(format: "%.2f", $0)) of a grade on average, on cards it had not seen" },
+                            grader.bestValMae.map { "off by \(String(format: "%.2f", $0)) of a grade on average, on cards it was not trained on" },
                             grader.epoch.map { "epoch \($0)" },
                         ].compactMap { $0 }
                         if !facts.isEmpty {
@@ -1294,8 +1296,8 @@ struct ToolsView: View {
                 PillBadge(
                     text: server.backendMode == .remote
                         ? (store.connectionStatus.isOnline ? "Connected" : "Out of reach")
-                        : server.status.description,
-                    tone: isHealthy ? .good : .warn,
+                        : server.statusText,
+                    tone: isHealthy && !server.isServerOfOthers ? .good : .warn,
                     compact: true
                 )
             }
@@ -1380,7 +1382,10 @@ struct ToolsView: View {
                                 }
                                 Spacer()
                                 Button("Use") {
-                                    remoteURLDraft = found.url.absoluteString
+                                    let address = found.url.absoluteString
+                                    let token = store.token(picking: address, inPlaceOf: remoteURLDraft, entered: remoteTokenDraft)
+                                    if token != remoteTokenDraft { (remoteTokenDraft, remoteTokenFilled) = (token, token) }
+                                    remoteURLDraft = address
                                     Task { await testAndConnectRemote() }
                                 }
                                 .buttonStyle(.tonal)
@@ -1459,9 +1464,15 @@ struct ToolsView: View {
                         server.stop()
                     }
                     .buttonStyle(.tonal)
-                    .disabled(!server.status.isRunning)
+                    .disabled(!server.ownsServer)
                 }
                 .disabled(store.isScanLaneBusy)
+                if server.isServerOfOthers {
+                    Text("This server was started in a terminal, or by the app before it was ended by force. It does not use the folder, access token and Wi-Fi setting above. Stop it there or restart the Mac, then press \u{201C}Restart the server\u{201D}.")
+                        .font(.note)
+                        .foregroundStyle(AppColors.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if store.isScanLaneBusy {
                     Text("Finish or cancel the scan before changing the local server.")
                         .font(.note).foregroundStyle(AppColors.muted)
@@ -1488,10 +1499,19 @@ struct ToolsView: View {
         testingRemote = true
         remoteStatusBanner = nil
         defer { testingRemote = false }
+        // The access token of the server in use stays with that one, whether another was picked or typed.
+        let token = store.token(for: remoteURLDraft, entered: remoteTokenDraft, filled: remoteTokenFilled)
+        if token != remoteTokenDraft { (remoteTokenDraft, remoteTokenFilled) = (token, token) }
         do {
-            let ping = try await store.testConnection(urlString: remoteURLDraft, token: remoteTokenDraft)
-            let ok = await server.connectRemote(url: remoteURLDraft, token: remoteTokenDraft, store: store)
+            let ping = try await store.testConnection(urlString: remoteURLDraft, token: token)
+            guard !ping.authRequired || !token.isEmpty else {
+                remoteStatusIsError = true
+                remoteStatusBanner = "Enter the server\u{2019}s access token."
+                return
+            }
+            let ok = await server.connectRemote(url: remoteURLDraft, token: token, store: store)
             if ok {
+                remoteTokenFilled = token
                 remoteStatusIsError = false
                 remoteStatusBanner = "Connected to \(ping.libraryName) (\(ping.cards) cards)"
             } else {

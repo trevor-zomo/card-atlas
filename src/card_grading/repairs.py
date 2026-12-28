@@ -80,7 +80,7 @@ def describe(app, row, records, places):
     place, total = places[row["card_id"]]
     problem = identity_review._pair_problem(reading, match_evidence.scan_size(app.library, row))
     if problem and problem != identity_review.SIZE_WARNING:
-        problem = identity_review.checklist_conflict(app.guide, reading) or problem
+        problem = identity_review.checklist_conflict(app.guide_at_hand, reading) or problem
     return {"card_id": row["card_id"], "place": place, "total": total,
             "front_file": row.get("front_file") or "", "back_file": row.get("back_file") or "",
             "image_revision": row.get("image_revision") or "",
@@ -115,10 +115,7 @@ def _suggest(app, rows, load, cid, records, places):
     if not all(load_key(next(r for r in load if r["card_id"] == cid))):
         return None
     # Never propose redistributing evidence for a card already sent to PSA.
-    protected = set()
-    if submitted := specimens.submitted_ids(app.library):
-        links = specimens.registry(app.library, rows)
-        protected = {r["card_id"] for r in load if links[r["card_id"]]["specimen_id"] in submitted}
+    protected = specimens.sent_in(app.library, rows) & {r["card_id"] for r in load}
     result = pairing.suggest(app, load, cid, records, places, protected)
     if result and result["moves"]:
         lookup = {r["card_id"]: r for r in load}
@@ -153,12 +150,13 @@ def detail(app, card_id, around="") -> dict:
             issues = [i for i in issues if i["code"] != "pair"]
             issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))
         suggestion = None
-        if focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues) or not focus["back_file"]:
-            suggestion = _suggest(app, rows, load, row["card_id"], records, places)
-        return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,
-                "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
-                "previous": load[max(0, start - 3)]["card_id"] if start else "",
-                "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
+    if focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues) or not focus["back_file"]:
+        # (without the lock: this may wait until the lists are made)
+        suggestion = _suggest(app, rows, load, row["card_id"], records, places)
+    return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,
+            "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
+            "previous": load[max(0, start - 3)]["card_id"] if start else "",
+            "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
 
 
 def _merge_warnings(issues, saved):
@@ -241,6 +239,8 @@ def _prepare(app, options) -> Proposal:
     if options.get("photo"):
         photo, note = capture_quality.photo(options["photo"], side)
         data = capture_quality.jpeg(photo)
+    if "plan" in options:
+        app.await_guide()
     with app.lock:
         _, rows = read_catalogue(app.library)
         records = identity_drafts.records(app.library)
@@ -431,6 +431,7 @@ def apply(app, options) -> dict:
         raise ApiError("Check each proposed pair against the card in hand before saving.")
     readings = _read(app, options, proposal)
     side = proposal.side
+    app.await_guide()
     with app.lock:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)

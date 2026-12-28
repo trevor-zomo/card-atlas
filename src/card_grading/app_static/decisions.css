@@ -1,7 +1,6 @@
 /* The scan is the reference. The overlay uses its actual fitted size, including rotated backs. */
 #quick-dialog, #grading-dialog { width:min(820px,96vw); }
 #quick-body > *, #grading-body > * { min-width:0; overflow-wrap:anywhere; }
-.inbox-overview .organize-link { margin-top:10px; padding-bottom:0; }
 .decision-title { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .decision-title > strong { font-size:16px; text-align:right; }
 .decision-title h3 { font-size:21px; }

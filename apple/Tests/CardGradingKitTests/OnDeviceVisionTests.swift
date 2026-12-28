@@ -58,6 +58,20 @@ struct OnDeviceVisionTests {
         #expect(parsed.player == "REGGIE JACKSON")
     }
 
+    @Test("A draft selection and a word in the biography are not the number or publisher")
+    func biographyAndImprint() {
+        let biography = ["Drafted: Colts #2-1973", "One of his finest games in 1974"]
+        let parsed = OnDeviceVisionEngine.parseCardText(lines: ["53"] + biography + ["© 1976, TOPPS"])
+        #expect(parsed.cardNumber == "53")
+        #expect(parsed.brand == "TOPPS")
+        #expect(parsed.year == "1976")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: biography).cardNumber.isEmpty)
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["500", "Vikings #3-1961"]).cardNumber == "500")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["TOPPS CHROME", "© 2001 TOPPS"]).brand == "TOPPS CHROME")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["#305.6", "JEFF BAGWELL"]).cardNumber == "305.6")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: [".305", "305.6", "#305.67"]).cardNumber.isEmpty)
+    }
+
     @Test("Recognizes modern brands (Bowman, Donruss, Panini, Prizm, Score, Leaf)")
     func recognizesKnownBrands() {
         let samples: [(lines: [String], expectedBrand: String, expectedNum: String)] = [
@@ -80,6 +94,15 @@ struct OnDeviceVisionTests {
         #expect(empty.year.isEmpty)
         #expect(empty.cardNumber.isEmpty)
         #expect(empty.brand.isEmpty)
+    }
+
+    @Test("A player surname and game score are not maker imprints")
+    func ambiguousBrandWords() {
+        let player = OnDeviceVisionEngine.parseCardText(lines: ["RYAN LEAF", "QB", "#1", "FINAL SCORE"])
+        #expect(player.player == "RYAN LEAF")
+        #expect(player.brand.isEmpty)
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["1998 FLEER ULTRA", "RYAN LEAF"]).brand == "FLEER ULTRA")
+        #expect(OnDeviceVisionEngine.parseCardText(lines: ["© 1998 UPPER DECK", "SP AUTHENTIC"]).brand == "SP AUTHENTIC")
     }
 
     // MARK: - Library Matching & Ownership Tests

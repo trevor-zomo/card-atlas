@@ -14,6 +14,7 @@ from card_grading import activity, capture, catalogue, duplicates, prices
 from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
 
 STALE = "This grading record changed. Reopen Card history before saving."
+AT_PSA = "This copy is already at PSA."
 SOURCES = ("PSA holder", "PSA grade report")
 IDENTITY = ("year", "brand", "card_number", "player")
 SNAPSHOT = (*IDENTITY, "card_code", "dpi", "card_id", "scanned_at", "ai_grade", "ai_expected", "ai_probs",
@@ -78,17 +79,61 @@ def submitted_ids(library):
         library, "SELECT DISTINCT specimen_id FROM grading_submissions WHERE voided_at IS NULL")}
 
 
-def enrich(library, rows, views):
+def _sent(library, links):
+    """The copies that were sent to PSA: the day of the last time, and the grade that one came back with, if any.
+
+    A scan that was sent in before it was linked to an earlier one shows the same piece of cardboard.
+    """
+    copy = {link["own_specimen_id"]: link["specimen_id"] for link in links.values()}
+    return {copy.get(sid, sid): (day, json.loads(result) if result else None) for sid, day, result in
+            catalogue.review_data(library, "SELECT specimen_id,submitted,result FROM grading_submissions "
+                                           "WHERE voided_at IS NULL ORDER BY result IS NULL, rowid")}
+
+
+def sent_in(library, rows):
+    """The scans of every copy that was sent to PSA, whether it is back or not."""
+    if not submitted_ids(library):
+        return set()
     links = registry(library, rows)
-    status = {}
-    if links:
-        for sid, returned in catalogue.review_data(library, "SELECT specimen_id,result IS NOT NULL "
-                                                  "FROM grading_submissions WHERE voided_at IS NULL ORDER BY rowid"):
-            status[sid] = "returned" if returned else "submitted"
+    sent = _sent(library, links)
+    return {cid for cid, link in links.items() if link["specimen_id"] in sent}
+
+
+def at_psa(library, rows):
+    """The scans of every copy that was sent to PSA and is not back: nobody can pull it or send it in again."""
+    if not submitted_ids(library):
+        return set()
+    links = registry(library, rows)
+    away = {sid for sid, (_, graded) in _sent(library, links).items() if not graded}
+    return {cid for cid, link in links.items() if link["specimen_id"] in away}
+
+
+def enrich(library, rows, views):
+    """Tell the views of cards which copy they show, and where it is with PSA."""
+    links = registry(library, rows)
+    latest = _sent(library, links) if links else {}
     for view in views:
         link = links[view["card_id"]]
+        day, graded = latest.get(link["specimen_id"], ("", None))
         view.update(capture_id=link["capture_id"], specimen_id=link["specimen_id"],
-                    grading_status=status.get(link["specimen_id"], ""))
+                    grading_status="returned" if graded else "submitted" if day else "")
+        if day:
+            _not_raw(view, day, graded)
+
+
+def _not_raw(view, day, graded):
+    """Take back what a view says of a raw card in its box: this copy is at PSA, or came back with a grade."""
+    place = "PSA " + graded["grade"] if graded else "At PSA"
+    reason = (f"Certificate {graded['certificate']}, checked on {graded['verified_date']}." if graded
+              else f"Sent on {day}. Record the returned grade in Card history.")
+    view.update(worth_grading=False, long_shot=False, closer_look="",
+                location=view["location"] | {"title": f"{place} · {view['location']['title']}"},
+                review_summary=view["review_summary"] | {"recommendation": place, "reason": reason})
+    if graded:
+        view["set_aside"] = "; ".join(why for why in view["set_aside"].split("; ")
+                                      if not why.removeprefix("could be ").startswith("worth grading: about "))
+    else:
+        view.update(set_aside="", triage="" if view["triage"] == "submit" else view["triage"])
 
 
 def face_hashes(library: Path, row: dict) -> dict[str, str]:
@@ -132,8 +177,11 @@ def _context(library, rows, cid):
     entries = _history(library, sid)
     hashes = face_hashes(library, row)
     block = ""
+    others = {v["own_specimen_id"] for v in links.values() if v["specimen_id"] == sid} - {sid}
     if conflict:
         block = "This scan has a separate grading history. Review the rescan link first."
+    elif others & submitted_ids(library):
+        block = "A linked scan of this card has its own PSA record. Review the rescan link first."
     elif not duplicates.original(row) or (row.get("same_as") and not row.get("duplicate")):
         block = "Use the original card or resolve the copy decision first."
     elif not all(row.get(k) for k in IDENTITY):
@@ -208,7 +256,7 @@ def record(app, body):
             if info["blocked"]:
                 raise ApiError(info["blocked"])
             if active and active["status"] == "submitted":
-                raise ApiError("This copy is already at PSA.", HTTPStatus.CONFLICT)
+                raise ApiError(AT_PSA, HTTPStatus.CONFLICT)
             day = _date(body.get("submitted"))
             if active and day < active["verified_date"]:
                 raise ApiError("A resubmission must follow the previous return.")

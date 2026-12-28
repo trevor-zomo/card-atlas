@@ -12,6 +12,7 @@ for backwards compatibility.
 from __future__ import annotations
 
 # ruff: noqa: F401 - re-exports public symbols from split app_* modules for compatibility
+import gzip
 import hashlib
 import json
 import shutil
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
 
@@ -45,6 +47,7 @@ from card_grading import (
     inbox,
     load_history,
     measurement_review,
+    miscut,
     offline,
     pricedb,
     prices,
@@ -90,7 +93,7 @@ from card_grading.app_cards import (
     submission,
     worth,
 )
-from card_grading.app_http import _read_static_asset, main, make_handler, make_server
+from card_grading.app_http import main, make_handler, make_server
 from card_grading.app_pipeline import PipelineMixin
 from card_grading.app_settings import (
     _UPLOAD_ID_RE,
@@ -146,6 +149,9 @@ from card_grading.app_settings import (
 )
 from card_grading.capture import CATALOGUE_FILE
 
+# how long the library waits for its set lists and prices before it opens without them (see ``guide_version``)
+GUIDE_WAIT_SECONDS = 0.5
+
 
 class CardApp(CardOpsMixin, PipelineMixin):
     """The app's state: its library and the job that is running."""
@@ -178,6 +184,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 activity.recover(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
+        # the thread that makes the guide behind the scenes, whether a state went out without it, and how often
+        # it came in after that (see ``guide_version``)
+        self._guide_maker: threading.Thread | None = None
+        self._guide_maker_lock = threading.Lock()
+        self._guide_missed = False
+        self._late_guides = 0
         self._reader_monitor = _EndpointMonitor({"url": "", "model": ""})
         # the reader (its address and model) that was found to take questions and answer none
         self._reader_silent: tuple[str, str] | None = None
@@ -187,7 +199,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # the set lists and prices as the phone keeps them (see ``guide``): what they were made from, the
         # answer and its version
         self._guide: tuple[tuple, bytes, str] | None = None
+        self._guide_gzip: bytes | None = None
         self._guide_lock = threading.Lock()
+        self._price_stats = pricedb.StatsCache()
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
@@ -266,28 +280,73 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     # ---- what the phone keeps for when the Mac is out of reach
 
-    def guide(self) -> tuple[bytes, str]:
+    def guide(self, *, compressed: bool = False) -> tuple[bytes, str]:
         """The set lists with their prices as the phone keeps them (see ``offline.guide_export``), and their version.
 
         They are made again only when a file that they come from has changed: the app's state
         names their version every few seconds.
         """
-        made_from = offline.signature(self.library)
-        with self._guide_lock:
-            if self._guide is None or self._guide[0] != made_from:
-                try:
-                    export = offline.guide_export(self.library)
-                except (pricedb.PriceDbError, prices.PriceError) as error:
-                    raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
-                self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
-            return self._guide[1], self._guide[2]
+        try:
+            # An edited CSV is taken in first, which alone would make the guide look out of date again. That needs the
+            # library's lock. Whoever waits below may hold it, so that nothing may ask for it from there on
+            pricedb.ensure_synced(self.library)
+            made_from = offline.signature(self.library)
+            with self._guide_lock:
+                if self._guide is None or self._guide[0] != made_from:
+                    export = offline.guide_export(self.library, sync=False)
+                    self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
+                    self._guide_gzip = None
+                if compressed:
+                    # Only a download needs gzip. Version checks and local searches use the original JSON.
+                    if self._guide_gzip is None:
+                        self._guide_gzip = gzip.compress(self._guide[1], compresslevel=1, mtime=0)
+                    return self._guide_gzip, self._guide[2]
+                return self._guide[1], self._guide[2]
+        except (pricedb.PriceDbError, prices.PriceError) as error:
+            raise ApiError(str(error), HTTPStatus.INTERNAL_SERVER_ERROR) from error
+
+    def await_guide(self) -> None:
+        """Wait until the lists are there. Whoever looks at them under the library's lock calls this before it takes
+        that, or nobody could decide on a card until they are made."""
+        with suppress(ApiError, OSError):
+            self.guide()
 
     def guide_version(self) -> str:
-        """The version of the set lists and prices that ``/api/guide`` hands out; empty when they cannot be made."""
-        try:
-            return self.guide()[1]
-        except (ApiError, OSError):
-            return ""
+        """The version of the set lists and prices that ``/api/guide`` hands out; empty when there are none (yet).
+
+        Complete price lists take many seconds to put together, and the library opens without waiting for that:
+        a thread of its own does it. Whoever starts it waits a moment, since small lists are there at once. After
+        that the last known version is named, and ``library_revision`` changes when the new one comes in.
+        """
+        with suppress(ApiError, OSError):
+            return self.guide_at_hand()[1]
+        with self._guide_maker_lock:
+            waits = self._guide_maker is None or not self._guide_maker.is_alive()
+            if waits:
+                self._guide_maker = threading.Thread(target=self._make_guide, daemon=True)
+                self._guide_maker.start()
+            maker = self._guide_maker
+        if waits:
+            maker.join(GUIDE_WAIT_SECONDS)
+        with self._guide_maker_lock:
+            with suppress(ApiError, OSError):
+                return self.guide_at_hand()[1]
+            self._guide_missed = self._guide_missed or maker.is_alive()
+            return self._guide[2] if self._guide else ""
+
+    def _make_guide(self) -> None:
+        with suppress(ApiError, OSError):
+            self.guide()
+            with self._guide_maker_lock:
+                self._late_guides += self._guide_missed
+                self._guide_missed = False
+
+    def guide_at_hand(self) -> tuple[bytes, str]:
+        """``guide`` for what cannot wait until it is made, like the app's state. Fails when it is not there."""
+        kept = self._guide
+        if kept is None or kept[0] != offline.signature(self.library):
+            raise ApiError("The set lists and prices are still being put together.", HTTPStatus.SERVICE_UNAVAILABLE)
+        return kept[1], kept[2]
 
     # ---- what the app shows
 
@@ -296,7 +355,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # before read_catalogue has imported a new version into SQLite.
         inputs = (dashboard.source(self.library)["key"], catalogue.revision(self.library),
                   catalogue._csv_signature(self.library / CATALOGUE_FILE),
-                  catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library))
+                  catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library),
+                  self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
     def review_cards(self, rows, settings, places):
@@ -306,7 +366,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
         specimens.enrich(self.library, rows, cards)
         records = measurement_review.queue_records(self.library)
-        identities = identity_review.queue(self.library, rows, cards, guide=self.guide)
+        identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
         rescans = rescan_center.center(rows, cards, records)
         checks = repairs.queue(rows, identities)
         flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
@@ -319,6 +379,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
         revision = self.library_revision()
+        guide_version = self.guide_version()
         _, rows = read_catalogue(self.library)
         settings, places = self.settings(), load_places(rows)
         kept = [row for row in rows if duplicates.original(row)]
@@ -327,17 +388,19 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except sets.SetError:
             held = []
         try:
-            db_stats = pricedb.stats(self.library)
+            db_stats = pricedb.stats(self.library, cache=self._price_stats)
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places)
+        away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, records, places)
+        requests = measurement_review.requests(self.library, rows)
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places)
         waiting = self.waiting(rows)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
-        home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, records, home["loads"])
+        home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, requests, home["loads"])
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)
@@ -359,7 +422,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
-            "submission": submission(kept, settings["fee"]),
+            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"]),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),
             "stale_by_batch": dict(stale),
@@ -367,7 +430,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "sets": held,
             "price_db": db_stats,
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
-            "guide_version": self.guide_version(),
+            "guide_version": guide_version,
             # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
             "jobs": self.jobs_view(revision),
             "queue": self.queue_state(rows, settings, waiting=waiting),
@@ -402,8 +465,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
-            STEP_GRADE: [row for row in rows if row.get("front_file")
-                         and duplicates.original(row)
+            STEP_GRADE: [row for row in rows if grader.batch_eligible(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }
@@ -426,10 +488,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         counts = {step: len(cards) for step, cards in waiting.items()}
         cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
         blocked = []
-        reader, grader_now = self.reader_state(), self.grader_state()
-        if counts[STEP_READ] and reader["reachable"] is False:
+        # Polling /api/jobs only needs the services with work waiting for them.
+        if counts[STEP_READ] and self.reader_state()["reachable"] is False:
             blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
-        if counts[STEP_GRADE] and grader_now["reachable"] is False:
+        if counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
             blocked.append({"step": STEP_GRADE, "reason": "the AI grader does not answer"})
         job = self.running(WORK_LANE)
         at_work = job is not None and job.kind == "pipeline"
@@ -556,7 +618,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                               on_progress=lambda done, total, _: self._cropping(job, done, total))
                 if scan_folder:
                     rows = capture.import_cards(pages, self.library, batch, **common,
-                                                odd_pages=pairing == "alternating" and pages[-1].back is None)
+                                                odd_pages=pairing == "alternating" and pages[-1].back is None,
+                                                by_order=pairing == "alternating")
                 else:
                     rows = capture.import_folder(folder, self.library, batch, single_sided=single_sided, **common,
                                                  preserve_sides=options.get("preserve_sides") is True, photo=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import sys
 from collections import Counter
@@ -219,3 +220,32 @@ def test_refinement_requires_matching_stock_behind_both_clip_ends():
     assert max(edges(trimmed)) < 70
     paper[:18, :90] = 225
     assert refine(paper, edges(paper))[1] == [0, 0, 0, 0]
+
+
+def test_a_photo_that_was_cut_off_on_the_way_is_not_kept(tmp_path, monkeypatch):
+    import fetch_cc
+    from PIL import Image
+
+    photo = io.BytesIO()
+    Image.effect_noise((300, 400), 90).save(photo, "JPEG")
+    whole = photo.getvalue()
+
+    class Answer(io.BytesIO):
+        def geturl(self):
+            return "https://arweave.net/a"
+
+    def download(data):
+        monkeypatch.setattr(fetch_cc.urllib.request, "urlopen", lambda url, timeout: Answer(data))
+        return fetch_cc.download(("a", "front", "https://arweave.net/a"))[2]
+
+    monkeypatch.setattr(fetch_cc, "CACHE", tmp_path)
+    monkeypatch.setattr(fetch_cc.time, "sleep", lambda seconds: None)
+    drawing = io.BytesIO()
+    Image.effect_noise((400, 600), 90).save(drawing, "PNG")
+    parts = drawing.getvalue().split(b"IDAT")
+    broken = b"IDAT".join(parts[:2]) + bytes(4) + b"IDAT".join(parts[2:])
+    for damaged in (whole[:len(whole) // 2], whole[:-100], broken):
+        assert download(damaged) != "ok"
+        assert not list(tmp_path.iterdir())   # so that the next run asks for it again
+    assert download(whole) == "ok"
+    assert [path.read_bytes() for path in tmp_path.iterdir()] == [whole]

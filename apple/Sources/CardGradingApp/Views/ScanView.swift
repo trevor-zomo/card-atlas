@@ -160,7 +160,7 @@ struct ScanView: View {
                     let selected = store.card(withId: id)
                     let name = [selected.map(CardLogic.displayTitle) ?? "", selected?.copyLabel ?? "", id]
                         .filter { !$0.isEmpty }.joined(separator: " · ")
-                    Text("Rescan \(name). Include both sides of this card only. Feed the opposite long edge first if using a scanner.")
+                    Text("Rescan \(name). Include both sides of this card only. Feed the opposite edge first if using a scanner.")
                         .font(.note).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Cancel") { store.scanSecondLook = false }.buttonStyle(.tonal)
@@ -454,7 +454,7 @@ struct ScanView: View {
         } else if labelling {
             text = "The last stack is still being labelled and scored. The next one can go in now."
         } else {
-            text = "Feed cards sideways, long edge first. The scanner checks which side is the front."
+            text = "Start with standard cards vertical, short edge first. Set the guides so they just touch the stack."
         }
         return Label(text, systemImage: labelling ? "checkmark.circle.fill" : "square.stack.3d.up")
             .font(.note)
@@ -920,7 +920,7 @@ struct ScanView: View {
         let allIds = cards.map(\.cardId)
         let box = store.scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Turn each card 180° so the other long edge goes in first. Scan both sides\(box.isEmpty ? "" : " into \(box)"). Your usual settings stay in place for the next stack.")
+            Text("Rotate each card 180° on the table so the opposite edge enters first. Keep the same face up. Scan both sides\(box.isEmpty ? "" : " into \(box)"). Your usual settings stay in place for the next stack.")
                 .font(.note)
                 .foregroundStyle(AppColors.muted)
 

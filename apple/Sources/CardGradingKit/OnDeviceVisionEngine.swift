@@ -138,8 +138,23 @@ public enum OnDeviceVisionError: Error, LocalizedError, Sendable {
 
 // MARK: - On-Device Neural Engine Vision Engine
 
+/// A thread of its own for whatever reads text with Vision.
+///
+/// Vision waits there for work that needs one of the few threads which Swift shares among all tasks. Called on those
+/// themselves, it stops the app for good as soon as every one of them waits like that.
+@globalActor
+public actor VisionActor {
+    public static let shared = VisionActor()
+    private let thread = DispatchSerialQueue(label: "CardAtlas.Vision", qos: .userInitiated)
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
+}
+
 /// Offline Apple Vision + Neural Engine card matcher and OCR engine for iOS and macOS.
 public actor OnDeviceVisionEngine {
+    private let thread = DispatchSerialQueue(label: "CardAtlas.VisionEngine", qos: .userInitiated)
+    /// Not one of the threads that all tasks share, for the reason that ``VisionActor`` gives.
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
+
     private struct ArchivedRecord: Codable {
         var frontFile: String
         var observationData: Data
@@ -539,6 +554,28 @@ public actor OnDeviceVisionEngine {
 
     private static let knownBrands: [(pattern: String, canonical: String)] = [
         ("UPPER DECK", "UPPER DECK"),
+        ("UPPERDECK", "UPPER DECK"),
+        ("PRO SET", "PRO SET"),
+        ("PROSET", "PRO SET"),
+        ("PRO LINE", "PRO LINE"),
+        ("PROLINE", "PRO LINE"),
+        ("ACTION PACKED", "ACTION PACKED"),
+        ("UD CHOICE", "UD CHOICE"),
+        ("WILD CARD", "WILD CARD"),
+        ("BE A PLAYER", "BE A PLAYER"),
+        ("KELLOGG'S", "KELLOGG'S"),
+        ("KELLOGGS", "KELLOGG'S"),
+        ("SPX", "SPX"),
+        ("SPORTFLICS", "SPORTFLICS"),
+        ("STUDIO", "STUDIO"),
+        ("FLAIR", "FLAIR"),
+        ("PACIFIC", "PACIFIC"),
+        ("PLAYOFF", "PLAYOFF"),
+        ("NBA HOOPS", "NBA HOOPS"),
+        ("NBAHOOPS", "NBA HOOPS"),
+        ("PARKHURST", "PARKHURST"),
+        ("STAR COMPANY", "STAR"),
+        ("STAR CO", "STAR"),
         ("TOPPS CHROME", "TOPPS CHROME"),
         ("TOPPS HERITAGE", "TOPPS HERITAGE"),
         ("TOPPS TRADED", "TOPPS TRADED"),
@@ -546,6 +583,9 @@ public actor OnDeviceVisionEngine {
         ("BOWMAN CHROME", "BOWMAN CHROME"),
         ("STADIUM CLUB", "STADIUM CLUB"),
         ("O-PEE-CHEE", "O-PEE-CHEE"),
+        ("O PEE CHEE", "O-PEE-CHEE"),
+        ("OPEECHEE", "O-PEE-CHEE"),
+        ("OPC", "O-PEE-CHEE"),
         ("PANINI PRIZM", "PRIZM"),
         ("PRIZM", "PRIZM"),
         ("TOPPS", "TOPPS"),
@@ -556,7 +596,7 @@ public actor OnDeviceVisionEngine {
         ("SCORE", "SCORE"),
         ("LEAF", "LEAF"),
         ("SKYBOX", "SKYBOX"),
-        ("HOOPS", "HOOPS"),
+        ("HOOPS", "NBA HOOPS"),
         ("PINNACLE", "PINNACLE"),
         ("FINEST", "FINEST"),
         ("ULTRA", "ULTRA"),
@@ -568,25 +608,26 @@ public actor OnDeviceVisionEngine {
         "SECOND BASEMAN", "THIRD BASEMAN", "LEFT FIELD", "CENTER FIELD", "RIGHT FIELD",
         "DESIGNATED HITTER", "MANAGER", "COACH", "QUARTERBACK", "RUNNING BACK",
         "WIDE RECEIVER", "TIGHT END", "LINEBACKER", "GUARD", "FORWARD", "CENTER",
+        "DEFENSIVE END", "DEFENSIVE TACKLE", "CORNERBACK", "SAFETY", "PUNTER", "TACKLE",
+        "OFFENSIVE TACKLE", "OFFENSIVE GUARD", "KICKER", "PLACEKICKER", "FULLBACK",
         "POINT GUARD", "SHOOTING GUARD", "SMALL FORWARD", "POWER FORWARD",
+        "LEFT WING", "RIGHT WING", "DEFENSEMAN", "DEFENCEMAN", "GOALTENDER", "GOALIE", "LW", "RW",
         "P", "C", "1B", "2B", "3B", "SS", "OF", "LF", "CF", "RF", "DH", "IF",
         "QB", "RB", "WR", "TE", "PG", "SG", "SF", "PF",
     ]
 
-    private static let teamKeywords: Set<String> = [
+    private static let teamKeywords = Set(GuideMatcher.otherClubs + [
         "YANKEES", "RED SOX", "DODGERS", "CUBS", "WHITE SOX", "METS", "GIANTS",
         "CARDINALS", "BRAVES", "PHILLIES", "ASTROS", "PIRATES", "REDS", "TIGERS",
         "ORIOLES", "ATHLETICS", "ROYALS", "TWINS", "BREWERS", "ANGELS", "PADRES",
         "MARINERS", "RANGERS", "BLUE JAYS", "EXPOS", "INDIANS", "GUARDIANS",
         "ROCKIES", "MARLINS", "DIAMONDBACKS", "RAYS", "NATIONALS",
-        "LAKERS", "BULLS", "CELTICS", "KNICKS", "WARRIORS", "SPURS", "HEAT", "PISTONS",
-        "COWBOYS", "49ERS", "PACKERS", "STEELERS", "PATRIOTS", "CHIEFS", "BEARS", "BILLS",
-    ]
+    ])
 
     private static let boilerplateKeywords: Set<String> = [
         "COPYRIGHT", "PRINTED", "CORP", "INC", "LLC", "CO", "COMPANY", "CHEWING",
         "GUM", "MLB", "MLBPA", "NBA", "NFL", "NHL", "ROOKIE CARD", "ALL-STAR",
-        "ALL STAR", "CHECKLIST", "RECORD BREAKER", "HIGHLIGHTS", "LEAGUE LEADERS",
+        "ALL STAR", "ALL STARS", "ALL-STARS", "CHECKLIST", "RECORD BREAKER", "HIGHLIGHTS", "LEAGUE LEADERS",
         "WORLD SERIES", "HALL OF FAME", "CAREER", "TOTALS", "BATTING", "PITCHING",
         "MAJOR LEAGUE", "TRADING CARDS", "SERIES", "EDITION", "OFFICIAL", "LICENSED",
     ]
@@ -605,17 +646,32 @@ public actor OnDeviceVisionEngine {
             return ("", "", "", "")
         }
 
-        // 1. Brand extraction
+        // 1. A publisher imprint outweighs a brand word in a biography
+        // (for example, "one of his finest games").
         var detectedBrand = ""
+        var brandPriority = 0
         for line in cleanedLines {
             let upper = line.uppercased()
+            if let series = GuideMatcher.printedSeries(in: GuideMatcher.words(upper)) {
+                detectedBrand = series
+                break
+            }
+            if brandPriority == 3 { continue }
             for (pattern, canonical) in knownBrands {
                 if containsWholePhrase(pattern, in: upper) {
-                    detectedBrand = canonical
+                    let imprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("CHEWING GUM")
+                    let title = upper == pattern || (upper.count <= 28 && !extractYears(from: upper).isEmpty)
+                    if (pattern == "LEAF" || pattern == "SCORE") && !imprint && !title { continue }
+                    if ["STUDIO", "FLAIR", "PACIFIC", "PLAYOFF", "WILD CARD", "BE A PLAYER"].contains(pattern),
+                       !imprint && upper != pattern { continue }
+                    let priority = imprint ? 3 : title ? 2 : 1
+                    if priority > brandPriority && !detectedBrand.hasPrefix(canonical + " ") {
+                        detectedBrand = canonical
+                        brandPriority = priority
+                    }
                     break
                 }
             }
-            if !detectedBrand.isEmpty { break }
         }
 
         // 2. Year extraction (1950...2030), prioritizing copyright / brand-adjacent lines over stat rows or birthdates
@@ -627,16 +683,16 @@ public actor OnDeviceVisionEngine {
             let years = extractYears(from: upper)
             guard !years.isEmpty else { continue }
 
-            let isCopyrightOrBrand = upper.contains("©")
-                || upper.contains("COPYRIGHT")
-                || upper.contains("PRINTED")
-                || knownBrands.contains(where: { containsWholePhrase($0.pattern, in: upper) })
+            let isImprint = upper.contains("©") || upper.contains("COPYRIGHT") || upper.contains("PRINTED")
+            let namesMaker = !detectedBrand.isEmpty && containsWholePhrase(detectedBrand, in: upper)
             let isBioLine = upper.contains("BORN") || upper.contains("HT:") || upper.contains("WT:") || upper.contains("DRAFTED")
             let isStatRow = upper.split(separator: " ").count >= 4
                 && upper.range(of: #"\.\d{3}"#, options: .regularExpression) != nil
 
             let priority: Int
-            if isCopyrightOrBrand {
+            if isImprint {
+                priority = 4
+            } else if namesMaker {
                 priority = 3
             } else if !isBioLine && !isStatRow && upper.count <= 24 {
                 priority = 2
@@ -660,7 +716,7 @@ public actor OnDeviceVisionEngine {
             let upper = line.uppercased()
 
             // Priority 3: Explicit `#` or `NO.` prefix (e.g. "#57", "NO. 1", "#US175", "#228A")
-            if let explicit = extractExplicitCardNumber(from: upper), !isValidCardYear(explicit) {
+            if let explicit = markedCardNumber(in: line), !isValidCardYear(explicit), !isBase(explicit) {
                 if 3 > numberPriority {
                     numberPriority = 3
                     detectedNumber = explicit
@@ -669,7 +725,7 @@ public actor OnDeviceVisionEngine {
             }
 
             // Priority 2: Standalone short card number line (e.g. "57", "260", "12T", "US175")
-            if let standalone = extractStandaloneCardNumber(from: upper), !isValidCardYear(standalone) {
+            if let standalone = extractStandaloneCardNumber(from: upper), !isValidCardYear(standalone), !isBase(standalone) {
                 if 2 > numberPriority {
                     numberPriority = 2
                     detectedNumber = standalone
@@ -696,6 +752,20 @@ public actor OnDeviceVisionEngine {
             cardNumber: detectedNumber,
             brand: detectedBrand
         )
+    }
+
+    /// The number that a line marks as the card's: "#57", "No. 12", "Card No. 228 of 660". In a sentence the same
+    /// mark says something else: "ranked No. 3 in NL", "No. 1 pick of the draft".
+    static func markedCardNumber(in line: String) -> String? {
+        guard let mark = line.range(of: #"^[^A-Za-z0-9]*(?i:card\s+)?(?:#|(?i:no)\.?)\s*[A-Za-z0-9-]+"#, options: .regularExpression),
+              line[mark.upperBound...].range(of: #"\b(?!of\b)[a-z]{2,}|\b(?i:draft|pick|choice|round)\b"#,
+                                             options: .regularExpression) == nil else { return nil }
+        return extractExplicitCardNumber(from: line.uppercased())
+    }
+
+    /// "2B" in the heading "# 2B 3B HR" of a record, and the position "OF-1B", are no card numbers.
+    private static func isBase(_ text: String) -> Bool {
+        text.range(of: "^([A-Z]{1,2}-?)?[123]B$", options: .regularExpression) != nil
     }
 
     // MARK: - Pure Testable Library Matcher & Ownership Resolver
@@ -1175,23 +1245,20 @@ public actor OnDeviceVisionEngine {
     }
 
     private static func extractYears(from upper: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)(19[5-9]\d|20[0-2]\d|2030)(?!\d)"#) else {
-            return []
-        }
-        let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)
-        return regex.matches(in: upper, range: range).compactMap { match in
-            guard let r = Range(match.range(at: 1), in: upper) else { return nil }
-            return String(upper[r])
-        }
+        GuideMatcher.years(in: upper).map(String.init)
     }
 
     private static func isValidCardYear(_ text: String) -> Bool {
         guard text.count == 4, let year = Int(text) else { return false }
-        return (1950 ... 2030).contains(year)
+        return GuideMatcher.cardYears.contains(year)
     }
 
     private static func extractExplicitCardNumber(from upper: String) -> String? {
-        let pattern = #"(?:#|(?<![A-Z])NO\.?)\s*([A-Z]{0,3}-?\d{1,4}[A-Z]?)(?![A-Z0-9])"#
+        // The draft round and year often read as “Drafted: Vikings #3-1961”.
+        if upper.contains("DRAFTED") || upper.range(
+            of: #"#\s*\d+\s*[-–—]\s*(?:19|20)\d{2}\b"#, options: .regularExpression
+        ) != nil { return nil }
+        let pattern = #"(?:#|(?<![A-Z])NO\.?)\s*(\d{1,3}\.\d|[A-Z]{0,3}-?\d{1,4}[A-Z]?)(?![A-Z0-9]|\.\d)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(upper.startIndex ..< upper.endIndex, in: upper)
         guard let match = regex.firstMatch(in: upper, range: range),
@@ -1202,9 +1269,10 @@ public actor OnDeviceVisionEngine {
     }
 
     private static func extractStandaloneCardNumber(from upper: String) -> String? {
+        guard !upper.trimmingCharacters(in: .whitespaces).hasPrefix(".") else { return nil }
         let trimmed = upper.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !positionTokens.contains(trimmed) else { return nil }
-        let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?)$"#
+        let pattern = #"^([A-Z]{0,2}-?\d{1,4}[A-Z]?|SPX\d{1,3})$"#
         guard trimmed.range(of: pattern, options: .regularExpression) != nil else {
             return nil
         }
@@ -1228,7 +1296,7 @@ public actor OnDeviceVisionEngine {
                 options: .regularExpression
             )
         }
-        if !detectedBrand.isEmpty {
+        if !detectedBrand.isEmpty && !(detectedBrand == "LEAF" && line.uppercased().hasSuffix(" LEAF")) {
             text = text.replacingOccurrences(
                 of: "(?i)(?<![A-Z0-9])\(NSRegularExpression.escapedPattern(for: detectedBrand))(?![A-Z0-9])",
                 with: " ",
@@ -1264,7 +1332,10 @@ public actor OnDeviceVisionEngine {
         if boilerplateKeywords.contains(where: { containsWholePhrase($0, in: upper) }) {
             return 0
         }
-        if knownBrands.contains(where: { containsWholePhrase($0.pattern, in: upper) }) {
+        if knownBrands.contains(where: {
+            if $0.pattern == "LEAF" && upper.hasSuffix(" LEAF") { return false }
+            return containsWholePhrase($0.pattern, in: upper)
+        }) {
             return 0
         }
 

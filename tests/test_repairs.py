@@ -17,6 +17,7 @@ from card_grading import (
     identify,
     identity_drafts,
     identity_review,
+    offline,
     prices,
     repairs,
     sets,
@@ -301,6 +302,21 @@ def test_apple_vision_retake_is_a_draft_and_one_undo(library):
     assert pics(api) == before and identity_drafts.records(api.library) == originals
 
 
+def test_a_new_photo_never_replaces_the_scan_of_another_card(library):
+    api = library
+    columns, saved = app.read_catalogue(api.library)
+    by_id = {r["card_id"]: r for r in saved}
+    left = api.library / by_id[C]["back_file"]
+    by_id[C]["back_file"] = ""                                                  # a file that is of no card
+    by_id[B]["back_file"] = by_id[A]["back_file"]                               # one file for two cards
+    app.write_catalogue(api.library, columns, saved)
+    before = pics(api)
+    for cid, reason in ((C, "already occupies"), (A, "share a file")):
+        with pytest.raises(app.ApiError, match=reason):
+            repairs.apply(api, checked(api, options(api, cid, other=None)))
+    assert pics(api) == before and left.is_file()
+
+
 def test_failure_mid_exchange_has_no_partial_changes(library, monkeypatch):
     api = library
     data = checked(api, options(api))
@@ -555,6 +571,43 @@ def test_suggested_exchange_checks_every_copy_and_prices_new_drafts(library):
         assert rows(api)[cid]["condition_grade"] == "7"
     activity.undo(app.CardApp(api.library), {"id": result["activity_id"]})
     assert rows(api) == before and images == pics(api) and originals == identity_drafts.records(api.library)
+
+
+@pytest.mark.parametrize("step", ["open", "preview", "save", "read"])
+def test_a_repair_that_waits_for_the_lists_does_not_hold_up_a_decision_on_another_card(library, monkeypatch, step):
+    """They are made again after every new price, which takes many seconds with complete lists."""
+    api = library
+    _, request = suggested(api)
+    exchange = checked(api, options(api))
+    if step == "read":
+        api.reader_state = lambda **_: {"reachable": True}
+        monkeypatch.setattr(identify, "_identify_row", lambda *_, **__: (
+            ROSE | dict(read_front=ROSE["player"], read_back=ROSE["player"], read_number="320"), {}, ""))
+    steps = {"open": lambda: repairs.detail(api, A)["suggestion"], "preview": lambda: repairs.preview(api, request),
+             "save": lambda: repairs.apply(api, exchange),
+             "read": lambda: identity_review.read_missing(api, {"card_id": A})}
+    asked, go_on, done, export = threading.Event(), threading.Event(), [], offline.guide_export
+
+    def wait(*args, **how):
+        asked.set()
+        assert go_on.wait(30)
+        return export(*args, **how)
+
+    monkeypatch.setattr(offline, "guide_export", wait)
+    sets.add_set(api.library, "1976", "Topps", ["Johnny Bench #300|1.00|2|3"], "test")
+    ask = threading.Thread(target=lambda: done.append(steps[step]()), daemon=True)
+    decide = threading.Thread(target=api.update_card, args=(C, {"triage": "pass"}), daemon=True)
+    ask.start()
+    assert asked.wait(20)
+    decide.start()
+    decide.join(5)
+    waited = decide.is_alive()
+    go_on.set()
+    ask.join(20)
+    assert not waited and done[0]
+    if step == "read":
+        wait_until(lambda: api.jobs["work"].state != "running")
+        assert identity_review.detail(api, A)["source"] == "Card reader"
 
 
 def three_card_load(api, gap=False, ambiguous=False, extra=False):

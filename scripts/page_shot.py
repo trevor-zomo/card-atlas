@@ -51,7 +51,11 @@ chrome = subprocess.Popen([CHROME, "--headless=new", "--disable-gpu", "--hide-sc
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     port = args.port
-    for _ in range(50):
+    # A first launch on macOS can take tens of seconds. Stop immediately if Chrome exits.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if chrome.poll() is not None:
+            raise SystemExit(f"Chrome exited during startup (status {chrome.returncode})")
         try:
             if not port:
                 port = int((Path(profile.name) / "DevToolsActivePort").read_text().splitlines()[0])
@@ -61,7 +65,7 @@ try:
         except Exception:
             time.sleep(0.2)
     else:
-        raise SystemExit("Chrome did not start")
+        raise SystemExit("Chrome did not start within 60 seconds")
     with connect(page["webSocketDebuggerUrl"], max_size=None) as socket:
         ids = iter(range(1, 10_000))
         errors = []
@@ -86,11 +90,19 @@ try:
         viewport(args.height)
         if args.check:
             send("Runtime.enable")
+            # A background headless page can change activeElement without dispatching focus or blur.
+            send("Emulation.setFocusEmulationEnabled", enabled=True)
         send("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme",
                                                        "value": "light" if args.light else "dark"}])
         send("Page.enable")
-        send("Page.navigate", url=args.url)
+        problem = send("Page.navigate", url=args.url).get("errorText")
+        if problem:
+            raise SystemExit(f"{args.url} did not load: {problem}")
         time.sleep(args.wait)
+        status = send("Runtime.evaluate", returnByValue=True, expression=(
+            "performance.getEntriesByType('navigation')[0]?.responseStatus"))["result"].get("value") or 0
+        if status >= 400:
+            raise SystemExit(f"{args.url} answered with HTTP {status}")
         for expression in args.js:
             result = send("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
             value = result.get("result", {})

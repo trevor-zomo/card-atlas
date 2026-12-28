@@ -78,6 +78,31 @@ def test_repeat_requires_unique_pixels_aligned_print_and_consistent_measurement(
     assert view == alone
 
 
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+def test_a_second_pass_that_was_cut_and_tilted_differently_is_lined_up_all_the_same(turn):
+    """Lines of small print, as on a back, lie beside themselves after a shift of a millimetre."""
+    first = Image.new("RGB", (778, 1078), (245, 242, 232))
+    draw, rng = ImageDraw.Draw(first), random.Random(4)
+    for y in range(90, 960, 26):
+        x = 70
+        while x < 640:
+            word = rng.randrange(10, 60)
+            draw.rectangle((x, y, x + word, y + 13), (70, 60, 60))
+            x += word + 14
+    again = first.rotate(2, Image.Resampling.BICUBIC, fillcolor=(245, 242, 232)).crop((26, 10, *first.size))
+    again = again.resize((again.width // 2, again.height // 2))
+    assert defect_evidence.artwork_turns(first, again.rotate(-turn, expand=True)) == turn // 90
+    assert defect_evidence.artwork_turns(first, Image.new("RGB", first.size, (150, 40, 40))) is None
+
+
+def test_what_only_the_limit_has_seen_is_nothing_to_look_at_in_the_picture():
+    # The limit of a photo's back is taken at another scale than its picture, in which a corner can be out of sight
+    limits = [{"metric": metric, "side": "back", "location": place}
+              for metric, place in (("wear", "top-left"), ("edge", "left"))]
+    view = {"side": "back", "defects": {"corner_analysis": {}, "corners": {}, "edges": {}, "limiters": limits}}
+    assert defect_evidence.assess(view, [], 0)["review"] == []
+
+
 def test_bad_or_mixed_repeats_never_supply_a_confident_match():
     original = scan(radius=20)
     repeat = scan(radius=20, variant=1)

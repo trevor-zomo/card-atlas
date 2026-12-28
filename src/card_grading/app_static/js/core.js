@@ -25,6 +25,7 @@ const TRIAGE_OPTIONS = [
 ];
 const FILTER_CHIPS = [
   { key: "", label: "All", tone: "" },
+  { key: "missingback", label: "No back", tone: "" },
   { key: "aside", label: "Set aside", tone: "crimson" },
   { key: "submit", label: "PSA queue", tone: "" },
   { key: "closer", label: "Closer look", tone: "amber" },
@@ -40,16 +41,30 @@ const CORNERS = [
 const PAGE = 48;
 
 let state = { cards: [], sets: [], failed_scans: [], defaults: {} };
+// All views share one lookup per snapshot. replaceCard updates individual entries after an edit.
+let indexedCards, cardsById;
+function centerCards() {
+  if (indexedCards !== state.cards) {
+    cardsById = new Map();
+    for (const card of state.cards) cardsById.set(card.card_id, card);
+    indexedCards = state.cards;
+  }
+  return cardsById;
+}
 let view = [];
 let detailList = [];
 let activeSet = null;
 let shown = PAGE;
 let selected = null;
-let displayMode = remember("viewmode", "grid") === "table" ? "table" : "grid";
+const galleryMode = mode => ["backs", "table"].includes(mode) ? mode : "grid";
+let displayMode = galleryMode(remember("viewmode", "grid"));
 let selectMode = false;
 const selectedIds = new Set();
 let lastSelectedId = null;
-let autoNext = remember("autonext", "0") === "1";
+// Starting a review opts into moving through the pending cards. Opening a
+// single card is manual. An explicit Auto-next preference wins in both cases.
+const advancePreference = remember("autonext", null);
+let autoNext = advancePreference === null ? null : advancePreference === "1";
 let searchTimer = null;
 let lastSidesKey = "";
 let lastLoupeKey = "";
@@ -62,6 +77,8 @@ let scannersLoaded = false, detectedScanners = [], scannerError = "";
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
 let awaitingState = false, libraryChanged = false;
+// the first answer is still on its way: after a start the server has a large library to read first
+let opening = false;
 const disconnected = () => awaitingState || libraryChanged || signInPaused || pollErrors >= 3;
 // the job of each lane (the one that runs there, or ran last), and how the cards that wait stand
 let lanes = { scan: null, work: null }, queue = null, activityShown = "";
@@ -74,6 +91,8 @@ let aiGradingCard = false;
 
 // ``keep`` is false for a tab that nobody chose: the one that is shown while the server does not answer
 function showTab(name, keep = true) {
+  // A calibration-only launch hides the tab bar. Leave the usual landing tab intact.
+  if (location.search === "?calibration=1") { name = "scan"; keep = false; }
   name = TABS.includes(name) ? name : "home";
   if (keep) store("tab", name);
   if (keep && location.hash.slice(1) !== name) {
@@ -148,12 +167,18 @@ async function api(path, body, method) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
+  return requestJSON(path, opts);
+}
+async function requestJSON(path, opts, cache = null) {
   // Only the state request can select a new library. A poll for a different
   // library must not finish an upload, rescan or review from this tab.
   const key = state.home?.source?.key;
   if (key && path !== "/api/state") {
     opts.headers = {...opts.headers, "X-Card-Library": key};
   }
+  const previous = cache?.entry;
+  const revalidate = key && previous?.library === key && previous.path === path;
+  if (revalidate) opts.headers = {...opts.headers, "If-None-Match":previous.tag};
   const checkLibrary = () => {
     if (key && path !== "/api/state" && key !== state.home?.source?.key)
       throw new Error("The library changed while this request was in progress.");
@@ -165,10 +190,21 @@ async function api(path, body, method) {
     checkLibrary();
     response = await fetch(path, opts);
   }
+  if (response.status === 304 && revalidate) {
+    checkLibrary();
+    return previous.data;
+  }
   const data = await response.json().catch(() => ({ error: response.statusText }));
   checkLibrary();
+  // The answer broke off on its way. Its remains must not pass for a library, nor for a change that was confirmed
+  if (response.ok && data?.error !== undefined) throw new TypeError("The connection was lost. Try again.");
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
-  if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText), {status:response.status});
+  if (!response.ok) throw Object.assign(new Error(data && data.error || response.statusText),
+    {status:response.status, card:data?.card});
+  if (cache) {
+    const tag = response.headers?.get("ETag");
+    cache.entry = key && tag ? {library:key, path, tag, data} : null;
+  }
   return data;
 }
 function toast(text) {
@@ -176,6 +212,56 @@ function toast(text) {
   $("toast").style.display = "block";
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $("toast").style.display = "none", 4500);
+}
+// A double-click, or two hasty taps, is one act. Its first half may have put something else under the pointer: a card,
+// the page behind what was closed, or the question whether to go on. The second half is not meant for that, and is dropped.
+// Nor is a decision or a grade, which it would take back, or a step that comes up again for the next card. (In the other
+// dialogs the step itself looks at secondClick.)
+let secondClick = false, lastClick = {at: -Infinity};
+document.addEventListener("click", event => {
+  const {target, detail, pointerType, timeStamp: at, clientX: x, clientY: y} = event;
+  if (!detail) return;   // by the keyboard, or by a script
+  // (a click on a label comes a second time, for its box)
+  const control = target.closest("label")?.control || target.closest("a, button, input, select, summary, textarea") || target;
+  let name = control.ariaLabel || control.textContent || control;
+  // (a switch that says what it does next, as Hide guides does, stays the same button)
+  const again = control === lastClick.control && control.hasAttribute?.("aria-pressed");
+  // (the browser counts the clicks of a mouse, but not every browser counts taps)
+  secondClick = detail > 1 || (detail === 1 && pointerType !== "mouse" &&
+    at - lastClick.at < 400 && Math.hypot(x - lastClick.x, y - lastClick.y) < 24);
+  if (secondClick && ((name !== lastClick.name && !again) ||
+      target.closest("#triagebar, .tbl-triage, #grades, .photo-tools, #storage-actions"))) {
+    event.stopPropagation();
+    event.preventDefault();
+    name = lastClick.name;
+  }
+  lastClick = {at, x, y, name, control};
+  setTimeout(() => { secondClick = false; });
+}, true);
+// A button that is being pressed has to be there still when it is let go, or the press counts for nothing. So the page is
+// not drawn anew while the mouse or a finger is down, nor in the moment after, until the click has come. (For two seconds
+// at most: a browser does not always say that it was let go.)
+let held = null;
+const waiting = new Set();
+const unlessHeld = draw => { held ? waiting.add(draw) : draw(); };
+function hold(time) {
+  clearTimeout(held);
+  held = setTimeout(() => {
+    const all = [...waiting];
+    held = null;
+    waiting.clear();
+    for (const draw of all) draw();
+  }, time);
+}
+document.addEventListener("pointerdown", event => { if (!event.button) hold(2000); }, true);
+for (const [type, time] of [["pointerup", 100], ["pointercancel", 0], ["click", 0]])
+  document.addEventListener(type, () => { if (held) hold(time); }, true);
+// The button that was pressed is disabled or gone when the next card is shown, and the keyboard's place with it.
+// The dialog takes that place, so that its shortcuts go on working.
+function holdFocus(dialog) {
+  if (!dialog.open || (document.activeElement && document.activeElement !== document.body)) return;
+  dialog.tabIndex = -1;
+  dialog.focus({preventScroll: true});
 }
 const money =amount => "$" + Number(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const moneyShort = amount => {
@@ -193,7 +279,7 @@ const STAGE_MODES = [
   { key: "card", label: "Card" },
   { key: "findings", label: "Findings" },
   { key: "centering", label: "Centering" },
-  { key: "boundary", label: "Boundaries" }
+  { key: "boundary", label: "Outline" }
 ];
 
 // ---- card helpers ----
@@ -262,6 +348,7 @@ const FILTER_TESTS = {
   review: needsLook,
   unread: isUnread,
   unidentified: card => !card.card_code,
+  missingback: card => !card.back_file,
   alert: card => !!watched(card),
   ungraded: card => !card.own_grade,
   graded: card => !!card.own_grade,
@@ -286,6 +373,7 @@ const FILTER_TESTS = {
 let stateRequest = 0, appliedRequest = 0;
 // Only use after the server acknowledged a write. A failed read is safe to retry.
 async function refreshAfterSave(message = "Saved") {
+  appliedRequest = ++stateRequest;   // (what was asked for before does not show the change yet)
   try { await refresh(); }
   catch {
     refreshPending = true;
@@ -306,6 +394,7 @@ function holdLibrary() {
 async function refresh() {
   const request = ++stateRequest;
   const snapshot = await api("/api/state");
+  await new Promise(unlessHeld);
   if (request < appliedRequest) return;
   appliedRequest = request;
   const previous = state.home?.source?.key || state.library;
@@ -322,7 +411,7 @@ async function refresh() {
   state = snapshot;
   rememberVisit();
   pollErrors = 0;
-  awaitingState = false;
+  awaitingState = opening = false;
   renderConnection();
   const settings = state.settings || {};
   for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
@@ -365,13 +454,13 @@ function renderModelStatus(service, name, checking) {
   $(service + "-check").disabled = checking;
   const detail = [
     info.detail, info.model, info.checked_at && "Checked " + info.checked_at.replace("T", " "),
-    info.best_val_mae != null && "Average test error of " + Number(info.best_val_mae).toFixed(2) + " grades"
+    info.best_val_mae != null && "off by " + Number(info.best_val_mae).toFixed(2) + " of a grade on average, on cards it was not trained on"
   ].filter(Boolean).join(" · ");
   $(service + "-info").hidden = !detail;
   $(service + "-info-text").textContent = detail;
   renderProcessing();
   renderPipeline();
-  if (typeof renderHome === "function" && !$("view-home").hidden) renderHome();
+  if (typeof renderHome === "function" && !$("view-home").hidden) unlessHeld(renderHome);
 }
 function renderGrader() {
   renderModelStatus("grader", "AI grader", graderAsking);

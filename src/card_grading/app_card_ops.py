@@ -33,13 +33,14 @@ from card_grading import (
     line_evidence,
     match_evidence,
     measurement_review,
+    miscut,
     prices,
     print_frame,
     rescan_center,
     scanner_bands,
-    scans,
     severity,
     specimens,
+    storage,
     texture,
 )
 from card_grading.app_cards import (
@@ -49,7 +50,7 @@ from card_grading.app_cards import (
     KEPT_APART_COLUMN,
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
-    _dpi,
+    card_dpi,
     card_view,
     clean_field,
     finest_scans,
@@ -86,15 +87,22 @@ class CardOpsMixin:
         path = (self.library / relative).resolve()
         if not path.is_relative_to(images) or path.suffix.lower() != ".jpg" or not path.is_file():
             raise ApiError("No such image", HTTPStatus.NOT_FOUND)
-        tag = f'"{path.stat().st_mtime_ns}-{width or 0}"'
+        modified = path.stat().st_mtime_ns
+        source_tag = f'"{modified}-0"'
         if not width:
-            return path.read_bytes(), tag
+            return path.read_bytes(), source_tag
+        tag = f'"{modified}-{width}"'
         key = (str(path), tag)
         with self._thumbnails_lock:
             cached = self._thumbnails.get(key)
         if cached is not None:
             return cached, tag
-        with Image.open(path) as image:
+        with path.open("rb") as source, Image.open(source) as image:
+            # The reader asks for at most 1600 px. A second JPEG encoding of
+            # a scan that already fits can erase digits in the small print.
+            if image.format == "JPEG" and image.width <= width and image.height <= width * 3:
+                source.seek(0)
+                return source.read(), source_tag
             image = image.convert("RGB")
             image.thumbnail((width, width * 3))
             buffer = io.BytesIO()
@@ -175,15 +183,15 @@ class CardOpsMixin:
                 with suppress(ApiError, OSError, ValueError):
                     _, path = self._resolve_card_image(group, peer["card_id"], side)
                     with Image.open(path) as photo:
-                        dpi = _dpi(peer) or scans.stated_dpi(photo)
-                        if dpi and photo.getexif().get(274, 1) == 1:
+                        dpi, known = card_dpi(peer, photo)
+                        if known and photo.getexif().get(274, 1) == 1:
                             item = photo.convert("RGB"), dpi, capture.is_cut_off(peer)
             yield item
 
     def _printed_copies(self, rows: list[dict], row: dict, digest: str):
         """Only a confirmed separate copy can be a reference for printed artwork."""
         def usable(r):
-            return (r.get("status") == capture.STATUS_OK and r.get("sides") == capture.SIDES_CHECKED
+            return (r.get("status") == capture.STATUS_OK and r.get("sides") in capture.SIDES_KNOWN
                     and r.get("duplicate") != duplicates.RESCAN
                     and "may be of different cards" not in (r.get("note") or ""))
 
@@ -214,20 +222,15 @@ class CardOpsMixin:
         """Keep ordinary overlays single-sided. Only the defect inspector needs the opposing face."""
         _, rows = read_catalogue(self.library)
         row, path = self._resolve_card_image(rows, card_id, side)
-        dpi = _dpi(row)
-        # measured_row uses the front's resolution for both faces when the catalogue omits it.
-        # A missing front must still leave the back available for inspection.
-        if not dpi and side == "back" and row.get("front_file"):
-            with suppress(ApiError, OSError):
-                _, front = self._resolve_card_image(rows, card_id, "front")
-                with Image.open(front) as source:
-                    dpi = scans.stated_dpi(source) or 300.0
         source = path.read_bytes()
         digest = hashlib.sha256(source).hexdigest()
-        with Image.open(io.BytesIO(source)) as image:
-            dpi = dpi or scans.stated_dpi(image) or 300.0
+        opposite = "back" if side == "front" else "front"
+        with ExitStack() as faces, Image.open(io.BytesIO(source)) as image:
+            beside = None   # (not read: its size and its resolution say how large the card is on this face)
+            with suppress(ApiError, OSError):
+                beside = faces.enter_context(Image.open(self._resolve_card_image(rows, card_id, opposite)[1]))
+            dpi, known = card_dpi(row, image, beside)
             if with_defects:
-                opposite = "back" if side == "front" else "front"
                 paired = bool(row.get(f"{opposite}_file"))
                 other = None
                 with ExitStack() as stack:
@@ -238,9 +241,21 @@ class CardOpsMixin:
                             candidate = stack.enter_context(Image.open(io.BytesIO(other_source)))
                             candidate.load()
                             other = candidate
+                            # at the scale of the face on screen, as measured_row has the back at that of the front
+                            resolution, stated = card_dpi(row, candidate, image)
+                            if side == "back":
+                                known = stated
+                            if abs((scale := dpi / resolution) - 1) > .03:
+                                other = candidate.resize([round(length * scale) for length in candidate.size])
                     suspect = "may be of different cards" in (row.get("note") or "")
                     if other is not None:
                         suspect = suspect or source == other_source
+                    at_front = None
+                    if side == "back" and other is not None and other is not candidate:
+                        # (the saved limit has the back at the scale of the front, whichever is on screen)
+                        at_front = defects.inspect(
+                            image.resize([round(length * (resolution / dpi)) for length in image.size]), resolution,
+                            side, capture.is_cut_off(row), candidate, suspect_pair=suspect)["defects"]
                     # same_card follows explicit rescan decisions only. A shared
                     # code, fingerprint or separate copy is never a repeat.
                     group = same_card(rows).get(card_id, [])
@@ -253,12 +268,16 @@ class CardOpsMixin:
                             and row.get("status") == capture.STATUS_OK and row.get("sides") == capture.SIDES_CHECKED):
                         profile = scanner_bands.lookup(self.library, row, digest)
                     checked = (side == "front" and not suspect and (not paired or other is not None)
-                               and row.get("status") == capture.STATUS_OK and row.get("sides") == capture.SIDES_CHECKED)
+                               and row.get("status") == capture.STATUS_OK and row.get("sides") in capture.SIDES_KNOWN)
                     copies = list(self._printed_copies(rows, row, digest)) if checked else []
                     result = defects.inspect(image, dpi, side, capture.is_cut_off(row), other,
                                              missing_pair=paired and other is None, suspect_pair=suspect,
                                              rescans=rescans, profile=profile, copies=copies,
-                                             with_severity=checked, with_recovery=checked)
+                                             with_severity=checked, with_recovery=checked, limits_of=at_front)
+                    if not known and result["defects"]["ceiling"] == 10:
+                        # The saved limit is a 9 as well: see ``app_cards.measured_row``.
+                        result["defects"].update(ceiling=9, limiters=[
+                            {"side": None, "metric": "resolution", "location": ""}])
                     pair = result["defects"]["duplex"]
                     # Recovery shows native back crops even when there is too little
                     # evidence to register the two faces against each other.
@@ -311,6 +330,8 @@ class CardOpsMixin:
         row, path = self._resolve_card_image(rows, card_id, "front")
         with Image.open(path) as front:
             width, height = front.size
+            if miscut.held(row):
+                return {"measured": False, "width": width, "height": height, "miscut": row["miscut"]}
             candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start)
@@ -342,6 +363,7 @@ class CardOpsMixin:
     def submission_csv(self) -> bytes:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
         _, rows = read_catalogue(self.library)
+        away = specimens.at_psa(self.library, rows)
         fee = self.settings()["fee"]
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
@@ -349,11 +371,11 @@ class CardOpsMixin:
         for row in rows:
             if not duplicates.original(row):
                 continue
-            if (row.get(TRIAGE_COLUMN) or "") != "submit":
+            if (row.get(TRIAGE_COLUMN) or "") != "submit" or row["card_id"] in away:
                 continue
             scanned = prices.scan_grade(row)
-            judged = prices.judged_grade(row)
-            gain = prices.grading_gain(row, fee)
+            outlook = prices.GradingOutlook(row, fee)
+            judged, gain = outlook.judged, outlook.gain
             writer.writerow({
                 "card_id": row.get("card_id", ""),
                 "batch": row.get("batch", ""),
@@ -362,8 +384,8 @@ class CardOpsMixin:
                 "card_number": row.get("card_number", ""),
                 "player": row.get("player", ""),
                 "scan_grade": "" if scanned is None else str(scanned),
-                "centering_left_right": row.get("centering_left_right", ""),
-                "centering_top_bottom": row.get("centering_top_bottom", ""),
+                "centering_left_right": "" if miscut.held(row) else row.get("centering_left_right", ""),
+                "centering_top_bottom": "" if miscut.held(row) else row.get("centering_top_bottom", ""),
                 "price_ungraded": row.get("price_ungraded", ""),
                 "judged_grade": str(judged[0]) if judged else "",
                 "judged_price": f"{judged[1]:.2f}" if judged else "",
@@ -397,18 +419,26 @@ class CardOpsMixin:
             row = next((row for row in rows if row["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            activity.check_version(row, version)
+            activity.check_version(row, version, lambda: self._card_result(row, rows))
+            was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
+            previous_cut = row.get("miscut", "")
             change(row)
+            queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
+            duplicates.take_back(rows)
             if new_code:
                 duplicates.mark_same_codes(rows)
+            after = same_card(rows)
+            if row.get("miscut", "") != previous_cut:
+                for other in after.get(card_id, []):
+                    if other is not row:
+                        prices.set_cut(other, row["miscut"], self.library)
             if request_link:
                 joined = rescan_center.request_links(rows, [row])
                 if joined:
                     run = rescan_center.commit_links(self, columns, rows, joined)
                     return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
-            after = same_card(rows)
             recheck = set()
             if was_cut != capture.is_cut_off(row):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
@@ -418,7 +448,8 @@ class CardOpsMixin:
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if changed_groups:
                 measure_centering(self.library, changed_groups, rows)
-            change_id = activity.commit(self.library, title, (columns, rows), focus=card_id)
+            change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
+                                        review=storage.queued_again({card_id}) if queued else None)
             return self._card_result(row, rows) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:
@@ -437,6 +468,9 @@ class CardOpsMixin:
         def change(row: dict) -> None:
             if "duplicate" in changes and duplicates.pending(row):
                 raise ApiError("Confirm this scan in Rescan Center.", HTTPStatus.CONFLICT)
+            if cleaned.get(TRIAGE_COLUMN) == "submit" and card_id in specimens.at_psa(
+                    self.library, read_catalogue(self.library)[1]):
+                raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)
             # Even a single identity edit changes the draft signature. Check the saved
             # evidence first, before losing either the warning or the collector's draft.
             if any(k in cleaned for k in (*CODE_FIELDS, "team", "player_position")) and (
@@ -445,8 +479,13 @@ class CardOpsMixin:
                                HTTPStatus.UNPROCESSABLE_ENTITY)
             if "note" in cleaned:
                 capture_quality.retain_pair_warning(row)
+            editing_prices = any(field in cleaned for field in prices.PRICE_FIELDS)
+            if "miscut" in cleaned:
+                # Clearing a flag and entering a price in one edit must not
+                # turn newly retrieved guide quotes into hand-entered prices.
+                prices.set_cut(row, cleaned["miscut"], self.library, refresh_prices=not editing_prices)
             row.update(cleaned)
-            if any(field in cleaned for field in prices.PRICE_FIELDS):
+            if editing_prices:
                 # prices of your own are kept when the prices are looked up again
                 entered = any(row.get(field) for field in prices.PRICE_FIELDS)
                 row.update(price_product=prices.BY_HAND if entered else "", price_note="",
@@ -462,7 +501,7 @@ class CardOpsMixin:
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
                                               if row.get("player") else "")
                 # Immediately look up the corrected card in the local price guide if present
-                if row["card_code"] and not any(field in cleaned for field in prices.PRICE_FIELDS):
+                if row["card_code"] and not editing_prices:
                     prices.price_row(row, self.library)
         new_code = any(field in cleaned for field in CODE_FIELDS)
         title = ("Corrected identity" if new_code else "Changed copy decision" if "duplicate" in changes else
@@ -542,6 +581,11 @@ class CardOpsMixin:
                     "read_front": proof["front"], "read_back": proof["back"], "read_number": proof["number"]})
                 if conflict:
                     raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
+                # an identified card does not become another one by a number that was not read on its back
+                known = row.get("card_code") or ""
+                if known and not proof["number"] and known != identify.card_code(*(cleaned[f] for f in CODE_FIELDS)):
+                    raise ApiError("The card number could not be read on the back, so this card was not changed. "
+                                   "Correct it by hand, or add a clearer picture of the back.", HTTPStatus.CONFLICT)
 
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
                 for side, deg in rotations.items():
@@ -552,10 +596,7 @@ class CardOpsMixin:
                     if not path.is_file():
                         continue
                     capture.keep_original(self.library, rel)
-                    with Image.open(path) as image:
-                        dpi = image.info.get("dpi")
-                        turned = image.rotate(-deg, expand=True)
-                    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                    capture.rotate_saved(path, deg)
                     rotated = True
 
                 before = same_card(rows)
@@ -619,10 +660,7 @@ class CardOpsMixin:
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
-                with Image.open(path) as image:
-                    dpi = image.info.get("dpi")
-                    turned = image.rotate(-degrees, expand=True)
-                turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
+                capture.rotate_saved(path, degrees)
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
@@ -680,6 +718,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if miscut.held(row):
+                raise ApiError("Standard AI grades are paused for a possible miscut.")
             front_rel = (row.get("front_file") or "").strip()
             front_path = (self.library / front_rel) if front_rel else None
             if front_path is None or not front_path.is_file():
@@ -701,6 +741,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if miscut.held(row):
+                raise ApiError("The cut review changed. AI grading is paused.", HTTPStatus.CONFLICT)
             if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)
@@ -753,6 +795,7 @@ class CardOpsMixin:
                 if other.get(duplicates.SAME_AS_COLUMN) in wanted:
                     other[duplicates.SAME_AS_COLUMN] = ""
                     other[duplicates.DUPLICATE_COLUMN] = ""
+            duplicates.take_back(remaining, removed)
             duplicates.mark_same_codes(remaining)
             after = same_card(remaining)
             affected = [other for other in remaining
@@ -824,6 +867,7 @@ class CardOpsMixin:
                 before = same_card(rows)
                 for row in changed:
                     row[duplicates.DUPLICATE_COLUMN] = decision
+                duplicates.take_back(rows)
                 after = same_card(rows)
                 again = [row for row in rows if row["card_id"] in together
                          and [other["card_id"] for other in before.get(row["card_id"], [])]
@@ -866,13 +910,18 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
-            changed = 0
+            away = wanted_set & specimens.at_psa(self.library, rows) if value == "submit" else set()
+            if away == wanted_set:
+                raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)
+            result = {"at_psa": len(away)} if away else {}
+            changed = set()
             for row in rows:
-                if row["card_id"] in wanted_set and (row.get(TRIAGE_COLUMN) or "") != value:
+                if row["card_id"] in wanted_set - away and (row.get(TRIAGE_COLUMN) or "") != value:
                     row[TRIAGE_COLUMN] = value
-                    changed += 1
+                    changed.add(row["card_id"])
             if changed:
-                receipt = activity.commit(self.library, "Updated grading queue", (columns, rows))
+                receipt = activity.commit(self.library, "Updated grading queue", (columns, rows),
+                                          review=storage.queued_again(changed) if value == "submit" else None)
                 if options.get("receipt"):
-                    return {"changed": changed, "activity_id": receipt}
-        return {"changed": changed}
+                    result["activity_id"] = receipt
+        return {"changed": len(changed)} | result

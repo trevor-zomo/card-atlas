@@ -1,5 +1,6 @@
 import csv
 import json
+import threading
 import urllib.request
 
 import numpy as np
@@ -74,6 +75,68 @@ def test_a_library_from_before_gets_its_fingerprints_with_the_next_scan(tmp_path
     assert [row["same_as"] for row in catalogue(library).values()] == ["", "box01-0001", ""]
 
 
+def test_import_reviews_lossless_crops_and_fingerprints_each_final_front_before_locking(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    source, blank = tmp_path / "card.png", tmp_path / "blank.png"
+    picture_card(3).save(source)
+    Image.new("RGB", (750, 1050), BORDER).save(blank)
+    scans = [capture.CardScan(p, blank) for p in (source, source, blank)]
+    fingerprint = duplicates.fingerprint
+    observed = []
+
+    def review(loaded, swaps, mispaired):
+        assert not any(swaps) and mispaired is None
+        for pair in loaded:
+            for page in pair:
+                with Image.open(page.path) as image:
+                    assert image.format == "TIFF"
+        observed.append("review")
+        return {}
+
+    def record(image):
+        observed.append(image.format)
+        return fingerprint(image)
+
+    lock = capture.catalogue_lock
+
+    def before_lock(root):
+        assert observed == ["review", "JPEG", "JPEG", "JPEG"]
+        return lock(root)
+
+    monkeypatch.setattr(capture, "catalogue_lock", before_lock)
+    monkeypatch.setattr(duplicates, "fingerprint", record)
+    rows = capture.import_cards(scans, library, "box", dpi=300, preserve_sides=True,
+                                turned_sides=("front",), on_check=review)
+    assert observed == ["review", "JPEG", "JPEG", "JPEG"]
+    assert rows[1]["same_as"] == rows[0]["card_id"]
+    assert rows[2]["fingerprint"] == ""
+    for row in rows:
+        with Image.open(library / row["front_file"]) as image:
+            assert fingerprint(image) == row["fingerprint"]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_failure_before_publishing_leaves_only_the_input(tmp_path, monkeypatch, cancel):
+    source, library = tmp_path / "scan.png", tmp_path / "library"
+    picture_card(1).save(source)
+    original = source.read_bytes()
+    stop = threading.Event()
+    save = Image.Image.save
+
+    def interrupt(image, path, *args, **kwargs):
+        if path.suffix == ".jpg":
+            if not cancel:
+                raise OSError("No room for JPEG")
+            stop.set()
+        return save(image, path, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", interrupt)
+    with pytest.raises(capture.CaptureError if cancel else OSError, match="Import was stopped|No room for JPEG"):
+        capture.import_cards([capture.CardScan(source, None)], library, "box", dpi=300, stop_event=stop)
+    assert source.read_bytes() == original
+    assert not (library / "images").exists() and not (library / "cards.csv").exists()
+
+
 def test_the_codes_of_cards_go_before_their_fingerprints():
     rows = [{"card_id": "a", "card_code": "1981-FLEER-6-CARLTON"},
             {"card_id": "b", "card_code": "1981-FLEER-6-CARLTON", "same_as": ""},
@@ -94,6 +157,13 @@ def test_an_unread_rescan_is_held_again_when_its_original_has_a_different_identi
     assert duplicates.pending(rows[1]) and not rows[1]["same_as"]
     assert (rows[1]["rescan_target"], rows[1]["rescan_stamp"]) == ("a", "first")
     assert not duplicates.mark_same_codes(rows)
+
+
+@pytest.mark.parametrize("changed", ["x", "5", '["box01-0001"]'])
+def test_a_note_of_what_moved_that_somebody_changed_in_the_file_is_dropped(changed):
+    rows = [{"card_id": "box01-0001", "own_grade": "9"}, {"card_id": "box01-0002", duplicates.MOVED_COLUMN: changed}]
+    duplicates.take_back(rows)
+    assert rows == [{"card_id": "box01-0001", "own_grade": "9"}, {"card_id": "box01-0002", duplicates.MOVED_COLUMN: ""}]
 
 
 def test_the_scan_is_kept_before_an_image_is_turned(tmp_path):

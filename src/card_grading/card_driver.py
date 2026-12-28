@@ -1,4 +1,4 @@
-"""Private FF-680W driver for read-only inspection and single-card calibration."""
+"""Private FF-680W driver for read-only inspection and bounded duplex calibration."""
 
 from __future__ import annotations
 
@@ -8,21 +8,103 @@ import io
 import json
 import re
 import time
+from dataclasses import asdict, dataclass
+from functools import cache
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageStat, JpegImagePlugin
 
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
-MODES = ("native", "overscan")
+# Low three bits of sane_epsonds_card_flags_v1. OVTN is its own option,
+# independent of OVSN. PEDT is only tested together with ordinary overscan.
+OVSN, OVTN, PEDT = 1, 2, 4
+MODE_FLAGS = {"native": 0, "overscan": OVSN, "software-overscan": OVTN, "overscan-end": OVSN | PEDT}
+MODES = tuple(MODE_FLAGS)
+EXTRA_MODES = ("software-overscan", "overscan-end")
 SPEEDS = {"fast": 1, "slow": 2}
+# These are capability bits in the private ABI, not ordered sensitivity values.
+DOUBLE_FEED = {"default": 0, "low": 128, "high": 256, "very-low": 512}
+FORMATS = {"JPEG": 1024, "RAW": 2048}
+CALIBRATION_COUNTS = (1, 10)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
+JPEG_BLOCK_SLACK = 15
+
+
+@dataclass(frozen=True)
+class Options:
+    """Independent, per-pass requests. Empty options preserve existing passes."""
+
+    detail: bool = False
+    double_feed: str = "default"
+
+    def __post_init__(self):
+        if (type(self.detail) is not bool or not isinstance(self.double_feed, str)
+                or self.double_feed not in DOUBLE_FEED):
+            raise ValueError("Choose a supported JPEG quality and double-feed setting")
+
+    def __bool__(self):
+        return self.detail or self.double_feed != "default"
+
+    def fields(self) -> dict:
+        return {"capture_options": asdict(self)} if self else {}
+
+    @classmethod
+    def from_request(cls, request: dict) -> Options:
+        fields = request.get("capture_options", {})
+        if not isinstance(fields, dict) or set(fields) - {"detail", "double_feed"}:
+            raise ValueError("Invalid FF-680W capture options")
+        return cls(**fields)
+
+
+DEFAULT_OPTIONS = Options()
 
 
 def selected_device(device: object) -> bool:
     """Private calls must name an endpoint. Never let SANE pick a default device."""
     return isinstance(device, str) and re.fullmatch(r"epsonds:(?:libusb|net):\S+", device) is not None
+
+
+def _modes(flags: int) -> list[str]:
+    return [mode for mode, required in MODE_FLAGS.items() if flags & required == required]
+
+
+def supported_modes(check: dict) -> list[str]:
+    """Keep unmeasured capabilities unavailable in older hardware reports."""
+    return _modes(sum(bit for bit, key in ((OVSN, "overscan"), (OVTN, "crop_overscan"), (PEDT, "paper_end"))
+                      if check.get(key) is True))
+
+
+def _valid_window(window: object, dpi: int) -> bool:
+    """The centered 110 × 100 mm request, with epsonds' eight-pixel width alignment."""
+    return (isinstance(window, list) and len(window) == 4 and all(type(n) is int for n in window)
+            and window[0] >= 0 and window[1:] == [0, round(110 * dpi / 25.4) & ~7, round(100 * dpi / 25.4)])
+
+
+def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, require_readback: bool,
+              options: Options = DEFAULT_OPTIONS) -> bool:
+    """Match the receipt against the requested pass, including both faces of every card."""
+    if (not isinstance(report, dict) or report.get("backend") != "epsonds-card-v1"
+            or report.get("mode") != mode or report.get("speed", "default") != speed
+            or report.get("overscan_requested") is not (mode != "native")
+            or report.get("capture_options") != options.fields().get("capture_options")):
+        return False
+    if options and (report.get("verified_dpi") != dpi or report.get("verified_color_bits") != 24):
+        return False
+    # Archived OVSN passes only recorded the request. They remain measurable.
+    if require_readback or mode in EXTRA_MODES or options:
+        advertised = report.get("advertised_modes")
+        if not (isinstance(advertised, list) and mode in advertised
+                and _valid_window(report.get("verified_window_px"), dpi)):
+            return False
+    elif mode == "overscan" and report.get("overscan_advertised") is not True:
+        return False
+    pages = report.get("pages")
+    return (isinstance(pages, list) and len(pages) == 2 * count
+            and all(isinstance(p, dict) and (not options.detail or p.get("transfer") == "JPEG")
+                    and all(type(p.get(key)) is int and p[key] > 0
+                    for key in ("expected_lines", "received_lines")) for p in pages))
 
 
 class _Positions(ctypes.Structure):
@@ -75,8 +157,33 @@ def _position(limits: bytes, value: bytes) -> dict:
     return result
 
 
+def _formats(lib, handle) -> dict:
+    """Read the normal CAPA cache before inspection switches to maintenance mode."""
+    query = getattr(lib, "sane_epsonds_card_formats_v1", None)
+    if query is None:
+        return {}
+    query.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    query.restype = ctypes.c_int
+    limits = (ctypes.c_int * 2)()
+    flags = query(handle, limits)
+    if flags < 0:
+        raise RuntimeError("Could not verify the FF-680W")
+    return {"formats": [name for name, bit in FORMATS.items() if flags & bit],
+            "jpeg_range": list(limits) if 1 <= limits[0] <= limits[1] <= 100 and flags & FORMATS["JPEG"] else None,
+            "double_feed": [name for name, bit in DOUBLE_FEED.items() if flags & bit]}
+
+
 def inspect_device(lib, handle) -> dict:
     """Read only the selected device. A failed maintenance query leaves scan flags intact."""
+    features = _formats(lib, handle)
+    flags = getattr(lib, "sane_epsonds_card_flags_v1", None)
+    if flags is not None:
+        flags.argtypes = [ctypes.c_void_p]
+        flags.restype = ctypes.c_int
+        available = flags(handle)
+        if available < 0:
+            raise RuntimeError("Could not verify the FF-680W")
+        features.update(crop_overscan=bool(available & OVTN), paper_end=bool(available & PEDT))
     inspect = lib.sane_epsonds_card_inspect_v1
     inspect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Inspection)]
     inspect.restype = ctypes.c_int
@@ -90,7 +197,7 @@ def inspect_device(lib, handle) -> dict:
                                 getattr(data.current, key) if data.stage == 5 else b"")
                  for key, _ in _Positions._fields_}
     return {
-        "model": "FF-680W", "backend": "epsonds-card-v1",
+        "model": "FF-680W", "backend": "epsonds-card-v1", **features,
         "scanner_id": hashlib.sha256(data.serial).hexdigest()[:16] if data.serial.strip() else None,
         "duplex": bool(data.duplex), "overscan": bool(data.overscan), "auto_prefeed": bool(data.prefeed),
         "overscan_size_mm": ([round(n * 0.254, 3) for n in (data.size_x, data.size_y)]
@@ -109,33 +216,128 @@ class _Chunk(ctypes.Structure):
     ]
 
 
-def prepare(lib, handle, mode: str, settings: dict, speed: str = "default") -> dict:
+def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", options: Options = DEFAULT_OPTIONS) -> dict:
     """Check the scanner's CAPA response before sane_start can feed a card."""
     if mode not in MODES or any(settings.get(k) != v for k, v in (
             ("tl-x", 0), ("tl-y", 0), ("br-x", 110), ("br-y", 100))):
         raise RuntimeError("The FF-680W did not confirm the card scan area. No feed started.")
-    lib.sane_epsonds_card_prepare_v1.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    lib.sane_epsonds_card_prepare_v1.restype = ctypes.c_int
+    configure = getattr(lib, "sane_epsonds_card_prepare_v2", None)
+    if configure is None or not hasattr(lib, "sane_epsonds_card_window_v1"):
+        if mode != "native":
+            raise RuntimeError("Rebuild the FF-680W card driver for verified overscan. No feed started.")
+        configure = lib.sane_epsonds_card_prepare_v1
+    configure.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    configure.restype = ctypes.c_int
     lib.sane_epsonds_card_read_v1.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Chunk)]
     lib.sane_epsonds_card_read_v1.restype = ctypes.c_int
-    overscan = mode == "overscan"
-    supported = lib.sane_epsonds_card_prepare_v1(handle, overscan)
+    requested = MODE_FLAGS[mode]
+    supported = configure(handle, requested)
     if supported < 0:
         raise RuntimeError("The card driver needs an FF-680W in duplex color at 300 or 600 dpi with crop and skew off")
-    if overscan and not supported:
-        raise RuntimeError("This scanner does not advertise ADF overscan. No feed started. Choose Card native.")
+    if supported & requested != requested:
+        raise RuntimeError("This scanner does not advertise the selected overscan mode. No feed started.")
     if speed != "default":
         set_speed = lib.sane_epsonds_card_speed_v1
         set_speed.argtypes = [ctypes.c_void_p, ctypes.c_int]
         set_speed.restype = ctypes.c_int
         if speed not in SPEEDS or set_speed(handle, SPEEDS[speed]):
             raise RuntimeError("This scanner does not advertise the selected feed speed. No feed started.")
-    return {"backend": "epsonds-card-v1", "mode": mode, "overscan_advertised": bool(supported),
-            "overscan_requested": overscan, "speed": speed, "settings": settings, "pages": [None, None]}
+    formats = _formats(lib, handle)
+    if options:
+        if settings.get("resolution") not in (300, 600):
+            raise RuntimeError("Could not verify the requested resolution. No feed started.")
+        apply_options = getattr(lib, "sane_epsonds_card_options_v1", None)
+        if not formats or apply_options is None:
+            raise RuntimeError("Rebuild the FF-680W driver for capture options. No feed started.")
+        if options.detail and (not formats["jpeg_range"] or formats["jpeg_range"][1] < 100):
+            raise RuntimeError("This scanner did not advertise JPEG quality 100. No feed started.")
+        if options.double_feed != "default" and options.double_feed not in formats["double_feed"]:
+            raise RuntimeError("This scanner did not advertise that double-feed sensitivity. No feed started.")
+        apply_options.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        apply_options.restype = ctypes.c_int
+        if apply_options(handle, options.detail, DOUBLE_FEED[options.double_feed]):
+            raise RuntimeError("The capture options are unavailable for this transfer format. No feed started.")
+    return {"backend": "epsonds-card-v1", "mode": mode, "advertised_modes": _modes(supported),
+            **formats, **options.fields(),
+            "overscan_advertised": bool(supported & OVSN),  # The original OVSN flag for earlier clients.
+            "overscan_requested": bool(requested), "speed": speed, "settings": settings, "pages": []}
 
 
-def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int) -> Image.Image:
-    """Use the device's page-end dimensions. Never fill in missing lines."""
+def record_window(lib, handle, report: dict, started: bool) -> None:
+    """Read the result cached by the backend before TRDT. Never issue another scanner command."""
+    window = getattr(lib, "sane_epsonds_card_window_v1", None)
+    if window is None:  # An older backend can still run the native control pass.
+        return
+    window.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    window.restype = ctypes.c_int
+    area = (ctypes.c_int * 4)()
+    result = window(handle, area)
+    if result == -1:
+        raise RuntimeError("sane_start: The Epson did not accept the scan settings. No feed started.")
+    if result == -2:
+        if report.get("capture_options"):
+            raise RuntimeError("sane_start: The Epson did not confirm the feed, area, color, dpi or image format "
+                               "and quality. No feed started.")
+        raise RuntimeError("sane_start: The Epson did not confirm the feeder mode and scan area. "
+                           "No feed started. Check the scanner or choose Card native.")
+    if started and (report["overscan_requested"] or report.get("capture_options")):
+        if result != 1:
+            raise RuntimeError("The FF-680W did not return a verified scan area")
+        report["verified_window_px"] = list(area)
+        if report.get("capture_options"):
+            report.update(verified_dpi=report["settings"]["resolution"], verified_color_bits=24)
+
+
+@cache
+def _jpeg_tables(quality: int) -> dict:
+    """Reference luminance/chrominance tables, independent of scanned pixels."""
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buf, "JPEG", quality=quality)
+    with Image.open(buf) as ref:
+        return ref.quantization
+
+
+def textured_rows(image: Image.Image) -> bool:
+    """Reject flat padding and repeated rows, including at the join with the original page."""
+    width = image.width
+    if not width or not image.height:
+        return False
+    pixels = image.convert("L").tobytes()
+    rows = {pixels[i:i + width] for i in range(0, len(pixels), width)}
+    return len(rows) == image.height and all(max(row) - min(row) >= 4 for row in rows)
+
+
+def _backing_after_end(image: Image.Image, end: int) -> bool:
+    """Only keep a continuous strip of textured feeder backing beyond Epson's paper end.
+
+    Compare with the two side rails *before* the marker. The extra rows cannot
+    establish their own reference colour. Reject fill, a repeated strip or
+    another sheet, leaving the complete JPEG available for manual review.
+    """
+    if image.width < 50 or image.height - end <= JPEG_BLOCK_SLACK or end < image.height // 2:
+        return False
+    width = image.width
+    strip = width // 50
+    left, right = (ImageStat.Stat(image.crop((x, 0, x + strip, end))).median for x in (0, width - strip))
+    if any(abs(a - b) > 8 for a, b in zip(left, right, strict=True)):
+        return False
+    # Use the feeder cropper's 35-level contrast limit against both sides.
+    # A saturated patch may be the start of white padding, even on a light bed.
+    tail = image.crop((0, end, width, image.height))
+    extrema = tail.getextrema()
+    for rail in (left, right):
+        if min(rail) < 100 or max(rail) >= 240 or max(rail) - min(rail) > 28:
+            return False
+        if any(lo < ref - 35 or hi > ref + 35 or hi >= 250 for (lo, hi), ref in zip(extrema, rail, strict=True)):
+            return False
+    # A flat or repeated last JPEG block can have the right colour. Require
+    # variation across each row and distinct rows, including at the join.
+    return textured_rows(image.crop((0, end - 1, width, image.height)))
+
+
+def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
+            *, measurements: dict | None = None, paper_window: tuple[int, int] | None = None) -> Image.Image:
+    """Use page end unless a verified paper-end scan also returned backing within the requested window."""
     if not (0 < width <= MAX_EDGE and 0 < height <= MAX_EDGE):
         raise RuntimeError(f"Invalid FF-680W page size {width} × {height}")
     if not jpeg:
@@ -148,9 +350,19 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int) ->
     try:
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
             # Some encoders finish the last block beyond the reported page end.
-            if (image.mode != "RGB" or not width <= image.width <= min(MAX_EDGE, width + 15)
+            if (image.mode != "RGB" or not width <= image.width <= min(MAX_EDGE, width + JPEG_BLOCK_SLACK)
                     or not height <= image.height <= MAX_EDGE):
                 raise RuntimeError("FF-680W JPEG and page-end dimensions disagree")
+            if measurements is not None:
+                measurements["jpeg_lines"] = image.height
+                # JPEG has no quality field. Record exact table matches only, never
+                # infer quality from file size or from what the driver requested.
+                measurements["jpeg_table_match"] = next(
+                    (q for q in (90, 100) if image.quantization == _jpeg_tables(q)), None)
+                measurements["jpeg_sampling"] = {0: "4:4:4", 1: "4:2:2", 2: "4:2:0"}.get(
+                    JpegImagePlugin.get_sampling(image))
+            if image.size == paper_window and image.width == width and _backing_after_end(image, height):
+                height = image.height
             return image.crop((0, 0, width, height))
     except (OSError, Image.DecompressionBombError) as error:
         raise RuntimeError("Unreadable FF-680W JPEG data") from error
@@ -158,26 +370,36 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int) ->
 
 def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: float, started: float) -> None:
     """Keep the device's side order even if chunks interleave or the back finishes first."""
-    from card_grading.sane_client import SANE_STATUS_EOF, SANE_STATUS_GOOD, _strstatus
+    from card_grading.sane_client import SANE_STATUS_EOF, SANE_STATUS_GOOD, SANE_STATUS_JAMMED, _strstatus
 
     buffers = [bytearray(), bytearray()]
     first = [None, None]
     padding = [0, 0]
     pages = report["pages"]
-    while None in pages:
+    window = report.get("verified_window_px")
+    paper_window = ((window[2], window[3]) if report.get("mode") == "overscan-end" and _valid_window(window, dpi)
+                    else None)
+    offset = len(pages)
+    pages.extend([None, None])
+    deadline = time.monotonic() + 90
+    while None in pages[offset:]:
         block = _Chunk()
         rc = lib.sane_epsonds_card_read_v1(handle, ctypes.byref(block))
         now = time.monotonic()
+        if rc == SANE_STATUS_JAMMED:
+            raise RuntimeError(f"FF-680W image transfer failed at pair {offset // 2 + 1}. "
+                               "Check the feeder for a jam or double feed and separate the cards. "
+                               "Any completed pages were kept.")
         if rc not in (SANE_STATUS_GOOD, SANE_STATUS_EOF):
             raise RuntimeError(f"FF-680W image transfer failed. {_strstatus(lib, rc)}")
-        if now - started > 90:
+        if now > deadline:
             raise RuntimeError("Timed out waiting for both faces of the test card")
         if rc == SANE_STATUS_GOOD and block.size == 0 and block.dummy < 0:
             # An empty IMG reply has no pixels or row metadata. Its side flag may
             # still refer to the face that just finished while the other is pending.
             continue
         side = block.back
-        if side not in (0, 1) or pages[side] is not None:
+        if side not in (0, 1) or pages[offset + side] is not None:
             raise RuntimeError("Unexpected page in the FF-680W duplex transfer")
         if block.dummy >= 0:
             padding[side] = block.dummy
@@ -190,12 +412,15 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
             data.extend(ctypes.string_at(block.data, block.size))
         if rc != SANE_STATUS_EOF:
             continue
-        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side])
-        name = f"page_{side + 1:04d}"
+        measurements = {}
+        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side],
+                        measurements=measurements, paper_window=paper_window)
+        name = f"page_{offset + side + 1:04d}"
         if block.jpeg:
             (folder / f"{name}.jpg").write_bytes(data)
         image.save(folder / f"{name}.tif", compression="raw", dpi=(dpi, dpi))
-        pages[side] = {
+        pages[offset + side] = {
+            **measurements,
             "transfer": "JPEG" if block.jpeg else "RGB", "bytes": len(data), "width": block.width,
             "expected_lines": block.height, "received_lines": image.height,
             "start_ms": round(1000 * (started - requested), 1),

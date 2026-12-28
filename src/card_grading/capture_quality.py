@@ -8,11 +8,12 @@ import io
 import json
 import secrets
 from http import HTTPStatus
+from itertools import pairwise
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from card_grading import capture, duplicates, identity_drafts, match_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
@@ -25,6 +26,7 @@ GUIDANCE = {
     "edge": ("Check the edges", "Step back until there is space around all four edges."),
     "corner": ("A corner may be missing", "Keep all four corners visible against a plain background."),
     "pair": ("Check both sides", PAIR),
+    "miscut": ("Possible miscut", "Check both faces for adjacent artwork. Keep the full border for review."),
     "duplicate": ("Possible duplicate", "Compare the copies before adding another scan."),
     "missing": ("Missing image", "Retake this side or add it later in Scan repair."),
 }
@@ -50,9 +52,10 @@ def decode_image(encoded: object, label: str) -> bytes:
         raise ApiError(f"{label}: invalid base64 image data") from error
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            normalized = ImageOps.exif_transpose(img).convert("RGB")
             dpi = scans.stated_dpi(img)
-            return jpeg(normalized, dpi=(dpi, dpi) if dpi else None)
+            img.load()
+            capture.turn_as_held(img)
+            return jpeg(img.convert("RGB"), dpi=(dpi, dpi) if dpi else None)
     except Image.DecompressionBombError as error:
         raise ApiError(f"The {label} is too large to open. Choose a smaller image.") from error
     except (OSError, ValueError) as error:
@@ -67,12 +70,39 @@ def jpeg(image: Image.Image, *, dpi=None) -> bytes:
 
 def photo(encoded, label: str) -> tuple[Image.Image, str]:
     with Image.open(io.BytesIO(decode_image(encoded, label))) as image:
-        return capture.isolate_card(image, portrait=False)
+        return capture.isolate_photo(image)[:2]
+
+
+def _around(grey: np.ndarray, patch: np.ndarray, share: int, start: int = 0) -> list[float]:
+    """The brightness going outwards from a white area, in rings of a hundredth of the card.
+    This share of each ring is darker, in percent."""
+    away = cv2.distanceTransform(1 - patch, cv2.DIST_C, 3) - start
+    step = max(2, round(min(grey.shape) / 96))
+    rings = (grey[(away > step * i) & (away <= step * (i + 1))] for i in range(7))
+    return [float(np.percentile(ring, share)) for ring in rings if ring.size]
+
+
+def _lamp(grey: np.ndarray, bright: np.ndarray) -> bool:
+    """A large white area that no printed edge ends: the light falls evenly until the print shows again."""
+    # White lines and letters that touch the light are no part of it.
+    reach = min(grey.shape) // 64
+    square = np.ones((2 * reach + 1, 2 * reach + 1), np.uint8)
+    solid = cv2.erode(bright, square, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(solid)
+    for i, area in enumerate(stats[1:, cv2.CC_STAT_AREA], 1):
+        if area >= grey.size * 0.04:
+            # A light as wide as the card has white margins beside it. The darker third is the print.
+            rings = _around(grey, (labels == i).astype(np.uint8), 30, reach)
+            if (len(rings) > 3 and rings[0] >= 200 and rings[0] - rings[-1] >= 25
+                    and all(further <= near + 5 for near, further in pairwise(rings))):
+                return True
+    return False
 
 
 def _glare(rgb: np.ndarray) -> bool:
     """Large clipped highlights surrounded by darker print. Ignore white margins and text."""
     bright = (rgb.min(axis=2) >= 250).astype(np.uint8)
+    grey = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     h, w = bright.shape
     _, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
     for i, (x, y, width, height, area) in enumerate(stats[1:], 1):
@@ -88,9 +118,10 @@ def _glare(rgb: np.ndarray) -> bool:
         if area < 0.84 * cv2.contourArea(hull) or area < 0.70 * (length + 1) * (breadth + 1):
             continue
         ring = cv2.dilate(patch, np.ones((13, 13), np.uint8)) > patch
-        if ring.any() and np.median(rgb[ring]) < 206:
+        # Past the dark line around a white panel the card is just as bright again.
+        if ring.any() and np.median(rgb[ring]) < 206 and max(_around(grey, patch, 50)[2:6], default=0) < 225:
             return True
-    return False
+    return _lamp(grey, bright)
 
 
 def _corner(rgb: np.ndarray) -> bool:
@@ -98,7 +129,8 @@ def _corner(rgb: np.ndarray) -> bool:
     n = min(rgb.shape[:2])
     if n < 90:
         return False
-    a, b, c, d = (round(n * k) for k in (0.015, 0.04, 0.09, 0.14))
+    # The margins are read beyond the reach of a large missing piece.
+    a, b, c, d = (round(n * k) for k in (0.015, 0.04, 0.23, 0.28))
     for image in (rgb, rgb[::-1], rgb[:, ::-1], rgb[::-1, ::-1]):
         tip, x, y = image[a:b, a:b], image[a:b, c:d], image[c:d, a:b]
         border = np.concatenate((x.reshape(-1, 3), y.reshape(-1, 3)))
@@ -211,7 +243,7 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
         for flag in flags:
             if feeder and flag["code"] in ("edge", "corner", "blur"):
                 flag["advice"] = ("Clean the scanner glass and feed this card flat." if flag["code"] == "blur"
-                                  else "Check the guides and feed the opposite long edge first.")
+                                  else "Check the guides and feed the opposite edge first.")
         issues.extend(flags)
     a, b = (duplicates.fingerprint(images[s]) if images.get(s) else "" for s in SIDES)
     distance, match = nearest(a, known)
@@ -266,14 +298,14 @@ def check(app, options: dict) -> dict:
         for side in SIDES:
             if side == "front" or card.get(side):
                 images[side], notes[side] = photo(card.get(side), f"card {number} {side}")
-        if pairing == "alternating" and not cards[-1].get("back"):
+        if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
                              expected=options.get("rescan_target") or "", number=number)
         results.append({"index": number, "issues": flags})
     start = 0 if pairing == "split_odd" else None
     if scores:
-        start = capture._mispaired_from([b - a if b is not None and a is not None else None for a, b in scores], scores)
+        start = capture._mispaired_from(scores, odd=not cards[-1].get("back"))
     if start is not None:
         for result in results[start:]:
             if not any(w["code"] == "pair" for w in result["issues"]):
@@ -298,16 +330,19 @@ def load_review(app, job, options):
                 if page is None:
                     if not options.get("single_sided"):
                         images[side] = None
-                elif page[0] is None:
+                elif page.path is None:
                     images[side] = None
                 else:
-                    with Image.open(page[0]) as image:
+                    with Image.open(page.path) as image:
                         images[side] = image.convert("RGB")
-                    notes[side] = page[1]
+                    notes[side] = page.note
             issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
             if mispaired is not None and i - 1 >= mispaired:
                 issues.append(issue("pair", advice="A page may be missing. Check the order of this load."))
+            if (job.kind != "upload" and not any(w["code"] == "pair" for w in issues)
+                    and capture.possible_miscut(pages)):
+                issues.append(issue("miscut"))
             if issues:
                 flagged[i] = issues
         if not flagged or job.kind == "upload":

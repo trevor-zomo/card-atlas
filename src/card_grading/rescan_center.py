@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
 from http import HTTPStatus
 from pathlib import Path
@@ -16,9 +17,12 @@ from card_grading import (
     identify,
     match_evidence,
     measurement_review,
+    miscut,
+    prices,
 )
-from card_grading.app_cards import borders_apart, cards_of, remeasure_groups
+from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
+from card_grading.storage import COLUMNS as STORAGE_COLUMNS
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
 NO_ORIGINAL = "No original found. Check the identity or keep separately."
@@ -97,12 +101,34 @@ def _candidates(row: dict, originals: dict[str, list[dict]]) -> list[str]:
     return result
 
 
-def _link(row: dict, target: str) -> None:
-    row.update(same_as=target, duplicate=duplicates.RESCAN, second_look="",
+def _link(row: dict, first: dict) -> None:
+    """The two scans show one piece of cardboard: what was decided on the later one goes on with the card.
+
+    It returns when the link ends (see ``duplicates.take_back``).
+    """
+    row.update(same_as=first["card_id"], duplicate=duplicates.RESCAN, second_look="",
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
+    moved = []
+    for fields in (("own_grade",), ("value",), ("rarity",), ("category",), ("triage",), ("kept_apart",),
+                   STORAGE_COLUMNS):
+        if any(row.get(field) for field in fields) and not any(first.get(field) for field in fields):
+            moved.append({field: row.get(field) or "" for field in fields})
+            first.update(moved[-1])
+            row.update(dict.fromkeys(fields, ""))
+    row[duplicates.MOVED_COLUMN] = json.dumps([first["card_id"], moved]) if moved else ""
 
 
 def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:
+    # An opposite-edge pass may be the first view of adjacent artwork. Only
+    # a linked physical copy can inherit that evidence, never a matching code.
+    groups = same_card(rows)
+    for cid in ids:
+        scans = groups.get(cid, ())
+        if any(miscut.held(row) for row in scans):
+            status = (miscut.MARKED if any(row.get("miscut") == miscut.MARKED for row in scans)
+                      else miscut.REVIEW)
+            for row in scans:
+                prices.set_cut(row, status, app.library)
     _, result = measurement_review.measure(app, rows, ids, "Combined scans", preview=False, linked=(columns, rows))
     return result
 
@@ -139,7 +165,7 @@ def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
             row["rescan_suggestion"] = target
             duplicates.hold(row, "Compare the scans and choose the original physical card.")
         else:
-            _link(row, target)
+            _link(row, other)
             joined.add(cid)
     return joined
 
@@ -178,7 +204,7 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
             elif _different_names(row, originals[code][0]) or any(_uncertain(r) for r in (row, originals[code][0])):
                 reason = (row.get("identify_note") or "Check the scan and its identity before combining measurements.")
             else:
-                _link(row, candidates[0])
+                _link(row, originals[code][0])
                 joined.add(cid)
                 continue
             if cid in guesses:
@@ -235,7 +261,9 @@ def resolve(app, options: dict) -> dict:
         earlier = next(r for r in rows if r["card_id"] == target)
         if options.get("target_stamp") != earlier.get("scanned_at", ""):
             raise ApiError("The original changed. Compare the scans again.", HTTPStatus.CONFLICT)
-        _link(row, target)
+        row["second_look"] = ""
+        duplicates.take_back(rows)   # what moved with a link that came into question goes along with this one
+        _link(row, earlier)
         row["rescan_suggestion"] = ""
         result = commit_links(app, columns, rows, {cid})
         return {"card_id": target, "linked": True, "run_id": result["id"], "activity_id": result["activity_id"]}
@@ -297,10 +325,14 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
                                  "reason": reason, "candidates": candidates, "facts": match_evidence.facts(row)})
             continue
+        if view.get("grading_status"):   # it is at PSA, or back in a holder that no scanner takes
+            continue
         review = view["grade_review"]
         record = records.get(cid, {})
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
+        if miscut.held(row):
+            continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),
                         requested=True)

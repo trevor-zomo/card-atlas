@@ -74,9 +74,13 @@ def _progress(app, rows, session, plan, places=None):
                 current["clue"] = clue
         if step["kind"] == "pair" and scan["warning"]:
             current["reason"] = scan["warning"]
-    # Include the library, pass revision and displayed evidence. A stale Skip must
+    # Include the library, the pass and the evidence of its cards. A stale Skip must
     # never act on a new copy, a different problem or a later pass with the same IDs.
-    revision = [dashboard.source(library)["key"], session, current, [(key, plan[key]) for key in remaining]]
+    # What the set lists say of a card (its clue, its place in a pass that has not begun)
+    # comes in after the cards do, and is no change of them.
+    shown = session and current and [current["card_id"], current["kind"], current["scan"]["version"]]
+    revision = [dashboard.source(library)["key"], session, shown,
+                sorted((key, plan[key][0]["kind"], plan[key][1]) for key in remaining)]
     return {"active": bool(session), "total": len(order), "remaining": len(ready),
             "skipped": len(remaining) - len(ready), "added": len(plan) - len(remaining),
             "counts": {kind: counts[kind] for kind in ("pair", "identity", "rescan")},
@@ -89,8 +93,8 @@ def view(app, rows, identities, checks, records, places):
 
 
 def _snapshot(app, rows):
-    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide)
-    plan = _plan(rows, identities, repairs.queue(rows, identities), measurement_review.queue_records(app.library))
+    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand)
+    plan = _plan(rows, identities, repairs.queue(rows, identities), measurement_review.requests(app.library, rows))
     session = _load(app.library)
     return session, plan, _progress(app, rows, session, plan)
 

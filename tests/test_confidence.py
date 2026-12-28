@@ -3,9 +3,9 @@
 import json
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from card_grading import app_cards, capture, centering, condition, confidence, grader, prices
+from card_grading import app, app_cards, capture, centering, condition, confidence, grader, prices
 
 
 def measured(**changes):
@@ -124,6 +124,145 @@ def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
     assert not row["feed_edge_ceilings"] and not row["back_corners_seen"]
 
 
+def drawn(folder, name, scale=1, box=(0, 0, 778, 1078), *, worn=False, turn=0, dpi=None):
+    """A scan of a card with its picture a little off centre and a print that tells top from bottom."""
+    scan = Image.new("RGB", (778 * scale, 1078 * scale), (198, 207, 215))
+    draw = ImageDraw.Draw(scan)
+    for colour, *place in (((245, 245, 238), 14, 14, 764, 1064), ((150, 40, 40), 48, 58, 716, 1020),
+                           ((245, 198, 16), 130, 150, 330, 480), ((22, 11, 82), 420, 640, 640, 900)):
+        draw.rectangle([n * scale - (i > 1) for i, n in enumerate(place)], fill=colour)
+    if worn:
+        draw.polygon([(14 * scale, 14 * scale), (19 * scale, 14 * scale), (14 * scale, 19 * scale)], (198, 207, 215))
+        draw.polygon([(763 * scale, 14 * scale), (756 * scale, 14 * scale), (763 * scale, 21 * scale)], (198, 207, 215))
+    scan = scan.crop([n * scale for n in box]).rotate(turn, expand=True)
+    scan.save(folder / name, **({"dpi": (dpi, dpi)} if dpi else {}))
+    return {"front_file": name, "back_file": name}
+
+
+@pytest.mark.parametrize("turn", [90, 180, 270])
+def test_a_second_look_is_measured_the_same_way_up_as_the_first(tmp_path, turn):
+    """It goes in with the other long edge first, so its left border lies where the first scan has the right one."""
+    first = measured(**drawn(tmp_path, "first.png", worn=True), dpi="300")
+    again = measured(**drawn(tmp_path, "again.png", worn=True, turn=turn), dpi="300", card_id="two",
+                     duplicate="rescan", same_as="one")
+    alone = app_cards.measured_row(tmp_path, first)
+    assert alone["centering_left_right"] == "41/59"
+    assert "front top-right corner worn back 0.52 mm" in alone["condition_note"]
+    together = app_cards.measured_row(tmp_path, first, (again,))
+    assert together.pop("condition_note").endswith("seen in 2 scans") and alone.pop("condition_note")
+    assert together == alone
+    # ... as the card lies in its first scan, also when the catalogue holds the other one before it
+    rows = [again, first]
+    app_cards.measure_centering(tmp_path, rows, rows)
+    assert [row["centering_left_right"] for row in rows] == ["41/59"] * 2
+    # and two scans of one card have the same borders, whichever way they lie
+    assert app_cards.borders_apart(tmp_path, first, again) < .05
+
+
+def test_a_ten_takes_every_front_corner_from_a_fine_scan(tmp_path):
+    first = measured(**drawn(tmp_path, "first.png", box=(14, 0, 778, 1078)), dpi="300", note=capture.NOTE_CUT_OFF)
+    again = measured(**drawn(tmp_path, "again.png", 2, (0, 0, 764, 1078)), dpi="600", note=capture.NOTE_CUT_OFF,
+                     card_id="two", duplicate="rescan", same_as="one")
+    row = first | app_cards.measured_row(tmp_path, first, (again,))
+    assert (row["corners_seen"], row["back_corners_seen"], prices.scan_grade(row)) == ("4", "4", 9)
+    assert row["condition_note"].startswith("nothing found at the front top-right corner and the front bottom-right ")
+    assert "limited image resolution" in app_cards.card_view(row)["grade_review"]["limiter"]
+    assert confidence.review(row, 600, {})["edge_status"] != "pending"
+    # the card stays on the list of those to look at more closely
+    row.update(price_ungraded="5", price_psa9="400")
+    settings = {"fee": 25, "min_gain": 20}
+    assert app_cards.closer_look(row, settings, 600) == "2 of 4 front corners seen at 500 dpi or more"
+    # ... until a fine scan has shown the other two as well
+    last = measured(**drawn(tmp_path, "last.png", 2, (14, 0, 778, 1078)), dpi="600", note=capture.NOTE_CUT_OFF,
+                    card_id="three", duplicate="rescan", same_as="one")
+    row.update(app_cards.measured_row(tmp_path, first, (again, last)))
+    assert prices.scan_grade(row) == 10 and app_cards.closer_look(row, settings, 600) == ""
+
+
+def test_a_picture_that_states_no_resolution_is_measured_by_the_card_it_shows(tmp_path):
+    """At a made-up 300 dpi the wear on a phone picture came out two to four times too large."""
+    known = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "scan.png", 2, worn=True), dpi="600"))
+    for scale in (1, 2, 4):
+        row = measured(**drawn(tmp_path, f"photo{scale}.png", scale, worn=True), dpi="", capture_source="photo")
+        found = app_cards.measured_row(tmp_path, row)
+        assert prices.scan_grade(found) == prices.scan_grade(known)
+        assert float(found["corner_wear"]) == pytest.approx(float(known["corner_wear"]), abs=.03)
+    assert app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "stated.png", 2, worn=True, dpi=600), dpi="")
+                                  ) == known
+    # ... each of its two pictures by itself: the back was taken from closer by
+    row = measured(front_file="photo2.png", back_file="photo4.png", dpi="", capture_source="photo")
+    found = app_cards.measured_row(tmp_path, row)
+    assert found["back_corners_seen"] == "4"
+    assert float(found["corner_wear"]) == pytest.approx(float(known["corner_wear"]), abs=.03)
+    # how fine the picture is stays unknown, so it cannot tell a 10 from a 9
+    clean = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "clean.png", 4), dpi=""))
+    assert (clean["corners_seen"], prices.scan_grade(clean)) == ("4", 9)
+    assert clean["condition_note"].startswith("nothing found at a resolution that is not known")
+    with Image.open(tmp_path / "clean.png") as image:
+        assert app_cards.card_dpi({}, image) == (4312 / 3.5, False)
+        assert app_cards.card_dpi({"brand": "Topps Mini"}, image) == (4312 / 3.125, False)
+        # a scan of the other side is a better ruler: cards of other sizes are not 3.5 inches long
+        for length, dpi in ((1125, 300), (2250, 600)):
+            other = Image.new("RGB", (length * 2 // 3, length))
+            assert app_cards.card_dpi({}, image, other) == (4312 / 3.5, False)
+            other.info["dpi"] = (dpi, dpi)
+            assert app_cards.card_dpi({}, image, other) == (4312 / 3.75, False)
+            assert app_cards.card_dpi({}, other, image) == (dpi, True)
+
+
+@pytest.mark.parametrize("front, back, dpi", [
+    ((1, 300), (3, None), ""), ((1, 300), (3, None), "300"), ((3, None), (1, 300), ""), ((2, 600), (1, 300), "")])
+def test_a_photo_beside_a_scan_is_measured_at_its_own_scale(tmp_path, front, back, dpi):
+    """The limit of a card does not change when one of its sides is taken again with a phone."""
+    scans = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "scan.png", 1, worn=True, dpi=300), dpi="300"))
+    files = {f"{side}_file": drawn(tmp_path, f"{side}.png", scale, worn=True, dpi=stated)["front_file"]
+             for side, (scale, stated) in (("front", front), ("back", back))}
+    # (the catalogue may still have the resolution of the scan for both, from an upload of long ago)
+    found = app_cards.measured_row(tmp_path, measured(**files, dpi=dpi, capture_source="photo"))
+    assert prices.scan_grade(found) == prices.scan_grade(scans)
+    assert float(found["corner_wear"]) == pytest.approx(float(scans["corner_wear"]), abs=.03)
+    assert (found["corners_seen"], found["back_corners_seen"]) == ("4", "4")
+
+
+def inspected(library, row, side):
+    app.write_catalogue(library, list(row), [row])
+    app.save_settings(library, {"auto": False, "notify": False})
+    return app.CardApp(library).inspect_boundary(row["card_id"], side, with_defects=True)
+
+
+@pytest.mark.parametrize("front, back", [((2, None), (3, None)), ((3, None), (2, None)), ((1, 300), (3, None))])
+def test_the_inspector_shows_the_limit_that_is_saved_of_two_pictures_of_different_sizes(tmp_path, front, back):
+    (tmp_path / "images").mkdir()
+    files = {f"{side}_file": drawn(tmp_path, f"images/{side}.png", scale, worn=True, dpi=stated)["front_file"]
+             for side, (scale, stated) in (("front", front), ("back", back))}
+    row = measured(**files, dpi="", capture_source="photo", status="ok", batch="box01", position="1")
+    app_cards.measure_centering(tmp_path, [row])
+    for side in ("front", "back"):
+        assert str(inspected(tmp_path, row, side)["defects"]["ceiling"]) == row["scan_grade"]
+
+
+def test_the_inspector_measures_the_limit_of_a_photo_at_the_scale_of_the_scan_beside_it(tmp_path):
+    """The tip is 0.41 mm short at the scale of the front, a 6, and 0.40 mm on the photo as it is, a 7."""
+    (tmp_path / "images").mkdir()
+    front = drawn(tmp_path, "images/front.png", dpi=300)["front_file"]
+    back = drawn(tmp_path, "images/back.png", 3)["back_file"]
+    with Image.open(tmp_path / back) as photo:
+        ImageDraw.Draw(photo).polygon([(2289, 42), (2272.5, 42), (2289, 58.5)], (198, 207, 215))
+        photo.save(tmp_path / back)
+    row = measured(front_file=front, back_file=back, dpi="", capture_source="photo", status="ok", batch="box01",
+                   position="1")
+    app_cards.measure_centering(tmp_path, [row])
+    for side in ("front", "back"):
+        found = inspected(tmp_path, row, side)
+        report = found["defects"]
+        assert str(report["ceiling"]) == row["scan_grade"] == "6"
+        assert report["limiters"] == [{"side": "back", "metric": "wear", "location": "top-right"}]
+    # what is marked on the photo is measured on the photo
+    assert (found["width"], found["height"]) == (2334, 3234) and found["corners"]["tr"]["wear_mm"] < .4
+    assert report["corners"]["tr"]["without_wear"] == 9
+    assert [entry["region"] for entry in report["evidence"]["review"]] == ["tr"]
+
+
 @pytest.mark.parametrize(("worst", "shape", "limits", "binding"), [
     ("76", "8", [6, 8], [True, False]),
     ("70", "8", [8, 8], [True, True]),
@@ -163,6 +302,18 @@ def test_why_explains_each_source_and_evidence_independently():
     assert "you already have" in review(feed_edge_ceilings="")["explanation"]["outlook"]
     assert "limit stays at 6" in review(centering_worst="76", corners_seen="2")["explanation"]["outlook"]
     assert "unlikely" in review()["explanation"]["outlook"]
+
+
+@pytest.mark.parametrize(("face", "name", "code"), [
+    ("front", "top-left", "tl"), ("front", "bottom-right", "br"),
+    ("back", "top-right", "tr"), ("back", "bottom-left", "bl"),
+])
+def test_grade_links_the_recorded_corner_not_a_second_or_unknown_finding(face, name, code):
+    note = f"{face} {name} corner worn back 0.17 mm; back top-left corner discoloured"
+    factor = review(condition_note=note)["explanation"]["factors"][1]
+    assert (factor["side"], factor["corner"]) == (face, code)
+    assert "corner" not in review(condition_note="back unknown corner discoloured")["explanation"]["factors"][1]
+    assert "corner" not in review(condition_grade="10", condition_note=note)["explanation"]["factors"][1]
 
 
 def test_incomplete_corner_limit_opens_the_face_that_needs_inspection():

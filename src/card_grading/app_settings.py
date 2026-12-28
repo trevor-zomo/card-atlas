@@ -65,11 +65,15 @@ def _app_attr(name: str, default):
 
 
 class ApiError(Exception):
-    """A request that cannot be carried out; the message is shown in the app."""
+    """A request that cannot be carried out; the message is shown in the app.
 
-    def __init__(self, message: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST):
+    ``card`` is the card as it stands: the page tells from it whether a change that was refused still holds.
+    """
+
+    def __init__(self, message: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST, card: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.card = card
 
 
 def _safe_card_id(card_id: str) -> str:
@@ -217,19 +221,21 @@ class LibraryLock:
 
 def list_failed_scans(library: Path) -> list[dict]:
     """Saved scan folders under ``<library>/failed_scans`` that can be re-imported."""
-    root = library / capture.FAILED_SCANS_DIR
-    if not root.is_dir():
-        return []
     found = []
-    for path in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not path.is_dir():
+    for path in library.glob(f"{capture.FAILED_SCANS_DIR}/*"):
+        try:
+            if not capture.is_saved_scan(path):
+                continue
+            pages = [p for p in path.iterdir() if p.is_file() and p.suffix.lower() in scans.SCAN_SUFFIXES]
+            changed = path.stat().st_mtime
+        except (FileNotFoundError, NotADirectoryError):   # removed just now, or a page by itself
             continue
-        pages = [p for p in path.iterdir() if p.is_file() and p.suffix.lower() in scans.SCAN_SUFFIXES]
         if pages:
             meta = capture._load_failed_meta(library, path)
             default_batch = capture.failed_batch(path.name)
-            found.append({"name": path.name, "pages": len(pages), "batch": default_batch, "dpi": meta.get("dpi")})
-    return found
+            found.append((changed, {"name": path.name, "pages": len(pages), "batch": default_batch,
+                                    "dpi": meta.get("dpi")}))
+    return [scan for _, scan in sorted(found, key=lambda entry: entry[0], reverse=True)]
 
 
 def known_uploads(library: Path) -> list[dict]:
@@ -293,6 +299,13 @@ class Job:
         # a job that looks at this now and then can be stopped; ``stoppable`` says that it does
         self.stop = threading.Event()
         self.stoppable = False
+
+    def interrupt(self) -> None:
+        """Have the job end as soon as it can, with the program that it waits for."""
+        self.stop.set()
+        process = self.process   # (which is over any moment)
+        if process is not None:
+            process.terminate()
 
     def say(self, line: str) -> None:
         self.log.append(line)

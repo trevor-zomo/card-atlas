@@ -8,7 +8,9 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 
 - [Try One Card in a Browser](#try-one-card-in-a-browser)
 - [How the Two-Lane Pipeline Works](#how-the-two-lane-pipeline-works)
-- [Web App Views & Card Drawer](#web-app-views--card-drawer)
+- [Web App Views & Grading Desk](#web-app-views--grading-desk)
+  - [Check a duplex batch](#check-a-duplex-batch)
+  - [Inspect and grade a card](#inspect-and-grade-a-card)
 - [Continuing Where You Left Off](#continuing-where-you-left-off)
   - [Finish a Stack (Import Summary)](#finish-a-stack-import-summary)
   - [Quick Review](#quick-review)
@@ -28,7 +30,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
    ```
 2. Keep the default box name **`box01`** or enter your own (for example, `1981-Fleer`). Box names must start with a letter or digit and may contain letters, digits, single dots, dashes, and underscores.
 3. Select **Photos** and choose a JPG or PNG of the card's front with all four edges and corners visible. Choose **Add back** to attach the reverse side. Each selected photo starts a separate card unless you enable **Pair fronts and backs**. Check the preview before saving.
-4. Select **Add 1 card**, then **View card**. Inspect the scans and magnify a corner. Use **Add details** to enter player, year, maker, and card number by hand (**Edit** opens the same fields on an already-identified card). Changes save automatically when you leave each field.
+4. Select **Add 1 card**, then **Review import**. Select the card's picture to open it, inspect the scans and magnify a corner. Use **Add details** to enter player, year, maker, and card number by hand (**Edit** opens the same fields on an already-identified card). Changes save automatically when you leave each field.
 5. Find the card again in **Cards**. Use `#58` for an exact card number match, or combine queries like `Ryan #58`.
 
 > [!NOTE]
@@ -54,41 +56,58 @@ If a model server is unreachable, unread/ungraded cards remain queued and retry 
 
 ---
 
-## Web App Views & Card Drawer
+## Web App Views & Grading Desk
 
 The interface is organized around five primary views:
 
 | View | Purpose |
 | --- | --- |
-| **Home** | Collection value total (rescans count once), priced card count, separate activity strip for imports vs. analysis, and **Continue reviewing** resume point. |
+| **Home** | Resume a review or rescan, flip the featured card, check the latest import and find physical copies. Totals count each physical card once and show how many have prices. |
 | **Add cards** | Intake via **Photos**, **Scanner**, or **Folder** using the active box name. Also hosts **Scanner settings**, calibration, **Automatically identify and grade cards** toggle, and quick strips for **Recently added**, **Set aside**, **Closer look**, and failed scans ready to retry. |
-| **Cards** | Search by text or exact `#number`, filter by box/set/grade/condition/confidence/PSA status, sort, bulk-select for moves or deletion, and access the PSA submission queue CSV export. (On small screens, open **Filters**.) |
+| **Cards** | Switch between **Fronts**, **Backs** and **Table**. Search by text or exact `#number`, filter by box, set, grade, condition, confidence or PSA status, select cards for bulk actions and export the PSA submission queue. |
 | **Sets** | Search by year or maker; sort by owned count, completion %, value, or year. Jump to **Cards**, **Duplicates**, **Check numbers** (entries outside the checklist), or **Missing** (filterable by player or exact number like `#58A`, with filtered copy/export). |
 | **Tools** | **Label & score** controls (**Measure**, **Read**, **Price**, **AI grade**), model server settings, Measurement history, Quick Review, Guided cleanup, Scan repair, Rescan Center, Grading center, and library settings. |
 
+### Check a duplex batch
+
+1. Open **Cards**, choose the box and sort by **Scan order**. On a phone, open **Filters** to see those controls.
+2. Switch between **Fronts** and **Backs**. Each card keeps its place, and your filters and selections stay active. Open a back and use **Next** to walk through the stack.
+3. If a back is missing, choose **No back** above the gallery or **No back scan** in the filter menu. Switch to **Fronts** with that filter still on to find the physical cards that need another scan.
+
+Changing views leaves the image files and pairings untouched. If a back belongs to a different player, compare both cards with the originals before using [Scan Repair](#scan-repair).
+
 ### Intake & Scoped Tool Notes
 
-- **Folder import** expects a path accessible on the computer hosting the library. Choose **Fronts only** for single-sided scans, or pair `card.jpg` with `card_b.jpg` for FastFoto exports; otherwise files pair in filename order.
+- **Folder import** expects a path accessible on the computer hosting the library. Choose **Fronts only** for single-sided scans. `card.jpg` pairs with `card_b.jpg` (FastFoto exports) and `front1.jpg` with `back1.jpg`; otherwise files pair in filename order (`Scan.jpeg` before `Scan 1.jpeg`). A side whose other side is missing becomes a card of its own, to be looked at. Save HEIC and WebP pictures as JPEG first, in the same folder if you like: a folder that holds one without its JPEG adds nothing, because the pairs after a skipped file would be wrong.
+- When a page is missing from a folder that pairs in filename order, the cards from there on are marked for review. Two missing pages look much like a pile that was turned over and cannot always be told from it, so compare the number of files with the number of cards.
 - Turning off **Automatically identify and grade cards** still measures new scans while pausing automatic reading, pricing, and AI grading.
 - In **Tools → Label & score**, select a specific box before running **Run all steps**, a measurement preview, or a price lookup. **Look up prices** preserves hand-entered values; **Replace hand-entered prices too** asks for confirmation of the scope (**All boxes** applies to the entire library).
 
-### The Card Drawer
+### Inspect and grade a card
 
-Clicking any card opens its detail drawer:
+Open a card from **Cards** to start on the face you picked. To work through a stack, filter and sort the gallery, then choose **Review** with the remaining count. The stack keeps that order and skips cards with a decision. Close and start again to resume. Once every card in the current view has a decision, **Review again** opens the whole selection.
 
-- **Scans & Controls:** Click either face for full resolution; rotate 90°/180°, swap front and back, re-measure, or delete.
-- **Overlays:** **Centring** draws measured front borders; **Boundaries** opens the physical-edge inspector (see [Inspection & Diagnostics](inspection-and-diagnostics.md)).
-- **Assessment & Value:** **Triage** (*Evaluate*, *PSA Submit*, *Pass*), four magnified corners with front corner visibility count, centring balance against PSA limits, **Value & Profit Ladder**, notices (*Set aside*, scan findings, OCR/VLM reading, grading worth, *Closer look*, price notes), and editable details/prices (correcting an identity immediately looks up local prices in `prices.db`).
+1. **Check the scans.** Use **Front**, **Back** or **Both**. Click any image for full resolution. In **Both**, the selected face determines which corners and rotation controls you see. A missing back shows the front without changing the preferred face for the next card. If the faces may belong to different cards, [check the pair](#scan-repair) before comparing grades and prices.
+2. **Read the result.** **Review** shows the AI estimate, the highest grade supported by the scan, and the raw value when available. Select **Why?** to see the confidence and evidence, with the limiting factors first. When a named corner sets the limit, select the explanation to open the correct face and magnify that tip. Turn guides off to check the actual paper.
+3. **Check what the scanner saw.** Select **Outline** to trace detected edges, or **Inspect** for centering, findings and the [physical-edge inspector](inspection-and-diagnostics.md). A feed-edge label means that tip was excluded from measurement. Check both faces and the physical card before treating missing print as damage or a miscut. Centering pauses during cut review.
+4. **Compare passes.** The count for this image can differ from the saved result. For example, opposite feeds can each measure two tips and together cover all four. Use **Compare rescans** beside the corners to see separate readings for each scan. On small screens the button reads **Compare**. Select a corner row to enlarge both views together. Use **Turn right image** if the second scan needs a half turn. This changes only the comparison.
+5. **Check the cost.** Open **Prices** for the fee, break-even price and price by grade. **Set my grade** lets you try your judgment in place of the AI estimate. Clear your grade to use the estimate again. The scan limit alone never selects a sale price.
+6. **Make a decision.** **Evaluate** marks a card for another look, **PSA queue** adds it to your shortlist, and **Pass** records a decision to skip grading. **Clear** removes the decision. **Auto-next** starts on for a new review and off for ordinary browsing. Your selection is remembered. In a review it advances to the next undecided card after a successful save, returning to any you skipped. A failed save keeps the card open. Arrows browse the original order and the strip on wide screens lets you jump back. With Auto-next off, use **Next** beside the remaining count to find the next undecided card. **Done** closes a completed stack.
 
-#### Card Drawer Keyboard Shortcuts
+Use **Adjust** to rotate or swap faces. **Edit** opens the identity and price fields. **Details** also contains comparison, rescan, history, repair and storage actions when available.
+
+#### Grading Desk Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
 | `1` – `9` | Set **My own grade** to 1–9 |
 | `0` | Set **My own grade** to 10 |
 | `←` / `→` | Step to previous / next card |
-| `B` | Toggle **Boundaries** inspector |
-| `F` | Switch between front and back faces (in Boundaries) |
+| `F` | Switch the selected face |
+| `C` | Toggle the front **Centering** overlay |
+| `B` | Toggle the physical **Outline** |
+| `E` / `S` / `P` | Toggle **Evaluate**, **PSA queue**, or **Pass** |
+| `Esc` | Leave the active field or close the current view |
 
 ---
 
@@ -96,7 +115,7 @@ Clicking any card opens its detail drawer:
 
 Open **Home** in a browser or **Discover** on Mac, iPhone, or iPad. Check the library label and host shown above the next card—the local engine displays **Mac** and the Docker setup displays **NAS** (customize with `CARD_LIBRARY_LABEL`).
 
-- Choose **Continue reviewing** to resume a paused check or jump to the highest-priority item.
+- Use **Show back** and **Show front** to inspect the featured card when both scans are available. Choose **Continue reviewing** to resume a paused check or jump to the highest-priority item. An active rescan takes priority with **Resume rescan**.
 - The **Review inbox** counts each physical copy once. Scan conflicts take priority over identity suggestions; once resolved, the same copy can reappear for a subsequent decision.
 - Use **See list** to work within one category, **Review later** to defer a card, and **Pause** to sync your current place (including active group or import) across devices connected to the same library.
 - Grading opportunities are optional and tracked with their own count.
@@ -107,7 +126,7 @@ Open **Home** in a browser or **Discover** on Mac, iPhone, or iPad. Check the li
 2. Select **Continue reviewing** inside the summary to stay scoped to that import. Verify printed details on both sides before confirming suggested names, or use **Check details** to edit. For conflicting scans, compare against the physical card and use **Verify identity** or repair the scans first.
 3. For possible duplicates, compare side by side:
    - Choose **Separate copy** if you own both physical cards.
-   - Choose **Same card** and confirm the rescan if you scanned one copy twice. When several originals match, compare them and pick the exact physical copy.
+   - Choose **Same card** and confirm the rescan if you scanned one copy twice. Your own grade, value, PSA queue mark, and storage place on the later scan move to the original unless it has its own, and return when the scans are separated again. When several originals match, compare them and pick the exact physical copy.
    - The next check opens automatically; **Undo** brings back the previous comparison.
 4. Return to **Import summary** to view total cards added, current value (linked rescans add no extra copy or value), set-aside count, and remaining checks. **Review complete** means no open checks remain, even if AI grading is still finishing.
 
@@ -182,8 +201,8 @@ Open **Activity** from the dashboard or any card to inspect before/after diffs:
 - **Undo change** reverses identity decisions (and their price lookups), card edits, copy/rescan decisions, rotations, or scan repairs (an exchange restores both cards together).
 - **Deleted cards → Restore card** recovers the catalogue entry, scan images, and saved review state. On the web, **Cards → Select** (**Select shown** selects loaded cards matching active filters) supports bulk deletion with single-click **Undo**.
 - Measurement runs link to **Review measurements** for batch/individual undo controls.
-- **Multi-device conflicts:** If another device saved first, compare your draft against saved values and choose **Keep saved values** or **Apply my edits**. Undoing checks current card/scan state and requires undoing newer edits on the same cards first.
+- **Multi-device conflicts:** If another device saved first, compare your draft against saved values and choose **Keep saved values** or **Apply my edits**. Undoing checks current card/scan state and requires undoing newer edits on the same cards first. Prices that were looked up again and AI grades that arrived meanwhile are not edits.
 - **Library identity protection:** If a server address switches to a different library while a browser tab holds an unsaved draft, the tab retains its draft so you can reconnect to the original library or open the new one in a separate tab.
 
 > [!IMPORTANT]
-> **Back up the entire library folder**, including `cards.db` (which stores change history, review drafts, pull marks, grading history UUIDs, and original bytes needed for recovery). Use `card-grading-backup` rather than relying solely on `cards.csv`.
+> **Back up the entire library folder**, including `cards.db` (which stores change history, review drafts, pull marks, grading history UUIDs, and original bytes needed for recovery). Use `card-grading-backup` rather than relying solely on `cards.csv`. Two libraries whose folders have the same name need two backup folders; the tool refuses to write one over the other, or over a backup that you opened in the app and changed (unless you have brought it back as your library since).

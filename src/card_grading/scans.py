@@ -13,13 +13,36 @@ example) and leave a gap between the cards. Every card that is found is saved as
 from __future__ import annotations
 
 import argparse
+import struct
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import ExifTags, Image
 
 SCAN_SUFFIXES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
+
+# Keep the feed direction with its own crop. It follows the image if faces
+# are swapped, a rescan is paired or the original is restored.
+_FEED_EDGES = ("top", "right", "bottom", "left")
+_EDGE_COMMENTS = {edge: f"CardAtlas feed edge: {edge}".encode("ascii") for edge in _FEED_EDGES}
+
+
+def feed_edge(image: Image.Image) -> str:
+    """Only recognise the four exact markers written by the feeder cropper."""
+    return next((edge for edge, data in _EDGE_COMMENTS.items() if image.info.get("comment") == data), "")
+
+
+def mark_edge(image: Image.Image, edge: str) -> None:
+    image.info["comment"] = _EDGE_COMMENTS[edge]
+
+
+def rotated_card(image: Image.Image, clockwise: int) -> Image.Image:
+    """Rotate the card and its recorded leading edge together."""
+    turned = image.rotate(-clockwise, expand=True)
+    if edge := feed_edge(image):
+        mark_edge(turned, _FEED_EDGES[(_FEED_EDGES.index(edge) + clockwise // 90) % 4])
+    return turned
 
 # A standard card is 2.5 x 3.5 inches
 CARD_SHORT_INCHES, CARD_LONG_INCHES = 2.5, 3.5
@@ -42,6 +65,8 @@ MAX_AREA_RATIO = 1.6
 BACKGROUND_FRAME_FRACTION = 0.02
 # How different from the background (0-255) a pixel must be to count as part of a card
 MIN_CONTRAST = 25
+# Limit temporary colour arrays when several high-resolution pages are cropped at once.
+STRIP_ROWS = 256
 
 
 def card_size(short: float, long: float, dpi: float, tolerance: float, sides: int = 2) -> str | None:
@@ -64,11 +89,23 @@ def card_size(short: float, long: float, dpi: float, tolerance: float, sides: in
 
 
 def background_distance(scan: np.ndarray, background: np.ndarray) -> np.ndarray:
-    """Max channel difference without allocating a full RGB float image for a 600 dpi feeder page."""
+    """Max channel distance from a measured RGB background, one strip at a time.
+
+    A median can fall halfway between two bytes. Truncate the absolute difference,
+    just as for the final mask, rather than rounding the background colour.
+    """
+    levels = np.arange(256, dtype=np.int16)[:, None]
+    table = np.abs(levels - background).astype(np.uint8).reshape(256, 1, 3)
     distance = np.empty(scan.shape[:2], dtype=np.uint8)
-    for first in range(0, len(scan), 256):
-        block = scan[first:first + 256]
-        distance[first:first + 256] = np.abs(block.astype(np.int16) - background).max(axis=2)
+    for first in range(0, len(scan), STRIP_ROWS):
+        block = scan[first:first + STRIP_ROWS]
+        target = distance[first:first + STRIP_ROWS]
+        if block.dtype != np.uint8 or not block.size:
+            target[:] = np.abs(block.astype(np.int16) - background).max(axis=2)
+            continue
+        red, green, blue = cv2.split(cv2.LUT(block, table))
+        cv2.max(red, green, dst=red)
+        cv2.max(red, blue, dst=target)
     return distance
 
 
@@ -144,13 +181,8 @@ def _in_reading_order(rectangles: list[tuple]) -> list[tuple]:
     return [rect for row in rows for rect in sorted(row, key=lambda rect: rect[0][0])]
 
 
-def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrait: bool = True) -> np.ndarray:
-    """Straighten and extract a card. Scanner pages are turned to portrait by default.
-
-    When ``margin`` is positive, each side that does not already touch the scan boundary is
-    expanded outward by up to ``margin`` pixels (clamped to stay inside the scan) so the
-    extracted image keeps a thin strip of scanner backing around the card's edges.
-    """
+def ordered_corners(rectangle: tuple) -> np.ndarray:
+    """Clockwise in the original scan, starting at top left."""
     corners = cv2.boxPoints(rectangle)
     # Keep the four corners in cyclic clockwise order (screen coordinates: y down), starting from
     # top-left; sorting solely by sum/difference can pick the same corner twice near 45 degrees.
@@ -158,36 +190,46 @@ def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrai
     if edge1[0] * edge2[1] - edge1[1] * edge2[0] < 0:
         corners = corners[::-1]
     start = int(np.argmin(corners.sum(axis=1)))
-    top_left, top_right, bottom_right, bottom_left = np.roll(corners, -start, axis=0)
+    return np.roll(corners, -start, axis=0)
 
+
+def _with_margin(corners: np.ndarray, width: int, height: int, margin: int) -> np.ndarray:
+    """Expand the four sides in the card's axes, checking their *combined* displacement.
+
+    A side enlarged in isolation may fit, yet push its shared tip off the page
+    when the neighbouring side is enlarged too. Spend the available pixels on
+    the sides first, then the leading and trailing edges at their new endpoints.
+    """
+    result = corners.copy()
+    limit = np.array([width - 1, height - 1])
+    right, down = corners[1] - corners[0], corners[3] - corners[0]
+    for indices, vector in (([0, 3], -right), ([1, 2], right), ([0, 1], -down), ([3, 2], down)):
+        length = np.linalg.norm(vector)
+        if not length:
+            continue
+        direction = vector / length
+        edge = result[indices]
+        # A fitted tip can already lie past the first or last scanned row.
+        # Keep the side backing beside it without reaching any farther out.
+        # For a subpixel vertical displacement, extend along the same rows.
+        lower, upper = np.minimum(edge, 0), np.maximum(edge, limit)
+        for step in range(margin, 0, -1):
+            expanded = edge + direction * step
+            if (abs(direction[0]) > abs(direction[1]) and abs(direction[1] * step) <= 1
+                    and (expanded[:, 1].min() < 0 or expanded[:, 1].max() > height - 1)):
+                expanded[:, 1] = edge[:, 1]
+            if (expanded >= lower - 0.001).all() and (expanded <= upper + 0.001).all():
+                result[indices] = expanded
+                break
+    return result
+
+
+def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrait: bool = True) -> np.ndarray:
+    """Straighten a card with up to ``margin`` real pixels of backing. Turn to portrait by default."""
+    corners = ordered_corners(rectangle)
     if margin > 0:
-        scan_h, scan_w = scan.shape[:2]
-        right_vec = top_right - top_left
-        down_vec = bottom_left - top_left
-        right_len = float(np.linalg.norm(right_vec))
-        down_len = float(np.linalg.norm(down_vec))
-        if right_len > 0 and down_len > 0:
-            u = right_vec / right_len
-            v = down_vec / down_len
-
-            def _in_bounds(pts: list[np.ndarray]) -> bool:
-                return all(0 <= p[0] <= scan_w - 1 and 0 <= p[1] <= scan_h - 1 for p in pts)
-
-            def _max_step(p1: np.ndarray, p2: np.ndarray, direction: np.ndarray) -> float:
-                for step in range(margin, 0, -1):
-                    if _in_bounds([p1 + direction * step, p2 + direction * step]):
-                        return float(step)
-                return 0.0
-
-            left_pad = _max_step(top_left, bottom_left, -u)
-            right_pad = _max_step(top_right, bottom_right, u)
-            top_pad = _max_step(top_left, top_right, -v)
-            bottom_pad = _max_step(bottom_left, bottom_right, v)
-            top_left = top_left - u * left_pad - v * top_pad
-            top_right = top_right + u * right_pad - v * top_pad
-            bottom_right = bottom_right + u * right_pad + v * bottom_pad
-            bottom_left = bottom_left - u * left_pad + v * bottom_pad
-
+        corners = _with_margin(corners, scan.shape[1], scan.shape[0], margin)
+    top_left, top_right, bottom_right, bottom_left = corners
     width = max(1, int(round(max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left)))))
     height = max(1, int(round(max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right)))))
     target = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
@@ -196,8 +238,19 @@ def extract_card(scan: np.ndarray, rectangle: tuple, margin: int = 0, *, portrai
     return cv2.rotate(card, cv2.ROTATE_90_CLOCKWISE) if portrait and width > height else card
 
 
+def _from_camera(image: Image.Image) -> bool:
+    """Whether a camera took the image: only a camera notes how long it exposed it."""
+    try:
+        return ExifTags.Base.ExposureTime in image.getexif().get_ifd(ExifTags.IFD.Exif)
+    except (OSError, SyntaxError, ValueError, KeyError, TypeError, struct.error):   # a note that cannot be read
+        return False
+
+
 def stated_dpi(image: Image.Image) -> float | None:
-    """The resolution an image file states, or ``None`` when it states none that can be trusted."""
+    """The resolution an image file states, or ``None`` when it states none that can be trusted.
+
+    What a camera writes there (300 or 350 with many) is how to print the picture, not how large the card is.
+    """
     raw = image.info.get("dpi")
     # Both axes must agree. A JPEG's default 72/96 dpi or a nonsquare pixel
     # density is not a calibration, even if one axis looks plausible.
@@ -207,7 +260,8 @@ def stated_dpi(image: Image.Image) -> float | None:
         x, y = map(float, raw)
     except (ValueError, TypeError, OverflowError):
         return None
-    return x if 150 <= x <= 2400 and 150 <= y <= 2400 and abs(y / x - 1) <= 0.01 else None
+    trusted = 150 <= x <= 2400 and 150 <= y <= 2400 and abs(y / x - 1) <= 0.01
+    return x if trusted and not _from_camera(image) else None
 
 
 def split_scan(image: Image.Image) -> tuple[list[Image.Image], int]:
@@ -241,14 +295,21 @@ def main(argv: list[str] | None = None) -> None:
              else sorted(path for path in args.scans.iterdir() if path.suffix.lower() in SCAN_SUFFIXES))
     if not paths:
         raise SystemExit(f"No scans found in {args.scans}")
-    total = 0
+    total, unreadable = 0, []
     for path in paths:
-        saved, skipped = split_scan_file(path, args.output_dir)
+        try:
+            saved, skipped = split_scan_file(path, args.output_dir)
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            print(f"{path.name}: {error}")
+            unreadable.append(path.name)
+            continue
         total += saved
         note = (f" ({skipped} region(s) left out: not the shape or size of one card - "
                 f"are cards touching or cut off?)" if skipped else "")
         print(f"{path.name}: {saved} card(s){note}")
     print(f"{total} card image(s) saved to {args.output_dir}")
+    if unreadable:
+        raise SystemExit(f"{len(unreadable)} scan(s) could not be cut: {', '.join(unreadable)}")
 
 
 if __name__ == "__main__":

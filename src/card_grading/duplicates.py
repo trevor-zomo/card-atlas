@@ -15,6 +15,8 @@ card differ by less than two scans of one copy do.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,8 @@ SAME_AS_COLUMN = "same_as"
 DUPLICATE_COLUMN = "duplicate"
 DUPLICATE_COLUMNS = [FINGERPRINT_COLUMN, SAME_AS_COLUMN, DUPLICATE_COLUMN]
 RESCAN, COPY = "rescan", "copy"
+# What moved to the first scan when this one was linked to it: that scan's ID, and the values (see ``take_back``)
+MOVED_COLUMN = "rescan_moved"
 SECOND_LOOK_COLUMN = "second_look"
 SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW, SECOND_LOOK_NONE = "yes", "review", "none"
 
@@ -42,6 +46,35 @@ def original(row: dict) -> bool:
 def hold(row: dict, reason: str) -> None:
     """An unresolved second scan is never a duplicate suggestion that bulk actions can accept."""
     row.update(second_look=SECOND_LOOK_REVIEW, same_as="", duplicate="", rescan_reason=reason)
+
+
+def take_back(rows: list[dict], gone: Iterable[dict] = ()) -> None:
+    """Scans that are linked no longer get back what moved to the first scan with the link.
+
+    What was put on the first scan since stays there. One that is deleted (``gone``) leaves the card's own grade,
+    value, place and so on as they are now to the scan that stays. While a link is only in question (see ``hold``),
+    the card keeps them: on a scan that waits for an answer they would count nowhere.
+    """
+    ended = [row for row in rows if row.get(MOVED_COLUMN) and row.get(DUPLICATE_COLUMN) != RESCAN]
+    if not ended:
+        return
+    first, deleted = ({row["card_id"]: row for row in scans} for scans in (rows, gone))
+    for row in ended:
+        try:
+            target, moved = json.loads(row[MOVED_COLUMN])
+        except (ValueError, TypeError):   # somebody changed it in cards.csv
+            target, moved = "", []
+        if pending(row) and target in first:
+            continue
+        row[MOVED_COLUMN] = ""
+        for values in moved:
+            if target in deleted:
+                values = {field: deleted[target].get(field) or "" for field in values}
+            elif target in first and all((first[target].get(field) or "") == value for field, value in values.items()):
+                first[target].update(dict.fromkeys(values, ""))
+            if not any(row.get(field) for field in values):
+                row.update(values)
+
 
 # A fingerprint has a bit for every pair of neighbours in a grid of FINGERPRINT_SIZE rows: whether
 # the right one is the lighter of the two
@@ -101,13 +134,15 @@ def _is_fingerprint(text: str | None) -> bool:
     return bool(text) and len(text) == FINGERPRINT_BITS // 4 and all(c in "0123456789abcdef" for c in text)
 
 
-def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> int:
+def mark_look_alikes(library: Path, rows: list[dict], again: bool = False, *,
+                     prepared: dict[str, str] | None = None) -> int:
     """Give every row that has none a fingerprint, and note which earlier card it looks like.
 
     The rows are those of the whole catalogue, in its order. Rows that have a fingerprint already
     are left as they are, unless ``again`` says that fingerprints have changed: then every row
     that you have not decided about is compared once more. Returns the number of rows that were
-    found to look like an earlier one.
+    found to look like an earlier one. An importer can provide new front fingerprints by card
+    ID, including empty ones for blank scans. Those cards still need their first comparison.
     """
     # the fingerprints of the rows so far, as bytes: a library of thousands of cards is compared at once
     known = np.zeros((len(rows), FINGERPRINT_BITS // 8), dtype=np.uint8)
@@ -116,7 +151,9 @@ def mark_look_alikes(library: Path, rows: list[dict], again: bool = False) -> in
     for row in rows:
         print_ = row.get(FINGERPRINT_COLUMN)
         new = not _is_fingerprint(print_)
-        if new and row.get("front_file") and (library / row["front_file"]).is_file():
+        if new and prepared is not None and row["card_id"] in prepared:
+            print_ = row[FINGERPRINT_COLUMN] = prepared[row["card_id"]]
+        elif new and row.get("front_file") and (library / row["front_file"]).is_file():
             try:
                 with Image.open(library / row["front_file"]) as image:
                     print_ = row[FINGERPRINT_COLUMN] = fingerprint(image)
@@ -182,6 +219,7 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
             row[SAME_AS_COLUMN] = ""
         if not row.get(SAME_AS_COLUMN):
             row[DUPLICATE_COLUMN] = ""
+    take_back(rows)
     return detached
 
 

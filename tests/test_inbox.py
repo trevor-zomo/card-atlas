@@ -2,7 +2,7 @@
 
 import pytest
 
-from card_grading import activity, app, capture, catalogue, inbox, measurement_review
+from card_grading import activity, app, capture, catalogue, inbox, measurement_review, specimens
 
 
 @pytest.fixture
@@ -54,6 +54,15 @@ def test_exclusive_order_and_defer_relaunch(api):
             inbox.update(api, req)
         inbox.update(other, request(other, cid, "resume"))
     assert [(i["card_id"], i["kind"]) for i in api.state()["home"]["inbox"]["items"]] == expected
+
+
+def test_no_card_that_was_sent_to_psa_is_asked_for(api, monkeypatch):
+    catalogue.commit_review(api.library, lambda db: measurement_review.save_record(
+        db, "repair", dict(stamp="old", reason="Check corner", priority=0)))
+    monkeypatch.setattr(specimens, "sent_in", lambda *_: {"urgent", "repair"})
+    kinds = {i["card_id"]: i["kind"] for i in api.state()["home"]["inbox"]["items"]}
+    assert "urgent" not in kinds and kinds["repair"] == "missing"
+    inbox.update(api, request(api, "repair"))
 
 
 def test_per_load_resume_is_shared_and_optimistic(api):

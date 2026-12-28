@@ -216,6 +216,8 @@ function rescanFields(second) {
 }
 
 async function uploadPhotos(batch) {
+  // Chosen while the page was still opening its library: they are for that one
+  photoLibrary ??= state.home?.source?.key;
   if (photoLibrary !== state.home?.source?.key)
     throw new Error("The library changed. Reconnect to the original library or choose the photos again.");
   // Retrying the same selection after a lost response must not create another copy.

@@ -80,6 +80,8 @@ public final class LocalServerManager: NSObject, ObservableObject {
     private var startup: (id: UUID, task: Task<Void, Never>)?
     private var process: Process?
     private var outputPipe: Pipe?
+    /// How often a server that was just started is asked whether it is there.
+    var answerPause: Duration = .milliseconds(200)
     private var netService: NetService?
     private var terminationObserver: NSObjectProtocol?
 
@@ -131,6 +133,16 @@ public final class LocalServerManager: NSObject, ObservableObject {
             }
         }
     }
+
+    /// Whether the app has a server of its own running here, which it can stop.
+    public var ownsServer: Bool { process?.isRunning == true }
+
+    /// Whether the server on this Mac was started elsewhere: in a terminal, or by the app before it was ended by
+    /// force. The app cannot stop it, and it does not run with the folder, the token and the Wi-Fi setting chosen here.
+    public var isServerOfOthers: Bool { backendMode == .local && status == .running(external: true) }
+
+    /// What the server is doing, in a word or two.
+    public var statusText: String { isServerOfOthers ? "Started outside the app" : status.description }
 
     public var localURLString: String {
         "http://127.0.0.1:\(port)"
@@ -294,26 +306,37 @@ public final class LocalServerManager: NSObject, ObservableObject {
             return
         }
 
-        // Wait up to 6 seconds for /api/ping to respond
+        // Wait up to 6 seconds for /api/ping to respond. The first start after an update or a restart of the Mac can
+        // take longer: the app opens with the library that it keeps, and the server is waited for behind the scenes.
         store.serverURLString = localURLString
         store.authToken = trimmedToken
         guard let client = store.client else { return }
         for _ in 0 ..< 30 {
-            let ping = try? await client.ping()
-            guard !Task.isCancelled, process === proc, proc.isRunning else { return }
-            if let ping, ping.ok {
-                status = .running(external: false)
-                if shareOnLAN {
-                    publishBonjour(libraryName: ping.libraryName)
-                }
-                await store.refresh()
-                return
+            if await hasOpened(proc, client: client, store: store) { return }
+            try? await Task.sleep(for: answerPause)
+        }
+        appendLog("The server has not answered yet")
+        Task { [weak self, port, pause = answerPause * 5] in
+            for look in 1... {
+                try? await Task.sleep(for: pause)
+                guard let self, await !self.hasOpened(proc, client: client, store: store) else { return }
+                if look == 120 { self.status = .error("Server did not respond on port \(port)") }
             }
-            try? await Task.sleep(for: .milliseconds(200))
         }
-        if case .starting = status {
-            status = .error("Server did not respond on port \(port)")
+    }
+
+    /// Asks the server that was just started whether it is there. False when it runs and has not answered yet.
+    private func hasOpened(_ proc: Process, client: APIClient, store: AppStore) async -> Bool {
+        guard process === proc, proc.isRunning else { return true }
+        let ping = try? await client.ping()
+        guard !Task.isCancelled, process === proc, proc.isRunning else { return true }
+        guard let ping, ping.ok else { return false }
+        status = .running(external: false)
+        if shareOnLAN {
+            publishBonjour(libraryName: ping.libraryName)
         }
+        await store.refresh()
+        return true
     }
 
     private func canLeaveLocalEngine(_ store: AppStore) -> Bool {
@@ -333,6 +356,9 @@ public final class LocalServerManager: NSObject, ObservableObject {
             }
         }
         await ensureRunning(store: store)
+        if isServerOfOthers {
+            store.showToast("Not restarted. This server was started outside the app: stop it there first.")
+        }
     }
 
     public func stop() {

@@ -110,7 +110,8 @@ run_cmd ssh -o BatchMode=yes "$SPARK1_HOST" "$ENSURE_LINGER"'
   tmux kill-session -t spark-monitor 2>/dev/null || true
   systemctl --user daemon-reload
   systemctl --user enable --now spark-exporter.service spark-monitor.service
-  systemctl --user is-active spark-exporter.service spark-monitor.service
+  # (asked for both at once, systemctl is content with one)
+  systemctl --user is-active spark-exporter.service && systemctl --user is-active spark-monitor.service
 '
 
 echo "==> Installing Spark #2 compose + systemd user service on $SPARK2_HOST ..."

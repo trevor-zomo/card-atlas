@@ -3,7 +3,19 @@
 import pytest
 from PIL import Image
 
-from card_grading import activity, app, capture, catalogue, dashboard, grader, grading_center, grading_plan, specimens
+from card_grading import (
+    activity,
+    app,
+    capture,
+    catalogue,
+    dashboard,
+    grader,
+    grading_center,
+    grading_plan,
+    prices,
+    specimens,
+    storage,
+)
 
 CLEAR = dict.fromkeys(grading_plan.CHECKS, "ok")
 
@@ -113,6 +125,92 @@ def test_budget_proposal_queue_and_undo_include_exact_postage_and_preserve_previ
     restored = act(api)
     assert restored["plan"] == draft["plan"]
     assert [e["card_id"] for e in restored["items"] if e["queued"]] == ["d"]
+
+
+def test_a_drafted_card_that_was_pulled_and_put_back_before_is_to_be_pulled_again(api):
+    def pull():
+        return next(p for p in api.state()["home"]["storage"]["pulls"] if p["card_id"] == "a")
+
+    api.set_triage({"card_ids": ["a"], "triage": "submit"})
+    for action in ("pull", "return"):
+        version = next(card["edit_version"] for card in api.state()["cards"] if card["card_id"] == "a")
+        storage.mark(api, dict(card_id="a", card_ids=["a"], _versions={"a": version}, action=action,
+                               kinds=pull()["kinds"], version=pull()["version"],
+                               library_key=dashboard.source(api.library)["key"]))
+    assert pull()["state"] == "returned"
+    api.set_triage({"card_ids": ["a"], "triage": ""})
+    view = act(api, inspect(api, act(api)), "costs", budget=100000, shipping=0, insurance=0)
+    act(api, act(api, view, "propose", card_ids=["a"]), "queue", confirmed=True, card_ids=["a"])
+    assert pull()["state"] == "waiting"
+
+
+def test_a_queued_draft_comes_back_whatever_was_changed_on_the_desk_since(api):
+    view = act(api)
+    for cid in "abc":
+        view = inspect(api, view, cid)
+    view = act(api, view, "costs", budget=60000, shipping=800, insurance=201)
+    receipts = []
+    for ids in (["a", "b"], ["c"]):
+        for cid in ids:
+            view = act(api, view, "add", card_id=cid)
+        view = act(api, view, "queue", card_ids=ids, confirmed=True)
+        assert view["version"] == act(api)["version"] and not view["plan"]["ids"]
+        receipts.append(view["activity_id"])
+        view = act(api, view, "costs", budget=60000, shipping=900 + len(receipts), insurance=201)
+    activity.undo(api, {"id": receipts[0]})
+    view = act(api)
+    assert view["plan"]["ids"] == ["a", "b"] and view["plan"]["shipping"] == 902
+    assert sorted(e["card_id"] for e in view["items"] if e["queued"]) == ["c", "d"]
+    view = act(api, view, "remove", card_id="b")
+    assert view["version"] == act(api)["version"]
+    activity.undo(api, {"id": receipts[1]})
+    view = act(api)
+    assert view["plan"]["ids"] == ["c", "a"] and [e["card_id"] for e in view["items"] if e["queued"]] == ["d"]
+    view = act(api, view, "clear", card_ids=["c", "a"])
+    assert not act(api)["plan"]["ids"] and view["version"] == act(api)["version"]
+
+
+@pytest.mark.parametrize("fields, group", [
+    ({"triage": "pass"}, "raw"),                                                # marked to keep raw
+    ({"own_grade": "9", "price_psa9": "900.00"}, "inspect"),                    # above the measured limit of 8
+    ({"ai_grade": "10"}, "inspect"),                                            # the AI is above that limit
+    ({"price_note": prices.NOTE_BY_NUMBER}, "price"),                           # the price of another card, maybe
+    ({"back_file": ""}, "rescan"), ({"card_code": ""}, "hold")])
+def test_a_card_that_is_not_to_be_paid_for_leaves_the_draft_unready(api, fields, group):
+    view = act(api, inspect(api, act(api)), "costs", budget=10000, shipping=0, insurance=0)
+    assert item(view)["group"] == "ready" and view["plan"]["proposed"] == ["a"]
+    assert act(api, view, "add", card_id="a")["plan"]["can_queue"]
+    change(api, "a", **fields)
+    after = act(api)
+    assert item(after)["group"] == group and not after["plan"]["can_queue"]
+    if group != "hold":   # looking at the changed card again does not make it one to pay for
+        assert not act(api, after, "recheck", card_id="a")["plan"]["can_queue"]
+
+
+def test_a_card_at_psa_or_in_the_queue_is_not_drafted_again(api):
+    change(api, "d", price_psa8="400.00")
+    view = act(api)
+    for cid in "abd":
+        view = inspect(api, view, cid)
+    view = act(api, view, "costs", budget=5500, shipping=1000, insurance=0)
+    assert view["plan"]["proposed"] == ["a"]                                    # d is queued; two are over budget
+    with pytest.raises(app.ApiError):
+        act(api, view, "add", card_id="d")
+    draft = act(api, view, "add", card_id="a")
+    for action in ({"action": "add", "card_id": "a"}, {"action": "clear", "card_ids": ["b"]}):
+        with pytest.raises(app.ApiError, match="changed"):
+            act(api, draft, **action)
+    draft = act(api, act(api, draft, "clear", card_ids=["a"]), "add", card_id="a")
+    act(api, draft, "queue", card_ids=["a"], confirmed=True)
+    assert act(api)["plan"]["ids"] == [] and grading_center.summary(api.library)["count"] == 0
+
+    info = specimens.detail(api, "a")
+    specimens.record(api, dict(action="submit", submitted=info["today"], card_id="a", version=info["version"]))
+    view = act(api)
+    assert item(view)["group"] == "recorded" and "a" not in view["plan"]["proposed"]
+    for action in ({"action": "add"}, {"action": "inspect", "checks": CLEAR}):
+        with pytest.raises(app.ApiError):
+            act(api, view, card_id="a", **action)
 
 
 def test_stale_price_missing_card_and_conflicting_draft_cannot_move_cards(api):

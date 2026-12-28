@@ -1,27 +1,8 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
-const cardsOf = count => `${Number(count).toLocaleString()} ${Number(count) === 1 ? "card" : "cards"}`;
-const STEP_DOING = { measure: "Measuring", read: "Reading", price: "Looking the prices up", grade: "AI grading",
-  crop: "Cropping", check:"Checking scans", review:"Check scans before adding" };
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
   "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];
 
-// how far a job is: counted by the server, else read off its last line ("12 of 40")
-function progressOf(job) {
-  if (job.total > 0) return [job.done, job.total];
-  const found = (job.log[job.log.length - 1] || "").match(/(\d+) of (\d+)/);
-  return found ? [Number(found[1]), Number(found[2])] : null;
-}
-function stepLine(job) {
-  // (how many cards are in the feeder is not known: only how many have come out of it)
-  if (job.step === "scan") return job.done ? `${cardsOf(job.done)} through the feeder so far` : "Starting the feeder \u2026";
-  if (STEP_DOING[job.step]) return STEP_DOING[job.step] + (job.total > 0 ? ` ${job.done.toLocaleString()} of ${job.total.toLocaleString()}` : " …");
-  return (job.log[job.log.length - 1] || "Starting …").split("\n")[0];
-}
-function blockedSteps(q) {
-  return (q.blocked || []).filter(entry => q.waiting?.[entry.step]).map(entry =>
-    entry.step === "read" ? "card reader" : entry.step === "grade" ? "AI grader" : entry.step);
-}
 function waitingNote() {
   const q = queue;
   if (!q || !q.cards || busy("work")) return null;
@@ -59,6 +40,7 @@ function laneRow(lane) {
     : !show || pipeline ? "Label & score" : job.name;
   const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
+  row.dataset.job = lane + " " + (show ? job.number : "");
   const body = h("div", { className: "lane-body" }, h("div", { className: "lane-kicker" }, kicker));
   const actions = h("div", { className: "lane-actions" });
   row.append(body, actions);
@@ -122,8 +104,21 @@ function laneRow(lane) {
 function renderActivity(force) {
   const shown = JSON.stringify([lanes, queue, dismissedJobs, pollErrors >= 3]);
   if (!force && shown === activityShown) return;
+  // (a running job moves on every second, also while its Stop is being pressed)
+  if (!force && held) return unlessHeld(renderActivity);
   activityShown = shown;
-  $("activity").replaceChildren(...["scan", "work"].map(laneRow).filter(Boolean));
+  const strip = $("activity"), rows = ["scan", "work"].map(laneRow).filter(Boolean);
+  const kept = strip.matches(":focus-within") === true && document.activeElement.closest(".lane");
+  const row = kept && rows.find(other => other.dataset.job === kept.dataset.job);
+  // A button that has the keyboard, as Stop may, keeps it: the rest of the strip is renewed around it
+  if (row && kept.lastChild.contains(document.activeElement) && kept.lastChild.textContent === row.lastChild.textContent) {
+    kept.className = row.className;
+    kept.replaceChild(row.children[0], kept.children[0]);
+    kept.replaceChild(row.querySelector(".lane-body"), kept.children[1]);
+    for (const other of [...strip.children]) if (other !== kept) other.remove();
+    strip.prepend(...rows.slice(0, rows.indexOf(row)));
+    strip.append(...rows.slice(rows.indexOf(row) + 1));
+  } else strip.replaceChildren(...rows);
 }
 
 // which buttons can be pressed: the scanner's while no stack is coming in, the tools' while no tool is at work
@@ -158,10 +153,13 @@ function adopt(jobs) {
   return mark() !== before || (changed && !busy("scan") && !busy("work"));
 }
 function renderConnection() {
-  $("connection-notice").hidden = !disconnected();
+  $("connection-notice").hidden = !disconnected() && !opening;
   $("connection-notice").classList.toggle("initial", awaitingState);
+  $("connection-notice").classList.toggle("opening", opening);
   $("open-new-library").hidden = !libraryChanged;
+  $("reconnect").hidden = opening;
   $("connection-status").textContent = signInPaused ? "Sign in to open your library."
+    : opening ? "Opening your library…"
     : libraryChanged ? "This address now serves a different library. Reconnect to the original library to finish your changes."
     : awaitingState ? "Can’t reach your library. Check that CardAtlas is running. We’ll keep trying."
     : "Connection lost. You’re seeing the last saved library. We’ll keep trying.";
@@ -183,12 +181,17 @@ async function tick(retry = false) {
     // A mismatched server will reject this lightweight check. Until the original is back,
     // avoid repeatedly downloading the entire replacement library over a phone connection.
     if (!retry && libraryChanged && hasLibraryWork()) await api("/api/jobs");
-    if (retry || disconnected() || refreshPending || adopt(await api("/api/jobs")) ||
+    const news = async () => {
+      const jobs = await api("/api/jobs");
+      await new Promise(unlessHeld);   // (it moves on what is said in the dialogs, next to their buttons)
+      return adopt(jobs);
+    };
+    if (retry || disconnected() || refreshPending || await news() ||
         ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) {
       refreshPending = true;
       await refresh();
       if (first) {
-        if (!remember("resolution", "")) { $("resolution").value = String(state.defaults.resolution || 300); updateScanMode(); }
+        settle();
         showTab(namedTab() || (photos.length ? "scan" : homeTab()));
       }
     }
@@ -358,6 +361,7 @@ $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked))
 $("aside").ontoggle = renderAside;
 $("closer").ontoggle = renderCloser;
 for (const [button, icon] of Object.entries({
+  inbox:"inbox", quick:"quick", grading:"grade", loads:"folder", storage:"library", pulls:"pulls", cleanup:"cleanup",
   identities:"search", center:"scan", repairs:"compare", activity:"history", history:"measure"
 })) $("tool-" + button).prepend(collectionIcon(icon));
 const tabButtons = Array.from(document.querySelectorAll("#tabs button"));
@@ -447,17 +451,26 @@ document.addEventListener("keydown", event => {
     return;
   }
   if ($("missing").open) return;
-  if (!selected || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!selected || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (event.key === "Escape") typing ? document.activeElement.blur() : closeDetail();
-  else if (typing) return;
+  // (a box that was ticked with the mouse keeps the keyboard, but nothing is typed in it)
+  else if (typing && document.activeElement.type !== "checkbox") return;
   else if (event.key === "ArrowLeft" || event.key === "k") step(-1);
   else if (event.key === "ArrowRight" || event.key === "j") step(1);
-  else if (/^[0-9]$/.test(event.key)) save({ own_grade: event.key === "0" ? "10" : event.key });
-  else if (event.key === "s" || event.key === "e" || event.key === "p") {
-    const map = { s: "submit", e: "evaluate", p: "pass" };
+  // Navigation may repeat. A held key must not record a decision on the
+  // next card when Auto-next moves focus after a successful save.
+  else if (event.repeat) return;
+  else if (/^[0-9]$/.test(event.key)) {
     const card = current();
     if (!card) return;
+    if (card.grade_review?.action === "verify") return toast("Check the scan pair before setting a grade.");
+    save({ own_grade: event.key === "0" ? "10" : event.key });
+  } else if (event.key === "s" || event.key === "e" || event.key === "p") {
+    const map = { s: "submit", e: "evaluate", p: "pass" };
+    const card = current();
+    // A key that is held down must not decide on the cards that Auto-next brings up
+    if (!card || event.repeat) return;
     const nextVal = card.triage === map[event.key] ? "" : map[event.key];
     setTriage(card.card_id, nextVal, true);
   } else if (event.key === "c") {
@@ -471,10 +484,12 @@ document.addEventListener("keydown", event => {
 });
 
 // The page as it was left: what was typed on it
+$("backupto").value = remember("backupto", "");
+$("folder").value = remember("folder", "");
+let resolution = "";   // (as it was chosen while the library was still being opened)
+$("resolution").addEventListener("change", () => { resolution = $("resolution").value; });
 function settle() {
-  $("backupto").value = remember("backupto", "");
-  $("folder").value = remember("folder", "");
-  $("resolution").value = remember("resolution", String(state.defaults.resolution || 300));
+  $("resolution").value = resolution || remember("resolution", String(state.defaults.resolution || 300));
   updateScanMode();
 }
 // (a tab can be named in the address: /#tools), else the tab of last time
@@ -482,11 +497,17 @@ const namedTab = () => TABS.includes(location.hash.slice(1)) ? location.hash.sli
 // where a page starts that names no tab: Home once there are cards
 const homeTab = () => (state.cards || []).length ? "home" : "scan";
 
+setTimeout(() => {
+  if (appliedRequest || awaitingState) return;
+  opening = true;
+  renderConnection();
+}, 400);
 refresh().then(() => {
   settle();
   showTab(namedTab() || homeTab());
   pollTimer = setTimeout(tick, 1000);
 }).catch(() => {
+  opening = false;
   awaitingState = true;
   renderConnection();
   settle();
@@ -499,6 +520,7 @@ window.addEventListener("hashchange", () => {
   if (TABS.includes(location.hash.slice(1))) showTab(location.hash.slice(1));
 });
 window.addEventListener("beforeunload", event => {
+  activeField()?.blur();
   if (photos.length || cardEdits.size) {
     event.preventDefault();
     event.returnValue = true;

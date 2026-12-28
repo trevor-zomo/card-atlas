@@ -31,6 +31,7 @@ import argparse
 import base64
 import csv
 import difflib
+import hashlib
 import io
 import itertools
 import json
@@ -38,10 +39,12 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.client import HTTPException
 from pathlib import Path
 
 from PIL import Image
@@ -54,6 +57,7 @@ from card_grading.capture import (
     is_cut_off,
     keep_original,
     read_catalogue,
+    rotate_saved,
     write_catalogue,
 )
 from card_grading.loads import load_key
@@ -153,6 +157,8 @@ LOAD_SAMPLE = 3
 COMPANY_WORDS = {"CORP", "CORPORATION", "INC", "CO", "COMPANY", "LTD", "CHEWING", "GUM"}
 CODE_FIELDS = ("year", "brand", "card_number", "player")
 NAME_SUFFIXES = {"JR", "SR", "II", "III", "IV"}
+# what the model may answer for a field that it cannot read, though it is asked for an empty string
+NOTHING_READ = {"UNKNOWN", "N/A", "NONE", "NULL", "NOT VISIBLE", "NOT AVAILABLE"}
 
 
 class IdentifyError(Exception):
@@ -191,7 +197,7 @@ def _check_server(server: str, model: str, timeout: float) -> tuple[bool, str]:
             return False, f"{server} answers with an error ({error.code})"
         # something is there, and does not list its models: the cards will show whether it reads them
         return True, f"{server} answers (it does not list its models: {error.code})"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as error:
         reason = getattr(error, "reason", None) or error
         return False, f"{server} does not answer ({getattr(reason, 'strerror', None) or reason})"
     if model not in offered:
@@ -230,7 +236,7 @@ def _answers(server: str, model: str, timeout: float) -> tuple[bool, str]:
     except TimeoutError:
         return False, (f"{server} says that it is there, and does not answer a question within "
                        f"{timeout:.0f} seconds: its model may have stopped, and it may have to be started again")
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError) as error:
         reason = getattr(error, "reason", None) or error
         if isinstance(reason, TimeoutError):
             return False, (f"{server} says that it is there, and does not answer a question within "
@@ -299,8 +305,9 @@ def _ask(images: list[Image.Image], prompt: str, schema: dict, url: str, model: 
                        f"{error.read().decode(errors='replace')[:300]}")
             if 400 <= error.code < 500 and error.code not in (408, 429):
                 break   # the question itself is refused: the next server would refuse it too
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-            # no server there, or what answered is not a model server (the page of a proxy, say)
+        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError) as error:
+            # no server there, an answer that was cut off on its way, or what answered is not a model
+            # server (the page of a proxy, say)
             problem = f"the model server at {server} could not be reached ({error})"
         else:
             answer = json.loads(content)
@@ -362,12 +369,22 @@ def _turn_file(library: Path, file: str, rotation: int) -> Image.Image:
     The image as it was scanned is kept (see ``capture.keep_original``).
     """
     keep_original(library, file)
-    path = library / file
-    with Image.open(path) as image:
-        dpi = image.info.get("dpi")
-        turned = image.rotate(rotation, expand=True)
-    turned.save(path, quality=95, **({"dpi": dpi} if dpi else {}))
-    return turned
+    return rotate_saved(library / file, -rotation)
+
+
+def _as_read(library: Path, row: dict, ways: dict[str, tuple[int, str]] | None) -> dict[str, int]:
+    """How far to turn the images of a card, by the columns of their files: only those that are still as they were read.
+
+    Reading takes a while, and the owner may turn or replace a photo meanwhile.
+    """
+    def digest(file: str) -> str:
+        try:
+            return hashlib.sha256((library / file).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+
+    return {column: rotation for column, (rotation, seen) in (ways or {}).items()
+            if row.get(column) and digest(row[column]) == seen}
 
 
 def _schema(fields: list[str]) -> dict:
@@ -385,7 +402,21 @@ def read_card(front: Image.Image, back: Image.Image | None, url: str, model: str
 
 
 def _words(text: str) -> list[str]:
+    if not text.isascii():   # a phone types another apostrophe in O'NEILL, and PEREZ may be written with an accent
+        letters = unicodedata.normalize("NFKD", re.sub("[\u2018\u2019\u02bc]", "'", text))
+        text = "".join(letter for letter in letters if not unicodedata.combining(letter))
     return re.findall(r"[A-Z0-9']+", text.upper().replace(".", ""))
+
+
+def paired_name(row: dict) -> list[str]:
+    """The full name on both faces while a draft or saved identity agrees with the printed number."""
+    number = (row.get("read_number") or "").strip().lstrip("#").lower()
+    if not number or number != (row.get("card_number") or "").strip().lstrip("#").lower():
+        return []
+    name = _words(row.get("player") or "")
+    if len(name) < 2 or any(_words(row.get(face) or "") != name for face in ("read_front", "read_back")):
+        return []
+    return name
 
 
 def _title(text: str) -> str:
@@ -422,6 +453,11 @@ POSITION_PATTERNS = (
 # says that the text is none ("Home Run King", "Pitcher of the Year")
 POSITION_FILLERS = {"ROOKIE", "ROOKIES", "AND"}
 POSITIONS_SEPARATOR = " / "
+# Full labels emitted by the device reader. Single letters like P and C
+# are ambiguous across sports, so keep those abbreviations baseball-only.
+OTHER_POSITIONS = {"Quarterback", "Running Back", "Wide Receiver", "Tight End", "Linebacker",
+                   "Defensive End", "Defensive Tackle", "Cornerback", "Safety", "Punter", "Tackle", "Center",
+                   "Point Guard", "Shooting Guard", "Small Forward", "Power Forward"}
 
 
 def team_name(text: str) -> str:
@@ -462,6 +498,9 @@ def is_team_card(title: str) -> bool:
 def position_name(text: str) -> str:
     """The name that a card's position is kept under: every position in full, with " / " between several
     ("Second Base / Third Base" for "2B-3B"). Empty for a text that is no position ("Home Run King")."""
+    label = _title(" ".join(text.split()))
+    if label in OTHER_POSITIONS:
+        return label
     found = text.upper().replace(".", "")
     for pattern, short in POSITION_PATTERNS:
         found = re.sub(pattern, short, found)
@@ -520,13 +559,16 @@ def _team_read(front: str, back: str) -> str:
 def identity(front: dict, back: dict) -> dict:
     """Tidy what the model read on the two sides into the catalogue's identity columns."""
     def text(reading: dict, field: str) -> str:
-        return " ".join(str(reading.get(field) or "").split())
+        found = " ".join(str(reading.get(field) or "").split())
+        return "" if found.upper().strip(".") in NOTHING_READ else found
 
     front_player, back_player = text(front, "player").upper(), text(back, "player").upper()
     year = re.search(r"(18|19|20)\d\d", text(back, "year"))
-    number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?)", text(back, "card_number"))
+    number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?|\d{1,3}\.\d)", text(back, "card_number"))
     # the maker's name ends where "Corp.", a comma or the year begins: "FLEER CORP., PHILA. PA" is FLEER
     brand_words = _words(re.split(r"[,(]", text(back, "brand"))[0])
+    if brand_words[:1] == ["THE"]:   # "THE TOPPS COMPANY, INC." is TOPPS
+        del brand_words[0]
     end = next((i for i, word in enumerate(brand_words) if word in COMPANY_WORDS or word.isdigit()), len(brand_words))
     # the name with more words is the fuller one ("JERRY MUMPHREY" rather than "MUMPHREY")
     player = max(front_player, back_player, key=lambda name: len(_words(name)))
@@ -549,6 +591,8 @@ def identity(front: dict, back: dict) -> dict:
         difference = f"the name differs between front ({front_player}) and back ({back_player})"
         (remarks if _surname(front_player) == _surname(back_player) else problems).append(difference)
     row["card_code"] = "" if problems else card_code(row["year"], row["brand"], row["card_number"], row["player"])
+    if not problems and not row["card_code"]:   # without a word here the card would count as not read yet, for ever
+        problems.append(f"no code can be made of the name {row['player']}: enter it by hand")
     row["identify_note"] = "; ".join(problems + remarks)
     return row
 
@@ -606,8 +650,12 @@ def alert_for(row: dict, rules: list[dict]) -> str:
 
 def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation: int | None,
                   turn_images: bool = True, likely: tuple[int, int] | None = None, verified=None,
-                  found: dict | None = None) -> tuple[dict | None, bool, str]:
-    """What the model reads on a card: its identity columns, whether its front image was turned, and a problem.
+                  found: dict | None = None) -> tuple[dict | None, dict[str, tuple[int, str]], str]:
+    """What the model reads on a card: its identity columns, how its images have to be turned, and a problem.
+
+    The images themselves are left as they are. The second value names, for each one that does not lie the right
+    way up, the column of its file, the degrees to turn it by and the hash of the file that was read (see
+    ``_as_read``): whoever saves the reading turns them with it.
 
     The columns are ``None`` when no model server answered: the problem says why, and the card is
     left to be read another time.
@@ -621,16 +669,21 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
     """
     blank = dict.fromkeys(IDENTITY_COLUMNS, "")
     if not row.get("front_file"):
-        return blank | {"identify_note": "no front image"}, False, ""
+        return blank | {"identify_note": "no front image"}, {}, ""
+    seen: dict[str, str] = {}
+
+    def opened(column: str) -> Image.Image:
+        data = (library / row[column]).read_bytes()
+        seen[column] = hashlib.sha256(data).hexdigest()
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+        return image
+
     try:
-        with Image.open(library / row["front_file"]) as front:
-            front.load()
-        back = None
-        if row.get("back_file"):
-            with Image.open(library / row["back_file"]) as back:
-                back.load()
+        front = opened("front_file")
+        back = opened("back_file") if row.get("back_file") else None
     except OSError as error:   # that is the card's problem, not the model server's
-        return blank | {"identify_note": f"an image of the card could not be opened ({error})"}, False, ""
+        return blank | {"identify_note": f"an image of the card could not be opened ({error})"}, {}, ""
 
     def way(image: Image.Image, prompt: str, guess: int | None) -> tuple[int, bool]:
         """How far to turn an image, and whether that rests on the one question of ``likely_rotation``."""
@@ -673,27 +726,21 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
                           read_back=str(readings[1].get("player") or "").strip()[:200],
                           read_number=result.get("card_number") or "", read_warning="", read_size="")
     except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-        return blank | {"identify_note": "the model's answer could not be understood"}, False, ""
+        return blank | {"identify_note": "the model's answer could not be understood"}, {}, ""
     except _Unread as error:
-        return None, False, str(error)
+        return None, {}, str(error)
     except OSError as error:
-        return None, False, f"the model server at {url} could not be reached ({error})"
+        return None, {}, f"the model server at {url} could not be reached ({error})"
 
-    # the images of the library are turned once the card has been read
-    turned = False
+    ways = {}
     if turn_images:
-        try:
-            if front_way:
-                _turn_file(library, row["front_file"], front_way)
-                turned = True
-            if back is not None and back_rotation is None and back_way:
-                _turn_file(library, row["back_file"], back_way)
-                turned = True
-        except OSError as error:
-            raise IdentifyError(f"An image of {row.get('card_id')} could not be turned ({error})") from error
+        if front_way:
+            ways["front_file"] = (front_way, seen["front_file"])
+        if back is not None and back_rotation is None and back_way:
+            ways["back_file"] = (back_way, seen["back_file"])
     if found is not None:
         found[row["card_id"]] = (front_way, back_way if back is not None and back_rotation is None else None)
-    return result, turned, ""
+    return result, ways, ""
 
 
 def needs_read(row: dict, *, redo: bool = False) -> bool:
@@ -726,8 +773,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     saved. ``say`` is told how far the
     run is, and ``stop`` is asked now and then whether to end it. ``progress`` is told after every
     card how many of the cards have been through a reader. ``redo`` reads cards again,
-    but not those that you put right yourself. With ``newest_first`` the cards of the feeder load
-    that was scanned last are read first: those are the cards that someone is waiting for.
+    but not those that you put right yourself; a card of which less can be read this time keeps
+    what is known of it. When nothing can, it counts as one that was not read. With ``newest_first``
+    the cards of the feeder load that was scanned last are read first: those are the cards that
+    someone is waiting for.
 
     The way that the cards lie is found in full for the first cards of every feeder load, and the
     others are only asked whether they lie as those do (see ``LOAD_SAMPLE`` and ``_identify_row``):
@@ -750,7 +799,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
 
     # What was read holds when it gives a code, also once the list of its set has had its say
     # (which puts a letter right, and knows a number that belongs to another player)
-    from card_grading import app_cards, grader, sets  # here: those modules build on this one
+    from card_grading import activity, app_cards, catalogue, grader, sets  # here: those modules build on this one
+    with catalogue_lock(library):
+        activity.recover(library)   # (photos that a run turned which was ended before it could save that)
     try:
         checklist = sets.load_checklist(library)
     except sets.SetError:
@@ -758,6 +809,11 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
 
     def verified(result: dict) -> bool:
         return bool((result | sets.check_identity(result, checklist))["card_code"])
+
+    def keeps(row: dict, result: dict) -> bool:
+        """Whether less was read of a card than is known of it: that changes neither what is known nor its photos.
+        A card without a code takes what the lists can place all the same."""
+        return sets.is_less(result, row) and (bool(row.get("card_code")) or not verified(result))
 
     # the first cards of every feeder load, whose way up is found in full, and the others
     first: list[dict] = []
@@ -778,46 +834,85 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         return (max(set(front for front, _ in found), key=[front for front, _ in found].count),
                 max(set(backs), key=backs.count) if backs else 0)
 
-    def save(results: dict[str, tuple[dict | None, bool]], last: bool = False) -> list[dict]:
+    def save(results: dict[str, tuple[dict | None, dict]], last: bool = False) -> list[dict]:
         """Add what was read to the catalogue as it is now. Returns its rows."""
-        with catalogue_lock(library):
-            columns, current = read_catalogue(catalogue_path)
-            before = [dict(row) for row in current]
-            held_now = identity_drafts.held_ids(library, current)
-            to_measure = set()
-            for row in current:
-                result, turned = results.get(row["card_id"], (None, False))
-                if result is not None and row.get(READ_BY_COLUMN) != BY_HAND and row["card_id"] not in held_now:
-                    row.update(result)
-                    row[ALERT_COLUMN] = alert(row)
-                if turned:
-                    # The old prediction referred to different image bytes. Remeasure with
-                    # the same feed-edge check and linked scans as a manual rotation.
-                    grader.clear_grade_from_row(row)
-                    if is_cut_off(row) or any(row.get(key) for key in app_cards.MEASURE_COLUMNS):
-                        to_measure.add(row["card_id"])
-            if last:
+        def add() -> list[dict]:
+            with catalogue_lock(library):
+                columns, current = read_catalogue(catalogue_path)
+                turns, images = {}, set()
                 for row in current:
-                    row[ALERT_COLUMN] = alert(row)
-            to_measure.update(duplicates.mark_same_codes(current))
-            if to_measure:
-                app_cards.remeasure_groups(library, current, to_measure)
+                    result, to_turn = results.get(row["card_id"], (None, {}))
+                    if result and keeps(row, result):   # (it may have been read on the phone meanwhile)
+                        to_turn = {}
+                        results[row["card_id"]] = {}, to_turn
+                    turn = _as_read(library, row, to_turn)
+                    if turn:
+                        turns[row["card_id"]] = turn
+                        images |= activity.image_paths([row], [column.removesuffix("_file") for column in turn])
+                # the photos and what is known of them change together, or not at all: also when the app is closed
+                with activity.media(library, images, keep=False):
+                    return add_to(columns, current, results, turns, last)
 
-            def filled(row: dict) -> dict:
-                return {column: value for column, value in row.items() if value}
-            if any(filled(row) != filled(old) for row, old in zip(current, before, strict=True)):
-                added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
-                if to_measure:
-                    added.extend(app_cards.MEASURE_COLUMNS)
-                write_catalogue(catalogue_path, columns + [column for column in added if column not in columns],
-                                current)
-            return current
+        try:
+            return add()
+        except catalogue.CatalogueChanged:   # a spreadsheet saved cards.csv meanwhile: this goes on top of that
+            return add()
+
+    def add_to(columns: list[str], current: list[dict], results: dict[str, tuple[dict | None, dict]],
+               turns: dict[str, dict[str, int]], last: bool) -> list[dict]:
+        """What ``save`` does under the library's lock, with ``turns``: how far to turn which images of which cards."""
+        before = [dict(row) for row in current]
+        held_now = identity_drafts.held_ids(library, current)
+        of_loads = sets.load_sets(current, checklist)
+        to_measure = set()
+        for row in current:
+            result = results.get(row["card_id"], (None, {}))[0]
+            if result is not None and row.get(READ_BY_COLUMN) != BY_HAND and row["card_id"] not in held_now:
+                if row.get("card_code"):
+                    # The lists may say more than a card prints, or name it otherwise ("TOPPS MINI"). One that was read
+                    # as the card that it is known as keeps its code all the time: its second scan is linked by that
+                    listed = sets.as_listed(row | result, checklist, of_loads.get(load_key(row)))
+                    if listed.get("card_code") == row["card_code"]:
+                        result = result | listed
+                row.update(result)
+                row[ALERT_COLUMN] = alert(row)
+            if row["card_id"] in turns:
+                try:
+                    for column, rotation in turns[row["card_id"]].items():
+                        _turn_file(library, row[column], rotation)
+                except OSError as error:
+                    raise IdentifyError(f"An image of {row['card_id']} could not be turned ({error})") from error
+                # The old prediction referred to different image bytes. Remeasure with
+                # the same feed-edge check and linked scans as a manual rotation.
+                grader.clear_grade_from_row(row)
+                if is_cut_off(row) or any(row.get(key) for key in app_cards.MEASURE_COLUMNS):
+                    to_measure.add(row["card_id"])
+        if last:
+            for row in current:
+                row[ALERT_COLUMN] = alert(row)
+        to_measure.update(duplicates.mark_same_codes(current))
+        if to_measure:
+            app_cards.remeasure_groups(library, current, to_measure)
+
+        def filled(row: dict) -> dict:
+            return {column: value for column, value in row.items() if value}
+        if turns or any(filled(row) != filled(old) for row, old in zip(current, before, strict=True)):
+            added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
+            if to_measure:
+                added.extend(app_cards.MEASURE_COLUMNS)
+            columns = columns + [column for column in added if column not in columns]
+            if turns:
+                catalogue.commit_review(library, lambda db: db.execute("DELETE FROM image_recovery"),
+                                        (columns, current))
+            else:
+                write_catalogue(catalogue_path, columns, current)
+        return current
 
     if workers is None:
         workers = DEFAULT_WORKERS * max(1, len(_servers(url)))
     read: set[str] = set()
     unread: list[str] = []
-    pending: dict[str, tuple[dict | None, bool]] = {}
+    pending: dict[str, tuple[dict | None, dict]] = {}
     in_a_row = 0
     # set to end the run early: the cards that are being read are finished, the others are passed over
     ending = threading.Event()
@@ -825,7 +920,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     # the other cards gave has been saved
     failure: Exception | None = None
 
-    def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, bool, str] | None:
+    def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, dict, str] | None:
         if ending.is_set():
             return None
         return _identify_row(row, library, url, model, back_rotation, turn_images, likely=guess, verified=verified,
@@ -847,16 +942,20 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     continue
                 if outcome is None:
                     continue
-                result, turned, problem = outcome
+                result, to_turn, problem = outcome
                 card_id = cards[card]["card_id"]
+                if result is not None and keeps(cards[card], result):
+                    # (A card of which nothing was read counts as one that could not be read)
+                    anything = any(result.get(field) for field in CODE_FIELDS)
+                    result, to_turn, problem = {} if anything else None, {}, result["identify_note"]
                 if result is None:
                     unread.append(problem)
                     in_a_row += 1
                 else:
                     read.add(card_id)
                     in_a_row = 0
-                if result is not None or turned:
-                    pending[card_id] = (result, turned)
+                if result is not None or to_turn:
+                    pending[card_id] = (result, to_turn)
                 progress(len(read) + len(unread), len(todo))
                 if len(pending) >= SAVE_EVERY:
                     save(pending)
@@ -907,7 +1006,7 @@ def main(argv: list[str] | None = None) -> None:
         rows, alerts = identify_library(args.library, args.url, args.model, args.batch, args.redo, args.workers,
                                         args.back_rotation, not args.keep_images,
                                         say=lambda line: print(line, flush=True))
-    except IdentifyError as error:
+    except (IdentifyError, OSError) as error:
         raise SystemExit(str(error)) from error
 
     if not rows:

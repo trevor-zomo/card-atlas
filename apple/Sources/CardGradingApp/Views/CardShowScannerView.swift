@@ -491,7 +491,7 @@ struct CardShowScannerView: View {
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label("Choose card photo\u{2026}", systemImage: "photo.badge.magnifyingglass")
+                    Label("Choose card photo\u{2026}", systemImage: "photo")
                 }
                 .buttonStyle(.primary)
                 .disabled(isScanning)
@@ -1232,7 +1232,7 @@ struct CardShowScannerView: View {
         if isWaitingForBack, scanResult != nil {
             // the second photo of the same card: its back, where the card number is
             backPhotoData = data
-            backLines = await Task.detached(priority: .userInitiated) {
+            backLines = await Task.detached(priority: .userInitiated) { @VisionActor in
                 OnDeviceVisionEngine.readText(from: data)
             }.value
             isWaitingForBack = false

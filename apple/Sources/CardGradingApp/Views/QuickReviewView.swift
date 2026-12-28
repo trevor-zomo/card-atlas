@@ -11,7 +11,7 @@ struct QuickReviewLink: View {
         if let info = home.quickReview,
            scope.isEmpty || info.count == 0 || info.loadID == scope,
            info.count > 0 || home.reviewItems(loadID: scope).contains(where: { $0.kind == "suggested" && !$0.later }) {
-            OrganizerLink(symbol: "rectangle.stack.badge.checkmark",
+            OrganizerLink(symbol: "checkmark.rectangle.stack",
                           title: info.count > 0 ? "Resume Quick Review" : "Quick Review",
                           subtitle: info.count > 0 ? "\(info.reviewed) of \(info.count) marked" :
                             "Check clear matches in groups of 10, 25 or 50") {

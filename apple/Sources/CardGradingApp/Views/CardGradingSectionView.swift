@@ -63,7 +63,7 @@ struct CardGradeReviewSection: View {
 
     private func factorRow(_ factor: GradeExplanation.Factor) -> some View {
         let hasImage = !card.frontFile.isEmpty || (factor.area != "centering" && !card.backFile.isEmpty)
-        let available = hasImage && store.connectionStatus.isOnline
+        let available = !card.hasCutFlag && hasImage && store.connectionStatus.isOnline
         return Button {
             inspect(factor)
         } label: {
@@ -72,7 +72,7 @@ struct CardGradeReviewSection: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text(factor.name).font(.item.weight(.semibold))
                         Spacer(minLength: 4)
-                        Text(factor.limit.map { "Up to \($0)" } ?? "Unknown")
+                        Text(card.hasCutFlag ? "Paused" : (factor.limit.map { "Up to \($0)" } ?? "Unknown"))
                             .font(.note.weight(.semibold)).monospacedDigit()
                     }
                     Text(factor.detail).font(.note)

@@ -300,6 +300,40 @@ struct CardGradingKitTests {
         }
     }
 
+    @Test("Prices for grades 1–5 survive the offline guide, edits and older library snapshots")
+    func lowerGradePrices() throws {
+        let json = #"{"card_id":"c","price_psa2":"4.25","price_psa4":"8.00","price_psa5":"0.00"}"#
+        let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        #expect(card.pricePsa2 == "4.25" && card.pricePsa3.isEmpty)
+        #expect(CardLogic.bestPricedGrade(card) == 4)
+        var draft = CardEditDraft(card)
+        draft.values.pricePsa3 = "6.50"
+        #expect(draft.edits.map(\.id) == ["price_psa3"])
+        let guide = try JSONDecoder().decode(GuideCard.self, from: Data(#"{"number":"1","psa3":"6.50"}"#.utf8))
+        #expect(guide.hasPrice && guide.price(at: 3) == "6.50")
+        #expect(guide.price(at: 2).isEmpty && guide.price(at: 0).isEmpty)
+        let cached = try JSONDecoder().decode(GuideCard.self, from: JSONEncoder().encode(guide))
+        #expect(cached == guide)
+    }
+
+    @Test("The exact grade comparison preserves cents, losses, missing prices and scan warnings")
+    func reviewComparison() throws {
+        let json = """
+        {"card_id":"c","review_summary":{"source":"ai","grade":4,"recommendation":"Check the grade","reason":"",
+          "comparison":{"grade":4,"raw":425,"price":1200,"fee":2500,"net":-1300,
+          "gain":-1725,"break_even":2925,"above_limit":true}}}
+        """
+        let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        let quote = try #require(card.review.comparison)
+        #expect(quote.grade == 4 && quote.price == 1200 && quote.aboveLimit)
+        #expect(quote.net == -1300 && quote.gain == -1725 && quote.breakEven == 2925)
+        let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        #expect(cached.review == card.review)
+        let unknown = #"{"raw":425,"fee":2500,"break_even":2925,"above_limit":false}"#
+        let scan = try JSONDecoder().decode(CardReviewSummary.Comparison.self, from: Data(unknown.utf8))
+        #expect(scan.grade == nil && scan.price == nil && scan.net == nil && scan.gain == nil)
+    }
+
     @Test("A saved grade keeps its source and range, and older offline snapshots stay usable")
     func cardReviewSummary() throws {
         let json = """
@@ -743,6 +777,53 @@ struct CardGradingKitTests {
         #expect(alternate.map { $0.front.lastPathComponent } == ["p1.jpg", "p10.jpg"])
         #expect(alternate.map { $0.back?.lastPathComponent } == ["p2.jpg", nil])
         #expect(ScanFolder.pairs(in: pages, singleSided: true).count == 3)
+    }
+
+    /// The same names as in tests/test_capture.py: the server pairs a folder of its own as the app pairs this one.
+    @Test("Names that scanning programs give pair every front with its back", arguments: [
+        ["Scan.jpeg", "Scan 1.jpeg", "Scan 2.jpeg", "Scan 3.jpeg", "Scan 10.jpeg", "Scan 11.jpeg"],
+        ["Scan.jpg", "Scan (2).jpg", "Scan (3).jpg", "Scan (4).jpg"],
+        ["Card.tif", "Card-1.tif", "Card-2.tif", "Card-3.tif"],
+        ["front1.jpg", "back1.jpg", "front2.jpg", "back2.jpg", "front10.jpg", "back10.jpg"],
+        ["box 1 Front.png", "box 1 Back.png", "box 2 Front.png", "box 2 Back.png"],
+        ["1 frontside.png", "1 backside.png", "2 frontside.png", "2 backside.png"],
+        ["Backman_front.jpg", "Backman_back.jpg", "Frontier_front.jpg", "Frontier_back.jpg"],
+        ["Frontier 1.jpg", "Frontier 2.jpg", "Frontier 3.jpg", "Frontier 4.jpg"],
+    ])
+    func scanNames(files: [String]) {
+        let urls = files.map { URL(fileURLWithPath: "/scans/" + $0) }
+        for given in [urls, urls.reversed(), urls.sorted { $0.path < $1.path }] {
+            let cards = ScanFolder.pairs(in: given, singleSided: false)
+            #expect(cards.flatMap { [$0.front.lastPathComponent, $0.back?.lastPathComponent] } == files)
+        }
+    }
+
+    @Test("Names that say their side tell which side is missing", arguments: [
+        // the files, the cards (front and back), and the fronts alone
+        (["front1.jpg", "front2.jpg", "front3.jpg", "back3.jpg", "back1.jpg"],
+         ["front1.jpg back1.jpg", "front2.jpg", "front3.jpg back3.jpg"], ["front1.jpg", "front2.jpg", "front3.jpg"]),
+        // a back without its front is a card of its own, where it lay in the stack
+        (["front1.jpg", "front3.jpg", "back1.jpg", "back2.jpg", "back3.jpg", "back10.jpg"],
+         ["front1.jpg back1.jpg", "back2.jpg", "front3.jpg back3.jpg", "back10.jpg"], ["front1.jpg", "front3.jpg"]),
+        // files that all show the front are of a card each
+        (["front1.jpg", "front2.jpg", "front10.jpg"], ["front1.jpg", "front2.jpg", "front10.jpg"],
+         ["front1.jpg", "front2.jpg", "front10.jpg"]),
+        // if all say back and none says front, that is a part of the name they share: pages in their order
+        (["throwback_001.jpg", "throwback_002.jpg", "throwback_003.jpg", "throwback_004.jpg"],
+         ["throwback_001.jpg throwback_002.jpg", "throwback_003.jpg throwback_004.jpg"],
+         ["throwback_001.jpg", "throwback_002.jpg", "throwback_003.jpg", "throwback_004.jpg"]),
+        (["Back room 1.jpg", "Back room 2.jpg", "Back room 10.jpg"], ["Back room 1.jpg Back room 2.jpg", "Back room 10.jpg"],
+         ["Back room 1.jpg", "Back room 2.jpg", "Back room 10.jpg"]),
+        // these count the pages: no card has both sides
+        (["scan_1_front.jpg", "scan_2_back.jpg", "scan_3_front.jpg", "scan_4_back.jpg"],
+         ["scan_1_front.jpg scan_2_back.jpg", "scan_3_front.jpg scan_4_back.jpg"],
+         ["scan_1_front.jpg", "scan_3_front.jpg"]),
+    ])
+    func scanNamesWithAMissingSide(files: [String], cards: [String], fronts: [String]) {
+        let urls = files.map { URL(fileURLWithPath: "/scans/" + $0) }
+        let pairs = ScanFolder.pairs(in: urls, singleSided: false)
+        #expect(pairs.map { [$0.front, $0.back].compactMap(\.?.lastPathComponent).joined(separator: " ") } == cards)
+        #expect(ScanFolder.pairs(in: urls, singleSided: true).map(\.front.lastPathComponent) == fronts)
     }
 
     @Test("Scanner discovery, missing prices and explicit zero are different states")

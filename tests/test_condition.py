@@ -1,11 +1,13 @@
 import math
+import threading
 
+import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, condition, defects, prices  # noqa: E402
+from card_grading import app, condition, defects, prices, rgb  # noqa: E402
 
 BACKING = (198, 207, 215)
 BORDER = (245, 245, 238)
@@ -22,6 +24,33 @@ def make_card(border=BORDER, size=(750, 1050)):
     card = Image.new("RGB", size, border)
     card.paste((150, 40, 40), (40, 40, size[0] - 40, size[1] - 40))
     return card
+
+
+def test_duplex_work_stays_serial_for_large_or_shared_images(monkeypatch):
+    front, back = make_card(), make_card()
+    owner = threading.get_ident()
+
+    def identify_thread(side, image):
+        return threading.get_ident()
+
+    assert rgb.process_sides(front, None, identify_thread) == {"front": owner}
+    assert rgb.process_sides(front, front, identify_thread) == {"front": owner, "back": owner}
+    result = rgb.process_sides(front, back, identify_thread)
+    assert list(result) == ["front", "back"] and result["front"] == owner and result["back"] != owner
+    monkeypatch.setattr(rgb, "MAX_PARALLEL_PIXELS", front.width * front.height - 1)
+    assert rgb.process_sides(front, back, identify_thread) == {"front": owner, "back": owner}
+
+
+def test_duplex_assessment_preserves_mixed_resolution_evidence_and_order(monkeypatch):
+    front, back = scan_of(make_card()), scan_of(make_card(border=(180, 135, 85)))
+    scans = [(front, None, True, None, 300), (front.resize((1556, 2156)), back.resize((1556, 2156)), True, None, 600),
+             (front, back, True, None, 300)]
+    edges = [("top", ""), ("bottom", "top"), ("top", "bottom")]
+    parallel = condition.assess_scans(scans, feed_edges=edges)
+    monkeypatch.setattr(rgb, "MAX_PARALLEL_PIXELS", 0)
+    serial = condition.assess_scans(scans, feed_edges=edges)
+    assert parallel == serial and parallel.front_centrings == serial.front_centrings
+    assert len(parallel.front_centrings) == 3 and parallel.back_corners_seen is not None
 
 
 def rounded(scan, corners, radius, margin=14):
@@ -227,12 +256,67 @@ def test_no_estimate_without_a_corner():
     assert prices.scan_grade({"centering_worst": "52", "condition_grade": "9"}) == 9
 
 
+def test_shared_colour_measurements_keep_signed_cast_and_backing_threshold():
+    from card_grading.centering import BorderAnalysis
+
+    pixels = np.array([[[255, 0, 0], [0, 0, 255], [160, 160, 167], [161, 161, 167], [0, 0, 0]]], dtype=np.uint8)
+    face = BorderAnalysis(pixels)
+    assert face.blue.tolist() == [[-255, 255, 7, 6, 0]]
+    field, marks, surround = condition._colour_fields(face)
+    assert all(array.dtype == np.float32 for array in (field, marks, surround))
+    # A neutral cast just over the threshold is backing. At the threshold it is a mark.
+    assert marks.tolist() == [[0, 0, 0, 2 * condition.TOLERANCE, 0]]
+    assert surround.tolist() == [[0, 0, 255, 0, 255]]
+    assert field[0, 0] == field[0, 1] == 0 and field[0, -1] == 255
+
+
+def test_measure_each_face_once_even_when_the_front_has_no_measurable_border(monkeypatch):
+    from card_grading import app_cards, boundary, centering
+
+    front = Image.new("RGB", (500, 700), "black")
+    back = scan_of(make_card(size=(500, 700)))
+    alignment = boundary.measurement_plan
+    measure = centering.BorderAnalysis.measure
+    aligned, measured = [], []
+
+    def count_plan(image, clipped):
+        aligned.append(image)
+        return alignment(image, clipped)
+
+    def count_border(face, start):
+        measured.append(face.pixels.shape)
+        return measure(face, start)
+
+    monkeypatch.setattr(boundary, "measurement_plan", count_plan)
+    monkeypatch.setattr(centering.BorderAnalysis, "measure", count_border)
+    row = app_cards.measure_images([(front, back, False, 300)], 300)
+    # The two faces can start in either order, but each must be processed exactly once.
+    assert sorted(map(id, aligned)) == sorted((id(front), id(back)))
+    assert sorted(measured) == [(700, 500, 3), (728, 528, 3)]
+    assert "centering_worst" not in row and row["corners_seen"] == "0"
+
+
+def test_printed_borders_survive_missing_stock_and_remain_in_each_scans_native_pixels():
+    from card_grading import app_cards, centering
+
+    first = make_card(size=(500, 700))
+    fine = first.resize((1000, 1400), Image.Resampling.NEAREST)
+    blank = Image.new("RGB", (500, 700), "black")
+    scans = [(first, None, False, None, 300), (blank, None, False, None, 300), (fine, None, False, None, 600)]
+    assessed = condition.assess_scans(scans, 300)
+    assert assessed.front_centrings == (centering.Centering(40, 40, 40, 40), None,
+                                       centering.Centering(80, 80, 80, 80))
+    assert assessed.grade is None and assessed.corners_seen == 0
+    row = app_cards.measure_images([(front, back, cut, dpi) for front, back, cut, _, dpi in scans], 300)
+    assert row["centering_worst"] == "50" and not row["condition_grade"]
+
+
 def test_edge_support_is_local_to_each_corner():
     # The top edge crosses the scan boundary. Its left corner is visible and
     # its right corner is cut off even though they share a fitted line.
     tilted = scan_of(make_card(), 20).rotate(1, Image.Resampling.BICUBIC, fillcolor=BACKING)
     scan = tilted.crop((0, 20, tilted.width, tilted.height))
-    look = condition._look(scan, 300, "front", None)
+    _, look = condition._look(scan, 300, "front", None)
     assert set(look.wear) == {"top-left", "bottom-left", "bottom-right"}
     view = condition.inspect_boundary(scan, 300, "front")
     assert view["corners_seen"] == 3
@@ -242,7 +326,7 @@ def test_edge_support_is_local_to_each_corner():
     assert view["edges"]["top"][-1][-1][0] < scan.width / 2
     assert condition.assess(scan, dpi=600).grade <= 9
     flipped = scan.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-    look = condition._look(flipped, 300, "front", None)
+    _, look = condition._look(flipped, 300, "front", None)
     assert set(look.wear) == {"top-right", "bottom-left", "bottom-right"}
 
 
@@ -434,6 +518,46 @@ def test_a_black_border_with_a_white_frame_is_measured_like_1971_topps():
     assert centering.scan_start(tight) == "bottom"
 
 
+@pytest.mark.parametrize("slope", [-.023, .023])
+def test_a_tilted_white_rule_can_be_measured_only_with_support_from_the_outer_edge(slope):
+    import numpy as np
+
+    from card_grading import centering
+
+    straight = np.asarray(scan_of(black_framed_card(shift=-12, white_header=True), margin=18))
+    h, w = straight.shape[:2]
+    y, x = np.indices((h, w))
+    displacement = np.rint((x - w / 2) * slope).astype(int)
+    tilted = straight[(y - displacement) % h, x]
+    found = centering.measure_dark_framed(Image.fromarray(tilted), "top")
+    assert found and found.left_right == "30/70" and found.top_bottom == "50/50"
+    assert not found.made_up
+
+    # Erase most of the white rule, or the independent physical edge used
+    # to establish its slope. The header and partial stripe are insufficient.
+    broken = tilted.copy()
+    broken[h - 80:h - 28, w // 4:3 * w // 4] = (62, 86, 43)
+    assert centering.measure_dark_framed(Image.fromarray(broken)) is None
+    unbacked = tilted.copy()
+    unbacked[h - 28:] = (6, 5, 6)
+    assert centering.measure_dark_framed(Image.fromarray(unbacked)) is None
+
+
+def test_wide_dark_sides_need_a_sustained_white_frame_on_all_four_edges():
+    from card_grading import centering
+
+    def example(side, thickness):
+        card = Image.new("RGB", (750, 1050), (5, 5, 5))
+        card.paste((245, 245, 237), (side, 215, 750 - side, 1015))
+        card.paste((72, 138, 100), (side + thickness, 215 + thickness, 750 - side - thickness, 1015 - thickness))
+        return scan_of(card)
+
+    measured = centering.measure_dark_framed(example(37, 8))
+    assert measured is not None and measured.top_share == centering.DARK_FRAMED_TOP_SHARE
+    assert centering.measure_dark_framed(example(37, 1)) is None
+    assert centering.measure_dark_framed(example(45, 8)) is None
+
+
 def test_a_black_bordered_card_tells_chipped_corners_from_missing_ones():
     clean = condition.assess(scan_of(black_framed_card()), None, dpi=600)
     assert clean.grade == 10 and clean.corner_wear < 0.05
@@ -602,6 +726,19 @@ def test_the_other_face_and_missing_edges_constrain_the_preview():
     assert front_view["limiters"] == back_view["limiters"]
     assert {cap["side"] for cap in front_view["limiters"]} == {"back"}
     assert not back_view["edges"] and all("marks" not in tip for tip in back_view["corners"].values())
+    # the limits may be those of another scale, where the tips measure a little less or more
+    limiters = [{"side": side, "metric": "wear", "location": name}
+                for side, name in (("back", "top-left"), ("back", "top-right"), ("front", "top-left"))]
+    limits = {"ceiling": 5, "without_shadows": 5, "limiters": limiters, "edges": {},
+              "corners": {"tl": {"without_wear": 7}, "tr": {"without_wear": 6}}}
+    there = defects.inspect(back.crop((14, 0, back.width, back.height)), 600, "back", True, scan, limits_of=limits)
+    report = there["defects"]
+    assert {key: report[key] for key in ("ceiling", "without_shadows", "limiters")} == {
+        key: limits[key] for key in ("ceiling", "without_shadows", "limiters")}
+    assert {code: tip["without_wear"] for code, tip in report["corners"].items()} == {"tr": 6, "br": 5}
+    assert there["corners"]["tr"] == defects.inspect(
+        back.crop((14, 0, back.width, back.height)), 600, "back", True, scan)["corners"]["tr"]
+    assert [(entry["region"], entry["without"]) for entry in report["evidence"]["review"]] == [("tr", 6)]
     clipped = defects.inspect(scan.crop((14, 0, scan.width, scan.height)), 600, "front", cut_off=True)
     assert clipped["cut_edge"] == "left"
     assert not ({"tl", "bl"} & clipped["defects"]["corners"].keys())

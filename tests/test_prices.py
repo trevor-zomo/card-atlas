@@ -82,6 +82,21 @@ def test_grading_is_judged_by_a_grade_that_the_card_can_reach():
     assert prices.long_shot(card | {"year": "1981"}) == (10, 148.0)
 
 
+@pytest.mark.parametrize("code", ["", JACKSON["card_code"]])
+def test_two_matching_faces_require_the_full_player_even_without_a_code(code):
+    row = JACKSON | dict(read_source="device", read_front="Reggie Jackson", read_back="REGGIE JACKSON",
+                         read_number="#650", card_code=code)
+    wrong = JACKSON | dict(player="RICK JACKSON", price_ungraded="1.23", source="demo", as_of="")
+    variation = wrong | dict(player="REGGIE JACKSON (ROOKIE CARD)", price_ungraded="4.56")
+    assert not prices.guide_prices(row, [wrong])["price_ungraded"]
+    assert not prices.guide_prices(row, [wrong | {"player": "RICK JACKSON (PHOTO REGGIE JACKSON)"}])["price_product"]
+    result = prices.guide_prices(row, [wrong, variation])
+    assert result["price_ungraded"] == "4.56" and result["price_note"] == ""
+    # Unrelated old readings are no reason to override the ordinary lookup rules.
+    for stale in ({"read_number": "10"}, {"read_back": "DAVE FROST"}, {"player": "RICK JACKSON"}):
+        assert prices.guide_prices(row | stale, [wrong])["price_ungraded"] == "1.23"
+
+
 def test_a_misread_card_number_does_not_get_another_cards_prices(tmp_path):
     frost = JACKSON | {"card_id": "box01-0002", "card_code": "1981-FLEER-574-FROST", "card_number": "574",
                        "player": "DAVE FROST"}
@@ -119,6 +134,19 @@ def test_a_misread_card_number_does_not_get_another_cards_prices(tmp_path):
 def test_amounts_are_read_as_they_are_meant():
     assert [prices._amount(text) for text in ("$1,250", "12,50", "19", "inf", "nan", "about 5", "-3", "")] \
         == ["1250.00", "12.50", "19.00", "", "", "", "", ""]
+    assert [prices._amount(text) for text in ("1.234,50", "1.234.567,8", "1,234.50", "1.23")] \
+        == ["1234.50", "1234567.80", "1234.50", "1.23"]
+
+
+def test_an_own_value_of_nothing_counts():
+    row = {"price_ungraded": "20.00", "value": "0.00"}
+    assert prices.raw_worth(row) == 0 and prices.set_aside_reasons(row) == []
+    assert prices.raw_worth(row | {"value": ""}) == 20 and prices.raw_worth(row | {"value": "3"}) == 3
+
+
+def test_a_gain_of_exactly_the_target_is_enough():
+    row = {"year": "1990", "price_ungraded": "53.20", "price_psa9": "128.20", "price_psa10": "128.20"}
+    assert prices.grading_gain(row, 25.0) == prices.long_shot_gain(row, 25.0) == 50.0
 
 
 def test_backup_copies_what_is_new(tmp_path):
@@ -154,9 +182,8 @@ def test_backup_bears_a_disk_that_keeps_times_less_precisely(tmp_path):
 
 
 def test_mid_grade_psa6_and_psa7_judging_and_legacy_guide_compat():
-    assert prices.GRADED_FIELDS == {
-        10: "price_psa10", 9: "price_psa9", 8: "price_psa8", 7: "price_psa7", 6: "price_psa6",
-    }
+    assert list(prices.GRADED_FIELDS) == list(range(10, 0, -1))
+    assert prices.GRADED_FIELDS == {n: f"price_psa{n}" for n in range(1, 11)}
     # Pre-1980 card with no PSA 8 price falls back to PSA 7 when available
     vintage = {
         "year": "1975", "price_ungraded": "17.27",

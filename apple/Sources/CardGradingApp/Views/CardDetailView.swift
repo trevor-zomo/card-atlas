@@ -81,7 +81,7 @@ struct CardDetailView: View {
     }
 
     private var geometryTaskKey: String {
-        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(store.serverURLString)|\(store.connectionStatus.isOnline)"
+        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(card?.miscut ?? "")|\(store.serverURLString)|\(store.connectionStatus.isOnline)"
     }
 
     var body: some View {
@@ -238,6 +238,10 @@ struct CardDetailView: View {
             .task(id: geometryTaskKey) {
                 let key = geometryTaskKey
                 inspectGeometry = nil
+                if card?.hasCutFlag == true {
+                    if stageMode == .centering { stageMode = .card }
+                    return
+                }
                 guard card?.frontFile.isEmpty == false, store.connectionStatus.isOnline else { return }
                 let geometry = await store.loadInspectGeometry(cardId: currentId)
                 guard !Task.isCancelled, key == geometryTaskKey else { return }
@@ -288,7 +292,7 @@ struct CardDetailView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 if let card {
-                    Text("Find \(card.rescanTitle) · \(card.physicalLocation). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite long edge first.")
+                    Text("Find \(card.rescanTitle) · \(card.physicalLocation). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite edge first.")
                 }
             }
             .sheet(item: Binding(
@@ -420,7 +424,7 @@ struct CardDetailView: View {
                             }
                         }, perform: performGradeAction)
                     }
-                    if card.gradeReview?.action != "verify" || card.hasAIGrade {
+                    if !card.hasCutFlag && (card.gradeReview?.action != "verify" || card.hasAIGrade) {
                         CardAIGradeSectionView(card: card)
                     }
                 }.id(Destination.explanation)
@@ -432,8 +436,12 @@ struct CardDetailView: View {
                 }.id(Destination.prices)
                 Divider()
                 DisclosureGroup("Centering measurements", isExpanded: $expandedCentering) {
-                    CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
-                                             onMeasure: { measureCard(card.cardId) })
+                    if card.hasCutFlag {
+                        Text("Centering is paused because the visible frame may include another card.").font(.note)
+                    } else {
+                        CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
+                                                 onMeasure: { measureCard(card.cardId) })
+                    }
                 }.id(Destination.centering)
             }
             .font(.item.weight(.medium))
@@ -461,7 +469,8 @@ struct CardDetailView: View {
     private func overview(_ card: Card, proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 14) {
             CardReviewOverview(card: card, explain: { reveal(.explanation, proxy: proxy) },
-                               showPrices: { reveal(.prices, proxy: proxy) })
+                               showPrices: { reveal(.prices, proxy: proxy) },
+                               setCut: { saveField("miscut", $0) }, savingCut: savingGrade)
             ConditionOverview(card: card, isMeasuring: isMeasuring, perform: performGradeAction,
                 explain: { reveal(.explanation, proxy: proxy) }, centering: { showCentering(proxy: proxy) },
                 inspect: inspect, ownGrade: { reveal(.owner, proxy: proxy) })
@@ -765,6 +774,7 @@ struct CardDetailView: View {
     }
 
     private func reloadGeometry() {
+        guard card?.hasCutFlag != true else { return }
         let cardId = currentId
         Task {
             let key = geometryTaskKey

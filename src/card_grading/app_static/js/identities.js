@@ -18,20 +18,6 @@ function lastIdentity() {
 const identityFields = ["year", "brand", "card_number", "player"];
 const identitySet = c => [c.year, nice(c.brand), "#" + c.card_number].join(" ");
 
-function identityEntry() {
-  const queue = identityQueue(), left = queue.items.length, unread = queue.items.filter(i => i.status === "waiting").length;
-  const check = queue.items.filter(i => i.status === "review").length;
-  const hint = [cardsOf(left) + " to review", unread ? unread + " unread" :
-    check ? "Check details on " + check : queue.confirmed ? queue.confirmed + " confirmed" : "Compare both sides"].join(" · ");
-  const icon = svgEl("svg", {viewBox:"0 0 24 24", fill:"none", stroke:"currentColor", "stroke-width":"1.8",
-    "stroke-linecap":"round", "stroke-linejoin":"round", "aria-hidden":"true"});
-  icon.append(svgEl("path", {d:"M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v5M7 8h8M7 12h3m8.8 6.8L22 22"}));
-  icon.append(svgEl("circle", {cx:"16", cy:"16", r:"4"}));
-  return h("button", {type:"button", className:"center-entry", onclick:() => openIdentities()},
-    h("span", {className:"center-icon"}, icon), h("span", {}, h("strong", {}, "Identify cards"), h("small", {}, hint)),
-    h("span", {ariaHidden:"true"}, "›"));
-}
-
 function identityMessage(message = "") {
   $("identity-message").textContent = message;
   $("identity-message").hidden = !message;
@@ -48,16 +34,23 @@ function identityProgress() {
   const {items, confirmed} = identityQueue(), total = items.length + confirmed;
   const job = lanes.work, running = busy("work") && job.kind === "identities";
   const reading = running && job.total ? "Reading " + job.done + " of " + job.total : "Reading cards…";
-  $("identity-progress").replaceChildren(h("span", {}, running ? reading : confirmed + " confirmed · " + items.length + " left"),
-    h("progress", {max:running ? job.total || 1 : total || 1, value:running ? job.done || 0 : confirmed,
-      ariaLabel:running ? "Cards read" : "Identities confirmed"}),
-    running && job.cancellable ? centerButton("Stop", () => run("/api/cancel", {lane:"work"})) : "");
+  // (made once and then changed in place: Stop is still there when the press on it ends, and keeps the keyboard)
+  const box = $("identity-progress");
+  if (!box.children.length)
+    box.append(h("span"), h("progress"), centerButton("Stop", () => run("/api/cancel", {lane:"work"})));
+  const [words, bar, stop] = box.children;
+  words.textContent = running ? reading : confirmed + " confirmed · " + items.length + " left";
+  Object.assign(bar, {max:running ? job.total || 1 : total || 1, value:running ? job.done || 0 : confirmed,
+    ariaLabel:running ? "Cards read" : "Identities confirmed"});
+  stop.hidden = !running || !job.cancellable;
+  if (stop.hidden) stop.blur();
   if (idReview.readJob && !running && job?.number === idReview.readJob) {
     idReview.readJob = null;
     identityMessage(job.problem || job.message);
   }
   for (const button of identityDialog.querySelectorAll("[data-read]"))
     button.disabled = busy("work") || idReview.writing || disconnected();
+  if (!idReview.writing) holdFocus(identityDialog);
 }
 function identityFilters() {
   const cards = centerCards();
@@ -305,7 +298,7 @@ function editIdentity(fields) {
 
 async function identityDecision(action, fields) {
   const data = idReview.data;
-  if (!data || idReview.writing) return;
+  if (!data || idReview.writing || secondClick) return;
   if (action === "confirm" && data.check_pair && !idReview.checkedPair) {
     identityMessage("Check both sides of the physical card, or choose Review later.");
     return;

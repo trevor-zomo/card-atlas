@@ -1,11 +1,16 @@
 import base64
+import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,7 +20,7 @@ from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, capture, card_driver, grader, identify  # noqa: E402
+from card_grading import app, backup, capture, card_driver, grader, identify  # noqa: E402
 
 BORDER = (245, 245, 238)
 
@@ -74,8 +79,12 @@ def wait_for_job(server, lane=None):
 
 def test_clean_field():
     assert app.clean_field("value", "$1,234.5") == "1234.50"
+    assert app.clean_field("price_psa8", "175,00") == "175.00"   # all that many a phone's keypad offers
     assert app.clean_field("own_grade", "08") == "8"
     assert app.clean_field("player", "  nolan   ryan ") == "NOLAN RYAN"
+    for typed, number in (("#371", "371"), ("No. 371", "371"), ("no 371", "371"), ("98t", "98T"), ("NNO", "NNO"),
+                          ("No-1", "NO-1"), ("#", "#")):
+        assert app.clean_field("card_number", typed) == number
     assert app.clean_field("rarity", "") == ""
     for field, value in [("value", "a lot"), ("value", "-1"), ("own_grade", "11"), ("own_grade", "7.5"),
                          ("year", "81"), ("status", "fine"), ("status", ""), ("note", "x" * 500)]:
@@ -110,6 +119,13 @@ def test_update_card_gives_it_a_code_and_an_alert(server, library):
     assert call(url, {"value": "a lot"})[0] == 400
     assert call(url, {"card_id": "other"})[0] == 400
     assert call(server + "/api/card/box01-0099", {"value": "1"})[0] == 404
+    # an edit of a card that has changed since is refused, and the page is told how the card stands
+    shown = call(url, {"note": "from grandpa"})[1]
+    now = call(url, {"own_grade": "9"})[1]
+    status, answer = call(url, {"note": "from grandma", "_version": shown["edit_version"]})
+    assert status == 409 and "another device" in answer["error"]
+    assert answer["card"] == {key: value for key, value in now.items() if key != "activity_id"}
+    assert answer["card"]["own_grade"] == "9" and answer["card"]["note"] == "from grandpa"
 
 
 def test_images_and_rotation(server, library):
@@ -174,6 +190,19 @@ def test_a_failed_job_says_why(server, tmp_path):
     job = wait_for_job(server)
     assert job["state"] == "failed" and "No scans found" in job["message"]
     assert call(server + "/api/import", {"batch": "box02", "folder": str(tmp_path / "missing")})[0] == 400
+
+
+def test_a_job_that_finds_the_catalogue_unusable_repeats_what_it_says(library):
+    api = app.CardApp(library, url=NO_READER)
+
+    def work(job):
+        (library / "cards.csv").write_text("no,cards\n1,2\n")
+        app.read_catalogue(library)
+
+    api.start("Assess", work)
+    job = api.jobs["work"]
+    wait_until(lambda: job.state != "running")
+    assert job.state == "failed" and job.message.startswith(str(library / "cards.csv")) and not job.log
 
 
 def test_legacy_train_endpoint_is_removed(server):
@@ -275,6 +304,70 @@ def test_assess_puts_cards_right_that_were_saved_back_first(server, library, tmp
     assert "had the back" not in wait_for_job(server)["message"]
 
 
+def damage(path):
+    """Write over the first pages of a database, as a disk or a sync program that goes wrong does."""
+    for suffix in ("-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    data = path.read_bytes()
+    path.write_bytes(b"\xff" * 4096 + data[4096:])
+
+
+def test_a_library_whose_database_is_damaged_opens_with_its_cards(library, serve_library):
+    before = app.read_catalogue(library)
+    damage(library / "cards.db")
+    with serve_library(library, url=NO_READER) as (_, server):
+        assert call(server + "/api/card/box01-0002", {"own_grade": "8"})[0] == 200
+        (event,) = [item for item in call(server + "/api/activity")[1]["items"] if item["kind"] == "notice"]
+        assert event["title"] == "Rebuilt the damaged card database" and event["count"] == 3
+        assert not event["can_undo"] and event["status"] == "Old file kept"
+        columns, rows = app.read_catalogue(library)
+        assert [row.pop("own_grade") for row in rows] == ["", "8", ""]
+        assert [{key: row[key] for key in before[0]} for row in rows] == before[1]
+        assert len(list(library.glob("cards.db.damaged-*"))) == 1
+
+        # ... and also when that happens while it is open
+        damage(library / "cards.db")
+        assert call(server + "/api/card/box01-0003", {"own_grade": "7"})[0] == 200
+    assert [row["own_grade"] for row in app.read_catalogue(library)[1]] == ["", "8", "7"]
+
+
+def test_a_library_that_cannot_be_read_ends_the_app_with_a_sentence(library):
+    damage(library / "cards.db")
+    (library / "cards.csv").write_text("no,cards\n1,2\n")
+    with pytest.raises(SystemExit) as ended:
+        app.main(["--library", str(library), "--port", "0", "--no_browser"])
+    said = str(ended.value)
+    assert said.startswith(str(library / "cards.db")) and said.endswith("Restore the library from a backup")
+
+
+def test_a_damaged_database_without_a_usable_file_beside_it_is_left_as_it_is(library, monkeypatch):
+    damage(library / "cards.db")
+    (library / "cards.csv").write_text("Name,Price\nNolan Ryan,12\n")
+    before = {path.name: path.read_bytes() for path in library.iterdir() if path.is_file()}
+    with pytest.raises(SystemExit) as ended:
+        app.main(["--library", str(library), "--port", "0"])
+    assert "Restore the library from a backup" in str(ended.value)
+    assert before.items() <= {path.name: path.read_bytes() for path in library.iterdir() if path.is_file()}.items()
+
+
+def test_an_edit_that_meets_a_spreadsheet_is_refused_with_a_plain_sentence(server, library, monkeypatch):
+    from card_grading import catalogue
+
+    path = library / "cards.csv"
+    real = catalogue._require_seen
+
+    def saved_meanwhile(conn, csv_path):   # between the reading of the rows and the writing of them
+        monkeypatch.setattr(catalogue, "_require_seen", real)
+        path.write_bytes(path.read_bytes().replace(b"box01-0001,", b'box01-0001 ,'))
+        real(conn, csv_path)
+
+    monkeypatch.setattr(catalogue, "_require_seen", saved_meanwhile)
+    status, answer = call(server + "/api/card/box01-0002", {"own_grade": "8"})
+    assert (status, answer["error"]) == (409, "cards.csv was changed by another program in the meantime. "
+                                              "This change was not saved: try again")
+    assert call(server + "/api/card/box01-0002", {"own_grade": "8"})[0] == 200
+
+
 def test_the_app_can_be_started_with_model_servers_of_its_own(library):
     servers = "http://localhost:8001,http://localhost:8002"
     state = app.CardApp(library, servers).state()
@@ -352,10 +445,14 @@ def test_assess_on_a_library_from_before_the_sides_column_keeps_its_shape(server
     assert {row["sides"] for row in rows} == {"checked"}
 
 
-def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server, library):
+def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server, library, monkeypatch, capsys):
     (library / "images/box01/box01-0001_front.jpg").unlink()
     status, answer = call(server + "/api/card/box01-0001/rotate", {"side": "front", "degrees": 180})
     assert status == 500 and "FileNotFoundError" in answer["error"]
+    # ... and so is one that meets a mistake of the app: without an answer, the queue of an app never gets past it
+    monkeypatch.setattr(app.CardApp, "state", lambda self: object().encode)
+    assert call(server + "/api/state") == (500, {"error": "AttributeError: 'object' object has no attribute 'encode'"})
+    assert "Traceback" in capsys.readouterr().err
     # refused before it is read: what the request says of its own length is enough
     assert call(server + "/api/card/box01-0002", {"note": "x"}, {"Content-Length": "2000000"})[0] == 413
     assert call(server + "/api/card/box01-0002", {"note": "x"}, {"Content-Length": "-1"})[0] == 413
@@ -817,6 +914,8 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     assert call(url)[1]["session"] == "new"
     for invalid in ({"edge": "C"}, {"session": "../other"}, {"profile": "invalid"}):
         assert call(url, options | invalid)[0] == 400
+    for invalid in [None, "100", {"detail": 1}, {"double_feed": []}, {"quality": 100}, {"detail": True}]:
+        assert call(url, options | {"capture_options": invalid})[0] == 400
     assert not started.is_set()
     assert call(url, options)[0] == 200 and started.wait(5)
     assert call(url, options)[0] == 409
@@ -833,11 +932,25 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
         assert response.headers["Content-Type"] == "image/tiff" and response.read() == originals[0]
     with urllib.request.urlopen(base + "saved_2.png") as response:
         assert response.headers["Content-Type"] == "image/png"
+    with urllib.request.urlopen(base + "source_1.png") as response:
+        assert response.headers["Content-Type"] == "image/png"
+        with Image.open(io.BytesIO(response.read())) as view:
+            assert 1050 < view.width < 1296 and 750 < view.height < 1181
+    assert call(base + "source_3.png")[0] == 404
+    assert call(base + "source_01.png")[0] == 404
+    status, review = call(base + "edges.json")
+    assert status == 200 and review["channels"] == report["channels"]
+    assert call(base + "report.json")[1] == report
     assert call(base + "request.json")[0] == 404 and call(base + "..%2Fcards.csv")[0] == 404
     sample = library / "calibration" / report["session"] / report["id"] / "crop_1.jpg"
     sample.unlink()
     sample.symlink_to(library / "cards.csv")
     assert call(base + sample.name)[0] == 404
+    tiff = sample.with_name("page_0001.tif")
+    tiff.unlink()
+    tiff.symlink_to(sample.with_name("page_0002.tif"))
+    assert call(base + "source_1.png")[0] == 404
+    assert call(base + "edges.json")[0] == 404
 
 
 def test_bulk_kept_apart(server, library):
@@ -909,6 +1022,181 @@ def test_discard_cannot_remove_saved_pages_during_retry(server, library, monkeyp
     assert call(server + "/api/failed_scans/delete", options)[0] == 200
 
 
+def wait_until(happened, seconds=10.0):
+    for _ in range(int(seconds / 0.02)):
+        if happened():
+            return
+        time.sleep(0.02)
+    raise AssertionError("it did not happen")
+
+
+SCANNING_APP = """
+import subprocess, sys
+from PIL import Image
+from card_grading import app, capture
+
+def feeder(folder, *args, on_process, on_pages, stop_event, **kwargs):
+    scanner = subprocess.Popen(["sleep", "30"])
+    on_process(scanner)
+    print("scanner", scanner.pid, flush=True)
+    for number, color in enumerate([(200, 40, 40), (90, 90, 90), (40, 90, 170), (90, 90, 90)], start=1):
+        page = Image.new("RGB", (1050, 750), (245, 245, 238))
+        page.paste(color, (40, 40, 1010, 710))
+        page.save(folder / f"page_{number:04d}.tif")
+    on_pages(number)
+    stop_event.wait(30)          # the next card, which takes its time
+    raise capture.CaptureError("Scan was stopped")
+
+capture.find_scanner = lambda *a, **kw: "epsonds:libusb:001:004"
+capture.scan_pages = feeder
+nobody = "http://127.0.0.1:9"
+app.main(["--library", sys.argv[1], "--port", "0", "--no_browser", "--url", nobody, "--grader-url", nobody])
+"""
+
+
+@pytest.mark.parametrize("ending", [signal.SIGTERM, signal.SIGKILL])   # the Mac app or a container; a power cut
+def test_an_app_that_is_ended_during_a_scan_has_its_pages_the_next_time(tmp_path, serve_library, ending):
+    library = tmp_path / "library"
+    library.mkdir()
+    app.save_settings(library, {"auto": False, "notify": False})
+    program = subprocess.Popen([sys.executable, "-c", SCANNING_APP, str(library)], stdout=subprocess.PIPE, text=True)
+    scanner = None
+    try:
+        address = re.search(r"http://localhost:\d+", program.stdout.readline())[0]
+        assert call(address + "/api/scan", {"batch": "box07"})[0] == 200
+        scanner = int(program.stdout.readline().removeprefix("scanner "))
+        wait_until(lambda: call(address + "/api/jobs")[1]["scan"]["done"] == 2)   # (cards)
+        assert call(address + "/api/failed_scans")[1] == []
+        program.send_signal(ending)
+        assert program.wait(10) == (0 if ending == signal.SIGTERM else -ending)
+        if ending == signal.SIGTERM:          # a feeder that went on would take in cards that nobody keeps
+            wait_until(lambda: subprocess.run(["ps", "-p", str(scanner)], capture_output=True, check=False).returncode)
+    finally:
+        program.kill()
+        program.stdout.close()
+        program.wait()
+        if scanner:
+            subprocess.run(["kill", "-9", str(scanner)], capture_output=True, check=False)
+
+    with serve_library(library, url=NO_READER) as (_, address):
+        (saved,) = call(address + "/api/failed_scans")[1]
+        assert (saved["batch"], saved["pages"], saved["dpi"]) == ("box07", 4, 300)
+        folder = library / capture.FAILED_SCANS_DIR / saved["name"]
+        assert capture._load_failed_meta(library, folder)["turned_sides"] == ["front"]
+        assert call(address + "/api/failed_scans/retry", {"name": saved["name"]})[0] == 200
+        job = wait_for_job(address, "scan")
+        assert job["state"] == "done" and job["message"].startswith("2 cards added to box07")
+        assert call(address + "/api/failed_scans")[1] == [] and not folder.exists()
+
+
+def test_a_scan_that_still_runs_is_no_saved_scan(server, library, tmp_path, monkeypatch):
+    fed, go = threading.Event(), threading.Event()
+
+    def feeder(folder, *args, **kwargs):
+        pages = [folder / "page_0001.tif", folder / "page_0002.tif"]
+        for page, color in zip(pages, [(150, 60, 150), (90, 90, 90)], strict=True):
+            make_card(color).rotate(90, expand=True).save(page)
+        fed.set()
+        assert go.wait(10)
+        return pages
+
+    monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
+    monkeypatch.setattr(capture, "scan_pages", feeder)
+    assert call(server + "/api/scan", {"batch": "box02"})[0] == 200
+    try:
+        assert fed.wait(5)
+        (folder,) = (library / capture.FAILED_SCANS_DIR).iterdir()
+        assert call(server + "/api/failed_scans")[1] == [] and call(server + "/api/state")[1]["failed_scans"] == []
+        # another program on the library, such as a second app, leaves it alone too
+        other = app.CardApp(library, url=NO_READER)
+        for refused in (other.delete_failed_scan, other.retry_failed_scan):
+            with pytest.raises(app.ApiError, match="still being scanned"):
+                refused({"name": folder.name})
+        copies = tmp_path / "copies"
+        copies.mkdir()
+        backup.back_up(library, copies)
+        assert (copies / library.name / "cards.db").is_file()
+        assert not (copies / library.name / capture.FAILED_SCANS_DIR).exists()
+    finally:
+        go.set()
+    assert wait_for_job(server, "scan")["message"].startswith("1 card added to box02")
+    assert not (library / capture.FAILED_SCANS_DIR).exists() and not (library / capture.FAILED_META_FILE).exists()
+
+
+def test_a_scan_that_is_in_the_library_is_not_added_a_second_time(server, library, monkeypatch):
+    def feeder(folder, *args, **kwargs):
+        pages = [folder / f"page_{number:04d}.tif" for number in range(1, 5)]
+        for page, color in zip(pages, [(150, 60, 150), (90, 90, 90), (40, 90, 170), (90, 90, 90)], strict=True):
+            make_card(color).rotate(90, expand=True).save(page)
+        return pages
+
+    monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
+    monkeypatch.setattr(capture, "scan_pages", feeder)
+    with monkeypatch.context() as ended:      # the app is ended when the cards are saved, and their pages still there
+        ended.setattr(capture, "discard_saved_scan", lambda *_: None)
+        assert call(server + "/api/scan", {"batch": "box02"})[0] == 200
+        assert wait_for_job(server, "scan")["message"].startswith("2 cards added to box02")
+    cards = [row["card_id"] for row in app.read_catalogue(library)[1]]
+    assert cards[-2:] == ["box02-0001", "box02-0002"]
+    ((saved,), folder) = call(server + "/api/failed_scans")[1], library / capture.FAILED_SCANS_DIR
+
+    with pytest.raises(SystemExit, match=f"^{capture.ALREADY_ADDED}$"):
+        capture.main(["--library", str(library), "--batch", "box02", "--from_folder", str(folder / saved["name"])])
+    # (page and app have the cards checked before they are added: nobody is asked about "possible duplicates" here)
+    for path, options in (("/api/import", {"batch": "box02", "folder": str(folder / saved["name"])}),
+                          ("/api/failed_scans/retry", {"name": saved["name"], "check_before_add": True})):
+        assert call(server + path, options)[0] == 200
+        job = wait_for_job(server, "scan")
+        assert (job["state"], job["message"], job.get("quality_review")) == ("done", capture.ALREADY_ADDED, None)
+    assert [row["card_id"] for row in app.read_catalogue(library)[1]] == cards
+    assert call(server + "/api/failed_scans")[1] == [] and not folder.exists()
+
+
+def test_a_saved_scan_can_be_added_again_once_its_cards_were_deleted(server, library, monkeypatch):
+    kept = library / capture.FAILED_SCANS_DIR / "box02-20261119-120000-123456"
+    kept.mkdir(parents=True)
+    make_card((120, 40, 160)).save(kept / "page_0001.tif", dpi=(300, 300))
+    monkeypatch.setattr(capture, "discard_saved_scan", lambda *_: None)
+    for _ in range(2):
+        assert call(server + "/api/failed_scans/retry", {"name": kept.name})[0] == 200
+        assert wait_for_job(server, "scan")["message"].startswith("1 card added to box02")
+        (card,) = (row["card_id"] for row in app.read_catalogue(library)[1] if row["batch"] == "box02")
+        assert call(server + f"/api/card/{card}", method="DELETE")[0] == 200
+
+
+def test_what_is_left_of_a_scan_that_was_being_removed_is_no_saved_scan(library, tmp_path):
+    root = library / capture.FAILED_SCANS_DIR
+    for name in (".box01-20261119-120000", "box02-20261119-120500"):
+        (root / name).mkdir(parents=True)
+        make_card((120, 40, 160)).save(root / name / "page_0003.tif", dpi=(300, 300))
+    assert [scan["name"] for scan in app.list_failed_scans(library)] == ["box02-20261119-120500"]
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    backup.back_up(library, copies)
+    assert [path.name for path in (copies / library.name / root.name).iterdir()] == ["box02-20261119-120500"]
+    # and it goes with the next one
+    capture.discard_saved_scan(library, root / "box02-20261119-120500")
+    assert not root.exists() and app.list_failed_scans(library) == []
+
+
+def test_the_cards_that_wait_are_not_looked_for_while_another_job_runs(library, monkeypatch):
+    api = app.CardApp(library, url=NO_READER)
+    looks, go = [], threading.Event()
+    monkeypatch.setattr(api, "_go_on", lambda: looks.append(time.monotonic()))
+    api.start("Assess", lambda job: "done" if go.wait(10) else "", writes_catalogue=False)
+    api.watch()
+    try:
+        api._try_again_in(0)                  # a model server that was gone is to be tried again now
+        time.sleep(0.3)
+        during = len(looks)
+        assert during < 5
+        go.set()                              # ... which happens as soon as the lane is free
+        wait_until(lambda: len(looks) > during)
+    finally:
+        go.set()
+        api.close()
+
+
 def test_failed_scans_list_retry_and_delete(server, library):
     kept = library / capture.FAILED_SCANS_DIR / "box02-20261119-120000"
     kept.mkdir(parents=True)
@@ -920,8 +1208,11 @@ def test_failed_scans_list_retry_and_delete(server, library):
     extra.mkdir(parents=True)
     make_card((40, 120, 160)).save(extra / "page_0001.tif", dpi=(300, 300))
 
-    status, listed = call(server + "/api/failed_scans")
-    assert status == 200 and {item["name"] for item in listed} == {kept.name, extra.name}
+    for newer, older in ((extra, kept), (kept, extra)):
+        for folder, day in ((older, 1), (newer, 2)):
+            os.utime(folder, (day * 86400,) * 2)
+        status, listed = call(server + "/api/failed_scans")
+        assert status == 200 and [item["name"] for item in listed] == [newer.name, older.name]
     assert call(server + "/api/failed_scans/delete", {"name": "../images"})[0] == 400
 
     status, deleted = call(server + "/api/failed_scans/delete", {"name": extra.name})
@@ -943,6 +1234,26 @@ def test_update_card_looks_up_local_price_db(server, library):
     })
     assert status == 200
     assert (card["price_ungraded"], card["price_psa9"], card["price_psa10"]) == ("12.00", "50.00", "363.64")
+
+
+def test_reader_receives_the_original_jpeg_when_the_scan_fits(server, library):
+    relative = "images/box01/box01-0001_front.jpg"
+    url = server + "/image/" + relative
+    original = (library / relative).read_bytes()
+    with urllib.request.urlopen(url) as response:
+        source_tag = response.headers["ETag"]
+        assert response.read() == original
+    for width in (750, 1600):
+        with urllib.request.urlopen(f"{url}?w={width}") as response:
+            assert response.headers["ETag"] == source_tag
+            assert response.read() == original
+    with urllib.request.urlopen(url + "?w=360") as response:
+        assert response.headers["ETag"] != source_tag
+        assert Image.open(response).size == (360, 504)
+    # A tall scan must still respect the maximum height.
+    Image.new("RGB", (100, 600)).save(library / relative)
+    with urllib.request.urlopen(url + "?w=100") as response:
+        assert Image.open(response).size == (50, 300)
 
 
 def test_image_etag_304_not_modified(server):
@@ -992,7 +1303,8 @@ def test_assess_is_cancellable_and_supports_batch_scope(server, library, tmp_pat
 def _web_ui_source() -> str:
     """All web UI assets (HTML, CSS, and split JS modules) concatenated for contract checks."""
     root = app.STATIC_DIR
-    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*")) if p.is_file()]
+    parts = [p.read_text(encoding="utf-8") for p in sorted(root.rglob("*"))
+             if p.suffix in {".js", ".ts", ".html", ".css", ".svg"}]
     return "\n".join(parts)
 
 
@@ -1018,53 +1330,141 @@ def test_index_html_api_and_field_contract():
 
 def test_static_assets_and_traversal_guard(server):
     types = {".css": "text/css", ".svg": "image/svg+xml", ".js": "application/javascript"}
-    assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', app.INDEX_FILE.read_text())
-    assert assets and len(assets) == len(set(assets))
+    with urllib.request.urlopen(server + "/") as page:
+        html = page.read().decode()
+        assert "data-revision" not in html
+        assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
+    assert sorted(Path(asset).suffix for asset in assets) == sorted(types)
     for asset in assets:
         mime = types[Path(asset).suffix]
         req = urllib.request.Request(server + asset)
         with urllib.request.urlopen(req) as resp:
             assert resp.status == 200
             assert mime in resp.headers.get("Content-Type", "")
-            assert len(resp.read()) > 100
-    assert call(server + "/static/../app.py")[0] == 404
-    assert call(server + "/static/does_not_exist.js")[0] == 404
+            data = resp.read()
+            assert len(data) > 100
+            if asset != "/static/cards.svg":
+                assert asset == f"/static/app.{hashlib.sha256(data).hexdigest()[:16]}{Path(asset).suffix}"
+    for name in ("../app.py", "%2e%2e/app.py", "js/core.js", "js/progress.ts", "app.js", "styles.css",
+                 "js/recovery.js", "precision.css", "js/severity.js",
+                 "compiled/manifest.json", "compiled/app.css.gz", "app.0000000000000000.js", "cards.svg/.."):
+        assert call(server + "/static/" + name)[0] == 404
 
 
-def _load_page(server, tmp_path, *flags):
+def test_web_assets_revalidate_and_negotiate_compression(server):
+    with urllib.request.urlopen(server + "/") as response:
+        paths = re.findall(r'(?:src|href)="(/static/[^"]+)"', response.read().decode())
+    for path in ["/", *paths]:
+        url = server + path
+        immutable = path.endswith((".js", ".css"))
+        cache = "public, max-age=31536000, immutable" if immutable else "no-cache"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept-Encoding": "gzip;q=0"})) as plain:
+            body = plain.read()
+            tag = plain.headers["ETag"]
+            assert tag == f'W/"{hashlib.sha256(body).hexdigest()}"'
+            assert plain.headers["Cache-Control"] == cache
+            assert "Content-Encoding" not in plain.headers
+        headers = {"Accept-Encoding": "br, GZip; q=0.8"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as encoded:
+            packed = encoded.read()
+            assert int(encoded.headers["Content-Length"]) == len(packed)
+            assert encoded.headers["ETag"] == tag and encoded.headers["Cache-Control"] == cache
+            if path.endswith(".svg"):
+                assert packed == body and "Content-Encoding" not in encoded.headers
+            else:
+                assert encoded.headers["Content-Encoding"] == "gzip"
+                assert encoded.headers["Vary"] == "Accept-Encoding"
+                assert gzip.decompress(packed) == body and len(packed) < len(body)
+        headers["If-None-Match"] = f'"old", {tag.removeprefix("W/")}'
+        with pytest.raises(urllib.error.HTTPError) as unchanged:
+            urllib.request.urlopen(urllib.request.Request(url, headers=headers))
+        with unchanged.value as response:
+            assert response.code == 304 and response.read() == b""
+            assert response.headers["ETag"] == tag and response.headers["Cache-Control"] == cache
+            if not path.endswith(".svg"):
+                assert response.headers["Vary"] == "Accept-Encoding"
+
+
+def _load_page(js_runtime, server, tmp_path, *flags):
     """What comes of loading the page's scripts against the state of ``server`` (see page_harness.js)."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed: the page's scripts cannot be run")
+    return _run_page(js_runtime, tmp_path, call(server + "/api/state")[1], *flags)
+
+
+def _run_page(js_runtime, tmp_path, state, *flags):
     state_file = tmp_path / "state.json"
-    state_file.write_text(json.dumps(call(server + "/api/state")[1]))
+    state_file.write_text(json.dumps(state))
     done = subprocess.run(
-        [node, str(Path(__file__).with_name("page_harness.js")), str(app.INDEX_FILE.parent), str(state_file), *flags],
+        [js_runtime, Path(__file__).with_name("page_harness.js"), app.STATIC_DIR, state_file, *flags],
         capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 0, done.stderr or done.stdout
     return json.loads(done.stdout)
 
 
-def test_the_page_loads_and_shows_the_cards(server, tmp_path):
-    report = _load_page(server, tmp_path)
+def test_the_page_loads_and_shows_the_cards(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])
-    # The harness loads scripts in HTML order. Every module must be included once.
-    scripts = [f"js/{p.name}" for p in (app.INDEX_FILE.parent / "js").glob("*.js")]
-    assert sorted(report["scripts"]) == sorted(scripts)
-    assert report["scripts"][0] == "js/core.js" and report["scripts"][-1] == "js/jobs.js"
+    assert report["scripts"] == ["app.js"]
     # nothing went wrong on the way (an error while the page fills is shown as a toast), and a tab is open
     assert report["toast"] == ""
     assert report["cards"] == 3 and report["tiles"] == 3
     assert report["shown"] == ["home"]
 
 
-def test_browse_large_collection_and_scope_older_measurements(server, tmp_path):
-    report = _load_page(server, tmp_path, "--browse")
+def test_progress_display_uses_server_job_fields(js_runtime, server, tmp_path):
+    state = call(server + "/api/state")[1]
+    job = app.Job("Scan", True, lane=app.SCAN_LANE, kind="scan")
+    job.at("scan")
+    samples = [job.as_dict()]
+    job.at("scan", 1)
+    samples.append(job.as_dict())
+    work = app.Job("Grade", True)
+    work.say("Reading 3 of 10\nMore details")
+    samples.append(work.as_dict())
+    work.at(app.STEP_GRADE, 4, 12)
+    samples.append(work.as_dict())
+    state["progressSamples"] = samples
+    state["queue"].update(waiting={app.STEP_GRADE: 0, app.STEP_READ: 2},
+                          blocked=[{"step": app.STEP_GRADE}, {"step": app.STEP_READ}])
+    result = _run_page(js_runtime, tmp_path, state, "--progress")
+    assert result["progress"] == [["Starting the feeder …", None], ["1 card through the feeder so far", None],
+                                  ["Reading 3 of 10", [3, 10]], ["AI grading 4 of 12", [4, 12]]]
+    assert result["blocked"] == ["card reader"]
+
+
+def test_gallery_and_home_keep_scan_sides_with_their_own_copy(js_runtime, server, tmp_path):
+    data = _load_page(js_runtime, server, tmp_path, "--sides")["sides"]
+    assert data["count"] == 3 and data["empty"]
+    assert data["backs"] == ["/image/images/box01/box01-0001_back.jpg", "/image/images/box01/box01-0003_back.jpg"]
+    assert data["filtered"] == ["box01-0002"]
+    assert data["front"] == ["/image/images/box01/box01-0002_front.jpg"]
+    assert data["retained"] == ["missingback", "box01", "true"]
+    assert data["restored"] == [3, True]
+    assert data["single"] == data["backOnly"] == ["IMG", True]
+    assert data["flipped"] and not (data["other"] or data["replaced"] or data["switched"])
+
+
+def test_browse_large_collection_and_scope_older_measurements(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--browse")
     assert report["errors"] == []
     result = report["browse"]
+    assert result["revalidation"] == [["", 1, False], ["a", 1, False], ["a", 2, False], ["", 3, False]]
     assert result["order"] == ["1975", "1981", "1968"]
     assert result["filter"] == ["1975 O-Pee-Chee"]
     assert result["missing"] == "#58A  Nolan Ryan" and result["noExport"]
+    assert result["guide"] == {
+        "makers": ["Topps USFL", "SPx (SPX1-SPX50)", "Be a Player", "Bowman's Best", "NBA Hoops"],
+        "titles": ["1979–80 O-Pee-Chee Hockey", "1979–80 Topps Hockey"],
+        "baseball": ["1979 Topps Baseball", "1981 Topps Baseball"],
+        "both": ["1.99", "3.25"], "issuer": ["1.99"], "one": ["3.25"],
+        "panel": "34-174-139", "region": "M67", "ambiguous": 0, "partial": 0,
+        "aliases": [["M67"], ["M67"], ["W67"], ["W67", "67W"], ["W67"]],
+        "plain": ["O-PEE-CHEE HOCKEY"],
+        "updates": [["27"], ["U-27"], ["U-27"], ["U-1"], ["SPX1"], []],
+        "decimals": [["305.3"], []],
+        "triples": [["136A", "136B", "136C"], ["136C"], ["136C"]],
+        "quotes": [["$0.20", "NM ask"], ["$8.00"], ["—"]],
+        "pairs": [["57A", "57B", "57"], ["57B"], ["57B"], []],
+    }
     assert result["first"] == [48, 52, False] and result["more"] == [52, 52, True]
     assert result["last"] == ["item-51"]
     assert result["collapsed"] == ["52 cards", 0] and result["preview"] == 6
@@ -1109,25 +1509,28 @@ def test_bulk_actions_reject_wrong_library_incomplete_or_stale_selection_before_
         assert (library / card["front_file"]).exists() and (library / card["back_file"]).exists()
 
 
-def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(server, tmp_path):
-    report = _load_page(server, tmp_path, "--bulk")
+def test_bulk_delete_freezes_selection_and_refreshes_after_conflict(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--bulk")
     assert not report["errors"]
     outcome = report["bulk"]
+    assert outcome["indexed"] and outcome["removed"]
     assert outcome["stale"] and outcome["conflict"] and outcome["verified"] and outcome["success"]
     assert outcome["legacy"] == 0 and len(outcome["calls"]) == 2
 
 
-def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(server, tmp_path):
-    report = _load_page(server, tmp_path, "--sync")
+def test_idle_edits_and_acknowledged_triage_recover_after_failed_refresh(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--sync")
     assert not report["errors"]
     result = report["sync"]
     assert result["external"] and result["advance"] and result["pending"] and result["recovered"]
     assert result["table"] and result["writes"] == 2
     assert result["destination"] and result["held"] and result["reconnected"]
+    assert result["locked"] and result["stayed"] and result["sameVisit"]
+    assert result["repeatsBlocked"] and result["gradeBlocked"]
 
 
-def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_path):
-    report = _load_page(server, tmp_path, "--workspace")
+def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--workspace")
     assert not report["errors"]
     result = report["workspace"]
     assert result["matches"] == result["confirmed"] == 1 and result["typingSafe"]
@@ -1145,8 +1548,8 @@ def test_web_workspace_keeps_step_and_confirms_only_the_four_fields(server, tmp_
     assert result["scan"]["check_before_add"]
 
 
-def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_path):
-    report = _load_page(server, tmp_path, "--cleanup")
+def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--cleanup")
     assert not report["errors"], report["errors"]
     result = report["cleanup"]
     assert result["actions"] == [dict(action="start", version="first"), dict(action="skip", version="started"),
@@ -1156,14 +1559,14 @@ def test_guided_cleanup_stays_on_one_copy_and_resumes_skipped_work(server, tmp_p
     assert result["saved"] == "box01-0002" and result["revisited"] == "box01-0001"
 
 
-def test_web_checks_before_saving_and_opens_the_right_review(server, tmp_path):
-    report = _load_page(server, tmp_path, "--collection")
+def test_web_checks_before_saving_and_opens_the_right_review(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--collection")
     assert not report["errors"], report["errors"]
     result = report["collection"]
     assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
     assert result["sameSession"] == result["lastVisit"] and result["newSource"] == result["newPosition"] == ""
     assert result["resume"] == ["review", "box01-0002"]
-    assert result["session"] == "session"
+    assert result["bookmark"] and result["rescanPhoto"] and result["session"] == "session"
     assert result["filtered"] == [["box01-0002"], ["box01-0003"]]
     assert result["currentFaces"]
     assert result["preview"] and result["manualCheck"] and result["undo"]
@@ -1200,12 +1603,39 @@ def test_http_recovery_and_activity_receipts(server):
     assert state["home"]["boxes"] == original["home"]["boxes"]
 
 
-def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server, tmp_path):
-    report = _load_page(server, tmp_path, "--review")
+def test_grading_desk_keeps_each_measurement_with_its_face(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--desk")
+    assert not report["errors"]
+    desk = report["desk"]
+    assert desk["coverage"] == ["4/4 front · 0/4 back", "Check tips", "0/4 back"]
+    assert desk["front"] == [["front", "back"], "Front corners", "Saved · 4 of 4 measured"]
+    assert desk["back"] == [["front", "back"], True, "Back corners", "Saved · 0 of 4 measured", True]
+    assert desk["single"] == ["back"] and desk["surface"] == "front"
+    assert desk["limiting"] == dict(side="back", available=True, limit=8, limitSide="back")
+    assert desk["locations"] == [None, {"side": "back", "code": "tr"}, None, None, None]
+    assert desk["tipLabels"] == ["This scan 2/4 · Saved result 4/4 · 300 dpi", "This back scan · 0 of 4 measured"]
+    assert "Back · limit 8" in desk["measured"] and "Max wear 0.25 mm" in desk["measured"]
+    assert "Limit 8" in desk["unknown"] and "Back · limit" not in desk["unknown"] and "mm" not in desk["unknown"]
+    assert "Your grade" in desk["owner"] and "AI estimate 7" in desk["owner"]
+    held, limit = desk["held"]
+    assert "Check the scan pair" in held and "Your grade" not in held and "$" not in held and limit is None
+    assert desk["miscut"] == ["card", None]
+    assert desk["missing"] == [["front"], False, "DIV"]
+    assert desk["backOnly"] == [["back"], "card", False]
+    assert desk["empty"] == ["No scan available", 0, True, 0, "card"]
+
+
+def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--review")
     assert not report["errors"]
     review = report["review"]
     assert "Scan limit" in review["limit"] and "AI estimate" not in review["limit"]
     assert "AI estimate" in review["estimate"] and "7–9" in review["estimate"] and "86%" in review["estimate"]
+    assert "Saved estimate 8 · Mean 8.07" in review["archive"] and "probabilities weren’t saved" in review["archive"]
+    assert "If grade 4 $12.00" in review["comparison"] and "Grading fee $25.00" in review["comparison"]
+    assert "After fee −$13.00" in review["comparison"] and "Gain vs. raw −$17.25" in review["comparison"]
+    assert "If PSA 4 $12.00" in review["quickPrice"] and "vs. raw −$17.25" in review["quickPrice"]
+    assert "Break-even sale $29.25" in review["unpriced"] and "If grade" not in review["unpriced"]
     assert review["marks"] == "13%"
     assert "3 of 4 front corners" in review["coverage"] and "used 2 of 4" in review["coverage"]
     assert "Measure scans" in review["coverage"] and "saved limit" not in review["coverage"]
@@ -1229,8 +1659,8 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(server,
     assert "Printed detail" not in review["cleared"] and "Limits grade" in review["cleared"] and review["closed"]
 
 
-def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path):
-    report = _load_page(server, tmp_path, "--rescan")
+def test_prepared_rescan_applies_to_one_box_source_and_capture(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--rescan")
     assert not report["errors"]
     rescan = report["rescan"]
     assert rescan["prepared"] == ["600", False, True, False]
@@ -1255,8 +1685,8 @@ def test_prepared_rescan_applies_to_one_box_source_and_capture(server, tmp_path)
     assert rescan["photo"] == ["300", True, False, True] and rescan["promptHidden"]
 
 
-def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tmp_path):
-    report = _load_page(server, tmp_path, "--center")
+def test_web_rescan_center_records_pull_and_only_previews_older_cards(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--center")
     assert not report["errors"]
     assert report["center"]["faces"] == ["Scan limit 7 · 2/4 front corners", "Scan limit 7 · 0/4 back corners"]
     result = report["center"]
@@ -1264,6 +1694,9 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert result["turn"] and result["alignment"].endswith(f"card_id=again&target_id={card['card_id']}")
     assert "/front/tl" in result["corners"][0] and "/front/br" in result["corners"][1]
     assert "/front/tl" in result["reset"][1]
+    assert result["measurements"] == 2  # changing the displayed region reuses the two scan readings
+    assert result["beforeTurn"][0] in ("Measured", "0.27 mm") and result["beforeTurn"][1] == "Feed edge"
+    assert result["afterTurn"] == [result["beforeTurn"][0]] * 2
     assert result["pull"] == {"card_id": card["card_id"], "stamp": card["scanned_at"], "pulled": True}
     assert result["pulled"] and result["preview"] == {"scope": "stale"}
     assert result["inOrder"] and result["synced"]
@@ -1283,8 +1716,8 @@ def test_web_rescan_center_records_pull_and_only_previews_older_cards(server, tm
     assert "Moderate confidence" in undone["more"][1] and protected["facts"] == undone["facts"]
 
 
-def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path):
-    report = _load_page(server, tmp_path, "--first-card")
+def test_first_card_can_be_paired_and_retried_without_a_scanner(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--first-card")
     assert report["errors"] == [] and report["toast"] == ""
     assert report["shown"] == ["scan"]
     first = report["first"]
@@ -1299,8 +1732,8 @@ def test_first_card_can_be_paired_and_retried_without_a_scanner(server, tmp_path
     assert attempt["cards"] == [{"front": "data:image/jpeg;base64,front", "back": "data:image/jpeg;base64,back"}]
 
 
-def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path):
-    report = _load_page(server, tmp_path, "--edits")
+def test_card_edits_keep_the_latest_input_and_the_failed_draft(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--edits")
     assert report["errors"] == []
     edits = report["edits"]
     assert edits["inFlight"] == 1
@@ -1312,8 +1745,8 @@ def test_card_edits_keep_the_latest_input_and_the_failed_draft(server, tmp_path)
     assert edits["conflict"] and edits["confirmed"]
 
 
-def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
-    report = _load_page(server, tmp_path, "--library")
+def test_card_search_and_attention_use_the_cards_they_claim(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--library")
     assert report["errors"] == []
     result = report["library"]
     assert result["number"] == ["box01-0001"] and result["suffix"] == ["box01-0003"]
@@ -1326,7 +1759,7 @@ def test_card_search_and_attention_use_the_cards_they_claim(server, tmp_path):
                                        ["/api/prices/box", {"batch": "A", "redo": False}]]
 
 
-def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, tmp_path, monkeypatch):
+def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, server, library, tmp_path, monkeypatch):
     from card_grading import calibration
 
     plugin = tmp_path / "test-plugin.so"
@@ -1349,23 +1782,63 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(server, library, 
                        "edge": "A", "issues": [], "usable": True, "pages": []}])
     history = tmp_path / "history.json"
     history.write_text(json.dumps(data))
-    report = _load_page(server, tmp_path, "--inspection", str(history))
+    report = _load_page(js_runtime, server, tmp_path, "--inspection", str(history))
     assert not report["errors"]
     inspection = report["inspection"]
     assert inspection["offline"] and inspection["blocked"]
     assert inspection["posts"] == [["/api/calibration/inspect", {"device": device}]]
     assert inspection["choices"] == ["default", "fast"]
     assert "Fast" in inspection["choice"] and "Edge B" in inspection["choice"]
-    assert inspection["progress"] == "1 of 4 completed"
+    assert inspection["progress"] == "One pass at a time"
 
 
-def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, library, tmp_path):
+def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
+        js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    device = "epsonds:net:127.0.0.1"
+    monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
+    card_driver.PLUGIN.touch()
+    monkeypatch.setattr(capture, "inspect_scanner", lambda selected: {
+        "model": "FF-680W", "scanner_id": None, "speeds": [], "overscan": selected != device,
+        "formats": ["JPEG"], "jpeg_range": [1, 100], "double_feed": ["low", "very-low"],
+        "crop_overscan": selected == device, "paper_end": selected != device,
+        "positions": {key: card_driver._position(b"", b"") for key in ("front", "back", "origin")}, "warning": "",
+    })
+    check = calibration.inspect_hardware(library, device)
+    calibration.inspect_hardware(library, "epsonds:libusb:001:002")
+    data = call(server + "/api/calibration")[1]
+    session = "c" * 32
+    setup = dict(session=session, profile="300-software-overscan", edge="A", device=device, card_count=1,
+                 feed="short", flipped=False)
+    pages = [dict(number=n, status="contact", pixels=[1296, 1080], corners=2, tight_mm={"leading": gap})
+             for n, gap in ((1, 0.12), (2, 0.0))]
+    driver = dict(backend="epsonds-card-v1", mode="software-overscan", overscan_requested=True,
+                  verified_window_px=[625, 0, 1296, 1181], pages=[])
+    data.update(session=session, sessions=[dict(id=session, started=check["checked_at"], device=device)],
+                runs=[dict(**setup, id="d" * 32, captured=check["checked_at"], pages=pages, driver=driver,
+                           issues=[], usable=True)])
+    history = tmp_path / "borders.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--borders", str(history))
+    assert not ui["errors"]
+    result = ui["borders"]
+    assert result["firstBorder"] and not result["firstEnd"] and result["otherEnd"]
+    assert "0.00 mm on page 2" in result["summary"] and "confirmed Extra border" in result["summary"]
+    assert result["savedOnly"] and result["attempts"] == 0
+    assert result["sensitivity"] == ["default", "low", "very-low"] and result["qualityBlocked"]
+    assert result["reset"] and "JPEG 100" in result["optionsLabel"] and "Low sensitivity" in result["optionsLabel"]
+    request = setup | {"capture_options": {"detail": True, "double_feed": "low"}}
+    assert result["posts"] == [["/api/calibration", request]]
+
+
+def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(js_runtime, server, library, tmp_path):
     scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
     scan.crop((14, 0, scan.width, scan.height)).save(library / "images/box01/box01-0001_back.jpg", quality=95)
     path = "/api/card/box01-0001/boundary?side="
     responses = tmp_path / "boundary.json"
     responses.write_text(json.dumps({side: call(server + path + side)[1] for side in ("front", "back")}))
-    report = _load_page(server, tmp_path, "--boundary", str(responses))
+    report = _load_page(js_runtime, server, tmp_path, "--boundary", str(responses))
     assert not report["errors"]
     view = report["boundary"]
     assert view["requests"] == [path + "front", path + "back"]
@@ -1375,8 +1848,8 @@ def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(server, libra
     assert view["brFrame"] == "596 910 168 168" and view["brPins"] == 1
 
 
-def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(server, tmp_path):
-    report = _load_page(server, tmp_path, "--fail-first")
+def test_the_page_shows_a_tab_when_the_server_does_not_answer_at_first(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--fail-first")
     assert report["errors"] == [], "\n".join(report["errors"])
     assert report["offline"] and report["retry"] == "Retry"
     assert report["shown"] == ["scan"]          # (every tab starts hidden: one is shown all the same)
@@ -1536,6 +2009,36 @@ def test_optional_bearer_token_protects_lan_server(library, serve_library):
         assert call(base + "/api/state", headers={"Cookie": headers["Cookie"] + "x"})[0] == 401
 
 
+def test_the_token_guards_the_scans_too_and_a_session_ends(library, serve_library, monkeypatch):
+    with serve_library(library, token="secret-123") as (_, base):
+        scan = "/image/images/box01/box01-0001_front.jpg"
+
+        def status(path, body=None, **headers):
+            request = urllib.request.Request(base + path, body, headers)
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, response.headers.get("Set-Cookie", "").split(";")[0]
+            except urllib.error.HTTPError as error:
+                return error.code, ""
+
+        assert status(scan)[0] == 401
+        assert status("/api/state", Authorization="Bearer secret")[0] == 401    # a part of the token
+        assert status("/api/session?token=secret-123", b"{}")[0] == 401         # a link does not open a session
+        ok, cookie = status("/api/session", b"{}", Authorization="Bearer secret-123")
+        assert ok == 200 and status(scan, Cookie=cookie)[0] == 200
+        assert status(scan, Cookie=cookie, Authorization="Bearer wrong")[0] == 401
+        assert status(scan, Cookie=cookie, Host=base[7:].replace("127.0.0.1", "localhost"))[0] == 401
+        later = time.time() + 8 * 60 * 60 + 1
+        monkeypatch.setattr(time, "time", lambda: later)
+        assert status(scan, Cookie=cookie)[0] == 401
+
+
+def test_a_page_of_another_program_on_this_computer_cannot_change_the_library(server):
+    for origin in ("http://127.0.0.1:1", "http://localhost:1"):
+        assert call(server + "/api/triage", {"card_ids": ["box01-0001"], "triage": "submit"},
+                    {"Origin": origin})[0] == 403
+
+
 def test_triage_bulk_endpoint(server, library, monkeypatch):
     # clean_field validation for triage
     for valid in ("", "evaluate", "submit", "pass", "SUBMIT"):
@@ -1691,6 +2194,23 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert not view["defects"]["limiters"]
     assert view["defects"]["duplex"] == {"status": "missing_pair"}
     assert view["defects"]["corner_analysis"]["bl"]["flags"] == ["leading_edge"]
+
+
+def test_sides_that_were_set_by_hand_are_inspected_like_checked_ones(server, library):
+    columns, rows = app.read_catalogue(library)
+    for side, colour in (("front", (180, 40, 40)), ("back", (60, 90, 160))):
+        card = make_card(colour, size=(1500, 2100), left=40, right=40)
+        ImageOps.expand(card, 28, fill=(198, 207, 215)).save(library / rows[0][side + "_file"], quality=95)
+    checks = {"severity", "precision", "recovery", "lines", "texture"}
+    for sides, ran in ((capture.SIDES_CHECKED, checks), (capture.SIDES_BY_HAND, checks), ("", set())):
+        rows[0].update(dpi="", note="", sides=sides, status=capture.STATUS_OK)
+        app.write_catalogue(library, columns, rows)
+        view = call(server + "/api/card/box01-0001/boundary?side=front&defects=1")[1]
+        assert checks.intersection(view["defects"]) == ran, sides
+        # The file states no resolution: the card is the ruler, here as for the saved limit, and shows no 10
+        assert view["dpi"] == pytest.approx(2156 / 3.5)
+        assert view["defects"]["ceiling"] == 9 and [n["metric"] for n in view["defects"]["limiters"]] == ["resolution"]
+        assert call(server + "/api/card/box01-0001/measure", {})[1]["scan_grade"] == "9"
 
 
 def test_inspector_only_consults_confirmed_and_independent_rescans(server, library):
@@ -1972,6 +2492,9 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     assert (cedeno["long_grade"], cedeno["long_gain"], cedeno["long_shot"]) == ("9", "1467.62", True)
     assert cedeno["grading_note"] == "the guide has no PSA 8 price, the grade a card of before 1980 is judged by"
     assert [rung["mark"] for rung in cedeno["ladder"]] == ["", "", "", "", "long", ""]
+    rows[1]["value"] = "0"   # given by its owner, whatever the guide says
+    app.write_catalogue(library, columns, rows)
+    assert call(server + "/api/state")[1]["cards"][1]["worth"] == ""
     assert (unsure["unread"], unsure["needs_look"], unsure["corners_seen"]) == (False, True, "")
     assert call(server + "/api/card/box01-0003", {"note": "x"})[1]["needs_look"]      # a changed card is sent whole
 
@@ -2057,6 +2580,71 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert "the other long edge goes in first" in html
 
 
+@pytest.mark.parametrize("encoding", ["identity", "gzip;q=0, *;q=1", "br, gzip; q=0.000", "xgzip", "gzip;q=bad"])
+def test_clients_can_decline_compression(server, encoding):
+    for path in ("/api/state", "/api/guide"):
+        request = urllib.request.Request(server + path, headers={"Accept-Encoding": encoding})
+        with urllib.request.urlopen(request) as response:
+            assert response.headers["Vary"] == "Accept-Encoding"
+            assert "Content-Encoding" not in response.headers
+            assert json.load(response)
+
+
+def test_compressed_downloads_follow_guide_edits_and_live_state(server, library, monkeypatch):
+    from card_grading import sets
+
+    def download(path):
+        request = urllib.request.Request(server + path, headers={"Accept-Encoding": "br, GZip; q=0.8"})
+        with urllib.request.urlopen(request) as response:
+            assert response.headers["Content-Encoding"] == "gzip"
+            assert response.headers["Vary"] == "Accept-Encoding"
+            body = response.read()
+            assert int(response.headers["Content-Length"]) == len(body)
+            return json.loads(gzip.decompress(body))
+
+    compressed = []
+    original = gzip.compress
+
+    def track(data, **kwargs):
+        compressed.append(len(data))
+        return original(data, **kwargs)
+
+    monkeypatch.setattr(gzip, "compress", track)
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|1"])
+    plain = call(server + "/api/guide")[1]
+    assert not compressed
+    assert download("/api/guide") == download("/api/guide") == plain
+    assert len(compressed) == 1
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|2"])
+    guide = download("/api/guide")
+    assert len(compressed) == 2
+    assert guide == call(server + "/api/guide")[1] and guide["version"] != plain["version"]
+    assert guide["sets"][0]["cards"][0]["ungraded"] == "2.00"
+    state = download("/api/state")
+    assert state["guide_version"] == guide["version"]
+    assert call(server + "/api/card/box01-0001", {"note": "edited"})[0] == 200
+    assert download("/api/state")["cards"][0]["note"] == "edited"
+
+
+def test_reopening_the_same_guide_skips_the_body_and_still_checks_the_library(server, library):
+    from card_grading import sets
+
+    with urllib.request.urlopen(server + "/api/guide") as response:
+        tag = response.headers["ETag"]
+        assert tag and "private" in response.headers["Cache-Control"]
+    headers = {"If-None-Match": f'"earlier", {tag}', "Accept-Encoding": "gzip"}
+    request = urllib.request.Request(server + "/api/guide", headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as unchanged:
+        urllib.request.urlopen(request)
+    assert unchanged.value.code == 304 and unchanged.value.headers["ETag"] == tag
+    assert unchanged.value.read() == b""
+    assert call(server + "/api/guide", headers=headers | {"X-Card-Library": "other"})[0] == 409
+    sets.add_set(library, "1981", "Fleer", ["First Player #1|1"])
+    with urllib.request.urlopen(request) as changed:
+        assert changed.status == 200 and changed.headers["ETag"] != tag
+        assert json.loads(gzip.decompress(changed.read()))["cards"] == 1
+
+
 def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, library):
     from card_grading import sets
 
@@ -2083,14 +2671,16 @@ def test_the_set_lists_and_prices_are_handed_out_for_the_phone_to_keep(server, l
     made = []
     original = app.offline.guide_export
     try:
-        app.offline.guide_export = lambda folder: made.append(folder) or original(folder)
+        app.offline.guide_export = lambda folder, **how: made.append(folder) or original(folder, **how)
         assert call(server + "/api/state")[1]["guide_version"] == version
         assert call(server + "/api/guide")[1]["version"] == version
         assert made == []
         # a price that changes is another version, which the next look at the state names
         sets.add_set(library, "1981", "Fleer", ["Reggie Jackson #650|2.10|31.00|166.71"], "a price list")
         changed = call(server + "/api/state")[1]["guide_version"]
-        assert changed not in (version, empty["version"]) and made
+        assert changed not in (version, empty["version"]) and made == [library]
+        assert call(server + "/api/guide")[1]["version"] == changed
+        assert made == [library]
     finally:
         app.offline.guide_export = original
     assert call(server + "/api/guide")[1]["sets"][0]["cards"] == [
@@ -2342,6 +2932,27 @@ def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(l
             "To set aside: card 2 of 3 Dave Frost #275, card 3 of 3 Dave Frost #275"]
 
 
+def test_empty_and_held_batches_skip_the_grader_health_check(server, library, monkeypatch):
+    calls = []
+
+    def offline(*args, **kwargs):
+        calls.append(args)
+        raise grader.GraderError("unreachable grader")
+
+    monkeypatch.setattr(grader, "fetch_health", offline)
+    columns, rows = app.read_catalogue(library)
+    rows[0]["miscut"] = "review"
+    rows[1]["miscut"] = "marked"
+    rows[2].update(ai_grade="7", ai_probs=grader.format_probs({7: 1.0}))
+    app.write_catalogue(library, columns, rows)
+    for options in ({"batch": "empty"}, {"card_ids": [rows[0]["card_id"], rows[1]["card_id"]]}, {}):
+        assert call(server + "/api/ai_grade", options)[0] == 200
+        job = wait_for_job(server, "work")
+        assert job["state"] == "done" and not job["problem"]
+        assert ("possible miscuts" in job["message"]) == ("batch" not in options)
+    assert calls == []
+
+
 def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
     sent = []
 
@@ -2468,6 +3079,8 @@ def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server,
     """On-device fallback reads save under the device name (never 'hand'), rotate, and keep hand edits."""
     from PIL import Image
 
+    from card_grading import sets
+
     # Unread card: device_read fills code fields, marks read_by='iPhone', and keeps optional caveat note
     card_id = "box01-0001"
     front_path = library / "images/box01/box01-0001_front.jpg"
@@ -2489,6 +3102,13 @@ def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server,
     assert updated["read_by"] == "iPhone"
     assert updated["unread"] is False
     assert updated["identify_note"] == "Read on iPhone (likely) — check before grading"
+    # ... which stays when the card is held against the lists, as the phone took it from them
+    (library / "checklist.csv").write_text(
+        "year,brand,card_number,player,source,as_of\n"
+        f"{updated['year']},{updated['brand']},{updated['card_number']},{updated['player']},a list,2026-11-12\n")
+    columns, rows = capture.read_catalogue(library / "cards.csv")
+    sets.check_rows(rows, sets.load_checklist(library))
+    assert {row["card_id"]: row for row in rows}[card_id]["identify_note"] == updated["identify_note"]
     assert Image.open(front_path).size == (orig_size[1], orig_size[0])
 
     # 'read_by': 'hand' from a device is downgraded to 'device' so VLM redo can still re-read it
@@ -2556,7 +3176,7 @@ def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
         state.close()
 
 
-@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader"])
+@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader", "miscut", "rescan"])
 def test_background_grader_discards_late_changes(library, monkeypatch, change):
     state = app.CardApp(library)
     key = "box01-0002"
@@ -2570,6 +3190,11 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
             make_card((1, 2, 3)).save(library / row["back_file"])
         elif change == "delete":
             state.delete_card(key)
+        elif change in ("miscut", "rescan"):
+            columns, rows = app.read_catalogue(library)
+            edited = next(r for r in rows if r["card_id"] == key)
+            edited.update({"miscut": "marked"} if change == "miscut" else {"duplicate": "rescan"})
+            app.write_catalogue(library, columns, rows)
         else:
             monkeypatch.setattr(state, "settings", lambda: {app.GRADER_URL: "http://127.0.0.1:1"})
         return {"grade": 9, "expected_grade": 9.0, "probs": {str(i): float(i == 9) for i in range(1, 11)}}
@@ -2583,58 +3208,78 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
         state.close()
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
-def test_browser_session_covers_refresh_and_images(library, serve_library):
-    """Run the shipped sign-in code against a real local server with a minimal form and cookie jar."""
-    if int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"])) < 18:
-        pytest.skip("requires Node.js fetch")
-    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (_, base):
+@pytest.mark.parametrize("change", ["miscut", "second_look", "swap", "grader"])
+def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, change):
+    state = app.CardApp(library)
+    _, rows = app.read_catalogue(library)
+    requested = {"url": state.settings()[app.GRADER_URL]}
+    sent = []
+
+    def grade(front, *args, **kwargs):
+        sent.append(front)
+        if len(sent) == 1:
+            if change == "swap":
+                state.swap_card(rows[1]["card_id"])
+            elif change == "grader":
+                app.save_settings(library, {app.GRADER_URL: "http://127.0.0.1:1"})
+            else:
+                columns, edited = app.read_catalogue(library)
+                edited[1][change] = "review"
+                app.write_catalogue(library, columns, edited)
+        return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "grade_card_images", grade)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), rows, requested)
+        expected = [rows[0]] if change == "grader" else [rows[0], rows[2]]
+        assert sent == [library / row["front_file"] for row in expected]
+        assert count == (0 if change == "grader" else 2) and problems
+        assert not app.read_catalogue(library)[1][1].get("ai_grade")
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_only_model_failures_stop_a_grading_batch(library, monkeypatch, damaged):
+    capture.import_folder(library.parent / "scans", library, "box02")
+    _, rows = app.read_catalogue(library)
+    state = app.CardApp(library)
+    requested = {"url": state.settings()[app.GRADER_URL]}
+    sent = []
+    if damaged:
+        for row in rows[:3]:
+            (library / row["back_file"]).write_bytes(b"corrupt image")
+
+    def request(url, payload, timeout):
+        sent.append(set(payload))
+        if not damaged:
+            raise grader.GraderError("inference failed")
+        return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
+
+    monkeypatch.setattr(grader, "_request_grade", request)
+    try:
+        count, problems = state._grade_cards(app.Job("grade", False), rows, requested)
+        assert sent == [{"front_b64", "back_b64"}] * 3
+        assert count == (3 if damaged else 0)
+        assert ("left for later" in problems[-1]) is not damaged
+        waiting = state.waiting(app.read_catalogue(library)[1])[app.STEP_GRADE]
+        assert len(waiting) == (0 if damaged else 6)
+    finally:
+        state.close()
+
+
+def test_browser_session_covers_refresh_and_images(js_runtime, library, serve_library, tmp_path):
+    """Use the actual compiled page against a loopback server with a minimal form and cookie jar."""
+    with serve_library(library, url=NO_READER, grader_url=NO_READER, token="fixture-token") as (api, base):
         with urllib.request.urlopen(base + "/") as page:
-            assert b'id="sign-in-form"' in page.read()
-        with urllib.request.urlopen(base + "/static/js/core.js") as script:
-            code = script.read().decode()
-        api = code[code.index("let signingIn;"):code.index("function toast(")]
-        subprocess.run(["node", "-", base], input="const originalFetch = globalThis.fetch; {\n" + api + """
-const assert = require("node:assert/strict");
-let cookie = "", prompts = 0, state = {};
-const deadline = setTimeout(() => process.exit(1), 7000);
-const input = {focus() {}};
-const form = {reset() { input.value = ""; }};
-const dialog = {close() {}, showModal() {
-    prompts++;
-    input.value = "fixture-token";
-    queueMicrotask(() => form.onsubmit({preventDefault() {}}));
-}};
-const elements = {"server-token": input, "sign-in-form": form, "sign-in": dialog, "sign-in-error": {}, later: {}};
-const $ = id => elements[id];
-async function fetch(path, opts={}) {
-    const headers = {...opts.headers, Origin: process.argv[2]};
-    if (cookie) headers.Cookie = cookie;
-    const response = await originalFetch(process.argv[2] + path, {...opts, headers});
-    const session = response.headers.get("set-cookie");
-    if (session) cookie = session.split(";")[0];
-    return response;
-}
-(async () => {
-    state = await api("/api/state");
-    assert.equal(state.cards.length, 3);
-    // The first read can build the local price index and advance the revision.
-    const jobs = await api("/api/jobs");
-    assert.ok(jobs.revision);
-    assert.equal(jobs.revision, (await api("/api/state")).jobs.revision);
-    assert.equal(input.value, "");
-    assert.ok(cookie.startsWith("cards_session="));
-    assert.equal((await api("/api/state")).cards.length, 3);
-    const image = await fetch("/image/" + state.cards[0].front_file);
-    assert.equal(image.status, 200);
-    assert.equal(image.headers.get("content-type"), "image/jpeg");
-    assert.equal(prompts, 1);
-    cookie = "";  // the session expired, but the tab still has the original library open
-    assert.equal((await api("/api/jobs")).revision, jobs.revision);
-    assert.equal(prompts, 2);
-    clearTimeout(deadline);
-})().catch(e => {console.error(e); process.exit(1);});
-}\n""", text=True, check=True, timeout=12)
+            html = page.read().decode()
+        assert 'id="sign-in-form"' in html
+        script, = re.findall(r'<script src="(/static/[^"]+)"', html)
+        with urllib.request.urlopen(base + script) as response:
+            assert response.read() == gzip.decompress((app.STATIC_DIR / "compiled/app.js.gz").read_bytes())
+        report = _run_page(js_runtime, tmp_path, api.state(), "--session", base)
+        assert not report["errors"]
+        assert report["session"] == {"cards": 3, "prompts": 2, "image": "image/jpeg", "refreshed": True}
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -2814,3 +3459,57 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     assert call(server + "/api/state")[1]["rescan_center"] == []
     assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1
     assert call(server + "/api/state")[1]["rescan_center"][0] == first
+
+
+def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_out_of_the_library(
+        js_runtime, server, library, tmp_path, monkeypatch):
+    from card_grading import calibration
+
+    device = "epsonds:net:127.0.0.1"
+    options = {"session": "new", "device": device, "card_count": 10, "feed": "short", "flipped": True,
+               "profile": "300-card", "edge": "A"}
+    url = server + "/api/calibration"
+    calls = []
+    before = (library / "cards.csv").read_bytes(), app.load_settings(library)
+
+    def scanner(folder, **kwargs):
+        calls.append(kwargs)
+        paths = []
+        for n in range(1, 21):
+            path = folder / f"page_{n:04d}.tif"
+            path.write_bytes(str(n).encode())
+            paths.append(path)
+            kwargs["on_pages"](n)
+        return paths
+
+    def measure(folder, dpi, position):
+        return [dict(number=n, pixels=[1296, 1182], status="clear", feed="short", corners=4, reasons={},
+                     fingerprint=hashlib.sha256(f"A{n}".encode()).hexdigest(),
+                     rotated=hashlib.sha256(f"B{n}".encode()).hexdigest()) for n in (position * 2 - 1, position * 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", scanner)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": device, "preferred": True}])
+    monkeypatch.setattr(calibration, "analyse_pair", measure)
+    for invalid in ({"card_count": 2}, {"card_count": True}, {"flipped": "true"}, {"feed": "auto"},
+                    {"device": ""}, {"device": "airscan:dummy"}):
+        assert call(url, options | invalid)[0] == 400
+    assert not calls
+    data = call(url)[1]
+    data["test_device"] = device
+    history = tmp_path / "new_stack.json"
+    history.write_text(json.dumps(data))
+    ui = _load_page(js_runtime, server, tmp_path, "--stack", str(history))
+    assert not ui["errors"]
+    assert ui["stack"]["posts"] == [["/api/calibration", options]]
+    assert ui["stack"]["feed"] == "short" and ui["stack"]["blocked"]
+    assert call(url, options)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    assert len(calls) == 1 and calls[0]["calibration_cards"] == 10 and calls[0]["duplex"]
+    report, = call(url)[1]["runs"]
+    assert report["usable"] and report["summary"]["clear_cards"] == 10
+    base = url + f"/{report['session']}/{report['id']}/"
+    with urllib.request.urlopen(base + "page_0020.tif") as response:
+        assert response.read() == b"20"
+    assert call(base + "page_0021.tif")[0] == 404
+    assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
+    assert call(server + "/api/jobs")[1]["work"] is None

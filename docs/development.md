@@ -12,6 +12,7 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
   - [Native Apple Apps (`apple/`)](#native-apple-apps-apple)
   - [Storage Model](#storage-model)
 - [Fast Local Verification](#fast-local-verification)
+  - [Timing the library and checklist](#timing-the-library-and-checklist)
 - [Browser Script & Visual UI Checks](#browser-script--visual-ui-checks)
   - [Interactive Pretend Server](#interactive-pretend-server)
 - [Swift Tests & Python-Swift Contract Verification](#swift-tests--python-swift-contract-verification)
@@ -41,14 +42,24 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 | **Collector workflows** | `dashboard.py`, `inbox.py`, `quick_review.py`, `identity_review.py`, `identity_drafts.py`, `guided.py`, `cleanup.py`, `repairs.py`, `rescan_center.py`, `grading_center.py`, `grading_plan.py`, `storage.py`, `activity.py`, `specimens.py`, `catalogue.py`, `backup.py` |
 | **Condition & inspection** | `centering.py`, `condition.py`, `confidence.py`, `grade_explanation.py`, `card_review.py`, `measurement_review.py`, `boundary.py`, `boundary_reviews.py`, `defects.py`, `defect_evidence.py`, `finding_reviews.py`, `corner_analysis.py`, `corner_precision.py`, `edge_recovery.py`, `print_frame.py`, `black_border.py`, `ink_analysis.py`, `line_evidence.py`, `line_tracks.py`, `texture.py`, `scanner_bands.py`, `scanner_profile.py`, `duplex.py`, `duplex_index.py`, `severity.py`, `assess.py` |
 | **Offline audit & calibration CLIs** | `consistency.py`, `consistency_report.py`, `grade_calibration.py`, `precision_review.py`, `recovery_review.py`, `frame_review.py`, `severity_review.py`, `black_border_review.py`, `line_review.py`, `texture_review.py`, `scanner_reference.py` |
-| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
+| **Identification, sets & pricing** | `identify.py`, `printed_clues.py`, `match_evidence.py`, `checklist_search.py`, `card_evidence.py`, `sets.py`, `pricedb.py`, `prices.py`, `duplicates.py`, `grader.py` |
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
-A zero-build, single-page HTML/CSS/JS app (`index.html` + modular CSS files + 25 focused ES/script modules under `js/`):
+The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled script, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
 
-- Uses neutral grey surfaces and a single indigo accent defined via `:root` design tokens in `index.html`.
-- Verified headlessly via Node.js (`tests/page_harness.js`) and real Chromium screenshots (`scripts/page_shot.py`).
+Install the Python development dependencies below and Bun 1.5. The build uses Bun's built-in tools and has no third-party JavaScript dependencies. From the repository root, run `bun run dev` and open `http://127.0.0.1:8770`. Choose another port with `bun run dev --port 8771`.
+
+The development command starts a loopback-only copy of the pretend server with fictional cards, simulated scanner and models, and automatic jobs off. Set `PYTHON` to select a different interpreter from the repository's virtual environment. CSS edits keep the current page and form inputs. Script, template and icon changes reload the page. A failed build prints diagnostics and keeps the last working build. Ctrl+C removes the temporary library and build files.
+
+1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each new script or stylesheet once in `frontend/entries.json`. Scripts share a browser scope and run in the listed order. The first typed helpers in `js/progress.ts` consume scan and work progress from Python.
+2. Run `bun run typecheck` for a quick TypeScript check. Run `bun run build` to type-check, minify and precompress both assets. The development server builds in a temporary folder, so this step is needed to update the shipped files.
+3. Run `bun run test` to reproduce the build in memory, compare the outputs and load the compiled page against the demo. Run `bun run test:node` for the independent Node check. The Python browser tests exercise both runtimes when available.
+4. Include the two `.gz` files and `manifest.json` in `app_static/compiled/` with any source changes that affect them. The Node harness checks the source fingerprint in CI. Restart an ordinary Python server to pick up a new build.
+
+The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. Gzip-capable clients receive compressed HTML, JavaScript and CSS. The Python server can also send the original bytes.
+
+The precision, recovery and severity report exporters also embed their own scripts and styles into standalone HTML. Keep those files in the Python package. The web server exposes only the compiled bundles, icon and page.
 
 ### Native Apple Apps (`apple/`)
 
@@ -63,7 +74,7 @@ Built with Swift 6 (`Package.swift`) + Xcode project (`CardGrading.xcodeproj`) t
 Inside each library directory (e.g., `./my_cards/`):
 
 - **`cards.db`** — Primary SQLite database storing the catalogue, permanent copy/capture UUIDs, activity & undo history, review/cleanup/rescan session state, storage moves, pull marks, and PSA submission history.
-- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
+- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. An edit made outside the app (e.g. in a spreadsheet) is read in and listed in **Activity** with **Undo**; a file without cards, without a `card_id` column, or cut off in a card is refused and changes nothing. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
 - **`prices.db`**, **`price_guide.csv`**, **`checklist.csv`**, **`watchlist.csv`** — Local offline pricing, set checklists, and player alerts.
 - **`settings.json`** — Library-specific fees, thresholds, `auto` flag, and model URLs.
 - **`originals/`**, **`failed_scans/`**, **`calibration/`**, **`boundary-reviews/`**, **`finding-reviews/`** — Preserved pre-rotation scans, jam recovery queues, calibration artifacts, and per-image diagnostic reviews.
@@ -81,7 +92,7 @@ python scripts/check.py
 
 `scripts/check.py` runs:
 1. `ruff check .`
-2. `node tests/page_harness.js` (loads every browser script against a temporary sample library)
+2. `node tests/page_harness.js` (checks the source fingerprint and loads the compiled page against a temporary sample library)
 3. A fast regression selection covering intake, editing, Quick Review, scan repair, and Grading Center.
 
 No scanner, model server, or personal library is required.
@@ -100,6 +111,41 @@ python -m pytest
 swift test --package-path apple   # on macOS
 ```
 
+### Timing Epson processing and grade preparation
+
+Run this on one finished calibration folder containing consecutive duplex pages from `page_0001.tif` onward. Use the same folder, machine and dependency versions for both revisions.
+
+```bash
+python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3
+```
+
+Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats.
+
+The JSON reports median milliseconds per batch. Compare `source_sha256`, pair counts and the four output fingerprints before comparing speed. Hashing and the initial file checks are outside the timings.
+
+- `import` includes pairing, crop selection, JPEG encoding and catalogue writes. The `crops` fingerprint covers both saved images and capture flags.
+- `assess` measures the saved pairs. Its fingerprint covers the centering, wear, coverage and edge-confidence columns.
+- `standard` and `v7` render alternative requests for the same eligible pairs. The v7 renderer takes native front corners before resizing. Add just the renderer advertised by the grader when estimating local processing time. Network transfer, inference, identification and pricing are separate.
+
+Replay uses the automatic flags produced by a fresh import. It cannot recover a manual review decision from a different library. A matching fingerprint confirms repeatability of the inputs to grading. It does not verify the model's accuracy.
+
+### Timing the library and checklist
+
+Run the first command for a self-contained smoke test. Use the second on the same idle library before and after a change to measure a realistic workload.
+
+```bash
+python scripts/pretend_server.py --benchmark
+python scripts/pretend_server.py --benchmark --library ./my_cards
+```
+
+The benchmark copies the library into a temporary directory, stubs the scanner and model services, and exits without starting an HTTP server. Allow space for a copy on filesystems without cloning. The JSON includes counts and a guide version so you can check that two runs used the same data.
+
+- `first_state` measures the first call to `CardApp.state()` in a new app instance. It includes any pending CSV synchronization and the offline guide export. The OS file cache may already be warm.
+- `repeat_state` and the three searches report median milliseconds over seven calls. Searches use a loaded index. The queries exercise an exact number, a maker and a single letter.
+- Copying the library, encoding the state for HTTP and drawing the UI are outside the timings. Compare several fresh runs on the same machine. Keep machine-specific time thresholds out of unit tests.
+
+When changing these paths, verify that checklist ranking and price selection agree with the saved scans. The database counts use a committed revision, so write price changes through `pricedb._price_transaction`. Build a new `prices.GradingOutlook` for every edited card or fee change. The collection ladder can show a lower quoted grade while the exact-grade comparison leaves a missing price blank.
+
 ---
 
 ## Browser Script & Visual UI Checks
@@ -109,17 +155,17 @@ swift test --package-path apple   # on macOS
 Run the base load check or individual workflow scenarios (each exits nonzero on failure):
 
 ```bash
-node tests/page_harness.js
-node tests/page_harness.js --first-card
-node tests/page_harness.js --browse
-node tests/page_harness.js --sync
-node tests/page_harness.js --bulk
-node tests/page_harness.js --cleanup
-node tests/page_harness.js --review
-node tests/page_harness.js --edits
-node tests/page_harness.js --rescan
-node tests/page_harness.js --collection
-node tests/page_harness.js --center
+bun tests/page_harness.js
+bun tests/page_harness.js --first-card
+bun tests/page_harness.js --browse
+bun tests/page_harness.js --sync
+bun tests/page_harness.js --bulk
+bun tests/page_harness.js --cleanup
+bun tests/page_harness.js --review
+bun tests/page_harness.js --edits
+bun tests/page_harness.js --rescan
+bun tests/page_harness.js --collection
+bun tests/page_harness.js --center
 ```
 
 ### Automated Screenshot & Layout Checks
@@ -199,12 +245,14 @@ docker compose up -d --build
 | --- | --- | --- |
 | `CARD_LIBRARY_DIR` | `/data/my_cards` | Library directory inside the container (host mount defaults to `/mnt/data/card-grading/my_cards`) |
 | `CARD_LIBRARY_LABEL` | `NAS` | Human-readable label shown in Home / Discover to distinguish servers |
-| `CARD_READER_URL` | `http://192.168.4.59:8001` *(homelab default)* | Default VLM reader endpoint when `settings.json` has none (leave empty if unused) |
-| `CARD_GRADER_URL` | `http://192.168.4.213:8002` *(homelab default)* | Default AI grader endpoint when `settings.json` has none (leave empty if unused) |
+| `CARD_READER_URL` | `http://192.168.4.59:8001` *(homelab default)* | Default VLM reader endpoint when `settings.json` has none (set it to an empty value if unused) |
+| `CARD_GRADER_URL` | `http://192.168.4.213:8002` *(homelab default)* | Default AI grader endpoint when `settings.json` has none (set it to an empty value if unused) |
 | `CARD_GRADING_APP_TOKEN` | *(empty)* | Optional bearer token protecting API and web access |
 | `CARD_GRADING_SCANNER_IP` | *(empty)* | Explicit scanner IP(s), comma-separated, when broadcast discovery is unavailable |
 | `PRICECHARTING_TOKEN` | *(empty)* | Optional PriceCharting API token for `card-grading-prices --api` |
 | `TZ` | `America/Los_Angeles` | Timezone used to stamp scan timestamps |
+
+Outside Docker, `CARD_GRADING_NO_CSV_SYNC=1` speeds up saving in a very large library: `cards.db` stays current, and the library's `cards.csv` falls behind it. A backup holds a current copy of both.
 
 ### Authentication & Session Cookies
 
@@ -221,7 +269,7 @@ When `--token` or `CARD_GRADING_APP_TOKEN` is set:
 ./scripts/deploy_nas.sh
 ```
 
-By default, it uploads source code only, rebuilds the container inside CT 107 on port `8765`, and verifies `/api/ping`.
+By default, it uploads source code only, rebuilds the container inside CT 107 on port `8765`, and verifies `/api/ping`. While the app is scanning or busy with another job it was asked to do, or does not say what it is doing, the running container is left alone and the script stops (`FORCE=1` ends the job). With `--sync-library` it asks before the library is sent and again before the switch, and removes the copy it sent when it has to stop there.
 
 > [!WARNING]
 > Only pass `--sync-library` when intentionally replacing the NAS library from a verified local backup. It builds and checks a staged snapshot, briefly stops the backend, verifies the destination against its last sync baseline, and performs an atomic directory switch on Linux (rolling back automatically if startup fails). Keep the printed previous-library staging path until you have verified the active copy. A non-empty destination without a matching baseline requires manual reconciliation.
@@ -235,6 +283,8 @@ See [`ops/README.md`](../ops/README.md) for homelab auto-start systemd units, Sp
 ### PSA Dataset Builders
 
 The two PSA dataset builders share [`scripts/slab_crop.py`](../scripts/slab_crop.py) and [`scripts/extract_card_cv_features.py`](../scripts/extract_card_cv_features.py)—keep both modules alongside the builders when copying scripts to a training host. For raw slab photos, the builders locate each label independently, check card outlines on both faces, and skip uncertain/mismatched pairs before cropping corners. The multisource builder reuses existing six-view Collector Crypt exports as supplied; rebuild from raw photos to apply the updated boundary checks.
+
+The multisource builder records that its faces are cropped (`"already_cropped": true`). Sets built before December 2026 lack the field, so a tall card (tobacco, tall boy) was taken for a slab and only the middle of its picture was measured: add the field to every line of their `*.jsonl` files, extract the measurements again without `--resume`, and refit the fusion.
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
 
