@@ -134,6 +134,8 @@
 #detail .icard, #detail .review-fold { padding: 0; background: none; border: none; border-radius: 0; }
 #detail .review-fold, #owner-panel { border-top: 1px solid var(--line-strong); }
 #detail .review-fold > summary, #owner-panel summary { cursor: pointer; font-weight: 600; padding: 14px 0; }
+/* (holds the hint when that does not fit beside the title: the grades below would make room for it) */
+#owner-panel summary { overflow: hidden; }
 #owner-panel summary .kbd-hints { float: right; font-weight: 400; }
 #detail .review-actions:empty, #value-preview:empty, #review-links:not(:has(button)) { display: none; }
 #detail .review-text, #detail #inspect-tips, #copy-links button {

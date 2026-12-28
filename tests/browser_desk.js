@@ -160,7 +160,12 @@ async function checkGradingDesk(expectedLibrary) {
   check(!$("price-details").hidden && !$("ladder-panel").hidden && $("review-summary").hidden &&
     $("boundary-info").hidden && !$("sides").querySelector(".boundary-guide"), "Prices kept a stale overlay");
   $("owner-panel").open = true;
-  check($("grades").querySelector("button").getBoundingClientRect().width >= 34, "Grade controls are cramped");
+  const hint = $("owner-panel").querySelector(".kbd-hints");
+  for (const size of ["", "40px"]) {   // the fonts of another system may leave no room beside the title
+    hint.style.fontSize = size;
+    check($("grades").querySelector("button").getBoundingClientRect().width >= 34, "Grade controls are cramped");
+  }
+  hint.style.fontSize = "";
   $("edit-card").click();
   check(!$("card-details").hidden && $("edit-details").open && document.activeElement === $("f_player") &&
     $("f_brand").scrollWidth <= $("f_brand").clientWidth + 1, "Card fields are hidden or cramped");
