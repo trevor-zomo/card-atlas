@@ -61,30 +61,50 @@ def _single_crossing(image: Image.Image, end: int) -> bool:
                 and x + width <= right[0] + depth)
 
 
+def _persistent_line(image: Image.Image, x: int, start: int) -> bool:
+    """Distinguish a fixed dark column from a short patch in the paper shadow."""
+    radius = round(DPI * capture.TIP_DEPTH_MM / 25.4)
+    rows = round(DPI * capture.TIP_SPAN_MM / 25.4)
+    strip = np.asarray(image.crop((x - radius, start, x + radius + 1, image.height)).convert("L"))
+    # Compare to the darker flank so the edge of a wide band cannot
+    # establish a line. The shadow can change both flanks together.
+    flank = np.minimum(np.median(strip[:, :radius], axis=1), np.median(strip[:, radius + 1:], axis=1))
+    contrast = np.median(np.lib.stride_tricks.sliding_window_view(flank - strip[:, radius], rows), axis=1)
+    # Use the same eight-level tolerance as the backing rail comparison.
+    return bool(contrast.min() > 8 and np.ptp(contrast) <= 8)
+
+
 def _review_streak(image: Image.Image, end: int) -> bool:
     """For manual review only, localize a dark mark beyond a verified card crossing.
 
-    Require the usual backing from one millimetre farther on. In that first
-    millimetre only, a neutral dark streak narrower than the 3-column
-    material test can trip the strict extrema check. Never erase the mark.
+    A narrow streak can trip the extrema check in the first millimetre.
+    A longer one must stay in one column, including through the clean
+    second half of the backing. Never erase the mark.
     """
     stop = end + ADVANCE_ROWS
-    limit = stop + round(DPI / 25.4)
-    if (image.mode != "RGB" or image.size != tuple(WINDOW[2:]) or end < image.height // 2
-            or not card_driver._backing_after_end(image, limit)):
+    if image.mode != "RGB" or image.size != tuple(WINDOW[2:]) or end < image.height // 2:
         return False
+    limit = stop + round(DPI / 25.4)
+    extended = not card_driver._backing_after_end(image, limit)
+    if extended:
+        halfway = (stop + image.height) // 2
+        if halfway <= limit or not card_driver._backing_after_end(image, halfway):
+            return False
+        limit = halfway
     width = image.width // 50
     rails = np.array([ImageStat.Stat(image.crop((x, 0, x + width, stop))).median
                       for x in (0, image.width - width)])
     band = rgb.pixels(image.crop((0, stop, image.width, limit)))
     mask = rgb.outside_mask(band, rails[0], capture.BACKING_MIN_CONTRAST)
     mask |= rgb.outside_mask(band, rails[1], capture.BACKING_MIN_CONTRAST)
-    x, _, span, _ = cv2.boundingRect(mask)
+    x, y, span, _ = cv2.boundingRect(mask)
     if not 0 < span < 3 or x < width or x + span > image.width - width or band.max() >= 250:
         return False
     marks = band[mask != 0]
     if (marks.min() < capture.FEEDER_BACKING_MIN or (marks >= rails.min(axis=0)).any()
             or np.ptp(marks, axis=1).max() > 28):
+        return False
+    if extended and (y != 0 or span != 1 or not _persistent_line(image, x, stop)):
         return False
     return _single_crossing(image, end)
 

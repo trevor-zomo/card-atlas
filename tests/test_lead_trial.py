@@ -489,6 +489,32 @@ def test_manual_streak_check_rejects_material_padding_and_marks_outside_the_shor
         assert not trial.epson_trial._review_streak(short, 2146)
 
 
+def test_longer_streak_needs_stable_single_column_contrast_through_clean_backing():
+    end = 2146
+    stop = end + trial.epson_trial.ADVANCE_ROWS
+    x = 1187
+    with Image.open(io.BytesIO(_card(1, 52))) as source:
+        image = source.copy()
+        # A shadow darkens both the streak and its neighbours. The streak
+        # continues in the same column even when the backing gets brighter.
+        image.paste((178, 187, 195), (x, stop, x + 1, image.height))
+        image.paste((178, 187, 195), (x - 8, stop, x + 9, stop + 36))
+        image.paste((158, 167, 175), (x, stop, x + 1, stop + 36))
+        assert not trial.epson_trial.crosses_paper_end(image, end)
+        assert trial.epson_trial._review_streak(image, end)
+        for box, colour in (
+                ((x, stop + 36, x + 1, image.height), (198, 207, 215)),  # ends with shadow
+                ((x, stop + 68, x + 1, stop + 88), (198, 207, 215)),  # interruption
+                ((x, stop + 90, x + 1, image.height), (188, 197, 205)),  # unstable contrast
+                ((x + 1, stop, x + 2, stop + 36), (158, 167, 175)),  # too wide
+                ((x, image.height - 8, x + 1, image.height), (158, 167, 175)),  # unverified tail
+                ((x, stop, x + 1, stop + 1), (178, 187, 195)),  # late start
+                ((x - 6, stop + 60, x, stop + 78), (178, 187, 195))):  # only one bright flank
+            changed = image.copy()
+            changed.paste(colour, box)
+            assert not trial.epson_trial._review_streak(changed, end), box
+
+
 def test_offline_analysis_recovers_original_pixels_once_without_a_feed(tmp_path, monkeypatch):
     monkeypatch.setattr(trial, "_connection", lambda *_: pytest.fail("Offline analysis cannot reserve the scanner"))
     folder = _saved_pair(tmp_path)

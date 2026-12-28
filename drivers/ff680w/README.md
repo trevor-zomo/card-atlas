@@ -97,7 +97,9 @@ An earlier start can leave part of the back beyond the paper-end marker. If the 
 
 Open `frame-review/review.json` in the trial folder. Check `observed_edge` against `requested_edge` before comparing margins. Both faces must match the reference in the same direction. A half turn on both faces is recorded as edge B and remains excluded from the edge A comparison. The command leaves the original TIFFs, receipts, calibration verdict and catalogue unchanged.
 
-Inspect both TIFFs in `frame-review/pages/`, especially any channel listed in `manual_channels`. The review still requires a single card crossing the marker and ending within 30 rows. It can retain a narrow dark streak in the next millimetre of otherwise clean backing, at most two adjacent columns wide. The mark stays visible. The remaining backing must pass the normal checks. Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearance or missing corners prevent export. Only the two independent 600 dpi TIFFs go into the pages folder. An existing review is never overwritten.
+Inspect both TIFFs in `frame-review/pages/`, especially any channel listed in `manual_channels`. The review still requires a single card crossing the marker and ending within 30 rows. In the next millimetre, a narrow dark mark can exceed the backing tolerance in at most two adjacent columns. A longer mark must stay in one column with stable contrast against both neighbours through the end of the frame. The entire second half of that backing must pass the normal checks. The mark stays visible in the exported image.
+
+Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearance or missing corners prevent export. Only the two independent 600 dpi TIFFs go into the pages folder. An existing review is never overwritten.
 
 ## Files
 
