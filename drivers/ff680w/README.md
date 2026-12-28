@@ -87,6 +87,18 @@ On the tested card, the −50 pass left **16 leading rows on the front and 37 on
 
 The back transfer contained 2,362 rows. Epson still reported paper end at row 2,146, partway through the card. For this −50 trial only, the analyser checks for one standard card continuing across that marker and ending within the next 30 rows. The rest of the window must match the textured backing on both sides. The TIFF can then use the complete original JPEG. The receipt keeps the marker in `expected_lines`, the initial TIFF height in `initial_lines` and the updated height in `received_lines`. The original JPEGs are never overwritten. The regular driver's paper-end checks stay in place.
 
+### Review both complete frames without another feed
+
+An earlier start can leave part of the back beyond the paper-end marker. If the saved TIFF stops there, inspect the original JPEG. For a restored −50 trial, the following offline command can export a separate pair for inspection.
+
+```bash
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" review --run "$run_id"
+```
+
+Open `frame-review/review.json` in the trial folder. Check `observed_edge` against `requested_edge` before comparing margins. Both faces must match the reference in the same direction. A half turn on both faces is recorded as edge B and remains excluded from the edge A comparison. The command leaves the original TIFFs, receipts, calibration verdict and catalogue unchanged.
+
+Inspect both TIFFs in `frame-review/pages/`, especially any channel listed in `manual_channels`. The review still requires a single card crossing the marker and ending within 30 rows. It can retain a narrow dark streak in the next millimetre of otherwise clean backing, at most two adjacent columns wide. The mark stays visible. The remaining backing must pass the normal checks. Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearance or missing corners prevent export. Only the two independent 600 dpi TIFFs go into the pages folder. An existing review is never overwritten.
+
 ## Files
 
 | File | Purpose |

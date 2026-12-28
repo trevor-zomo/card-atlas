@@ -68,8 +68,9 @@ def test_offline_plan_and_confirmation_are_inert(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as error:
         trial.main(["--library", str(tmp_path), "one-card-trial"])
     assert error.value.code == 2 and not root.exists()
-    for args in (["analyse"], ["plan", "--run", "d" * 32],
-                 ["analyse", "--run", "d" * 32, "--confirm-device-adjustment", "-50"]):
+    for args in (["analyse"], ["review"], ["plan", "--run", "d" * 32],
+                 ["analyse", "--run", "d" * 32, "--confirm-device-adjustment", "-50"],
+                 ["review", "--run", "d" * 32, "--confirm-device-adjustment", "-50"]):
         with pytest.raises(SystemExit) as error:
             trial.main(["--library", str(tmp_path), *args])
         assert error.value.code == 2 and not root.exists()
@@ -324,7 +325,7 @@ def _frames(images, end):
             yield b"#typIM0" + face + marker, piece
 
 
-def _card(seed, gap, angle=0):
+def _card(seed, gap, angle=0, *, turned=False, streak=False):
     source = np.random.default_rng(seed)
     image = Image.new("RGB", (2592, 2362), (198, 207, 215))
     for start, rows in ((0, 64), (2102, 260)):
@@ -333,12 +334,16 @@ def _card(seed, gap, angle=0):
     card = Image.new("RGB", (1500, 2100), (245, 245, 238))
     art = Image.fromarray(source.integers(0, 256, (30, 21, 3), dtype=np.uint8))
     card.paste(art.resize((1380, 1980)), (60, 60))
+    if turned:
+        card = card.transpose(Image.Transpose.ROTATE_180)
     # Hold the center of the leading edge fixed while tilting the two faces in opposite directions.
     if angle:
         tilted = card.convert("RGBA").rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
         image.paste(tilted, ((image.width - tilted.width) // 2, gap + (card.height - tilted.height) // 2), tilted)
     else:
         image.paste(card, (546, gap))
+    if streak:
+        image.paste((155, 164, 172), (1170, 2176, 1172, 2188))
     data = io.BytesIO()
     image.save(data, format="JPEG", quality=100, subsampling=1)
     return data.getvalue()
@@ -369,11 +374,11 @@ def test_crossing_needs_a_single_card_and_real_backing(defect):
         assert trial.epson_trial.crosses_paper_end(image, 2146) is (defect == "none")
 
 
-def _saved_pair(library, codes=trial.SHIFT):
+def _saved_pair(library, codes=trial.SHIFT, *, turned=(), streak=False):
     original = library / "earlier"
     original.mkdir()
     for n in (1, 2):
-        with Image.open(io.BytesIO(_card(n, 4))) as image:
+        with Image.open(io.BytesIO(_card(n, 4, turned=n in turned))) as image:
             image.save(original / f"page_{n:04d}.tif", dpi=(600, 600))
     root = _reference(library, trial.calibration.analyse_pair(original, 600))
     baseline, identity = trial.reference(library)
@@ -387,7 +392,7 @@ def _saved_pair(library, codes=trial.SHIFT):
                 "original": [0, 0], "trial": list(codes)}
     driver = baseline["driver"]
     for n, page in enumerate(driver["pages"], 1):
-        data = _card(n, 52 if n == 1 else 24)
+        data = _card(n, 52 if n == 1 else 24, streak=streak and n == 1)
         path = folder / f"page_{n:04d}.jpg"
         path.write_bytes(data)
         height = 2146 if n == 1 else 2362
@@ -402,6 +407,86 @@ def _saved_pair(library, codes=trial.SHIFT):
 def _snapshot(folder):
     return {p.name: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
             for p in folder.iterdir() if p.is_file()}
+
+
+def test_review_preserves_excluded_trial_and_exports_both_complete_frames(tmp_path, monkeypatch):
+    monkeypatch.setattr(trial, "_connection", lambda *_: pytest.fail("Review must stay offline"))
+    folder = _saved_pair(tmp_path, turned=(1, 2), streak=True)
+    scored = trial.execute(tmp_path, "analyse", run=folder.name)
+    assert not scored["all_edges_clear"] and "other edge" in scored["issues"][0]
+    assert scored["captured"][0]["tight_mm"]["trailing"] < .5
+    before = _snapshot(folder)
+    result = trial.execute(tmp_path, "review", run=folder.name)
+    assert result["review_only"] and "all_edges_clear" not in result
+    assert result["requested_edge"] == "A" and result["observed_edge"] == "B"
+    assert result["manual_channels"] == [1] and result["original_tiff_rows"] == [2146, 2362]
+    assert all(p["corners"] == 4 and p["status"] == "clear" for p in result["captured"])
+    pages = Path(result.pop("folder"))
+    assert json.loads((pages.parent / "review.json").read_text()) == result
+    assert sorted(p.name for p in pages.iterdir()) == ["page_0001.tif", "page_0002.tif"]
+    for path in pages.iterdir():
+        assert not path.samefile(folder / path.name)
+        with Image.open(folder / (path.stem + ".jpg")) as jpeg, Image.open(path) as full:
+            assert full.size == jpeg.size and full.tobytes() == jpeg.tobytes()
+            assert trial.epson_trial.scans.stated_dpi(full) == 600
+    assert _snapshot(folder) == before
+    with pytest.raises(ValueError, match="already exists"):
+        trial.execute(tmp_path, "review", run=folder.name)
+    assert _snapshot(folder) == before
+
+
+def test_review_still_requires_a_restored_matching_pair_and_clear_leading_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(trial, "_connection", lambda *_: pytest.fail("No scanner access"))
+    folder = _saved_pair(tmp_path)
+    run = folder.name
+    with pytest.raises(ValueError, match="run ID"):
+        trial.execute(tmp_path, "review", run="../" + run)
+    pending = folder.parent / "pending.json"
+    (folder / "restored.json").rename(pending)
+    with pytest.raises(RuntimeError, match="pending"):
+        trial.execute(tmp_path, "review", run=run)
+    pending.rename(folder / "restored.json")
+    before = _snapshot(folder)
+    with monkeypatch.context() as m:
+        m.setattr(trial, "_textured_start", lambda _: False)
+        with pytest.raises(ValueError, match="clear edges"):
+            trial.execute(tmp_path, "review", run=run)
+    assert not (folder / "frame-review").exists() and _snapshot(folder) == before
+    result = trial.execute(tmp_path, "review", run=run)
+    assert result["observed_edge"] == "A" and not result["manual_channels"]
+    assert _snapshot(folder) == before
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_review_rejects_legacy_adjustment_and_disagreement_between_sides(tmp_path, legacy):
+    folder = _saved_pair(tmp_path, trial.LEGACY_SHIFT) if legacy else _saved_pair(tmp_path, turned=(1,))
+    before = _snapshot(folder)
+    with pytest.raises(ValueError, match="full frame" if legacy else "Both faces"):
+        trial.execute(tmp_path, "review", run=folder.name)
+    assert not (folder / "frame-review").exists() and _snapshot(folder) == before
+
+
+def test_manual_streak_check_rejects_material_padding_and_marks_outside_the_short_band():
+    with Image.open(io.BytesIO(_card(1, 52, streak=True))) as original:
+        assert not trial.epson_trial.crosses_paper_end(original, 2146)
+        assert trial.epson_trial._review_streak(original, 2146)
+        for colour, box in (
+                ((155, 164, 172), (1170, 2176, 1173, 2180)),  # too wide
+                ((155, 164, 172), (1170, 2220, 1172, 2225)),  # beyond 1 mm
+                ((155, 164, 172), (300, 2183, 301, 2185)),  # separate mark
+                ((250, 250, 250), (1170, 2181, 1172, 2185)),
+                ((100, 130, 152), (1170, 2181, 1172, 2185)),
+                ((10, 10, 10), (1170, 2181, 1172, 2185)),
+                ((198, 207, 215), (0, 2180, 2592, 2183)),  # flat rows
+                ((245, 245, 238), (546, 2260, 2046, 2362))):
+            damaged = original.copy()
+            damaged.paste(colour, box)
+            assert not trial.epson_trial._review_streak(damaged, 2146), (colour, box)
+        repeated = original.copy()
+        repeated.paste(original.crop((0, 2182, original.width, 2183)), (0, 2183))
+        assert not trial.epson_trial._review_streak(repeated, 2146)
+    with Image.open(io.BytesIO(_card(1, 24, streak=True))) as short:
+        assert not trial.epson_trial._review_streak(short, 2146)
 
 
 def test_offline_analysis_recovers_original_pixels_once_without_a_feed(tmp_path, monkeypatch):

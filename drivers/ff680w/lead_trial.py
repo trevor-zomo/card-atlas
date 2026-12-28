@@ -266,7 +266,46 @@ def _textured_start(path: Path) -> bool:
         return card_driver.textured_rows(page.crop((0, 0, page.width, TARGET_ROWS + 1)))
 
 
-def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str) -> dict:
+def _review(folder: Path, stage: Path, report: dict, baseline: dict, driver: dict) -> dict:
+    """Export the original frames for inspection without changing a scored result."""
+    dest = folder / "frame-review"
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(f"Review output already exists. Left unchanged: {dest}")
+    frames = stage / "frames"
+    frames.mkdir()
+    manual = epson_trial.review_frames(folder, frames, report["trial_top_codes"], driver)
+    faces = calibration.analyse_pair(frames, 600)
+    match = calibration._match(baseline["pages"], faces)
+    if (not match or match[1] not in ([False, False], [True, True])
+            or not all(calibration._distinct(p) for p in faces)
+            or calibration._match(baseline["pages"], faces[::-1])):
+        raise ValueError("Both faces must identify the same card and feed direction")
+    if not all(p["status"] == "clear" and p.get("corners") == 4 and p.get("size") == "standard"
+               and p["feed"] == "short" and p["raw"]["tight_px"] >= TARGET_ROWS
+               and _textured_start(frames / f"page_{p['number']:04d}.tif") for p in faces):
+        raise ValueError("Full frames did not confirm clear edges and eight corners")
+
+    # Only the two TIFFs belong in an import folder. Publish together after
+    # measuring both, never by linking to the original scanner files.
+    export = stage / "export"
+    pages = export / "pages"
+    pages.mkdir(parents=True)
+    for n in (1, 2):
+        source = frames / f"page_{n:04d}.tif"
+        source.rename(pages / source.name)
+    summary = {"review_only": True, "trial": folder.name, "reference": baseline["id"],
+               "requested_edge": report["edge"], "observed_edge": "B" if match[1][0] else "A",
+               "original_tiff_rows": [p["received_lines"] for p in driver["pages"]],
+               "paper_end_rows": [p["expected_lines"] for p in driver["pages"]],
+               "full_frame_rows": WINDOW[3], "manual_channels": manual,
+               "target_rows": TARGET_ROWS, "captured": _margins({"pages": faces}),
+               "notice": "Inspect both full frames before import. The official calibration verdict is unchanged."}
+    (export / "review.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
+    export.rename(dest)
+    return {**summary, "folder": str(dest / "pages")}
+
+
+def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str, *, review: bool = False) -> dict:
     """Finish a verified pass, including one restored later. No scanner access."""
     if any((folder / name).is_symlink() for name in ("restored.json", "sane.json", "report.json")):
         raise ValueError("Invalid trial record path")
@@ -287,6 +326,8 @@ def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str) -> dic
     # Stage all derived files first. Never use a partial or mismatched pair to overwrite a completed result.
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp)
+        if review:
+            return _review(folder, stage, report, baseline, driver)
         pages = epson_trial.stage_pages(folder, stage, codes, driver)
         result = calibration.analyse_run(stage, report, pages, [baseline])
         issues = result["issues"].copy()
@@ -305,7 +346,7 @@ def _analyse(folder: Path, report: dict, baseline: dict, scanner_id: str) -> dic
         return summary
 
 
-def _saved_trial(library: Path, folder: Path) -> dict:
+def _saved_trial(library: Path, folder: Path, *, review: bool = False) -> dict:
     if (folder.is_symlink()
             or (folder / "request.json").is_symlink() or not (folder / "restored.json").is_file()):
         raise ValueError("Choose a restored trial by its run ID")
@@ -316,7 +357,7 @@ def _saved_trial(library: Path, folder: Path) -> dict:
         saved = json.loads(previous.read_text())
         if "scan_seconds" in saved:
             report["scan_seconds"] = saved["scan_seconds"]
-    return _analyse(folder, report, baseline, scanner_id)
+    return _analyse(folder, report, baseline, scanner_id, review=review)
 
 
 def execute(library: Path, action: str, session: str = "", *, run: str = "") -> dict:
@@ -329,7 +370,7 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "") -> 
         return {"action": "offline", "reference": baseline["id"], "recovery_pending": pending.exists(),
                 "trial_top_codes": list(SHIFT),
                 "target_mm": capture.EXTRACT_SURROUND_MM, "target_rows": TARGET_ROWS, "baseline": _margins(baseline)}
-    if action not in ("one-card-trial", "restore", "analyse"):
+    if action not in ("one-card-trial", "restore", "analyse", "review"):
         raise ValueError("Unknown FF-680W trial action")
     root.mkdir(mode=0o700, exist_ok=True)
     with (root / "trial.lock").open("a") as lock:
@@ -341,10 +382,10 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "") -> 
             return {"verified_top_codes": list(ZERO)}
         if pending.exists():
             raise RuntimeError("Restore the pending trial before another feed or analysis")
-        if action == "analyse":
+        if action in ("analyse", "review"):
             if not calibration.ID.fullmatch(run):
                 raise ValueError("Choose a restored trial by its run ID")
-            return _saved_trial(library, root / run)
+            return _saved_trial(library, root / run, review=action == "review")
         baseline, scanner_id = reference(library, session)
         report = _run(root, pending, baseline, scanner_id)
         return _analyse(root / report["id"], report, baseline, scanner_id)
@@ -354,13 +395,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True, help="Folder containing the calibration directory")
     parser.add_argument("--session", default="", help="Saved calibration session, defaults to the most recent")
-    parser.add_argument("action", nargs="?", default="plan", choices=("plan", "one-card-trial", "restore", "analyse"))
-    parser.add_argument("--run", default="", help="ID of a restored trial to analyse offline")
+    parser.add_argument("action", nargs="?", default="plan",
+                        choices=("plan", "one-card-trial", "restore", "analyse", "review"))
+    parser.add_argument("--run", default="", help="ID of a restored trial to analyse or review offline")
     parser.add_argument("--confirm-device-adjustment", type=int, choices=[SHIFT[0]],
                         help="Confirm the temporary top code for both channels and restore after one card")
     args = parser.parse_args(argv)
-    if bool(args.run) != (args.action == "analyse"):
-        parser.error("Only analyse requires --run")
+    if bool(args.run) != (args.action in ("analyse", "review")):
+        parser.error("Only analyse and review require --run")
     if (args.confirm_device_adjustment is not None) != (args.action == "one-card-trial"):
         parser.error("Only one-card-trial requires --confirm-device-adjustment")
 
