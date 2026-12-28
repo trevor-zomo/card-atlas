@@ -5,7 +5,7 @@ import json
 import pytest
 from PIL import Image, ImageDraw
 
-from card_grading import app, app_cards, capture, centering, condition, confidence, grader, prices
+from card_grading import app, app_cards, capture, centering, condition, confidence, grader, prices, scans
 
 
 def measured(**changes):
@@ -157,6 +157,25 @@ def test_a_second_look_is_measured_the_same_way_up_as_the_first(tmp_path, turn):
     assert [row["centering_left_right"] for row in rows] == ["41/59"] * 2
     # and two scans of one card have the same borders, whichever way they lie
     assert app_cards.borders_apart(tmp_path, first, again) < .05
+
+
+def test_linked_feeder_crops_count_each_physical_corner_once(tmp_path):
+    drawn(tmp_path, "card.png")
+    with Image.open(tmp_path / "card.png") as card:
+        for name, turn in (("first.jpg", 0), ("opposite.jpg", 180)):
+            # Each raw scan starts hard against row zero, whichever end went in first.
+            image = card.rotate(turn).crop((0, 14, *card.size))
+            scans.mark_edge(image, "top")
+            image.save(tmp_path / name, quality=100, comment=image.info["comment"])
+    first = measured(front_file="first.jpg", back_file="first.jpg", dpi="300", note=capture.NOTE_CUT_OFF)
+    repeat = first | {"card_id": "two", "duplicate": "rescan", "same_as": "one"}
+    opposite = repeat | {"front_file": "opposite.jpg", "back_file": "opposite.jpg"}
+    same = app_cards.measured_row(tmp_path, first, (repeat,))
+    assert same["corners_seen"] == same["back_corners_seen"] == "2"
+    for a, b in ((first, opposite), (opposite, first)):
+        joined = app_cards.measured_row(tmp_path, a, (b,))
+        assert joined["corners_seen"] == joined["back_corners_seen"] == "4"
+        assert len({s for s in joined["measured_sites"].split("|") if s.endswith("corner")}) == 8
 
 
 def test_a_ten_takes_every_front_corner_from_a_fine_scan(tmp_path):

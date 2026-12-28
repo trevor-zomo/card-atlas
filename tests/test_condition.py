@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 pytest.importorskip("cv2")
 
-from card_grading import app, condition, defects, prices, rgb  # noqa: E402
+from card_grading import app, centering, condition, defects, prices, rgb, scans  # noqa: E402
 
 BACKING = (198, 207, 215)
 BORDER = (245, 245, 238)
@@ -412,6 +412,66 @@ def test_boundary_view_does_not_treat_the_scan_frame_as_the_card():
         view = condition.inspect_boundary(scan, 300, "front")
         assert view["corners_seen"] == 0 and not any(view["edges"].values())
         assert all(tip == {"point": None, "wear_mm": None, "reason": reason} for tip in view["corners"].values())
+
+
+def _narrow_paper_front(scale=1, *, top=0):
+    # The feeder shadow occupies more of the crop on the sides than on the
+    # bottom. The fixed colour sample crosses the printed rule at the ends.
+    card = Image.new("RGB", (750, 1050), (254, 254, 251))
+    card.paste((31, 24, 18), (22, 17, 720, 1022))
+    card.paste((247, 142, 53), (25, 20, 717, 1019))
+    scan = ImageOps.expand(card, (16, top, 18, 9), fill=(183, 188, 194))
+    scan = scan.resize((scan.width * scale, scan.height * scale), Image.Resampling.NEAREST)
+    scans.mark_edge(scan, "top")
+    return scan
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_white_stock_beside_a_printed_rule_uses_the_paper_not_the_ink(scale):
+    scan = _narrow_paper_front(scale)
+    dpi = 300 * scale
+    view, outline, _, look = condition.measure_boundary(scan, dpi, "front", True)
+    assert outline.border_kind == "plain"
+    assert look.centring == centering.Centering(22 * scale, 30 * scale, 17 * scale, 28 * scale)
+    assert centering.measure_centering(scan, "top") == look.centring
+    assert view["corners_seen"] == 2
+    for name in ("tl", "tr"):
+        assert view["corners"][name]["reason"] == "leading_edge"
+    for name, x in (("bl", 16), ("br", 766)):
+        assert view["corners"][name]["point"] == pytest.approx([x * scale, 1050 * scale], abs=0.6)
+        assert view["corners"][name]["wear_mm"] < .05
+    assert condition.assess(scan, dpi=dpi, cut_off=True).corners_seen == 2
+
+
+def test_white_stock_requires_actual_backing_on_each_nonexcluded_side():
+    scan = _narrow_paper_front()
+    # Nothing at row zero can validate a missing side without a known feed edge.
+    assert centering.measure_centering(scan) is None
+    assert centering.measure_centering(scan, "left") is None
+    # A white stripe inside a coloured border is not the outside of the paper.
+    ink = scan.copy()
+    ink.paste((225, 42, 24), (16, 0, 24, 1050))
+    assert centering.measure_centering(ink, "top") is None
+    tight = scan.crop((16, 0, scan.width, scan.height))
+    for image in (tight, ImageOps.expand(tight, (16, 0, 0, 0), fill="black")):
+        assert centering.measure_centering(image, "top") is None
+
+
+def test_narrow_white_stock_preserves_wear_and_rotation_of_the_excluded_edge():
+    full = _narrow_paper_front(top=9)
+    ImageDraw.Draw(full).polygon([(16, 1058), (16, 1048), (26, 1058)], fill=(183, 188, 194))
+    view = condition.inspect_boundary(full, 300, "front")
+    assert view["corners_seen"] == 4
+    assert view["corners"]["bl"]["wear_mm"] > .6
+    assert view["corners"]["br"]["wear_mm"] < .05
+
+    # The same side of the paper is still unobserved after the image is turned upright.
+    turned = scans.rotated_card(_narrow_paper_front(), 180)
+    reverse = condition.inspect_boundary(turned, 300, "front", cut_off=True)
+    assert reverse["cut_edge"] == "bottom" and reverse["corners_seen"] == 2
+    assert all(reverse["corners"][tip]["reason"] == "leading_edge" for tip in ("bl", "br"))
+    assert reverse["corners"]["tl"]["point"] == pytest.approx([18, 9], abs=.6)
+    assert reverse["corners"]["tr"]["point"] == pytest.approx([768, 9], abs=.6)
 
 
 def test_corner_shape_survives_missing_printed_frame_without_claiming_a_clean_grade():

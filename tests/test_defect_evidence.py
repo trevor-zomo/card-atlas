@@ -8,7 +8,7 @@ import random
 import pytest
 from PIL import Image, ImageDraw, ImageOps
 
-from card_grading import defect_evidence, defects
+from card_grading import defect_evidence, defects, scans
 
 
 def scan(*, radius=0, mark=None, variant=0, profile=False):
@@ -76,6 +76,17 @@ def test_repeat_requires_unique_pixels_aligned_print_and_consistent_measurement(
     alone = defects.inspect(original, 600, "front")
     assert alone["defects"].pop("evidence")["regions"]["tl"][0]["support"] == "suggestive"
     assert view == alone
+
+
+@pytest.mark.parametrize(("turn", "edge"), [(0, "top"), (90, "right"), (180, "bottom"), (270, "left")])
+def test_aligned_evidence_keeps_its_own_feed_edge(turn, edge):
+    first = scan()
+    candidate = scan(variant=1).rotate(turn, expand=True)
+    scans.mark_edge(candidate, "top")
+    aligned = defect_evidence.align(first, candidate, 600, 600, set())
+    assert scans.feed_edge(aligned) == edge
+    assert scans.feed_edge(candidate) == "top"
+    assert not scans.feed_edge(first)
 
 
 @pytest.mark.parametrize("turn", [0, 90, 180, 270])

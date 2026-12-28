@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import duplex
+from card_grading import duplex, scans
 
 COLOR = {"chipping", "discoloration", "scanner_shadow", "unclassified_marks"}
 WEAR = {"tip_wear", "rounding"}
@@ -65,7 +65,7 @@ def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi:
     if any(abs(x / dpi - y / other_dpi) > .08 * x / dpi
            for x, y in zip(reference.size, size, strict=True)):
         return None
-    aligned = candidate.rotate(90 * turns, expand=True) if turns else candidate
+    aligned = scans.rotated_card(candidate, -90 * turns) if turns else candidate
     digest = pixel_id(aligned)
     if digest in seen:
         return None

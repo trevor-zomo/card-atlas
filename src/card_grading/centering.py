@@ -260,6 +260,28 @@ class BorderAnalysis:
         noise = rgb.maximum(np.abs(ring - colour)) > COLOR_TOLERANCE
         return colour, bool(noise.mean() <= MAX_BORDER_NOISE)
 
+    @cached_property
+    def _white_sides(self) -> set[str]:
+        """A narrow white margin may put both scanner shadow and artwork in the fixed ring."""
+        colour, _ = self.sample
+        if colour.min() < WHITE_MIN or np.ptp(colour) > WHITE_SPREAD or colour[2] - colour[0] > WHITE_BLUE:
+            return set()
+        width = max(MIN_BORDER_LINES, round(min(self.pixels.shape[:2]) * MIN_BORDER_FRACTION))
+        sides = set()
+        for side, (outside, inside) in boundary.paper_bands(self.pixels, width).items():
+            backdrop = rgb.maximum(np.abs(outside - colour)) > COLOR_TOLERANCE
+            paper = (rgb.maximum(np.abs(inside - colour)) <= COLOR_TOLERANCE).all(axis=1)
+            if (backdrop & paper).mean() >= 1 - MAX_BORDER_NOISE:
+                sides.add(side)
+        return sides
+
+    def border(self, start: str) -> tuple[np.ndarray, bool]:
+        """Require the same stock immediately inside every edge except an excluded feed edge."""
+        colour, plain = self.sample
+        if not plain:
+            plain = all(side == start or side in self._white_sides for side in ("left", "right", "top", "bottom"))
+        return colour, plain
+
     def measure(self, start: str) -> Centering | None:
         """Try the black frame first so frayed black edges cannot mimic a two-colour frame."""
         height, width = self.pixels.shape[:2]
@@ -268,7 +290,7 @@ class BorderAnalysis:
         if width <= height:
             if borders := _dark_framed(self, start) or _framed(self, start):
                 return borders
-        colour, plain = self.sample
+        colour, plain = self.border(start)
         return _measure_plain(self.pixels, colour, start) if plain else None
 
 

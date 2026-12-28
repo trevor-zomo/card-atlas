@@ -599,7 +599,7 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     """Locate the stock and measure the tips in the same coordinates as the printed border."""
     if min(face.pixels.shape[:2]) < 100:
         return None
-    border, plain = face.sample
+    border, plain = face.border(start)
     # (two colours that are much alike pass for one plain border: the design says which it is;
     # a black border must not route through _colour_fields where dark pixels count as warp fill)
     coloured = False

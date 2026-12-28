@@ -399,10 +399,10 @@ def _without_coarse_ten(columns: dict, images: list[tuple], stated: list[bool]) 
 def _same_way_up(first: Image.Image, image: Image.Image) -> Image.Image:
     """A face in a later scan of a card, turned in memory to lie as it does in the first one.
 
-    A second look goes into the scanner with the other long edge first, so that it lies upside down.
+    Turn the recorded feed edge with the print so the same physical corners stay excluded.
     """
     turns = 0 if image is first else artwork_turns(first, image)
-    return image.rotate(90 * turns, expand=True) if turns else image
+    return scans.rotated_card(image, -90 * turns) if turns else image
 
 
 def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
